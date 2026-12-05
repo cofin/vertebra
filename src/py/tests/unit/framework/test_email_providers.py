@@ -643,13 +643,13 @@ async def test_email_plugin_standalone_registration_send_and_shutdown(
     assert isinstance(service, EmailService)
     assert service.queue_service is None
     assert dependency_key in app.dependencies
-    assert dependency_key in app.di_registry.providers
+    assert dependency_key in app.dependency_registry.providers
 
-    provider = app.di_registry.providers[dependency_key]
+    provider = app.dependency_registry.providers[dependency_key]
     assert isinstance(provider, Provider)
     assert provider.scope == "app"
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(dependency_key) is service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(dependency_key) is service
     assert app.plugins.get(EmailPlugin) is plugin
 
     message_id = await service.send(
@@ -679,10 +679,10 @@ async def test_email_plugin_prebuilt_service_and_lazy_property() -> None:
 
     assert plugin.service is prebuilt
     assert app.state["email_service"] is prebuilt
-    assert "email_service" in app.di_registry.providers
-    assert app.di_registry.providers["email_service"].scope == "app"
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("email_service") is prebuilt
+    assert "email_service" in app.dependency_registry.providers
+    assert app.dependency_registry.providers["email_service"].scope == "app"
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("email_service") is prebuilt
     await app.shutdown()
     assert transport.close_calls == 1
 
@@ -712,9 +712,9 @@ async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> 
     assert isinstance(email_service, EmailService)
     assert email_service.queue_service is app.state[QUEUE_SERVICE_STATE_KEY]
     assert email_service.queue_service is queue_service
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("email_service") is email_service
-    assert app.app_di_context.solve_sync("queue_service") is queue_service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("email_service") is email_service
+    assert app.dependency_context.solve_sync("queue_service") is queue_service
 
     await app.shutdown()
     assert queue_backend.close_calls == 1

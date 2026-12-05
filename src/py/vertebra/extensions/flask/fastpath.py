@@ -1,4 +1,4 @@
-"""Zero-copy C-API fastpath dispatcher for Flask view functions."""
+"""Zero-copy C-API fastpath dispatcher for opt-in Flask view functions."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from vertebra.server._fastpath_core import (
     CompiledRouteBase,
     coerce_path_param,
     resolve_wsgi_relative_path,
-    step_coro_sync,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import (
@@ -63,9 +62,12 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     accepts_request: bool = False
     """Whether the view accepts a native ``Request`` handle."""
 
+    is_fastpath_eligible: bool = False
+    """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
+
 
 class FastPath:
-    """Fastpath route table and dispatcher for Flask applications."""
+    """Fastpath route table and dispatcher for opt-in Flask applications."""
 
     __slots__ = ("_compiler", "_mount_prefix", "_routes")
 
@@ -85,7 +87,7 @@ class FastPath:
         return cls(RouteCompiler(app), mount_prefix=mount_prefix)
 
     def match(self, method: str, path: str) -> tuple[CompiledRoute, dict[str, str]] | None:
-        """Match ``(method, path)`` in the Rust router and return ``(CompiledRoute, params)``."""
+        """Match ``(method, path)`` in the compiled router and return ``(CompiledRoute, params)``."""
         matched = self._compiler.router.match_route(method, path)
         if matched is None:
             return None
@@ -96,12 +98,14 @@ class FastPath:
         return route, params
 
     def dispatch(self, request: Request) -> Response | None:
-        """Dispatch ``request`` directly if it matches a compiled fastpath route."""
+        """Dispatch ``request`` directly if it matches an opt-in synchronous fastpath route."""
         matched = self.match(request.method, request.path)
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.view_func, "__vertebra_fastpath__", True):
+        if not _is_route_opted_in(compiled):
+            return None
+        if compiled.is_async:
             return None
         return dispatch_wsgi_direct(compiled, request, params)
 
@@ -113,7 +117,7 @@ class FastPath:
         *,
         body: bytes | None = None,
     ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-        """Dispatch an ASGI request directly through a compiled sync or async Flask view."""
+        """Dispatch an ASGI request directly through a compiled opt-in sync or async Flask view."""
         _ = send
         scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
         if scope_type != "http":
@@ -124,11 +128,13 @@ class FastPath:
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.view_func, "__vertebra_fastpath__", True):
+        if not _is_route_opted_in(compiled):
             return None
         raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
         req_obj = Request.from_parts(method=method, path=path, body=raw_body)
         resp = await _dispatch_flask_async(compiled, req_obj, params)
+        if resp is None:
+            return None
         encoded_headers = [
             (
                 k if isinstance(k, bytes) else str(k).encode("latin-1"),
@@ -143,14 +149,16 @@ class FastPath:
         environ: WsgiEnviron | dict[str, Any],
         start_response: Callable[..., Any],
     ) -> list[bytes] | None:
-        """Attempt zero-copy fastpath dispatch for a PEP 3333 WSGI call."""
+        """Attempt zero-copy fastpath dispatch for an opt-in synchronous PEP 3333 WSGI call."""
         method = str(environ.get("REQUEST_METHOD", "GET"))
         raw_path = resolve_wsgi_relative_path(environ, self._mount_prefix)
         matched = self.match(method, raw_path)
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.view_func, "__vertebra_fastpath__", True):
+        if not _is_route_opted_in(compiled):
+            return None
+        if compiled.is_async:
             return None
         resp = dispatch_wsgi_direct(compiled, environ, params)
         if resp is None:
@@ -233,6 +241,7 @@ def compile_fastpath_routes(compiler: RouteCompiler) -> dict[int, CompiledRoute]
             rule=entry.rule,
             view_func=entry.view_func,
             param_converters=entry.param_converters,
+            is_fastpath_eligible=entry.is_fastpath_eligible,
         )
     return compiled
 
@@ -242,15 +251,19 @@ def dispatch_wsgi_direct(
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
 ) -> Response | None:
-    """Execute a synchronous or non-suspending async Flask view directly using zero-copy body decoding."""
-    request_id, kwargs = _prepare_flask_kwargs(compiled, request_or_environ, path_params)
+    """Execute a synchronous Flask view directly, returning ``None`` for async views or invalid path params."""
+    if compiled.is_async:
+        return None
+    prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params)
+    if prepared is None:
+        return None
+    request_id, kwargs = prepared
     result = compiled.view_func(**kwargs)
-    if inspect.iscoroutine(result):
-        completed, stepped_val = step_coro_sync(result)
-        if not completed:
-            return None
-        result = stepped_val
     return _serialize_flask_result(result, compiled.status_code, request_id)
+
+
+def _is_route_opted_in(compiled: CompiledRoute) -> bool:
+    return bool(getattr(compiled.view_func, "__vertebra_fastpath__", compiled.is_fastpath_eligible))
 
 
 def _compile_single_view(
@@ -259,6 +272,8 @@ def _compile_single_view(
     rule: str,
     view_func: Callable[..., Any],
     param_converters: tuple[tuple[str, str], ...],
+    *,
+    is_fastpath_eligible: bool = False,
 ) -> CompiledRoute:
     """Inspect a Flask view function signature and type hints to build a ``CompiledRoute``."""
     is_async = is_coroutine_callable(view_func)
@@ -309,6 +324,7 @@ def _compile_single_view(
         body_is_msgspec=body_is_msgspec,
         body_is_pydantic=body_is_pydantic,
         accepts_request=accepts_request,
+        is_fastpath_eligible=bool(getattr(view_func, "__vertebra_fastpath__", is_fastpath_eligible)),
     )
 
 
@@ -383,13 +399,17 @@ def _prepare_flask_kwargs(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
-) -> tuple[int, dict[str, Any]]:
-    """Build keyword arguments for a compiled Flask view function."""
+) -> tuple[int, dict[str, Any]] | None:
+    """Build keyword arguments for a compiled Flask view, returning ``None`` on invalid path params."""
     request_id = int(getattr(request_or_environ, "request_id", 0))
     kwargs: dict[str, Any] = {}
-    converter_map = dict(compiled.param_converters)
-    for k, v in path_params.items():
-        kwargs[k] = coerce_path_param(v, converter_map.get(k, "string"))
+    if path_params:
+        converter_map = dict(compiled.param_converters)
+        for k, v in path_params.items():
+            try:
+                kwargs[k] = coerce_path_param(v, converter_map.get(k, "string"))
+            except (ValueError, TypeError):
+                return None
 
     if compiled.accepts_request:
         if isinstance(request_or_environ, Request):
@@ -436,9 +456,12 @@ async def _dispatch_flask_async(
     compiled: CompiledRoute,
     request_obj: Request,
     path_params: dict[str, str],
-) -> Response:
+) -> Response | None:
     """Execute a synchronous or async Flask view within an ASGI event loop."""
-    request_id, kwargs = _prepare_flask_kwargs(compiled, request_obj, path_params)
+    prepared = _prepare_flask_kwargs(compiled, request_obj, path_params)
+    if prepared is None:
+        return None
+    request_id, kwargs = prepared
     result = compiled.view_func(**kwargs)
     if inspect.isawaitable(result):
         result = await result

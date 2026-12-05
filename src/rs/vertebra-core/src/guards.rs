@@ -41,20 +41,47 @@ struct Bucket {
     last_refill: Instant,
 }
 
+/// Default maximum number of distinct keys retained in [`RateLimiter`].
+pub const DEFAULT_MAX_RATE_LIMIT_KEYS: usize = 65_536;
+
 #[derive(Debug)]
 pub struct RateLimiter {
     max_tokens: f64,
     refill_per_second: f64,
+    max_keys: usize,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
 impl RateLimiter {
     pub fn new(max_tokens: f64, refill_per_second: f64) -> Self {
+        Self::with_max_keys(max_tokens, refill_per_second, DEFAULT_MAX_RATE_LIMIT_KEYS)
+    }
+
+    pub fn with_max_keys(max_tokens: f64, refill_per_second: f64, max_keys: usize) -> Self {
+        let safe_max_tokens = if max_tokens.is_finite() && max_tokens > 0.0 {
+            max_tokens
+        } else {
+            0.0
+        };
+        let safe_refill = if refill_per_second.is_finite() && refill_per_second > 0.0 {
+            refill_per_second
+        } else {
+            0.0
+        };
         Self {
-            max_tokens: max_tokens.max(0.0),
-            refill_per_second: refill_per_second.max(0.0),
+            max_tokens: safe_max_tokens,
+            refill_per_second: safe_refill,
+            max_keys,
             buckets: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn allow(&self, key: &str) -> bool {
@@ -62,22 +89,35 @@ impl RateLimiter {
     }
 
     pub(crate) fn allow_at(&self, key: &str, now: Instant) -> bool {
-        if self.max_tokens <= 0.0 {
+        if self.max_tokens <= 0.0 || self.max_keys == 0 {
             return false;
         }
-        let mut buckets = self
-            .buckets
-            .lock()
-            .expect("rate limiter bucket lock poisoned");
-        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
-            tokens: self.max_tokens,
-            last_refill: now,
-        });
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = if let Some(existing) = buckets.get_mut(key) {
+            existing
+        } else {
+            if buckets.len() >= self.max_keys && self.refill_per_second > 0.0 {
+                let max_tokens = self.max_tokens;
+                let refill_rate = self.refill_per_second;
+                buckets.retain(|_, b| {
+                    let elapsed = now.saturating_duration_since(b.last_refill).as_secs_f64();
+                    let replenished = (b.tokens + elapsed * refill_rate).min(max_tokens);
+                    replenished < max_tokens
+                });
+            }
+            if buckets.len() >= self.max_keys {
+                return false;
+            }
+            buckets.entry(key.to_string()).or_insert(Bucket {
+                tokens: self.max_tokens,
+                last_refill: now,
+            })
+        };
 
         let elapsed = now
             .saturating_duration_since(bucket.last_refill)
             .as_secs_f64();
-        if elapsed > 0.0 {
+        if elapsed > 0.0 && self.refill_per_second > 0.0 {
             let refill = elapsed * self.refill_per_second;
             bucket.tokens = (bucket.tokens + refill).min(self.max_tokens);
             bucket.last_refill = now;
@@ -170,5 +210,34 @@ mod tests {
         assert!(limiter.allow_at("user", t0));
         assert!(!limiter.allow_at("user", t0));
         assert!(limiter.allow_at("user", t0 + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_max_keys_and_evicts_idle_entries() {
+        let limiter = RateLimiter::with_max_keys(1.0, 100.0, 2);
+        let t0 = Instant::now();
+        assert!(limiter.allow_at("k1", t0));
+        assert!(limiter.allow_at("k2", t0));
+        assert!(!limiter.allow_at("k3", t0));
+        assert_eq!(limiter.len(), 2);
+
+        let later = t0 + Duration::from_millis(50);
+        assert!(limiter.allow_at("k3", later));
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn rate_limiter_rejects_non_finite_and_negative_rates() {
+        let inf_refill = RateLimiter::new(1.0, f64::INFINITY);
+        let t0 = Instant::now();
+        assert!(inf_refill.allow_at("u", t0));
+        assert!(!inf_refill.allow_at("u", t0 + Duration::from_secs(10)));
+
+        let nan_refill = RateLimiter::new(1.0, f64::NAN);
+        assert!(nan_refill.allow_at("u", t0));
+        assert!(!nan_refill.allow_at("u", t0 + Duration::from_secs(10)));
+
+        let inf_tokens = RateLimiter::new(f64::INFINITY, 1.0);
+        assert!(!inf_tokens.allow_at("u", t0));
     }
 }

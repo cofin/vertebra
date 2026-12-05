@@ -9,9 +9,15 @@ import anyio
 import msgspec
 
 from vertebra import __version__
+from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.core.context import current_agent_context
 from vertebra.agent.mcp._sse_text import sse_events
-from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
+from vertebra.agent.mcp.models import (
+    MCP_LOG_LEVELS,
+    MCP_PROTOCOL_VERSION,
+    MCP_SESSION_PROTOCOL_VERSION,
+    SESSION_PROTOCOL_VERSIONS,
+)
 from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
 from vertebra.agent.mcp.protocol import (
     MCP_HTTP_ACCEPT,
@@ -47,6 +53,7 @@ _INPUT_CAPABILITIES = {"roots/list": "roots", "sampling/createMessage": "samplin
 _STATELESS_ERRORS = {-32020, -32021, -32022}
 _TASKS = "io.modelcontextprotocol/tasks"
 _SKILLS = "io.modelcontextprotocol/skills"
+_MAX_PAGINATION_PAGES = 1000
 
 type MCPMode = Literal["stateless", "session", "auto"]
 type _InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
@@ -231,8 +238,8 @@ class MCPStreamableHttpClient:
             raise ValueError("Unsupported MCP client protocol version")
         if client is not None and client.follow_redirects:
             raise ValueError("MCP client requires an HTTP client that does not follow redirects")
-        if max_input_rounds < 0 or timeout_s <= 0:
-            raise ValueError("MCP client requires a positive timeout and nonnegative input round limit")
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
+        validated_rounds = require_non_negative_int(max_input_rounds, "max_input_rounds")
         self.base_url = base_url
         mode = mode or ("session" if protocol_version in SESSION_PROTOCOL_VERSIONS or session_id else "stateless")
         if mode not in ("stateless", "session", "auto"):
@@ -247,7 +254,7 @@ class MCPStreamableHttpClient:
         if not self._session_mode and protocol_version != MCP_PROTOCOL_VERSION:
             raise ValueError("Use session mode with an MCP revision before 2026-07-28")
         self.bearer_token = bearer_token
-        self.timeout_s = timeout_s
+        self.timeout_s = validated_timeout
         self.transport = transport
         self.session_id = session_id if self._session_mode else None
         self._client = client
@@ -260,7 +267,7 @@ class MCPStreamableHttpClient:
         for method, capability in _INPUT_CAPABILITIES.items():
             if method in self._handlers:
                 self._capabilities.setdefault(capability, {"form": {}} if capability == "elicitation" else {})
-        self._max_input_rounds = max_input_rounds
+        self._max_input_rounds = validated_rounds
         self._on_notification = on_notification
         self._token_provider = token_provider
         self._headers = dict(headers or {})
@@ -531,13 +538,19 @@ class MCPStreamableHttpClient:
             self._tool_headers.pop(name, None)
         cursor: str | None = None
         seen: set[str] = set()
-        while True:
+        for _ in range(_MAX_PAGINATION_PAGES):
             page, _ = await self._exchange("tools/list", {"cursor": cursor} if cursor else {}, secrets.token_hex(8))
             self._remember_tools(page)
-            cursor = page.get("nextCursor")
-            if name in self._tool_headers or not isinstance(cursor, str) or not cursor or cursor in seen:
+            if name in self._tool_headers:
                 return
-            seen.add(cursor)
+            next_cursor = page.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                return
+            if next_cursor in seen:
+                raise MCPClientError("Cyclic pagination cursor detected")
+            seen.add(next_cursor)
+            cursor = next_cursor
+        raise MCPClientError(f"Pagination exceeded maximum of {_MAX_PAGINATION_PAGES} pages")
 
     def _set_server_capabilities(self, result: dict[str, Any], *, discovery: bool = False) -> None:
         versions = result.get("supportedVersions")
@@ -650,6 +663,24 @@ class MCPStreamableHttpClient:
         """Get a skill by its SKILL.md URI, or by name on a session revision."""
         await self._require_skills()
         return await self.call("skills/get", {"name" if self._session_mode else "uri": name})
+
+    async def read_skill_file(self, name_or_uri: str, path: str | None = None) -> dict[str, Any]:
+        """Read a verified file inside an advertised skill package via ``skills/read_file``."""
+        await self._require_skills()
+        if path is not None:
+            params: dict[str, Any] = {"name": name_or_uri, "path": path}
+        elif name_or_uri.startswith("skill://"):
+            params = {"uri": name_or_uri}
+        else:
+            params = {"name": name_or_uri}
+        return await self.call("skills/read_file", params)
+
+    async def set_logging_level(self, level: str) -> dict[str, Any]:
+        """Set the minimum MCP log severity emitted by the remote server via ``logging/setLevel``."""
+        if level not in MCP_LOG_LEVELS:
+            msg = f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}"
+            raise ValueError(msg)
+        return await self.call("logging/setLevel", {"level": level})
 
     @staticmethod
     def _task_record(value: dict[str, Any]) -> MCPTask:

@@ -13,6 +13,7 @@ from typing import Any, Protocol, cast
 
 import msgspec
 
+from vertebra.agent.core._validation import require_non_negative_finite, require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
@@ -60,10 +61,22 @@ class TurnBudget(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Execution boundaries for a single agent turn."""
 
     max_steps: int = 16
+    """Maximum number of model-tool loop iterations permitted in one turn."""
     max_tool_calls: int = 32
+    """Maximum cumulative tool invocations allowed across the turn."""
     max_input_tokens: int = 128_000
+    """Upper bound on cumulative input tokens consumed by the turn."""
     max_output_tokens: int = 32_000
+    """Upper bound on cumulative output and reasoning tokens emitted during the turn."""
     timeout_seconds: float = 120.0
+    """Wall-clock deadline in seconds for the entire turn."""
+
+    def __post_init__(self) -> None:
+        require_positive_int(self.max_steps, "TurnBudget.max_steps")
+        require_positive_int(self.max_tool_calls, "TurnBudget.max_tool_calls")
+        require_positive_int(self.max_input_tokens, "TurnBudget.max_input_tokens")
+        require_positive_int(self.max_output_tokens, "TurnBudget.max_output_tokens")
+        require_positive_finite(self.timeout_seconds, "TurnBudget.timeout_seconds")
 
 
 class GuardProtocol(Protocol):
@@ -260,8 +273,8 @@ class TokenBucketGuard:
     """In-memory token bucket rate limiter per owner identity."""
 
     def __init__(self, rate_per_second: float = 10.0, capacity: float = 20.0) -> None:
-        self.rate = rate_per_second
-        self.capacity = capacity
+        self.rate = require_non_negative_finite(rate_per_second, "TokenBucketGuard.rate_per_second")
+        self.capacity = require_positive_finite(capacity, "TokenBucketGuard.capacity")
         self._buckets: dict[str, tuple[float, float]] = {}
 
     async def __call__(self, ctx: AgentContext) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -50,6 +51,9 @@ __all__ = (
     "VertebraPlugin",
     "enter_litestar_server_lifespan",
 )
+
+
+_EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class VertebraPlugin:
@@ -101,7 +105,13 @@ class VertebraPlugin:
                     app_config.compression_config = None
 
         if self._config.offload_cors and app_config.cors_config is not None:
-            app_config.state["_vertebra_offloaded_cors_config"] = app_config.cors_config
+            cors_cfg = app_config.cors_config
+            allow_origins = tuple(str(x) for x in getattr(cors_cfg, "allow_origins", ()))
+            allow_credentials = bool(getattr(cors_cfg, "allow_credentials", False))
+            if not (allow_credentials and "*" in allow_origins):
+                app_config.state["_vertebra_offloaded_cors_config"] = cors_cfg
+                if is_rust_offload_active() and not app_config.before_send:
+                    app_config.cors_config = None
 
         if self._config.enable_health_endpoint:
             health_path = self._config.health_path
@@ -147,11 +157,21 @@ class VertebraPlugin:
         configured_plugins = getattr(app_config, "plugins", None) or ()
         for raw_plugin in configured_plugins:
             if type(raw_plugin).__name__ == "AutowirePlugin" and not getattr(raw_plugin, "_autowire_executed", False):
+                try:
+                    already_ran = raw_plugin in _EXECUTED_AUTOWIRE_PLUGINS
+                except TypeError:
+                    already_ran = False
+                if already_ran:
+                    continue
                 on_init = getattr(raw_plugin, "on_app_init", None)
                 if callable(on_init):
-                    raw_plugin._autowire_executed = True
+                    with contextlib.suppress(TypeError):
+                        _EXECUTED_AUTOWIRE_PLUGINS.add(raw_plugin)
                     original_on_init = on_init
-                    raw_plugin.on_app_init = lambda cfg: cfg
+                    with contextlib.suppress(AttributeError, TypeError):
+                        raw_plugin._autowire_executed = True
+                    with contextlib.suppress(AttributeError, TypeError):
+                        raw_plugin.on_app_init = lambda cfg: cfg
                     app_config = original_on_init(app_config)
 
         if self._config.swap_memory_channels:

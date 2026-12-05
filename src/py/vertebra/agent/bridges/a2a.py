@@ -43,13 +43,19 @@ class A2AAgentBridge:
     ) -> A2AService:
         """Create an A2AService wrapping an MCPCore instance."""
         skills: list[AgentSkill] = []
+        seen_skill_ids: set[str] = set()
+
+        def _append_skill(skill: AgentSkill) -> None:
+            if skill.id not in seen_skill_ids:
+                seen_skill_ids.add(skill.id)
+                skills.append(skill)
 
         skill_controllers = getattr(mcp_service.registry, "skill_controllers", {})
         for controller in skill_controllers.values():
             if hasattr(controller, "to_agent_skill"):
                 s = controller.to_agent_skill()
                 if isinstance(s, dict):
-                    skills.append(
+                    _append_skill(
                         AgentSkill(
                             id=s["id"],
                             name=s["name"],
@@ -59,10 +65,10 @@ class A2AAgentBridge:
                         )
                     )
                 elif isinstance(s, AgentSkill):
-                    skills.append(s)
+                    _append_skill(s)
 
         for spec in mcp_service.registry.list_specs(exposure="a2a"):
-            skills.append(
+            _append_skill(
                 AgentSkill(
                     id=spec.name,
                     name=spec.title or spec.name,

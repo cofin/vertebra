@@ -33,7 +33,9 @@ Core primitives in `vertebra.framework` for dependency injection, OpenAPI and As
 
 ::: vertebra.framework.openapi.OpenAPISpecBuilder
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false
 
 ::: vertebra.framework.asyncapi.AsyncAPIConfig
     options:
@@ -76,7 +78,9 @@ Core primitives in `vertebra.framework` for dependency injection, OpenAPI and As
 
 ::: vertebra.framework.email.base.EmailService
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false
 
 ::: vertebra.framework.stores.StoresPlugin
     options:
@@ -85,4 +89,6 @@ Core primitives in `vertebra.framework` for dependency injection, OpenAPI and As
 
 ::: vertebra.framework.stores.KeyValueStore
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false

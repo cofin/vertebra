@@ -383,6 +383,64 @@ vtb ai mcp serve [OPTIONS]
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Working directory for application autodiscovery |
 
+#### `vtb ai mcp list-tools`
+
+List MCP tools registered on the discovered application.
+
+```bash
+vtb ai mcp list-tools [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--json` | `flag` | `False` | Emit tool descriptors as JSON |
+
+#### `vtb ai mcp list-resources`
+
+List MCP resources registered on the discovered application.
+
+```bash
+vtb ai mcp list-resources [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--json` | `flag` | `False` | Emit resource descriptors as JSON |
+
+#### `vtb ai mcp list-skills`
+
+List MCP skill packages registered on the discovered application.
+
+```bash
+vtb ai mcp list-skills [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--json` | `flag` | `False` | Emit skill descriptors as JSON |
+
+#### `vtb ai mcp export-tool-spec`
+
+Export registered MCP tool specifications as JSON.
+
+```bash
+vtb ai mcp export-tool-spec [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--compact` | `flag` | `False` | Emit compact single-line JSON output |
+| `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
+| `--output` | `file` | - | Write exported specification to a file instead of stdout |
+
 #### `vtb workers run`
 
 Run admission-controlled background worker lanes or a single --oneshot job for APP.
@@ -402,3 +460,5 @@ vtb workers run [OPTIONS] [APP]
 | `--drain-timeout` | `float` | `30.0` | Graceful drain timeout in seconds |
 | `--oneshot` | `text` | - | Execute a single registered background job and exit |
 | `--payload` | `text` | - | Optional JSON payload passed to --oneshot job |
+| `--health-probe-host` | `text` | - | Host address for the worker HTTP health and Prometheus /metrics probe server |
+| `--health-probe-port` | `integer range` | - | TCP port for the worker HTTP health and Prometheus /metrics probe server |

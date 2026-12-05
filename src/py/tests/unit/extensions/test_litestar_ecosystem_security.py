@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from litestar import Litestar, get
-from litestar.exceptions import PermissionDeniedException
+from litestar.exceptions import TooManyRequestsException
 from litestar.testing import TestClient
 
 from vertebra.extensions.litestar.security import (
@@ -187,9 +187,9 @@ def test_rate_limit_guard_admission_and_rejection() -> None:
     guard(conn, handler)
     guard(conn, handler)
 
-    with pytest.raises(PermissionDeniedException) as exc_info:
+    with pytest.raises(TooManyRequestsException) as exc_info:
         guard(conn, handler)
-    assert exc_info.value.status_code == 403
+    assert exc_info.value.status_code == 429
 
 
 def test_exempt_vertebra_routes_opt_in() -> None:
@@ -220,7 +220,7 @@ def test_missing_dependency_error_on_missing_security(monkeypatch: pytest.Monkey
 
 
 def test_rate_limit_guard_on_litestar_route() -> None:
-    """RateLimitGuard delegates to neutral RateLimitGuard and enforces HTTP 403 on real Litestar routes."""
+    """RateLimitGuard delegates to neutral RateLimitGuard and enforces HTTP 429 on real Litestar routes."""
     guard = RateLimitGuard(capacity=2, refill_rate_per_sec=0.01, key_func=lambda _conn: "client-1")
 
     @get("/limited", guards=[guard], sync_to_thread=False)
@@ -231,7 +231,7 @@ def test_rate_limit_guard_on_litestar_route() -> None:
     with TestClient(app=app) as client:
         assert client.get("/limited").status_code == 200
         assert client.get("/limited").status_code == 200
-        assert client.get("/limited").status_code == 403
+        assert client.get("/limited").status_code == 429
 
 
 @pytest.mark.parametrize(
@@ -338,3 +338,75 @@ def test_jwt_authenticator_rejects_issuer_or_audience_with_jwks_verifier(authent
     verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json"))
     with pytest.raises(ValueError, match="set them on JWKSConfig"):
         JWTAuthenticator(jwks_verifier=verifier, **authenticator_kwargs)
+
+
+def test_configure_vertebra_exclusions_wraps_bare_string_and_anchors() -> None:
+    """configure_vertebra_exclusions wraps bare string exclude instead of iterating characters."""
+    cfg = MagicMock()
+    cfg.exclude = "^/health$"
+    configure_vertebra_exclusions(cfg, has_vertebra_routes=True)
+    assert cfg.exclude == ("^/health$", "^/__vertebra(?:/|$)")
+
+
+@pytest.mark.anyio
+async def test_jwt_authenticator_jwks_unavailable_and_exp_bounds() -> None:
+    """JWKS fetch errors yield VerificationUnavailable, and invalid/overflow exp claims are rejected."""
+
+    class _FailingJWKS:
+        async def verify_token(self, _token: str) -> Any:
+            raise RuntimeError("upstream secret stack detail")
+
+    from typing import cast
+
+    auth_jwks = JWTAuthenticator(jwks_verifier=cast("Any", _FailingJWKS()))
+    outcome = await auth_jwks.authenticate("tok", MagicMock())
+    assert type(outcome).__name__ == "VerificationUnavailable"
+
+    class _BadExpGuard:
+        def __init__(self, exp_val: Any) -> None:
+            self._exp_val = exp_val
+
+        def verify_token(self, _token: str) -> Any:
+            return MagicMock(claims={"sub": "u1", "exp": self._exp_val})
+
+    auth = JWTAuthenticator(TEST_SECRET)
+    auth._guard = cast("Any", _BadExpGuard(True))
+    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+    auth._guard = cast("Any", _BadExpGuard(float("inf")))
+    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+    auth._guard = cast("Any", _BadExpGuard(10**20))
+    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+
+
+@pytest.mark.anyio
+async def test_ingress_identity_trusted_proxies_san_boundary_and_xfcc_parsing() -> None:
+    """Ingress identity enforces CIDR allowlists, SAN prefix boundaries, and quote-aware multi-hop XFCC."""
+    slot = IngressIdentitySlot(trusted_proxies=("10.0.0.0/8",))
+    untrusted_conn = MagicMock()
+    untrusted_conn.client.host = "203.0.113.5"
+    untrusted_conn.headers = {"x-forwarded-client-cert": "URI=spiffe://trusted.corp/ns/app"}
+    assert type(slot.extract(untrusted_conn)).__name__ == "NoCredentials"
+
+    trusted_conn = MagicMock()
+    trusted_conn.client.host = "10.1.2.3"
+    trusted_conn.headers = {
+        "x-forwarded-client-cert": (
+            'URI=spiffe://spoofed.corp/ns/evil,Subject="CN=svc;O=Acme, Inc.";URI="spiffe://trusted.corp/ns/app"'
+        )
+    }
+    extracted = slot.extract(trusted_conn)
+    assert type(extracted).__name__ == "PresentedCredential"
+
+    auth = IngressIdentityAuthenticator(
+        trusted_san_prefixes=("spiffe://trusted.corp",),
+        trusted_proxies=("10.0.0.0/8",),
+    )
+    ok = await auth.authenticate(extracted, trusted_conn)
+    assert type(ok).__name__ == "Authenticated"
+    assert ok.claims["uri"] == "spiffe://trusted.corp/ns/app"
+    assert ok.claims["subject"] == "CN=svc;O=Acme, Inc."
+
+    assert type(await auth.authenticate(extracted, untrusted_conn)).__name__ == "InvalidCredentials"
+
+    lookalike = {"header": "x-forwarded-client-cert", "raw": "URI=spiffe://trusted.corp.evil.com/ns/app"}
+    assert type(await auth.authenticate(lookalike, trusted_conn)).__name__ == "InvalidCredentials"

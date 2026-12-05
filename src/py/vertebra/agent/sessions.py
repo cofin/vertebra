@@ -12,11 +12,13 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 import anyio
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
@@ -49,8 +51,8 @@ class MemorySessionStore:
     """Process-local monotonic-TTL LRU OrderedDict session store with per-session locking."""
 
     def __init__(self, max_sessions: int = 1024, ttl_seconds: float = 3600.0) -> None:
-        self.max_sessions = max_sessions
-        self.ttl_seconds = ttl_seconds
+        self.max_sessions = require_positive_int(max_sessions, "max_sessions")
+        self.ttl_seconds = require_positive_finite(ttl_seconds, "ttl_seconds")
         self._sessions: OrderedDict[tuple[str, str], tuple[float, bytes]] = OrderedDict()
         self._locks = _LockManager()
         self._store_lock = anyio.Lock()
@@ -106,7 +108,7 @@ class CacheSessionStore:
         key_prefix: str = "vertebra:agent:session",
     ) -> None:
         self.store = store
-        self.ttl_seconds = ttl_seconds
+        self.ttl_seconds = require_positive_int(ttl_seconds, "ttl_seconds")
         self.key_prefix = key_prefix
         self._locks = _LockManager()
 
@@ -135,7 +137,7 @@ class CacheSessionStore:
         await self.store.delete(key)
 
     def _format_key(self, owner: str, session_id: str) -> str:
-        return f"{self.key_prefix}:{owner}:{session_id}"
+        return f"{self.key_prefix}:{quote(owner, safe='')}:{quote(session_id, safe='')}"
 
 
 class SQLSpecSessionStore:
@@ -292,7 +294,7 @@ class AlchemySessionStore:
         table_name: str = "vertebra_agent_sessions",
     ) -> None:
         self.session_factory = session_factory
-        self.table_name = table_name
+        self.table_name = validate_identifier(table_name, "table_name")
         self._locks = _LockManager()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
@@ -418,15 +420,24 @@ class ObjectStoreSessionStore:
             await outcome
 
     def _format_path(self, owner: str, session_id: str) -> str:
-        return f"{self.prefix}{owner}/{session_id}.json"
+        return f"{self.prefix}{quote(owner, safe='')}/{quote(session_id, safe='')}.json"
+
+
+class _LockEntry:
+    """Reference-counted per-session lock entry."""
+
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = anyio.Lock()
+        self.waiters = 0
 
 
 class _LockManager:
     """Manages per-session async mutual exclusion locks with refcounted idle eviction."""
 
     def __init__(self) -> None:
-        self._locks: dict[tuple[str, str], anyio.Lock] = {}
-        self._refcounts: dict[tuple[str, str], int] = {}
+        self._entries: dict[tuple[str, str], _LockEntry] = {}
         self._meta_lock = anyio.Lock()
 
     @asynccontextmanager
@@ -434,23 +445,20 @@ class _LockManager:
         """Acquire the lock for a specific (owner, session_id) pair and evict when idle."""
         key = (owner, session_id)
         async with self._meta_lock:
-            target_lock = self._locks.get(key)
-            if target_lock is None:
-                target_lock = anyio.Lock()
-                self._locks[key] = target_lock
-            self._refcounts[key] = self._refcounts.get(key, 0) + 1
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _LockEntry()
+                self._entries[key] = entry
+            entry.waiters += 1
         try:
-            async with target_lock:
+            async with entry.lock:
                 yield
         finally:
             with anyio.CancelScope(shield=True):
                 async with self._meta_lock:
-                    remaining = self._refcounts.get(key, 0) - 1
-                    if remaining <= 0:
-                        self._refcounts.pop(key, None)
-                        self._locks.pop(key, None)
-                    else:
-                        self._refcounts[key] = remaining
+                    entry.waiters -= 1
+                    if entry.waiters <= 0 and self._entries.get(key) is entry:
+                        del self._entries[key]
 
 
 def _sql_text(statement: str) -> Any:

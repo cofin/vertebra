@@ -29,8 +29,9 @@ from vertebra.agent.mcp.bridge import (
     run_stdio_http_bridge,
 )
 from vertebra.agent.mcp.client import mcp_request_headers
-from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.mcp.models import MCPConfig, ResourceEntry
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.skills import Skill, SkillCatalog
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cli.ai import (
@@ -1063,3 +1064,94 @@ def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failur
     assert frames[0]["id"] == 1
     assert frames[0]["error"]["code"] == -32603
     assert frames[1] == {"jsonrpc": "2.0", "id": 2, "result": {"prompts": []}}
+
+
+def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """vtb ai mcp list-tools/list-resources/list-skills/export-tool-spec inspect native MCPCore apps."""
+    skill = Skill.build("ops", "Ops guide", body="# Ops", files={"SKILL.md": "# Ops"})
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(skills_enabled=True)))
+    assert plugin.mcp_service is not None
+    plugin.mcp_service.skill_catalog = SkillCatalog([skill])
+
+    @tool(name="ping_tool", description="Short description")
+    def ping_tool(target: str) -> str:
+        return target
+
+    plugin.mcp_registry.register_tool(ping_tool)
+    plugin.mcp_registry.register_resource(
+        ResourceEntry(
+            uri="app://status",
+            name="status",
+            description="App status",
+            mimeType="application/json",
+            reader=lambda: "{}",
+        )
+    )
+    app = Vertebra(plugins=[plugin])
+    mod_name = "vertebra_test_mcp_cli_inspect_mod"
+    fake_mod = ModuleType(mod_name)
+    fake_mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    runner = CliRunner()
+    tools_res = runner.invoke(mcp, ["list-tools", "--app", f"{mod_name}:app", "--json"])
+    assert tools_res.exit_code == 0, tools_res.output
+    assert [item["name"] for item in json.loads(tools_res.output)] == ["ping_tool"]
+
+    res_out = runner.invoke(mcp, ["list-resources", "--app", f"{mod_name}:app", "--json"])
+    assert res_out.exit_code == 0, res_out.output
+    uris = [item["uri"] for item in json.loads(res_out.output)]
+    assert "app://status" in uris
+    assert "skill://ops/SKILL.md" in uris
+
+    skills_out = runner.invoke(mcp, ["list-skills", "--app", f"{mod_name}:app", "--json"])
+    assert skills_out.exit_code == 0, skills_out.output
+    assert [item["name"] for item in json.loads(skills_out.output)] == ["ops"]
+
+    compact_out = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--compact", "--strict-bounds"])
+    assert compact_out.exit_code == 0, compact_out.output
+    assert len(compact_out.output.strip().splitlines()) == 1
+    assert json.loads(compact_out.output)["tools"][0]["name"] == "ping_tool"
+
+    out_file = tmp_path / "tools.json"
+    file_res = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--output", str(out_file)])
+    assert file_res.exit_code == 0, file_res.output
+    assert json.loads(out_file.read_text(encoding="utf-8"))["tools"][0]["name"] == "ping_tool"
+
+    @tool(name="verbose_tool", description="x" * 1005)
+    def verbose_tool() -> str:
+        return "ok"
+
+    plugin.mcp_registry.register_tool(verbose_tool)
+    strict_fail = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--strict-bounds"])
+    assert strict_fail.exit_code != 0
+    assert "verbose_tool" in strict_fail.output
+
+
+def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai mcp serve requests litestar-mcp>=0.21.0 when delegating to LitestarMCP."""
+    captured_kwargs: dict[str, Any] = {}
+    litestar_plugin = type("LitestarMCP", (), {})()
+    type(litestar_plugin).__module__ = "litestar_mcp.plugin"
+    fake_app = SimpleNamespace(state={"litestar_mcp_plugin": litestar_plugin}, plugins=(litestar_plugin,))
+    mod_name = "vertebra_test_litestar_hint_mod"
+    fake_mod = ModuleType(mod_name)
+    fake_mod.__dict__["app"] = fake_app
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    fake_stdio = ModuleType("litestar_mcp.mcp.stdio")
+
+    async def fake_run(_target: Any) -> int:
+        return 0
+
+    fake_stdio.__dict__["run_stdio"] = fake_run
+
+    def fake_ensure(name: str, **kwargs: Any) -> Any:
+        captured_kwargs["name"] = name
+        captured_kwargs.update(kwargs)
+        return fake_stdio
+
+    monkeypatch.setattr("vertebra.cli.ai.ensure_module", fake_ensure)
+    result = CliRunner().invoke(mcp, ["serve", "--app", f"{mod_name}:app"])
+    assert result.exit_code == 0, result.output
+    assert captured_kwargs["install_package"] == "litestar-mcp>=0.21.0"

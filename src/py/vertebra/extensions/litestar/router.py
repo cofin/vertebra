@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from vertebra.server._routing import (
@@ -36,6 +37,7 @@ class ExtractedRoute(_BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
     route: Any = None
     route_handler: Any = None
     kwargs_model: Any = None
+    injection_setup: Any = None
 
 
 class RouteCompiler(BaseRouteCompiler):
@@ -50,7 +52,8 @@ class RouteCompiler(BaseRouteCompiler):
             if type(plugin).__name__ == "AutowirePlugin" and not getattr(plugin, "_autowire_executed", False):
                 on_init = getattr(plugin, "on_app_init", None)
                 if callable(on_init) and hasattr(app, "route_handlers"):
-                    plugin._autowire_executed = True
+                    with contextlib.suppress(AttributeError, TypeError):
+                        plugin._autowire_executed = True
                     on_init(app)
         return extract_routes(app)
 
@@ -74,6 +77,7 @@ def extract_routes(app: Any) -> RouterTable:
         for method, raw_entry in handler_map.items():
             method_upper = str(method).upper()
             route_handler, kwargs_model = _unpack_route_handler_map_entry(raw_entry)
+            injection_setup = getattr(route_handler, "_injection_setup", None)
             if kwargs_model is None and hasattr(route_handler, "_get_kwargs_model_for_route"):
                 path_parameters = getattr(route, "path_parameters", ())
                 kwargs_model = route_handler._get_kwargs_model_for_route(path_parameters)
@@ -86,6 +90,7 @@ def extract_routes(app: Any) -> RouterTable:
                 route=route,
                 route_handler=route_handler,
                 kwargs_model=kwargs_model,
+                injection_setup=injection_setup,
                 param_types=param_types,
                 regex_pattern=regex_pattern,
             )

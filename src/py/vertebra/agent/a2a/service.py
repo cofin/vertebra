@@ -62,6 +62,11 @@ from vertebra.agent.a2a.tasks import (
     TaskReservation,
     task_not_found,
 )
+from vertebra.agent.core._validation import (
+    require_non_negative_finite,
+    require_positive_finite,
+    require_positive_int,
+)
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -168,10 +173,11 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional pre-configured SSE stream broker overriding `cache_url` and in-memory defaults."""
 
     def __post_init__(self) -> None:
+        """Validate cache URL scheme and positive integer task retention and capacity limits."""
         if self.cache_url is not None:
             _parse_url_scheme(self.cache_url)
-        if self.task_ttl_seconds <= 0:
-            raise ValueError("A2AConfig.task_ttl_seconds must be positive")
+        require_positive_int(self.max_tasks, "A2AConfig.max_tasks")
+        require_positive_int(self.task_ttl_seconds, "A2AConfig.task_ttl_seconds")
 
 
 class CacheA2ATaskStore(A2ATaskStore):
@@ -338,9 +344,10 @@ class PushNotificationDispatcher:
         dns_ttl_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if max_pending < 1 or delivery_shards < 1 or dns_ttl_seconds < 0:
-            msg = "max_pending and delivery_shards must be positive and dns_ttl_seconds non-negative"
-            raise ValueError(msg)
+        validated_max_pending = require_positive_int(max_pending, "max_pending")
+        validated_shards = require_positive_int(delivery_shards, "delivery_shards")
+        validated_dns_ttl = require_non_negative_finite(dns_ttl_seconds, "dns_ttl_seconds")
+        validated_ttl = require_positive_finite(ttl_seconds, "ttl_seconds") if ttl_seconds is not None else None
         if not allow_insecure_webhooks and http_client is not None:
             if not isinstance(http_client, AsyncHttpClient):
                 msg = (
@@ -352,14 +359,14 @@ class PushNotificationDispatcher:
                 msg = "Webhook client must use the public address policy"
                 raise ValueError(msg)
         self.allow_insecure_webhooks = allow_insecure_webhooks
-        self.max_pending = max_pending
-        self.delivery_shards = delivery_shards
-        self.dns_ttl_seconds = dns_ttl_seconds
+        self.max_pending = validated_max_pending
+        self.delivery_shards = validated_shards
+        self.dns_ttl_seconds = validated_dns_ttl
         self._clock = clock
         self._http_client = http_client
         self._owned_client: AsyncHttpClient | None = None
         self.key_prefix = key_prefix
-        self.ttl_seconds = ttl_seconds
+        self.ttl_seconds = validated_ttl
         self._owns_store = store is None and cache_url is not None
         if store is not None:
             self._store: SyncCacheStore | None = store
@@ -2063,22 +2070,26 @@ class A2AService:
             base_url=base_url if base_url is not None else self.config.base_url,
             headers=headers,
         )
+        deduped_skills: list[AgentSkill] = []
+        existing_ids: set[str] = set()
+        for skill in resolved.skills:
+            if skill.id not in existing_ids:
+                existing_ids.add(skill.id)
+                deduped_skills.append(skill)
         effective_registry = registry if registry is not None else self.tool_registry
         if effective_registry is not None and hasattr(effective_registry, "list_specs"):
-            existing_ids = {s.id for s in resolved.skills}
-            projected_skills = list(resolved.skills)
             for spec in effective_registry.list_specs(exposure="a2a"):
                 if spec.name not in existing_ids:
                     existing_ids.add(spec.name)
-                    projected_skills.append(
+                    deduped_skills.append(
                         AgentSkill(
                             id=spec.name,
                             name=spec.title or spec.name,
                             description=spec.description,
                         )
                     )
-            if len(projected_skills) != len(resolved.skills):
-                resolved = msgspec.structs.replace(resolved, skills=tuple(projected_skills))
+        if tuple(deduped_skills) != resolved.skills:
+            resolved = msgspec.structs.replace(resolved, skills=tuple(deduped_skills))
         if self.config.card_secret and not resolved.signatures:
             resolved = AgentCardSigner.sign(resolved, self.config.card_secret)
         return resolved

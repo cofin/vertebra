@@ -10,10 +10,39 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
 use super::input::{WsgiFileWrapper, WsgiInput};
-use crate::headers::iter_raw_headers;
+use crate::headers::{
+    decode_latin1, iter_raw_headers, percent_decode_bytes, strip_root_path, wire_latin1_str,
+};
 use crate::synthetic::SyntheticRequest;
 
 static WSGI_VERSION_TUPLE: pyo3::sync::PyOnceLock<Py<PyTuple>> = pyo3::sync::PyOnceLock::new();
+static SYS_MODULE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::PyOnceLock::new();
+
+/// Wrapper guaranteeing cached `Py<PyString>` is dropped with an attached Python thread state.
+struct GilSafePyString(Option<Py<PyString>>);
+
+impl GilSafePyString {
+    #[inline]
+    fn new(value: Py<PyString>) -> Self {
+        Self(Some(value))
+    }
+
+    #[inline]
+    fn clone_ref(&self, py: Python<'_>) -> Py<PyString> {
+        self.0
+            .as_ref()
+            .expect("GilSafePyString accessed after drop")
+            .clone_ref(py)
+    }
+}
+
+impl Drop for GilSafePyString {
+    fn drop(&mut self) {
+        if let Some(obj) = self.0.take() {
+            Python::attach(|_| drop(obj));
+        }
+    }
+}
 
 /// Fixed-layout PEP 3333 WSGI keys exposed by every `WsgiEnviron`.
 pub const STATIC_KEYS: &[&str] = &[
@@ -24,9 +53,12 @@ pub const STATIC_KEYS: &[&str] = &[
     "SERVER_NAME",
     "SERVER_PORT",
     "SERVER_PROTOCOL",
+    "REMOTE_ADDR",
+    "REMOTE_PORT",
     "wsgi.version",
     "wsgi.url_scheme",
     "wsgi.input",
+    "wsgi.input_terminated",
     "wsgi.errors",
     "wsgi.multithread",
     "wsgi.multiprocess",
@@ -44,9 +76,12 @@ pub fn intern_static_wsgi_key<'py>(py: Python<'py>, key: &str) -> Bound<'py, PyS
         "SERVER_NAME" => pyo3::intern!(py, "SERVER_NAME").clone(),
         "SERVER_PORT" => pyo3::intern!(py, "SERVER_PORT").clone(),
         "SERVER_PROTOCOL" => pyo3::intern!(py, "SERVER_PROTOCOL").clone(),
+        "REMOTE_ADDR" => pyo3::intern!(py, "REMOTE_ADDR").clone(),
+        "REMOTE_PORT" => pyo3::intern!(py, "REMOTE_PORT").clone(),
         "wsgi.version" => pyo3::intern!(py, "wsgi.version").clone(),
         "wsgi.url_scheme" => pyo3::intern!(py, "wsgi.url_scheme").clone(),
         "wsgi.input" => pyo3::intern!(py, "wsgi.input").clone(),
+        "wsgi.input_terminated" => pyo3::intern!(py, "wsgi.input_terminated").clone(),
         "wsgi.errors" => pyo3::intern!(py, "wsgi.errors").clone(),
         "wsgi.multithread" => pyo3::intern!(py, "wsgi.multithread").clone(),
         "wsgi.multiprocess" => pyo3::intern!(py, "wsgi.multiprocess").clone(),
@@ -66,15 +101,54 @@ pub fn intern_static_wsgi_key<'py>(py: Python<'py>, key: &str) -> Bound<'py, PyS
     }
 }
 
-/// Batch-shared PEP 3333 WSGI server metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Batch-shared PEP 3333 WSGI server metadata with lazily cached Python strings.
 pub struct WsgiServerConfig {
     pub root_path: String,
     pub server_name: String,
     pub server_port: u16,
     pub server_port_str: String,
     pub url_scheme: String,
+    server_name_py: pyo3::sync::PyOnceLock<GilSafePyString>,
+    server_port_py: pyo3::sync::PyOnceLock<GilSafePyString>,
 }
+
+impl std::fmt::Debug for WsgiServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsgiServerConfig")
+            .field("root_path", &self.root_path)
+            .field("server_name", &self.server_name)
+            .field("server_port", &self.server_port)
+            .field("server_port_str", &self.server_port_str)
+            .field("url_scheme", &self.url_scheme)
+            .finish()
+    }
+}
+
+impl Clone for WsgiServerConfig {
+    fn clone(&self) -> Self {
+        Self {
+            root_path: self.root_path.clone(),
+            server_name: self.server_name.clone(),
+            server_port: self.server_port,
+            server_port_str: self.server_port_str.clone(),
+            url_scheme: self.url_scheme.clone(),
+            server_name_py: pyo3::sync::PyOnceLock::new(),
+            server_port_py: pyo3::sync::PyOnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for WsgiServerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.root_path == other.root_path
+            && self.server_name == other.server_name
+            && self.server_port == other.server_port
+            && self.server_port_str == other.server_port_str
+            && self.url_scheme == other.url_scheme
+    }
+}
+
+impl Eq for WsgiServerConfig {}
 
 impl WsgiServerConfig {
     pub fn new(
@@ -93,7 +167,27 @@ impl WsgiServerConfig {
             server_port,
             server_port_str: server_port.to_string(),
             url_scheme: url_scheme.into(),
+            server_name_py: pyo3::sync::PyOnceLock::new(),
+            server_port_py: pyo3::sync::PyOnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn cached_server_name(&self, py: Python<'_>) -> Py<PyString> {
+        self.server_name_py
+            .get_or_init(py, || {
+                GilSafePyString::new(PyString::new(py, &self.server_name).unbind())
+            })
+            .clone_ref(py)
+    }
+
+    #[inline]
+    fn cached_server_port(&self, py: Python<'_>) -> Py<PyString> {
+        self.server_port_py
+            .get_or_init(py, || {
+                GilSafePyString::new(PyString::new(py, &self.server_port_str).unbind())
+            })
+            .clone_ref(py)
     }
 }
 
@@ -186,11 +280,15 @@ impl WsgiEnviron {
             let raw = self.batch.headers_raw(self.index);
             let mut map = HashMap::new();
             for (name, value) in iter_raw_headers(raw) {
-                let name_lower = String::from_utf8_lossy(name).to_ascii_lowercase();
-                let val_str = String::from_utf8_lossy(value).into_owned();
+                if name.contains(&b'_') {
+                    continue;
+                }
+                let name_lower = decode_latin1(name).to_ascii_lowercase();
+                let sep = if name_lower == "cookie" { "; " } else { ", " };
+                let val_str = decode_latin1(value).into_owned();
                 map.entry(name_lower)
                     .and_modify(|existing: &mut String| {
-                        existing.push_str(", ");
+                        existing.push_str(sep);
                         existing.push_str(&val_str);
                     })
                     .or_insert(val_str);
@@ -212,33 +310,40 @@ impl WsgiEnviron {
                 if self.config.root_path.is_empty() {
                     pyo3::intern!(py, "").clone().into_any().unbind()
                 } else {
-                    PyString::new(py, &self.config.root_path)
+                    wire_latin1_str(py, self.config.root_path.as_bytes())?
                         .into_any()
                         .unbind()
                 }
             }
             "PATH_INFO" => {
                 let raw_path = self.batch.path(self.index);
-                let path_info = if !self.config.root_path.is_empty()
-                    && raw_path.starts_with(&self.config.root_path)
-                {
-                    let stripped = &raw_path[self.config.root_path.len()..];
-                    if stripped.is_empty() { "/" } else { stripped }
-                } else {
-                    raw_path
-                };
-                PyString::new(py, path_info).into_any().unbind()
+                let stripped = strip_root_path(raw_path, &self.config.root_path);
+                let decoded = percent_decode_bytes(stripped.as_bytes());
+                wire_latin1_str(py, &decoded)?.into_any().unbind()
             }
             "QUERY_STRING" => match self.batch.query(self.index) {
-                Some(q) if !q.is_empty() => PyString::new(py, q).into_any().unbind(),
+                Some(q) if !q.is_empty() => wire_latin1_str(py, q.as_bytes())?.into_any().unbind(),
                 _ => pyo3::intern!(py, "").clone().into_any().unbind(),
             },
-            "SERVER_NAME" => PyString::new(py, &self.config.server_name)
-                .into_any()
-                .unbind(),
-            "SERVER_PORT" => PyString::new(py, &self.config.server_port_str)
-                .into_any()
-                .unbind(),
+            "SERVER_NAME" => self.config.cached_server_name(py).into_any(),
+            "SERVER_PORT" => self.config.cached_server_port(py).into_any(),
+            "REMOTE_ADDR" => match self.batch.peer_addr(self.index) {
+                Some(addr) => {
+                    let ip = addr.ip();
+                    if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                        pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind()
+                    } else {
+                        PyString::new(py, &ip.to_string()).into_any().unbind()
+                    }
+                }
+                None => pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
+            },
+            "REMOTE_PORT" => match self.batch.peer_addr(self.index) {
+                Some(addr) if addr.port() != 0 => PyString::new(py, &addr.port().to_string())
+                    .into_any()
+                    .unbind(),
+                _ => pyo3::intern!(py, "0").clone().into_any().unbind(),
+            },
             "SERVER_PROTOCOL" => {
                 let ver = self.batch.node(self.index).http_version();
                 if ver.starts_with("HTTP/") {
@@ -292,12 +397,16 @@ impl WsgiEnviron {
                 self.wsgi_input = Some(inp);
                 clone
             }
+            "wsgi.input_terminated" => true.into_pyobject(py)?.to_owned().into_any().unbind(),
             "wsgi.file_wrapper" => PyType::new::<WsgiFileWrapper>(py).into_any().unbind(),
             "wsgi.errors" => {
-                let stderr = py
-                    .import(pyo3::intern!(py, "sys"))?
-                    .getattr(pyo3::intern!(py, "stderr"))?;
-                stderr.into_any().unbind()
+                let sys_mod = SYS_MODULE.get_or_try_init(py, || {
+                    Ok::<Py<PyModule>, PyErr>(py.import(pyo3::intern!(py, "sys"))?.unbind())
+                })?;
+                sys_mod
+                    .bind(py)
+                    .getattr(pyo3::intern!(py, "stderr"))?
+                    .unbind()
             }
             "wsgi.multithread" => true.into_pyobject(py)?.to_owned().into_any().unbind(),
             "wsgi.multiprocess" => false.into_pyobject(py)?.to_owned().into_any().unbind(),
@@ -324,7 +433,7 @@ impl WsgiEnviron {
             "CONTENT_TYPE" => {
                 for (name, value) in iter_raw_headers(raw) {
                     if name.eq_ignore_ascii_case(b"content-type") {
-                        let val_str = String::from_utf8_lossy(value);
+                        let val_str = decode_latin1(value);
                         if let Some(ref mut existing) = combined {
                             existing.push_str(", ");
                             existing.push_str(&val_str);
@@ -337,7 +446,7 @@ impl WsgiEnviron {
             "CONTENT_LENGTH" => {
                 for (name, value) in iter_raw_headers(raw) {
                     if name.eq_ignore_ascii_case(b"content-length") {
-                        let val_str = String::from_utf8_lossy(value);
+                        let val_str = decode_latin1(value);
                         if let Some(ref mut existing) = combined {
                             existing.push_str(", ");
                             existing.push_str(&val_str);
@@ -349,11 +458,12 @@ impl WsgiEnviron {
             }
             _ if cgi_key.starts_with("HTTP_") => {
                 let rest = &cgi_key.as_bytes()[5..];
+                let sep = if rest == b"COOKIE" { "; " } else { ", " };
                 for (name, value) in iter_raw_headers(raw) {
                     if Self::matches_cgi_header(name, rest) {
-                        let val_str = String::from_utf8_lossy(value);
+                        let val_str = decode_latin1(value);
                         if let Some(ref mut existing) = combined {
-                            existing.push_str(", ");
+                            existing.push_str(sep);
                             existing.push_str(&val_str);
                         } else {
                             combined = Some(val_str.into_owned());
@@ -375,6 +485,7 @@ impl WsgiEnviron {
             }
             "CONTENT_LENGTH" => {
                 iter_raw_headers(raw).any(|(n, _)| n.eq_ignore_ascii_case(b"content-length"))
+                    || !self.batch.body(self.index).is_empty()
             }
             _ if cgi_key.starts_with("HTTP_") => {
                 let rest = &cgi_key.as_bytes()[5..];
@@ -387,17 +498,21 @@ impl WsgiEnviron {
     fn build_header_key(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
         if let Some(ref cache) = self.header_cache {
             let obj: Py<PyAny> = match key {
-                "CONTENT_TYPE" => {
-                    let v = cache.get("content-type").map(String::as_str).unwrap_or("");
-                    PyString::new(py, v).into_any().unbind()
-                }
-                "CONTENT_LENGTH" => {
-                    let v = cache
-                        .get("content-length")
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    PyString::new(py, v).into_any().unbind()
-                }
+                "CONTENT_TYPE" => match cache.get("content-type") {
+                    Some(val) => PyString::new(py, val).into_any().unbind(),
+                    None => return Ok(None),
+                },
+                "CONTENT_LENGTH" => match cache.get("content-length") {
+                    Some(val) => PyString::new(py, val).into_any().unbind(),
+                    None => {
+                        let body_len = self.batch.body(self.index).len();
+                        if body_len > 0 {
+                            PyString::new(py, &body_len.to_string()).into_any().unbind()
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                },
                 _ if key.starts_with("HTTP_") => {
                     let header_name = key[5..].to_ascii_lowercase().replace('_', "-");
                     match cache.get(&header_name) {
@@ -410,10 +525,23 @@ impl WsgiEnviron {
             return Ok(Some(obj));
         }
         match key {
-            "CONTENT_TYPE" | "CONTENT_LENGTH" => {
-                let val = self.scan_header_in_place(key).unwrap_or_default();
-                Ok(Some(PyString::new(py, &val).into_any().unbind()))
-            }
+            "CONTENT_TYPE" => match self.scan_header_in_place(key) {
+                Some(val) => Ok(Some(PyString::new(py, &val).into_any().unbind())),
+                None => Ok(None),
+            },
+            "CONTENT_LENGTH" => match self.scan_header_in_place(key) {
+                Some(val) => Ok(Some(PyString::new(py, &val).into_any().unbind())),
+                None => {
+                    let body_len = self.batch.body(self.index).len();
+                    if body_len > 0 {
+                        Ok(Some(
+                            PyString::new(py, &body_len.to_string()).into_any().unbind(),
+                        ))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
             _ if key.starts_with("HTTP_") => match self.scan_header_in_place(key) {
                 Some(val) => Ok(Some(PyString::new(py, &val).into_any().unbind())),
                 None => Ok(None),
@@ -425,9 +553,10 @@ impl WsgiEnviron {
     fn collect_keys(&mut self) -> Vec<String> {
         let _ = self.ensure_headers();
         let headers = self.header_cache.as_ref().unwrap();
+        let has_body = !self.batch.body(self.index).is_empty();
         let extras_len = self.extras.as_ref().map_or(0, HashMap::len);
         let mut keys: Vec<String> =
-            Vec::with_capacity(STATIC_KEYS.len() + extras_len + headers.len());
+            Vec::with_capacity(STATIC_KEYS.len() + extras_len + headers.len() + 1);
         for k in STATIC_KEYS {
             if !self.is_deleted(k) {
                 keys.push((*k).to_string());
@@ -436,7 +565,9 @@ impl WsgiEnviron {
         if headers.contains_key("content-type") && !self.is_deleted("CONTENT_TYPE") {
             keys.push("CONTENT_TYPE".to_string());
         }
-        if headers.contains_key("content-length") && !self.is_deleted("CONTENT_LENGTH") {
+        if (headers.contains_key("content-length") || has_body)
+            && !self.is_deleted("CONTENT_LENGTH")
+        {
             keys.push("CONTENT_LENGTH".to_string());
         }
         for name in headers.keys() {
@@ -449,14 +580,23 @@ impl WsgiEnviron {
             }
         }
         if let Some(ref extras) = self.extras {
-            for k in extras.keys() {
-                if !self.is_deleted(k)
-                    && !STATIC_KEYS.contains(&k.as_str())
-                    && !k.starts_with("HTTP_")
-                    && k != "CONTENT_TYPE"
-                    && k != "CONTENT_LENGTH"
-                {
-                    keys.push(k.clone());
+            let base_len = keys.len();
+            if extras.len() <= 8 {
+                for k in extras.keys() {
+                    if !self.is_deleted(k) && !keys[..base_len].iter().any(|existing| existing == k)
+                    {
+                        keys.push(k.clone());
+                    }
+                }
+            } else {
+                let mut seen: HashSet<String> = HashSet::with_capacity(base_len);
+                for existing in &keys[..base_len] {
+                    seen.insert(existing.clone());
+                }
+                for k in extras.keys() {
+                    if !self.is_deleted(k) && !seen.contains(k) {
+                        keys.push(k.clone());
+                    }
                 }
             }
         }
@@ -583,7 +723,8 @@ impl WsgiEnviron {
                     return cache.contains_key("content-type");
                 }
                 if key == "CONTENT_LENGTH" {
-                    return cache.contains_key("content-length");
+                    return cache.contains_key("content-length")
+                        || !self.batch.body(self.index).is_empty();
                 }
                 let header_name = key[5..].to_ascii_lowercase().replace('_', "-");
                 return cache.contains_key(&header_name);
@@ -619,7 +760,10 @@ impl WsgiEnviron {
     ) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, key) {
             Ok(v) => Ok(v),
-            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
+                Ok(default.unwrap_or_else(|| py.None()))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -632,16 +776,17 @@ impl WsgiEnviron {
     ) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, key) {
             Ok(v) => {
-                let _ = self.__delitem__(key);
+                self.__delitem__(key)?;
                 Ok(v)
             }
-            Err(e) => {
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
                 if let Some(def) = default {
                     Ok(def)
                 } else {
-                    Err(e)
+                    Err(err)
                 }
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -654,12 +799,13 @@ impl WsgiEnviron {
     ) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, &key) {
             Ok(v) => Ok(v),
-            Err(_) => {
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
                 let val = default.unwrap_or_else(|| py.None());
                 let clone = val.clone_ref(py);
                 self.__setitem__(key, val);
                 Ok(clone)
             }
+            Err(err) => Err(err),
         }
     }
 

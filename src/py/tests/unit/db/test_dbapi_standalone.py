@@ -1213,9 +1213,29 @@ class _RecordingPostgresSyncDriver:
     dialect = "postgres"
     in_transaction = False
 
-    def __init__(self, *, pinned: bool = False) -> None:
+    def __init__(self, *, pinned: bool = False, pin_on_begin: bool = True) -> None:
         self.pinned = pinned
+        self.pin_on_begin = pin_on_begin
+        self.begin_calls = 0
+        self.commit_calls = 0
+        self.rollback_calls = 0
         self.recorded_flags: list[bool] = []
+
+    def begin(self) -> None:
+        self.begin_calls += 1
+        if self.pin_on_begin:
+            self.pinned = True
+            self.in_transaction = True
+
+    def commit(self) -> None:
+        self.commit_calls += 1
+        self.pinned = False
+        self.in_transaction = False
+
+    def rollback(self) -> None:
+        self.rollback_calls += 1
+        self.pinned = False
+        self.in_transaction = False
 
     def cursor(self, *, lazy_begin: bool = False) -> dict[str, bool]:
         self.recorded_flags.append(lazy_begin)
@@ -1308,36 +1328,80 @@ def test_sync_dbapi_cursor_lazy_begin_by_engine(dialect_name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pinned", "expected_flags"),
+    ("pinned", "expected_flags", "expected_begins"),
     [
-        (False, [True, False]),
-        (True, [True]),
+        (False, [True, True], 1),
+        (True, [True], 0),
     ],
-    ids=["unpinned", "pinned"],
+    ids=["unpinned_begins_transaction", "already_pinned"],
 )
-def test_sync_dbapi_postgres_cursor_decides_per_call(pinned: bool, expected_flags: list[bool]) -> None:
-    """Verify PostgreSQL uses _session_routed_cursor to decide lazy_begin per call when autocommit is off."""
+def test_sync_dbapi_postgres_cursor_decides_per_call(
+    pinned: bool,
+    expected_flags: list[bool],
+    expected_begins: int,
+) -> None:
+    """Verify PostgreSQL pins a session via begin() instead of downgrading to autocommit when autocommit is off."""
     driver = _RecordingPostgresSyncDriver(pinned=pinned)
     conn = SyncDBAPIConnection(driver=driver, share_pool=False)
     try:
         assert conn.cursor == conn._session_routed_cursor
-        conn.cursor()
+        result = conn.cursor()
+        assert result == {"lazy_begin": True}
         assert driver.recorded_flags == expected_flags
+        assert driver.begin_calls == expected_begins
     finally:
         conn.close()
 
 
 def test_sync_dbapi_postgres_cursor_follows_pinning_changes() -> None:
-    """Verify PostgreSQL cursor routing adapts dynamically across unpinned and pinned session transitions."""
+    """Verify PostgreSQL re-pins a fresh transaction after commit or rollback while autocommit stays off."""
     driver = _RecordingPostgresSyncDriver(pinned=False)
     conn = SyncDBAPIConnection(driver=driver, share_pool=False)
     try:
         first = conn.cursor()
-        driver.pinned = True
         second = conn.cursor()
-        driver.pinned = False
+        conn.commit()
         third = conn.cursor()
-        assert [first["lazy_begin"], second["lazy_begin"], third["lazy_begin"]] == [False, True, False]
+        assert [first["lazy_begin"], second["lazy_begin"], third["lazy_begin"]] == [True, True, True]
+        assert driver.begin_calls == 2
+        assert driver.commit_calls == 1
+    finally:
+        conn.close()
+
+
+def test_sync_dbapi_postgres_cursor_fails_loud_when_driver_cannot_pin() -> None:
+    """Verify PostgreSQL raises InterfaceError and rolls back instead of falling back to autocommit."""
+    driver = _RecordingPostgresSyncDriver(pinned=False, pin_on_begin=False)
+    conn = SyncDBAPIConnection(driver=driver, share_pool=False)
+    try:
+        with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
+            conn.cursor()
+        assert driver.begin_calls == 1
+        assert driver.rollback_calls == 1
+        assert False not in driver.recorded_flags
+    finally:
+        conn.close()
+
+
+def test_sync_dbapi_postgres_cursor_fails_loud_without_begin_method() -> None:
+    """Verify PostgreSQL driver lacking begin() raises InterfaceError when unpinned with autocommit off."""
+
+    class _NoBeginDriver:
+        dialect = "postgres"
+        in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> dict[str, bool]:
+            if lazy_begin:
+                raise InterfaceError("lazy_begin requires a pinned session")
+            return {"lazy_begin": False}
+
+        def close(self) -> None:
+            return None
+
+    conn = SyncDBAPIConnection(driver=_NoBeginDriver(), share_pool=False)
+    try:
+        with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
+            conn.cursor()
     finally:
         conn.close()
 
@@ -1517,38 +1581,41 @@ async def test_async_dbapi_cursor_lazy_begin_by_engine(dialect_name: str) -> Non
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("pinned", "expected_flags"),
-    [
-        (False, [True, False]),
-        (True, [True]),
-    ],
-    ids=["unpinned", "pinned"],
-)
-async def test_async_dbapi_postgres_cursor_decides_per_call(pinned: bool, expected_flags: list[bool]) -> None:
-    """Verify async PostgreSQL uses _session_routed_cursor to decide lazy_begin per call when autocommit is off."""
-    driver = _RecordingPostgresAsyncDriver(pinned=pinned)
-    conn = AsyncDBAPIConnection(driver=driver, share_pool=False)
+async def test_async_dbapi_postgres_cursor_decides_per_call() -> None:
+    """Verify async PostgreSQL raises InterfaceError when unpinned instead of downgrading to autocommit."""
+    unpinned_driver = _RecordingPostgresAsyncDriver(pinned=False)
+    unpinned_conn = AsyncDBAPIConnection(driver=unpinned_driver, share_pool=False)
     try:
-        assert conn.cursor == conn._session_routed_cursor
-        conn.cursor()
-        assert driver.recorded_flags == expected_flags
+        assert unpinned_conn.cursor == unpinned_conn._session_routed_cursor
+        with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
+            unpinned_conn.cursor()
+        assert unpinned_driver.recorded_flags == [True]
     finally:
-        await conn.close()
+        await unpinned_conn.close()
+
+    pinned_driver = _RecordingPostgresAsyncDriver(pinned=True)
+    pinned_conn = AsyncDBAPIConnection(driver=pinned_driver, share_pool=False)
+    try:
+        assert pinned_conn.cursor() == {"lazy_begin": True}
+        assert pinned_driver.recorded_flags == [True]
+    finally:
+        await pinned_conn.close()
 
 
 @pytest.mark.anyio
 async def test_async_dbapi_postgres_cursor_follows_pinning_changes() -> None:
-    """Verify async PostgreSQL cursor routing adapts dynamically across unpinned and pinned session transitions."""
+    """Verify async PostgreSQL cursor routing requires a pinned session when autocommit is off."""
     driver = _RecordingPostgresAsyncDriver(pinned=False)
     conn = AsyncDBAPIConnection(driver=driver, share_pool=False)
     try:
-        first = conn.cursor()
+        with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
+            conn.cursor()
         driver.pinned = True
         second = conn.cursor()
+        assert second == {"lazy_begin": True}
         driver.pinned = False
-        third = conn.cursor()
-        assert [first["lazy_begin"], second["lazy_begin"], third["lazy_begin"]] == [False, True, False]
+        with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
+            conn.cursor()
     finally:
         await conn.close()
 

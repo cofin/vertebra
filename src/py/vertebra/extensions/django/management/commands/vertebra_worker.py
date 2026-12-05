@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import traceback
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,15 @@ def _queue_to_lane(queue_name: str) -> TaskLane:
     if queue_name == "agent":
         return "agent"
     return "io"
+
+
+def _close_old_db_connections() -> None:
+    """Close expired or unusable Django database connections around task execution."""
+    django_db = import_optional("django.db")
+    close_fn = getattr(django_db, "close_old_connections", None) if django_db is not None else None
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
 
 
 class Command(_BaseCommand):
@@ -142,11 +152,21 @@ class Command(_BaseCommand):
         )
 
         worker_id = f"worker-{backend.alias}"
+        deferred: list[Any] = []
 
-        async def _drain_step() -> int:
+        async def _requeue_deferred() -> None:
+            while deferred:
+                skipped = deferred.pop(0)
+                await backend.queue_service.backend.nack(
+                    skipped,
+                    error="Queue filter mismatch",
+                    delay_seconds=0.0,
+                )
+
+        async def _drain_step() -> str:
             envelopes = await backend.queue_service.backend.dequeue(target_lanes, batch_size=1)
             if not envelopes:
-                return 0
+                return "empty"
             env = envelopes[0]
             if explicit_queues:
                 queue_lookup = getattr(backend, "get_task_queue_name", None)
@@ -156,42 +176,55 @@ class Command(_BaseCommand):
                     and recorded_queue not in allowed_queues
                     and env.lane not in allowed_queues
                 ):
-                    await backend.queue_service.backend.nack(env, error="Queue filter mismatch", delay_seconds=0.0)
-                    return 0
+                    deferred.append(env)
+                    return "skipped"
+            _close_old_db_connections()
             backend.update_task_running(env.task_id, worker_id=worker_id)
-            if env.task_name not in backend.queue_service.registered_tasks:
+            try:
+                if env.task_name not in backend.queue_service.registered_tasks:
+                    try:
+                        mod_loader = ensure_module("django.utils.module_loading", package="django")
+                        obj = mod_loader.import_string(env.task_name)
+                        func = getattr(obj, "func", obj)
+                        backend.queue_service.register(TaskDef(name=env.task_name, fn=func, lane=env.lane))
+                    except Exception as exc:
+                        tb = traceback.format_exc()
+                        await backend.queue_service.backend.nack(env, error=exc, send_to_dlq=True)
+                        backend.update_task_failed(env.task_id, error=exc, traceback_str=tb, worker_id=worker_id)
+                        return "processed"
+
                 try:
-                    mod_loader = ensure_module("django.utils.module_loading", package="django")
-                    obj = mod_loader.import_string(env.task_name)
-                    func = getattr(obj, "func", obj)
-                    backend.queue_service.register(TaskDef(name=env.task_name, fn=func, lane=env.lane))
+                    result = await backend.queue_service.process_envelope(
+                        env,
+                        di_registry=di_registry,
+                        app_di_context=app_di_context,
+                    )
+                    backend.update_task_success(env.task_id, result=result, worker_id=worker_id)
                 except Exception as exc:
                     tb = traceback.format_exc()
-                    await backend.queue_service.backend.nack(env, error=exc, send_to_dlq=True)
                     backend.update_task_failed(env.task_id, error=exc, traceback_str=tb, worker_id=worker_id)
-                    return 1
-
-            try:
-                result = await backend.queue_service.process_envelope(
-                    env,
-                    di_registry=di_registry,
-                    app_di_context=app_di_context,
-                )
-                backend.update_task_success(env.task_id, result=result, worker_id=worker_id)
-            except Exception as exc:
-                tb = traceback.format_exc()
-                backend.update_task_failed(env.task_id, error=exc, traceback_str=tb, worker_id=worker_id)
-            return 1
+                return "processed"
+            finally:
+                _close_old_db_connections()
 
         if once:
-            await _drain_step()
+            try:
+                while True:
+                    outcome = await _drain_step()
+                    if outcome != "skipped":
+                        break
+            finally:
+                await _requeue_deferred()
             return
 
         if burst:
-            while True:
-                processed = await _drain_step()
-                if processed == 0:
-                    break
+            try:
+                while True:
+                    outcome = await _drain_step()
+                    if outcome == "empty":
+                        break
+            finally:
+                await _requeue_deferred()
             return
 
         await runner.run()

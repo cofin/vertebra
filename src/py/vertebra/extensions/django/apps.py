@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.extensions.django.checks import register_django_checks
 from vertebra.extensions.django.config import VertebraConfig
 from vertebra.extensions.django.plugin import VertebraPlugin
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -51,7 +52,8 @@ class VertebraAppConfig(_AppConfigBase):
         super().__init__(resolved_name, resolved_module)
 
     def ready(self) -> None:
-        """Initialize ``VertebraPlugin`` from ``django.conf.settings`` when Django starts."""
+        """Register Django system checks and initialize ``VertebraPlugin`` when Django starts."""
+        register_django_checks()
         django_conf = import_optional("django.conf")
         if django_conf is None:
             return

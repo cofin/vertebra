@@ -54,13 +54,16 @@ from vertebra.agent import (
     SessionNotFoundError,
     SQLSpecSessionStore,
     Tool,
+    ToolArgumentError,
     TurnBudget,
     TurnRequest,
     Workflow,
+    WorkflowCheckpoint,
     WorkflowContext,
     WorkflowEngine,
     WorkflowLiveState,
     WorkflowStep,
+    agent_turn_channel,
     build_tools,
 )
 from vertebra.agent.agents import ProviderReplay
@@ -2181,8 +2184,10 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
     other = AgentContext(CallerIdentity(user_id="bob"))
     assert (await tool.invoke({"sql": "SELECT 1"}))["limit"] == 10
     params = {"ids": [1]}
-    with pytest.raises(PermissionDeniedError) as exc:
+    with pytest.raises(ToolArgumentError):
         await tool.invoke({"sql": "UPDATE t", "params": params, "context": other}, context=owner)
+    with pytest.raises(PermissionDeniedError) as exc:
+        await tool.invoke({"sql": "UPDATE t", "params": params}, context=owner)
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
     ticket = gate.get_ticket(token)
     assert ticket is not None
@@ -2196,22 +2201,22 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
 
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
-            {"sql": "UPDATE t", "params": params, "confirmation_token": token, "context": owner},
+            {"sql": "UPDATE t", "params": params, "confirmation_token": token},
             context=owner,
         )
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
-            {"sql": "UPDATE other", "params": {"ids": [1]}, "confirmation_token": token, "context": owner},
+            {"sql": "UPDATE other", "params": {"ids": [1]}, "confirmation_token": token},
             context=owner,
         )
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
-            {"sql": "UPDATE t", "params": {"ids": [1]}, "confirmation_token": token, "context": owner},
+            {"sql": "UPDATE t", "params": {"ids": [1]}, "confirmation_token": token},
             context=other,
         )
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
-            {"sql": "UPDATE t", "params": {"ids": [1]}, "confirmation_token": token, "context": owner},
+            {"sql": "UPDATE t", "params": {"ids": [1]}, "confirmation_token": token},
             context=None,
         )
     assert len(provider.calls) == 1
@@ -2838,8 +2843,7 @@ async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> Non
 
     assert completed == 6
     assert max_active == 1
-    assert store._locks._locks == {}
-    assert store._locks._refcounts == {}
+    assert store._locks._entries == {}
 
 
 @pytest.mark.anyio
@@ -2886,3 +2890,101 @@ async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(mon
         assert frames[-1]["event"] == "done"
     finally:
         _sse_capture(False)
+
+
+@pytest.mark.parametrize(
+    ("turn_id", "owner", "expected"),
+    [
+        ("t1", None, "agent:turn:anonymous:t1"),
+        ("t1", "   ", "agent:turn:anonymous:t1"),
+        ("t:1/a", "tenant:a/b", "agent:turn:tenant%3Aa%2Fb:t%3A1%2Fa"),
+    ],
+)
+def test_agent_turn_channel_owner_scoping_and_percent_encoding(turn_id: str, owner: str | None, expected: str) -> None:
+    """agent_turn_channel isolates turns by percent-encoded owner key with anonymous fallback."""
+    assert agent_turn_channel(turn_id, owner=owner) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("allow", [False, True])
+async def test_chat_controller_dynamic_context_opt_in(allow: bool) -> None:
+    """Client-supplied dynamic_context is stripped unless allow_client_dynamic_context=True."""
+    controller = AgentChatController(
+        AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="ok")]])),
+        allow_client_dynamic_context=allow,
+    )
+    req = ChatRequest(message="hi", dynamic_context={"role": "override"})
+    turn_req = await controller._load_turn(req, "alice", "s1")
+    if allow:
+        assert turn_req.dynamic_context == {"role": "override"}
+    else:
+        assert turn_req.dynamic_context is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("endpoint", ["/agent/chat", "/agent/turns", "/agent/turns/async"])
+async def test_chat_controller_rejects_caller_turn_id_with_400(endpoint: str) -> None:
+    """Unknown fields including caller-supplied turn_id return HTTP 400 on chat and turn endpoints."""
+    controller = AgentChatController(
+        AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="ok")]]))
+    )
+    status, _, _ = await controller.handle_request(
+        "POST",
+        endpoint,
+        {},
+        b'{"message": "hi", "turn_id": "caller-chosen"}',
+    )
+    assert status == 400
+
+
+@pytest.mark.anyio
+async def test_transfer_to_agent_blocked_from_non_coordinator() -> None:
+    """Only the AgentGroup coordinator/default agent may perform transfer_to_agent handoffs."""
+    coordinator = Agent(name="Coordinator")
+    specialist = Agent(name="Specialist")
+    other = Agent(name="Other")
+    group = AgentGroup("Team", [coordinator, specialist, other], default_agent="Coordinator")
+    step1 = [
+        ModelDelta(
+            event_type="tool_call",
+            tool_name="transfer_to_agent",
+            call_id="c1",
+            arguments={"target_agent": "Other"},
+        )
+    ]
+    step2 = [ModelDelta(event_type="delta", text="Stayed in Specialist")]
+    runtime = AgentRuntime(model_provider=DummyMockModel([step1, step2]), agent=group)
+    resp = await runtime.run_turn(TurnRequest(message="try transfer", agent_name="Specialist"))
+    assert resp.agent_name == "Specialist"
+
+
+def test_session_store_keys_percent_encode_owner_and_session() -> None:
+    """CacheSessionStore and ObjectStoreSessionStore percent-encode delimiters in keys and paths."""
+    cache_store = CacheSessionStore(object())
+    assert cache_store._format_key("a:b", "c:d") == "vertebra:agent:session:a%3Ab:c%3Ad"
+    obj_store = ObjectStoreSessionStore(object())
+    assert obj_store._format_path("a/b", "../escape") == "agent-sessions/a%2Fb/..%2Fescape.json"
+
+
+def test_workflow_engine_store_ttl_default_and_explicit() -> None:
+    """WorkflowEngine computes default store_ttl_seconds from run_timeout_seconds and watchdog_interval."""
+    default_engine = WorkflowEngine()
+    assert default_engine.store_ttl_seconds == 86_400
+    long_engine = WorkflowEngine(run_timeout_seconds=90_000.5, watchdog_interval=1000.2)
+    assert long_engine.store_ttl_seconds == 90_001 + 4_001
+    explicit_engine = WorkflowEngine(store_ttl_seconds=120)
+    assert explicit_engine.store_ttl_seconds == 120
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
+async def test_workflow_engine_resume_skips_terminal_checkpoints(terminal_status: str) -> None:
+    """Resuming a terminal WorkflowCheckpoint returns immediately without executing pending steps."""
+    ran: list[str] = []
+    wf = Workflow("demo")
+    wf.add_step("step1", lambda ctx: ran.append("step1"))
+    checkpoint = WorkflowCheckpoint(run_id="r1", workflow_name="demo", status=terminal_status)
+    engine = WorkflowEngine()
+    ctx = await engine.resume_run(wf, checkpoint)
+    assert ran == []
+    assert ctx.run_id == "r1"

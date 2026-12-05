@@ -1,13 +1,21 @@
 """Verify the server lifespan hands every mounted LiveState ticket mount to the ingress."""
 
+import contextlib
 import time
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from django.apps import apps as django_apps
+from django.conf import settings as django_settings
+from django.core.handlers.wsgi import WSGIHandler
 
 from vertebra import Vertebra
-from vertebra.cli.plugin_registry import enter_app_server_lifespan
+from vertebra.cli.plugin_registry import (
+    _extract_offload_config_json,
+    ensure_vertebra_integration,
+    enter_app_server_lifespan,
+)
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
@@ -118,6 +126,83 @@ def test_nested_app_mount_prefix_is_joined(monkeypatch: pytest.MonkeyPatch) -> N
     with enter_app_server_lifespan(app) as offload:
         assert offload is not None
         assert [entry["path_prefix"] for entry in decode_json(offload)["realtime_mounts"]] == ["/api/live"]
+
+
+def test_ensure_vertebra_integration_excludes_quart_from_flask() -> None:
+    """Quart ASGI apps with url_map and view_functions are never treated as Flask apps."""
+
+    class Quart:
+        __module__ = "quart.app"
+
+        def __init__(self) -> None:
+            self.url_map: dict[str, Any] = {}
+            self.view_functions: dict[str, Any] = {}
+            self.extensions: dict[str, Any] = {}
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive, send)
+
+    quart_app = Quart()
+    ensure_vertebra_integration(quart_app, native=True)
+    assert "vertebra" not in quart_app.extensions
+
+
+def test_ensure_vertebra_integration_excludes_async_duck_typed_flask() -> None:
+    """An async ASGI app duck-typing url_map and view_functions is excluded from Flask integration."""
+
+    class _AsyncFlaskLike:
+        def __init__(self) -> None:
+            self.url_map: dict[str, Any] = {}
+            self.view_functions: dict[str, Any] = {}
+            self.extensions: dict[str, Any] = {}
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive, send)
+
+    app = _AsyncFlaskLike()
+    ensure_vertebra_integration(app, native=True)
+    assert "vertebra" not in app.extensions
+
+
+def test_django_handler_integration_exports_offload_config(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Django WSGIHandler/ASGIHandler wires VertebraPlugin and exports OffloadPlan JSON."""
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
+    if not django_settings.configured:
+        django_settings.configure(
+            MIDDLEWARE=["django.middleware.gzip.GZipMiddleware"],
+            CORS_ALLOWED_ORIGINS=["https://django.example.test"],
+            STATIC_URL="/static/",
+            STATIC_ROOT=str(static_dir),
+        )
+    else:
+        monkeypatch.setattr(
+            django_settings,
+            "MIDDLEWARE",
+            ["django.middleware.gzip.GZipMiddleware"],
+            raising=False,
+        )
+        monkeypatch.setattr(django_settings, "CORS_ALLOWED_ORIGINS", ["https://django.example.test"], raising=False)
+        monkeypatch.setattr(django_settings, "STATIC_URL", "/static/", raising=False)
+        monkeypatch.setattr(django_settings, "STATIC_ROOT", str(static_dir), raising=False)
+        monkeypatch.delattr(django_settings, "_vertebra_plugin", raising=False)
+        monkeypatch.delattr(django_settings, "_vertebra_offload_config_json", raising=False)
+        if django_apps.ready:
+            with contextlib.suppress(LookupError):
+                monkeypatch.setattr(django_apps.get_app_config("vertebra_django"), "plugin", None, raising=False)
+
+    handler = WSGIHandler()
+    with enter_app_server_lifespan(handler) as offload:
+        assert offload is not None
+        parsed = decode_json(offload)
+        assert parsed["compression"]["backend"] == "gzip"
+        assert parsed["cors"]["allow_origins"] == ["https://django.example.test"]
+        assert parsed["static_mounts"][0]["path_prefix"] == "/static"
+        assert _extract_offload_config_json(handler) == offload
 
 
 def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,8 +1,9 @@
-"""Core DI v3 exceptions, markers, Provider descriptors, and callable inspection."""
+"""Core DI v3 exceptions, markers, Provider descriptors, target metadata, and callable inspection."""
 
 from __future__ import annotations
 
 import contextlib
+import enum
 import functools
 import inspect
 import types
@@ -17,7 +18,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get_origin, overload
+from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get_origin
 
 import msgspec
 
@@ -28,18 +29,28 @@ __all__ = (
     "DEFAULT_SCOPES",
     "CaptiveDependencyError",
     "CircularDependencyError",
-    "DIDivergenceError",
-    "DIError",
+    "DIContextClosedError",
+    "DIException",
+    "DIGraphError",
     "DIRegistrationError",
+    "DIResolutionError",
     "DIScopeError",
     "Dependency",
     "DependencyBinding",
     "DependencyKey",
     "DependencyKind",
+    "DivergenceError",
+    "DivergenceWarning",
+    "InjectionParameter",
+    "InjectionTarget",
     "MissingProviderError",
+    "MissingSeedError",
     "NamedDependency",
     "Provider",
+    "ProviderKind",
+    "RequestParameter",
     "Scope",
+    "ScopeMismatchError",
     "TypeDependency",
     "extract_dependency_marker",
     "format_dependency_key",
@@ -49,7 +60,6 @@ __all__ = (
 )
 
 type DependencyKey = str | type[Any]
-type DependencyKind = Literal["named", "type"]
 type Scope = Literal["app", "request", "handler"]
 
 DEFAULT_SCOPES: Final[tuple[str, ...]] = ("app", "request", "handler")
@@ -94,15 +104,31 @@ _GENERATOR_ORIGINS: Final[frozenset[Any]] = frozenset(
 )
 
 
-class DIError(VertebraError):
+class ProviderKind(enum.StrEnum):
+    """Kind of registry key used to resolve a dependency or provider."""
+
+    NAMED = "named"
+    """Resolved by explicit string key or Python parameter name."""
+    TYPE = "type"
+    """Resolved by concrete Python type identity."""
+
+
+type DependencyKind = ProviderKind | Literal["named", "type"]
+
+
+class DIException(VertebraError):
     """Base exception for dependency injection registration, graph, and runtime errors."""
 
 
-class DIRegistrationError(DIError):
+class DIGraphError(DIException):
+    """Base exception for dependency registration and static graph validation errors."""
+
+
+class DIRegistrationError(DIGraphError):
     """Raised when a provider or dependency marker declaration is invalid."""
 
 
-class CircularDependencyError(DIError):
+class CircularDependencyError(DIGraphError):
     """Raised when a dependency graph contains a cycle."""
 
     cycle: tuple[DependencyKey, ...]
@@ -116,7 +142,7 @@ class CircularDependencyError(DIError):
         super().__init__(message)
 
 
-class MissingProviderError(DIError):
+class MissingProviderError(DIGraphError):
     """Raised when a required dependency key has no registered provider."""
 
     key: DependencyKey
@@ -140,7 +166,7 @@ class MissingProviderError(DIError):
         super().__init__(message)
 
 
-class CaptiveDependencyError(DIError):
+class CaptiveDependencyError(DIGraphError):
     """Raised when a longer-lived scope depends on a shorter-lived scope."""
 
     provider_key: DependencyKey
@@ -170,25 +196,25 @@ class CaptiveDependencyError(DIError):
         super().__init__(message)
 
 
-class DIScopeError(DIError):
-    """Raised when a dependency is resolved in an invalid, unentered, or closed scope."""
-
-
-class DIDivergenceError(DIError):
+class DivergenceError(DIGraphError):
     """Raised when registries sharing an outer scope disagree on a provider graph."""
 
     provider_key: DependencyKey
     scope: str
+    divergences: tuple[Any, ...]
 
     def __init__(
         self,
         provider_key: DependencyKey,
         scope: str,
         message: str | None = None,
+        *,
+        divergences: Sequence[Any] = (),
     ) -> None:
         """Initialize the divergence error with the conflicting provider key and shared scope."""
         self.provider_key = provider_key
         self.scope = scope
+        self.divergences = tuple(divergences)
         if message is None:
             message = (
                 f"Registry divergence for shared scope {scope!r} on provider {format_dependency_key(provider_key)}"
@@ -196,18 +222,68 @@ class DIDivergenceError(DIError):
         super().__init__(message)
 
 
+class DivergenceWarning(UserWarning):
+    """Warning emitted when registries sharing an outer scope diverge under warn mode."""
+
+
+class DIResolutionError(DIException):
+    """Base exception for runtime dependency resolution errors."""
+
+
+class ScopeMismatchError(DIResolutionError):
+    """Raised when a scope name, hierarchy transition, or provider scope does not match."""
+
+
+class MissingSeedError(DIResolutionError):
+    """Raised when one or more declared scope seeds have not been supplied."""
+
+    keys: tuple[DependencyKey, ...]
+    scope: str
+
+    def __init__(
+        self,
+        keys: DependencyKey | Sequence[DependencyKey],
+        scope: str = "",
+        message: str | None = None,
+    ) -> None:
+        """Initialize the missing seed error with missing key metadata and owning scope."""
+        if isinstance(keys, (str, type)):
+            resolved_keys: tuple[DependencyKey, ...] = (keys,)
+        else:
+            resolved_keys = tuple(keys)
+        self.keys = resolved_keys
+        self.scope = scope
+        if message is None:
+            labels = ", ".join(format_dependency_key(item) for item in resolved_keys)
+            if scope:
+                message = f"Missing required seed(s) {labels} for scope {scope!r}"
+            else:
+                message = f"Missing required seed(s) {labels}"
+        super().__init__(message)
+
+
+class DIScopeError(DIResolutionError):
+    """Raised when a dependency cannot be resolved in the active execution mode or scope."""
+
+
+class DIContextClosedError(DIResolutionError):
+    """Raised when an operation is attempted on a closed ``DIContext``."""
+
+
 class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     """Explicit dependency injection marker attached via ``typing.Annotated``."""
 
     key: DependencyKey | None = None
+    """Optional explicit registry key (string name or Python type)."""
     kind: DependencyKind | None = None
-    skip_validation: bool = False
+    """Resolution kind; defaults to ``ProviderKind.TYPE`` for type keys and ``ProviderKind.NAMED`` otherwise."""
 
     def __post_init__(self) -> None:
-        """Validate key/kind consistency and normalize kind when key is explicitly supplied."""
+        """Validate key/kind consistency and normalize ``kind`` to a ``ProviderKind``."""
         inferred_kind = self._validate_key_and_kind(self.key, self.kind, subject="Dependency")
-        if self.kind is None and inferred_kind is not None:
-            msgspec.structs.force_setattr(self, "kind", inferred_kind)
+        resolved_kind = inferred_kind if inferred_kind is not None else ProviderKind.NAMED
+        if self.kind is not resolved_kind:
+            msgspec.structs.force_setattr(self, "kind", resolved_kind)
 
     @staticmethod
     def _validate_key_and_kind(
@@ -215,15 +291,17 @@ class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         kind: Any,
         *,
         subject: str,
-    ) -> DependencyKind | None:
-        """Validate dependency key and kind compatibility and return inferred kind when key is set."""
-        normalized_kind: DependencyKind | None
+    ) -> ProviderKind | None:
+        """Validate dependency key and kind compatibility and return normalized ``ProviderKind`` when known."""
+        normalized_kind: ProviderKind | None
         if kind is None:
             normalized_kind = None
+        elif isinstance(kind, ProviderKind):
+            normalized_kind = kind
         elif kind == "named":
-            normalized_kind = "named"
+            normalized_kind = ProviderKind.NAMED
         elif kind == "type":
-            normalized_kind = "type"
+            normalized_kind = ProviderKind.TYPE
         else:
             msg = f"{subject} kind must be 'named' or 'type', got {kind!r}"
             raise DIRegistrationError(msg)
@@ -235,23 +313,171 @@ class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
             if not key:
                 msg = f"{subject} key string must be non-empty"
                 raise DIRegistrationError(msg)
-            if normalized_kind == "type":
+            if normalized_kind is ProviderKind.TYPE:
                 msg = f"{subject} with string key {key!r} cannot declare kind='type'"
                 raise DIRegistrationError(msg)
-            return "named"
+            return ProviderKind.NAMED
 
         if isinstance(key, type):
-            if normalized_kind == "named":
+            if normalized_kind is ProviderKind.NAMED:
                 msg = f"{subject} with type key {key.__qualname__!r} cannot declare kind='named'"
                 raise DIRegistrationError(msg)
-            return "type"
+            return ProviderKind.TYPE
 
         msg = f"{subject} key must be a non-empty str or type, got {key!r}"
         raise DIRegistrationError(msg)
 
 
-NamedDependency = Annotated[_T, Dependency(kind="named")]
-TypeDependency = Annotated[_T, Dependency(kind="type")]
+NamedDependency = Annotated[_T, Dependency(kind=ProviderKind.NAMED)]
+TypeDependency = Annotated[_T, Dependency(kind=ProviderKind.TYPE)]
+
+
+class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
+    """Public descriptor for a single dependency-injected parameter on an ``InjectionTarget``."""
+
+    name: str
+    """Parameter name declared on the target callable."""
+    key: DependencyKey
+    """Canonical dependency key resolved for this parameter."""
+    kind: ProviderKind = ProviderKind.NAMED
+    """Resolution kind (``ProviderKind.NAMED`` or ``ProviderKind.TYPE``)."""
+    annotation: Any = Any
+    """Unwrapped base annotation of the parameter."""
+    has_default: bool = False
+    """Whether the parameter provides a default value or factory."""
+    default: Any = None
+    """Static default value when ``has_default`` is True."""
+    allows_none: bool = False
+    """Whether ``None`` is accepted by the parameter annotation."""
+    is_optional: bool = False
+    """Whether an absent provider or seed may fall back cleanly."""
+
+
+class RequestParameter(msgspec.Struct, frozen=True, gc=False):
+    """Public descriptor for a single request parameter consumed by an ``InjectionTarget``."""
+
+    name: str
+    """Parameter name declared on the target callable."""
+    location: str
+    """Wire location (``path``, ``query``, ``header``, ``cookie``, or ``body``)."""
+    wire_name: str
+    """Wire parameter name read from the incoming request."""
+    annotation: Any = Any
+    """Target Python type annotation used for decoding and validation."""
+    has_default: bool = False
+    """Whether the parameter supplies a default value."""
+    default: Any = None
+    """Static default value when ``has_default`` is True."""
+    required: bool = True
+    """Whether the parameter must be present on incoming requests."""
+
+
+class InjectionTarget(msgspec.Struct, frozen=True, gc=False):
+    """Public validation target representing a callable's dependency and request parameters."""
+
+    name: str
+    """Human-readable identifier for diagnostic messages."""
+    scope: str = "handler"
+    """Execution scope name in which this target resolves its dependencies."""
+    parameters: tuple[InjectionParameter, ...] = ()
+    """Ordered dependency parameters required by this target."""
+    request_parameters: tuple[RequestParameter, ...] = ()
+    """Ordered explicit request parameters consumed by this target."""
+    fn: Callable[..., Any] | None = None
+    """Optional underlying callable inspected to build this target."""
+
+    @classmethod
+    def from_callable(
+        cls,
+        fn: Callable[..., Any],
+        *,
+        scope: str = "handler",
+        name: str | None = None,
+        di_plugins: Sequence[Any] = (),
+        seed_keys: Iterable[DependencyKey] = (),
+    ) -> InjectionTarget:
+        """Inspect ``fn`` and construct an ``InjectionTarget`` capturing its dependencies and request parameters."""
+        params_mod = ensure_module("vertebra.framework.params")
+        seed_key_set = frozenset(seed_keys)
+        bindings = inspect_callable_bindings(fn, di_plugins=di_plugins)
+        dep_params: list[InjectionParameter] = []
+        req_params: list[RequestParameter] = []
+        target_name = str(name or getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or repr(fn))
+
+        for binding in bindings:
+            if binding.is_variadic:
+                continue
+            unwrapped = unwrap_optional_type(binding.annotation)
+            allows_none = unwrapped is not binding.annotation or binding.annotation is type(None)
+            if binding.marker is not None:
+                if binding.dependency_key is None:
+                    if binding.has_default:
+                        continue
+                    msg = (
+                        f"Target {target_name!r} parameter {binding.name!r} "
+                        "declares a TypeDependency marker without a concrete type annotation"
+                    )
+                    raise DIRegistrationError(msg)
+                dep_kind = binding.dependency_kind or (
+                    ProviderKind.TYPE if isinstance(binding.dependency_key, type) else ProviderKind.NAMED
+                )
+                dep_params.append(
+                    InjectionParameter(
+                        name=binding.name,
+                        key=binding.dependency_key,
+                        kind=dep_kind,
+                        annotation=binding.annotation,
+                        has_default=binding.has_default,
+                        default=binding.default,
+                        allows_none=allows_none,
+                        is_optional=binding.has_default,
+                    )
+                )
+                continue
+
+            if isinstance(unwrapped, type) and unwrapped in seed_key_set:
+                dep_params.append(
+                    InjectionParameter(
+                        name=binding.name,
+                        key=unwrapped,
+                        kind=ProviderKind.TYPE,
+                        annotation=binding.annotation,
+                        has_default=binding.has_default,
+                        default=binding.default,
+                        allows_none=allows_none,
+                        is_optional=binding.has_default or allows_none,
+                    )
+                )
+                continue
+
+            decl = params_mod.extract_param_declaration(
+                binding.name,
+                binding.raw_annotation,
+                has_default=binding.has_default,
+                default=binding.default,
+                default_factory=binding.default_factory,
+                require_explicit_marker=True,
+            )
+            if decl is not None:
+                req_params.append(
+                    RequestParameter(
+                        name=decl.param_name,
+                        location=decl.location,
+                        wire_name=decl.wire_name,
+                        annotation=decl.annotation,
+                        has_default=decl.has_default,
+                        default=decl.default,
+                        required=not (decl.has_default or allows_none),
+                    )
+                )
+
+        return cls(
+            name=target_name,
+            scope=scope,
+            parameters=tuple(dep_params),
+            request_parameters=tuple(req_params),
+            fn=fn,
+        )
 
 
 class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
@@ -264,34 +490,58 @@ class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
     """
 
     name: str
+    """Parameter or struct field name."""
     annotation: Any = Any
+    """Base annotation after unwrapping ``Annotated`` and PEP 695 aliases."""
     raw_annotation: Any = Any
+    """Original resolved annotation preserving ``Annotated`` metadata."""
     marker: Dependency | None = None
+    """Explicit ``Dependency`` marker attached to the parameter, if any."""
     dependency_key: DependencyKey | None = None
-    dependency_kind: DependencyKind | None = None
+    """Resolved registry key derived from ``marker`` and ``annotation``."""
+    dependency_kind: ProviderKind | None = None
+    """Resolved ``ProviderKind`` when ``marker`` is present."""
     skip_validation: bool = False
+    """True when ``SkipValidation`` wraps the parameter annotation."""
     has_default: bool = False
+    """True when the parameter defines a static default or default factory."""
     default: Any = None
+    """Static default value when ``has_default`` is True and ``default_factory`` is None."""
     default_factory: Callable[[], Any] | None = None
+    """Zero-argument factory producing per-call defaults for ``msgspec.Struct`` fields."""
     is_variadic: bool = False
+    """True for ``*args`` or ``**kwargs`` parameters."""
 
 
 class Provider(msgspec.Struct, frozen=True, gc=False):
     """Immutable dependency provider descriptor with scope, return type, and callable flags."""
 
-    dependency: Callable[..., Any] | None = None
-    key: DependencyKey | None = None
+    fn: Callable[..., Any] | None = None
+    """Callable or class invoked to produce the dependency value, or ``None`` for a seed provider."""
     kind: DependencyKind | None = None
+    """Optional lookup kind (``ProviderKind.NAMED`` or ``ProviderKind.TYPE``)."""
     scope: str = "handler"
+    """Scope name controlling instance lifetime, caching, and teardown."""
+    key: DependencyKey | None = None
+    """Optional explicit registry key (string name or Python type)."""
     sync_to_thread: bool | None = None
-    use_cache: bool = True
+    """Whether to run synchronous callables or generators on a worker thread during async resolution."""
+    signature: inspect.Signature | None = None
+    """Optional explicit ``inspect.Signature`` override used when inspecting ``fn``."""
     is_seed: bool = False
+    """True when this provider represents an externally seeded value with no callable factory."""
     return_type: type[Any] | None = None
+    """Concrete class return type inferred from annotations or provided explicitly."""
     is_async: bool = False
+    """True when ``fn`` is a coroutine function or async generator function."""
     is_generator: bool = False
+    """True when ``fn`` is a synchronous generator function."""
     is_async_generator: bool = False
+    """True when ``fn`` is an asynchronous generator function."""
     resolved_key: DependencyKey = ""
-    resolved_kind: DependencyKind = "named"
+    """Canonical registry key computed during initialization."""
+    resolved_kind: ProviderKind = ProviderKind.NAMED
+    """Canonical ``ProviderKind`` computed during initialization."""
 
     def __post_init__(self) -> None:
         """Validate provider configuration and precompute resolved key, kind, and callable flags."""
@@ -299,17 +549,21 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             msg = f"Provider scope must be a non-empty string, got {self.scope!r}"
             raise DIRegistrationError(msg)
 
-        Dependency._validate_key_and_kind(self.key, self.kind, subject="Provider")
+        normalized_kind = Dependency._validate_key_and_kind(self.key, self.kind, subject="Provider")
+        if self.kind is not None and normalized_kind is not None and self.kind is not normalized_kind:
+            msgspec.structs.force_setattr(self, "kind", normalized_kind)
 
-        if self.is_seed:
-            if self.dependency is not None:
-                msg = "Seed provider must not define a callable dependency"
-                raise DIRegistrationError(msg)
+        if self.is_seed and self.fn is not None:
+            msg = "Seed provider must not define a callable fn"
+            raise DIRegistrationError(msg)
+
+        if self.fn is None:
             if self.key is None:
                 msg = "Seed provider requires an explicit key"
                 raise DIRegistrationError(msg)
-            seed_kind: DependencyKind = "type" if isinstance(self.key, type) else "named"
+            seed_kind = ProviderKind.TYPE if isinstance(self.key, type) else ProviderKind.NAMED
             seed_return_type = self.key if isinstance(self.key, type) else self.return_type
+            msgspec.structs.force_setattr(self, "is_seed", True)
             msgspec.structs.force_setattr(self, "resolved_key", self.key)
             msgspec.structs.force_setattr(self, "resolved_kind", seed_kind)
             msgspec.structs.force_setattr(self, "return_type", seed_return_type)
@@ -318,12 +572,9 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "is_async_generator", False)
             return
 
-        dep = self.dependency
-        if dep is None:
-            msg = "Provider requires a callable dependency when is_seed=False"
-            raise DIRegistrationError(msg)
+        dep = self.fn
         if not callable(dep):
-            msg = f"Provider dependency must be callable, got {dep!r}"
+            msg = f"Provider fn must be callable, got {dep!r}"
             raise DIRegistrationError(msg)
 
         is_gen, is_async_gen, is_async = _inspect_callable_flags(dep)
@@ -331,7 +582,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         resolved_key, resolved_kind = _resolve_provider_key_and_kind(
             dep=dep,
             key=self.key,
-            kind=self.kind,
+            kind=normalized_kind,
             return_type=inferred_return,
         )
 
@@ -342,14 +593,21 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         msgspec.structs.force_setattr(self, "resolved_key", resolved_key)
         msgspec.structs.force_setattr(self, "resolved_kind", resolved_kind)
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Invoke the underlying provider callable directly, raising for seed providers."""
+        if self.is_seed or self.fn is None:
+            msg = f"Cannot call seed provider {format_dependency_key(self.resolved_key)}"
+            raise DIResolutionError(msg)
+        return self.fn(*args, **kwargs)
+
     @classmethod
-    def seed(cls, key: DependencyKey, *, scope: str = "request") -> Provider:
+    def seed(cls, key: DependencyKey, scope: str = "handler") -> Provider:
         """Construct a seed provider whose value is supplied externally at scope entry."""
         return cls(
-            dependency=None,
-            key=key,
-            kind="type" if isinstance(key, type) else "named",
+            fn=None,
+            kind=ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED,
             scope=scope,
+            key=key,
             is_seed=True,
         )
 
@@ -375,62 +633,39 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             return instance
 
         return cls(
-            dependency=_constant,
-            key=resolved_key,
-            kind="type" if isinstance(resolved_key, type) else "named",
+            fn=_constant,
+            kind=ProviderKind.TYPE if isinstance(resolved_key, type) else ProviderKind.NAMED,
             scope=scope,
-            use_cache=True,
+            key=resolved_key,
             return_type=instance_type if instance_type not in _BUILTIN_SCALAR_TYPES else None,
         )
 
 
-@overload
 def provide(
-    fn: Callable[..., Any],
-    *,
-    key: DependencyKey | None = None,
-    kind: DependencyKind | None = None,
     scope: str = "handler",
-    sync_to_thread: bool | None = None,
-    use_cache: bool = True,
-) -> Provider: ...
-
-
-@overload
-def provide(
-    fn: None = None,
-    *,
-    key: DependencyKey | None = None,
     kind: DependencyKind | None = None,
-    scope: str = "handler",
-    sync_to_thread: bool | None = None,
-    use_cache: bool = True,
-) -> Callable[[Callable[..., Any]], Provider]: ...
-
-
-def provide(
-    fn: Callable[..., Any] | None = None,
-    *,
     key: DependencyKey | None = None,
-    kind: DependencyKind | None = None,
-    scope: str = "handler",
     sync_to_thread: bool | None = None,
-    use_cache: bool = True,
-) -> Provider | Callable[[Callable[..., Any]], Provider]:
-    """Wrap a callable or class in a ``Provider`` descriptor."""
+    signature: inspect.Signature | None = None,
+) -> Callable[[Callable[..., Any]], Provider]:
+    """Return a decorator wrapping a callable or class in a ``Provider`` descriptor."""
+    if not isinstance(scope, str) or not scope:
+        msg = (
+            f"provide() expects a non-empty scope string as its first argument, got {scope!r}; "
+            "use @provide() with parentheses or Provider(fn, ...)"
+        )
+        raise DIRegistrationError(msg)
 
     def _decorator(target: Callable[..., Any]) -> Provider:
         return Provider(
-            dependency=target,
-            key=key,
+            fn=target,
             kind=kind,
             scope=scope,
+            key=key,
             sync_to_thread=sync_to_thread,
-            use_cache=use_cache,
+            signature=signature,
         )
 
-    if fn is not None:
-        return _decorator(fn)
     return _decorator
 
 
@@ -460,8 +695,18 @@ def inspect_callable_bindings(
     fn: Callable[..., Any],
     *,
     di_plugins: Sequence[Any] = (),
+    signature: inspect.Signature | None = None,
 ) -> tuple[DependencyBinding, ...]:
     """Inspect a callable or class and return precomputed ``DependencyBinding`` descriptors."""
+    if signature is not None:
+        hint_target = (
+            fn.__init__
+            if (inspect.isclass(fn) and fn.__init__ is not object.__init__)
+            else _resolve_callable_target(fn)
+        )
+        hints = _safe_get_type_hints(hint_target)
+        return _bindings_from_signature(signature, hints, skip_receiver=False)
+
     if inspect.isclass(fn):
         for plugin in di_plugins:
             has_typed_init = getattr(plugin, "has_typed_init", None)
@@ -532,27 +777,27 @@ def _resolve_provider_key_and_kind(
     *,
     dep: Callable[..., Any],
     key: DependencyKey | None,
-    kind: DependencyKind | None,
+    kind: ProviderKind | None,
     return_type: type[Any] | None,
-) -> tuple[DependencyKey, DependencyKind]:
+) -> tuple[DependencyKey, ProviderKind]:
     """Resolve the canonical registry key and kind for a non-seed provider."""
     if key is not None:
-        resolved_kind: DependencyKind = "type" if isinstance(key, type) else "named"
+        resolved_kind = ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED
         return key, resolved_kind
 
-    if kind == "type":
+    if kind is ProviderKind.TYPE:
         if return_type is None or return_type is type(None):
             msg = f"Cannot infer type key for provider {dep!r}: add a concrete return annotation or specify key=..."
             raise DIRegistrationError(msg)
-        return return_type, "type"
+        return return_type, ProviderKind.TYPE
 
-    if kind == "named":
-        return _infer_provider_name(dep), "named"
+    if kind is ProviderKind.NAMED:
+        return _infer_provider_name(dep), ProviderKind.NAMED
 
     if return_type is not None and return_type not in _BUILTIN_SCALAR_TYPES:
-        return return_type, "type"
+        return return_type, ProviderKind.TYPE
 
-    return _infer_provider_name(dep), "named"
+    return _infer_provider_name(dep), ProviderKind.NAMED
 
 
 def _infer_provider_name(dep: Callable[..., Any]) -> str:
@@ -623,8 +868,6 @@ def _extract_dependency_marker(
         if isinstance(meta, Dependency):
             if found_dep is None:
                 found_dep = meta
-            if meta.skip_validation:
-                found_skip = True
         elif isinstance(meta, type) and issubclass(meta, Dependency):
             if found_dep is None:
                 found_dep = meta()
@@ -633,18 +876,18 @@ def _extract_dependency_marker(
 
     inner_base, inner_dep, inner_skip = _extract_dependency_marker(base_type, seen_aliases=seen_aliases)
     merged_dep = found_dep if found_dep is not None else inner_dep
-    skip_validation = found_skip or inner_skip or (merged_dep.skip_validation if merged_dep is not None else False)
+    skip_validation = found_skip or inner_skip
     return inner_base, merged_dep, skip_validation
 
 
 @functools.cache
 def _skip_validation_marker_type() -> type[Any]:
-    """Return the ``SkipValidationMarker`` class owned by ``vertebra.framework.params``.
+    """Return the internal ``_SkipValidation`` metadata class owned by ``vertebra.framework.params``.
 
-    ``vertebra.framework.params`` imports ``Dependency`` from this module, so the marker class is looked up on
+    ``vertebra.framework.params`` imports ``Dependency`` from this module, so the class is looked up on
     first use and cached instead of being imported at module load.
     """
-    marker_type: type[Any] = ensure_module("vertebra.framework.params").SkipValidationMarker
+    marker_type: type[Any] = ensure_module("vertebra.framework.params")._SkipValidation
     return marker_type
 
 
@@ -652,7 +895,7 @@ def _resolve_binding_dependency(
     name: str,
     base_type: Any,
     marker: Dependency | None,
-) -> tuple[DependencyKey | None, DependencyKind | None]:
+) -> tuple[DependencyKey | None, ProviderKind | None]:
     """Resolve dependency key and kind from an explicit ``Dependency`` marker.
 
     A parameterized generic class such as ``Client[Session]`` resolves under its origin class, the key its
@@ -660,19 +903,23 @@ def _resolve_binding_dependency(
     """
     if marker is None:
         return None, None
+    marker_kind = (
+        marker.kind
+        if isinstance(marker.kind, ProviderKind)
+        else (ProviderKind(marker.kind) if marker.kind is not None else ProviderKind.NAMED)
+    )
     if marker.key is not None:
-        kind: DependencyKind = marker.kind or ("type" if isinstance(marker.key, type) else "named")
-        return marker.key, kind
-    if marker.kind == "type":
+        return marker.key, ProviderKind.TYPE if isinstance(marker.key, type) else ProviderKind.NAMED
+    if marker_kind is ProviderKind.TYPE:
         candidate = unwrap_optional_type(base_type)
         if not isinstance(candidate, type):
             origin = get_origin(candidate)
             if isinstance(origin, type):
                 candidate = origin
         if isinstance(candidate, type):
-            return candidate, "type"
-        return None, "type"
-    return name, "named"
+            return candidate, ProviderKind.TYPE
+        return None, ProviderKind.TYPE
+    return name, ProviderKind.NAMED
 
 
 def _struct_factory_map(struct_cls: type[msgspec.Struct]) -> dict[str, Callable[[], Any]]:

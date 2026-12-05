@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import enum
 import inspect
 import sys
+import types
 import uuid
 from collections.abc import Callable
-from typing import Any, Protocol, runtime_checkable
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Protocol, Union, get_args, get_origin, runtime_checkable
 
 import msgspec
 
@@ -49,7 +53,7 @@ __all__ = (
 )
 
 ARROW_STREAM_MEDIA_TYPE: bytes = b"application/vnd.apache.arrow.stream"
-BODYLESS_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
+BODYLESS_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 FASTPATH_ATTR: str = "__vertebra_fastpath__"
 UNSET_DEFAULT: object = object()
 _ARROW_CURSOR_TYPES = (ArrowCursor, RustArrowCursor)
@@ -57,6 +61,7 @@ _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("starlette.responses", ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse")),
     ("fastapi.responses", ("ORJSONResponse", "UJSONResponse")),
     ("vertebra.extensions.fastapi.responses", ("MsgspecJSONResponse",)),
+    ("vertebra.extensions.starlette.responses", ("MsgspecJSONResponse",)),
 )
 
 
@@ -308,17 +313,23 @@ class DirectPlan(msgspec.Struct, frozen=True, gc=False):
     body_type: Any
     """Target request body annotation or ``Any``."""
 
-    json_headers: list[tuple[bytes, bytes]]
+    json_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]
     """Pre-encoded headers for JSON responses."""
 
-    text_headers: list[tuple[bytes, bytes]]
+    text_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]
     """Pre-encoded headers for plain-text responses."""
 
-    raw_bytes_headers: list[tuple[bytes, bytes]]
+    raw_bytes_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]
     """Pre-encoded headers for raw byte responses."""
 
     max_body_size: int | None = None
     """Optional per-route request payload byte ceiling."""
+
+    body_decoder: Any = None
+    """Optional pre-compiled ``msgspec.json.Decoder`` bound to ``body_type``."""
+
+    sync_to_thread: bool = False
+    """Whether a synchronous handler should run inside a worker thread."""
 
 
 def parse_bool_query(raw: str) -> bool:
@@ -337,16 +348,56 @@ def parse_lenient_bool_query(raw: str) -> bool:
     return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
 
 
+def _parse_decimal_query(raw: str) -> Decimal:
+    """Parse a Decimal query parameter, normalizing ``InvalidOperation`` to ``ValueError``."""
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        msg = f"invalid decimal query parameter: {raw!r}"
+        raise ValueError(msg) from exc
+
+
+def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enum.Enum]:
+    """Return a converter mapping query strings onto ``enum_cls`` values."""
+    if issubclass(enum_cls, enum.IntEnum):
+
+        def _convert_int_enum(raw: str) -> enum.Enum:
+            return enum_cls(int(raw))
+
+        return _convert_int_enum
+
+    def _convert_enum(raw: str) -> enum.Enum:
+        return enum_cls(raw)
+
+    return _convert_enum
+
+
 def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | None:
     """Resolve a strict scalar converter for ``annotation``, or ``None`` for non-scalar types."""
     if annotation is inspect.Parameter.empty or annotation is Any or annotation is str:
         return str
+    origin = get_origin(annotation)
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return resolve_scalar_query_converter(non_none[0])
+        return None
+    if annotation is bool:
+        return parse_bool_query
     if annotation is int:
         return int
     if annotation is float:
         return float
-    if annotation is bool:
-        return parse_bool_query
+    if annotation is uuid.UUID:
+        return uuid.UUID
+    if annotation is Decimal:
+        return _parse_decimal_query
+    if annotation is datetime:
+        return datetime.fromisoformat
+    if annotation is date:
+        return date.fromisoformat
+    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
+        return _make_enum_query_converter(annotation)
     return None
 
 
@@ -434,22 +485,35 @@ def serialize_litestar_http_exception(exc: Exception) -> tuple[int, list[tuple[b
 
 def serialize_starlette_http_exception(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
     """Serialize a Starlette or FastAPI ``HTTPException`` into ``(status, headers, body)``."""
+    is_http_exc = _is_loaded_instance(exc, "starlette.exceptions", "HTTPException") or _is_loaded_instance(
+        exc, "fastapi.exceptions", "HTTPException"
+    )
+    if not is_http_exc:
+        return None
     status_code = getattr(exc, "status_code", None)
-    detail = getattr(exc, "detail", None)
-    if not isinstance(status_code, int) or isinstance(status_code, bool):
+    if not isinstance(status_code, int) or isinstance(status_code, bool) or not (100 <= status_code <= 599):
         return None
     headers: list[tuple[bytes, bytes]] = []
+    seen_keys: set[bytes] = set()
     raw_hdrs = getattr(exc, "headers", None)
     if isinstance(raw_hdrs, dict):
         for k, v in raw_hdrs.items():
-            headers.append((str(k).lower().encode("latin-1"), str(v).encode("latin-1")))
+            key_bytes = str(k).lower().encode("latin-1")
+            seen_keys.add(key_bytes)
+            headers.append((key_bytes, str(v).encode("latin-1")))
+    if status_code in (204, 304):
+        return status_code, headers, b""
+    detail = getattr(exc, "detail", None)
     if isinstance(detail, str):
         body = detail.encode("utf-8")
-        headers.append((b"content-type", b"text/plain; charset=utf-8"))
+        default_ct = b"text/plain; charset=utf-8"
     else:
         body = encode_json_bytes({"detail": detail})
-        headers.append((b"content-type", b"application/json"))
-    headers.append((b"content-length", str(len(body)).encode("ascii")))
+        default_ct = b"application/json"
+    if b"content-type" not in seen_keys:
+        headers.append((b"content-type", default_ct))
+    if b"content-length" not in seen_keys:
+        headers.append((b"content-length", str(len(body)).encode("ascii")))
     return status_code, headers, body
 
 
@@ -550,7 +614,12 @@ _PROVIDERS: list[FastPathProvider] = [
         "flask",
         "vertebra.extensions.flask.fastpath",
         lambda app: (
-            _is_loaded_instance(app, "flask", "Flask") or (hasattr(app, "url_map") and hasattr(app, "view_functions"))
+            not _is_loaded_instance(app, "quart", "Quart")
+            and not str(getattr(type(app), "__module__", "") or "").startswith("quart")
+            and (
+                _is_loaded_instance(app, "flask", "Flask")
+                or (hasattr(app, "url_map") and hasattr(app, "view_functions"))
+            )
         ),
     ),
     _LazyFastPathProvider(

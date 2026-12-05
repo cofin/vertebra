@@ -21,6 +21,7 @@ from typing import Any, Literal, cast, overload
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_sequence
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.mcp._cache_index import (
@@ -105,10 +106,15 @@ class MCPTaskConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Maximum allowed task TTL in milliseconds (`1 hour`)."""
     poll_interval_ms: int = 1_000
     """Default polling interval hint in milliseconds returned to MCP clients."""
+    max_tasks: int = 10_000
+    """Maximum number of task records retained concurrently in an in-memory ``MCPTaskStore``."""
 
     def __post_init__(self) -> None:
-        if min(self.default_ttl_ms, self.max_ttl_ms, self.poll_interval_ms) <= 0:
-            raise ValueError("MCP task retention and poll intervals must be positive and bounded")
+        """Validate positive integer task retention, polling, and capacity limits."""
+        require_positive_int(self.default_ttl_ms, "MCPTaskConfig.default_ttl_ms")
+        require_positive_int(self.max_ttl_ms, "MCPTaskConfig.max_ttl_ms")
+        require_positive_int(self.poll_interval_ms, "MCPTaskConfig.poll_interval_ms")
+        require_positive_int(self.max_tasks, "MCPTaskConfig.max_tasks")
 
 
 class MCPTaskStore:
@@ -128,8 +134,14 @@ class MCPTaskStore:
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
+        *,
+        max_tasks: int | None = None,
     ) -> None:
         self.config = config if config is not None else MCPTaskConfig()
+        resolved_max = (
+            self.config.max_tasks if max_tasks is None else require_positive_int(max_tasks, "MCPTaskStore.max_tasks")
+        )
+        self._max_tasks = resolved_max
         self.queue_service = queue_service
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.stream_broker = stream_broker
@@ -141,6 +153,11 @@ class MCPTaskStore:
         self._expiry: list[tuple[int, str]] = []
         self._by_owner: dict[str | None, dict[str, None]] = {}
         self._waiters: dict[str, set[Callable[[], None]]] = {}
+
+    @property
+    def max_tasks(self) -> int:
+        """Return the maximum number of tasks kept in memory before eviction."""
+        return self._max_tasks
 
     @property
     def atomic_transitions(self) -> bool:
@@ -201,10 +218,12 @@ class MCPTaskStore:
         Raises:
             ValueError: When the retention or poll interval is not positive.
         """
-        requested_ttl = self.config.default_ttl_ms if ttl_ms is None else ttl_ms
-        poll_interval = self.config.poll_interval_ms if poll_interval_ms is None else poll_interval_ms
-        if requested_ttl <= 0 or poll_interval <= 0:
-            raise ValueError("MCP task retention and poll intervals must be positive")
+        requested_ttl = self.config.default_ttl_ms if ttl_ms is None else require_positive_int(ttl_ms, "ttl_ms")
+        poll_interval = (
+            self.config.poll_interval_ms
+            if poll_interval_ms is None
+            else require_positive_int(poll_interval_ms, "poll_interval_ms")
+        )
         now_ms = self._now_ms()
         now = self._now_iso()
         task = TaskRecord(
@@ -261,8 +280,9 @@ class MCPTaskStore:
         timeout_s: float = 30.0,
     ) -> TaskRecord:
         """Wait until a task reaches a terminal state or requires input."""
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         delay = _FIRST_POLL_S
-        with anyio.fail_after(timeout_s):
+        with anyio.fail_after(validated_timeout):
             while True:
                 task = await self.get(task_id, owner_id)
                 if task.is_terminal or task.status == "input_required":
@@ -272,8 +292,9 @@ class MCPTaskStore:
 
     async def wait_for_input(self, task_id: str, owner_id: str | None, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """Wait for the outstanding input round to clear, or fail if the task ends."""
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         delay = _FIRST_POLL_S
-        with anyio.fail_after(timeout_s):
+        with anyio.fail_after(validated_timeout):
             while True:
                 task = await self.get(task_id, owner_id)
                 if task.is_terminal:
@@ -446,13 +467,21 @@ class MCPTaskStore:
         raise TaskStateError(msg)
 
     async def _insert(self, task: TaskRecord, created_ms: int) -> None:
-        """Store a new record and index it by owner and deadline."""
+        """Store a new record, evicting completed then oldest entries past ``max_tasks``."""
         deadline = created_ms + task.ttl_ms
         with self._lock:
             removed = self._locked_expire_due(created_ms)
+            while len(self._tasks) >= self._max_tasks:
+                victim = next((tid for tid, rec in self._tasks.items() if rec.is_terminal), None)
+                if victim is None:
+                    victim = next(iter(self._tasks))
+                removed.append(self._locked_remove(victim))
             self._tasks[task.task_id] = task
             self._deadline_ms[task.task_id] = deadline
             heapq.heappush(self._expiry, (deadline, task.task_id))
+            if len(self._expiry) > 2 * len(self._tasks) + 16:
+                self._expiry[:] = [(dl, tid) for tid, dl in self._deadline_ms.items()]
+                heapq.heapify(self._expiry)
             self._by_owner.setdefault(task.owner_id, {})[task.task_id] = None
         self._wake_removed(removed)
 

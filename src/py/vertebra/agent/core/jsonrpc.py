@@ -6,7 +6,7 @@ suppression, standardized error handling, and sensitive error masking for agenti
 
 import inspect
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Any
 
 import anyio
@@ -26,6 +26,12 @@ FRAME_KIND_NOTIFICATION: int = 0
 FRAME_KIND_SINGLE_REQUEST: int = 1
 FRAME_KIND_BATCH_REQUEST: int = 2
 FRAME_KIND_RESPONSE: int = 3
+MAX_REFLECTED_METHOD_LENGTH: int = 128
+
+
+def truncate_method_name(method: str, limit: int = MAX_REFLECTED_METHOD_LENGTH) -> str:
+    """Truncate a JSON-RPC method name reflected in error messages to ``limit`` characters."""
+    return method[:limit] if len(method) > limit else method
 
 
 class JSONRPCError(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -47,14 +53,24 @@ class JSONRPCRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid
     """JSON-RPC 2.0 request or notification envelope."""
 
     method: str
+    """JSON-RPC method name to invoke."""
     jsonrpc: str = "2.0"
+    """Protocol version marker (``"2.0"``)."""
     params: Any = None
+    """Optional structured request parameters."""
     id: str | int | None = None
+    """Request identifier, or ``None`` for notifications and explicit null IDs."""
+    has_id: bool = False
+    """Whether the ``id`` member was explicitly present in the incoming envelope."""
+
+    def __post_init__(self) -> None:
+        if self.id is not None and not self.has_id:
+            msgspec.structs.force_setattr(self, "has_id", True)
 
     @property
     def is_notification(self) -> bool:
-        """Return True when the envelope represents a notification."""
-        return self.id is None
+        """Return True when the envelope represents a notification without an ``id`` member."""
+        return not self.has_id
 
 
 class JSONRPCResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -86,6 +102,52 @@ class JSONRPCException(Exception):
         super().__init__(error.message)
         self.error = error
         self.request_id = request_id
+
+
+def parse_request(data: Any, *, require_object_params: bool = True) -> JSONRPCRequest:
+    """Parse and validate a decoded JSON-RPC 2.0 request object.
+
+    Tracks explicit ``has_id`` so envelopes carrying ``"id": null`` are treated as
+    requests rather than notifications.
+
+    Args:
+        data: Decoded JSON value expected to be a mapping.
+        require_object_params: When True, reject non-object ``params`` values with
+            ``INVALID_PARAMS`` (``-32602``).
+
+    Returns:
+        A validated :class:`JSONRPCRequest`.
+
+    Raises:
+        JSONRPCException: With ``INVALID_REQUEST`` (``-32600``) for malformed envelopes
+            or ``INVALID_PARAMS`` (``-32602``) when ``params`` is not a JSON object.
+    """
+    if not isinstance(data, Mapping):
+        raise JSONRPCException(JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"))
+    has_id = "id" in data
+    raw_id = data.get("id")
+    if has_id and raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+        raise JSONRPCException(JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"))
+    req_id: str | int | None = raw_id if has_id else None
+    method = data.get("method")
+    if data.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_REQUEST, message="Invalid request envelope"),
+            request_id=req_id,
+        )
+    params = data.get("params")
+    if require_object_params and params is not None and not isinstance(params, dict):
+        raise JSONRPCException(
+            JSONRPCError(code=INVALID_PARAMS, message="Invalid params: expected JSON object"),
+            request_id=req_id,
+        )
+    return JSONRPCRequest(
+        method=method,
+        jsonrpc="2.0",
+        params=params,
+        id=req_id,
+        has_id=has_id,
+    )
 
 
 type HandlerCallable = Callable[..., Coroutine[Any, Any, Any] | Any]
@@ -164,7 +226,7 @@ class JSONRPCRouter:
                 "id": request.id,
                 "error": {
                     "code": METHOD_NOT_FOUND,
-                    "message": f"Method not found: {request.method}",
+                    "message": f"Method not found: {truncate_method_name(request.method)}",
                 },
             }
 
@@ -231,21 +293,15 @@ class JSONRPCRouter:
             batch_results: list[dict[str, Any] | None] = [None] * len(parsed)
 
             async def process_entry(index: int, item: Any) -> None:
-                if not isinstance(item, dict) or item.get("jsonrpc") != "2.0" or "method" not in item:
-                    item_id = item.get("id") if isinstance(item, dict) else None
+                try:
+                    req = parse_request(item, require_object_params=True)
+                except JSONRPCException as exc:
                     batch_results[index] = {
                         "jsonrpc": "2.0",
-                        "id": item_id,
-                        "error": {"code": INVALID_REQUEST, "message": "Invalid request envelope"},
+                        "id": exc.request_id,
+                        "error": exc.error.to_dict(),
                     }
                     return
-
-                req = JSONRPCRequest(
-                    method=str(item["method"]),
-                    jsonrpc=str(item.get("jsonrpc", "2.0")),
-                    params=item.get("params"),
-                    id=item.get("id"),
-                )
                 batch_results[index] = await self.dispatch(req, context)
 
             async with anyio.create_task_group() as tg:
@@ -258,21 +314,15 @@ class JSONRPCRouter:
             return encode_json_bytes(valid_responses)
 
         if isinstance(parsed, dict):
-            if parsed.get("jsonrpc") != "2.0" or "method" not in parsed:
-                item_id = parsed.get("id")
-                error_resp = {
+            try:
+                req = parse_request(parsed, require_object_params=True)
+            except JSONRPCException as exc:
+                err_payload: dict[str, Any] = {
                     "jsonrpc": "2.0",
-                    "id": item_id,
-                    "error": {"code": INVALID_REQUEST, "message": "Invalid request envelope"},
+                    "id": exc.request_id,
+                    "error": exc.error.to_dict(),
                 }
-                return encode_json_bytes(error_resp)
-
-            req = JSONRPCRequest(
-                method=str(parsed["method"]),
-                jsonrpc=str(parsed.get("jsonrpc", "2.0")),
-                params=parsed.get("params"),
-                id=parsed.get("id"),
-            )
+                return encode_json_bytes(err_payload)
             resp = await self.dispatch(req, context)
             if resp is None:
                 return None
@@ -335,8 +385,11 @@ __all__ = [
     "JSONRPCRequest",
     "JSONRPCResponse",
     "JSONRPCRouter",
+    "MAX_REFLECTED_METHOD_LENGTH",
     "METHOD_NOT_FOUND",
     "PARSE_ERROR",
     "UNKNOWN_CALL_SHAPE",
     "callable_shape",
+    "parse_request",
+    "truncate_method_name",
 ]

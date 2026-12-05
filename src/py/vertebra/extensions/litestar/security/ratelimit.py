@@ -18,7 +18,7 @@ __all__ = ("RateLimitGuard",)
 class RateLimitGuard:
     """Litestar route guard powered by neutral token-bucket RateLimitGuard."""
 
-    __slots__ = ("_guard", "_key_func", "_permission_denied_cls")
+    __slots__ = ("_guard", "_key_func", "_too_many_requests_cls")
 
     def __init__(
         self,
@@ -29,7 +29,7 @@ class RateLimitGuard:
     ) -> None:
         """Initialize the token bucket rate limiter guard with capacity and refill rate."""
         exc_mod = ensure_module("litestar.exceptions", package="litestar")
-        self._permission_denied_cls = exc_mod.PermissionDeniedException
+        self._too_many_requests_cls = exc_mod.TooManyRequestsException
         self._guard = _NeutralRateLimitGuard(capacity, refill_rate_per_sec)
         self._key_func = key_func
 
@@ -52,4 +52,4 @@ class RateLimitGuard:
             key = getattr(client, "host", None) or "global"
 
         if not self._guard.allow(str(key)):
-            raise self._permission_denied_cls(detail="Rate limit exceeded")
+            raise self._too_many_requests_cls(detail="Rate limit exceeded")

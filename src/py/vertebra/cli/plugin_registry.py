@@ -19,9 +19,11 @@ import msgspec
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
+from vertebra.server._fastpath_core import _is_loaded_instance
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.utils.module_loader import resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -360,9 +362,12 @@ def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:
         or (hasattr(app, "user_middleware") and hasattr(app, "routes") and hasattr(app, "state"))
     ):
         _ensure_starlette_integration(app, native=native)
-    elif (
+    elif _is_django_app(app, cls_name, mod_name):
+        _ensure_django_integration(app, native=native)
+    elif not _is_quart_app(app, cls_name, mod_name) and (
         cls_name == "Flask"
-        or mod_name.startswith("flask")
+        or mod_name == "flask"
+        or mod_name.startswith("flask.")
         or (hasattr(app, "url_map") and hasattr(app, "view_functions"))
     ):
         _ensure_flask_integration(app, native=native)
@@ -599,6 +604,75 @@ def _ensure_starlette_integration(app: Any, *, native: bool) -> None:
         plugin.ensure_finalized(app)
 
 
+def _is_quart_app(app: Any, cls_name: str, mod_name: str) -> bool:
+    """Return True when ``app`` is a Quart ASGI application rather than a Flask WSGI app."""
+    if cls_name == "Quart" or mod_name == "quart" or mod_name.startswith("quart."):
+        return True
+    if _is_loaded_instance(app, "quart", "Quart"):
+        return True
+    return bool(
+        hasattr(app, "url_map")
+        and hasattr(app, "view_functions")
+        and (is_coroutine_callable(app) or is_coroutine_callable(getattr(app, "asgi_app", None)))
+    )
+
+
+def _is_django_app(app: Any, cls_name: str, mod_name: str) -> bool:
+    """Return True when ``app`` is a Django WSGIHandler, ASGIHandler, or Vertebra-wrapped Django handler."""
+    if getattr(app, "__vertebra_django_plugin__", None) is not None:
+        return True
+    if cls_name in {"WSGIHandler", "ASGIHandler"} and (not mod_name or mod_name.startswith("django.")):
+        return True
+    if mod_name.startswith("django.core.handlers."):
+        return True
+    return _is_loaded_instance(app, "django.core.handlers.wsgi", "WSGIHandler") or _is_loaded_instance(
+        app, "django.core.handlers.asgi", "ASGIHandler"
+    )
+
+
+def _ensure_django_integration(app: Any, *, native: bool) -> None:
+    """Attach or reuse a Django ``VertebraPlugin`` so middleware offloads export for ``vtb run``."""
+    from vertebra.extensions.django.config import VertebraConfig
+    from vertebra.extensions.django.plugin import VertebraPlugin
+
+    plugin = getattr(app, "__vertebra_django_plugin__", None)
+    if not isinstance(plugin, VertebraPlugin):
+        django_apps_mod = sys.modules.get("django.apps")
+        apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
+        if apps_registry is not None and getattr(apps_registry, "ready", False):
+            with contextlib.suppress(LookupError, Exception):
+                app_cfg = apps_registry.get_app_config("vertebra_django")
+                candidate = getattr(app_cfg, "plugin", None)
+                if isinstance(candidate, VertebraPlugin):
+                    plugin = candidate
+
+    django_conf_mod = sys.modules.get("django.conf")
+    django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
+    settings_configured = django_settings is not None and bool(getattr(django_settings, "configured", False))
+
+    if not isinstance(plugin, VertebraPlugin) and settings_configured:
+        candidate = getattr(django_settings, "_vertebra_plugin", None)
+        if isinstance(candidate, VertebraPlugin):
+            plugin = candidate
+
+    if not isinstance(plugin, VertebraPlugin) and native and settings_configured:
+        raw_cfg = getattr(django_settings, "VERTEBRA", None)
+        if isinstance(raw_cfg, VertebraConfig):
+            cfg = raw_cfg
+        elif raw_cfg is not None:
+            cfg = VertebraConfig(**dict(raw_cfg))
+        else:
+            cfg = VertebraConfig()
+        root_urlconf = getattr(django_settings, "ROOT_URLCONF", None)
+        if cfg.root_urlconf is None and isinstance(root_urlconf, str) and root_urlconf:
+            cfg = msgspec.structs.replace(cfg, root_urlconf=root_urlconf)
+        plugin = VertebraPlugin(settings=django_settings, config=cfg)
+
+    if isinstance(plugin, VertebraPlugin):
+        with contextlib.suppress(AttributeError, TypeError):
+            app.__vertebra_django_plugin__ = plugin
+
+
 def _ensure_flask_integration(app: Any, *, native: bool) -> None:
     from vertebra.extensions.flask.plugin import VertebraPlugin
 
@@ -718,6 +792,41 @@ def _extract_offload_config_json(app: Any) -> str | None:
             rendered = to_json_fn()
             if isinstance(rendered, str) and rendered:
                 return rendered
+
+    django_plugin = getattr(app, "__vertebra_django_plugin__", None)
+    if django_plugin is not None:
+        bundle = getattr(django_plugin, "offload_bundle", None)
+        to_json_fn = getattr(bundle, "to_server_config_json", None)
+        if callable(to_json_fn):
+            rendered = to_json_fn()
+            if isinstance(rendered, str) and rendered:
+                return rendered
+
+    direct_offload = getattr(app, "__vertebra_offload_config_json__", None)
+    if isinstance(direct_offload, str) and direct_offload:
+        return direct_offload
+
+    cls_name = type(app).__name__
+    mod_name = getattr(type(app), "__module__", "") or ""
+    if _is_django_app(app, cls_name, mod_name):
+        django_conf_mod = sys.modules.get("django.conf")
+        django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
+        if django_settings is not None and getattr(django_settings, "configured", False):
+            settings_offload = getattr(django_settings, "_vertebra_offload_config_json", None)
+            if isinstance(settings_offload, str) and settings_offload:
+                return settings_offload
+        django_apps_mod = sys.modules.get("django.apps")
+        apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
+        if apps_registry is not None and getattr(apps_registry, "ready", False):
+            with contextlib.suppress(LookupError, Exception):
+                app_cfg = apps_registry.get_app_config("vertebra_django")
+                cfg_plugin = getattr(app_cfg, "plugin", None)
+                bundle = getattr(cfg_plugin, "offload_bundle", None)
+                to_json_fn = getattr(bundle, "to_server_config_json", None)
+                if callable(to_json_fn):
+                    rendered = to_json_fn()
+                    if isinstance(rendered, str) and rendered:
+                        return rendered
 
     return None
 

@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
@@ -93,15 +94,14 @@ class MemoryEventSource:
         next_poll_ms: int = 1000,
         matches: EventMatcher | None = None,
     ) -> None:
-        if capacity <= 0 or next_poll_ms <= 0:
-            msg = "Event capacity and poll interval must be positive"
-            raise ValueError(msg)
-        self._records: deque[tuple[int, EventOccurrence]] = deque(maxlen=capacity)
+        validated_capacity = require_positive_int(capacity, "capacity")
+        validated_next_poll_ms = require_positive_int(next_poll_ms, "next_poll_ms")
+        self._records: deque[tuple[int, EventOccurrence]] = deque(maxlen=validated_capacity)
         self._ids: set[str] = set()
         self._sequence = 0
         self._epoch = token_urlsafe(12)
         self._lock = Lock()
-        self._next_poll_ms = next_poll_ms
+        self._next_poll_ms = validated_next_poll_ms
         self._matches = matches
 
     def publish(self, event: EventOccurrence) -> bool:

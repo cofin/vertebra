@@ -10,6 +10,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
+from vertebra.agent.core._validation import (
+    require_non_negative_int,
+    require_positive_finite,
+    require_positive_int,
+    validate_allowed_host_patterns,
+)
 from vertebra.cache._sync import _parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
@@ -120,7 +126,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     allowed_origins: tuple[str, ...] = ()
     """Allowed HTTP `Origin` header patterns for Streamable HTTP requests; empty enforces same-origin."""
     allowed_hosts: tuple[str, ...] = ()
-    """Exact HTTP host authorities accepted by this MCP endpoint when configured."""
+    """Allowed HTTP host authorities (`host`, `host:port`, or wildcard-port `host:*` / `[::1]:*`)."""
     max_blob_bytes: int = 16_777_216
     """Maximum decoded payload size in bytes for binary resource and tool blobs."""
     tools_enabled: bool = True
@@ -164,8 +170,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Maximum concurrent SSE streams allowed per authenticated owner key."""
     resource_subscriptions: bool = True
     """Advertise and serve `resources/subscribe` and `resources/unsubscribe`."""
-    max_subscriptions_per_session: int = 256
-    """Maximum number of active resource URI subscriptions permitted per session."""
+    max_subscriptions_per_session: int = 1024
+    """Maximum number of active resource URI subscriptions and listen filter entries per session."""
     subscription_authorizer: Callable[..., Any] | None = None
     """Optional sync or async callable authorizing resource subscription requests."""
     ui_mime_types: tuple[str, ...] | None = None
@@ -194,24 +200,23 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         if self.cache_url is not None:
             _parse_url_scheme(self.cache_url)
+        if self.allowed_hosts:
+            validate_allowed_host_patterns(self.allowed_hosts)
         if self.trust_proxy_identity and self.identity_source is None:
             raise ValueError(
                 "MCPConfig.trust_proxy_identity=True requires identity_source (IapIdentitySource, MtlsIdentitySource, or CallableIdentitySource)"
             )
         if self.identity_source is not None and not self.trust_proxy_identity:
             raise ValueError("MCPConfig.identity_source requires trust_proxy_identity=True")
-        if self.session_ttl_seconds <= 0:
-            raise ValueError("MCPConfig.session_ttl_seconds must be positive")
-        if self.max_sessions < 0:
-            raise ValueError("MCPConfig.max_sessions must be non-negative")
+        require_positive_int(self.max_blob_bytes, "MCPConfig.max_blob_bytes")
+        require_positive_finite(self.session_ttl_seconds, "MCPConfig.session_ttl_seconds")
+        require_non_negative_int(self.max_sessions, "MCPConfig.max_sessions")
         if self.default_log_level not in MCP_LOG_LEVELS:
             raise ValueError(f"MCPConfig.default_log_level must be one of {MCP_LOG_LEVELS}")
-        if self.sse_heartbeat_seconds <= 0:
-            raise ValueError("MCPConfig.sse_heartbeat_seconds must be positive")
-        if self.max_streams_per_owner < 0:
-            raise ValueError("MCPConfig.max_streams_per_owner must be non-negative")
-        if self.max_subscriptions_per_session < 0:
-            raise ValueError("MCPConfig.max_subscriptions_per_session must be non-negative")
+        require_positive_finite(self.sse_heartbeat_seconds, "MCPConfig.sse_heartbeat_seconds")
+        require_non_negative_int(self.max_streams_per_owner, "MCPConfig.max_streams_per_owner")
+        require_positive_int(self.max_subscriptions_per_session, "MCPConfig.max_subscriptions_per_session")
+        require_positive_finite(self.confirmation_timeout_seconds, "MCPConfig.confirmation_timeout_seconds")
         if self.subscription_authorizer is not None and not callable(self.subscription_authorizer):
             raise TypeError("MCPConfig.subscription_authorizer must be callable")
         for mime in self.ui_mime_types or ():

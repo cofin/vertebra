@@ -11,7 +11,6 @@ import random
 import sys
 import threading
 import time
-import types
 import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable
@@ -22,10 +21,7 @@ from typing import (
     Final,
     Literal,
     Protocol,
-    Union,
     cast,
-    get_args,
-    get_origin,
     overload,
     runtime_checkable,
 )
@@ -34,6 +30,7 @@ import msgspec
 
 from vertebra.db.driver.capabilities import QueueEntry
 from vertebra.framework.di import DIContext, DIRegistrationError, DIRegistry, MissingProviderError
+from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.module_loader import import_string
@@ -657,16 +654,6 @@ class MemoryQueueBackend:
         self._leases.clear()
 
 
-def _unwrap_optional_annotation(annotation: Any) -> Any:
-    """Return the non-None member of a single-member Optional union, or the original annotation."""
-    origin = get_origin(annotation)
-    if origin is Union or origin is types.UnionType:
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return annotation
-
-
 class QueueService:
     """Multi-lane background task queue service supporting pluggable distributed backends."""
 
@@ -873,7 +860,7 @@ class QueueService:
             existing = self._owned_app_di_contexts.get(task_registry)
             if existing is not None:
                 return existing
-            created = DIContext(task_registry, "app")
+            created = DIContext(task_registry, "app", allow_lazy_seeds=True)
             self._owned_app_di_contexts[task_registry] = created
             return created
 
@@ -917,7 +904,7 @@ class QueueService:
                         consumer=f"task {envelope.task_name!r} parameter {binding.name!r}",
                     )
             else:
-                candidate = _unwrap_optional_annotation(binding.annotation)
+                candidate = unwrap_optional_type(binding.annotation)
                 if candidate is TaskEnvelope and TaskEnvelope in task_registry.providers:
                     dep_key = TaskEnvelope
 
@@ -987,8 +974,14 @@ class QueueService:
                             "request",
                             parent=parent_app_ctx,
                             seeds=request_seeds,
+                            allow_lazy_seeds=True,
                         ) as request_ctx,
-                        DIContext(task_registry, "handler", parent=request_ctx) as handler_ctx,
+                        DIContext(
+                            task_registry,
+                            "handler",
+                            parent=request_ctx,
+                            allow_lazy_seeds=True,
+                        ) as handler_ctx,
                     ):
                         resolved_kwargs = await self._resolve_task_kwargs(tdef.fn, envelope, task_registry, handler_ctx)
                         result = tdef.fn(*envelope.args, **resolved_kwargs)
@@ -1000,6 +993,7 @@ class QueueService:
                         "request",
                         parent=parent_app_ctx,
                         seeds=request_seeds,
+                        allow_lazy_seeds=True,
                     ) as request_ctx:
                         resolved_kwargs = await self._resolve_task_kwargs(tdef.fn, envelope, task_registry, request_ctx)
                         result = tdef.fn(*envelope.args, **resolved_kwargs)
@@ -1018,7 +1012,12 @@ class QueueService:
                         if inspect.isawaitable(result):
                             result = await result
                     else:
-                        async with DIContext(task_registry, innermost_scope, parent=parent_app_ctx) as active_ctx:
+                        async with DIContext(
+                            task_registry,
+                            innermost_scope,
+                            parent=parent_app_ctx,
+                            allow_lazy_seeds=True,
+                        ) as active_ctx:
                             resolved_kwargs = await self._resolve_task_kwargs(
                                 tdef.fn,
                                 envelope,

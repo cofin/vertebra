@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from typing import Any, Literal
+from urllib.parse import quote
 
 import msgspec
 
@@ -34,11 +35,26 @@ __all__ = [
     "SessionHistory",
     "SessionNotFoundError",
     "TurnResult",
+    "agent_turn_channel",
 ]
 
 _TERMINAL_EVENTS = frozenset({"done", "error", "confirmation_required"})
 _PRIVATE_MESSAGE_FIELDS = ("provider_replay", "pending_agent", "pending_confirmation", "pending_approvals")
 _LOGGER = logging.getLogger(__name__)
+
+
+def agent_turn_channel(turn_id: str, *, owner: str | None = None) -> str:
+    """Build an owner-scoped channel name for an agent turn stream.
+
+    Args:
+        turn_id: Server-generated turn identifier.
+        owner: Canonical caller owner key; defaults to ``"anonymous"`` when absent or blank.
+
+    Returns:
+        Percent-encoded channel topic isolating turns across callers.
+    """
+    resolved_owner = owner.strip() if isinstance(owner, str) and owner.strip() else ANONYMOUS_OWNER
+    return f"agent:turn:{quote(resolved_owner, safe='')}:{quote(turn_id, safe='')}"
 
 
 class SessionNotFoundError(Exception):
@@ -49,10 +65,17 @@ class ChatRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_un
     """Request payload for starting or continuing an agent conversation turn."""
 
     message: str
+    """User message text for the agent turn."""
     session_id: str | None = None
+    """Optional caller-selected session identifier."""
     agent_name: str | None = None
+    """Optional target agent name when running against an `AgentGroup`."""
     confirmation_token: str | None = None
+    """Optional approval token resuming a gated tool execution."""
     metadata: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Arbitrary caller metadata attached to the turn request."""
+    dynamic_context: dict[str, Any] | None = None
+    """Optional caller-supplied dynamic context, ignored unless `allow_client_dynamic_context=True`."""
 
 
 class TurnResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -111,11 +134,13 @@ class AgentChatController:
         base_path: str = "/agent",
         queue_service: Any = None,
         stream_broker: SseStreamBroker | None = None,
+        allow_client_dynamic_context: bool = False,
     ) -> None:
         self.runtime = runtime
         self.session_store = session_store if session_store is not None else MemorySessionStore()
         self.base_path = base_path.rstrip("/")
         self.queue_service = queue_service
+        self.allow_client_dynamic_context = bool(allow_client_dynamic_context)
         self._configured_broker = stream_broker
         self._resolved_broker: SseStreamBroker | None = None
         self._native_mount = False
@@ -345,8 +370,15 @@ class AgentChatController:
         prefix = self.base_path
 
         if method == "POST" and normalized_path == f"{prefix}/chat":
-            raw = decode_json(body)
-            req = msgspec.convert(raw, ChatRequest)
+            try:
+                raw = decode_json(body)
+                req = msgspec.convert(raw, ChatRequest)
+            except (msgspec.ValidationError, msgspec.DecodeError, ValueError):
+                return (
+                    400,
+                    {"content-type": "application/json"},
+                    encode_json_bytes({"error": "bad_request", "message": "Invalid chat request payload"}),
+                )
             stream_iter = await self.chat(req, context=context)
             resp_headers = {
                 "content-type": "text/event-stream",
@@ -356,15 +388,29 @@ class AgentChatController:
             return 200, resp_headers, stream_iter
 
         if method == "POST" and normalized_path == f"{prefix}/turns":
-            raw = decode_json(body)
-            req = msgspec.convert(raw, ChatRequest)
+            try:
+                raw = decode_json(body)
+                req = msgspec.convert(raw, ChatRequest)
+            except (msgspec.ValidationError, msgspec.DecodeError, ValueError):
+                return (
+                    400,
+                    {"content-type": "application/json"},
+                    encode_json_bytes({"error": "bad_request", "message": "Invalid turn request payload"}),
+                )
             result = await self.turns(req, context=context)
             resp_headers = {"content-type": "application/json"}
             return 200, resp_headers, encode_json_bytes(result)
 
         if method == "POST" and normalized_path == f"{prefix}/turns/async":
-            raw = decode_json(body)
-            req = msgspec.convert(raw, ChatRequest)
+            try:
+                raw = decode_json(body)
+                req = msgspec.convert(raw, ChatRequest)
+            except (msgspec.ValidationError, msgspec.DecodeError, ValueError):
+                return (
+                    400,
+                    {"content-type": "application/json"},
+                    encode_json_bytes({"error": "bad_request", "message": "Invalid queued turn request payload"}),
+                )
             ticket = await self.turns_async(req, context=context)
             resp_headers = {"content-type": "application/json"}
             return 202, resp_headers, encode_json_bytes(ticket)
@@ -388,8 +434,15 @@ class AgentChatController:
 
         if method == "POST" and normalized_path.startswith(f"{prefix}/confirmations/"):
             token = normalized_path[len(f"{prefix}/confirmations/") :]
-            raw = decode_json(body) if body else {}
-            dec_req = msgspec.convert(raw, ConfirmationDecisionRequest)
+            try:
+                raw = decode_json(body) if body else {}
+                dec_req = msgspec.convert(raw, ConfirmationDecisionRequest)
+            except (msgspec.ValidationError, msgspec.DecodeError, ValueError):
+                return (
+                    400,
+                    {"content-type": "application/json"},
+                    encode_json_bytes({"error": "bad_request", "message": "Invalid confirmation request payload"}),
+                )
             try:
                 res = await self.decide_confirmation(token, dec_req, context=context)
                 return 200, {"content-type": "application/json"}, encode_json_bytes(res)
@@ -432,6 +485,7 @@ class AgentChatController:
             confirmation_token=request.confirmation_token,
             history=tuple(history),
             metadata=request.metadata,
+            dynamic_context=request.dynamic_context if self.allow_client_dynamic_context else None,
         )
 
     async def _stream_turn(

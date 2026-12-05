@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -26,6 +27,7 @@ __all__ = (
     "create_channels_plugin",
 )
 
+_CACHED_CHANNELS_BACKEND_LOCK = threading.Lock()
 _CACHED_CHANNELS_BACKEND_CLS: type[Any] | None = None
 
 
@@ -68,19 +70,23 @@ if TYPE_CHECKING:
 
 def _get_channels_backend_cls() -> type[ChannelsBackend]:
     global _CACHED_CHANNELS_BACKEND_CLS
-    if _CACHED_CHANNELS_BACKEND_CLS is None:
-        base_mod = ensure_module("litestar.channels.backends.base", package="litestar")
-        base_cls = base_mod.ChannelsBackend
-        _CACHED_CHANNELS_BACKEND_CLS = type(
-            "ChannelsBackend",
-            (_ChannelsBackendImpl, base_cls),
-            {
-                "__module__": __name__,
-                "__doc__": _ChannelsBackendImpl.__doc__,
-                "__slots__": (),
-            },
-        )
-    return cast("type[ChannelsBackend]", _CACHED_CHANNELS_BACKEND_CLS)
+    cached = _CACHED_CHANNELS_BACKEND_CLS
+    if cached is not None:
+        return cast("type[ChannelsBackend]", cached)
+    with _CACHED_CHANNELS_BACKEND_LOCK:
+        if _CACHED_CHANNELS_BACKEND_CLS is None:
+            base_mod = ensure_module("litestar.channels.backends.base", package="litestar")
+            base_cls = base_mod.ChannelsBackend
+            _CACHED_CHANNELS_BACKEND_CLS = type(
+                "ChannelsBackend",
+                (_ChannelsBackendImpl, base_cls),
+                {
+                    "__module__": __name__,
+                    "__doc__": _ChannelsBackendImpl.__doc__,
+                    "__slots__": (),
+                },
+            )
+        return cast("type[ChannelsBackend]", _CACHED_CHANNELS_BACKEND_CLS)
 
 
 def __getattr__(name: str) -> Any:

@@ -551,8 +551,8 @@ def test_live_state_plugin_mounts_at_normalized_prefix_and_registers_rooms_and_d
     assert plugin.prefix == "/_live"
     assert app.state["live_state_mount"] is mount
     assert app.state["live_state_rooms"]["team:counter"] is room
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("live_state_mount") is mount
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("live_state_mount") is mount
     check_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/live-check")])
     assert check_spec.invoker(Request.from_parts("GET", "/live-check", b"")) is True
     assert [(mounted_prefix, target) for mounted_prefix, target, _ in app.mounts] == [("/_live", mount)]
@@ -562,3 +562,9 @@ def test_live_state_plugin_rejects_the_root_prefix(mount: LiveStateTicketMount) 
     """A LiveState mount cannot take over the application root."""
     with pytest.raises(ValueError, match="non-root prefix"):
         LiveStatePlugin(mount, prefix="/")
+
+
+def test_split_headers_joins_repeated_http2_cookie_headers() -> None:
+    """Repeated HTTP/2 cookie headers are joined with '; ' instead of overwriting."""
+    parsed = realtime_auth._split_headers([("cookie", "a=1"), ("cookie", "b=2"), ("cookie", "c=3")])
+    assert parsed.cookie == "a=1; b=2; c=3"

@@ -40,7 +40,7 @@ from vertebra.extensions.litestar import (
 from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
-from vertebra.framework.params import FromBody, FromHeader
+from vertebra.framework.params import FromHeader, RequestBody
 from vertebra.server import _dispatch
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
@@ -419,13 +419,13 @@ def test_request_body_and_asgi_scope_bitmask_slot_lifecycle() -> None:
 def test_compile_handler_spec_specializes_simple_extractors() -> None:
     """Verify typed Request fast path, RequestParams body/header extractors, and reserved-kwarg rejection."""
 
-    def body_handler(body: FromBody[bytes]) -> bytes:
+    def body_handler(body: RequestBody[bytes]) -> bytes:
         return body
 
     def request_handler(req: Request) -> Request:
         return req
 
-    def multi_handler(req: Request, body: FromBody[bytes], x_id: FromHeader[int]) -> tuple[str, str, bytes, int]:
+    def multi_handler(req: Request, body: RequestBody[bytes], x_id: FromHeader[int]) -> tuple[str, str, bytes, int]:
         return req.method, req.path, body, x_id
 
     def any_handler(req: Any) -> Any:
@@ -697,9 +697,13 @@ def test_asgi_scope_setdefault_pop_and_async_one_arg_extractor() -> None:
     assert state == {"ready": True}
     assert scope.pop("state") == {"ready": True}
     assert "state" not in scope
+    existing_extensions = scope.setdefault("extensions", {"custom": {}})
+    assert isinstance(existing_extensions, dict)
+    assert existing_extensions == scope["extensions"]
+    del scope["extensions"]
     assert scope.setdefault("extensions", {"custom": {}}) == {"custom": {}}
 
-    async def echo_body(body: FromBody[bytes]) -> bytes:
+    async def echo_body(body: RequestBody[bytes]) -> bytes:
         return body
 
     class BytearrayReq:
@@ -811,3 +815,172 @@ def test_native_batch_leaves_plain_struct_for_json_encoding(monkeypatch: pytest.
     assert _dispatch._try_submit_native_special_return(_OrderStatus(order_id=3), 7) is False
     assert _dispatch._is_potential_special_return(_OrderStatus(order_id=3)) is False
     assert submitted == []
+
+
+@pytest.mark.anyio
+async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlimited_body() -> None:
+    """_replay_receive delegates to upstream receive() after buffered replay and skips 10 MiB cap when unlimited."""
+    from types import SimpleNamespace
+
+    from vertebra.server._asgi._runner import AsgiRunner
+    from vertebra.server._rsgi._adapter import RsgiAdapter
+
+    disconnect_calls = 0
+    messages = [{"type": "http.request", "body": b"hello", "more_body": False}]
+    idx = 0
+
+    async def upstream_receive() -> dict[str, Any]:
+        nonlocal disconnect_calls, idx
+        if idx < len(messages):
+            msg = messages[idx]
+            idx += 1
+            return msg
+        disconnect_calls += 1
+        return {"type": "http.disconnect"}
+
+    class _FallbackBypass:
+        def __init__(self) -> None:
+            self._app = SimpleNamespace(request_max_body_size=None)
+
+        async def dispatch(self, scope: Any, receive: Any, send: Any) -> None:
+            del scope, send
+            await receive()
+            return None
+
+    seen_after_body: list[str] = []
+
+    async def fallback_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            seen_after_body.append(scope["type"])
+            return
+        first = await receive()
+        assert first["body"] == b"hello"
+        second = await receive()
+        seen_after_body.append(second["type"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    wrapped = wrap_asgi_fastpath(_FallbackBypass(), fallback_app)
+    send = AsgiSend(request_id=1)
+    await wrapped({"type": "lifespan"}, upstream_receive, send)
+    await wrapped({"type": "http", "method": "POST", "path": "/echo"}, upstream_receive, send)
+    assert seen_after_body == ["lifespan", "http.disconnect"]
+    assert disconnect_calls == 1
+
+    big_payload = b"x" * (11 * 1024 * 1024)
+    big_scope = AsgiScope.from_parts(method="POST", path="/upload", body=big_payload)
+    big_send = AsgiSend(request_id=2)
+
+    async def accept_big(scope: Any, receive: Any, send: Any) -> None:
+        del scope, receive
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"accepted", "more_body": False})
+
+    wrapped_big = wrap_asgi_fastpath(_FallbackBypass(), accept_big)
+    await wrapped_big(big_scope, upstream_receive, big_send)
+    assert big_send.response.status == 200
+
+    async def dummy_asgi(scope: Any, receive: Any, send: Any) -> None:
+        del scope, receive, send
+
+    runner = AsgiRunner(dummy_asgi, mount_prefix="/api")
+    non_matching = runner._build_scope_from_stub(
+        SimpleNamespace(method="GET", path="/api2/users", raw_path=b"/api2/users")
+    )
+    assert non_matching["path"] == "/api2/users"
+    assert non_matching["raw_path"] == b"/api2/users"
+    matching = runner._build_scope_from_stub(SimpleNamespace(method="GET", path="/api/users", raw_path=b"/api/users"))
+    assert matching["path"] == "/users"
+    assert matching["raw_path"] == b"/users"
+
+    seen_rsgi_paths: list[str] = []
+
+    async def rsgi_app(scope: Any, protocol: Any) -> None:
+        seen_rsgi_paths.append(scope.path)
+        protocol.response_bytes(200, [], b"ok")
+
+    rsgi_adapter = RsgiAdapter(rsgi_app, mount_prefix="/api")
+    await rsgi_adapter.run_single(SimpleNamespace(method="GET", path="/api2/items", request_id=1))
+    await rsgi_adapter.run_single(SimpleNamespace(method="GET", path="/api/items", request_id=2))
+    assert seen_rsgi_paths == ["/api2/items", "/items"]
+
+
+@pytest.mark.anyio
+async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_lifespan() -> None:
+    """AsgiRunner handles Starlette State without .get(), prefers dispatch_async, and shares lifespan across threads."""
+    import concurrent.futures
+    import threading
+
+    from starlette.datastructures import State
+
+    from vertebra.server._asgi._runner import AsgiRunner
+    from vertebra.server.worker import _enter_shared_asgi_lifespan
+
+    finalized: list[Any] = []
+
+    class _Plugin:
+        def ensure_finalized(self, app: Any) -> None:
+            finalized.append(app)
+
+    class _DualFastpath:
+        def dispatch(self, _request: Any) -> Any:
+            raise AssertionError("sync dispatch must not be called by AsgiRunner")
+
+        async def dispatch_async(self, scope: Any, receive: Any, send: Any, *, body: bytes | None = None) -> Any:
+            del scope, receive, send
+            return 200, [(b"content-type", b"text/plain")], body or b"async-ok"
+
+        def wrap_asgi(self, fallback_app: Any) -> Any:
+            return wrap_asgi_fastpath(self, fallback_app)
+
+    class _App:
+        def __init__(self) -> None:
+            self.state = State()
+            self.state.vertebra_plugin = _Plugin()
+            self.__vertebra_fastpath__ = _DualFastpath()
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            del scope, receive, send
+
+    app = _App()
+    runner = AsgiRunner(app)
+    assert finalized == [app]
+    resp = await runner.run_single(type("Req", (), {"method": "GET", "path": "/", "body": b"hi", "request_id": 1})())
+    assert resp.status == 200
+    assert resp.body == b"hi"
+
+    events: list[str] = []
+    barrier = threading.Barrier(2)
+
+    async def lifespan_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    events.append("startup")
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    events.append("shutdown")
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    try:
+
+        def _worker() -> None:
+            with _enter_shared_asgi_lifespan(lifespan_app, loop=loop):
+                barrier.wait(timeout=5)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker)
+            f2 = pool.submit(_worker)
+            f1.result(timeout=5)
+            f2.result(timeout=5)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5)
+        loop.close()
+
+    assert events == ["startup", "shutdown"]

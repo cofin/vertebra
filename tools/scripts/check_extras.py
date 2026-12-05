@@ -33,6 +33,7 @@ _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "advanced_alchemy",
     "alembic",
     "attrs",
+    "channels",
     "django",
     "django_spanner",
     "duckdb_engine",
@@ -42,13 +43,16 @@ _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "google.adk",
     "google.cloud.sqlalchemy_spanner",
     "litestar",
+    "ninja",
     "pandas",
     "polars",
     "pydantic",
+    "rest_framework",
     "sqlalchemy",
     "sqlalchemy_bigquery",
     "sqlspec",
     "starlette",
+    "werkzeug",
 )
 """Frameworks, ORMs, and model or dataframe libraries the user's app brings; Vertebra declares no extra for them."""
 
@@ -60,8 +64,11 @@ _APP_PROVIDED_DISTS: frozenset[str] = frozenset(
         "advanced-alchemy",
         "alembic",
         "attrs",
+        "channels",
         "django",
         "django-google-spanner",
+        "django-ninja",
+        "djangorestframework",
         "duckdb-engine",
         "fastapi",
         "flask",
@@ -76,6 +83,7 @@ _APP_PROVIDED_DISTS: frozenset[str] = frozenset(
         "sqlalchemy-spanner",
         "sqlspec",
         "starlette",
+        "werkzeug",
     }
 )
 

@@ -43,8 +43,8 @@ async def health() -> dict[str, str]:
 
 
 def create_app() -> Vertebra:
-    version = Router(prefix="/v1", route_handlers=[ItemController])
-    api = Router(prefix="/api", route_handlers=[version])
+    version = Router(path="/v1", route_handlers=[ItemController])
+    api = Router(path="/api", route_handlers=[version])
     return Vertebra(route_handlers=[health, api])
 
 
@@ -292,7 +292,7 @@ app = Vertebra(route_handlers=[ping_route])
 
 ## Path, Query, Header & Cookie Parameters
 
-Extract path parameters from placeholders like `{name}` or typed variants (`int`, `float`, `uuid`, `path`), or annotate parameters explicitly with markers imported directly from `vertebra` (`from vertebra import Body, FromCookie, FromHeader, FromPath, FromQuery, JSONBody, MsgPackBody, Parameter`):
+Extract path parameters from placeholders like `{name}` or typed variants (`int`, `float`, `uuid`, `path`), or annotate parameters explicitly with markers imported directly from `vertebra` (`from vertebra import Body, CookieParameter, FromCookie, FromHeader, FromPath, FromQuery, HeaderParameter, JSONBody, MsgPackBody, PathParameter, QueryParameter`):
 
 ```python
 from typing import Annotated
@@ -302,7 +302,8 @@ from vertebra import (
     FromHeader,
     FromPath,
     FromQuery,
-    Parameter,
+    HeaderParameter,
+    QueryParameter,
     Vertebra,
     get,
 )
@@ -312,9 +313,9 @@ from vertebra import (
 async def search_items(
     tenant_id: FromPath[str],
     q: FromQuery[str],
-    limit: Annotated[int, Parameter(query="limit", ge=1, le=100, default=20)] = 20,
+    limit: Annotated[int, QueryParameter("limit", ge=1, le=100, default=20)] = 20,
     request_id: Annotated[
-        str, Parameter(header="X-Request-Id", default="none")
+        str, HeaderParameter("X-Request-Id", default="none")
     ] = "none",
     user_agent: FromHeader[str | None] = None,
     session_id: FromCookie[str | None] = None,
@@ -332,7 +333,7 @@ async def search_items(
 app = Vertebra(route_handlers=[search_items])
 ```
 
-At startup, Vertebra compiles all path, query, header, and cookie declarations for a route and its transitive DI providers into a single `msgspec.Struct` and validates incoming requests in one shot. Numeric and string constraints on `Parameter(...)` (`ge`, `gt`, `le`, `lt`, `multiple_of`, `min_length`, `max_length`, `pattern`) are enforced directly by `msgspec.Meta` during that single validation pass.
+At startup, Vertebra compiles all path, query, header, and cookie declarations for a route and its transitive DI providers into a single `msgspec.Struct` and validates incoming requests in one shot. Numeric and string constraints on `QueryParameter`, `HeaderParameter`, `CookieParameter`, and `PathParameter` (`ge`, `gt`, `le`, `lt`, `multiple_of`, `min_length`, `max_length`, `pattern`) are enforced directly by `msgspec.Meta` during that single validation pass.
 
 Header parameter wire names are normalized to lowercase and matched case-insensitively (`X-Request-Id`, `x-request-id`, and `FromHeader[str]` all resolve to the same lowercase header key). If a route handler and one of its dependencies declare incompatible types, defaults, or constraints for the same `(location, wire_name)` parameter key, Vertebra rejects the route at startup with `ParamConflictError`.
 

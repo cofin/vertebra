@@ -1,7 +1,8 @@
-"""Channels pub/sub backend for Flask applications."""
+"""Channels pub/sub backend with per-subscriber fan-out queues for Flask applications."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import queue
 import threading
@@ -34,20 +35,71 @@ class ChannelMessage(msgspec.Struct, frozen=True, gc=False):
     """Typed pub/sub message frame."""
 
     channel: str
+    """Channel name on which the message was published."""
+
     data: bytes
+    """Raw UTF-8 or binary message payload."""
+
+
+class _SubscriberIterator:
+    """Blocking iterator owning a dedicated bounded fan-out queue with eager registration."""
+
+    __slots__ = ("_backend", "_channels", "_closed", "_queue")
+
+    def __init__(
+        self,
+        backend: ChannelsBackend,
+        sub_queue: queue.Queue[ChannelMessage | None],
+        channels: frozenset[str] | None,
+    ) -> None:
+        self._backend = backend
+        self._queue = sub_queue
+        self._channels = channels
+        self._closed = False
+
+    def __iter__(self) -> Iterator[ChannelMessage]:
+        return self
+
+    def __next__(self) -> ChannelMessage:
+        while not self._closed:
+            try:
+                item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._backend._closed:
+                    self.close()
+                    raise StopIteration from None
+                continue
+            if item is None:
+                self.close()
+                raise StopIteration
+            active_filter = self._channels if self._channels is not None else self._backend._subscribed_snapshot()
+            if active_filter and item.channel not in active_filter:
+                continue
+            return item
+        raise StopIteration
+
+    def close(self) -> None:
+        """Unregister this subscriber's queue from the owning ``ChannelsBackend``."""
+        if self._closed:
+            return
+        self._closed = True
+        self._backend._remove_subscriber(self._queue)
 
 
 class ChannelsBackend:
-    """Synchronous pub/sub channel backend for Flask powered by SyncNotificationSource."""
+    """Synchronous pub/sub channel backend for Flask with per-subscriber fan-out queues."""
 
     __slots__ = (
         "_bus",
         "_closed",
+        "_maxsize",
         "_node_id",
+        "_pending",
         "_pump_lock",
         "_pump_thread",
-        "_queue",
+        "_sub_lock",
         "_subscribed_channels",
+        "_subscribers",
         "_sync_notification_source",
     )
 
@@ -60,12 +112,16 @@ class ChannelsBackend:
         sync_notification_source: SyncNotificationSource | None = None,
         node_id: str | None = None,
         bus: ChannelBus | None = None,
+        maxsize: int = 256,
         **kwargs: Any,
     ) -> None:
         self._node_id = str(node_id) if node_id is not None else uuid.uuid4().hex
         self._closed = False
+        self._maxsize = max(1, int(maxsize))
         self._subscribed_channels: set[str] = set()
-        self._queue: queue.Queue[ChannelMessage | None] = queue.Queue(maxsize=256)
+        self._sub_lock = threading.Lock()
+        self._subscribers: list[tuple[queue.Queue[ChannelMessage | None], frozenset[str] | None]] = []
+        self._pending: collections.deque[ChannelMessage] = collections.deque(maxlen=self._maxsize)
         self._pump_lock = threading.Lock()
         self._pump_thread: threading.Thread | None = None
         if bus is not None:
@@ -84,10 +140,26 @@ class ChannelsBackend:
         self._bus.add_listener(self._on_bus_message)
 
     def _on_bus_message(self, ch: str, payload: bytes) -> None:
-        """Enqueue message payload for active channel subscriptions."""
-        if not self._subscribed_channels or ch in self._subscribed_channels:
-            with contextlib.suppress(queue.Full):
-                self._queue.put_nowait(ChannelMessage(channel=ch, data=payload))
+        """Fan out incoming messages to every matching subscriber queue."""
+        msg = ChannelMessage(channel=ch, data=payload)
+        with self._sub_lock:
+            delivered = False
+            for sub_queue, sub_channels in self._subscribers:
+                target_filter = sub_channels if sub_channels is not None else self._subscribed_channels
+                if not target_filter or ch in target_filter:
+                    delivered = True
+                    with contextlib.suppress(queue.Full):
+                        sub_queue.put_nowait(msg)
+            if not delivered and self._subscribed_channels and ch in self._subscribed_channels:
+                self._pending.append(msg)
+
+    def _subscribed_snapshot(self) -> frozenset[str]:
+        with self._sub_lock:
+            return frozenset(self._subscribed_channels)
+
+    def _remove_subscriber(self, target_queue: queue.Queue[ChannelMessage | None]) -> None:
+        with self._sub_lock:
+            self._subscribers = [(q, chs) for q, chs in self._subscribers if q is not target_queue]
 
     @property
     def bus(self) -> ChannelBus:
@@ -102,7 +174,8 @@ class ChannelsBackend:
     @property
     def subscribed_channels(self) -> tuple[str, ...]:
         """Return the currently subscribed channels."""
-        return tuple(sorted(self._subscribed_channels))
+        with self._sub_lock:
+            return tuple(sorted(self._subscribed_channels))
 
     def publish(self, channel: str, message: bytes | str | dict[str, Any]) -> None:
         """Synchronously publish a message payload to channel."""
@@ -119,47 +192,64 @@ class ChannelsBackend:
     def subscribe(self, channels: Iterable[str]) -> None:
         """Synchronously subscribe to notification channels."""
         topics = tuple(channels)
-        self._subscribed_channels.update(topics)
+        with self._sub_lock:
+            self._subscribed_channels.update(topics)
         if self._sync_notification_source is not None:
             self._sync_notification_source.subscribe(topics)
 
     def unsubscribe(self, channels: Iterable[str]) -> None:
         """Synchronously unsubscribe from notification channels."""
         topics = tuple(channels)
-        for t in topics:
-            self._subscribed_channels.discard(t)
+        with self._sub_lock:
+            for t in topics:
+                self._subscribed_channels.discard(t)
         if self._sync_notification_source is not None:
             self._sync_notification_source.unsubscribe(topics)
 
     def listen(self, channels: Iterable[str] | None = None) -> Iterator[ChannelMessage]:
-        """Blocking synchronous generator yielding local and cross-node ChannelMessage items."""
+        """Create an eagerly registered blocking fan-out iterator over ``ChannelMessage`` items."""
         if self._closed:
-            return
+            return iter(())
+        topic_filter: frozenset[str] | None = None
         if channels is not None:
-            self.subscribe(channels)
+            topics = tuple(channels)
+            topic_filter = frozenset(topics)
+            self.subscribe(topics)
+
+        sub_queue: queue.Queue[ChannelMessage | None] = queue.Queue(maxsize=self._maxsize)
+        with self._sub_lock:
+            if self._closed:
+                return iter(())
+            if self._pending:
+                remaining: collections.deque[ChannelMessage] = collections.deque(maxlen=self._maxsize)
+                while self._pending:
+                    pending_msg = self._pending.popleft()
+                    if topic_filter is None or pending_msg.channel in topic_filter:
+                        with contextlib.suppress(queue.Full):
+                            sub_queue.put_nowait(pending_msg)
+                    else:
+                        remaining.append(pending_msg)
+                self._pending = remaining
+            self._subscribers.append((sub_queue, topic_filter))
 
         if self._sync_notification_source is not None:
             self._ensure_pump_thread()
 
-        while not self._closed:
-            try:
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            if self._subscribed_channels and item.channel not in self._subscribed_channels:
-                continue
-            yield item
+        return _SubscriberIterator(self, sub_queue, topic_filter)
 
     def close(self) -> None:
-        """Close sync channels backend and release underlying resources."""
-        self._closed = True
-        with contextlib.suppress(queue.Full):
-            self._queue.put_nowait(None)
+        """Close sync channels backend, wake all active subscribers, and release resources."""
+        with self._sub_lock:
+            self._closed = True
+            subscribers = list(self._subscribers)
+            self._subscribers.clear()
+            self._pending.clear()
+            self._subscribed_channels.clear()
+        for sub_queue, _ in subscribers:
+            with contextlib.suppress(queue.Full):
+                sub_queue.put_nowait(None)
         self._bus.remove_listener(self._on_bus_message)
         self._bus.close()
-        self._subscribed_channels.clear()
 
     def _ensure_pump_thread(self) -> None:
         """Start background pump forwarding remote SyncNotificationSource events into self._bus."""

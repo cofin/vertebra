@@ -15,7 +15,7 @@ from tools.benchmarks.apps._data_backend import (
 )
 from vertebra._vertebra import Response
 from vertebra.framework._app import Vertebra
-from vertebra.framework.params import FromBody, FromPath
+from vertebra.framework.params import FromPath, RequestBody
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ("create_native_data_app", "native_data_app")
@@ -85,7 +85,7 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         return Response(200, payload, _BINARY_HEADERS)
 
     @app.put("/object/{key}")
-    async def put_object_endpoint(key: FromPath[str], body: FromBody[bytes] = b"") -> Response:
+    async def put_object_endpoint(key: FromPath[str], body: RequestBody[bytes] = b"") -> Response:
         """Store an object payload by key and return its persisted byte length."""
         size = await resolved_backend.put_object(key, body)
         return Response(200, encode_json_bytes({"key": key, "size": size}), _JSON_HEADERS)

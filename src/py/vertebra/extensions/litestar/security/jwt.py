@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -23,22 +25,23 @@ __all__ = (
     "create_jwt_authentication_mechanism",
 )
 
+_CACHED_MECHANISM_LOCK = threading.Lock()
 _CACHED_MECHANISM_CLS: type[Any] | None = None
 
 
 class BearerTokenSlot:
     """Synchronous credential slot extracting Bearer tokens from the Authorization header."""
 
-    __slots__ = ("name",)
+    __slots__ = ("_sec_mod", "name")
 
     def __init__(self, name: str = "bearer") -> None:
         """Initialize the bearer token slot."""
-        ensure_module("litestar_security", package="litestar-security")
+        self._sec_mod = ensure_module("litestar_security", package="litestar-security")
         self.name = name
 
     def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Any:
         """Extract Bearer credential from connection headers."""
-        sec_mod = ensure_module("litestar_security", package="litestar-security")
+        sec_mod = self._sec_mod
         auth_header = connection.headers.get("authorization")
         if not auth_header:
             return sec_mod.NoCredentials()
@@ -54,7 +57,7 @@ class BearerTokenSlot:
 class JWTAuthenticator:
     """Async credential verifier delegating HS256 or asymmetric JWKS validation to neutral guards."""
 
-    __slots__ = ("_guard", "_jwks_verifier", "name", "participates_by_default", "slot")
+    __slots__ = ("_guard", "_jwks_verifier", "_sec_mod", "name", "participates_by_default", "slot")
 
     def __init__(
         self,
@@ -74,7 +77,7 @@ class JWTAuthenticator:
         carry. A JWKS verifier checks the ones in its own ``JWKSConfig``, so
         combining them with ``jwks_verifier`` is rejected.
         """
-        ensure_module("litestar_security", package="litestar-security")
+        self._sec_mod = ensure_module("litestar_security", package="litestar-security")
         if jwks_verifier is None and secret is None:
             msg = "Either secret or jwks_verifier must be provided"
             raise ValueError(msg)
@@ -98,7 +101,7 @@ class JWTAuthenticator:
     ) -> Any:
         """Verify the presented JWT token and produce claims."""
         _ = connection
-        sec_mod = ensure_module("litestar_security", package="litestar-security")
+        sec_mod = self._sec_mod
         token = getattr(credential, "value", credential)
         if not isinstance(token, str):
             return sec_mod.InvalidCredentials("Invalid token format")
@@ -110,13 +113,22 @@ class JWTAuthenticator:
             else:
                 return sec_mod.InvalidCredentials("JWT verifier is not configured")
             claims = dict(principal.claims)
-        except Exception as exc:
-            return sec_mod.InvalidCredentials(f"Invalid or expired JWT: {exc}")
+        except (RuntimeError, OSError, TimeoutError, ConnectionError):
+            if self._jwks_verifier is not None:
+                return sec_mod.VerificationUnavailable()
+            return sec_mod.InvalidCredentials("Invalid or expired JWT")
+        except Exception:
+            return sec_mod.InvalidCredentials("Invalid or expired JWT")
 
         expires_at: datetime | None = None
         exp = claims.get("exp")
-        if isinstance(exp, (int, float)):
-            expires_at = datetime.fromtimestamp(exp, tz=UTC)
+        if exp is not None:
+            if not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(exp):
+                return sec_mod.InvalidCredentials("Invalid JWT expiration claim")
+            try:
+                expires_at = datetime.fromtimestamp(exp, tz=UTC)
+            except (OverflowError, OSError, ValueError):
+                return sec_mod.InvalidCredentials("Invalid JWT expiration claim")
 
         evidence = sec_mod.AuthenticationEvidence(
             mechanism=self.name,
@@ -130,19 +142,19 @@ class JWTAuthenticator:
 class JWTIdentityResolver:
     """Async identity resolver mapping verified JWT claims to a Principal."""
 
-    __slots__ = ("_principal_factory",)
+    __slots__ = ("_principal_factory", "_sec_mod")
 
     def __init__(
         self,
         principal_factory: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         """Initialize the identity resolver with an optional principal factory."""
-        ensure_module("litestar_security", package="litestar-security")
+        self._sec_mod = ensure_module("litestar_security", package="litestar-security")
         self._principal_factory = principal_factory
 
     async def resolve(self, claims: dict[str, Any]) -> Any:
         """Resolve verified claims to an application principal."""
-        sec_mod = ensure_module("litestar_security", package="litestar-security")
+        sec_mod = self._sec_mod
         sub = claims.get("sub")
         if sub is None:
             return sec_mod.InvalidCredentials("Missing subject claim in JWT")
@@ -210,18 +222,22 @@ if TYPE_CHECKING:
 
 def _get_mechanism_cls() -> type[JWTAuthenticationMechanism]:
     global _CACHED_MECHANISM_CLS
-    if _CACHED_MECHANISM_CLS is None:
-        sec_mod = ensure_module("litestar_security", package="litestar-security")
-        base_cls = sec_mod.AuthenticationMechanism
-        _CACHED_MECHANISM_CLS = type(
-            "JWTAuthenticationMechanism",
-            (_JWTAuthenticationMechanismImpl, base_cls),
-            {
-                "__module__": __name__,
-                "__doc__": _JWTAuthenticationMechanismImpl.__doc__,
-            },
-        )
-    return cast("type[JWTAuthenticationMechanism]", _CACHED_MECHANISM_CLS)
+    cached = _CACHED_MECHANISM_CLS
+    if cached is not None:
+        return cast("type[JWTAuthenticationMechanism]", cached)
+    with _CACHED_MECHANISM_LOCK:
+        if _CACHED_MECHANISM_CLS is None:
+            sec_mod = ensure_module("litestar_security", package="litestar-security")
+            base_cls = sec_mod.AuthenticationMechanism
+            _CACHED_MECHANISM_CLS = type(
+                "JWTAuthenticationMechanism",
+                (_JWTAuthenticationMechanismImpl, base_cls),
+                {
+                    "__module__": __name__,
+                    "__doc__": _JWTAuthenticationMechanismImpl.__doc__,
+                },
+            )
+        return cast("type[JWTAuthenticationMechanism]", _CACHED_MECHANISM_CLS)
 
 
 def __getattr__(name: str) -> Any:

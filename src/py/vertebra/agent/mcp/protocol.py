@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from email.errors import HeaderParseError
 from typing import Any
+from urllib.parse import unquote
 
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 
@@ -19,6 +20,7 @@ MCP_NAME_FIELDS = {"tools/call": "name", "resources/read": "uri", "prompts/get":
 SESSION_NAME_FIELDS = {
     **MCP_NAME_FIELDS,
     "skills/get": "name",
+    "skills/read_file": "name",
     "resources/subscribe": "uri",
     "resources/unsubscribe": "uri",
     "tasks/get": "taskId",
@@ -29,10 +31,31 @@ MCP_HTTP_ACCEPT = "application/json, text/event-stream"
 
 _BASE64_PREFIX = "=?base64?"
 _BASE64_SUFFIX = "?="
+_MIN_BASE64_SENTINEL_LEN = len(_BASE64_PREFIX) + len(_BASE64_SUFFIX)
 _HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _PLAIN_HEADER_VALUE = re.compile(r"[\t -~]*")
 _MAX_SAFE_INTEGER = (1 << 53) - 1
+_MAX_SCHEMA_DEPTH = 64
+_MAX_SCHEMA_VISITS = 10_000
 _HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
+_UNREACHABLE_CHILDREN = (
+    "items",
+    "prefixItems",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "propertyNames",
+    "patternProperties",
+    "dependentSchemas",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+)
 
 type MCPParameterHeaders = tuple[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]], ...]
 
@@ -66,9 +89,9 @@ def encode_mcp_header_value(value: str) -> str:
 
 
 def decode_mcp_header_value(value: str) -> str:
-    """Decode a valid routing field value, rejecting malformed transport metadata."""
+    """Decode a valid routing field value, rejecting malformed or overlapping transport sentinels."""
     if value.startswith(_BASE64_PREFIX):
-        if not value.endswith(_BASE64_SUFFIX):
+        if len(value) < _MIN_BASE64_SENTINEL_LEN or not value.endswith(_BASE64_SUFFIX):
             raise ValueError("Incomplete MCP Base64 sentinel")
         body = value[len(_BASE64_PREFIX) : -len(_BASE64_SUFFIX)]
         try:
@@ -85,7 +108,7 @@ def decode_mcp_header_value(value: str) -> str:
 
 def decode_session_header_value(value: str) -> str:
     """Decode the header codecs accepted by the session transport."""
-    if not value.startswith("=?") or not value.endswith("?="):
+    if len(value) < 4 or not value.startswith("=?") or not value.endswith("?="):
         return value
     inner = value[2:-2].split("?")
     if len(inner) == 2 and inner[0].lower() in ("base64", "b"):
@@ -102,68 +125,162 @@ def decode_session_header_value(value: str) -> str:
         return value
 
 
+def _resolve_header_value_type(raw_type: Any) -> type[str] | type[int] | type[bool] | None:
+    """Extract the scalar header type from a JSON Schema 2020-12 string or list-valued ``type``."""
+    if isinstance(raw_type, str):
+        return _HEADER_TYPES.get(raw_type)
+    if isinstance(raw_type, list) and raw_type and all(isinstance(item, str) for item in raw_type):
+        non_null = [item for item in raw_type if item != "null"]
+        if len(non_null) == 1:
+            return _HEADER_TYPES.get(non_null[0])
+    return None
+
+
+def _resolve_local_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:
+    """Resolve an RFC 6901 local JSON Pointer fragment (with percent-decoding and ``~1``/``~0`` unescaping)."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    current: Any = root
+    for raw_token in ref[2:].split("/"):
+        token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
+        if isinstance(current, Mapping):
+            if token not in current:
+                return None
+            current = current[token]
+        elif isinstance(current, list):
+            if not token.isascii() or not token.isdigit():
+                return None
+            idx = int(token)
+            if idx >= len(current):
+                return None
+            current = current[idx]
+        else:
+            return None
+    return current if isinstance(current, Mapping) else None
+
+
+def is_valid_mcp_header_name(name: Any) -> bool:
+    """Return True when ``name`` is a non-empty RFC 9110 header token."""
+    return isinstance(name, str) and _HEADER_TOKEN.fullmatch(name) is not None
+
+
 def compile_mcp_parameter_headers(schema: Mapping[str, Any]) -> MCPParameterHeaders:
-    """Resolve validated tool header annotations to case-sensitive instance paths."""
+    """Resolve validated tool header annotations to case-sensitive instance paths.
+
+    Resolves local ``$ref`` pointers using RFC 6901 unescaping, supports JSON Schema 2020-12
+    list-valued ``type`` declarations (such as ``["string", "null"]``), memoizes header-free
+    definition subtrees, and enforces depth (``64``) and node-visit (``10_000``) bounds.
+    """
     fields: list[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]]] = []
     seen: set[str] = set()
-    schema_children = (
-        "items",
-        "prefixItems",
-        "contains",
-        "additionalProperties",
-        "unevaluatedProperties",
-        "unevaluatedItems",
-        "propertyNames",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-        "allOf",
-        "anyOf",
-        "oneOf",
-        "not",
-        "if",
-        "then",
-        "else",
-    )
+    header_free: set[int] = set()
+    reached_defs: set[int] = set()
+    active_refs: set[str] = set()
+    visits = 0
 
-    def visit(node: Mapping[str, Any], path: tuple[str, ...], reachable: bool) -> None:
+    def visit(node: Mapping[str, Any], path: tuple[str, ...], reachable: bool, depth: int) -> tuple[bool, bool]:
+        nonlocal visits
+        if depth > _MAX_SCHEMA_DEPTH:
+            raise ValueError("Schema exceeds maximum MCP parameter header depth")
+        visits += 1
+        if visits > _MAX_SCHEMA_VISITS:
+            raise ValueError("Schema exceeds maximum MCP parameter header visit limit")
+
+        node_id = id(node)
+        if node_id in header_free:
+            return False, False
+
+        found_header = False
+        saw_cycle = False
+
         if "x-mcp-header" in node:
             name = node["x-mcp-header"]
-            value_type = node.get("type")
+            resolved_type = _resolve_header_value_type(node.get("type"))
             if (
                 not reachable
                 or not path
                 or "$ref" in node
-                or not isinstance(name, str)
-                or _HEADER_TOKEN.fullmatch(name) is None
+                or not is_valid_mcp_header_name(name)
                 or name.lower() in seen
-                or not isinstance(value_type, str)
-                or value_type not in _HEADER_TYPES
+                or resolved_type is None
             ):
                 raise ValueError("Invalid x-mcp-header annotation")
             seen.add(name.lower())
-            fields.append((f"Mcp-Param-{name}", path, _HEADER_TYPES[value_type]))
+            fields.append((f"Mcp-Param-{name}", path, resolved_type))
+            found_header = True
+
+        ref = node.get("$ref")
+        has_ref = "$ref" in node
+        if isinstance(ref, str):
+            if ref in active_refs:
+                saw_cycle = True
+            else:
+                target = _resolve_local_ref(schema, ref)
+                if target is not None:
+                    target_id = id(target)
+                    if target_id not in header_free:
+                        if reachable:
+                            reached_defs.add(target_id)
+                        active_refs.add(ref)
+                        try:
+                            ref_has_header, ref_cycle = visit(target, path, reachable, depth + 1)
+                        finally:
+                            active_refs.remove(ref)
+                        found_header = found_header or ref_has_header
+                        saw_cycle = saw_cycle or ref_cycle
+                        if not ref_has_header and not ref_cycle:
+                            header_free.add(target_id)
+
         properties = node.get("properties")
         if isinstance(properties, Mapping):
+            prop_reachable = reachable and not has_ref
             for property_name, definition in properties.items():
                 if isinstance(property_name, str) and isinstance(definition, Mapping):
-                    visit(definition, (*path, property_name), reachable and "$ref" not in node)
-        for child_name in schema_children:
+                    child_header, child_cycle = visit(definition, (*path, property_name), prop_reachable, depth + 1)
+                    found_header = found_header or child_header
+                    saw_cycle = saw_cycle or child_cycle
+
+        for child_name in _UNREACHABLE_CHILDREN:
             child = node.get(child_name)
             if isinstance(child, Mapping):
-                if child_name in {"patternProperties", "$defs", "definitions", "dependentSchemas"}:
+                if child_name in {"patternProperties", "dependentSchemas"}:
                     for definition in child.values():
                         if isinstance(definition, Mapping):
-                            visit(definition, path, False)
+                            child_header, child_cycle = visit(definition, path, False, depth + 1)
+                            found_header = found_header or child_header
+                            saw_cycle = saw_cycle or child_cycle
                 else:
-                    visit(child, path, False)
+                    child_header, child_cycle = visit(child, path, False, depth + 1)
+                    found_header = found_header or child_header
+                    saw_cycle = saw_cycle or child_cycle
             elif isinstance(child, list):
                 for definition in child:
                     if isinstance(definition, Mapping):
-                        visit(definition, path, False)
+                        child_header, child_cycle = visit(definition, path, False, depth + 1)
+                        found_header = found_header or child_header
+                        saw_cycle = saw_cycle or child_cycle
 
-    visit(schema, (), True)
+        for defs_key in ("$defs", "definitions"):
+            defs_map = node.get(defs_key)
+            if isinstance(defs_map, Mapping):
+                for definition in defs_map.values():
+                    if isinstance(definition, Mapping):
+                        def_id = id(definition)
+                        if def_id in header_free or def_id in reached_defs:
+                            continue
+                        child_header, child_cycle = visit(definition, path, False, depth + 1)
+                        found_header = found_header or child_header
+                        saw_cycle = saw_cycle or child_cycle
+                        if not child_header and not child_cycle:
+                            header_free.add(def_id)
+
+        if not found_header and not saw_cycle:
+            header_free.add(node_id)
+        return found_header, saw_cycle
+
+    visit(schema, (), True, 0)
     return tuple(fields)
 
 

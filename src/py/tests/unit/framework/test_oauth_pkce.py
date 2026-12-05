@@ -30,9 +30,11 @@ from vertebra.framework.auth.oauth import (
     OAuthContext,
     OAuthEndpoints,
     OAuthError,
+    OAuthIdentity,
     OAuthNativeRequest,
     OAuthProvider,
     OAuthTransaction,
+    OAuthTransactionBinding,
 )
 from vertebra.framework.di import TypeDependency
 from vertebra.server._dispatch import compile_handler_spec
@@ -40,8 +42,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Iterator, Sequence
-
-    from vertebra.framework.auth.oauth import OAuthIdentity
 
 pytestmark = pytest.mark.anyio
 
@@ -757,9 +757,9 @@ async def test_oauth_plugin_wires_state_di_and_leaves_caller_http_client_open() 
 
     assert app.plugins.get(OAuthPlugin) is plugin
     assert app.state["oauth"] is plugin.client
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(OAuthClient) is plugin.client
-    assert app.app_di_context.solve_sync("oauth") is plugin.client
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(OAuthClient) is plugin.client
+    assert app.dependency_context.solve_sync("oauth") is plugin.client
     assert plugin.client.providers["test"].issuer == _ISSUER
     assert isinstance(plugin.client.store, MemoryOAuthTransactionStore)
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/oauth/providers")])
@@ -810,3 +810,26 @@ async def test_oauth_plugin_rejects_incomplete_or_ambiguous_configuration(
     client = OAuthClient({"test": _issuer()}, MemoryOAuthTransactionStore(), fixture.issue)
     with pytest.raises(ValueError, match=message):
         OAuthPlugin(client if use_client else {"test": _issuer()}, **extra)
+
+
+@pytest.mark.anyio
+async def test_memory_oauth_transaction_store_defaults_to_bounded_capacity() -> None:
+    """MemoryOAuthTransactionStore defaults to max_entries=4096 and rejects inserts when full."""
+    default_store = MemoryOAuthTransactionStore()
+    assert default_store._transactions._max_entries == 4096
+
+    small_store = MemoryOAuthTransactionStore(max_entries=2)
+    binding = OAuthTransactionBinding(
+        phase="authorization",
+        provider="test",
+        redirect_uri="https://app.example.com/callback",
+        context=OAuthContext(binding="sess-1"),
+    )
+    record = OAuthTransaction(
+        binding=binding,
+        expires_at=100.0,
+        payload=OAuthIdentity(issuer="https://idp.example.com", subject="u1"),
+    )
+    assert await small_store.put("k1", record, now=10.0) is True
+    assert await small_store.put("k2", record, now=10.0) is True
+    assert await small_store.put("k3", record, now=10.0) is False

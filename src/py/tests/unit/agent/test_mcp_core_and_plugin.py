@@ -25,6 +25,7 @@ from vertebra.agent.controller import ConfirmationDecisionRequest
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
+    LoweredHeaders,
     bind_agent_context,
     current_agent_context,
     reset_agent_context,
@@ -79,7 +80,8 @@ from vertebra.agent.mcp import (
     render_webmcp_manifest_json,
     resource,
 )
-from vertebra.agent.mcp.client import MCP_NAME_FIELDS
+from vertebra.agent.mcp.auth import MCPAuthPolicy, OAuthServerMetadata
+from vertebra.agent.mcp.client import MCP_NAME_FIELDS, MCPStreamableHttpClient
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.mrtr import CONTINUATION_CONTEXT_KEY
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
@@ -95,6 +97,7 @@ from vertebra.framework import Vertebra, get
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import DIContext, Provider, TypeDependency
+from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1825,15 +1828,15 @@ def test_agent_plugin_native_vertebra_init_and_receive_route_discovery(mode: str
 
     assert "mcp_registry" in app.dependencies
     assert "agent_runtime" in app.dependencies
-    assert "mcp_registry" in app.di_registry.providers
-    assert "agent_runtime" in app.di_registry.providers
-    assert isinstance(app.di_registry.providers["mcp_registry"], Provider)
-    assert app.di_registry.providers["mcp_registry"].scope == "app"
-    assert isinstance(app.di_registry.providers["agent_runtime"], Provider)
-    assert app.di_registry.providers["agent_runtime"].scope == "app"
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("mcp_registry") is plugin.mcp_registry
-    assert app.app_di_context.solve_sync("agent_runtime") is plugin.runtime
+    assert "mcp_registry" in app.dependency_registry.providers
+    assert "agent_runtime" in app.dependency_registry.providers
+    assert isinstance(app.dependency_registry.providers["mcp_registry"], Provider)
+    assert app.dependency_registry.providers["mcp_registry"].scope == "app"
+    assert isinstance(app.dependency_registry.providers["agent_runtime"], Provider)
+    assert app.dependency_registry.providers["agent_runtime"].scope == "app"
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("mcp_registry") is plugin.mcp_registry
+    assert app.dependency_context.solve_sync("agent_runtime") is plugin.runtime
 
     indexed = {(info.method, info.path) for info in app.handler_index.values()}
     assert ("POST", "/mcp") in indexed
@@ -1862,12 +1865,12 @@ def test_agent_plugin_preserves_existing_dependencies_and_direct_vertebra_init()
 
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="override-mcp")))
     app = Vertebra(dependencies={"mcp_registry": custom_provider}, plugins=[plugin])
-    assert app.dependencies["mcp_registry"].dependency is custom_provider
-    assert app.di_registry.providers["mcp_registry"].dependency is custom_provider
-    with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+    assert app.dependencies["mcp_registry"].fn is custom_provider
+    assert app.dependency_registry.providers["mcp_registry"].fn is custom_provider
+    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
         assert ctx.solve_sync("mcp_registry") is custom_registry
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("agent_runtime") is plugin.runtime
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("agent_runtime") is plugin.runtime
 
     direct_app = Vertebra()
     direct_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="direct-mcp")))
@@ -1917,13 +1920,13 @@ def test_agent_plugin_declarative_tools_and_type_dependency_keys() -> None:
     assert isinstance(plugin.skill_catalog, SkillCatalog)
     types_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/agent-types")])
     assert types_spec.invoker(NativeRequest.from_parts("GET", "/agent-types", b"")) == ["sum_pair"]
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(ToolRegistry) is plugin.mcp_registry
-    assert app.app_di_context.solve_sync(AgentRuntime) is plugin.runtime
-    assert app.app_di_context.solve_sync(SkillCatalog) is plugin.skill_catalog
-    assert app.app_di_context.solve_sync(AgentTelemetryRecorder) is plugin.observability
-    assert app.app_di_context.solve_sync(MCPCore) is plugin.mcp_service
-    assert app.app_di_context.solve_sync(A2AService) is plugin.a2a_service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(ToolRegistry) is plugin.mcp_registry
+    assert app.dependency_context.solve_sync(AgentRuntime) is plugin.runtime
+    assert app.dependency_context.solve_sync(SkillCatalog) is plugin.skill_catalog
+    assert app.dependency_context.solve_sync(AgentTelemetryRecorder) is plugin.observability
+    assert app.dependency_context.solve_sync(MCPCore) is plugin.mcp_service
+    assert app.dependency_context.solve_sync(A2AService) is plugin.a2a_service
 
 
 def _sync_pred_one_arg(arguments: dict[str, Any]) -> bool:
@@ -2813,4 +2816,162 @@ async def test_mcp_confirmation_predicate_requires_bool_and_accept_requires_conf
     missing_confirm = decode_json(missing_confirm_raw)
     assert "error" in missing_confirm
     assert ran == []
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> None:
+    """Unexpected tool exceptions return generic text, and object outputSchema validates dict output."""
+    core = MCPCore()
+
+    @tool(name="explode")
+    def explode() -> str:
+        raise RuntimeError("sensitive internal database dsn")
+
+    def bad_object_tool() -> Any:
+        return "not-an-object"
+
+    core.registry.register_tool(explode)
+    core.registry.register_tool(
+        Tool(
+            bad_object_tool, name="bad_obj", output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        )
+    )
+
+    err_res = await core._handle_tools_call({"name": "explode", "arguments": {}})
+    assert err_res["isError"] is True
+    assert err_res["content"] == [{"type": "text", "text": "Tool execution failed"}]
+    assert "sensitive" not in err_res["content"][0]["text"]
+
+    mismatch_res = await core._handle_tools_call({"name": "bad_obj", "arguments": {}})
+    assert mismatch_res["isError"] is True
+    assert "structuredContent" not in mismatch_res
+    await core.aclose()
+
+
+@pytest.mark.parametrize("block_type", ["text", "image", "audio", "resource", "resource_link"])
+def test_format_tool_output_skips_structured_content_for_raw_blocks_and_errors(block_type: str) -> None:
+    """_format_tool_output omits structuredContent for error results and raw MCP content-block dicts."""
+    core = MCPCore()
+    block_output = core._format_tool_output({"type": block_type, "text": "hello"})
+    assert "structuredContent" not in block_output
+
+    error_output = core._format_tool_output({"status": "bad"}, is_error=True)
+    assert error_output["isError"] is True
+    assert "structuredContent" not in error_output
+
+    ok_output = core._format_tool_output({"status": "ok"})
+    assert ok_output["structuredContent"] == {"status": "ok"}
+
+
+@pytest.mark.anyio
+async def test_mcp_cors_origin_validation_duplicates_and_vary_header() -> None:
+    """MCPCore and MCPAuthPolicy reject duplicate/CRLF Origin headers and emit Vary: Origin on reflection."""
+    core = MCPCore(config=MCPConfig(allowed_origins=("https://app.example.com",)))
+    dup_headers = LoweredHeaders.from_pairs(
+        [("origin", "https://app.example.com"), ("origin", "https://evil.example.com")],
+        lowered=True,
+    )
+    dup_resp = await core.handle(MCPHttpRequest(method="OPTIONS", path="/mcp", headers=dup_headers, body=b""))
+    assert dup_resp.status == 403
+
+    crlf_resp = await core.handle(
+        MCPHttpRequest(method="OPTIONS", path="/mcp", headers={"origin": "https://app.example.com\r\nX: 1"}, body=b"")
+    )
+    assert crlf_resp.status == 403
+
+    ok_resp = await core.handle(
+        MCPHttpRequest(method="OPTIONS", path="/mcp", headers={"origin": "https://app.example.com"}, body=b"")
+    )
+    assert ok_resp.status == 204
+    assert ok_resp.headers["Access-Control-Allow-Origin"] == "https://app.example.com"
+    assert ok_resp.headers["Vary"] == "Origin"
+
+    wildcard_core = MCPCore(config=MCPConfig(allowed_origins=("*",)))
+    wc_resp = await wildcard_core.handle(
+        MCPHttpRequest(method="OPTIONS", path="/mcp", headers={"origin": "https://any.example.com"}, body=b"")
+    )
+    assert wc_resp.status == 204
+    assert wc_resp.headers["Access-Control-Allow-Origin"] == "*"
+    assert "Vary" not in wc_resp.headers
+
+    policy = MCPAuthPolicy(
+        resource="https://mcp.example.com/mcp",
+        metadata=OAuthServerMetadata(
+            issuer="https://auth.example.com",
+            token_endpoint="https://auth.example.com/token",
+            grant_types=("client_credentials",),
+            auth_methods=("client_secret_basic",),
+        ),
+        verify_access=lambda _tok: AuthenticatedPrincipal(sub="u"),
+    )
+    unvalidated = await policy.authorize({"origin": "https://untrusted.example.com"})
+    assert not isinstance(unvalidated, CallerIdentity)
+    assert unvalidated.status == 401
+    assert unvalidated.headers["Access-Control-Allow-Origin"] == "*"
+
+    crlf_challenge = await policy.authorize({"origin": "https://evil.example.com\r\nInjected: 1"})
+    assert not isinstance(crlf_challenge, CallerIdentity)
+    assert "Access-Control-Allow-Origin" not in crlf_challenge.headers
+
+    dup_challenge = await policy.authorize(dup_headers)
+    assert not isinstance(dup_challenge, CallerIdentity)
+    assert "Access-Control-Allow-Origin" not in dup_challenge.headers
+
+    await core.aclose()
+    await wildcard_core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_task_store_enforces_max_tasks_evicting_terminal_first() -> None:
+    """MCPTaskStore bounds entries to max_tasks, preferring completed/terminal tasks for eviction."""
+    store = MCPTaskStore(max_tasks=3)
+    t1 = await store.create("job", "alice")
+    t2 = await store.create("job", "alice")
+    t3 = await store.create("job", "alice")
+    await store.complete(t2.task_id, {"content": []})
+
+    t4 = await store.create("job", "alice")
+    remaining, _ = await store.list_for_owner("alice")
+    remaining_ids = {rec.task_id for rec in remaining}
+    assert remaining_ids == {t1.task_id, t3.task_id, t4.task_id}
+
+    t5 = await store.create("job", "alice")
+    remaining_after, _ = await store.list_for_owner("alice")
+    assert {rec.task_id for rec in remaining_after} == {t3.task_id, t4.task_id, t5.task_id}
+
+
+@pytest.mark.anyio
+async def test_mcp_skills_read_file_and_client_methods() -> None:
+    """MCPCore exposes SEP-2640 skills/read_file and MCPStreamableHttpClient supports read_skill_file and set_logging_level."""
+    skill = Skill.build(
+        "deploy",
+        "Deployment playbook",
+        body="# Deploy\nRun checks.",
+        files={"SKILL.md": "# Deploy\nRun checks.", "notes/check.txt": "all good"},
+    )
+    catalog = SkillCatalog([skill])
+    core = MCPCore(config=MCPConfig(skills_enabled=True, logging=True), skill_catalog=catalog)
+
+    async def in_memory_transport(_url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        resp = await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=headers, body=body))
+        return resp.status, resp.headers, resp.body
+
+    res_by_name = await core._handle_skills_read_file({"name": "deploy", "path": "notes/check.txt"})
+    assert res_by_name["contents"][0]["text"] == "all good"
+    res_by_uri = await core._handle_skills_read_file({"uri": "skill://deploy/SKILL.md"})
+    assert "Run checks." in res_by_uri["contents"][0]["text"]
+
+    with pytest.raises(JSONRPCException) as trav_exc:
+        await core._handle_skills_read_file({"name": "deploy", "path": "../secret.txt"})
+    assert trav_exc.value.error.code == INVALID_PARAMS
+
+    client = MCPStreamableHttpClient("https://mcp.example.com/mcp", mode="session", transport=in_memory_transport)
+    read_res = await client.read_skill_file("deploy", "notes/check.txt")
+    assert read_res["contents"][0]["text"] == "all good"
+    log_res = await client.set_logging_level("warning")
+    assert isinstance(log_res, dict)
+    with pytest.raises(ValueError, match="Invalid MCP log level"):
+        await client.set_logging_level("verbose")
+
     await core.aclose()

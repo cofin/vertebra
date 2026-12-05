@@ -59,24 +59,66 @@ impl Default for CompressionConfig {
 
 /// Negotiate the preferred `ResponseCodec` from an `Accept-Encoding` header value.
 pub fn negotiate_response_codec(accept_encoding: &str) -> Option<ResponseCodec> {
-    let mut best: Option<(ResponseCodec, f32)> = None;
+    negotiate_response_codec_for(
+        accept_encoding,
+        &[
+            ResponseCodec::Zstd,
+            ResponseCodec::Brotli,
+            ResponseCodec::Gzip,
+        ],
+    )
+}
+
+fn negotiate_response_codec_for(
+    accept_encoding: &str,
+    allowed: &[ResponseCodec],
+) -> Option<ResponseCodec> {
+    let mut scores: [Option<f32>; 3] = [None; 3];
+    let slot_of = |codec: ResponseCodec| match codec {
+        ResponseCodec::Zstd => 0,
+        ResponseCodec::Brotli => 1,
+        ResponseCodec::Gzip => 2,
+    };
+
     for raw_part in accept_encoding.split(',') {
         let mut segments = raw_part.trim().split(';');
-        let token = segments.next().unwrap_or("").trim().to_ascii_lowercase();
-        let codec = match token.as_str() {
-            "zstd" => ResponseCodec::Zstd,
-            "br" => ResponseCodec::Brotli,
-            "gzip" | "x-gzip" => ResponseCodec::Gzip,
-            _ => continue,
+        let token = segments.next().unwrap_or("").trim();
+        let codec = if token.eq_ignore_ascii_case("zstd") {
+            ResponseCodec::Zstd
+        } else if token.eq_ignore_ascii_case("br") {
+            ResponseCodec::Brotli
+        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+            ResponseCodec::Gzip
+        } else {
+            continue;
         };
+        if !allowed.contains(&codec) {
+            continue;
+        }
         let mut q = 1.0f32;
         for param in segments {
-            if let Some(val) = param.trim().strip_prefix("q=")
-                && let Ok(parsed) = val.parse::<f32>()
+            let trimmed = param.trim();
+            if let Some(val) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+                && let Ok(parsed) = val.trim().parse::<f32>()
             {
                 q = parsed;
             }
         }
+        let idx = slot_of(codec);
+        if !q.is_finite() || q <= 0.0 {
+            scores[idx] = Some(0.0);
+        } else if scores[idx] != Some(0.0) {
+            scores[idx] = Some(scores[idx].map_or(q, |prev| prev.max(q)));
+        }
+    }
+
+    let mut best: Option<(ResponseCodec, f32)> = None;
+    for &codec in allowed {
+        let Some(q) = scores[slot_of(codec)] else {
+            continue;
+        };
         if q <= 0.0 {
             continue;
         }
@@ -91,13 +133,33 @@ pub fn negotiate_response_codec(accept_encoding: &str) -> Option<ResponseCodec> 
 }
 
 fn is_compressible_content_type(content_type: &str) -> bool {
-    let lower = content_type.to_ascii_lowercase();
-    lower.starts_with("text/")
-        || lower.contains("json")
-        || lower.contains("javascript")
-        || lower.contains("xml")
-        || lower.contains("svg")
-        || lower.contains("wasm")
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media.is_empty() || media == "text/event-stream" {
+        return false;
+    }
+    media.starts_with("text/")
+        || media.contains("json")
+        || media.contains("javascript")
+        || media.contains("xml")
+        || media.contains("svg")
+        || media.contains("wasm")
+}
+
+fn weaken_strong_etag(headers: &mut HeaderMap) {
+    let Some(raw) = headers.get(header::ETAG).and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"')
+        && let Ok(weak) = HeaderValue::from_str(&format!("W/{trimmed}"))
+    {
+        headers.insert(header::ETAG, weak);
+    }
 }
 
 /// Compress a response body in Rust if it meets the size threshold and compressible media type.
@@ -195,28 +257,40 @@ impl CompressionOffloadConfig {
         if headers.contains_key(header::CONTENT_ENCODING) {
             return body;
         }
-        if let Some(ct) = headers
+        let Some(ct) = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            && !is_compressible_content_type(ct)
-        {
+        else {
+            return body;
+        };
+        if !is_compressible_content_type(ct) {
             return body;
         }
+        crate::cors::append_vary_token(headers, "Accept-Encoding");
         let Some(accept) = accept_encoding else {
             return body;
         };
 
-        match self.backend {
-            CompressionBackend::Zstd if accept.contains("zstd") => {
+        let target_codec = match self.backend {
+            CompressionBackend::Zstd => ResponseCodec::Zstd,
+            CompressionBackend::Gzip => ResponseCodec::Gzip,
+            CompressionBackend::Brotli => ResponseCodec::Brotli,
+        };
+        let Some(negotiated) = negotiate_response_codec_for(accept, &[target_codec]) else {
+            return body;
+        };
+
+        match negotiated {
+            ResponseCodec::Zstd => {
                 if let Ok(compressed) = zstd::stream::encode_all(body.as_ref(), self.zstd_level) {
                     headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-                    crate::cors::append_vary_token(headers, "Accept-Encoding");
+                    weaken_strong_etag(headers);
                     headers.remove(header::CONTENT_LENGTH);
                     return Bytes::from(compressed);
                 }
                 body
             }
-            CompressionBackend::Gzip if accept.contains("gzip") => {
+            ResponseCodec::Gzip => {
                 let mut encoder = flate2::write::GzEncoder::new(
                     Vec::new(),
                     flate2::Compression::new(self.gzip_compress_level),
@@ -225,25 +299,24 @@ impl CompressionOffloadConfig {
                     && let Ok(compressed) = encoder.finish()
                 {
                     headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                    crate::cors::append_vary_token(headers, "Accept-Encoding");
+                    weaken_strong_etag(headers);
                     headers.remove(header::CONTENT_LENGTH);
                     return Bytes::from(compressed);
                 }
                 body
             }
-            CompressionBackend::Brotli if accept.contains("br") => {
+            ResponseCodec::Brotli => {
                 let mut writer =
                     brotli::CompressorWriter::new(Vec::new(), 4096, self.brotli_quality, 22);
                 if writer.write_all(body.as_ref()).is_ok() {
                     let compressed = writer.into_inner();
                     headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-                    crate::cors::append_vary_token(headers, "Accept-Encoding");
+                    weaken_strong_etag(headers);
                     headers.remove(header::CONTENT_LENGTH);
                     return Bytes::from(compressed);
                 }
                 body
             }
-            _ => body,
         }
     }
 }
@@ -267,6 +340,11 @@ mod tests {
                 ..CompressionOffloadConfig::default()
             };
             let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            headers.insert(header::ETAG, HeaderValue::from_static("\"abc\""));
             let compressed =
                 cfg.compress_if_eligible("/items", Some(accept), &mut headers, raw.clone());
             assert!(compressed.len() < raw.len());
@@ -276,6 +354,79 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 Some(expected_encoding)
             );
+            assert_eq!(
+                headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some("W/\"abc\"")
+            );
+            assert_eq!(
+                headers.get(header::VARY).and_then(|v| v.to_str().ok()),
+                Some("Accept-Encoding")
+            );
         }
+    }
+
+    #[test]
+    fn offload_respects_q_zero_token_boundaries_and_exclusions() {
+        let raw = Bytes::from(vec![b'x'; 1024]);
+        let br_cfg = CompressionOffloadConfig {
+            backend: CompressionBackend::Brotli,
+            minimum_size: 128,
+            ..CompressionOffloadConfig::default()
+        };
+
+        let mut no_ct = HeaderMap::new();
+        assert_eq!(
+            br_cfg.compress_if_eligible("/items", Some("br"), &mut no_ct, raw.clone()),
+            raw
+        );
+        assert!(no_ct.get(header::CONTENT_ENCODING).is_none());
+
+        let mut sse_hdrs = HeaderMap::new();
+        sse_hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert_eq!(
+            br_cfg.compress_if_eligible("/events", Some("br"), &mut sse_hdrs, raw.clone()),
+            raw
+        );
+        assert!(sse_hdrs.get(header::CONTENT_ENCODING).is_none());
+
+        for rejected_accept in ["br;q=0", "library", "BR;Q=0.0", "br, br;q=0"] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let out = br_cfg.compress_if_eligible(
+                "/items",
+                Some(rejected_accept),
+                &mut hdrs,
+                raw.clone(),
+            );
+            assert_eq!(out, raw, "accept={rejected_accept}");
+            assert!(hdrs.get(header::CONTENT_ENCODING).is_none());
+            assert_eq!(
+                hdrs.get(header::VARY).and_then(|v| v.to_str().ok()),
+                Some("Accept-Encoding")
+            );
+        }
+
+        let gzip_cfg = CompressionOffloadConfig {
+            backend: CompressionBackend::Gzip,
+            minimum_size: 128,
+            ..CompressionOffloadConfig::default()
+        };
+        let mut upper_hdrs = HeaderMap::new();
+        upper_hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        upper_hdrs.insert(header::ETAG, HeaderValue::from_static("W/\"already\""));
+        let out = gzip_cfg.compress_if_eligible(
+            "/items",
+            Some("zstd, GZIP"),
+            &mut upper_hdrs,
+            raw.clone(),
+        );
+        assert!(out.len() < raw.len());
+        assert_eq!(
+            upper_hdrs.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some("W/\"already\"")
+        );
     }
 }

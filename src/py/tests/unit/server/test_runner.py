@@ -26,14 +26,15 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.params import (
-    FromBody,
     FromCookie,
     FromHeader,
     FromQuery,
+    HeaderParameter,
     JSONBody,
     MsgPackBody,
     ParamConflictError,
-    Parameter,
+    QueryParameter,
+    RequestBody,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
 from vertebra.server import _dispatch, worker
@@ -266,7 +267,7 @@ def test_resolve_handler_args_request_param() -> None:
 
 
 def test_resolve_handler_args_body_and_request_params() -> None:
-    def h(req: Request, body: FromBody[bytes]) -> None:
+    def h(req: Request, body: RequestBody[bytes]) -> None:
         pass
 
     req = MockRequest(method="POST", body=b"payload")
@@ -654,7 +655,7 @@ def test_handler_meta_identifies_sync_and_async() -> None:
     async def async_no_args() -> None:
         pass
 
-    async def async_with_args(request: Request, body: FromBody[bytes]) -> None:
+    async def async_with_args(request: Request, body: RequestBody[bytes]) -> None:
         pass
 
     assert _handler_meta(sync_no_args) == (False, False)
@@ -791,7 +792,7 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
         blocking_tids.append(threading.get_ident())
         return b"blocking"
 
-    router = Router(prefix="/v1")
+    router = Router("/v1")
 
     route_tids: dict[str, int] = {}
 
@@ -1111,7 +1112,7 @@ def test_route_dependency_does_not_mutate_root_app_registry() -> None:
     replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
     assert replies is not None
     assert [decode_json(reply.body) for reply in replies] == [{"prefix": "acme"}, {"prefix": None}]
-    assert _TenantService not in app.di_registry.providers
+    assert _TenantService not in app.dependency_registry.providers
 
     app_missing = Vertebra(route_handlers=[missing])
     with pytest.raises(MissingProviderError):
@@ -1229,7 +1230,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             tenant_svc: TypeDependency[_TenantService],
             tx: Annotated[str, Dependency("sync_tx")],
             source: FromQuery[str] = "web",
-            x_tenant: Annotated[str, Parameter(header="x-tenant")] = "default",
+            x_tenant: Annotated[str, HeaderParameter("x-tenant")] = "default",
             session_id: FromCookie[str] = "anon",
         ) -> _OrderOutput:
             return _OrderOutput(
@@ -1387,7 +1388,7 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
     @get("/tenant")
     def tenant_route(
         label: Annotated[str, Dependency("tenant_label")],
-        tenant: Annotated[str, Parameter(header="X-Tenant")],
+        tenant: Annotated[str, HeaderParameter("X-Tenant")],
     ) -> dict[str, str]:
         return {"label": label, "tenant": tenant}
 
@@ -1406,7 +1407,7 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
     @get("/tenant-conflict")
     def conflicting_route(
         label: Annotated[str, Dependency("tenant_label")],
-        tenant: Annotated[int, Parameter(header="X-Tenant")],
+        tenant: Annotated[int, HeaderParameter("X-Tenant")],
     ) -> dict[str, Any]:
         return {"label": label, "tenant": tenant}
 
@@ -1450,10 +1451,11 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     unauth_compiled = compile_handler_table(unauth_app._handlers)
     unauth_req = MockRequest(handler_id=hid, request_id=2, path="/guarded")
     with DIContext(
-        unauth_app.di_registry,
+        unauth_app.dependency_registry,
         "request",
-        parent=unauth_app.app_di_context,
+        parent=unauth_app.dependency_context,
         seeds={Request: unauth_req},
+        allow_lazy_seeds=True,
     ) as req_ctx:
         resolved = _dispatch._resolve_security_context_sync(req_ctx, unauth_req)
         assert resolved == SecurityContext(principal=None)
@@ -1474,7 +1476,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
     def update_item(
         item_id: int,
         payload: JSONBody[_OrderInput],
-        limit: Annotated[int, Parameter(query="limit", ge=1, le=50)] = 10,
+        limit: Annotated[int, QueryParameter("limit", ge=1, le=50)] = 10,
         x_trace: FromHeader[str] = "none",
         session: FromCookie[str] = "anon",
     ) -> dict[str, Any]:

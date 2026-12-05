@@ -48,21 +48,21 @@ async def test_database_plugin_single_registration_and_di(
     assert "db_registry" in app.dependencies
     assert expected_async_key in app.dependencies
     assert expected_sync_key in app.dependencies
-    assert "db_registry" in app.di_registry.providers
-    assert expected_async_key in app.di_registry.providers
-    assert expected_sync_key in app.di_registry.providers
+    assert "db_registry" in app.dependency_registry.providers
+    assert expected_async_key in app.dependency_registry.providers
+    assert expected_sync_key in app.dependency_registry.providers
     for dep_key in ("db_registry", expected_async_key, expected_sync_key):
-        provider = app.di_registry.providers[dep_key]
+        provider = app.dependency_registry.providers[dep_key]
         assert isinstance(provider, Provider)
         assert provider.scope == "app"
 
-    assert app.app_di_context is not None
-    resolved_registry = app.app_di_context.solve_sync("db_registry")
+    assert app.dependency_context is not None
+    resolved_registry = app.dependency_context.solve_sync("db_registry")
     assert resolved_registry is plugin.registry
-    assert app.app_di_context.solve_sync(DatabaseRegistry) is plugin.registry
+    assert app.dependency_context.solve_sync(DatabaseRegistry) is plugin.registry
 
-    async_driver = app.app_di_context.solve_sync(expected_async_key)
-    sync_driver = app.app_di_context.solve_sync(expected_sync_key)
+    async_driver = app.dependency_context.solve_sync(expected_async_key)
+    sync_driver = app.dependency_context.solve_sync(expected_sync_key)
     assert isinstance(async_driver, AsyncSQLiteDriver)
     assert isinstance(sync_driver, SyncSQLiteDriver)
     assert await async_driver.execute_tuples("SELECT 1") == [(1,)]
@@ -103,19 +103,19 @@ async def test_database_plugin_multi_alias_mapping(databases: dict[str, Any]) ->
         "analytics_sync_driver",
     }
     assert expected_keys.issubset(app.dependencies.keys())
-    assert expected_keys.issubset(app.di_registry.providers.keys())
+    assert expected_keys.issubset(app.dependency_registry.providers.keys())
     assert plugin.aliases == ("default", "analytics")
 
     for dep_key in expected_keys:
-        provider = app.di_registry.providers[dep_key]
+        provider = app.dependency_registry.providers[dep_key]
         assert isinstance(provider, Provider)
         assert provider.scope == "app"
 
-    assert app.app_di_context is not None
-    default_async = app.app_di_context.solve_sync("db_driver")
-    analytics_async = app.app_di_context.solve_sync("analytics_driver")
-    default_sync = app.app_di_context.solve_sync("db_sync_driver")
-    analytics_sync = app.app_di_context.solve_sync("analytics_sync_driver")
+    assert app.dependency_context is not None
+    default_async = app.dependency_context.solve_sync("db_driver")
+    analytics_async = app.dependency_context.solve_sync("analytics_driver")
+    default_sync = app.dependency_context.solve_sync("db_sync_driver")
+    analytics_sync = app.dependency_context.solve_sync("analytics_sync_driver")
 
     assert default_async is not analytics_async
     assert default_sync is not analytics_sync
@@ -141,11 +141,11 @@ async def test_database_plugin_empty_initialization_and_shutdown() -> None:
     assert app.state["db_registry"] is plugin.registry
     assert app.state["database_plugin"] is plugin
     assert "db_registry" in app.dependencies
-    assert "db_registry" in app.di_registry.providers
+    assert "db_registry" in app.dependency_registry.providers
     assert "db_driver" not in app.dependencies
     assert "db_sync_driver" not in app.dependencies
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("db_registry") is plugin.registry
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("db_registry") is plugin.registry
 
     await app.shutdown()
     assert plugin.registry._drivers == {}
@@ -197,8 +197,8 @@ async def test_database_plugin_lazy_shutdown_does_not_open_unaccessed_aliases() 
     )
     app = Vertebra(plugins=[plugin])
 
-    assert app.app_di_context is not None
-    opened_async = app.app_di_context.solve_sync("db_driver")
+    assert app.dependency_context is not None
+    opened_async = app.dependency_context.solve_sync("db_driver")
     assert list(plugin.registry._drivers.keys()) == ["default"]
     assert plugin.registry._sync_drivers == {}
 
@@ -332,10 +332,10 @@ async def test_database_plugin_preserves_existing_registry_and_dependency_overri
 
     assert plugin.registry is shared_registry
     assert plugin.aliases == ("legacy", "default")
-    with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
         assert ctx.solve_sync("db_driver") is sentinel_driver
-    assert app.app_di_context is not None
-    assert isinstance(app.app_di_context.solve_sync("legacy_driver"), AsyncSQLiteDriver)
+    assert app.dependency_context is not None
+    assert isinstance(app.dependency_context.solve_sync("legacy_driver"), AsyncSQLiteDriver)
 
     await app.shutdown()
 

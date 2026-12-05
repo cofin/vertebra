@@ -7,6 +7,7 @@ import asyncio
 import collections.abc
 import concurrent.futures
 import contextlib
+import inspect
 import math
 import os
 import socket
@@ -39,6 +40,8 @@ __all__ = (
     "ZPagesPlugin",
     "ZPagesRegistry",
 )
+
+_PROMETHEUS_CONTENT_TYPE: Final[str] = "text/plain; version=0.0.4; charset=utf-8"
 
 _HTTP_REASON_PHRASES: Final[dict[int, str]] = {
     200: "OK",
@@ -618,9 +621,9 @@ class ZPagesRegistry:
 
 
 class HealthProbeServer:
-    """Lightweight asyncio HTTP/1.1 health probe server backed by ``ZPagesRegistry``."""
+    """Lightweight asyncio HTTP/1.1 health probe and Prometheus metrics server backed by ``ZPagesRegistry``."""
 
-    __slots__ = ("_bound_port", "_host", "_port", "_server", "_zpages")
+    __slots__ = ("_bound_port", "_host", "_metrics_provider", "_port", "_server", "_worker_runner", "_zpages")
 
     def __init__(
         self,
@@ -628,11 +631,22 @@ class HealthProbeServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8000,
+        worker_runner: Any | None = None,
+        metrics_provider: (
+            collections.abc.Callable[
+                [],
+                collections.abc.Mapping[str, int | float]
+                | collections.abc.Awaitable[collections.abc.Mapping[str, int | float]],
+            ]
+            | None
+        ) = None,
     ) -> None:
         self._zpages = zpages
         self._host = host
         self._port = port
         self._bound_port = port
+        self._worker_runner = worker_runner
+        self._metrics_provider = metrics_provider
         self._server: asyncio.Server | None = None
 
     @property
@@ -695,16 +709,99 @@ class HealthProbeServer:
             )
             return
 
+        content_type = "application/json"
         if path in {"/healthz", "/readyz"}:
             status, payload = self._zpages.handle_zpage("/healthz")
         elif path in {"/statusz", "/varz"}:
             status, payload = self._zpages.handle_zpage(path)
         elif path in {"/taskz", "/debug/zpages/tasks"}:
             status, payload = 200, encode_json_bytes(await self._zpages.get_tasks_payload_async())
+        elif path == "/metrics":
+            status = 200
+            content_type = _PROMETHEUS_CONTENT_TYPE
+            payload = (await self.render_prometheus_metrics()).encode("utf-8")
         else:
             status, payload = 404, encode_json_bytes({"error": "not_found"})
 
-        await self._write_response(writer, status, payload)
+        await self._write_response(writer, status, payload, content_type=content_type)
+
+    async def render_prometheus_metrics(self) -> str:
+        """Render Prometheus 0.0.4 text exposition metrics for worker lanes and optional queue backlogs."""
+        ready = 0 if self._zpages.lame_duck.is_lame_duck else 1
+        lines: list[str] = [
+            "# HELP vertebra_worker_ready Whether the worker process is ready (1) or draining (0).",
+            "# TYPE vertebra_worker_ready gauge",
+            f"vertebra_worker_ready {ready}",
+        ]
+        runner = self._worker_runner
+        if runner is not None:
+            lane_metrics = getattr(runner, "metrics", None) or {}
+            lane_configs = getattr(runner, "lanes", None) or {}
+            lane_names = sorted(set(lane_metrics) | set(lane_configs))
+            if lane_names:
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_in_flight Current number of tasks executing in a worker lane.",
+                        "# TYPE vertebra_worker_lane_in_flight gauge",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    in_flight = int(getattr(metric, "in_flight", 0)) if metric is not None else 0
+                    lines.append(f'vertebra_worker_lane_in_flight{{lane="{_escape_prom_label(name)}"}} {in_flight}')
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_completed_total Cumulative completed tasks per worker lane.",
+                        "# TYPE vertebra_worker_lane_completed_total counter",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    completed = int(getattr(metric, "processed_total", 0)) if metric is not None else 0
+                    lines.append(
+                        f'vertebra_worker_lane_completed_total{{lane="{_escape_prom_label(name)}"}} {completed}'
+                    )
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_failed_total Cumulative failed tasks per worker lane.",
+                        "# TYPE vertebra_worker_lane_failed_total counter",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    failed = int(getattr(metric, "failed_total", 0)) if metric is not None else 0
+                    lines.append(f'vertebra_worker_lane_failed_total{{lane="{_escape_prom_label(name)}"}} {failed}')
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_concurrency Configured concurrency limit per worker lane.",
+                        "# TYPE vertebra_worker_lane_concurrency gauge",
+                    )
+                )
+                for name in lane_names:
+                    cfg = lane_configs.get(name)
+                    concurrency = int(getattr(cfg, "concurrency", 0)) if cfg is not None else 0
+                    lines.append(f'vertebra_worker_lane_concurrency{{lane="{_escape_prom_label(name)}"}} {concurrency}')
+
+        if self._metrics_provider is not None:
+            raw_backlog = self._metrics_provider()
+            if inspect.isawaitable(raw_backlog):
+                raw_backlog = await raw_backlog
+            if isinstance(raw_backlog, collections.abc.Mapping) and raw_backlog:
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_queue_backlog Pending queued task count per queue.",
+                        "# TYPE vertebra_worker_queue_backlog gauge",
+                    )
+                )
+                for queue_name, count in sorted(raw_backlog.items(), key=lambda item: str(item[0])):
+                    lines.append(
+                        f'vertebra_worker_queue_backlog{{queue="{_escape_prom_label(str(queue_name))}"}} {count}'
+                    )
+
+        return "\n".join(lines) + "\n"
 
     @staticmethod
     async def _write_response(
@@ -712,12 +809,13 @@ class HealthProbeServer:
         status: int,
         payload: bytes,
         *,
+        content_type: str = "application/json",
         extra_headers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         reason = _HTTP_REASON_PHRASES.get(status, "OK")
         header_lines = [
             f"HTTP/1.1 {status} {reason}",
-            "Content-Type: application/json",
+            f"Content-Type: {content_type}",
             f"Content-Length: {len(payload)}",
             *(f"{name}: {value}" for name, value in extra_headers),
             "Connection: close",
@@ -733,6 +831,11 @@ class HealthProbeServer:
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
+
+
+def _escape_prom_label(value: str) -> str:
+    """Escape a Prometheus label value per the 0.0.4 text exposition format."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 class PlatformAdapter(Protocol):

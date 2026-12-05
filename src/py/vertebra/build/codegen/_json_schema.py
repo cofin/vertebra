@@ -18,14 +18,13 @@ from vertebra.build.codegen._ir import (
     UnknownType,
 )
 from vertebra.build.codegen.markers import (
-    BodyMarker,
+    BodyKwarg,
     Dependency,
-    LocationMarker,
+    ParameterKwarg,
     ParameterLocation,
-    ParameterMarker,
-    SkipValidationMarker,
 )
-from vertebra.typing import UNSET
+from vertebra.framework.params import _Location, _SkipValidation
+from vertebra.typing import UNSET, Empty
 
 __all__ = (
     "ParameterResolution",
@@ -180,17 +179,17 @@ def resolve_parameter_node(
             include_in_schema = False
             continue
 
-        if isinstance(meta, SkipValidationMarker) or getattr(meta, "skip_validation", False) is True:
+        if isinstance(meta, _SkipValidation) or getattr(meta, "skip_validation", False) is True:
             skip_validation = True
             continue
 
-        if isinstance(meta, LocationMarker):
+        if isinstance(meta, _Location):
             location = meta.location
             if meta.media_type is not None:
                 media_type = meta.media_type
             continue
 
-        if isinstance(meta, BodyMarker) or type(meta).__name__ == "BodyKwarg":
+        if isinstance(meta, BodyKwarg) or type(meta).__name__ == "BodyKwarg":
             location = "body"
             raw_media = getattr(meta, "media_type", "application/json")
             media_type = str(raw_media) if raw_media else "application/json"
@@ -199,7 +198,7 @@ def resolve_parameter_node(
             continue
 
         meta_cls_name = type(meta).__name__
-        if isinstance(meta, ParameterMarker) or meta_cls_name in {
+        if isinstance(meta, ParameterKwarg) or meta_cls_name in {
             "ParameterKwarg",
             "PathParameter",
             "QueryParameter",
@@ -208,7 +207,10 @@ def resolve_parameter_node(
         }:
             if getattr(meta, "include_in_schema", True) is False:
                 include_in_schema = False
-            if meta_cls_name == "PathParameter":
+            param_type_val = getattr(meta, "param_type", None)
+            if param_type_val in {"path", "query", "header", "cookie"}:
+                location = param_type_val
+            elif meta_cls_name == "PathParameter":
                 location = "path"
             elif meta_cls_name == "QueryParameter":
                 location = "query"
@@ -235,7 +237,7 @@ def resolve_parameter_node(
                 required = False
             for key in ("ge", "gt", "le", "lt", "multiple_of", "min_length", "max_length", "pattern", "default"):
                 val = getattr(meta, key, None)
-                if val is not None and val is not UNSET:
+                if val is not None and val is not UNSET and val is not Empty:
                     constraints.append((key, val))
             continue
 
@@ -254,7 +256,7 @@ def resolve_parameter_node(
         and location == "query"
         and not (path_param_names and param_name in path_param_names)
         and not any(
-            isinstance(m, (LocationMarker, ParameterMarker))
+            isinstance(m, (_Location, ParameterKwarg))
             or type(m).__name__
             in {
                 "ParameterKwarg",

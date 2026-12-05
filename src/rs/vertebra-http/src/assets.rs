@@ -227,6 +227,8 @@ pub struct StaticAssetServeConfig {
     pub body_cache_bytes: usize,
     /// Largest single body an indexed manager caches (default: 1 MiB).
     pub body_cache_file_bytes: u64,
+    /// Allow following symlinks that resolve outside the static root directory (default: false).
+    pub follow_symlinks: bool,
 }
 
 impl Default for StaticAssetServeConfig {
@@ -241,6 +243,7 @@ impl Default for StaticAssetServeConfig {
             directory_mode: AssetDirectoryMode::Live,
             body_cache_bytes: 64 * 1024 * 1024,
             body_cache_file_bytes: 1024 * 1024,
+            follow_symlinks: false,
         }
     }
 }
@@ -717,6 +720,11 @@ fn walk_regular_files(
             if is_protected_build_metadata(&key) {
                 continue;
             }
+            if let Some(resolved_key) = relative_key(root, &resolved)
+                && is_protected_build_metadata(&resolved_key)
+            {
+                continue;
+            }
             files.push((key, resolved, metadata));
             if files.len() > max_files {
                 return None;
@@ -939,10 +947,16 @@ impl AssetManager {
         path: &str,
         req_headers: &HeaderMap,
     ) -> Option<Response<Full<Bytes>>> {
-        self.serve_static_representation(path, req_headers, true, false, false)
-            .await?
-            .into_full()
-            .await
+        self.serve_static_representation(
+            path,
+            req_headers,
+            true,
+            !self.config.follow_symlinks,
+            false,
+        )
+        .await?
+        .into_full()
+        .await
     }
 
     pub(crate) async fn serve_static_representation(
@@ -1402,13 +1416,29 @@ fn resolve_live(
         _ => return None,
     };
     let read_path = if confine {
-        confined(&effective)?
+        let resolved = confined(&effective)?;
+        if let Some(root_canon) = canonical_root
+            && let Some(rel) = relative_key(root_canon, &resolved)
+            && is_protected_build_metadata(&rel)
+        {
+            return None;
+        }
+        resolved
     } else {
         effective.clone()
     };
     let sidecar = if want_sidecar {
         match resolve_precompressed_sidecar(&effective, accept_encoding) {
-            Some((path, encoding, len)) if confine => Some((confined(&path)?, encoding, len)),
+            Some((path, encoding, len)) if confine => {
+                let resolved_sidecar = confined(&path)?;
+                if let Some(root_canon) = canonical_root
+                    && let Some(rel) = relative_key(root_canon, &resolved_sidecar)
+                    && is_protected_build_metadata(&rel)
+                {
+                    return None;
+                }
+                Some((resolved_sidecar, encoding, len))
+            }
             other => other,
         }
     } else {
@@ -1424,6 +1454,37 @@ fn resolve_live(
     })
 }
 
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let base = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+        || matches!(
+            base.as_bytes(),
+            [b'C' | b'c', b'O' | b'o', b'M' | b'm', b'1'..=b'9']
+                | [b'L' | b'l', b'P' | b'p', b'T' | b't', b'1'..=b'9']
+        )
+}
+
+fn strip_compression_suffixes(mut path: &str) -> &str {
+    loop {
+        if let Some(stripped) = path.strip_suffix(".zst") {
+            path = stripped;
+        } else if let Some(stripped) = path.strip_suffix(".br") {
+            path = stripped;
+        } else if let Some(stripped) = path.strip_suffix(".gz") {
+            path = stripped;
+        } else {
+            return path;
+        }
+    }
+}
+
 pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
     const PROTECTED: &[&str] = &[
         "manifest.json",
@@ -1434,8 +1495,34 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         ".vertebra/importmap.json",
         ".litestar.json",
     ];
+    if clean_path.is_empty() {
+        return false;
+    }
+    if clean_path.contains('\0') || clean_path.contains('\\') {
+        return true;
+    }
+    let bytes = clean_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let mut normalized = String::with_capacity(clean_path.len());
+    for (idx, segment) in clean_path.split('/').enumerate() {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(':')
+            || is_windows_reserved_device_name(segment)
+        {
+            return true;
+        }
+        if idx > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(&segment.to_ascii_lowercase());
+    }
+    let stripped = strip_compression_suffixes(&normalized);
     for p in PROTECTED {
-        if clean_path == *p || clean_path.ends_with(&format!("/{p}")) {
+        if stripped == *p || stripped.ends_with(&format!("/{p}")) {
             return true;
         }
     }

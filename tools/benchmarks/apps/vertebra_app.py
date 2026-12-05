@@ -23,7 +23,7 @@ from tools.benchmarks.apps.asgi import (
 )
 from tools.benchmarks.apps.wsgi import app as raw_wsgi_app
 from vertebra.framework._app import Vertebra
-from vertebra.framework.params import FromBody
+from vertebra.framework.params import RequestBody
 
 native_app = Vertebra()
 
@@ -64,7 +64,7 @@ def health() -> bytes:
 
 
 @native_app.post("/echo")
-def echo(body: FromBody[bytes]) -> bytes:
+def echo(body: RequestBody[bytes]) -> bytes:
     return body
 
 

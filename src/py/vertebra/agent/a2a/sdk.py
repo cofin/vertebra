@@ -28,7 +28,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
 )
-from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -41,6 +41,37 @@ TRANSPORT = "vertebra.a2a_transport"
 _ANONYMOUS = CallerIdentity()
 _ACCEPTED_VERSIONS = frozenset(("1.0", "1.0.0", "1.0.1"))
 _VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
+_MAX_REFLECTED_VERSION_LENGTH = 64
+
+
+def _validate_a2a_version_headers(headers: Mapping[str, str]) -> None:
+    """Validate every ``A2A-Version`` header token and truncate reflected unsupported values."""
+    if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+        raw_dup = headers.get("a2a-version", "")
+        snippet = raw_dup[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
+        )
+    matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+    if len(matching) > 1:
+        snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
+        )
+    raw = matching[0] if matching else "0.3"
+    if not isinstance(raw, str):
+        raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
+    if raw in _ACCEPTED_VERSIONS:
+        return
+    tokens = [part.strip() for part in raw.split(",")]
+    if not tokens or any(not token or _VERSION.fullmatch(token) is None for token in tokens):
+        bad = next((token for token in tokens if not token or _VERSION.fullmatch(token) is None), raw)
+        snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported A2A version {snippet!r}; this interface supports A2A version 1.0"
+        )
+
+
 _STATES: dict[models.TaskState, proto.TaskState] = {
     "submitted": proto.TASK_STATE_SUBMITTED,
     "working": proto.TASK_STATE_WORKING,
@@ -502,12 +533,7 @@ class A2ARequestHandler(RequestHandler):
 
     async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext | None, str]:
         """Check version, extensions, and tenant; return the caller context, or None for an anonymous call."""
-        headers = call.headers
-        version = headers.get("a2a-version") or headers.get("A2A-Version") or "0.3"
-        if version not in _ACCEPTED_VERSIONS and (
-            not isinstance(version, str) or _VERSION.fullmatch(version.strip()) is None
-        ):
-            raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
+        _validate_a2a_version_headers(call.headers)
         missing = self._required_extensions - call.requested_extensions if self._required_extensions else None
         if missing:
             raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
@@ -722,10 +748,10 @@ class A2ARequestHandler(RequestHandler):
             with _service_errors():
                 self.service.delete_push_notification_config(task_id, config_id, caller, tenant=tenant)
 
-    async def extended_card(self, call: A2ACall) -> proto.AgentCard:
+    async def extended_card(self, call: A2ACall, *, field_tenant: str = "") -> proto.AgentCard:
         """Return the signed extended card after the service authorizes the caller."""
         with self._observe_rpc("GetExtendedAgentCard", call):
-            caller, _ = await self._authorize(call, "")
+            caller, _ = await self._authorize(call, field_tenant)
             if not self._capabilities.extended_agent_card:
                 raise errors.UnsupportedOperationError("An extended A2A Agent Card is unavailable")
             with _service_errors():
@@ -891,4 +917,4 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.AgentCard:
         """Return a signed extended card only after the service authorizes the caller."""
         validate_proto_required_fields(params)
-        return await self.extended_card(_call_from_server_context(context))
+        return await self.extended_card(_call_from_server_context(context), field_tenant=params.tenant)

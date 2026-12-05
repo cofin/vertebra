@@ -68,6 +68,7 @@ def offload_middlewares(
     enable_openapi = True if cfg is None else bool(getattr(cfg, "offload_openapi", True))
 
     compression_spec = _extract_compression_config(app) if enable_compression else None
+    should_rebuild = False
     if (
         strip_python_middleware
         and enable_compression
@@ -76,9 +77,21 @@ def offload_middlewares(
         and getattr(app, "compression_config", None) is not None
     ):
         app.compression_config = None
-        _rebuild_litestar_routing_trie(app)
+        should_rebuild = True
 
     cors_spec = _extract_cors_config(app) if enable_cors else None
+    if (
+        strip_python_middleware
+        and enable_cors
+        and cors_spec is not None
+        and is_rust_offload_active()
+        and not getattr(app, "before_send", None)
+        and getattr(app, "cors_config", None) is not None
+    ):
+        app.cors_config = None
+        should_rebuild = True
+    if should_rebuild:
+        _rebuild_litestar_routing_trie(app)
     static_mounts = _extract_static_mounts(app) if enable_static else ()
     openapi_spec = _extract_openapi_schema_payload(app) if enable_openapi else None
     return OffloadPlan(
@@ -282,11 +295,16 @@ def _extract_cors_config(app: Any) -> CorsOffloadSpec | None:
     if cfg is None:
         return None
 
+    allow_origins = tuple(str(x) for x in getattr(cfg, "allow_origins", ()))
+    allow_credentials = bool(getattr(cfg, "allow_credentials", False))
+    if allow_credentials and "*" in allow_origins:
+        return None
+
     return CorsOffloadSpec(
-        allow_origins=tuple(str(x) for x in getattr(cfg, "allow_origins", ())),
+        allow_origins=allow_origins,
         allow_methods=tuple(str(x).upper() for x in getattr(cfg, "allow_methods", ())),
         allow_headers=tuple(str(x) for x in getattr(cfg, "allow_headers", ())),
-        allow_credentials=bool(getattr(cfg, "allow_credentials", False)),
+        allow_credentials=allow_credentials,
         expose_headers=tuple(str(x) for x in getattr(cfg, "expose_headers", ())),
         max_age=int(getattr(cfg, "max_age", 600)),
         allow_origin_regex=getattr(cfg, "allow_origin_regex", None),
@@ -294,10 +312,29 @@ def _extract_cors_config(app: Any) -> CorsOffloadSpec | None:
 
 
 def _is_default_local_filesystem(fs: Any) -> bool:
+    """Return True only for Litestar's default local OS filesystem or an adapter wrapping one."""
     if fs is None:
         return True
-    cls_name = type(fs).__name__
-    return cls_name in {"BaseLocalFileSystem", "LocalFileSystem", "FileSystemAdapter"}
+    seen: set[int] = set()
+    current = fs
+    while current is not None:
+        obj_id = id(current)
+        if obj_id in seen:
+            return False
+        seen.add(obj_id)
+        cls = type(current)
+        cls_name = cls.__name__
+        cls_module = getattr(cls, "__module__", "") or ""
+        if cls_name == "FileSystemAdapter" and cls_module.startswith("litestar."):
+            inner = getattr(current, "file_system", None)
+            if inner is None:
+                return False
+            current = inner
+            continue
+        if cls_name == "BaseLocalFileSystem" and cls_module.startswith("litestar."):
+            return True
+        return cls_name == "LocalFileSystem" and cls_module in {"litestar.file_system", "fsspec.implementations.local"}
+    return False
 
 
 def _extract_closure_dict(fn: Any) -> dict[str, Any]:
@@ -315,7 +352,19 @@ def _extract_closure_dict(fn: Any) -> dict[str, Any]:
     return result
 
 
+def _has_app_static_blocking_hooks(app: Any) -> bool:
+    """Return True when app-level request or send hooks must execute for static file requests."""
+    for attr in ("before_request", "after_request", "before_send"):
+        val = getattr(app, attr, None)
+        if not _is_empty_sentinel(val) and bool(val):
+            return True
+    return False
+
+
 def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
+    if _has_app_static_blocking_hooks(app):
+        return ()
+
     mounts: list[StaticMountOffloadSpec] = []
     seen_prefixes: set[str] = set()
 
@@ -329,7 +378,12 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
         fs = getattr(cfg, "file_system", None)
         if not path_prefix or not directories or not _is_default_local_filesystem(fs):
             continue
-        if getattr(cfg, "guards", None) or getattr(cfg, "middleware", None):
+        if (
+            getattr(cfg, "guards", None)
+            or getattr(cfg, "middleware", None)
+            or getattr(cfg, "before_request", None)
+            or getattr(cfg, "after_request", None)
+        ):
             continue
         norm_prefix = "/" + str(path_prefix).strip("/")
         seen_prefixes.add(norm_prefix)
@@ -349,7 +403,12 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
             continue
         for raw_entry in handler_map.values():
             handler, _ = _unpack_route_handler_map_entry(raw_entry)
-            if _get_handler_guards(handler) or _get_handler_middleware(handler):
+            if (
+                _get_handler_guards(handler)
+                or _get_handler_middleware(handler)
+                or (not _is_empty_sentinel(getattr(handler, "before_request", None)) and bool(handler.before_request))
+                or (not _is_empty_sentinel(getattr(handler, "after_request", None)) and bool(handler.after_request))
+            ):
                 continue
             raw_fn = getattr(handler, "fn", None)
             fn = getattr(raw_fn, "value", raw_fn)
@@ -394,6 +453,25 @@ def _extract_openapi_schema_payload(app: Any) -> OpenApiOffloadSpec | None:
     openapi_cfg = getattr(app, "openapi_config", None)
     if openapi_cfg is None:
         return None
+    enabled_endpoints = getattr(openapi_cfg, "enabled_endpoints", None)
+    if enabled_endpoints is not None and "openapi.json" not in enabled_endpoints:
+        return None
+    openapi_router = getattr(openapi_cfg, "openapi_router", None)
+    if openapi_router is not None and (
+        getattr(openapi_router, "guards", None) or getattr(openapi_router, "middleware", None)
+    ):
+        return None
+    base_path = str(getattr(openapi_cfg, "path", None) or "/schema").rstrip("/")
+    schema_path = f"{base_path}/openapi.json"
+    for route in getattr(app, "routes", ()):
+        if getattr(route, "path", None) != schema_path:
+            continue
+        handler_map = getattr(route, "route_handler_map", None)
+        if isinstance(handler_map, dict):
+            for raw_entry in handler_map.values():
+                handler, _ = _unpack_route_handler_map_entry(raw_entry)
+                if _get_handler_guards(handler) or _get_handler_middleware(handler):
+                    return None
     try:
         schema_obj = getattr(app, "openapi_schema", None)
         if schema_obj is None:
@@ -404,8 +482,6 @@ def _extract_openapi_schema_payload(app: Any) -> OpenApiOffloadSpec | None:
     except (AttributeError, TypeError, ValueError):
         return None
 
-    base_path = str(getattr(openapi_cfg, "path", None) or "/schema").rstrip("/")
-    schema_path = f"{base_path}/openapi.json"
     digest = hashlib.sha256(body).hexdigest()[:32]
     return OpenApiOffloadSpec(
         schema_path=schema_path,

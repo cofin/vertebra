@@ -9,6 +9,7 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
 from vertebra.agent.core.schema import ConfirmationPredicate, Tool
 from vertebra.agent.mcp.models import (
@@ -64,6 +65,10 @@ def mcp_tool(
         ui_resource_uri: Optional SEP-1865 ``ui://`` resource URI merged into ``_meta['ui']['resourceUri']``.
         ui_visibility: Optional sequence of SEP-1865 visibility targets (`'model'`, `'app'`).
     """
+    validated_timeout = (
+        require_positive_finite(timeout_seconds, "timeout_seconds") if timeout_seconds is not None else None
+    )
+    resolved_name = name.strip() if isinstance(name, str) and name.strip() else None
     validated_visibility: list[str] | None = None
     if ui_visibility is not None:
         if isinstance(ui_visibility, (str, bytes)):
@@ -93,11 +98,11 @@ def mcp_tool(
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         target_fn: Any = fn
         target_fn._mcp_tool_meta = {
-            "name": name or fn.__name__,
+            "name": resolved_name or fn.__name__,
             "title": title or "",
             "description": description or inspect.getdoc(fn) or "",
             "requires_confirmation": requires_confirmation,
-            "timeout_seconds": timeout_seconds,
+            "timeout_seconds": validated_timeout,
             "annotations": dict(annotations or {}),
             "webmcp": webmcp,
             "meta": final_meta,

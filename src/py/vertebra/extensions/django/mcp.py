@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -49,6 +50,39 @@ __all__ = (
 )
 
 
+_MCP_APP_LOCK = threading.Lock()
+
+
+def _get_or_build_mcp_app(
+    registry: ToolRegistry,
+    resolved: MCPConfig,
+    skills: MCPSkillsConfig | SkillCatalog | None,
+) -> WsgiMCPApp:
+    """Return a cached ``WsgiMCPApp`` for ``registry``, initializing under a lock for thread safety."""
+    cached_app = getattr(registry, "_mcp_app", None)
+    if (
+        isinstance(cached_app, WsgiMCPApp)
+        and cached_app.config == resolved
+        and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
+    ):
+        return cached_app
+    with _MCP_APP_LOCK:
+        cached_app = getattr(registry, "_mcp_app", None)
+        if (
+            isinstance(cached_app, WsgiMCPApp)
+            and cached_app.config == resolved
+            and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
+        ):
+            return cached_app
+        resolved_skills = SkillCatalog.coerce(skills)
+        core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
+        core.validate()
+        built = WsgiMCPApp(core)
+        cast("Any", built)._skills_source = skills
+        cast("Any", registry)._mcp_app = built
+        return built
+
+
 def dispatch_mcp_request(
     registry: ToolRegistry,
     request: Request | bytes | Any,
@@ -58,18 +92,7 @@ def dispatch_mcp_request(
 ) -> Any:
     """Execute an MCP HTTP request via shared ``WsgiMCPApp`` over ``MCPCore``."""
     resolved = config or MCPConfig(server_name="vertebra-django-mcp")
-    cached_app = getattr(registry, "_mcp_app", None)
-    if (
-        not isinstance(cached_app, WsgiMCPApp)
-        or cached_app.config != resolved
-        or (skills is not None and getattr(cached_app, "_skills_source", None) != skills)
-    ):
-        resolved_skills = SkillCatalog.coerce(skills)
-        core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
-        core.validate()
-        cached_app = WsgiMCPApp(core)
-        cast("Any", cached_app)._skills_source = skills
-        cast("Any", registry)._mcp_app = cached_app
+    cached_app = _get_or_build_mcp_app(registry, resolved, skills)
 
     if isinstance(request, Request):
         method = request.method.upper()
@@ -139,8 +162,9 @@ def attach_mcp_routes(
     core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
     core.validate()
     mcp_app = WsgiMCPApp(core)
-    cast("Any", mcp_app)._skills_source = skills
-    cast("Any", registry)._mcp_app = mcp_app
+    with _MCP_APP_LOCK:
+        cast("Any", mcp_app)._skills_source = skills
+        cast("Any", registry)._mcp_app = mcp_app
 
     static_responses: dict[str, Response] = {}
     if resolved.expose_well_known:

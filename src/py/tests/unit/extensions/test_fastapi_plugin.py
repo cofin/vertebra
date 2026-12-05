@@ -26,13 +26,17 @@ from advanced_alchemy.extensions.fastapi import (
 from advanced_alchemy.extensions.fastapi import (
     SQLAlchemySyncConfig as FastAPISQLAlchemySyncConfig,
 )
-from fastapi import Depends, FastAPI
+from fastapi import Body, Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
-from starlette.responses import JSONResponse, Response
+from starlette.authentication import AuthCredentials, AuthenticationBackend, requires
+from starlette.background import BackgroundTask
+from starlette.middleware.authentication import AuthenticationMiddleware
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request
@@ -213,6 +217,9 @@ async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> Non
 
     assert app.router.default_response_class is MsgspecJSONResponse
     assert plugin.offload_plan is not None
+    assert plugin.offload_plan.openapi is None
+    plugin.ensure_finalized(app)
+    assert plugin.offload_plan is not None
     assert plugin.offload_plan.openapi is not None
     assert plugin.offload_plan.openapi.schema_path == "/openapi.json"
 
@@ -301,7 +308,7 @@ async def test_compiled_dependant_generator_and_overrides() -> None:
 async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify FastAPI FastPath skips Request instantiation when unneeded, runs sync inline by default, and uses send_raw_response."""
+    """Verify FastAPI FastPath skips Request instantiation when unneeded, runs sync in threadpool by default, supports inline opt-out, and uses send_raw_response."""
     caller_tid = threading.get_ident()
     observed_tids: dict[str, int] = {}
 
@@ -309,11 +316,11 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
         observed_tids["inline"] = threading.get_ident()
         return {"item_id": item_id}
 
-    def sync_threaded_item(item_id: int) -> dict[str, int]:
+    cast("Any", sync_inline_item).__vertebra_sync_to_thread__ = False
+
+    def sync_default_threaded_item(item_id: int) -> dict[str, int]:
         observed_tids["threaded"] = threading.get_ident()
         return {"item_id": item_id}
-
-    cast("Any", sync_threaded_item).__vertebra_sync_to_thread__ = True
 
     routes = [
         SimpleNamespace(
@@ -328,10 +335,10 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
         ),
         SimpleNamespace(
             path="/threaded/{item_id:int}",
-            endpoint=sync_threaded_item,
+            endpoint=sync_default_threaded_item,
             methods=["GET"],
             status_code=200,
-            name="sync_threaded_item",
+            name="sync_default_threaded_item",
             dependant=None,
             body_field=None,
             response_field=None,
@@ -905,6 +912,7 @@ def test_fastapi_plugin_testclient_fastpath_direct_dispatch() -> None:
 
         schema_resp = client.get("/openapi.json")
         assert schema_resp.status_code == 200
+        assert "/orders/{order_id}" in schema_resp.json()["paths"]
         not_modified = client.get("/openapi.json", headers={"If-None-Match": schema_resp.headers["etag"]})
         assert not_modified.status_code == 304
 
@@ -1000,10 +1008,12 @@ async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> No
     secret = b"test-token-placeholder-secret-32"
     token = _build_hs256_jwt({"sub": "user-1", "scope": "read write", "exp": 4_102_444_800}, secret)
     auth_backend = JWTAuthBackend(secret)
+    assert isinstance(auth_backend, AuthenticationBackend)
     auth_result = await auth_backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
     assert auth_result is not None
-    scopes, principal = auth_result
-    assert scopes == ("read", "write")
+    creds, principal = auth_result
+    assert isinstance(creds, AuthCredentials)
+    assert tuple(creds.scopes) == ("read", "write")
     assert isinstance(principal, AuthenticatedPrincipal)
     assert principal.sub == "user-1"
     assert JWTAuthGuard(secret).verify_token(token).sub == "user-1"
@@ -1071,3 +1081,501 @@ async def test_fastapi_jwt_auth_backend_checks_issuer_and_audience(
     backend = JWTAuthBackend(secret, **backend_kwargs)
     result = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
     assert (result[1].sub if result is not None else None) == expected_subject
+
+
+class _UserPublic(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    user_name: str = Field(alias="userName")
+    email: str | None = None
+    role: str = "member"
+
+
+class _UserInDB(_UserPublic):
+    hashed_password: str
+
+
+def test_fastapi_fastpath_response_model_filtering_strips_private_fields() -> None:
+    """FastPath enforces response_model validation and include/exclude/alias/none/unset/defaults filters."""
+    app = FastAPI()
+
+    @app.get("/dict-user", response_model=_UserPublic, response_model_exclude={"role"})
+    async def get_dict_user() -> Any:
+        return {"userName": "alice", "email": "a@example.com", "role": "admin", "hashed_password": "secret"}
+
+    @app.get(
+        "/sub-user",
+        response_model=_UserPublic,
+        response_model_by_alias=False,
+        response_model_exclude_none=True,
+    )
+    async def get_sub_user() -> Any:
+        return _UserInDB(userName="bob", email=None, hashed_password="secret")
+
+    @app.get("/unset-user", response_model=_UserPublic, response_model_exclude_unset=True)
+    async def get_unset_user() -> Any:
+        return _UserPublic(userName="carol")
+
+    @app.get("/include-user", response_model=_UserPublic, response_model_include={"user_name"})
+    async def get_include_user() -> Any:
+        return {"userName": "dave", "email": "d@example.com", "hashed_password": "secret"}
+
+    @app.get("/defaults-user", response_model=_UserPublic, response_model_exclude_defaults=True)
+    async def get_defaults_user() -> Any:
+        return _UserPublic(userName="erin", role="member")
+
+    plugin = VertebraPlugin(app)
+    with TestClient(app) as client:
+        assert plugin.fastpath is not None
+        assert client.get("/dict-user").json() == {"userName": "alice", "email": "a@example.com"}
+        assert client.get("/sub-user").json() == {"user_name": "bob", "role": "member"}
+        assert client.get("/unset-user").json() == {"userName": "carol"}
+        assert client.get("/include-user").json() == {"userName": "dave"}
+        assert client.get("/defaults-user").json() == {"userName": "erin"}
+
+
+@pytest.mark.anyio
+async def test_fastapi_offload_middleware_streaming_single_execution_and_cors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastAPIOffloadMiddleware executes StreamingResponse once, injects CORS headers, and avoids double dispatch."""
+    app = FastAPI()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://ui.example.com"],
+        allow_methods=["GET"],
+        allow_headers=["*"],
+    )
+    hits = {"stream": 0, "bg": 0}
+
+    @app.get("/stream")
+    async def stream_items() -> StreamingResponse:
+        hits["stream"] += 1
+
+        async def _gen() -> Any:
+            yield b"chunk-1-"
+            yield b"chunk-2"
+
+        return StreamingResponse(_gen(), media_type="text/plain")
+
+    async def _on_bg() -> None:
+        hits["bg"] += 1
+
+    @app.get("/with-bg")
+    async def with_bg() -> Response:
+        hits["stream"] += 1
+        return Response(content=b"done", media_type="text/plain", background=BackgroundTask(_on_bg))
+
+    plugin = VertebraPlugin(app)
+    plugin.ensure_finalized(app)
+    assert attach_framework_fastpath(app, protocol="asgi") is app
+
+    next_calls = 0
+
+    async def _next_app(_scope: Any, _receive: Any, _send: Any) -> None:
+        nonlocal next_calls
+        next_calls += 1
+
+    mw = FastAPIOffloadMiddleware(_next_app, plugin=plugin, app_ref=app)
+    fp = plugin.fastpath
+    assert fp is not None
+
+    for route in list(fp.compiled_routes.values()):
+        fp.compiled_routes[route.handler_id] = msgspec.structs.replace(route, has_middleware=False)
+
+    proto_stream = AsgiProtocol(b"")
+    scope_stream = AsgiScope.from_parts(
+        method="GET",
+        path="/stream",
+        headers=[(b"origin", b"https://ui.example.com")],
+    )
+    await mw(scope_stream, proto_stream.receive, proto_stream.send)
+    stream_resp = proto_stream.take_response()
+    assert stream_resp.status == 200
+    assert bytes(stream_resp.body) == b"chunk-1-chunk-2"
+    assert (b"access-control-allow-origin", b"https://ui.example.com") in stream_resp.headers
+    assert hits["stream"] == 1
+    assert next_calls == 0
+
+    proto_bg = AsgiProtocol(b"")
+    await mw(AsgiScope.from_parts(method="GET", path="/with-bg"), proto_bg.receive, proto_bg.send)
+    assert bytes(proto_bg.take_response().body) == b"done"
+    assert hits["stream"] == 2
+    assert hits["bg"] == 1
+    assert next_calls == 0
+
+    dispatch_calls = 0
+    orig_dispatch = FastPath.dispatch
+
+    async def _counting_dispatch(self_fp: FastPath, *args: Any, **kwargs: Any) -> Any:
+        nonlocal dispatch_calls
+        dispatch_calls += 1
+        return await orig_dispatch(self_fp, *args, **kwargs)
+
+    monkeypatch.setattr(FastPath, "dispatch", _counting_dispatch)
+    outer = fp.wrap_asgi(mw)
+    proto_miss = AsgiProtocol(b"")
+    await outer(AsgiScope.from_parts(method="GET", path="/does-not-exist"), proto_miss.receive, proto_miss.send)
+    assert dispatch_calls == 1
+    assert next_calls == 1
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "multi_body",
+        "embed_body",
+        "form_field",
+        "file_field",
+        "upload_file",
+        "constrained_query",
+        "aliased_query",
+        "header_param",
+        "cookie_param",
+        "list_query",
+    ],
+)
+def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -> None:
+    """Routes using multi-body, embedded body, multipart, constraints, aliases, headers, cookies, or list query are ineligible."""
+    app = FastAPI()
+    if case_name == "multi_body":
+
+        @app.post("/t")
+        async def _h_multi_body(a: _PydanticItem, b: _PydanticItem) -> dict[str, Any]:
+            return {"a": a.name, "b": b.name}
+
+    elif case_name == "embed_body":
+        embed_body: Any = Body(embed=True)
+
+        @app.post("/t")
+        async def _h_embed_body(a: _PydanticItem = embed_body) -> dict[str, Any]:
+            return {"a": a.name}
+
+    elif case_name == "form_field":
+
+        @app.post("/t")
+        async def _h_form_field(field: str = Form(...)) -> dict[str, str]:
+            return {"field": field}
+
+    elif case_name == "file_field":
+
+        @app.post("/t")
+        async def _h_file_field(data: bytes = File(...)) -> dict[str, int]:
+            return {"len": len(data)}
+
+    elif case_name == "upload_file":
+
+        @app.post("/t")
+        async def _h_upload_file(upload: UploadFile) -> dict[str, str]:
+            return {"name": upload.filename or ""}
+
+    elif case_name == "constrained_query":
+
+        @app.get("/t")
+        async def _h_constrained_query(q: str = Query("ok", min_length=2)) -> dict[str, str]:
+            return {"q": q}
+
+    elif case_name == "aliased_query":
+
+        @app.get("/t")
+        async def _h_aliased_query(q: str = Query("ok", alias="query_text")) -> dict[str, str]:
+            return {"q": q}
+
+    elif case_name == "header_param":
+
+        @app.get("/t")
+        async def _h_header_param(x_tok: str = Header(...)) -> dict[str, str]:
+            return {"tok": x_tok}
+
+    elif case_name == "cookie_param":
+
+        @app.get("/t")
+        async def _h_cookie_param(sid: str = Cookie(...)) -> dict[str, str]:
+            return {"sid": sid}
+
+    else:
+        list_query: Any = Query(default=[])
+
+        @app.get("/t")
+        async def _h_list_query(tags: list[str] = list_query) -> dict[str, list[str]]:
+            return {"tags": tags}
+
+    fp = FastPath.from_app(app)
+    method = "POST" if case_name in {"multi_body", "embed_body", "form_field", "file_field", "upload_file"} else "GET"
+    assert fp.router_table is not None
+    entry = fp.router_table.match(method, "/t")
+    assert entry is not None
+    assert fp.compiled_routes[entry.handler_id].is_bypass_eligible is False
+
+
+def test_fastapi_fastpath_validation_422_http_exception_json_and_none_return() -> None:
+    """FastPath returns 422 JSON on bad params/body, JSON HTTPException, 204 empty, and 200 null."""
+    app = FastAPI()
+
+    @app.get("/search")
+    async def search(limit: int, flag: bool = False, tag: str = Query("default-tag")) -> dict[str, Any]:
+        return {"limit": limit, "flag": flag, "tag": tag}
+
+    @app.post("/items")
+    async def create_item(item: _PydanticItem) -> dict[str, Any]:
+        return {"name": item.name, "qty": item.qty}
+
+    @app.get("/err")
+    async def raise_err() -> None:
+        raise HTTPException(status_code=403, detail="forbidden", headers={"X-Reason": "policy"})
+
+    @app.get("/err-204")
+    async def raise_204() -> None:
+        raise HTTPException(status_code=204, detail="no content", headers={"X-Note": "empty"})
+
+    @app.get("/null-ok")
+    async def return_null() -> None:
+        return None
+
+    @app.get("/empty-204", status_code=204)
+    async def return_204() -> None:
+        return None
+
+    VertebraPlugin(app)
+    with TestClient(app) as client:
+        ok = client.get("/search?limit=5")
+        assert ok.status_code == 200
+        assert ok.json() == {"limit": 5, "flag": False, "tag": "default-tag"}
+
+        assert client.get("/search").status_code == 422
+        assert client.get("/search?limit=notanint").status_code == 422
+        assert client.get("/search?limit=5&flag=maybe").status_code == 422
+
+        bad_json = client.post("/items", content=b"{bad", headers={"content-type": "application/json"})
+        assert bad_json.status_code == 422
+        bad_model = client.post("/items", json={"qty": "nope"})
+        assert bad_model.status_code == 422
+
+        err = client.get("/err")
+        assert err.status_code == 403
+        assert err.headers["content-type"].startswith("application/json")
+        assert err.headers["x-reason"] == "policy"
+        assert err.json() == {"detail": "forbidden"}
+
+        err_204 = client.get("/err-204")
+        assert err_204.status_code == 204
+        assert err_204.content == b""
+        assert "content-type" not in err_204.headers
+        assert err_204.headers["x-note"] == "empty"
+
+        null_resp = client.get("/null-ok")
+        assert null_resp.status_code == 200
+        assert null_resp.headers["content-type"] == "application/json"
+        assert null_resp.content == b"null"
+
+        empty_resp = client.get("/empty-204")
+        assert empty_resp.status_code == 204
+        assert empty_resp.content == b""
+
+
+def test_fastapi_msgspec_json_response_starlette_compat_and_cookies() -> None:
+    """MsgspecJSONResponse subclasses Starlette JSONResponse, preserves multiple Set-Cookie headers, and deduplicates CT."""
+    resp = MsgspecJSONResponse({"ok": True}, headers={"Content-Type": "application/problem+json"})
+    assert isinstance(resp, Response)
+    assert isinstance(resp, JSONResponse)
+    ct_headers = [v for k, v in resp.raw_headers if k.lower() == b"content-type"]
+    assert ct_headers == [b"application/problem+json"]
+
+    resp.set_cookie("a", "1", httponly=True)
+    resp.set_cookie("b", "2", secure=True)
+    resp.delete_cookie("c")
+    cookies = [v.decode("latin-1") for k, v in resp.raw_headers if k.lower() == b"set-cookie"]
+    assert len(cookies) == 3
+    assert any(c.startswith("a=1") for c in cookies)
+    assert any(c.startswith("b=2") for c in cookies)
+    assert any(c.startswith("c=") and "Max-Age=0" in c for c in cookies)
+
+
+@pytest.mark.anyio
+async def test_fastapi_dependencies_uncached_slots_and_generator_overrides() -> None:
+    """Uncached dependencies keep separate cache slots, and overrides determine generator execution mode."""
+    caller_tid = threading.get_ident()
+    counter = {"n": 0}
+    events: list[str] = []
+    dep_tids: list[int] = []
+
+    def next_token() -> int:
+        dep_tids.append(threading.get_ident())
+        counter["n"] += 1
+        return counter["n"]
+
+    def sync_gen_dep() -> Any:
+        dep_tids.append(threading.get_ident())
+        events.append("enter-sync-gen")
+        try:
+            yield "from-sync-gen"
+        finally:
+            events.append("exit-sync-gen")
+
+    app = FastAPI()
+
+    @app.get("/uncached")
+    async def uncached_route(
+        first: int = Depends(next_token, use_cache=False),
+        second: int = Depends(next_token, use_cache=False),
+        cached: int = Depends(next_token, use_cache=True),
+    ) -> dict[str, int]:
+        return {"first": first, "second": second, "cached": cached}
+
+    overridable_dep: Any = Depends(next_token)
+    gen_dep: Any = Depends(sync_gen_dep)
+
+    @app.get("/overridable")
+    async def overridable_route(val: Any = overridable_dep) -> dict[str, Any]:
+        return {"val": val}
+
+    @app.get("/gen-to-plain")
+    async def gen_to_plain_route(val: Any = gen_dep) -> dict[str, Any]:
+        return {"val": val}
+
+    fp = FastPath.from_app(app)
+    res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/uncached"), lambda: None, lambda _m: None)
+    assert res is not None
+    assert decode_json(bytes(res[2])) == {"first": 1, "second": 2, "cached": 3}
+    assert all(tid != caller_tid for tid in dep_tids)
+
+    app.dependency_overrides[next_token] = sync_gen_dep
+    res_gen = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/overridable"), lambda: None, lambda _m: None)
+    assert res_gen is not None
+    assert decode_json(bytes(res_gen[2])) == {"val": "from-sync-gen"}
+    assert events == ["enter-sync-gen", "exit-sync-gen"]
+
+    app.dependency_overrides[sync_gen_dep] = lambda: "plain-override"
+    res_plain = await fp.dispatch(
+        AsgiScope.from_parts(method="GET", path="/gen-to-plain"), lambda: None, lambda _m: None
+    )
+    assert res_plain is not None
+    assert decode_json(bytes(res_plain[2])) == {"val": "plain-override"}
+
+
+def test_fastapi_router_typed_fallback_and_isolated_mount() -> None:
+    """RouterTable backtracks from /items/{id:int} to /items/{slug:str} and skips flattening middleware Mount sub-apps."""
+    app = FastAPI()
+
+    @app.get("/items/{item_id:int}")
+    async def item_by_id(item_id: int) -> dict[str, Any]:
+        return {"kind": "int", "value": item_id}
+
+    @app.get("/items/{slug:str}")
+    async def item_by_slug(slug: str) -> dict[str, Any]:
+        return {"kind": "str", "value": slug}
+
+    sub_app = FastAPI()
+    sub_app.add_middleware(CORSMiddleware, allow_origins=["https://sub.example.com"])
+
+    @sub_app.get("/ping")
+    async def sub_ping() -> dict[str, str]:
+        return {"sub": "ok"}
+
+    app.mount("/sub", sub_app)
+
+    table = RouteCompiler().compile(app)
+    matched_int = table.match_with_params("GET", "/items/42")
+    assert matched_int is not None and matched_int[1] == {"item_id": 42}
+    matched_str = table.match_with_params("GET", "/items/abc")
+    assert matched_str is not None and matched_str[1] == {"slug": "abc"}
+    assert table.match("GET", "/sub/ping") is None
+
+
+def test_fastapi_plugin_refinalizes_on_lifespan_routes_jwt_middleware_and_webmcp_bytes() -> None:
+    """Plugin defers openapi(), refinalizes routes added during lifespan, integrates JWTAuthBackend, and caches WebMCP bytes."""
+    openapi_calls = 0
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(lifespan_app: FastAPI) -> Any:
+        @lifespan_app.get("/late")
+        async def late_route() -> dict[str, bool]:
+            return {"late": True}
+
+        yield
+
+    app = FastAPI(lifespan=_lifespan)
+    orig_openapi = app.openapi
+
+    def _tracked_openapi() -> dict[str, Any]:
+        nonlocal openapi_calls
+        openapi_calls += 1
+        return orig_openapi()
+
+    cast("Any", app).openapi = _tracked_openapi
+    VertebraPlugin(app, config=VertebraConfig(webmcp_config=WebMCPConfig(enabled=True)))
+    assert openapi_calls == 0
+    assert app.openapi_schema is None
+
+    with TestClient(app) as client:
+        late_resp = client.get("/late")
+        assert late_resp.status_code == 200
+        assert late_resp.json() == {"late": True}
+        schema = client.get("/openapi.json").json()
+        assert "/late" in schema["paths"]
+
+    webmcp_route = next(r for r in app.routes if getattr(r, "path", None) == "/.well-known/webmcp.json")
+    assert isinstance(webmcp_route, Route)
+    manifest_resp = asyncio.run(webmcp_route.endpoint(None))
+    assert isinstance(manifest_resp.body, bytes)
+
+    secret = b"test-token-placeholder-secret-32"
+    auth_app = FastAPI()
+    auth_app.add_middleware(AuthenticationMiddleware, backend=JWTAuthBackend(secret))
+
+    @auth_app.get("/protected")
+    @requires("read")
+    async def protected(request: starlette.requests.Request) -> dict[str, str]:
+        return {"sub": request.user.sub}
+
+    token = _build_hs256_jwt({"sub": "u-42", "scope": "read", "exp": 4_102_444_800}, secret)
+    with TestClient(auth_app) as client:
+        assert client.get("/protected").status_code == 403
+        ok = client.get("/protected", headers={"Authorization": f"Bearer {token}"})
+        assert ok.status_code == 200
+        assert ok.json() == {"sub": "u-42"}
+
+
+@pytest.mark.parametrize(
+    ("template", "request_path", "expected_params"),
+    [
+        pytest.param("/items/{item_id}.json", "/items/widget-42.json", {"item_id": "widget-42"}, id="suffix-str"),
+        pytest.param("/items/{item_id:int}.json", "/items/42.json", {"item_id": 42}, id="suffix-int"),
+        pytest.param("/items/{item_id:int}.json", "/items/not-an-int.json", None, id="suffix-int-mismatch"),
+        pytest.param(
+            "/files/report-{name}-v{version:int}.csv",
+            "/files/report-q4-v3.csv",
+            {"name": "q4", "version": 3},
+            id="multi-inline",
+        ),
+        pytest.param("/items/{item_id}.json", "/items/widget-42.xml", None, id="wrong-suffix"),
+    ],
+)
+def test_fastapi_router_inline_partial_segment_parameters(
+    template: str,
+    request_path: str,
+    expected_params: dict[str, Any] | None,
+) -> None:
+    """FastAPI RouterTable delegates fallback regex compilation to shared routing for inline partial-segment params."""
+
+    async def _endpoint() -> dict[str, bool]:
+        return {"ok": True}
+
+    route_stub = SimpleNamespace(
+        path=template,
+        endpoint=_endpoint,
+        methods=["GET"],
+        status_code=200,
+        name="inline_route",
+        dependant=None,
+        body_field=None,
+        response_field=None,
+    )
+    table = RouteCompiler().compile(SimpleNamespace(routes=[route_stub]))
+    matched = table.match_with_params("GET", request_path)
+    if expected_params is None:
+        assert matched is None
+    else:
+        assert matched is not None
+        assert matched[0].path_template == template
+        assert matched[1] == expected_params

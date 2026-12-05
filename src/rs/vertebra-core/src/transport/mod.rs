@@ -410,7 +410,9 @@ pub struct TransportNode {
     pub http_version_tag: u8,
     /// Per-request flags ([`NODE_FLAG_TLS`]).
     pub request_flags: u8,
-    pub _pad: u8,
+    /// Encoded peer socket address byte length (`0`, `6` for IPv4+port, `18` for IPv6+port),
+    /// stored in the slab immediately after the path parameters.
+    pub peer_addr_len: u8,
     /// Length of the router-matched path parameter bytes ([`encode_path_params`] format).
     pub path_params_len: u32,
     /// Handler ID from the native router (FNV-1a hash).
@@ -448,6 +450,55 @@ pub const fn node_request_flags(request_flags: u32) -> u8 {
     }
 }
 
+/// Encoded byte length of an IPv4 peer socket address (`[4 octets][port: u16 BE]`).
+pub const PEER_ADDR_V4_LEN: usize = 6;
+
+/// Encoded byte length of an IPv6 peer socket address (`[16 octets][port: u16 BE]`).
+pub const PEER_ADDR_V6_LEN: usize = 18;
+
+/// Encode an optional peer `SocketAddr` into a fixed stack buffer and return `(buf, len)`.
+#[inline]
+pub fn encode_peer_addr(addr: Option<std::net::SocketAddr>) -> ([u8; PEER_ADDR_V6_LEN], u8) {
+    let mut buf = [0u8; PEER_ADDR_V6_LEN];
+    match addr {
+        None => (buf, 0),
+        Some(std::net::SocketAddr::V4(v4)) => {
+            buf[..4].copy_from_slice(&v4.ip().octets());
+            buf[4..6].copy_from_slice(&v4.port().to_be_bytes());
+            (buf, PEER_ADDR_V4_LEN as u8)
+        }
+        Some(std::net::SocketAddr::V6(v6)) => {
+            buf[..16].copy_from_slice(&v6.ip().octets());
+            buf[16..18].copy_from_slice(&v6.port().to_be_bytes());
+            (buf, PEER_ADDR_V6_LEN as u8)
+        }
+    }
+}
+
+/// Decode a compact binary peer socket address written by [`encode_peer_addr`].
+#[inline]
+pub fn decode_peer_addr(bytes: &[u8]) -> Option<std::net::SocketAddr> {
+    match bytes.len() {
+        PEER_ADDR_V4_LEN => {
+            let ip = std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+            let port = u16::from_be_bytes([bytes[4], bytes[5]]);
+            Some(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                ip, port,
+            )))
+        }
+        PEER_ADDR_V6_LEN => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&bytes[..16]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([bytes[16], bytes[17]]);
+            Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip, port, 0, 0,
+            )))
+        }
+        _ => None,
+    }
+}
+
 impl TransportNode {
     /// Return `true` when the request arrived over TLS.
     #[inline]
@@ -459,6 +510,14 @@ impl TransportNode {
     #[inline]
     pub const fn path_params_offset(&self) -> u32 {
         self.body_offset.wrapping_add(self.body_len)
+    }
+
+    /// Slab offset of the encoded peer socket address bytes, which follow path parameters.
+    #[inline]
+    pub const fn peer_addr_offset(&self) -> u32 {
+        self.body_offset
+            .wrapping_add(self.body_len)
+            .wrapping_add(self.path_params_len)
     }
 
     /// Convert the method tag to its string representation.
@@ -760,6 +819,7 @@ pub struct InProcessRequest {
     pub headers_raw: bytes::Bytes,
     pub body: bytes::Bytes,
     pub path_params_raw: bytes::Bytes,
+    peer_addr_raw: [u8; PEER_ADDR_V6_LEN],
 }
 
 impl InProcessRequest {
@@ -784,7 +844,7 @@ impl InProcessRequest {
                 method_tag,
                 http_version_tag,
                 request_flags: 0,
-                _pad: 0,
+                peer_addr_len: 0,
                 path_params_len: path_params_raw.len().min(u32::MAX as usize) as u32,
                 handler_id,
                 correlation_id,
@@ -801,6 +861,7 @@ impl InProcessRequest {
             headers_raw,
             body,
             path_params_raw,
+            peer_addr_raw: [0u8; PEER_ADDR_V6_LEN],
         }
     }
 
@@ -822,7 +883,7 @@ impl InProcessRequest {
                 method_tag,
                 http_version_tag,
                 request_flags: 0,
-                _pad: 0,
+                peer_addr_len: 0,
                 path_params_len: path_params_raw.len().min(u32::MAX as usize) as u32,
                 handler_id,
                 correlation_id,
@@ -839,7 +900,30 @@ impl InProcessRequest {
             headers_raw,
             body,
             path_params_raw,
+            peer_addr_raw: [0u8; PEER_ADDR_V6_LEN],
         }
+    }
+
+    /// Attach a peer socket address using the compact stack encoding (`0`, `6`, or `18` bytes).
+    #[inline]
+    pub fn with_peer_addr(mut self, peer_addr: Option<std::net::SocketAddr>) -> Self {
+        let (buf, len) = encode_peer_addr(peer_addr);
+        self.peer_addr_raw = buf;
+        self.node.peer_addr_len = len;
+        self
+    }
+
+    /// Return the encoded peer socket address bytes (`0`, `6`, or `18` bytes).
+    #[inline]
+    pub fn peer_addr_bytes(&self) -> &[u8] {
+        let len = (self.node.peer_addr_len as usize).min(PEER_ADDR_V6_LEN);
+        &self.peer_addr_raw[..len]
+    }
+
+    /// Decode the attached peer socket address, if present.
+    #[inline]
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        decode_peer_addr(self.peer_addr_bytes())
     }
 
     /// Borrow request path bytes without copying.
@@ -1296,6 +1380,19 @@ impl BatchSnapshot {
             if path_params_end > slab_len {
                 return Err(TransportError::CorruptSegment("path params out of bounds"));
             }
+
+            if !matches!(
+                node.peer_addr_len as usize,
+                0 | PEER_ADDR_V4_LEN | PEER_ADDR_V6_LEN
+            ) {
+                return Err(TransportError::CorruptSegment("invalid peer addr length"));
+            }
+            let peer_addr_end = path_params_end
+                .checked_add(node.peer_addr_len as usize)
+                .ok_or(TransportError::CorruptSegment("peer addr offset overflow"))?;
+            if peer_addr_end > slab_len {
+                return Err(TransportError::CorruptSegment("peer addr out of bounds"));
+            }
         }
         Ok(())
     }
@@ -1546,6 +1643,46 @@ impl BatchSnapshot {
         }
     }
 
+    /// Decode the peer socket address for request `index`, if present.
+    #[inline]
+    pub fn peer_addr(&self, index: usize) -> Option<std::net::SocketAddr> {
+        match &self.backing {
+            SnapshotBacking::Slab {
+                slab,
+                nodes,
+                #[cfg(feature = "compression")]
+                decompressed_slab,
+                ..
+            } => {
+                let n = &nodes[index];
+                if n.peer_addr_len == 0 {
+                    return None;
+                }
+                #[cfg(feature = "compression")]
+                let s = decompressed_slab.as_deref().unwrap_or(slab);
+                #[cfg(not(feature = "compression"))]
+                let s = slab;
+                let raw = Self::slice_range(s, n.peer_addr_offset(), n.peer_addr_len as u32)?;
+                decode_peer_addr(raw)
+            }
+            SnapshotBacking::InProcess { requests } => requests[index].peer_addr(),
+            SnapshotBacking::ShmSlot {
+                slot,
+                node_count,
+                slab_start,
+                slab_len,
+            } => {
+                let n = &Self::shm_nodes(slot, *node_count)[index];
+                if n.peer_addr_len == 0 {
+                    return None;
+                }
+                let s = Self::shm_slab_slice(slot, *slab_start, *slab_len);
+                let raw = Self::slice_range(s, n.peer_addr_offset(), n.peer_addr_len as u32)?;
+                decode_peer_addr(raw)
+            }
+        }
+    }
+
     /// Compute the serialized size for ring slot allocation.
     ///
     /// Wire format: `[flags:u32][node_count:u32][slab_len:u32][pad:u32][nodes...][slab...]`
@@ -1565,6 +1702,7 @@ impl BatchSnapshot {
                             + r.headers_raw.len()
                             + r.body.len()
                             + r.path_params_raw.len()
+                            + r.node.peer_addr_len as usize
                     })
                     .sum();
                 BATCH_HEADER_SIZE + node_bytes + slab_len
@@ -1644,6 +1782,10 @@ impl BatchSnapshot {
                     writer.components.push(&req.body);
                     if !req.path_params_raw.is_empty() {
                         writer.components.push(&req.path_params_raw);
+                    }
+                    let peer_bytes = req.peer_addr_bytes();
+                    if !peer_bytes.is_empty() {
+                        writer.components.push(peer_bytes);
                     }
                 }
                 writer.serialize_into(slot)
@@ -1745,7 +1887,8 @@ pub const REQUEST_OVERFLOW_MAGIC: u32 = 0x56_51_4F_56;
 /// Helper for packing multiple request components into a single contiguous slab.
 ///
 /// Per node, `components` holds the path, the query when `query_len > 0`, the headers,
-/// the body, and the path parameters when `path_params_len > 0`, in that order.
+/// the body, the path parameters when `path_params_len > 0`, and the encoded peer socket
+/// address when `peer_addr_len > 0`, in that order.
 pub struct ShmBatchWriter<'a> {
     pub nodes: Vec<TransportNode>,
     pub components: Vec<&'a [u8]>,
@@ -1793,7 +1936,9 @@ impl<'a> ShmBatchWriter<'a> {
             node.headers_offset = slab_offset as u32;
             slab_offset += node.headers_len as usize;
             node.body_offset = slab_offset as u32;
-            slab_offset += node.body_len as usize + node.path_params_len as usize;
+            slab_offset += node.body_len as usize
+                + node.path_params_len as usize
+                + node.peer_addr_len as usize;
         }
 
         // SAFETY: `TransportNode` is `#[repr(C)]`, `Copy`, and contains only primitive integers.
@@ -1942,8 +2087,7 @@ pub fn decode_headers_raw(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-// Compile-time layout assertions. If TransportNode's size or alignment changes,
-// the pure-Python ring_reader.py parser will break — these catch drift at build time.
+// Compile-time layout assertions keeping `TransportNode` compact and 8-byte aligned.
 const _: () = {
     assert!(std::mem::size_of::<TransportNode>() == 56);
     assert!(std::mem::align_of::<TransportNode>() == 8);
@@ -1964,7 +2108,7 @@ mod tests {
             method_tag: 1,
             http_version_tag: 2,
             request_flags: 0,
-            _pad: 0,
+            peer_addr_len: 0,
             path_params_len: 0,
             handler_id: 0x_DEAD_BEEF_CAFE_BABE,
             correlation_id: 0x_1234_5678_9ABC_DEF0,
@@ -2146,7 +2290,7 @@ mod tests {
             method_tag: 0,
             http_version_tag: 1,
             request_flags: 0,
-            _pad: 0,
+            peer_addr_len: 0,
             path_params_len: 0,
             handler_id: 42,
             correlation_id: 1,
@@ -2277,7 +2421,7 @@ mod tests {
             method_tag: 0,
             http_version_tag: 1,
             request_flags: 0,
-            _pad: 0,
+            peer_addr_len: 0,
             path_params_len: 0,
             handler_id: 42,
             correlation_id: 99,
@@ -2326,7 +2470,7 @@ mod tests {
                 method_tag: 0,
                 http_version_tag: 1,
                 request_flags: 0,
-                _pad: 0,
+                peer_addr_len: 0,
                 path_params_len: 0,
                 handler_id: i as u64,
                 correlation_id: i as u64 + 1000,
@@ -2567,7 +2711,7 @@ mod tests {
             method_tag: 0,
             http_version_tag: 1,
             request_flags: 0,
-            _pad: 0,
+            peer_addr_len: 0,
             path_params_len: 0,
             handler_id: 7,
             correlation_id: 100,
@@ -2629,7 +2773,7 @@ mod tests {
                 method_tag: (i % 9) as u8,
                 http_version_tag: 1,
                 request_flags: 0,
-                _pad: 0,
+                peer_addr_len: 0,
                 path_params_len: 0,
                 handler_id: i,
                 correlation_id: i + 1_000_000,
@@ -2721,5 +2865,72 @@ mod tests {
         assert_eq!(decoded.path(2), "/legacy");
         assert_eq!(decoded.query(2), Some("k=v"));
         assert_eq!(decoded.body(2), b"payload");
+    }
+
+    #[test]
+    fn peer_addr_roundtrip_and_validation() {
+        let v4: std::net::SocketAddr = "203.0.113.42:54321".parse().unwrap();
+        let v6: std::net::SocketAddr = "[2001:db8::7]:44321".parse().unwrap();
+        let r_v4 = InProcessRequest::new(
+            0,
+            1,
+            1,
+            10,
+            bytes::Bytes::from_static(b"/v4"),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::from_static(b"ok"),
+            bytes::Bytes::from_static(b"\x01\x00"),
+        )
+        .with_peer_addr(Some(v4));
+        let r_v6 = InProcessRequest::new(
+            0,
+            2,
+            2,
+            11,
+            bytes::Bytes::from_static(b"/v6"),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+        )
+        .with_peer_addr(Some(v6));
+        let r_none = InProcessRequest::new(
+            0,
+            1,
+            3,
+            12,
+            bytes::Bytes::from_static(b"/none"),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+            bytes::Bytes::new(),
+        );
+
+        let snap = BatchSnapshot::from_inprocess(vec![r_v4, r_v6, r_none]);
+        assert_eq!(snap.peer_addr(0), Some(v4));
+        assert_eq!(snap.peer_addr(1), Some(v6));
+        assert_eq!(snap.peer_addr(2), None);
+
+        let mut wire = vec![0u8; snap.serialized_size()];
+        let written = snap.serialize_into(&mut wire);
+        assert_eq!(written, wire.len());
+        let decoded = BatchSnapshot::deserialize_from(&wire).expect("roundtrip");
+        assert_eq!(decoded.peer_addr(0), Some(v4));
+        assert_eq!(decoded.path_params_raw(0), b"\x01\x00");
+        assert_eq!(decoded.peer_addr(1), Some(v6));
+        assert_eq!(decoded.peer_addr(2), None);
+
+        let bad_node = TransportNode {
+            peer_addr_len: 7,
+            ..Default::default()
+        };
+        assert!(BatchSnapshot::validate_nodes(&[bad_node], 64).is_err());
+
+        let oob_node = TransportNode {
+            peer_addr_len: PEER_ADDR_V4_LEN as u8,
+            ..Default::default()
+        };
+        assert!(BatchSnapshot::validate_nodes(&[oob_node], 4).is_err());
     }
 }

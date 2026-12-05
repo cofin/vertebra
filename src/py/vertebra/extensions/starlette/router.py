@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vertebra.extensions._web.asgi_starlette import join_mount_path, mount_has_wrapped_middleware
 from vertebra.server._routing import (
     PARAM_CONVERTERS,
     BaseRouteCompiler,
@@ -93,14 +94,16 @@ def extract_route_entries(app: Any) -> list[ExtractedRoute]:
     return list(extract_routes(app).routes.values())
 
 
-def _join_mount_path(prefix: str, path: str) -> str:
-    clean_prefix = prefix.rstrip("/")
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_prefix:
-        return clean_path
-    if clean_path == "/":
-        return clean_prefix or "/"
-    return f"{clean_prefix}{clean_path}"
+def _route_has_middleware(route: Any, endpoint: Any) -> bool:
+    if getattr(route, "middleware", None):
+        return True
+    route_app = getattr(route, "app", None)
+    if route_app is None or route_app is endpoint:
+        return False
+    return not (
+        getattr(route_app, "__module__", "") == "starlette.routing"
+        and getattr(route_app, "__qualname__", "") == "request_response.<locals>.app"
+    )
 
 
 def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) -> None:
@@ -109,7 +112,14 @@ def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) ->
         route_path = getattr(route, "path", None)
         sub_routes = getattr(route, "routes", None)
         if sub_routes is not None and isinstance(route_path, str):
-            mounted_prefix = _join_mount_path(prefix, route_path)
+            if mount_has_wrapped_middleware(route):
+                continue
+            mounted_app = getattr(route, "_base_app", getattr(route, "app", None))
+            if mounted_app is not None and (
+                getattr(mounted_app, "user_middleware", None) or getattr(mounted_app, "exception_handlers", None)
+            ):
+                continue
+            mounted_prefix = join_mount_path(prefix, route_path)
             _walk_routes(sub_routes, prefix=mounted_prefix, out=out)
             continue
 
@@ -120,8 +130,10 @@ def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) ->
         methods = getattr(route, "methods", None)
         if not isinstance(route_path, str) or endpoint is None:
             continue
+        if _route_has_middleware(route, endpoint):
+            continue
 
-        full_path = _join_mount_path(prefix, route_path)
+        full_path = join_mount_path(prefix, route_path)
         matchit_path = normalize_path_for_matchit(full_path)
         param_types = _extract_param_types_from_path(full_path)
         regex_pattern: re.Pattern[str] = _compile_match_regex(full_path)

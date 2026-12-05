@@ -11,8 +11,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::BodyExt;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -30,6 +29,7 @@ type HyperResponse = Response<Full<Bytes>>;
 pub const HMR_PATH: &str = "/__vertebra/hmr";
 pub const HMR_SIGNAL_PATH: &str = "/__vertebra/hmr/signal";
 pub const HMR_EVENT_NAME: &str = "vertebra:types-changed";
+const MAX_HMR_SIGNAL_BODY_BYTES: usize = 64 * 1024;
 
 /// HMR event kind emitted over the HMR WebSocket channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +78,9 @@ impl HmrEvent {
     pub fn serialize(&self) -> String {
         let kind_type = self.kind.as_str();
         let kind_event = self.kind.as_event_str();
-        let escaped_path = self.path.replace('\\', "\\\\").replace('"', "\\\"");
+        let quoted_path = serde_json::to_string(&self.path).unwrap_or_else(|_| "\"\"".to_owned());
         format!(
-            r#"{{"type":"{kind_type}","event":"{kind_event}","path":"{escaped_path}","reason":"{escaped_path}","version":"{}","generation":{},"updates":[{{"path":"{escaped_path}","timestamp":{}}}],"timestamp":{}}}"#,
+            r#"{{"type":"{kind_type}","event":"{kind_event}","path":{quoted_path},"reason":{quoted_path},"version":"{}","generation":{},"updates":[{{"path":{quoted_path},"timestamp":{}}}],"timestamp":{}}}"#,
             self.generation, self.generation, self.generation, self.generation,
         )
     }
@@ -185,7 +185,20 @@ async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> 
 
 async fn handle_hmr_signal(req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
     let (_, body) = req.into_parts();
-    if let Err(error) = body.collect().await {
+    if let Err(error) = Limited::new(body, MAX_HMR_SIGNAL_BODY_BYTES)
+        .collect()
+        .await
+    {
+        if error.downcast_ref::<LengthLimitError>().is_some() {
+            warn!(
+                limit = MAX_HMR_SIGNAL_BODY_BYTES,
+                "hmr signal body exceeded limit"
+            );
+            return Response::builder()
+                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                .body(Full::new(Bytes::from_static(b"Payload Too Large")))
+                .unwrap();
+        }
         warn!(error = %error, "failed to read hmr signal body");
         return bad_request("failed to read body");
     }

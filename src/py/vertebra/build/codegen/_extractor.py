@@ -28,13 +28,13 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen.markers import ParameterMarker
+from vertebra.build.codegen.markers import ParameterKwarg
 
 __all__ = ("TypeExtractor",)
 
 _NODEFAULT = msgspec.NODEFAULT
 
-_OPTIONAL_PARAMETER = ParameterMarker(required=False)
+_OPTIONAL_PARAMETER = ParameterKwarg(required=False)
 """Marker attached to a handler parameter that has a default, so validators treat it as optional."""
 
 _STRING_FORMATS: tuple[tuple[type[Any], str], ...] = (

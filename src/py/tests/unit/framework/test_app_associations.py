@@ -133,9 +133,9 @@ def test_app_associations_plugin_publishes_routes_and_di() -> None:
 
     assert app.plugins.get(AppAssociationsPlugin) is plugin
     assert app.state["app_associations"] is associations
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(AppAssociations) is associations
-    assert app.app_di_context.solve_sync("app_associations") is associations
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(AppAssociations) is associations
+    assert app.dependency_context.solve_sync("app_associations") is associations
 
     apple_status, apple_headers, apple_body = _invoke(app, APPLE_PATH)
     assert apple_status == 200

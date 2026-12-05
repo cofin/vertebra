@@ -59,6 +59,9 @@ impl CompiledCorsOffload {
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
+        if self.config.is_wildcard_with_credentials() {
+            return false;
+        }
         if self
             .config
             .allow_origins
@@ -100,7 +103,25 @@ impl CorsOffloadConfig {
         CompiledCorsOffload::new(self)
     }
 
+    #[inline]
+    fn has_wildcard_origin(&self) -> bool {
+        self.allow_origins.iter().any(|o| o == "*")
+    }
+
+    #[inline]
+    fn is_wildcard_with_credentials(&self) -> bool {
+        self.allow_credentials && self.has_wildcard_origin()
+    }
+
+    #[inline]
+    fn needs_vary_origin(&self) -> bool {
+        self.allow_credentials || !self.has_wildcard_origin()
+    }
+
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
+        if self.is_wildcard_with_credentials() {
+            return false;
+        }
         if self.allow_origins.iter().any(|o| o == "*" || o == origin) {
             return true;
         }
@@ -115,10 +136,10 @@ impl CorsOffloadConfig {
     }
 
     fn resolve_allow_origin_checked(&self, origin: &str, allowed: bool) -> Option<String> {
-        if !allowed {
+        if self.is_wildcard_with_credentials() || !allowed {
             return None;
         }
-        if !self.allow_credentials && self.allow_origins.iter().any(|o| o == "*") {
+        if self.has_wildcard_origin() {
             Some("*".to_string())
         } else {
             Some(origin.to_string())
@@ -147,6 +168,9 @@ impl CorsOffloadConfig {
         request_headers: Option<&str>,
     ) -> (StatusCode, HeaderMap) {
         let mut headers = HeaderMap::new();
+        append_vary_token(&mut headers, "Origin");
+        append_vary_token(&mut headers, "Access-Control-Request-Method");
+        append_vary_token(&mut headers, "Access-Control-Request-Headers");
         let Some(allowed_origin) = self.resolve_allow_origin_checked(origin, origin_allowed) else {
             return (StatusCode::BAD_REQUEST, headers);
         };
@@ -157,6 +181,21 @@ impl CorsOffloadConfig {
                 .any(|m| m == "*" || m.eq_ignore_ascii_case(req_method))
         {
             return (StatusCode::BAD_REQUEST, headers);
+        }
+        let allow_all_headers = self.allow_headers.iter().any(|h| h == "*");
+        if !allow_all_headers && let Some(req_hdrs) = request_headers {
+            let all_allowed = req_hdrs
+                .split(',')
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .all(|requested| {
+                    self.allow_headers
+                        .iter()
+                        .any(|allowed| allowed.trim().eq_ignore_ascii_case(requested))
+                });
+            if !all_allowed {
+                return (StatusCode::BAD_REQUEST, headers);
+            }
         }
         if let Ok(val) = HeaderValue::from_str(&allowed_origin) {
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
@@ -177,7 +216,7 @@ impl CorsOffloadConfig {
         if let Ok(val) = HeaderValue::from_str(&methods_str) {
             headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, val);
         }
-        let headers_str = if self.allow_headers.iter().any(|h| h == "*") {
+        let headers_str = if allow_all_headers {
             request_headers.unwrap_or("*").to_string()
         } else {
             self.allow_headers.join(", ")
@@ -190,7 +229,6 @@ impl CorsOffloadConfig {
         if let Ok(val) = HeaderValue::from_str(&self.max_age.to_string()) {
             headers.insert(header::ACCESS_CONTROL_MAX_AGE, val);
         }
-        append_vary_token(&mut headers, "Origin");
         (StatusCode::NO_CONTENT, headers)
     }
 
@@ -204,6 +242,9 @@ impl CorsOffloadConfig {
         origin_allowed: bool,
         headers: &mut HeaderMap,
     ) {
+        if self.needs_vary_origin() {
+            append_vary_token(headers, "Origin");
+        }
         let Some(allowed_origin) = self.resolve_allow_origin_checked(origin, origin_allowed) else {
             return;
         };
@@ -222,8 +263,88 @@ impl CorsOffloadConfig {
             let expose_name = HeaderName::from_static("access-control-expose-headers");
             headers.insert(expose_name, val);
         }
-        if allowed_origin != "*" {
-            append_vary_token(headers, "Origin");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_with_credentials_fails_closed() {
+        let cfg = CorsOffloadConfig {
+            allow_origins: vec!["*".to_string()],
+            allow_methods: vec!["GET".to_string()],
+            allow_headers: vec!["*".to_string()],
+            allow_credentials: true,
+            ..CorsOffloadConfig::default()
+        };
+        assert!(!cfg.is_origin_allowed("https://app.example"));
+        assert_eq!(cfg.resolve_allow_origin("https://app.example"), None);
+
+        let compiled = cfg.clone().compile();
+        assert!(!compiled.is_origin_allowed("https://app.example"));
+        let (status, preflight_hdrs) =
+            compiled.evaluate_preflight("https://app.example", Some("GET"), None);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            preflight_hdrs
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(preflight_hdrs.get(header::VARY).is_some());
+
+        let mut resp_hdrs = HeaderMap::new();
+        compiled.apply_response_headers("https://app.example", &mut resp_hdrs);
+        assert!(resp_hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert_eq!(
+            resp_hdrs.get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+    }
+
+    #[test]
+    fn preflight_validates_request_headers_and_emits_vary() {
+        let cfg = CorsOffloadConfig {
+            allow_origins: vec!["https://app.example".to_string()],
+            allow_methods: vec!["POST".to_string()],
+            allow_headers: vec!["Content-Type".to_string(), "X-Trace".to_string()],
+            allow_credentials: false,
+            ..CorsOffloadConfig::default()
         }
+        .compile();
+
+        let (ok_status, ok_hdrs) = cfg.evaluate_preflight(
+            "https://app.example",
+            Some("POST"),
+            Some("content-type, x-trace"),
+        );
+        assert_eq!(ok_status, StatusCode::NO_CONTENT);
+        let vary = ok_hdrs.get(header::VARY).unwrap().to_str().unwrap();
+        assert!(vary.contains("Origin"));
+        assert!(vary.contains("Access-Control-Request-Method"));
+        assert!(vary.contains("Access-Control-Request-Headers"));
+
+        let (bad_status, bad_hdrs) = cfg.evaluate_preflight(
+            "https://app.example",
+            Some("POST"),
+            Some("content-type, x-forbidden"),
+        );
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert!(bad_hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let mut disallowed_hdrs = HeaderMap::new();
+        cfg.apply_response_headers("https://other.example", &mut disallowed_hdrs);
+        assert!(
+            disallowed_hdrs
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert_eq!(
+            disallowed_hdrs
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
     }
 }

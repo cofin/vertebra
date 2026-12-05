@@ -3,12 +3,13 @@
 import asyncio
 import sys
 import threading
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra.agent.mcp.bridge import PooledBridgeTransport
 from vertebra.agent.mcp.client import MCPClientError, MCPStreamableHttpClient
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -448,3 +449,53 @@ async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
     assert inputs == [{}]
     assert observed == ["input_required", "input_required", "completed"]
     assert methods == ["tools/call", "tasks/get", "tasks/update", "tasks/get", "tasks/get", "tasks/cancel"]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_refresh_tool_detects_cyclic_cursor() -> None:
+    """MCPStreamableHttpClient._refresh_tool raises MCPClientError when pagination repeats a cursor."""
+    cursors = iter(["c1", "c2", "c1"])
+
+    async def transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        frame = decode_json(body)
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            encode_json_bytes(
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"tools": [], "nextCursor": next(cursors)}}
+            ),
+        )
+
+    client = MCPStreamableHttpClient("http://mcp.local", transport=transport)
+    with pytest.raises(MCPClientError, match="Cyclic pagination cursor"):
+        await client._refresh_tool("missing")
+
+
+@pytest.mark.anyio
+async def test_mcp_client_refresh_tool_enforces_page_limit() -> None:
+    """MCPStreamableHttpClient._refresh_tool stops with MCPClientError after 1000 pages."""
+    counter = 0
+
+    async def transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        nonlocal counter
+        counter += 1
+        frame = decode_json(body)
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            encode_json_bytes(
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"tools": [], "nextCursor": f"p{counter}"}}
+            ),
+        )
+
+    client = MCPStreamableHttpClient("http://mcp.local", transport=transport)
+    with pytest.raises(MCPClientError, match="1000 pages"):
+        await client._refresh_tool("missing")
+    assert counter == 1000
+
+
+def test_pooled_bridge_transport_rejects_follow_redirects_client() -> None:
+    """PooledBridgeTransport refuses injected clients configured to follow redirects."""
+    redirecting = type("FakeClient", (), {"follow_redirects": True})()
+    with pytest.raises(ValueError, match="follow redirects"):
+        PooledBridgeTransport(client=cast("Any", redirecting))

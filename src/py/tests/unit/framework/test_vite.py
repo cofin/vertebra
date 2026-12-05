@@ -331,10 +331,10 @@ def test_vite_plugin_registers_bridge_di_and_active_lookup(tmp_path: Path) -> No
         assert app.state["vite_bridge"] is plugin.bridge
         assert app.state["vite_config"] is cfg
         assert get_active_vite_bridge() is plugin.bridge
-        assert app.app_di_context is not None
-        assert app.app_di_context.solve_sync(ViteBridge) is plugin.bridge
-        assert app.app_di_context.solve_sync(ViteConfig) is cfg
-        assert app.app_di_context.solve_sync("vite") is plugin.bridge
+        assert app.dependency_context is not None
+        assert app.dependency_context.solve_sync(ViteBridge) is plugin.bridge
+        assert app.dependency_context.solve_sync(ViteConfig) is cfg
+        assert app.dependency_context.solve_sync("vite") is plugin.bridge
         assert "src/main.ts" in vite_asset("src/main.ts")
     finally:
         clear_vite_bridges()

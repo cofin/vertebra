@@ -60,6 +60,7 @@ class StaticMountOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     html_mode: bool
     send_as_attachment: bool
     headers: dict[str, str]
+    follow_symlinks: bool = False
 
 
 class OpenApiOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -112,6 +113,7 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
                 "html_mode": mount.html_mode,
                 "send_as_attachment": mount.send_as_attachment,
                 "headers": dict(mount.headers),
+                "follow_symlinks": mount.follow_symlinks,
             }
             for mount in self.static_mounts
         ]
@@ -171,6 +173,8 @@ def evaluate_cors_preflight(
     """Evaluate an HTTP CORS preflight request against ``CorsOffloadSpec`` without mutating inputs."""
     if method.upper() != "OPTIONS":
         return None
+    if _is_invalid_wildcard_credentials(spec):
+        return None
 
     header_map = _normalize_headers(headers)
     resolved_origin = origin if origin is not None else header_map.get("origin")
@@ -187,10 +191,16 @@ def evaluate_cors_preflight(
 
     if not resolved_origin or not resolved_acrm:
         return None
+    preflight_vary = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
     if not _origin_allowed(spec, resolved_origin):
-        return 403, []
+        return 403, [("vary", preflight_vary)]
     if "*" not in spec.allow_methods and resolved_acrm.upper() not in {m.upper() for m in spec.allow_methods}:
-        return 400, []
+        return 400, [("vary", preflight_vary)]
+    if resolved_acrh and "*" not in spec.allow_headers:
+        allowed_lower = {h.strip().lower() for h in spec.allow_headers if h.strip()}
+        requested = [h.strip().lower() for h in resolved_acrh.split(",") if h.strip()]
+        if any(hdr not in allowed_lower for hdr in requested):
+            return 400, [("vary", preflight_vary)]
 
     wildcard = "*" in spec.allow_origins
     allow_origin = "*" if (wildcard and not spec.allow_credentials) else resolved_origin
@@ -207,7 +217,7 @@ def evaluate_cors_preflight(
     if allow_hdrs:
         response_headers.append(("access-control-allow-headers", allow_hdrs))
     response_headers.append(("access-control-max-age", str(spec.max_age)))
-    response_headers.append(("vary", "Origin"))
+    response_headers.append(("vary", preflight_vary))
     return 204, response_headers
 
 
@@ -218,9 +228,14 @@ def evaluate_cors_response_headers(
     origin: str | None = None,
 ) -> list[tuple[str, str]]:
     """Generate CORS response headers for a non-preflight request without mutating inputs."""
-    resolved_origin = origin if origin is not None else _normalize_headers(headers).get("origin")
-    if not resolved_origin or not _origin_allowed(spec, resolved_origin):
+    if _is_invalid_wildcard_credentials(spec):
         return []
+    needs_vary_origin = spec.allow_credentials or "*" not in spec.allow_origins or spec.allow_origin_regex is not None
+    resolved_origin = origin if origin is not None else _normalize_headers(headers).get("origin")
+    if not resolved_origin:
+        return [("vary", "Origin")] if needs_vary_origin else []
+    if not _origin_allowed(spec, resolved_origin):
+        return [("vary", "Origin")] if needs_vary_origin else []
     wildcard = "*" in spec.allow_origins
     allow_origin = "*" if (wildcard and not spec.allow_credentials) else resolved_origin
     response_headers: list[tuple[str, str]] = [("access-control-allow-origin", allow_origin)]
@@ -228,7 +243,7 @@ def evaluate_cors_response_headers(
         response_headers.append(("access-control-allow-credentials", "true"))
     if spec.expose_headers:
         response_headers.append(("access-control-expose-headers", ", ".join(spec.expose_headers)))
-    if allow_origin != "*":
+    if needs_vary_origin or allow_origin != "*":
         response_headers.append(("vary", "Origin"))
     return response_headers
 
@@ -292,7 +307,13 @@ def _etag_matches(if_none_match: str, spec_etag: str) -> bool:
     return False
 
 
+def _is_invalid_wildcard_credentials(spec: CorsOffloadSpec) -> bool:
+    return spec.allow_credentials and "*" in spec.allow_origins
+
+
 def _origin_allowed(spec: CorsOffloadSpec, origin: str) -> bool:
+    if _is_invalid_wildcard_credentials(spec):
+        return False
     if "*" in spec.allow_origins or origin in spec.allow_origins:
         return True
     return spec.allow_origin_regex is not None and re.fullmatch(spec.allow_origin_regex, origin) is not None

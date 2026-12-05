@@ -28,6 +28,7 @@ from vertebra._vertebra import (
     sse_open_topic,
     sse_publish,
 )
+from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.sse import (
     CacheSseStreamBroker,
     ReplayMode,
@@ -235,6 +236,8 @@ class HubStreamBroker(SseStreamBroker):
             ValueError: If ``shared_store`` is not Redis or Valkey.
         """
         super().__init__(replay_capacity=replay_capacity)
+        if ttl_seconds is not None:
+            require_positive_finite(ttl_seconds, "HubStreamBroker.ttl_seconds")
         scoped_topic(namespace, "probe")
         self.namespace = namespace
         self.ttl_seconds = ttl_seconds

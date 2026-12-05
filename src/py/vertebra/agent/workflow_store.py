@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -144,7 +145,7 @@ class SQLiteWorkflowCheckpointStore:
         if str(path) == ":memory:":
             raise ValueError("Use MemoryWorkflowCheckpointStore for in-memory checkpoints")
         self.path = Path(path)
-        self.busy_timeout_ms = busy_timeout_ms
+        self.busy_timeout_ms = require_positive_int(busy_timeout_ms, "busy_timeout_ms")
         self._lock = threading.Lock()
         self._client: AsyncSQLiteClient | None = None
         self._schema_ready = False

@@ -1634,7 +1634,7 @@ mod tests {
                         method_tag: (i % 9) as u8,
                         http_version_tag: 1,
                         request_flags: 0,
-                        _pad: 0,
+                        peer_addr_len: 0,
                         path_params_len: 0,
                         handler_id: i as u64,
                         correlation_id: i as u64 * 7,

@@ -7,6 +7,7 @@
 //! mirror the constant here via `pyo3-build-config`.
 
 pub mod access_log;
+pub mod asgi_ws;
 pub mod assets;
 pub mod backpressure;
 pub mod batcher;

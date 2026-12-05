@@ -40,6 +40,7 @@ fn make_batch(count: usize) -> (Batch, Vec<oneshot::Receiver<PendingResponse>>) 
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         });
         receivers.push(rx);
@@ -509,6 +510,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
                 headers_mp: bytes::Bytes::from_static(b"\x06x-test\x02\x00ok"),
                 body: bytes::Bytes::from(vec![b'x'; 4096]),
                 path_params: bytes::Bytes::new(),
+                peer_addr: None,
                 reply: tx,
             });
             all_receivers.push((seq, rx));
@@ -598,6 +600,7 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
             headers_mp: bytes::Bytes::new(),
             body: big_body.clone(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         }];
         assert_eq!(dispatcher.dispatch_requests(&mut requests), 1);

@@ -178,6 +178,18 @@ pub fn decode_buffered_body(
     Ok((body, false))
 }
 
+/// Derive libzstd `window_log_max` from `max_decompressed_size`.
+///
+/// The lower bound of `21` (2 MiB) matches libzstd's default streaming window for level-3
+/// frames so small legitimate streaming payloads continue to decode when `max_decompressed_size`
+/// is low, while capping the default 32 MiB limit at `25` (32 MiB) instead of libzstd's
+/// 128 MiB default (`27`).
+fn zstd_window_log_max(max_decompressed_size: usize) -> u32 {
+    let clamped = max_decompressed_size.max(1);
+    let log2_ceil = usize::BITS - clamped.saturating_sub(1).leading_zeros();
+    log2_ceil.clamp(21, 27)
+}
+
 fn read_bounded<R: Read>(reader: R, max_decompressed_size: usize) -> Result<Bytes, PayloadError> {
     let mut limited = reader.take((max_decompressed_size as u64) + 1);
     let mut out = Vec::with_capacity(max_decompressed_size.min(64 * 1024));
@@ -227,10 +239,29 @@ pub fn decode_request_payload(
             read_bounded(decoder, limits.max_decompressed_size)
         }
         "zstd" => {
-            let decoder = zstd::stream::read::Decoder::new(body)
+            let mut decoder = zstd::stream::read::Decoder::new(body)
+                .map_err(|e| PayloadError::DecompressionFailed(e.to_string()))?;
+            decoder
+                .window_log_max(zstd_window_log_max(limits.max_decompressed_size))
                 .map_err(|e| PayloadError::DecompressionFailed(e.to_string()))?;
             read_bounded(decoder, limits.max_decompressed_size)
         }
         other => Err(PayloadError::UnsupportedEncoding(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_window_log_max_scales_and_caps_32_mib_at_25() {
+        assert_eq!(zstd_window_log_max(16), 21);
+        assert_eq!(zstd_window_log_max(2 * 1024 * 1024), 21);
+        assert_eq!(zstd_window_log_max(4 * 1024 * 1024), 22);
+        assert_eq!(zstd_window_log_max(16 * 1024 * 1024), 24);
+        assert_eq!(zstd_window_log_max(32 * 1024 * 1024), 25);
+        assert_eq!(zstd_window_log_max(64 * 1024 * 1024), 26);
+        assert_eq!(zstd_window_log_max(256 * 1024 * 1024), 27);
     }
 }

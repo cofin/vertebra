@@ -79,9 +79,9 @@ async def test_memory_queue_and_storage() -> None:
         ],
     )
 
-    assert app.app_di_context is not None
-    store = app.app_di_context.solve_sync(AsyncObjectStore)
-    queue = app.app_di_context.solve_sync(QueueService)
+    assert app.dependency_context is not None
+    store = app.dependency_context.solve_sync(AsyncObjectStore)
+    queue = app.dependency_context.solve_sync(QueueService)
     try:
         await store.put("items/7.json", b'{"item_id": 7}')
         assert await store.get("items/7.json") == b'{"item_id": 7}'

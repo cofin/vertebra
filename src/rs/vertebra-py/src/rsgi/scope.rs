@@ -256,8 +256,11 @@ impl RsgiScope {
     #[getter]
     pub fn client<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
         match &self.meta.client_override {
-            None => pyo3::intern!(py, "127.0.0.1:0").clone(),
             Some(s) => PyString::new(py, s),
+            None => match self.batch.peer_addr(self.index) {
+                Some(addr) => PyString::new(py, &addr.to_string()),
+                None => pyo3::intern!(py, "127.0.0.1:0").clone(),
+            },
         }
     }
 

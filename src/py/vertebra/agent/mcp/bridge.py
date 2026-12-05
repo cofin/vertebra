@@ -20,6 +20,7 @@ import msgspec
 
 from vertebra import __version__
 from vertebra._vertebra import AsyncGcpIdTokenCache
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
@@ -151,6 +152,8 @@ class PooledBridgeTransport:
 
     def __init__(self, *, client: AsyncHttpClient | None = None) -> None:
         """Use an injected client, or create one `AsyncHttpClient` on first use."""
+        if client is not None and getattr(client, "follow_redirects", False):
+            raise ValueError("MCP bridge requires an HTTP client that does not follow redirects")
         self._client = client
         self._owns_client = client is None
 
@@ -208,6 +211,9 @@ def run_stdio_http_bridge(
     reconnect_base_delay_s: float = 0.5,
 ) -> int:
     """Forward newline-delimited JSON-RPC frames over HTTP/SSE with optional OIDC auth."""
+    validated_timeout = require_positive_finite(timeout_s, "timeout_s")
+    validated_max_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+    validated_reconnect = require_positive_finite(reconnect_base_delay_s, "reconnect_base_delay_s")
     if token_source is not None:
         resolved_source = token_source
     elif audience is not None:
@@ -221,12 +227,12 @@ def run_stdio_http_bridge(
         lambda: _run_bridge_async(
             url=url,
             token_source=resolved_source,
-            timeout_s=timeout_s,
-            max_message_bytes=max_message_bytes,
+            timeout_s=validated_timeout,
+            max_message_bytes=validated_max_bytes,
             stdin=stdin,
             stdout=stdout,
             transport=transport,
-            reconnect_base_delay_s=reconnect_base_delay_s,
+            reconnect_base_delay_s=validated_reconnect,
         )
     )
 

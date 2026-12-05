@@ -6,7 +6,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import msgspec
@@ -24,29 +24,34 @@ from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.params import (
     Body,
-    BodyMarker,
-    FromBody,
+    BodyKwarg,
+    CookieParameter,
     FromCookie,
     FromHeader,
     FromPath,
     FromQuery,
+    HeaderParameter,
     JSONBody,
-    LocationMarker,
+    KwargDefinition,
+    LayerParameters,
     MsgPackBody,
     MultipartBody,
     ParamConflictError,
     ParamDeclaration,
-    Parameter,
-    ParameterMarker,
+    ParameterKwarg,
     ParamValidationError,
+    PathParameter,
+    QueryParameter,
+    RawBody,
+    RequestBody,
     SkipValidation,
-    SkipValidationMarker,
     URLEncodedBody,
+    apply_layer_parameters,
     compile_request_params,
     extract_param_declaration,
 )
 from vertebra.server._dispatch import compile_handler_spec
-from vertebra.typing import UNSET, VertebraError
+from vertebra.typing import Empty, VertebraError
 
 
 class ItemPayload(msgspec.Struct, frozen=True):
@@ -73,7 +78,7 @@ class SampleService:
     """Non-scalar service class used to verify DI parameters are excluded from param extraction."""
 
 
-type AliasedTenantHeader = Annotated[str, Parameter(header="X-Tenant")]
+type AliasedTenantHeader = Annotated[str, HeaderParameter("X-Tenant")]
 type OptionalIntQuery = FromQuery[int | None]
 
 
@@ -102,7 +107,7 @@ def test_unified_extraction_across_all_locations() -> None:
     """Verify path, query, header, cookie, and JSON body compile and validate in one pass."""
     declarations = [
         extract_param_declaration("id", FromPath[int], path_param_names={"id"}),
-        extract_param_declaration("limit", Annotated[FromQuery[int], Parameter(ge=1, le=100)]),
+        extract_param_declaration("limit", Annotated[FromQuery[int], QueryParameter(ge=1, le=100)]),
         extract_param_declaration("x_tenant", FromHeader[str]),
         extract_param_declaration("session_id", FromCookie[str]),
         extract_param_declaration("payload", JSONBody[ItemPayload]),
@@ -141,7 +146,7 @@ def test_unified_extraction_across_all_locations() -> None:
 def test_multi_consumer_distinct_names_share_single_validated_key() -> None:
     """Verify provider and handler declarations with distinct Python names share one ParamKey."""
     provider_decl = extract_param_declaration("x_tenant", FromHeader[str], require_explicit_marker=True)
-    handler_decl = extract_param_declaration("tenant", Annotated[str, Parameter(header="X-Tenant")])
+    handler_decl = extract_param_declaration("tenant", Annotated[str, HeaderParameter("X-Tenant")])
     assert provider_decl is not None
     assert handler_decl is not None
     assert provider_decl.param_key == ("header", "x-tenant")
@@ -164,14 +169,14 @@ def test_multi_consumer_distinct_names_share_single_validated_key() -> None:
     [
         (
             "req_id",
-            Annotated[str, Parameter(header="X-Request-Id")],
+            Annotated[str, HeaderParameter("X-Request-Id")],
             {"x-request-id": "req-1"},
             "x-request-id",
             "req-1",
         ),
         (
             "req_id",
-            Annotated[str, Parameter(header="x-request-id")],
+            Annotated[str, HeaderParameter("x-request-id")],
             {"X-REQUEST-ID": "req-2"},
             "x-request-id",
             "req-2",
@@ -202,12 +207,12 @@ def test_header_case_normalization_and_lookup(
     ("first", "second"),
     [
         (
-            ParamDeclaration("limit", "query", "limit", int, constraints=Parameter(query="limit", ge=1)),
-            ParamDeclaration("limit", "query", "limit", str, constraints=Parameter(query="limit")),
+            ParamDeclaration("limit", "query", "limit", int, constraints=QueryParameter("limit", ge=1)),
+            ParamDeclaration("limit", "query", "limit", str, constraints=QueryParameter("limit")),
         ),
         (
-            ParamDeclaration("limit", "query", "limit", int, constraints=Parameter(query="limit", ge=1)),
-            ParamDeclaration("limit", "query", "limit", int, constraints=Parameter(query="limit", ge=5)),
+            ParamDeclaration("limit", "query", "limit", int, constraints=QueryParameter("limit", ge=1)),
+            ParamDeclaration("limit", "query", "limit", int, constraints=QueryParameter("limit", ge=5)),
         ),
         (
             ParamDeclaration("limit", "query", "limit", int, has_default=True, default=10),
@@ -244,9 +249,9 @@ def test_startup_conflict_rejection(first: ParamDeclaration, second: ParamDeclar
 @pytest.mark.parametrize(
     "annotation",
     [
-        Annotated[str, LocationMarker("query"), LocationMarker("header")],
-        Annotated[str, Parameter(query="q", header="X-Q")],
-        Annotated[FromHeader[str], Parameter(query="q")],
+        Annotated[FromQuery[str], HeaderParameter("X-Q")],
+        Annotated[str, QueryParameter("q"), HeaderParameter("X-Q")],
+        Annotated[FromHeader[str], QueryParameter("q")],
         Annotated[FromQuery[ItemPayload], Body()],
         Annotated[JSONBody[ItemPayload], Body(media_type="application/x-msgpack")],
     ],
@@ -260,18 +265,18 @@ def test_conflicting_markers_on_single_parameter_raise(annotation: Any) -> None:
 @pytest.mark.parametrize(
     ("marker", "raw_value", "expected_field"),
     [
-        (Parameter(query="limit", le=100), "500", "limit"),
-        (Parameter(query="limit", ge=1), "0", "limit"),
-        (Parameter(query="limit", gt=0), "0", "limit"),
-        (Parameter(query="limit", lt=10), "10", "limit"),
-        (Parameter(query="limit", multiple_of=5), "7", "limit"),
-        (Parameter(query="code", min_length=3), "ab", "code"),
-        (Parameter(query="code", max_length=3), "abcd", "code"),
-        (Parameter(query="code", pattern="^[a-z]+$"), "ABC123", "code"),
+        (QueryParameter("limit", le=100), "500", "limit"),
+        (QueryParameter("limit", ge=1), "0", "limit"),
+        (QueryParameter("limit", gt=0), "0", "limit"),
+        (QueryParameter("limit", lt=10), "10", "limit"),
+        (QueryParameter("limit", multiple_of=5), "7", "limit"),
+        (QueryParameter("code", min_length=3), "ab", "code"),
+        (QueryParameter("code", max_length=3), "abcd", "code"),
+        (QueryParameter("code", pattern="^[a-z]+$"), "ABC123", "code"),
     ],
 )
 def test_constraint_violation_raises_param_validation_error(
-    marker: ParameterMarker,
+    marker: ParameterKwarg,
     raw_value: str,
     expected_field: str,
 ) -> None:
@@ -316,10 +321,10 @@ def test_missing_required_parameter_raises_validation_error() -> None:
     ("annotation", "has_default", "default", "expected"),
     [
         (OptionalIntQuery, False, None, None),
-        (Annotated[int | None, LocationMarker("query")], False, None, None),
-        (Annotated[int | None, Parameter(query="limit", ge=1)], False, None, None),
-        (Annotated[int, Parameter(query="limit", default=25)], False, None, 25),
-        (Annotated[str, Parameter(query="tag", required=False)], False, None, None),
+        (cast("Any", FromQuery)[int | None], False, None, None),
+        (Annotated[int | None, QueryParameter("limit", ge=1)], False, None, None),
+        (Annotated[int, QueryParameter("limit", default=25)], False, None, 25),
+        (Annotated[str, QueryParameter("tag", required=False)], False, None, None),
         (FromQuery[int], True, 10, 10),
         (FromQuery[list[str]], True, ["a"], ["a"]),
     ],
@@ -341,7 +346,7 @@ def test_optional_and_default_parameters_when_absent(
 
 @pytest.mark.parametrize(
     "annotation",
-    [FromQuery[list[str]], SkipValidation[FromQuery[list[str]]], FromBody[list[str]]],
+    [FromQuery[list[str]], SkipValidation[FromQuery[list[str]]], RequestBody[list[str]]],
     ids=["validated_query", "skip_validation_query", "empty_body"],
 )
 def test_default_factory_parameter_is_fresh_per_request_when_absent(annotation: Any) -> None:
@@ -360,11 +365,11 @@ def test_default_factory_parameter_is_fresh_per_request_when_absent(annotation: 
 
 
 def test_default_factory_conflicts_with_parameter_default() -> None:
-    """A field default factory cannot be combined with an explicit ``Parameter(default=...)``."""
+    """A field default factory cannot be combined with an explicit ``QueryParameter(default=...)``."""
     with pytest.raises(ParamConflictError):
         extract_param_declaration(
             "tags",
-            Annotated[list[str], Parameter(query="tags", default=["a"])],
+            Annotated[list[str], QueryParameter("tags", default=["a"])],
             has_default=True,
             default_factory=list,
         )
@@ -384,9 +389,10 @@ def test_default_factory_conflicts_with_parameter_default() -> None:
         (FromHeader[str], True),
         (FromPath[UUID], True),
         (FromCookie[str], True),
-        (FromBody[bytes], True),
+        (RequestBody[bytes], True),
+        (RawBody, True),
         (JSONBody[ItemPayload], True),
-        (Annotated[int, Parameter(query="limit", ge=1)], True),
+        (Annotated[int, QueryParameter("limit", ge=1)], True),
         (Annotated[ItemPayload, Body()], True),
     ],
 )
@@ -414,7 +420,7 @@ def test_implicit_extraction_excludes_di_services_and_markers() -> None:
 
 
 def test_msgpack_and_raw_bytes_body_decoding() -> None:
-    """Verify MsgPackBody decodes msgspec structs and FromBody[bytes] passes raw bytes without JSON decoding."""
+    """Verify MsgPackBody decodes msgspec structs and RequestBody[bytes]/RawBody pass raw bytes untouched."""
     mp_decl = extract_param_declaration("item", MsgPackBody[ItemPayload])
     assert mp_decl is not None
     mp_compiled = compile_request_params([mp_decl])
@@ -423,19 +429,24 @@ def test_msgpack_and_raw_bytes_body_decoding() -> None:
     mp_validated = mp_compiled.extract_and_validate(_make_request(body=encoded))
     assert mp_validated[("body", "body")] == ItemPayload(name="bolt", quantity=7)
 
-    raw_decl = extract_param_declaration("raw", FromBody[bytes])
+    raw_decl = extract_param_declaration("raw", RequestBody[bytes])
     assert raw_decl is not None
     raw_compiled = compile_request_params([raw_decl])
     raw_payload = b"\x00\xffnot-json-payload"
     raw_validated = raw_compiled.extract_and_validate(_make_request(body=raw_payload))
     assert raw_validated[("body", "body")] == raw_payload
 
+    newtype_decl = extract_param_declaration("raw_nt", RawBody, require_explicit_marker=True)
+    assert newtype_decl is not None
+    newtype_compiled = compile_request_params([newtype_decl])
+    assert newtype_compiled.extract_and_validate(_make_request(body=raw_payload))[("body", "body")] == raw_payload
+
 
 @pytest.mark.parametrize(
     ("annotation", "headers", "body", "expected"),
     [
         (
-            FromBody[ItemPayload],
+            RequestBody[ItemPayload],
             {"Content-Type": "application/x-msgpack"},
             msgspec.msgpack.encode({"name": "nut", "quantity": 2}),
             ItemPayload(name="nut", quantity=2),
@@ -453,7 +464,7 @@ def test_msgpack_and_raw_bytes_body_decoding() -> None:
             ItemPayload(name="screw", quantity=12),
         ),
         (
-            FromBody[memoryview],
+            RequestBody[memoryview],
             {},
             b"raw-view",
             b"raw-view",
@@ -525,41 +536,55 @@ def test_sequence_query_parameter_extracts_repeated_values() -> None:
     assert validated[("query", "ids")] == [1, 2, 3]
 
 
-def test_codegen_marker_identity_removed_legacy_exports_and_unset_filtering() -> None:
-    """Verify codegen re-exports canonical markers, drops legacy aliases, and filters UNSET defaults."""
+def test_codegen_marker_identity_removed_legacy_exports_and_empty_filtering() -> None:
+    """Verify codegen re-exports v3 parameter descriptors, drops Marker/legacy names, and filters Empty defaults."""
     assert codegen_markers.FromPath is framework_params.FromPath
     assert codegen_markers.FromQuery is framework_params.FromQuery
     assert codegen_markers.FromHeader is framework_params.FromHeader
     assert codegen_markers.FromCookie is framework_params.FromCookie
-    assert codegen_markers.FromBody is framework_params.FromBody
+    assert codegen_markers.RequestBody is framework_params.RequestBody
+    assert codegen_markers.RawBody is framework_params.RawBody
     assert codegen_markers.JSONBody is framework_params.JSONBody
     assert codegen_markers.MsgPackBody is framework_params.MsgPackBody
     assert codegen_markers.MultipartBody is MultipartBody
     assert codegen_markers.URLEncodedBody is URLEncodedBody
-    assert codegen_markers.Parameter is Parameter
-    assert codegen_markers.ParameterMarker is ParameterMarker
+    assert codegen_markers.KwargDefinition is KwargDefinition
+    assert codegen_markers.ParameterKwarg is ParameterKwarg
+    assert codegen_markers.QueryParameter is QueryParameter
+    assert codegen_markers.HeaderParameter is HeaderParameter
+    assert codegen_markers.CookieParameter is CookieParameter
+    assert codegen_markers.PathParameter is PathParameter
+    assert codegen_markers.LayerParameters is LayerParameters
     assert codegen_markers.Body is Body
-    assert codegen_markers.BodyMarker is BodyMarker
-    assert codegen_markers.LocationMarker is LocationMarker
+    assert codegen_markers.BodyKwarg is BodyKwarg
     assert codegen_markers.SkipValidation is SkipValidation
-    assert codegen_markers.SkipValidationMarker is SkipValidationMarker
 
     assert codegen_markers.Dependency is framework_di.Dependency
     assert codegen_markers.NamedDependency is framework_di.NamedDependency
     assert codegen_markers.TypeDependency is framework_di.TypeDependency
 
-    for module in (codegen_markers, codegen_pkg):
-        assert not hasattr(module, "NamedDependencyMarker")
-        assert not hasattr(module, "Provide")
-        assert module.TypeDependency is framework_di.TypeDependency
+    removed = (
+        "BodyMarker",
+        "FromBody",
+        "LocationMarker",
+        "NamedDependencyMarker",
+        "Parameter",
+        "ParameterMarker",
+        "Provide",
+        "SkipValidationMarker",
+    )
+    assert not any(hasattr(framework_params, name) for name in removed)
+    assert not any(hasattr(codegen_markers, name) for name in removed)
+    assert not any(hasattr(codegen_pkg, name) for name in removed)
+    assert codegen_pkg.TypeDependency is framework_di.TypeDependency
 
-    param_marker = Parameter(query="q")
-    assert param_marker.default is UNSET
-    res_unset = resolve_parameter_node("q", AnnotatedType(PrimitiveType("string"), (param_marker,)))
-    assert all(key != "default" for key, _ in res_unset.constraints)
+    param_marker = QueryParameter("q")
+    assert param_marker.default is Empty
+    res_empty = resolve_parameter_node("q", AnnotatedType(PrimitiveType("string"), (param_marker,)))
+    assert all(key != "default" for key, _ in res_empty.constraints)
 
     res_default = resolve_parameter_node(
-        "q", AnnotatedType(PrimitiveType("string"), (Parameter(query="q", default="abc"),))
+        "q", AnnotatedType(PrimitiveType("string"), (QueryParameter("q", default="abc"),))
     )
     assert ("default", "abc") in res_default.constraints
 
@@ -594,3 +619,84 @@ def test_parameter_markers_import_first_in_a_fresh_interpreter(statement: str) -
     """Parameter markers and the DI package import in either order without a partially initialised module."""
     result = subprocess.run([sys.executable, "-c", statement], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_kwarg_definition_caches_msgspec_meta_and_body_part_limit() -> None:
+    """Verify identical constraint tuples share cached msgspec.Meta and BodyKwarg validates part limits."""
+    first = QueryParameter("limit", ge=1, le=50)
+    second = HeaderParameter("x-limit", ge=1, le=50)
+    assert first._msgspec_meta() is second._msgspec_meta()
+    assert QueryParameter("unconstrained")._msgspec_meta() is None
+
+    body_spec = Body(multipart_form_part_limit=16)
+    assert isinstance(body_spec, BodyKwarg)
+    assert body_spec.multipart_form_part_limit == 16
+    with pytest.raises(ParamConflictError):
+        BodyKwarg(multipart_form_part_limit=0)
+
+
+@pytest.mark.parametrize(
+    ("bad_input", "expected_exc"),
+    [
+        ({"x": QueryParameter("x")}, TypeError),
+        ("x", TypeError),
+        (["not-a-param"], TypeError),
+        ([QueryParameter()], ParamConflictError),
+        ([ParameterKwarg(name="x")], ParamConflictError),
+        ([HeaderParameter("X-Tenant"), HeaderParameter("x-tenant")], ParamConflictError),
+        ([QueryParameter("page"), QueryParameter("page")], ParamConflictError),
+    ],
+)
+def test_layer_parameters_validation_errors(bad_input: Any, expected_exc: type[Exception]) -> None:
+    """Verify LayerParameters requires a sequence of named, typed, non-duplicate ParameterKwarg items."""
+    with pytest.raises(expected_exc):
+        LayerParameters(bad_input)
+
+
+def test_layer_parameters_over_merge_consumer_override_and_orphans() -> None:
+    """Verify .over() merges ASCII-case-insensitively for headers, consumers override layers, and orphans validate."""
+    outer = LayerParameters(
+        [
+            HeaderParameter("X-Tenant", min_length=2, description="outer"),
+            QueryParameter("page", ge=1, le=100),
+            CookieParameter("sid", annotation=str, required=False),
+            PathParameter("org", annotation=str, documentation_only=True),
+        ]
+    )
+    inner = LayerParameters(
+        [
+            HeaderParameter("x-tenant", max_length=12, description="inner"),
+            QueryParameter("page", le=25),
+        ]
+    )
+    merged = inner.over(outer)
+    tenant = merged.get("header", "X-TENANT")
+    assert tenant is not None
+    assert tenant.min_length == 2
+    assert tenant.max_length == 12
+    assert tenant.description == "inner"
+
+    page = merged.get("query", "page")
+    assert page is not None
+    assert page.ge == 1
+    assert page.le == 25
+
+    consumer = extract_param_declaration("page", Annotated[int, QueryParameter("page", le=10)])
+    assert consumer is not None
+    tenant_consumer = extract_param_declaration("x_tenant", FromHeader[str])
+    assert tenant_consumer is not None
+    resolved = apply_layer_parameters([consumer, tenant_consumer], merged)
+    by_key = {decl.param_key: decl for decl in resolved}
+    assert ("path", "org") not in by_key
+    assert by_key[("query", "page")].constraints is not None
+    assert by_key[("query", "page")].constraints.ge == 1
+    assert by_key[("query", "page")].constraints.le == 10
+
+    compiled = compile_request_params(resolved)
+    validated = compiled.extract_and_validate(_make_request(query="page=5", headers={"X-Tenant": "acme"}))
+    assert validated[("query", "page")] == 5
+    assert validated[("header", "x-tenant")] == "acme"
+    assert validated[("cookie", "sid")] is None
+
+    with pytest.raises(ParamConflictError):
+        apply_layer_parameters([], [HeaderParameter("X-Untyped")])

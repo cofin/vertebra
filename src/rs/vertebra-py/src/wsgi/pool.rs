@@ -389,32 +389,33 @@ impl WsgiExecutor {
                     request_id,
                 } => {
                     Python::attach(|py| {
-                        let flushed = execute_single_wsgi_item(
+                        if let Some(flushed) = execute_single_wsgi_item(
                             py,
                             app.bind(py),
                             snapshot,
                             index,
                             server_config,
                             request_id,
-                        );
-                        if let Err(err) = ResponseSubmitter::submit_raw_inner(
-                            py,
-                            flushed.request_id,
-                            flushed.status,
-                            flushed.headers_raw.as_slice(),
-                            flushed.body.as_slice(py),
                         ) {
-                            log_app_exception(
+                            if let Err(err) = ResponseSubmitter::submit_raw_inner(
                                 py,
-                                "WSGI",
-                                &err,
-                                AppExceptionContext {
-                                    request_id: Some(flushed.request_id),
-                                    ..Default::default()
-                                },
-                            );
+                                flushed.request_id,
+                                flushed.status,
+                                flushed.headers_raw.as_slice(),
+                                flushed.body.as_slice(py),
+                            ) {
+                                log_app_exception(
+                                    py,
+                                    "WSGI",
+                                    &err,
+                                    AppExceptionContext {
+                                        request_id: Some(flushed.request_id),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            drop(flushed);
                         }
-                        drop(flushed);
                         drop(app);
                     });
                 }
@@ -667,23 +668,28 @@ impl WsgiExecutor {
         server_config: &Arc<WsgiServerConfig>,
     ) -> PyResult<usize> {
         let total = items.len();
+        let mut dispatched = 0usize;
         let mut completed = Vec::with_capacity(total);
         for idx in 0..total {
             if let Some((snapshot, snap_idx)) = items.get(idx) {
                 let request_id = snapshot.node(snap_idx).correlation_id;
-                completed.push(execute_single_wsgi_item(
+                dispatched += 1;
+                if let Some(flushed) = execute_single_wsgi_item(
                     py,
                     app,
                     snapshot,
                     snap_idx,
                     Arc::clone(server_config),
                     request_id,
-                ));
+                ) {
+                    completed.push(flushed);
+                }
             }
         }
-        let len = completed.len();
-        ResponseSubmitter::submit_batch_flushed(py, completed)?;
-        Ok(len)
+        if !completed.is_empty() {
+            ResponseSubmitter::submit_batch_flushed(py, completed)?;
+        }
+        Ok(dispatched)
     }
 
     pub(crate) fn dispatch_batch(
@@ -725,7 +731,9 @@ impl WsgiExecutor {
             if end.saturating_sub(start) >= self.stall_threshold_ns {
                 self.mark_concurrent_window(end);
             }
-            ResponseSubmitter::submit_batch_flushed(py, vec![flushed])?;
+            if let Some(flushed) = flushed {
+                ResponseSubmitter::submit_batch_flushed(py, vec![flushed])?;
+            }
             return Ok(1);
         }
 
@@ -762,7 +770,9 @@ impl WsgiExecutor {
             let flushed = execute_single_wsgi_item(py, app, snapshot, snap_idx, cfg, request_id);
             let item_end = now_ns();
             handoff.state.clear_item_start();
-            completed.push(flushed);
+            if let Some(flushed) = flushed {
+                completed.push(flushed);
+            }
 
             let elapsed = item_end.saturating_sub(item_start);
             item_start = item_end;
@@ -782,7 +792,9 @@ impl WsgiExecutor {
 
         self.unpublish_active_handoff(&handoff);
         drop(handoff);
-        ResponseSubmitter::submit_batch_flushed(py, completed)?;
+        if !completed.is_empty() {
+            ResponseSubmitter::submit_batch_flushed(py, completed)?;
+        }
         Ok(total)
     }
 

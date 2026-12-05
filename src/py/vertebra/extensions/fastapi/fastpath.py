@@ -10,6 +10,7 @@ from typing import Any, Self, cast, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
+import msgspec
 
 from vertebra.extensions._web.fastpath_base import BUFFERED_RESPONSE_TYPES
 from vertebra.extensions._web.fastpath_base import (
@@ -20,8 +21,16 @@ from vertebra.extensions._web.fastpath_base import (
 )
 from vertebra.extensions.fastapi.dependencies import (
     CompiledDependantPlan,
+    RequestParamValidationError,
     compile_dependant_plan,
     execute_dependant_plan,
+    inspect_annotated_metadata,
+    inspect_field_info_constraints,
+    is_field_info_descriptor,
+    is_undefined_default,
+    is_upload_file_annotation,
+    plan_needs_exit_stack,
+    unwrap_optional_scalar_converter,
 )
 from vertebra.extensions.fastapi.offload import has_non_offloadable_middleware
 from vertebra.extensions.fastapi.router import (
@@ -38,9 +47,7 @@ from vertebra.server._fastpath_core import (
     UNSET_DEFAULT,
     CompiledRouteBase,
     has_custom_exception_handlers,
-    scalar_query_converter,
     serialize_buffered_response,
-    serialize_starlette_http_exception,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import (
@@ -57,26 +64,72 @@ __all__ = (
     "dispatch_handler_direct",
 )
 
+_EMPTY_BODY_STATUS_CODES: frozenset[int] = frozenset({204, 304})
+_DEFAULT_JSON_RESPONSE_CLASS_NAMES: frozenset[str] = frozenset(
+    {"JSONResponse", "MsgspecJSONResponse", "ORJSONResponse", "UJSONResponse"}
+)
+_FASTPATH_ATTEMPTED_KEY = "_vertebra_fastpath_attempted"
+
 
 class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Pre-compiled per-route dispatch metadata for zero-jsonable_encoder FastAPI execution."""
 
     method: str
+    """Uppercase HTTP method string."""
+
     path_template: str
+    """Full route path template."""
+
     route: Any
+    """Underlying FastAPI or Starlette route object."""
+
     endpoint: Any
+    """Route endpoint callable."""
+
     has_middleware: bool
+    """Whether custom Python middleware wraps this application."""
+
     has_custom_exception_handlers: bool
+    """Whether user-defined exception handlers are registered on the application."""
+
     dependant_plan: CompiledDependantPlan | None
+    """Flattened topological ``Depends()`` execution plan or ``None``."""
+
     request_param_name: str | None
+    """Parameter name accepting a Starlette ``Request`` instance, if any."""
+
     path_param_names: tuple[str, ...]
+    """Ordered path parameter names bound to the endpoint."""
+
     query_params: tuple[tuple[str, Callable[[str], Any], Any], ...]
+    """Ordered ``(name, converter, default_or_unset)`` scalar query parameter specs."""
+
     body_param_name: str | None
+    """Parameter name accepting a single JSON request body, if any."""
+
     body_type: Any
+    """Target annotation for the request body parameter."""
+
     body_is_msgspec: bool
+    """Whether ``body_type`` is a ``msgspec.Struct`` subclass."""
+
     body_is_pydantic: bool
+    """Whether ``body_type`` is a Pydantic ``BaseModel`` subclass."""
+
     response_serializer: Callable[[Any], bytes] | None
-    sync_to_thread: bool = False
+    """Optional pre-compiled validated response model JSON serializer."""
+
+    sync_to_thread: bool | None = None
+    """Explicit per-endpoint threadpool override, or ``None`` to inherit ``FastPath.sync_to_thread``."""
+
+    has_unsupported_params: bool = False
+    """Whether the endpoint signature uses parameters requiring full FastAPI routing."""
+
+    has_unsupported_response_model: bool = False
+    """Whether the route defines response model options or a custom response class ineligible for bypass."""
+
+    body_default: Any = UNSET_DEFAULT
+    """Default value for an optional request body parameter, or ``UNSET_DEFAULT`` when required."""
 
     @property
     def needs_request(self) -> bool:
@@ -88,7 +141,12 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     @property
     def is_bypass_eligible(self) -> bool:
         """Return True when outer middleware and custom exception layers can be bypassed safely."""
-        if self.has_middleware or self.has_custom_exception_handlers:
+        if (
+            self.has_middleware
+            or self.has_custom_exception_handlers
+            or self.has_unsupported_params
+            or self.has_unsupported_response_model
+        ):
             return False
         return not (
             self.dependant_plan is not None
@@ -108,7 +166,7 @@ class FastPath:
         app: Any = None,
         compiled_routes: dict[int, CompiledRoute] | None = None,
         mount_prefix: str = "",
-        sync_to_thread: bool = False,
+        sync_to_thread: bool = True,
     ) -> None:
         resolved_app = app
         resolved_table = router_table
@@ -140,7 +198,7 @@ class FastPath:
         return self._compiled_routes
 
     @classmethod
-    def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = False) -> Self:
+    def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = True) -> Self:
         """Construct a bound FastPath directly from a FastAPI application."""
         table = extract_routes(app)
         compiled = compile_fastpath_routes(app, router_table=table)
@@ -174,7 +232,15 @@ class FastPath:
 
     def wrap_asgi(self, fallback_app: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap an ASGI 3.0 callable so eligible HTTP requests execute via direct FastAPI fastpath."""
-        return wrap_asgi_fastpath(self, fallback_app)
+        self_id = id(self)
+
+        async def _marked_fallback(scope: Any, receive: Any, send: Any) -> None:
+            if hasattr(scope, "__setitem__"):
+                with contextlib.suppress(TypeError, AttributeError):
+                    scope[_FASTPATH_ATTEMPTED_KEY] = self_id
+            await fallback_app(scope, receive, send)
+
+        return wrap_asgi_fastpath(self, _marked_fallback)
 
     async def dispatch(
         self,
@@ -233,7 +299,7 @@ class FastPath:
                 sync_to_thread=self._sync_to_thread,
             )
         except Exception as exc:
-            http_exc_resp = serialize_starlette_http_exception(exc)
+            http_exc_resp = _serialize_fastapi_http_exception(exc)
             if http_exc_resp is not None:
                 return http_exc_resp
             raise
@@ -258,7 +324,7 @@ async def dispatch_handler_direct(
     receive: Any,
     send: Any,
     dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] | None = None,
-    sync_to_thread: bool = False,
+    sync_to_thread: bool = True,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a FastAPI APIRoute with zero-AsyncExitStack Depends() and zero-copy DTO decoding."""
     request: Any = None
@@ -283,45 +349,82 @@ async def dispatch_handler_direct(
     for p_name in compiled.path_param_names:
         if p_name in path_params:
             kwargs[p_name] = path_params[p_name]
+
+    validation_errors: list[dict[str, Any]] = []
     for q_name, converter, default_val in compiled.query_params:
         if q_name in query_map:
-            kwargs[q_name] = converter(query_map[q_name])
+            try:
+                kwargs[q_name] = converter(query_map[q_name])
+            except ValueError as exc:
+                validation_errors.append(
+                    {
+                        "type": "value_error",
+                        "loc": ["query", q_name],
+                        "msg": str(exc),
+                        "input": query_map[q_name],
+                    }
+                )
         elif default_val is not UNSET_DEFAULT:
             kwargs[q_name] = default_val
+        else:
+            validation_errors.append(
+                {
+                    "type": "missing",
+                    "loc": ["query", q_name],
+                    "msg": "Field required",
+                    "input": None,
+                }
+            )
+    if validation_errors:
+        return _build_422_response(validation_errors)
 
     if compiled.body_param_name is not None:
-        kwargs[compiled.body_param_name] = _decode_body_payload(
-            compiled,
-            native_req=native_req,
-            body=body,
-        )
+        if not body and compiled.body_default is not UNSET_DEFAULT:
+            kwargs[compiled.body_param_name] = compiled.body_default
+        else:
+            try:
+                kwargs[compiled.body_param_name] = _decode_body_payload(
+                    compiled,
+                    native_req=native_req,
+                    body=body,
+                )
+            except Exception as exc:
+                err_resp = _serialize_body_validation_error(exc)
+                if err_resp is not None:
+                    return err_resp
+                raise
 
     result: Any = None
     plan = compiled.dependant_plan
     if plan is not None and plan.nodes:
-        if plan.has_generator_dependencies:
-            async with contextlib.AsyncExitStack() as stack:
+        try:
+            if plan_needs_exit_stack(plan, dependency_overrides):
+                async with contextlib.AsyncExitStack() as stack:
+                    dep_kwargs = await execute_dependant_plan(
+                        plan,
+                        request=request,
+                        path_params=path_params,
+                        query_params=query_map,
+                        dependency_overrides=dependency_overrides,
+                        exit_stack=stack,
+                        sync_to_thread=sync_to_thread,
+                    )
+                    kwargs.update(dep_kwargs)
+                    result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
+            else:
                 dep_kwargs = await execute_dependant_plan(
                     plan,
                     request=request,
                     path_params=path_params,
                     query_params=query_map,
                     dependency_overrides=dependency_overrides,
-                    exit_stack=stack,
+                    exit_stack=None,
+                    sync_to_thread=sync_to_thread,
                 )
                 kwargs.update(dep_kwargs)
                 result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
-        else:
-            dep_kwargs = await execute_dependant_plan(
-                plan,
-                request=request,
-                path_params=path_params,
-                query_params=query_map,
-                dependency_overrides=dependency_overrides,
-                exit_stack=None,
-            )
-            kwargs.update(dep_kwargs)
-            result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
+        except RequestParamValidationError as exc:
+            return _build_422_response(exc.errors)
     else:
         result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
 
@@ -338,11 +441,12 @@ async def _invoke_endpoint(
     compiled: CompiledRoute,
     kwargs: dict[str, Any],
     *,
-    sync_to_thread: bool = False,
+    sync_to_thread: bool = True,
 ) -> Any:
     if compiled.is_async:
         return await compiled.endpoint(**kwargs)
-    if compiled.sync_to_thread or sync_to_thread:
+    should_thread = compiled.sync_to_thread if compiled.sync_to_thread is not None else sync_to_thread
+    if should_thread:
         return await anyio.to_thread.run_sync(lambda: compiled.endpoint(**kwargs))
     return compiled.endpoint(**kwargs)
 
@@ -375,6 +479,97 @@ def _decode_body_payload(
     return decode_json(body)
 
 
+def _build_422_response(detail: list[dict[str, Any]]) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    payload = bytes(encode_json_bytes({"detail": detail}))
+    return (
+        422,
+        [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode("ascii")),
+        ],
+        payload,
+    )
+
+
+def _sanitize_pydantic_errors(raw_errors: Any) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for item in raw_errors or ():
+        if not isinstance(item, dict):
+            continue
+        cleaned: dict[str, Any] = {}
+        for k, v in item.items():
+            if k == "loc" and isinstance(v, (list, tuple)):
+                cleaned[k] = ["body", *v]
+            elif k == "ctx" and isinstance(v, dict):
+                cleaned[k] = {
+                    ck: cv if isinstance(cv, (str, int, float, bool, type(None))) else str(cv) for ck, cv in v.items()
+                }
+            elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
+                cleaned[k] = v
+            else:
+                cleaned[k] = str(v)
+        sanitized.append(cleaned)
+    return sanitized
+
+
+def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    if type(exc).__name__ == "ValidationError" and callable(getattr(exc, "errors", None)):
+        errors_fn = cast("Any", exc).errors
+        try:
+            raw_errors = errors_fn(include_url=False)
+        except TypeError:
+            raw_errors = errors_fn()
+        return _build_422_response(_sanitize_pydantic_errors(raw_errors))
+    if isinstance(exc, (msgspec.ValidationError, msgspec.DecodeError)):
+        err_type = "json_invalid" if isinstance(exc, msgspec.DecodeError) else "value_error"
+        return _build_422_response([{"type": err_type, "loc": ["body"], "msg": str(exc)}])
+    if isinstance(exc, ValueError):
+        return _build_422_response([{"type": "value_error", "loc": ["body"], "msg": str(exc)}])
+    return None
+
+
+def _serialize_fastapi_http_exception(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    """Serialize a FastAPI or Starlette ``HTTPException`` as JSON matching FastAPI's handler."""
+    status_code = getattr(exc, "status_code", None)
+    if not isinstance(status_code, int) or isinstance(status_code, bool) or not (100 <= status_code <= 599):
+        return None
+    if not hasattr(exc, "detail"):
+        return None
+
+    headers: list[tuple[bytes, bytes]] = []
+    has_content_type = False
+    raw_hdrs = getattr(exc, "headers", None)
+    if isinstance(raw_hdrs, dict):
+        for k, v in raw_hdrs.items():
+            key_bytes = str(k).lower().encode("latin-1")
+            if key_bytes == b"content-length":
+                continue
+            if key_bytes == b"content-type":
+                has_content_type = True
+            headers.append((key_bytes, str(v).encode("latin-1")))
+    elif isinstance(raw_hdrs, (list, tuple)):
+        for pair in raw_hdrs:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                k_raw, v_raw = pair
+                key_bytes = k_raw.lower() if isinstance(k_raw, bytes) else str(k_raw).lower().encode("latin-1")
+                if key_bytes == b"content-length":
+                    continue
+                if key_bytes == b"content-type":
+                    has_content_type = True
+                val_bytes = v_raw if isinstance(v_raw, bytes) else str(v_raw).encode("latin-1")
+                headers.append((key_bytes, val_bytes))
+
+    if status_code in _EMPTY_BODY_STATUS_CODES or status_code < 200:
+        filtered = [(k, v) for k, v in headers if k != b"content-type"]
+        return status_code, filtered, b""
+
+    body = bytes(encode_json_bytes({"detail": getattr(exc, "detail", None)}))
+    if not has_content_type:
+        headers.append((b"content-type", b"application/json"))
+    headers.append((b"content-length", str(len(body)).encode("ascii")))
+    return status_code, headers, body
+
+
 async def _serialize_fastapi_result(
     compiled: CompiledRoute,
     result: Any,
@@ -384,7 +579,16 @@ async def _serialize_fastapi_result(
     send: Any,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     if result is None:
-        return compiled.status_code, [], b""
+        if compiled.status_code in _EMPTY_BODY_STATUS_CODES or compiled.status_code < 200:
+            return compiled.status_code, [], b""
+        return (
+            compiled.status_code,
+            [
+                (b"content-type", b"application/json"),
+                (b"content-length", b"4"),
+            ],
+            b"null",
+        )
 
     special = serialize_fastpath_special_result(result, default_status=compiled.status_code)
     if special is not None:
@@ -401,6 +605,9 @@ async def _serialize_fastapi_result(
     if callable(result) and not isinstance(result, type):
         await cast("Awaitable[Any]", result(scope, receive, send))
         return None
+
+    if compiled.status_code in _EMPTY_BODY_STATUS_CODES or compiled.status_code < 200:
+        return compiled.status_code, [], b""
 
     pydantic_ser = getattr(result, "__pydantic_serializer__", None)
     if compiled.response_serializer is not None:
@@ -420,26 +627,81 @@ async def _serialize_fastapi_result(
     )
 
 
-def _build_response_serializer(response_field: Any, return_annotation: Any) -> Callable[[Any], bytes] | None:
-    adapter = getattr(response_field, "_type_adapter", None) if response_field is not None else None
-    serializer = getattr(adapter, "serializer", None) if adapter is not None else None
-    to_json_fn = getattr(serializer, "to_json", None) if serializer is not None else None
-    if callable(to_json_fn):
+def _unwrap_default_placeholder(val: Any) -> Any:
+    if type(val).__name__ == "DefaultPlaceholder" and hasattr(val, "value"):
+        return val.value
+    return val
 
-        def _serialize_adapter(val: Any) -> bytes:
-            return bytes(cast("bytes", to_json_fn(val)))
 
-        return _serialize_adapter
+def _has_custom_response_class(route: Any) -> bool:
+    resp_cls = _unwrap_default_placeholder(getattr(route, "response_class", None))
+    if resp_cls is None:
+        return False
+    cls_name = getattr(resp_cls, "__name__", "")
+    return bool(cls_name) and cls_name not in _DEFAULT_JSON_RESPONSE_CLASS_NAMES
+
+
+def _build_response_serializer(
+    route: Any,
+    response_field: Any,
+    return_annotation: Any,
+) -> tuple[Callable[[Any], bytes] | None, bool]:
+    """Build a validated response serializer honoring FastAPI ``response_model_*`` filters."""
+    if _has_custom_response_class(route):
+        return None, False
+
+    response_model = _unwrap_default_placeholder(getattr(route, "response_model", None))
+    include = getattr(route, "response_model_include", None)
+    exclude = getattr(route, "response_model_exclude", None)
+    by_alias = bool(getattr(route, "response_model_by_alias", True))
+    exclude_unset = bool(getattr(route, "response_model_exclude_unset", False))
+    exclude_defaults = bool(getattr(route, "response_model_exclude_defaults", False))
+    exclude_none = bool(getattr(route, "response_model_exclude_none", False))
+    has_filter_flags = (
+        include is not None or exclude is not None or not by_alias or exclude_unset or exclude_defaults or exclude_none
+    )
+
+    if response_field is not None:
+        adapter = getattr(response_field, "_type_adapter", None)
+        validate_fn = getattr(adapter, "validate_python", None) if adapter is not None else None
+        dump_json_fn = getattr(adapter, "dump_json", None) if adapter is not None else None
+        if callable(validate_fn) and callable(dump_json_fn):
+
+            def _serialize_adapter(val: Any) -> bytes:
+                validated = validate_fn(val)
+                return bytes(
+                    cast(
+                        "bytes",
+                        dump_json_fn(
+                            validated,
+                            include=include,
+                            exclude=exclude,
+                            by_alias=by_alias,
+                            exclude_unset=exclude_unset,
+                            exclude_defaults=exclude_defaults,
+                            exclude_none=exclude_none,
+                        ),
+                    )
+                )
+
+            return _serialize_adapter, True
+        return None, False
+
+    if has_filter_flags or response_model is not None:
+        return None, False
 
     pydantic_ser = getattr(return_annotation, "__pydantic_serializer__", None)
+    pydantic_val = getattr(return_annotation, "__pydantic_validator__", None)
     to_json_direct = getattr(pydantic_ser, "to_json", None) if pydantic_ser is not None else None
+    validate_direct = getattr(pydantic_val, "validate_python", None) if pydantic_val is not None else None
     if callable(to_json_direct):
 
         def _serialize_direct(val: Any) -> bytes:
-            return bytes(cast("bytes", to_json_direct(val)))
+            target = val if type(val) is return_annotation or not callable(validate_direct) else validate_direct(val)
+            return bytes(cast("bytes", to_json_direct(target)))
 
-        return _serialize_direct
-    return None
+        return _serialize_direct, True
+    return None, True
 
 
 def _compile_routes_from_table(
@@ -461,6 +723,11 @@ def _compile_routes_from_table(
         dep_plan = compile_dependant_plan(entry.dependant, path_param_names=known_path_names)
         dep_param_names = {name for name, _ in dep_plan.root_dep_params} if dep_plan is not None else set()
 
+        has_unsupported_params = bool(
+            getattr(entry.route, "_embed_body_fields", False)
+            or getattr(entry.route, "stream_item_field", None) is not None
+        )
+
         try:
             sig = inspect.signature(endpoint)
         except (TypeError, ValueError):
@@ -475,12 +742,20 @@ def _compile_routes_from_table(
         query_params: list[tuple[str, Callable[[str], Any], Any]] = []
         body_param_name: str | None = None
         body_type: Any = Any
+        body_default: Any = UNSET_DEFAULT
 
         if entry.body_field is not None:
             bf_name = getattr(entry.body_field, "name", None)
-            bf_type = getattr(entry.body_field, "type_", None) or getattr(
-                getattr(entry.body_field, "field_info", None), "annotation", None
-            )
+            bf_fi = getattr(entry.body_field, "field_info", None)
+            bf_type = getattr(entry.body_field, "type_", None) or getattr(bf_fi, "annotation", None)
+            if bf_fi is not None and isinstance(bf_name, str):
+                bf_ok, bf_default = inspect_field_info_constraints(bf_fi, bf_name, is_body=True)
+                if not bf_ok:
+                    has_unsupported_params = True
+                else:
+                    body_default = bf_default
+            if is_upload_file_annotation(bf_type):
+                has_unsupported_params = True
             if isinstance(bf_name, str):
                 body_param_name = bf_name
                 body_type = bf_type if bf_type is not None else Any
@@ -499,24 +774,61 @@ def _compile_routes_from_table(
                             {name for name, _ in dep_plan.root_dep_params} if dep_plan is not None else set()
                         )
                     continue
+                if is_upload_file_annotation(ann):
+                    has_unsupported_params = True
+                    continue
                 if p_name == "request" or getattr(ann, "__name__", "") == "Request":
                     req_param = p_name
-                elif p_name in known_path_names:
-                    path_param_names.append(p_name)
-                elif (
+                    continue
+
+                is_body_candidate = (
                     p_name == body_param_name
                     or is_msgspec_struct_type(ann)
                     or is_pydantic_model_type(ann)
+                    or (is_field_info_descriptor(default_obj) and type(default_obj).__name__ == "Body")
                     or (p_name in {"body", "payload", "data"} and entry.method in {"POST", "PUT", "PATCH"})
-                ):
-                    body_param_name = p_name
-                    body_type = ann
+                )
+                meta_ok, base_ann = inspect_annotated_metadata(ann, p_name, is_body=is_body_candidate)
+                if not meta_ok:
+                    has_unsupported_params = True
+                    continue
+                if not is_body_candidate and (is_msgspec_struct_type(base_ann) or is_pydantic_model_type(base_ann)):
+                    is_body_candidate = True
+
+                if is_field_info_descriptor(default_obj):
+                    fi_ok, unwrapped_default = inspect_field_info_constraints(
+                        default_obj,
+                        p_name,
+                        is_body=is_body_candidate,
+                    )
+                    if not fi_ok:
+                        has_unsupported_params = True
+                        continue
+                elif is_undefined_default(default_obj):
+                    unwrapped_default = UNSET_DEFAULT
                 else:
-                    default_val = UNSET_DEFAULT if param.default is inspect.Parameter.empty else param.default
-                    query_params.append((p_name, scalar_query_converter(ann), default_val))
+                    unwrapped_default = default_obj
+
+                if p_name in known_path_names:
+                    path_param_names.append(p_name)
+                elif is_body_candidate:
+                    if body_param_name is not None and body_param_name != p_name:
+                        has_unsupported_params = True
+                        continue
+                    body_param_name = p_name
+                    body_type = base_ann
+                    if unwrapped_default is not UNSET_DEFAULT:
+                        body_default = unwrapped_default
+                else:
+                    converter = unwrap_optional_scalar_converter(base_ann)
+                    if converter is None:
+                        has_unsupported_params = True
+                        continue
+                    query_params.append((p_name, converter, unwrapped_default))
 
         ret_ann = hints.get("return", sig.return_annotation if sig is not None else Any)
-        resp_serializer = _build_response_serializer(entry.response_field, ret_ann)
+        resp_serializer, resp_supported = _build_response_serializer(entry.route, entry.response_field, ret_ann)
+        explicit_sync = getattr(endpoint, "__vertebra_sync_to_thread__", None)
 
         compiled[handler_id] = CompiledRoute(
             handler_id=handler_id,
@@ -537,7 +849,10 @@ def _compile_routes_from_table(
             body_is_msgspec=is_msgspec_struct_type(body_type),
             body_is_pydantic=is_pydantic_model_type(body_type),
             response_serializer=resp_serializer,
-            sync_to_thread=bool(getattr(endpoint, "__vertebra_sync_to_thread__", False)),
+            sync_to_thread=None if explicit_sync is None else bool(explicit_sync),
+            has_unsupported_params=has_unsupported_params,
+            has_unsupported_response_model=not resp_supported,
+            body_default=body_default,
         )
     return compiled
 

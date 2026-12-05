@@ -1,6 +1,7 @@
 """Unit tests for the Python ASGI WebSocket session and pre-upgrade http.response rejection."""
 
 import asyncio
+import struct
 from typing import Any
 
 import pytest
@@ -9,6 +10,21 @@ from vertebra.server._asgi._websocket import (
     WebSocketDisconnect,
     WebSocketHandshakeResult,
     run_asgi_websocket,
+)
+from vertebra.server._asgi._ws_bridge import (
+    CHUNK_FLAG_FINAL,
+    FLAG_FINAL,
+    FLAG_HEADERS_SENT,
+    OP_BINARY,
+    OP_CLOSE,
+    OP_OPEN,
+    OP_TEXT,
+    OUT_BINARY,
+    OUT_CLOSE,
+    OUT_TEXT,
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+    AsgiWebSocketTarget,
 )
 
 
@@ -116,3 +132,276 @@ async def test_asgi_websocket_pre_upgrade_http_response_rejection() -> None:
     assert decision.accepted is False
     assert decision.status == 403
     assert decision.body == b'{"error":"unauthorized"}'
+
+
+def _pack_open(
+    conn_id: int, raw_path: bytes, *, secure: bool = False, host: str = "127.0.0.1", port: int = 8080
+) -> bytes:
+    host_bytes = host.encode("utf-8")
+    return (
+        struct.pack("<BQBHH", OP_OPEN, conn_id, int(secure), port, len(host_bytes))
+        + host_bytes
+        + struct.pack("<I", len(raw_path))
+        + raw_path
+    )
+
+
+def _decode_out_stream(chunks: list[bytes]) -> list[tuple[int, bytes | tuple[int, str]]]:
+    buf = b"".join(chunks)
+    pos = 0
+    out: list[tuple[int, bytes | tuple[int, str]]] = []
+    pending_kind = 0
+    pending_data: list[bytes] = []
+    while pos < len(buf):
+        kind = buf[pos]
+        if kind in (OUT_TEXT, OUT_BINARY):
+            flags = buf[pos + 1]
+            (length,) = struct.unpack_from("<I", buf, pos + 2)
+            pos += 6
+            payload = buf[pos : pos + length]
+            pos += length
+            is_final = bool(flags & CHUNK_FLAG_FINAL)
+            if pending_kind == 0 and is_final:
+                out.append((kind, payload))
+            else:
+                pending_kind = kind
+                pending_data.append(payload)
+                if is_final:
+                    out.append((pending_kind, b"".join(pending_data)))
+                    pending_kind = 0
+                    pending_data.clear()
+        elif kind == OUT_CLOSE:
+            code, reason_len = struct.unpack_from("<HH", buf, pos + 1)
+            pos += 5
+            reason = buf[pos : pos + reason_len].decode("utf-8")
+            pos += reason_len
+            out.append((OUT_CLOSE, (code, reason)))
+        else:
+            msg = f"unexpected record kind {kind}"
+            raise AssertionError(msg)
+    return out
+
+
+@pytest.mark.anyio
+async def test_ws_bridge_scope_chunking_mount_routing_and_shutdown() -> None:
+    """Verify AsgiWebSocketRegistry propagates scope metadata, chunked frames, mounts, and shutdown."""
+    raw_replies: list[tuple[int, int, bytes]] = []
+    rejections: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
+    stream_frames: list[tuple[int, int, int, list[tuple[bytes | str, bytes | str]] | None, bytes]] = []
+    captured_scopes: list[dict[str, Any]] = []
+    disconnected: list[tuple[int, str]] = []
+
+    async def sub_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        captured_scopes.append(scope)
+        connect = await receive()
+        assert connect == {"type": "websocket.connect"}
+        await send(
+            {
+                "type": "websocket.accept",
+                "subprotocol": "chat.v2",
+                "headers": [(b"x-mounted", b"1")],
+            }
+        )
+        msg1 = await receive()
+        await send({"type": "websocket.send", "text": msg1["text"].upper()})
+        msg2 = await receive()
+        await send({"type": "websocket.send", "bytes": msg2["bytes"]})
+        disc = await receive()
+        disconnected.append((disc["code"], disc.get("reason", "")))
+
+    registry = AsgiWebSocketRegistry(
+        mounted_targets=[
+            ("/sub", AsgiWebSocketTarget(app=sub_app, root_path="/sub", lifespan_state={"env": "test"})),
+        ],
+        submit_raw=lambda req_id, status, body: raw_replies.append((req_id, status, body)),
+        submit_rejection=lambda req_id, status, hdrs, body: rejections.append((req_id, status, hdrs, body)),
+        submit_stream=lambda req_id, status, flags, hdrs, body: stream_frames.append(
+            (req_id, status, flags, list(hdrs) if hdrs is not None else None, bytes(body))
+        ),
+    )
+
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=1,
+            path="/missing",
+            raw_path=b"/missing",
+            raw_query=b"",
+            headers=[],
+            http_version="1.1",
+            tls=False,
+            client=("198.51.100.7", 40001),
+            body=_pack_open(10, b"/missing"),
+        )
+    )
+    assert rejections == [(1, 404, [], b"Not Found")]
+
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=2,
+            path="/sub/room%20a",
+            raw_path=b"/sub/room%20a",
+            raw_query=b"token=abc",
+            headers=[(b"sec-websocket-protocol", b"chat.v1, chat.v2")],
+            http_version="2",
+            tls=False,
+            client=("203.0.113.9", 51234),
+            body=_pack_open(20, b"/sub/room%20a", secure=True, host="10.0.0.5", port=8443),
+        )
+    )
+    assert registry.active_count == 1
+    assert stream_frames[0][0] == 2
+    assert stream_frames[0][1] == 101
+    assert stream_frames[0][2] & FLAG_HEADERS_SENT
+    assert stream_frames[0][3] == [(b"x-mounted", b"1"), (b"sec-websocket-protocol", b"chat.v2")]
+
+    scope = captured_scopes[0]
+    assert scope["scheme"] == "wss"
+    assert scope["http_version"] == "2"
+    assert scope["root_path"] == "/sub"
+    assert scope["path"] == "/room a"
+    assert scope["raw_path"] == b"/room%20a"
+    assert scope["query_string"] == b"token=abc"
+    assert scope["client"] == ("203.0.113.9", 51234)
+    assert scope["server"] == ("10.0.0.5", 8443)
+    assert scope["subprotocols"] == ["chat.v1", "chat.v2"]
+    assert scope["state"] == {"env": "test"}
+
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=3,
+            path="/sub/room%20a",
+            raw_path=b"/sub/room%20a",
+            raw_query=b"",
+            headers=[],
+            http_version="2",
+            tls=True,
+            client=None,
+            body=struct.pack("<BQB", OP_TEXT, 20, 0) + b"hel",
+        )
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=4,
+            path="/sub/room%20a",
+            raw_path=b"/sub/room%20a",
+            raw_query=b"",
+            headers=[],
+            http_version="2",
+            tls=True,
+            client=None,
+            body=struct.pack("<BQB", OP_TEXT, 20, CHUNK_FLAG_FINAL) + b"lo",
+        )
+    )
+    large_payload = b"z" * (40 * 1024)
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=5,
+            path="/sub/room%20a",
+            raw_path=b"/sub/room%20a",
+            raw_query=b"",
+            headers=[],
+            http_version="2",
+            tls=True,
+            client=None,
+            body=struct.pack("<BQB", OP_BINARY, 20, CHUNK_FLAG_FINAL) + large_payload,
+        )
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=6,
+            path="/sub/room%20a",
+            raw_path=b"/sub/room%20a",
+            raw_query=b"",
+            headers=[],
+            http_version="2",
+            tls=True,
+            client=None,
+            body=struct.pack("<BQH", OP_CLOSE, 20, 1000) + b"bye",
+        )
+    )
+    await registry.close_all()
+
+    assert [status for _, status, _ in raw_replies] == [204, 204, 204, 204]
+    assert disconnected == [(1000, "bye")]
+    assert stream_frames[-1][2] & FLAG_FINAL
+    decoded = _decode_out_stream([frame[4] for frame in stream_frames[1:]])
+    assert decoded == [(OUT_TEXT, b"HELLO"), (OUT_BINARY, large_payload)]
+    assert registry.active_count == 0
+
+
+@pytest.mark.anyio
+async def test_ws_bridge_preupgrade_rejection_and_starlette_app() -> None:
+    """Verify AsgiWebSocketRegistry drives a real Starlette WebSocket app and pre-upgrade rejection."""
+    starlette_apps = pytest.importorskip("starlette.applications")
+    starlette_routing = pytest.importorskip("starlette.routing")
+
+    async def ws_endpoint(websocket: Any) -> None:
+        if websocket.query_params.get("deny") == "1":
+            await websocket.send_denial_response(
+                pytest.importorskip("starlette.responses").JSONResponse({"error": "no"}, status_code=401)
+            )
+            return
+        await websocket.accept()
+        data = await websocket.receive_text()
+        await websocket.send_text(f"echo:{data}")
+        await websocket.close(code=1000, reason="ok")
+
+    app = starlette_apps.Starlette(routes=[starlette_routing.WebSocketRoute("/ws", ws_endpoint)])
+    rejections: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
+    stream_frames: list[tuple[int, int, int, bytes]] = []
+
+    registry = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=app),
+        submit_raw=lambda _id, _s, _b: None,
+        submit_rejection=lambda req_id, status, hdrs, body: rejections.append((req_id, status, hdrs, body)),
+        submit_stream=lambda req_id, status, flags, _hdrs, body: stream_frames.append(
+            (req_id, status, flags, bytes(body))
+        ),
+    )
+
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=10,
+            path="/ws",
+            raw_path=b"/ws",
+            raw_query=b"deny=1",
+            headers=[],
+            http_version="1.1",
+            tls=False,
+            client=("127.0.0.1", 12345),
+            body=_pack_open(100, b"/ws"),
+        )
+    )
+    assert len(rejections) == 1
+    assert rejections[0][1] == 401
+    assert rejections[0][3] == b'{"error":"no"}'
+
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=11,
+            path="/ws",
+            raw_path=b"/ws",
+            raw_query=b"",
+            headers=[],
+            http_version="1.1",
+            tls=False,
+            client=("127.0.0.1", 12346),
+            body=_pack_open(101, b"/ws"),
+        )
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=12,
+            path="/ws",
+            raw_path=b"/ws",
+            raw_query=b"",
+            headers=[],
+            http_version="1.1",
+            tls=False,
+            client=None,
+            body=struct.pack("<BQB", OP_TEXT, 101, CHUNK_FLAG_FINAL) + b"ping",
+        )
+    )
+    await registry.close_all()
+    decoded = _decode_out_stream([frame[3] for frame in stream_frames[1:]])
+    assert decoded == [(OUT_TEXT, b"echo:ping"), (OUT_CLOSE, (1000, "ok"))]

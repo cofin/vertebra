@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import anyio
 import pytest
+from a2a.utils import errors as a2a_errors
 
 from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse
@@ -29,9 +30,11 @@ from vertebra.agent.a2a import (
     TaskStatusUpdateEvent,
     TextPart,
 )
+from vertebra.agent.a2a.models import AgentProvider
+from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2ARequestHandler, _validate_a2a_version_headers
 from vertebra.agent.a2a.service import CacheA2ATaskStore
 from vertebra.agent.bridges import A2AAgentBridge, MCPToolBridge, mcp_service_to_a2a
-from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.schema import tool
 from vertebra.agent.core.sse import CacheSseStreamBroker
 from vertebra.agent.mcp import MCPConfig, MCPCore, ToolRegistry
@@ -1184,3 +1187,68 @@ async def test_card_memo_is_bounded_by_origin(monkeypatch: pytest.MonkeyPatch) -
     assert len(builds) == 70
     await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": "h0.test"}, b"")
     assert len(builds) == 71
+
+
+@pytest.mark.parametrize("bad_url", ["javascript:alert(1)", "ftp://example.com/a2a", "file:///etc/passwd", "http://"])
+def test_a2a_card_and_provider_reject_non_http_urls(bad_url: str) -> None:
+    """AgentInterface, AgentProvider, and AgentCard base_url reject non-http(s) URL schemes."""
+    with pytest.raises(ValueError):
+        AgentInterface(url=bad_url, protocol_binding="JSONRPC")
+    with pytest.raises(ValueError):
+        AgentProvider(organization="Org", url=bad_url)
+    with pytest.raises(ValueError):
+        AgentCard(name="agent").resolve_for_request(base_url=bad_url)
+
+
+def test_a2a_version_header_validation_checks_all_values_and_truncates() -> None:
+    """Duplicate or comma-separated invalid A2A-Version values fail with reflected value capped at 64 chars."""
+    long_ver = "9" * 120
+    with pytest.raises(a2a_errors.VersionNotSupportedError) as exc_info:
+        _validate_a2a_version_headers({"A2A-Version": f"1.0, {long_ver}"})
+    assert "9" * 64 in str(exc_info.value)
+    assert "9" * 65 not in str(exc_info.value)
+
+    dup = LoweredHeaders.from_pairs([("A2A-Version", "1.0"), ("A2A-Version", "2.0")])
+    with pytest.raises(a2a_errors.VersionNotSupportedError):
+        _validate_a2a_version_headers(dup)
+
+
+def test_a2a_resolve_agent_card_and_bridge_deduplicate_skills_by_id() -> None:
+    """Duplicate skill IDs on AgentCard and A2AAgentBridge.from_mcp_service collapse keeping first-seen order."""
+    card = AgentCard(
+        name="dup",
+        skills=(
+            AgentSkill(id="search", name="First"),
+            AgentSkill(id="search", name="Duplicate"),
+            AgentSkill(id="summarize", name="Summarize"),
+        ),
+    )
+    service = A2AService(config=A2AConfig(agent_card=card))
+    resolved = service.resolve_agent_card()
+    assert resolved is not None
+    assert [(s.id, s.name) for s in resolved.skills] == [("search", "First"), ("summarize", "Summarize")]
+
+    mcp_core = MCPCore()
+
+    @tool(name="lookup", description="Lookup item")
+    def lookup_tool(q: str) -> str:
+        return q
+
+    mcp_core.registry.register_tool(lookup_tool)
+    fake_controller = type("Ctrl", (), {"to_agent_skill": lambda self: AgentSkill(id="lookup", name="SkillLookup")})()
+    mcp_core.registry.skill_controllers["lookup"] = fake_controller
+    bridged = A2AAgentBridge.from_mcp_service(mcp_core)
+    assert bridged.config.agent_card is not None
+    assert [(s.id, s.name) for s in bridged.config.agent_card.skills] == [("lookup", "SkillLookup")]
+
+
+@pytest.mark.anyio
+async def test_a2a_extended_card_rejects_conflicting_path_and_param_tenant() -> None:
+    """GetExtendedAgentCard rejects conflicting URL path tenant and params.tenant with InvalidParamsError."""
+    card = AgentCard(name="tenant-agent")
+    service = A2AService(config=A2AConfig(agent_card=card, extended_card=card))
+    handler = A2ARequestHandler(service, options=A2ABindingsConfig())
+    caller = AgentContext(CallerIdentity(user_id="alice", tenant_id="tenant-a"))
+    call = A2ACall(headers={"A2A-Version": "1.0"}, transport="JSONRPC", context=caller, tenant="tenant-a")
+    with pytest.raises(a2a_errors.InvalidParamsError, match="Conflicting tenant selectors"):
+        await handler.extended_card(call, field_tenant="tenant-b")

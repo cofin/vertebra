@@ -17,7 +17,7 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.controller import AgentChatController
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
@@ -84,6 +84,8 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional `AgentSessionStore` backend persisting multi-turn conversation history."""
     skills: MCPSkillsConfig | SkillCatalog | None = None
     """Optional MCP skills configuration or pre-built SkillCatalog."""
+    allow_client_dynamic_context: bool = False
+    """Accept caller-supplied `dynamic_context` on chat and turn requests when true."""
 
 
 class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
@@ -145,6 +147,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             session_store=self.config.session_store,
             base_path=self.config.agent_base_path,
             queue_service=self.config.queue_service,
+            allow_client_dynamic_context=self.config.allow_client_dynamic_context,
         )
 
     def _native_chat_routes(self) -> tuple[Route, ...]:
@@ -457,10 +460,15 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 async def _litestar_mcp_endpoint(
                     request: "LitestarRequest[Any, Any, Any]",
                 ) -> "LitestarResponse[bytes] | Any":
-                    headers = dict(request.headers)
+                    raw_headers = LoweredHeaders.from_pairs(request.headers.items())
+                    headers: dict[str, str] = dict(raw_headers)
                     context = None
-                    if request.method != "OPTIONS" and srv._is_origin_allowed(
-                        headers.get("origin"), headers.get("host")
+                    if (
+                        request.method != "OPTIONS"
+                        and "host" not in raw_headers.duplicates
+                        and srv._is_host_allowed(raw_headers.get("host"))
+                        and "origin" not in raw_headers.duplicates
+                        and srv._is_origin_allowed(raw_headers.get("origin"), raw_headers.get("host"))
                     ):
                         context = await handler.request_context(
                             request.scope, headers, srv.config.identity_source or self.config.identity_source
@@ -469,11 +477,13 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                             handler.bindings.authorization is not None
                             and len(request.headers.getall("authorization", [])) > 1
                         ):
-                            headers.pop("authorization", None)
+                            raw_headers = LoweredHeaders.from_pairs(
+                                (k, v) for k, v in request.headers.items() if k.lower() != "authorization"
+                            )
                     mcp_resp = await handler.dispatch(
                         request.method,
                         request.scope.get("path", srv.config.path),
-                        headers,
+                        raw_headers,
                         await request.body(),
                         context,
                     )
@@ -591,9 +601,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
         async def endpoint(request: "LitestarRequest[Any, Any, Any]") -> "LitestarResponse[bytes] | Any":
             path = request.scope["path"]
-            headers = {name.lower(): value for name, value in request.headers.items()}
-            if request.scope.get("scheme") == "https":
-                headers.setdefault("x-forwarded-proto", "https")
+            pairs = list(request.headers.items())
+            if request.scope.get("scheme") == "https" and not any(
+                name.lower() == "x-forwarded-proto" for name, _ in pairs
+            ):
+                pairs.append(("x-forwarded-proto", "https"))
+            headers = LoweredHeaders.from_pairs(pairs)
             context = None
             if request.method != "OPTIONS" and normalized_path(path) != card_path:
                 context = await handler.request_context(request.scope, headers, self.config.identity_source)

@@ -3,7 +3,7 @@
 //! `handle` is the `service_fn` target for both plain and TLS connections.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
 use crate::access_log::AccessLogEntry;
+use crate::asgi_ws::handle_asgi_websocket_upgrade;
 use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{BackpressureMetricsSnapshot, CircuitState, RejectionReason};
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
@@ -46,8 +47,8 @@ use crate::routing::{RouteResolution, ZPAGES_HANDLER_ID};
 use crate::server::{ServerState, StaticAssetMount};
 use crate::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
-    client_offers_permessage_deflate, is_websocket_upgrade_parts, negotiate_subprotocol,
-    run_ws_connection, validate_origin,
+    client_offers_permessage_deflate, is_h2_websocket_connect_parts, is_websocket_upgrade_parts,
+    negotiate_subprotocol, run_ws_connection, validate_origin,
 };
 use crate::zpages::{
     WorkerZPageOutcome, ZPAGES_REQUEST_TIMEOUT, ZPagesRequest, json_response,
@@ -117,16 +118,20 @@ async fn handle_with_peer_inner(
         let (parts, body) = hmr_resp.into_parts();
         return Ok(Response::from_parts(parts, Either::Left(body)));
     }
-    let on_upgrade = req
-        .headers()
-        .contains_key(header::UPGRADE)
-        .then(|| hyper::upgrade::on(&mut req));
+    let on_upgrade = (req.headers().contains_key(header::UPGRADE)
+        || is_h2_websocket_connect_parts(
+            req.method(),
+            req.version(),
+            req.headers(),
+            req.extensions(),
+        ))
+    .then(|| hyper::upgrade::on(&mut req));
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Incoming(body),
         on_upgrade,
-        peer.ip(),
+        peer,
         collector_shard,
         secure,
         state,
@@ -141,12 +146,21 @@ pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    handle_buffered_with_peer(req, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), state).await
+}
+
+/// Shared ingress request handler for pre-buffered requests with a known peer socket address.
+pub async fn handle_buffered_with_peer(
+    req: Request<Bytes>,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Buffered(body),
         None,
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        peer,
         None,
         true,
         state,
@@ -158,7 +172,7 @@ async fn dispatch_request(
     parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
-    peer_ip: IpAddr,
+    peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
     state: Arc<ServerState>,
@@ -167,7 +181,7 @@ async fn dispatch_request(
         parts,
         body,
         on_upgrade,
-        peer_ip,
+        peer_addr,
         collector_shard,
         secure,
         &state,
@@ -265,11 +279,19 @@ async fn dispatch_request_inner(
     mut parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
-    peer_ip: IpAddr,
+    peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
+    let peer_ip = peer_addr.ip();
+    // Strip proxy-only identity headers whenever the connected peer is outside `trusted_proxies`.
+    crate::tls::normalize_trusted_proxy_headers(
+        &mut parts.headers,
+        peer_addr,
+        &state.config.trusted_proxies,
+    );
+
     // Health endpoint sits above routing and backpressure so probes always
     // work, even when the controller is shedding load.
     let req_path = parts.uri.path();
@@ -331,23 +353,49 @@ async fn dispatch_request_inner(
     }
 
     // Native Rust SSE topic subscription fastpath (`/__vertebra/sse/{topic}`).
-    if parts.method == Method::GET
+    if state.config.enable_public_realtime
+        && parts.method == Method::GET
         && let Some(topic) = req_path.strip_prefix("/__vertebra/sse/")
         && !topic.is_empty()
     {
         if names_private_topic(topic) {
             return error_response(StatusCode::NOT_FOUND, "Not Found");
         }
+        let _handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
+            match controller.try_acquire_for_path(req_path).await {
+                Ok(permit) => Some(permit),
+                Err(reason) => return rejection_response(reason),
+            }
+        } else {
+            None
+        };
+        let stream_guard = if let Some(controller) = state.dispatcher.backpressure() {
+            match controller.acquire_stream() {
+                Ok(guard) => Some(guard),
+                Err(reason) => return rejection_response(reason),
+            }
+        } else {
+            None
+        };
         let last_event_id = parts
             .headers
             .get("last-event-id")
             .and_then(|v| v.to_str().ok());
-        let sse_resp = state.sse_hub.subscribe_response(topic, last_event_id);
+        let Some(sse_resp) =
+            state
+                .sse_hub
+                .try_subscribe_response_with_guard(topic, last_event_id, stream_guard)
+        else {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SSE topic capacity exhausted",
+            );
+        };
         let (resp_parts, body) = sse_resp.into_parts();
         return Response::from_parts(resp_parts, Either::Right(body));
     }
 
-    // Native Rust RFC 6455 WebSocket pub/sub mount (`/__vertebra/ws/{topic}` and `ServerState::ws_mounts`).
+    // Native Rust RFC 6455 WebSocket pub/sub mounts and general ASGI WebSocket upgrades.
     if parts.headers.contains_key(header::UPGRADE) {
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
@@ -363,9 +411,32 @@ async fn dispatch_request_inner(
             }
             return error_response(StatusCode::BAD_REQUEST, "Invalid WebSocket upgrade request");
         }
-    } else if req_path
-        .strip_prefix("/__vertebra/ws/")
-        .is_some_and(|topic| !topic.is_empty())
+        if is_blocked_ws_mount_path(req_path, state) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
+        if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
+            return Box::pin(handle_asgi_websocket_upgrade(
+                &parts, on_upgrade, peer_addr, secure, false, state,
+            ))
+            .await;
+        }
+    } else if is_h2_websocket_connect_parts(
+        &parts.method,
+        parts.version,
+        &parts.headers,
+        &parts.extensions,
+    ) {
+        if is_blocked_ws_mount_path(req_path, state) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
+        return Box::pin(handle_asgi_websocket_upgrade(
+            &parts, on_upgrade, peer_addr, secure, true, state,
+        ))
+        .await;
+    } else if state.config.enable_public_realtime
+        && req_path
+            .strip_prefix("/__vertebra/ws/")
+            .is_some_and(|topic| !topic.is_empty())
     {
         return Response::builder()
             .status(StatusCode::UPGRADE_REQUIRED)
@@ -407,9 +478,10 @@ async fn dispatch_request_inner(
     {
         let inm_matches = parts
             .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|inm| inm.trim() == openapi.etag_str);
+            .get_all(header::IF_NONE_MATCH)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|inm| etag_matches_if_none_match(inm, &openapi.etag_str));
         let (status, resp_body) = if inm_matches {
             (StatusCode::NOT_MODIFIED, Bytes::new())
         } else if parts.method == Method::HEAD {
@@ -428,6 +500,11 @@ async fn dispatch_request_inner(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=0, must-revalidate"),
         );
+        if status == StatusCode::OK
+            && let Ok(cl) = HeaderValue::from_str(&openapi.body.len().to_string())
+        {
+            hdrs.insert(header::CONTENT_LENGTH, cl);
+        }
         if let Some(ref cors) = state.cors
             && let Some(origin) = parts
                 .headers
@@ -445,13 +522,22 @@ async fn dispatch_request_inner(
         for mount in &state.static_mounts {
             if let Some(rel_path) = mount.match_relative_path(req_path) {
                 let is_frontend = policy.enabled() && mount.path_prefix == policy.frontend_prefix;
+                let confine_to_root = !mount.follow_symlinks;
+                let allow_spa_fallback = if mount.path_prefix == "/" {
+                    matches!(
+                        state.router.resolve_method(&parts.method, req_path),
+                        RouteResolution::NotFound
+                    )
+                } else {
+                    true
+                };
                 for manager in &mount.managers {
                     if let Some(asset) = manager
                         .serve_static_representation(
                             rel_path,
                             &parts.headers,
-                            true,
-                            is_frontend,
+                            allow_spa_fallback,
+                            confine_to_root,
                             parts.method == Method::HEAD,
                         )
                         .await
@@ -608,6 +694,11 @@ async fn dispatch_request_inner(
         }
     };
 
+    if parts.uri.path().starts_with("/mcp") {
+        parts.headers.remove("x-mcp-method");
+        parts.headers.remove("x-mcp-name");
+    }
+
     if !is_grpc
         && let Some(ct) = parts
             .headers
@@ -712,7 +803,14 @@ async fn dispatch_request_inner(
         None
     };
 
-    // 3. Encode headers directly to compact binary format in one pass.
+    // 3. Synthesize `host` from HTTP/2 or HTTP/3 `:authority` when absent, then encode headers.
+    if !parts.headers.contains_key(header::HOST)
+        && let Some(authority) = parts.uri.authority()
+        && let Ok(host_val) = HeaderValue::from_str(authority.as_str())
+    {
+        parts.headers.insert(header::HOST, host_val);
+    }
+    let is_head = *method == Method::HEAD;
     let headers_mp = encode_header_map_compact(&parts.headers);
 
     // 4. Create reply channel.
@@ -742,6 +840,7 @@ async fn dispatch_request_inner(
         headers_mp,
         body: body_bytes,
         path_params,
+        peer_addr: (!peer_addr.ip().is_unspecified() || peer_addr.port() != 0).then_some(peer_addr),
         reply: reply_tx,
     };
 
@@ -758,6 +857,7 @@ async fn dispatch_request_inner(
     let hyper_resp = match reply_rx.await {
         Ok(resp) => build_response_with_offloads(
             resp,
+            is_head,
             state.cors.as_ref(),
             cors_origin.as_ref(),
             state.compression.as_ref(),
@@ -890,11 +990,12 @@ pub fn encode_header_map_compact(headers: &HeaderMap) -> Bytes {
 
 /// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
 pub fn build_response(resp: PendingResponse) -> HttpResponse {
-    build_response_with_offloads(resp, None, None, None, None, None)
+    build_response_with_offloads(resp, false, None, None, None, None, None)
 }
 
 fn build_response_with_offloads(
     resp: PendingResponse,
+    is_head: bool,
     cors: Option<&CompiledCorsOffload>,
     cors_origin: Option<&HeaderValue>,
     compression: Option<&CompressionOffloadConfig>,
@@ -925,10 +1026,23 @@ fn build_response_with_offloads(
 
     match resp.stream_rx {
         Some(stream_rx) => {
-            *response.body_mut() = stream_body(stream_rx.into_inner());
+            if is_head {
+                drop(stream_rx);
+                *response.body_mut() = full_body(Bytes::new());
+            } else {
+                *response.body_mut() = stream_body(stream_rx.into_inner());
+            }
         }
         None => {
-            let final_body = if let Some(comp) = compression {
+            let final_body = if is_head {
+                if !response.headers().contains_key(header::CONTENT_LENGTH)
+                    && !resp.body.is_empty()
+                    && let Ok(cl) = HeaderValue::from_str(&resp.body.len().to_string())
+                {
+                    response.headers_mut().insert(header::CONTENT_LENGTH, cl);
+                }
+                Bytes::new()
+            } else if let Some(comp) = compression {
                 let accept_str = accept_encoding.and_then(|v| v.to_str().ok());
                 comp.compress_if_eligible(
                     req_path.unwrap_or("/"),
@@ -944,6 +1058,39 @@ fn build_response_with_offloads(
     }
 
     response
+}
+
+fn etag_matches_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let current = current_etag.trim();
+    let current_opaque = current.strip_prefix("W/").unwrap_or(current);
+    if current_opaque.is_empty() {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut start = 0;
+    let check_candidate = |raw: &str| {
+        let candidate = raw.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let opaque = candidate.strip_prefix("W/").unwrap_or(candidate);
+        !opaque.is_empty() && opaque == current_opaque
+    };
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ',' && !in_quotes {
+            if check_candidate(&trimmed[start..idx]) {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    check_candidate(&trimmed[start..])
 }
 
 fn is_multipart_content_type(ct: &str) -> bool {
@@ -972,8 +1119,21 @@ fn names_private_topic(topic: &str) -> bool {
             .is_some_and(|escape| escape.eq_ignore_ascii_case("%00"))
 }
 
-fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<ResolvedWsMount<'a>> {
+fn is_blocked_ws_mount_path(req_path: &str, state: &ServerState) -> bool {
     if let Some(topic) = req_path.strip_prefix("/__vertebra/ws/")
+        && !topic.is_empty()
+    {
+        return !state.config.enable_public_realtime || names_private_topic(topic);
+    }
+    state
+        .ws_mounts
+        .iter()
+        .any(|mount| mount.match_topic(req_path).is_some_and(names_private_topic))
+}
+
+fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<ResolvedWsMount<'a>> {
+    if state.config.enable_public_realtime
+        && let Some(topic) = req_path.strip_prefix("/__vertebra/ws/")
         && !topic.is_empty()
     {
         if names_private_topic(topic) {
@@ -988,6 +1148,9 @@ fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<Resol
     }
     for mount in &state.ws_mounts {
         if let Some(topic) = mount.match_topic(req_path) {
+            if names_private_topic(topic) {
+                return None;
+            }
             return Some(ResolvedWsMount {
                 topic,
                 allowed_origins: &mount.allowed_origins,
@@ -1083,10 +1246,26 @@ async fn handle_ws_upgrade(
     let req_path_owned = req_path.to_owned();
     let ws_config = ws_mount.config.clone();
     let broker = Arc::clone(&state.pubsub_broker);
-    let (replayed, mut envelope_rx) = broker.subscribe_with_replay(&topic_owned, last_event_id);
-    let mut pattern_rx = topic_owned
-        .contains('*')
-        .then(|| broker.subscribe_pattern(&topic_owned));
+    let Some((replayed, mut envelope_rx)) =
+        broker.try_subscribe_with_replay(&topic_owned, last_event_id)
+    else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pub/Sub topic capacity exhausted",
+        );
+    };
+    let is_pattern = topic_owned.contains('*');
+    let mut pattern_rx = if is_pattern {
+        let Some(rx) = broker.try_subscribe_pattern(&topic_owned) else {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Pub/Sub pattern capacity exhausted",
+            );
+        };
+        Some(rx)
+    } else {
+        None
+    };
 
     let resp = build_handshake_response(
         sec_key,
@@ -1207,6 +1386,9 @@ async fn handle_ws_upgrade(
 
         forward_task.abort();
         let _ = forward_task.await;
+        if is_pattern {
+            broker.prune_empty_patterns();
+        }
     });
 
     resp
@@ -1230,6 +1412,7 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
         headers_mp: Bytes::new(),
         body: Bytes::new(),
         path_params: Bytes::new(),
+        peer_addr: None,
         reply: tx,
     };
     (pending, rx)
@@ -2432,7 +2615,7 @@ mod tests {
             parts,
             RequestBodySource::Buffered(body),
             None,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Some(1),
             false,
             Arc::clone(&state),

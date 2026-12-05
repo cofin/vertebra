@@ -9,18 +9,30 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
+from urllib.parse import unquote
 
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.guards import (
+    BudgetExceededError,
+    PermissionDeniedError,
+    RateLimitExceededError,
+)
 from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import schema_components
+
+_LOGGER = logging.getLogger(__name__)
+_MAX_DESCRIPTION_SCHEMA_DEPTH: int = 64
+_MAX_DESCRIPTION_SCHEMA_VISITS: int = 10_000
 
 try:
     from vertebra import _vertebra
@@ -46,6 +58,7 @@ __all__ = [
     "extract_ui_resource_uris",
     "is_app_only_tool",
     "tool",
+    "validate_tool_descriptions",
 ]
 
 
@@ -128,16 +141,24 @@ STRIP_TYPE_NAMES: frozenset[str] = frozenset(
 class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):
     """Semantic behavioral annotations for MCP and WebMCP tools."""
 
-    read_only: bool = False
-    """Whether the tool only reads state without mutating its environment."""
-    destructive: bool = False
-    """Whether the tool may perform destructive or irreversible mutations."""
-    idempotent: bool = False
-    """Whether repeated calls with identical arguments have no additional effect."""
-    open_world: bool = False
-    """Whether the tool interacts with external systems beyond the local runtime."""
+    read_only: bool | None = None
+    """Whether the tool only reads state without mutating its environment, or ``None`` when unspecified."""
+    destructive: bool | None = None
+    """Whether the tool may perform destructive mutations, or ``None`` when unspecified."""
+    idempotent: bool | None = None
+    """Whether repeated calls with identical arguments have no additional effect, or ``None`` when unspecified."""
+    open_world: bool | None = None
+    """Whether the tool interacts with external systems beyond the local runtime, or ``None`` when unspecified."""
     consequential: bool = False
     """Whether the tool carries high-impact side effects requiring user confirmation."""
+
+    @staticmethod
+    def _coerce_optional_bool(raw: Mapping[str, Any], *keys: str) -> bool | None:
+        for key in keys:
+            if key in raw:
+                val = raw[key]
+                return None if val is None else bool(val)
+        return None
 
     @classmethod
     def from_value(
@@ -153,15 +174,10 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
             return raw
         if not isinstance(raw, Mapping):
             return cls(consequential=bool(requires_confirmation))
-        read_only = bool(raw.get("read_only", raw.get("readOnlyHint", False)))
-        destructive = bool(raw.get("destructive", raw.get("destructiveHint", False)))
-        idempotent = bool(raw.get("idempotent", raw.get("idempotentHint", False)))
-        open_world = bool(
-            raw.get(
-                "open_world",
-                raw.get("openWorldHint", raw.get("untrustedContentHint", False)),
-            )
-        )
+        read_only = cls._coerce_optional_bool(raw, "read_only", "readOnlyHint")
+        destructive = cls._coerce_optional_bool(raw, "destructive", "destructiveHint")
+        idempotent = cls._coerce_optional_bool(raw, "idempotent", "idempotentHint")
+        open_world = cls._coerce_optional_bool(raw, "open_world", "openWorldHint", "untrustedContentHint")
         consequential = bool(raw.get("consequential", raw.get("consequentialHint", False)) or requires_confirmation)
         return cls(
             read_only=read_only,
@@ -172,16 +188,16 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
         )
 
     def to_mcp_dict(self) -> dict[str, bool]:
-        """Project annotations into MCP 2026-07-28 camelCase hint keys."""
+        """Project specified annotations into MCP 2026-07-28 camelCase hint keys."""
         out: dict[str, bool] = {}
-        if self.read_only:
-            out["readOnlyHint"] = True
-        if self.destructive:
-            out["destructiveHint"] = True
-        if self.idempotent:
-            out["idempotentHint"] = True
-        if self.open_world:
-            out["openWorldHint"] = True
+        if self.read_only is not None:
+            out["readOnlyHint"] = self.read_only
+        if self.destructive is not None:
+            out["destructiveHint"] = self.destructive
+        if self.idempotent is not None:
+            out["idempotentHint"] = self.idempotent
+        if self.open_world is not None:
+            out["openWorldHint"] = self.open_world
         if self.consequential:
             out["consequentialHint"] = True
         return out
@@ -219,6 +235,10 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional execution timeout in seconds."""
     meta: dict[str, Any] | None = None
     """Optional MCP extension ``_meta`` payload attached to this tool descriptor."""
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None:
+            require_positive_finite(self.timeout_seconds, "ToolSpec.timeout_seconds")
 
 
 def extract_ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
@@ -557,6 +577,13 @@ class Tool:
         self._instance = instance
         self._signature = inspect.signature(fn)
         self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
+        self._injected_params: frozenset[str] = frozenset(
+            param_name
+            for param_name, param in self._signature.parameters.items()
+            if param_name not in ("self", "cls")
+            and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and (param_name == "context" or param_name not in self._param_hints)
+        )
 
         if spec is not None:
             resolved_predicate = confirmation_predicate
@@ -767,8 +794,31 @@ class Tool:
         self,
         arguments: dict[str, Any],
         context: Any = None,
+        *,
+        resolved_dependencies: Mapping[str, Any] | None = None,
     ) -> Any:
-        """Bind validated arguments and execute the underlying tool callable without running guards."""
+        """Bind validated caller arguments and trusted DI values without running guards.
+
+        Args:
+            arguments: Untrusted caller-supplied argument mapping.
+            context: Optional active execution context injected into context parameters.
+            resolved_dependencies: Optional mapping of trusted framework-resolved dependency
+                values kept separate from ``arguments``.
+
+        Raises:
+            ToolArgumentError: If ``arguments`` collides with an injected DI/context parameter
+                or fails schema conversion/required-parameter checks.
+        """
+        for arg_name in arguments:
+            if arg_name in self._injected_params or (
+                resolved_dependencies is not None and arg_name in resolved_dependencies
+            ):
+                raise ToolArgumentError(
+                    param_name=arg_name,
+                    message=f"Argument '{arg_name}' collides with an injected dependency or context parameter",
+                    pointer=f"/{arg_name}",
+                )
+
         sig = self._signature
         call_kwargs: dict[str, Any] = {}
         has_var_keyword = False
@@ -783,9 +833,15 @@ class Tool:
             if param.kind == inspect.Parameter.VAR_POSITIONAL:
                 continue
 
+            if resolved_dependencies is not None and param_name in resolved_dependencies:
+                call_kwargs[param_name] = resolved_dependencies[param_name]
+                continue
+
             ann = self._param_hints.get(param_name, param.annotation)
             if (
-                param_name not in self._param_hints and SchemaBuilder.is_stripped_annotation(ann)
+                param_name not in self._param_hints
+                and not hasattr(param.default, "dependency")
+                and SchemaBuilder.is_stripped_annotation(ann)
             ) or param_name == "context":
                 if context is not None:
                     call_kwargs[param_name] = context
@@ -810,6 +866,10 @@ class Tool:
             call_kwargs[param_name] = self._convert_argument(param_name, raw_val, ann)
 
         if has_var_keyword:
+            if resolved_dependencies is not None:
+                for k, v in resolved_dependencies.items():
+                    if k not in call_kwargs:
+                        call_kwargs[k] = v
             for k, v in arguments.items():
                 if k not in call_kwargs:
                     call_kwargs[k] = v
@@ -824,10 +884,12 @@ class Tool:
         self,
         arguments: dict[str, Any],
         context: Any = None,
+        *,
+        resolved_dependencies: Mapping[str, Any] | None = None,
     ) -> Any:
-        """Authorize and invoke the tool with validated arguments and context injection."""
+        """Authorize and invoke the tool with validated arguments, context, and trusted DI values."""
         await self.authorize(context)
-        return await self.call(arguments, context=context)
+        return await self.call(arguments, context=context, resolved_dependencies=resolved_dependencies)
 
     def _convert_argument(self, param_name: str, value: Any, annotation: Any) -> Any:
         """Convert and validate a single argument against its resolved parameter type hint."""
@@ -891,6 +953,7 @@ async def execute_tool_calls(
     span_for_call: Callable[[str, str], AbstractContextManager[Any]] | None = None,
 ) -> list[ToolResult]:
     """Execute multiple tool calls concurrently and return structured ToolResult items."""
+    require_positive_int(max_concurrency, "execute_tool_calls.max_concurrency")
     results: list[ToolResult | None] = [None] * len(calls)
     limiter = anyio.CapacityLimiter(max_concurrency)
 
@@ -915,11 +978,19 @@ async def execute_tool_calls(
                     output=output,
                     is_error=False,
                 )
-            except Exception as exc:
+            except (ToolArgumentError, PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
                 results[index] = ToolResult(
                     call_id=call.id,
                     name=call.name,
                     error=str(exc),
+                    is_error=True,
+                )
+            except Exception:
+                _LOGGER.exception("Tool '%s' execution failed", call.name)
+                results[index] = ToolResult(
+                    call_id=call.id,
+                    name=call.name,
+                    error="Tool execution failed",
                     is_error=True,
                 )
 
@@ -928,3 +999,206 @@ async def execute_tool_calls(
             tg.start_soon(run_single, idx, call)
 
     return [res for res in results if res is not None]
+
+
+_SCHEMA_MAP_KEYWORDS: tuple[tuple[str, bool], ...] = (
+    ("$defs", False),
+    ("definitions", False),
+    ("properties", True),
+    ("patternProperties", True),
+    ("dependentSchemas", False),
+)
+_SCHEMA_SINGLE_KEYWORDS: tuple[tuple[str, bool], ...] = (
+    ("items", True),
+    ("additionalProperties", True),
+    ("unevaluatedProperties", True),
+    ("unevaluatedItems", True),
+    ("contains", True),
+    ("propertyNames", True),
+    ("not", False),
+    ("if", False),
+    ("then", False),
+    ("else", False),
+)
+_SCHEMA_SEQ_KEYWORDS: tuple[tuple[str, bool], ...] = (
+    ("prefixItems", True),
+    ("anyOf", False),
+    ("oneOf", False),
+    ("allOf", False),
+)
+
+
+class _SchemaDescriptionWalker:
+    """Recursively validates JSON Schema description lengths with RFC 6901 pointer handling and dedup."""
+
+    __slots__ = ("_max_property", "_max_schema", "_root", "_tool_name", "_violations", "_visited", "_visits")
+
+    def __init__(
+        self,
+        tool_name: str,
+        root: Mapping[str, Any],
+        *,
+        max_schema_description: int,
+        max_property_description: int,
+    ) -> None:
+        self._tool_name = tool_name
+        self._root = root
+        self._max_schema = max_schema_description
+        self._max_property = max_property_description
+        self._visited: set[int] = set()
+        self._visits = 0
+        self._violations: list[str] = []
+
+    def walk(self, root_label: str) -> list[str]:
+        """Traverse the root schema once and return all description bound violations."""
+        self._visit(self._root, root_label, is_property=False, depth=0)
+        return self._violations
+
+    def _visit(self, node: Any, pointer: str, *, is_property: bool, depth: int) -> None:
+        if not isinstance(node, Mapping) or depth > _MAX_DESCRIPTION_SCHEMA_DEPTH:
+            return
+        self._visits += 1
+        if self._visits > _MAX_DESCRIPTION_SCHEMA_VISITS:
+            return
+        node_id = id(node)
+        if node_id in self._visited:
+            return
+        self._visited.add(node_id)
+
+        desc = node.get("description")
+        if isinstance(desc, str):
+            limit = self._max_property if is_property else self._max_schema
+            if len(desc) > limit:
+                self._violations.append(
+                    f"Tool {self._tool_name!r} at {pointer}: description length {len(desc)} exceeds limit {limit}"
+                )
+
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            target = self._resolve_local_pointer(ref)
+            if isinstance(target, Mapping):
+                self._visit(target, ref, is_property=is_property, depth=depth + 1)
+
+        for keyword, child_is_prop in _SCHEMA_MAP_KEYWORDS:
+            mapping = node.get(keyword)
+            if isinstance(mapping, Mapping):
+                for key, child in mapping.items():
+                    if isinstance(key, str):
+                        escaped = _escape_json_pointer(key)
+                        self._visit(child, f"{pointer}/{keyword}/{escaped}", is_property=child_is_prop, depth=depth + 1)
+
+        for keyword, child_is_prop in _SCHEMA_SINGLE_KEYWORDS:
+            child = node.get(keyword)
+            if isinstance(child, Mapping):
+                self._visit(child, f"{pointer}/{keyword}", is_property=child_is_prop, depth=depth + 1)
+            elif keyword == "items" and isinstance(child, Sequence) and not isinstance(child, (str, bytes)):
+                for idx, item in enumerate(child):
+                    self._visit(item, f"{pointer}/{keyword}/{idx}", is_property=child_is_prop, depth=depth + 1)
+
+        for keyword, child_is_prop in _SCHEMA_SEQ_KEYWORDS:
+            seq = node.get(keyword)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+                for idx, item in enumerate(seq):
+                    self._visit(item, f"{pointer}/{keyword}/{idx}", is_property=child_is_prop, depth=depth + 1)
+
+    def _resolve_local_pointer(self, ref: str) -> Any:
+        current: Any = self._root
+        for raw_token in ref[2:].split("/"):
+            token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
+            if isinstance(current, Mapping):
+                if token not in current:
+                    return None
+                current = current[token]
+            elif isinstance(current, Sequence) and not isinstance(current, (str, bytes)):
+                if not token.isdigit():
+                    return None
+                index = int(token)
+                if index >= len(current):
+                    return None
+                current = current[index]
+            else:
+                return None
+        return current
+
+
+def _escape_json_pointer(segment: str) -> str:
+    """Escape a single segment according to RFC 6901 JSON Pointer rules."""
+    return segment.replace("~", "~0").replace("/", "~1")
+
+
+def validate_tool_descriptions(
+    tools: Sequence[Tool | ToolSpec | Mapping[str, Any]],
+    *,
+    max_tool_description: int = 1000,
+    max_schema_description: int = 750,
+    max_property_description: int = 300,
+    strict: bool = False,
+) -> list[str]:
+    """Validate description character bounds across tool metadata and nested JSON Schemas.
+
+    Args:
+        tools: Sequence of ``Tool``, ``ToolSpec``, or serialized MCP tool mappings.
+        max_tool_description: Maximum length for top-level tool descriptions (default ``1000``).
+        max_schema_description: Maximum length for root, definition, and combinator schema
+            descriptions (default ``750``).
+        max_property_description: Maximum length for property, patternProperty, and item
+            schema descriptions (default ``300``).
+        strict: When True, raise ``ValueError`` if any violation is detected.
+
+    Returns:
+        List of human-readable violation strings (empty when all descriptions fit within bounds).
+
+    Raises:
+        ValueError: When any limit is non-positive, or when ``strict=True`` and violations exist.
+    """
+    require_positive_int(max_tool_description, "max_tool_description")
+    require_positive_int(max_schema_description, "max_schema_description")
+    require_positive_int(max_property_description, "max_property_description")
+
+    violations: list[str] = []
+    for entry in tools:
+        if isinstance(entry, Tool):
+            name = entry.name
+            description = entry.description
+            input_schema: Any = entry.input_schema
+            output_schema: Any = entry.output_schema
+        elif isinstance(entry, ToolSpec):
+            name = entry.name
+            description = entry.description
+            input_schema = entry.input_schema
+            output_schema = entry.output_schema
+        elif isinstance(entry, Mapping):
+            name = str(entry.get("name", ""))
+            raw_desc = entry.get("description", "")
+            description = raw_desc if isinstance(raw_desc, str) else ""
+            input_schema = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
+            output_schema = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
+        else:
+            continue
+
+        if len(description) > max_tool_description:
+            violations.append(
+                f"Tool {name!r}: description length {len(description)} exceeds limit {max_tool_description}"
+            )
+        if isinstance(input_schema, Mapping):
+            violations.extend(
+                _SchemaDescriptionWalker(
+                    name,
+                    input_schema,
+                    max_schema_description=max_schema_description,
+                    max_property_description=max_property_description,
+                ).walk("inputSchema")
+            )
+        if isinstance(output_schema, Mapping):
+            violations.extend(
+                _SchemaDescriptionWalker(
+                    name,
+                    output_schema,
+                    max_schema_description=max_schema_description,
+                    max_property_description=max_property_description,
+                ).walk("outputSchema")
+            )
+
+    if strict and violations:
+        raise ValueError("; ".join(violations))
+    return violations

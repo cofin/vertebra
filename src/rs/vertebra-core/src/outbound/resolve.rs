@@ -58,21 +58,43 @@ pub fn is_public(addr: IpAddr) -> bool {
     }
 }
 
-/// Return whether `addr` is neither link-local, multicast, unspecified, nor broadcast.
+const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Return whether `addr` is neither link-local, multicast, unspecified, broadcast,
+/// nor a cloud metadata endpoint reached over IPv6 / NAT64.
 ///
-/// Loopback, private, shared (CGNAT), and IPv6 unique-local addresses pass. IPv4-mapped
-/// and -compatible IPv6 forms are checked as their IPv4 address, so
-/// `::ffff:169.254.169.254` is refused like `169.254.169.254`.
+/// Loopback, private, shared (CGNAT), and general IPv6 unique-local addresses pass.
+/// IPv4-mapped, IPv4-compatible, and well-known NAT64 (`64:ff9b::/96`) forms are checked
+/// as their embedded IPv4 address, so `::ffff:169.254.169.254` and
+/// `64:ff9b::169.254.169.254` are refused like `169.254.169.254`. `fd00:ec2::254` is
+/// also refused.
 pub fn is_non_link_local(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => is_non_link_local_v4(v4),
-        IpAddr::V6(v6) => match embedded_v4(v6) {
-            Some(v4) => is_non_link_local_v4(v4),
-            None => {
-                !(v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        IpAddr::V6(v6) => {
+            if v6 == AWS_IMDS_V6 {
+                return false;
             }
-        },
+            if let Some(v4) = nat64_embedded_v4(v6).or_else(|| embedded_v4(v6)) {
+                return is_non_link_local_v4(v4);
+            }
+            !(v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
     }
+}
+
+fn nat64_embedded_v4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = addr.segments();
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0] {
+        let [_, _, _, _, _, _, hi, lo] = segments;
+        return Some(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ));
+    }
+    None
 }
 
 fn is_non_link_local_v4(addr: Ipv4Addr) -> bool {
@@ -127,7 +149,14 @@ fn is_public_v6(addr: Ipv6Addr) -> bool {
         || addr.is_multicast()
         || (segments[0] & 0xfe00) == 0xfc00
         || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0x0000)
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010)
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || segments[0] == 0x2002
         || (segments[0] == 0x0064 && segments[1] == 0xff9b))
 }
 
@@ -172,6 +201,19 @@ mod tests {
             ("::ffff:10.1.2.3", false),
             ("::ffff:8.8.8.8", true),
             ("ff02::1", false),
+            ("fec0::1", false),
+            ("feff::1", false),
+            ("0100::1", false),
+            ("2001:2::1", false),
+            ("2001:10::1", false),
+            ("2001:1f::1", false),
+            ("2001:20::1", false),
+            ("2001:2f::1", false),
+            ("2002::1", false),
+            ("2002:7f00:1::1", false),
+            ("2001::1", false),
+            ("64:ff9b::8.8.8.8", false),
+            ("fd00:ec2::254", false),
         ];
         for (text, expected) in cases {
             let addr: IpAddr = text.parse().expect("address");
@@ -205,6 +247,9 @@ mod tests {
             ("::ffff:169.254.169.254", false),
             ("::ffff:10.1.2.3", true),
             ("::169.254.169.254", false),
+            ("64:ff9b::169.254.169.254", false),
+            ("64:ff9b::8.8.8.8", true),
+            ("fd00:ec2::254", false),
         ];
         for (text, expected) in cases {
             let addr: IpAddr = text.parse().expect("address");

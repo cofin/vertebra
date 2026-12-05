@@ -735,7 +735,7 @@ def _split_headers(pairs: Iterable[tuple[str, str]]) -> _UpgradeHeaders:
         if name == "authorization":
             authorization = value if authorization is None else ""
         elif name == "cookie":
-            cookie = value
+            cookie = value if cookie is None else f"{cookie}; {value}"
         elif name == "origin":
             origin = fields[name] = value if origin is None else ""
         elif name != "sec-websocket-protocol":

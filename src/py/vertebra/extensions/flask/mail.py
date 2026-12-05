@@ -81,16 +81,17 @@ class MailBackend:
 
     def send(self, message: MailMessage) -> None:
         """Synchronously send ``message`` or append to ``outbox`` when ``suppress_send`` is True."""
-        self._outbox.append(message)
         if self._config.suppress_send:
+            self._outbox.append(message)
             return
         mime = self._build_mime(message)
+        to_addrs = [*message.recipients, *message.cc, *message.bcc]
         with smtplib.SMTP(self._config.host, self._config.port) as smtp:
             if self._config.use_tls:
                 smtp.starttls()
             if self._config.username and self._config.password:
                 smtp.login(self._config.username, self._config.password)
-            smtp.send_message(mime)
+            smtp.send_message(mime, to_addrs=to_addrs)
 
     async def asend(self, message: MailMessage) -> None:
         """Asynchronously send ``message`` via worker thread."""

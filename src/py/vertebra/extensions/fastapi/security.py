@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
@@ -11,6 +11,17 @@ from vertebra.framework.security import (
     JWTAuthGuard,
     RateLimitGuard,
 )
+from vertebra.utils.module_loader import import_optional
+
+if TYPE_CHECKING:
+    from starlette.authentication import AuthCredentials as _AuthCredentials
+    from starlette.authentication import AuthenticationBackend as _AuthenticationBackend
+else:
+    _starlette_auth = import_optional("starlette.authentication")
+    _AuthenticationBackend = (
+        getattr(_starlette_auth, "AuthenticationBackend", object) if _starlette_auth is not None else object
+    )
+    _AuthCredentials = getattr(_starlette_auth, "AuthCredentials", None) if _starlette_auth is not None else None
 
 __all__ = (
     "AuthenticatedPrincipal",
@@ -22,8 +33,8 @@ __all__ = (
 )
 
 
-class JWTAuthBackend:
-    """FastAPI authentication backend backed by framework ``JWTAuthGuard``."""
+class _JWTAuthBackendBase:
+    """Shared implementation backing ``JWTAuthBackend`` with or without Starlette installed."""
 
     __slots__ = ("_guard", "_header_name")
 
@@ -41,8 +52,13 @@ class JWTAuthBackend:
         self._guard = JWTAuthGuard(secret, leeway_secs=leeway_secs, issuer=issuer, audience=audience, scheme=scheme)
         self._header_name = header_name.lower()
 
-    async def authenticate(self, conn: Any) -> tuple[tuple[str, ...], AuthenticatedPrincipal] | None:
-        """Validate Bearer JWT token on ``conn`` using ``JWTAuthGuard``."""
+    async def authenticate(self, conn: Any) -> tuple[Any, AuthenticatedPrincipal] | None:
+        """Validate Bearer JWT token on ``conn`` using ``JWTAuthGuard``.
+
+        Returns ``(AuthCredentials(scopes), principal)`` when ``starlette.authentication``
+        is available so the backend works directly with ``AuthenticationMiddleware`` and
+        ``@requires``, or ``(principal.scopes, principal)`` when Starlette is absent.
+        """
         headers = getattr(conn, "headers", None) or {}
         auth_val = headers.get(self._header_name)
         if not auth_val or not isinstance(auth_val, str):
@@ -53,4 +69,26 @@ class JWTAuthBackend:
             return None
         if principal is None:
             return None
+        if _AuthCredentials is not None:
+            return _AuthCredentials(list(principal.scopes)), principal
         return principal.scopes, principal
+
+
+if TYPE_CHECKING:
+
+    class JWTAuthBackend(_JWTAuthBackendBase, _AuthenticationBackend):
+        """FastAPI authentication backend backed by framework ``JWTAuthGuard``."""
+
+        async def authenticate(self, conn: Any) -> tuple[_AuthCredentials, Any] | None:
+            """Validate Bearer JWT token on ``conn`` using ``JWTAuthGuard``."""
+            ...
+
+else:
+    _AuthBases: tuple[type[Any], ...] = (
+        (_JWTAuthBackendBase,) if _AuthenticationBackend is object else (_JWTAuthBackendBase, _AuthenticationBackend)
+    )
+
+    class JWTAuthBackend(*_AuthBases):
+        """FastAPI authentication backend backed by framework ``JWTAuthGuard``."""
+
+        __slots__ = ()

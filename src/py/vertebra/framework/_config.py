@@ -63,6 +63,10 @@ class AppConfig(msgspec.Struct, kw_only=True):
     route_handlers: list[Any] = msgspec.field(default_factory=list)
     dependencies: dict[Any, Any] = msgspec.field(default_factory=dict)
     dependency_scopes: tuple[str, ...] = ("app", "request", "handler")
+    di_check_graph_divergence: Literal["warn", "raise", False] = "warn"
+    """Policy for shared-scope dependency graph divergence across routes (``'warn'``, ``'raise'``, or ``False``)."""
+    di_check_graph_divergence_ignore: list[Any] = msgspec.field(default_factory=list)
+    """Dependency keys excluded from shared-scope graph divergence checks."""
     guards: list[Callable[..., Any]] = msgspec.field(default_factory=list)
     exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
     after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
@@ -74,6 +78,10 @@ class AppConfig(msgspec.Struct, kw_only=True):
     stores: dict[str, Any] = msgspec.field(default_factory=dict)
     openapi_config: Any = None
     type_encoders: dict[Any, Callable[[Any], Any]] = msgspec.field(default_factory=dict)
+    opt: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Application-level custom metadata merged outer-to-inner onto routes and procedures."""
+    parameters: list[Any] = msgspec.field(default_factory=list)
+    """Sequence-only application-level ``ParameterKwarg`` definitions merged onto all routes."""
     debug: bool = False
     cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off"
     tags: list[str] = msgspec.field(default_factory=list)

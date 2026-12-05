@@ -321,7 +321,7 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
     vdriver = store.driver
     assert isinstance(vdriver, AsyncValkeyDriver)
     vdriver.handle_invalidation_push(["vertebra:k1"])
-    assert "vertebra:k1" not in store._entries
+    assert store._cache._l1 is None or await store._cache._l1.get("k1") is None
 
     await store.delete_all()
     assert await store.get("k1") is None

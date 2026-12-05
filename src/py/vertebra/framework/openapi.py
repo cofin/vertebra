@@ -148,9 +148,17 @@ class ElementsDocsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Stoplight Elements documentation UI configuration."""
 
     path: str = "/elements"
+    """Route path serving the Stoplight Elements documentation portal."""
     router: Literal["hash", "memory", "history"] = "hash"
+    """Client-side routing mode used by the Elements web component."""
     layout: Literal["sidebar", "stacked"] = "sidebar"
+    """Visual layout mode rendered by Elements."""
     offline: bool = False
+    """Load local bundled assets instead of external CDN URLs when True."""
+    bundle_js_path: str = "/_vertebra/elements/web-components.min.js"
+    """Local script path used when ``offline`` is True."""
+    bundle_css_path: str = "/_vertebra/elements/styles.min.css"
+    """Local stylesheet path used when ``offline`` is True."""
 
     def render_html(self, title: str = "Vertebra API", schema_url: str = "/openapi.json") -> str:
         """Render the HTML document for Stoplight Elements."""
@@ -161,9 +169,15 @@ class RapiDocDocsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """RapiDoc documentation UI configuration."""
 
     path: str = "/rapidoc"
+    """Route path serving the RapiDoc documentation portal."""
     render_style: Literal["read", "view", "focused"] = "read"
+    """RapiDoc operation presentation mode."""
     theme: Literal["light", "dark"] = "dark"
+    """Color theme applied to the RapiDoc web component."""
     offline: bool = False
+    """Load local bundled assets instead of external CDN URLs when True."""
+    bundle_js_path: str = "/_vertebra/rapidoc/rapidoc-min.js"
+    """Local script path used when ``offline`` is True."""
 
     def render_html(self, title: str = "Vertebra API", schema_url: str = "/openapi.json") -> str:
         """Render the HTML document for RapiDoc."""
@@ -271,14 +285,16 @@ def render_elements_html(
 ) -> str:
     """Render the HTML document for Stoplight Elements."""
     cfg = config or ElementsDocsConfig()
+    js_src = cfg.bundle_js_path if cfg.offline else "https://unpkg.com/@stoplight/elements/web-components.min.js"
+    css_src = cfg.bundle_css_path if cfg.offline else "https://unpkg.com/@stoplight/elements/styles.min.css"
     safe_title = html.escape(title)
     return (
         f"<!doctype html><html><head><title>{safe_title} - Elements</title>"
         f"<meta charset='utf-8' /><meta name='viewport' content='width=device-width, initial-scale=1' />"
-        f"<link rel='stylesheet' href='https://unpkg.com/@stoplight/elements/styles.min.css' />"
-        f"<script src='https://unpkg.com/@stoplight/elements/web-components.min.js'></script></head>"
+        f"<link rel='stylesheet' href='{html.escape(css_src, quote=True)}' />"
+        f"<script src='{html.escape(js_src, quote=True)}'></script></head>"
         f"<body><elements-api apiDescriptionUrl='{html.escape(schema_url, quote=True)}' "
-        f"router='{cfg.router}' layout='{cfg.layout}' /></body></html>"
+        f"router='{html.escape(cfg.router, quote=True)}' layout='{html.escape(cfg.layout, quote=True)}' /></body></html>"
     )
 
 
@@ -289,13 +305,15 @@ def render_rapidoc_html(
 ) -> str:
     """Render the HTML document for RapiDoc."""
     cfg = config or RapiDocDocsConfig()
+    js_src = cfg.bundle_js_path if cfg.offline else "https://unpkg.com/rapidoc/dist/rapidoc-min.js"
     safe_title = html.escape(title)
     return (
         f"<!doctype html><html><head><title>{safe_title} - RapiDoc</title>"
         f"<meta charset='utf-8' /><meta name='viewport' content='width=device-width, initial-scale=1' />"
-        f"<script type='module' src='https://unpkg.com/rapidoc/dist/rapidoc-min.js'></script></head>"
+        f"<script type='module' src='{html.escape(js_src, quote=True)}'></script></head>"
         f"<body><rapi-doc spec-url='{html.escape(schema_url, quote=True)}' "
-        f"render-style='{cfg.render_style}' theme='{cfg.theme}'></rapi-doc></body></html>"
+        f"render-style='{html.escape(cfg.render_style, quote=True)}' "
+        f"theme='{html.escape(cfg.theme, quote=True)}'></rapi-doc></body></html>"
     )
 
 

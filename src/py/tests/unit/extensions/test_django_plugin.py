@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import warnings
+from email.message import MIMEPart
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -30,6 +31,7 @@ from django.core.files.base import ContentFile, File
 from django.core.files.storage import Storage
 from django.core.files.uploadedfile import UploadedFile
 from django.core.mail import EmailMessage as DjangoEmailMessage
+from django.core.mail import EmailMultiAlternatives
 from django.core.mail.backends.base import BaseEmailBackend
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
@@ -37,7 +39,9 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.migrations.writer import MigrationWriter
 from django.db.models import FileField
 from django.db.models.fields.files import FieldFile
+from django.http import HttpResponse, StreamingHttpResponse
 from django.tasks import TaskResultStatus, task, task_backends
+from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
@@ -54,13 +58,18 @@ from vertebra.extensions.django import (
     AsyncAPIDocsConfig,
     AsyncStorageRegistry,
     CacheBackend,
+    ChannelFull,
     ChannelLayer,
     DjangoStorage,
     EmailBackend,
     FastPath,
     JWKSVerifier,
     MCPConfig,
+    MsgspecJSONParser,
+    MsgspecJSONRenderer,
     MsgspecView,
+    NinjaMsgspecParser,
+    NinjaMsgspecRenderer,
     OpenAPIConfig,
     ORMBridge,
     RouteCompiler,
@@ -74,26 +83,42 @@ from vertebra.extensions.django import (
     VertebraPlugin,
     ViteBridge,
     ViteConfig,
+    apply_drf_acceleration,
+    apply_ninja_acceleration,
     attach_vite,
+    check_vertebra_settings,
     convert_django_pattern,
     mcp_tool,
+    offload_middlewares,
     vertebra_view,
 )
 from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
+from vertebra.extensions.django.db.backends.mysql.base import _format_to_qmark
 from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
+from vertebra.extensions.django.db.backends.oracle.base import OracleCursorWrapper, _format_to_named
 from vertebra.extensions.django.db.backends.postgresql import (
     DatabaseWrapper as PostgresDatabaseWrapper,
+)
+from vertebra.extensions.django.db.backends.spanner.base import (
+    DatabaseWrapper as SpannerDatabaseWrapper,
+)
+from vertebra.extensions.django.db.backends.spanner.base import (
+    SpannerCursorWrapper,
+    _format_to_spanner,
 )
 from vertebra.extensions.django.db.backends.sqlite3 import (
     DatabaseWrapper as SQLiteDatabaseWrapper,
 )
 from vertebra.extensions.django.fastpath import CompiledRoute as DjangoCompiledRoute
+from vertebra.extensions.django.fastpath import http_status_line
 from vertebra.extensions.django.mail import EmailConfig
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
+from vertebra.extensions.django.mcp import ToolRegistry, dispatch_mcp_request
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
 from vertebra.extensions.django.vite import clear_vite_bridges
 from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
 from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
+from vertebra.framework.security import AuthenticatedPrincipal, JWKSUnavailableError
 from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import (
     AsyncStorageRegistry as NeutralAsyncStorageRegistry,
@@ -103,6 +128,7 @@ from vertebra.framework.storage import (
 )
 from vertebra.framework.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.vite import ViteConfig as NeutralViteConfig
+from vertebra.server._channels import ChannelBus
 from vertebra.server._fastpath_core import CompiledRouteBase
 from vertebra.storage import (
     AsyncObjectStore,
@@ -346,7 +372,8 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         assert plugin.offload_bundle.compression is not None
         assert plugin.offload_bundle.cors is not None
         assert len(plugin.offload_bundle.static_mounts) == 1
-        assert "django.middleware.gzip.GZipMiddleware" not in settings.MIDDLEWARE
+        assert "django.middleware.gzip.GZipMiddleware" in settings.MIDDLEWARE
+        assert isinstance(getattr(settings, "_vertebra_offload_config_json", None), str)
     finally:
         clear_vite_bridges()
 
@@ -726,6 +753,7 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
     vertebra_view(create_async_order_view, methods=("POST",), status_code=201)
 
     class CachedAsyncItemView(MsgspecView):
+        stateless: ClassVar[bool] = True
         init_count: ClassVar[int] = 0
 
         def __init__(self, **kwargs: Any) -> None:
@@ -756,8 +784,10 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
     ]
     compiler = RouteCompiler(urlpatterns=urlpatterns)
     fastpath = FastPath.from_app(SimpleNamespace(urlpatterns=urlpatterns))
+    assert fastpath is not None
     wrapped_wsgi = fastpath.wrap_wsgi()
-    assert getattr(wrapped_wsgi, "__vertebra_fastpath__", None) is fastpath
+    attached_fastpath: Any = getattr(wrapped_wsgi, "__vertebra_fastpath__", None)
+    assert attached_fastpath is fastpath
     assert not hasattr(wrapped_wsgi, "_vertebra_fastpath")
     assert len(compiler.entries) == len(fastpath.routes)
 
@@ -1709,10 +1739,13 @@ modules = (
     "vertebra.extensions.django.apps",
     "vertebra.extensions.django.cache",
     "vertebra.extensions.django.channels",
+    "vertebra.extensions.django.checks",
     "vertebra.extensions.django.config",
+    "vertebra.extensions.django.drf",
     "vertebra.extensions.django.fastpath",
     "vertebra.extensions.django.mail",
     "vertebra.extensions.django.mcp",
+    "vertebra.extensions.django.ninja",
     "vertebra.extensions.django.offload",
     "vertebra.extensions.django.openapi",
     "vertebra.extensions.django.orm",
@@ -1786,3 +1819,814 @@ def test_django_security_bridge_rejects_issuer_or_audience_without_jwt_secret(br
     """SecurityBridge refuses issuer or audience when no jwt_secret builds the guard that would check them."""
     with pytest.raises(ValueError, match="require jwt_secret"):
         SecurityBridge(**bridge_kwargs)
+
+
+def test_django_extension_omits_deprecated_default_app_config() -> None:
+    """The Django extension package omits deprecated default_app_config."""
+    django_ext = import_module("vertebra.extensions.django")
+    assert not hasattr(django_ext, "default_app_config")
+    assert "default_app_config" not in django_ext.__all__
+
+
+@pytest.mark.anyio
+async def test_django_fastpath_is_strictly_opt_in_and_returns_none_without_opt_in_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regular Django views never bypass middleware and FastPath.from_app returns None when none opt in."""
+
+    def regular_view(request: Request) -> dict[str, str]:
+        _ = request
+        return {"bypassed": "should-not-run"}
+
+    plain_patterns = [_MockURLPattern("secret/", regular_view, name="secret")]
+    assert FastPath.from_app(SimpleNamespace(urlpatterns=plain_patterns)) is None
+
+    compiler = RouteCompiler(urlpatterns=plain_patterns)
+    fp = FastPath(compiler)
+    assert fp.dispatch(Request.from_parts(method="GET", path="/secret/")) is None
+    assert fp.dispatch_wsgi({"REQUEST_METHOD": "GET", "PATH_INFO": "/secret/"}, lambda _s, _h: None) is None
+    assert await fp.dispatch_async({"type": "http", "method": "GET", "path": "/secret/"}, None, None) is None
+
+    @vertebra_view(methods=("GET",))
+    def opted_in(request: Request) -> dict[str, str]:
+        _ = request
+        return {"ok": "yes"}
+
+    urlconf_mod = ModuleType("test_fp_root_urlconf")
+    cast("Any", urlconf_mod).urlpatterns = [_MockURLPattern("ping/", opted_in, name="ping")]
+    monkeypatch.setitem(sys.modules, "test_fp_root_urlconf", urlconf_mod)
+    monkeypatch.setattr(settings, "ROOT_URLCONF", "test_fp_root_urlconf", raising=False)
+    from_settings = FastPath.from_app(SimpleNamespace(urlconf=None))
+    assert from_settings is not None
+    resp = from_settings.dispatch(Request.from_parts(method="GET", path="/ping/"))
+    assert resp is not None
+    assert decode_json(bytes(resp.body)) == {"ok": "yes"}
+
+
+@pytest.mark.anyio
+async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme() -> None:
+    """ASGI fastpath populates headers, query string, TLS scheme, and path params on Request."""
+    captured: dict[str, Any] = {}
+
+    @vertebra_view(methods=("GET",))
+    async def inspect_view(request: Request, item_id: int) -> dict[str, Any]:
+        captured["headers"] = request.headers_dict()
+        captured["query"] = request.query
+        captured["item_id"] = item_id
+        captured["path"] = request.path
+        return {"ok": True}
+
+    fp = FastPath.from_app(SimpleNamespace(urlpatterns=[_MockURLPattern("items/<int:item_id>/", inspect_view)]))
+    assert fp is not None
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "https",
+        "path": "/items/42/",
+        "query_string": b"page=2&sort=asc",
+        "headers": [(b"x-trace-id", b"abc-123"), (b"host", b"api.example.test")],
+    }
+    outcome = await fp.dispatch_async(scope, None, None, body=b"")
+    assert outcome is not None
+    status, _headers, _body = outcome
+    assert status == 200
+    assert captured["item_id"] == 42
+    assert captured["path"] == "/items/42/"
+    assert captured["query"] == "page=2&sort=asc"
+    assert captured["headers"]["x-trace-id"] == "abc-123"
+
+
+def test_msgspec_view_instantiates_per_request_by_default() -> None:
+    """MsgspecView creates a fresh instance per request unless stateless=True is set."""
+
+    class StatefulView(MsgspecView):
+        instances: ClassVar[list[StatefulView]] = []
+
+        def get(self, request: Request) -> dict[str, int]:
+            _ = request
+            type(self).instances.append(self)
+            return {"count": len(type(self).instances)}
+
+    fp = FastPath.from_app(SimpleNamespace(urlpatterns=[_MockURLPattern("stateful/", StatefulView.as_view())]))
+    assert fp is not None
+    assert fp.dispatch(Request.from_parts(method="GET", path="/stateful/")) is not None
+    assert fp.dispatch(Request.from_parts(method="GET", path="/stateful/")) is not None
+    assert len(StatefulView.instances) == 2
+    assert StatefulView.instances[0] is not StatefulView.instances[1]
+
+
+def test_django_fastpath_preserves_set_cookie_skips_streaming_and_maps_decode_errors() -> None:
+    """FastPath emits all Set-Cookie headers, falls back on StreamingHttpResponse, and maps bad JSON to 400."""
+
+    @vertebra_view(methods=("GET",))
+    def cookie_view(request: Request) -> HttpResponse:
+        _ = request
+        response = HttpResponse("ok", status=201)
+        response.set_cookie("sessionid", "abc")
+        response.set_cookie("csrftoken", "xyz")
+        return response
+
+    @vertebra_view(methods=("GET",))
+    def stream_view(request: Request) -> StreamingHttpResponse:
+        _ = request
+        return StreamingHttpResponse(iter([b"chunk-1", b"chunk-2"]))
+
+    @vertebra_view(methods=("POST",))
+    def create_view(body: OrderInput) -> dict[str, Any]:
+        return {"sku": body.sku}
+
+    patterns = [
+        _MockURLPattern("cookies/", cookie_view),
+        _MockURLPattern("stream/", stream_view),
+        _MockURLPattern("create/", create_view),
+    ]
+    fp = FastPath.from_app(SimpleNamespace(urlpatterns=patterns))
+    assert fp is not None
+
+    recorded_status: list[str] = []
+    recorded_headers: list[list[tuple[str, str]]] = []
+
+    def _sr(status: str, headers: list[tuple[str, str]]) -> None:
+        recorded_status.append(status)
+        recorded_headers.append(headers)
+
+    chunks = fp.dispatch_wsgi({"REQUEST_METHOD": "GET", "PATH_INFO": "/cookies/"}, _sr)
+    assert chunks == [b"ok"]
+    assert recorded_status[0] == "201 Created"
+    cookie_vals = [v for k, v in recorded_headers[0] if k == "set-cookie"]
+    assert len(cookie_vals) == 2
+    assert any("sessionid=abc" in c for c in cookie_vals)
+    assert any("csrftoken=xyz" in c for c in cookie_vals)
+
+    assert fp.dispatch(Request.from_parts(method="GET", path="/stream/")) is None
+
+    bad_req = Request.from_parts(method="POST", path="/create/", body=b"{not-json")
+    bad_resp = fp.dispatch(bad_req)
+    assert bad_resp is not None
+    assert bad_resp.status == 400
+
+    oversized_env = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/create/",
+        "CONTENT_LENGTH": str(20 * 1024 * 1024),
+        "wsgi.input": io.BytesIO(b"{}"),
+    }
+    status_lines: list[str] = []
+    fp.dispatch_wsgi(oversized_env, lambda s, _h: status_lines.append(s))
+    assert status_lines == [http_status_line(413)]
+    assert status_lines[0].startswith("413 ")
+    assert not status_lines[0].endswith("ERROR")
+    assert http_status_line(404) == "404 Not Found"
+    assert http_status_line(599) == "599 ERROR"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_name", "expected_params"),
+    [
+        ("/items/123/", "by_int", {"id": "123"}),
+        ("/items/my-slug/", "by_slug", {"slug": "my-slug"}),
+        ("/items/550e8400-e29b-41d4-a716-446655440000/", "by_uuid", {"uid": "550e8400-e29b-41d4-a716-446655440000"}),
+        ("/files/report-77.json", "inline", {"num": "77"}),
+    ],
+    ids=["int", "slug", "uuid", "inline-param"],
+)
+def test_django_route_compiler_typed_and_inline_patterns(
+    path: str,
+    expected_name: str,
+    expected_params: dict[str, str],
+) -> None:
+    """RouteCompiler enforces typed converters so int does not shadow uuid or slug and supports inline params."""
+
+    def _noop() -> None:
+        return None
+
+    patterns = [
+        _MockURLPattern("items/<int:id>/", _noop, name="by_int"),
+        _MockURLPattern("items/<uuid:uid>/", _noop, name="by_uuid"),
+        _MockURLPattern("items/<slug:slug>/", _noop, name="by_slug"),
+        _MockURLPattern("files/report-<int:num>.json", _noop, name="inline"),
+    ]
+    compiler = RouteCompiler(urlpatterns=patterns)
+    matched = compiler.router.match_route("GET", path)
+    assert matched is not None
+    handler_id, params = matched
+    assert compiler.entries_by_id[handler_id].name == expected_name
+    assert params == expected_params
+    assert compiler.router.match_route("HEAD", path) is not None
+    assert compiler.router.match_route("OPTIONS", path) is not None
+
+
+def test_django_offload_middlewares_safety_cors_static_and_compression(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """offload_middlewares supports tuple STATICFILES_DIRS, CDN URLs, full CORS, WhiteNoise, and gated stripping."""
+    static_root = tmp_path / "static_root"
+    extra_dir = tmp_path / "extra"
+    prefixed_dir = tmp_path / "vendor"
+    wn_root = tmp_path / "wn_root"
+    static_root.mkdir()
+    extra_dir.mkdir()
+    prefixed_dir.mkdir()
+    wn_root.mkdir()
+
+    cfg = SimpleNamespace(
+        MIDDLEWARE=[
+            "django.middleware.security.SecurityMiddleware",
+            "django_compression_middleware.middleware.CompressionMiddleware",
+            "corsheaders.middleware.CorsMiddleware",
+            "whitenoise.middleware.WhiteNoiseMiddleware",
+        ],
+        STATIC_URL="/static/",
+        STATIC_ROOT=str(static_root),
+        STATICFILES_DIRS=[str(extra_dir), ("vendor", str(prefixed_dir))],
+        WHITENOISE_MAX_AGE=31536000,
+        WHITENOISE_ROOT=str(wn_root),
+        WHITENOISE_INDEX_FILE=True,
+        CORS_ALLOWED_ORIGINS=["https://app.example.test"],
+        CORS_ALLOWED_ORIGIN_REGEXES=[r"^https://.*\.example\.test$", r"^https://partner\.test$"],
+        CORS_ALLOW_METHODS=["GET", "POST"],
+        CORS_ALLOW_HEADERS=["Authorization", "Content-Type"],
+        CORS_EXPOSE_HEADERS=["X-Request-Id"],
+        CORS_ALLOW_CREDENTIALS=True,
+    )
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE", raising=False)
+    monkeypatch.delenv("VERTEBRA_RUST_OFFLOAD", raising=False)
+    plan_inactive = offload_middlewares(cfg)
+    assert plan_inactive.compression is not None
+    assert plan_inactive.compression.backend == "zstd"
+    assert plan_inactive.cors is not None
+    assert plan_inactive.cors.allow_methods == ("GET", "POST")
+    assert plan_inactive.cors.allow_headers == ("Authorization", "Content-Type")
+    assert plan_inactive.cors.expose_headers == ("X-Request-Id",)
+    assert plan_inactive.cors.allow_origin_regex == r"(?:^https://.*\.example\.test$)|(?:^https://partner\.test$)"
+    prefixes = {m.path_prefix: m for m in plan_inactive.static_mounts}
+    assert set(prefixes) == {"/static", "/static/vendor", "/"}
+    assert prefixes["/"].html_mode is True
+    assert prefixes["/static"].headers == {"cache-control": "public, max-age=31536000"}
+    assert len(cfg.MIDDLEWARE) == 4
+
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    offload_middlewares(cfg)
+    assert cfg.MIDDLEWARE == ["django.middleware.security.SecurityMiddleware"]
+
+    unsafe_cors = SimpleNamespace(
+        MIDDLEWARE=["corsheaders.middleware.CorsMiddleware"],
+        CORS_ALLOW_ALL_ORIGINS=True,
+        CORS_ALLOW_CREDENTIALS=True,
+        STATIC_URL="https://cdn.example.test/static/",
+        STATIC_ROOT=str(static_root),
+    )
+    unsafe_plan = offload_middlewares(unsafe_cors, rust_offload_active=True)
+    assert unsafe_plan.cors is None
+    assert unsafe_plan.static_mounts == ()
+    assert unsafe_cors.MIDDLEWARE == ["corsheaders.middleware.CorsMiddleware"]
+
+
+@pytest.mark.parametrize(
+    "engine",
+    ["mssql", "django_duckdb.backend", "django_bigquery.backend"],
+)
+def test_django_plugin_allows_third_party_non_vertebra_db_backends(engine: str) -> None:
+    """Non-Vertebra third-party DB backends are not rejected when Vertebra acts as the HTTP server."""
+    plugin = VertebraPlugin(settings={"DATABASES": {"default": {"ENGINE": engine}}})
+    assert plugin.config is not None
+
+
+def test_django_system_checks_warn_on_threads_and_unsafe_cors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """check_vertebra_settings emits W001 for high WSGI threads with persistent CONN_MAX_AGE and W002 for CORS."""
+    monkeypatch.setattr(settings, "VERTEBRA_WSGI_THREADS", 32, raising=False)
+    monkeypatch.setattr(
+        settings, "DATABASES", {"default": {"ENGINE": "django.db.backends.sqlite3", "CONN_MAX_AGE": 60}}, raising=False
+    )
+    monkeypatch.setattr(settings, "CORS_ALLOW_ALL_ORIGINS", True, raising=False)
+    monkeypatch.setattr(settings, "CORS_ALLOW_CREDENTIALS", True, raising=False)
+    ids = {w.id for w in check_vertebra_settings()}
+    assert {"vertebra.W001", "vertebra.W002"} <= ids
+
+
+@pytest.mark.anyio
+async def test_django_security_bridge_enforces_jwks_verifier() -> None:
+    """SecurityBridge middleware enforces jwks_verifier when configured for both sync and async views."""
+
+    class _FakeJWKS:
+        def __init__(self, *, mode: str = "ok") -> None:
+            self.mode = mode
+
+        def verify_token_sync(self, token: str) -> AuthenticatedPrincipal:
+            if self.mode == "unavailable":
+                raise JWKSUnavailableError("jwks offline")
+            if token != "good-token":
+                raise ValueError("bad signature")
+            return AuthenticatedPrincipal(sub="jwks-user", scopes=("read",))
+
+        async def verify_header(self, header: str | None) -> AuthenticatedPrincipal | None:
+            if not header or not header.startswith("Bearer "):
+                return None
+            return self.verify_token_sync(header.split(" ", 1)[1])
+
+    bridge = SecurityBridge(jwks_verifier=cast("Any", _FakeJWKS()), rate_limit_capacity=20)
+    sync_mw = bridge.create_middleware(lambda req: SimpleNamespace(status_code=200, sub=req.vertebra_principal.sub))
+    assert sync_mw(SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.1"})).status_code == 401
+    assert (
+        sync_mw(SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.1", "HTTP_AUTHORIZATION": "Bearer bad"})).status_code == 401
+    )
+    ok = sync_mw(SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.1", "HTTP_AUTHORIZATION": "Bearer good-token"}))
+    assert ok.status_code == 200
+    assert ok.sub == "jwks-user"
+
+    down_bridge = SecurityBridge(jwks_verifier=cast("Any", _FakeJWKS(mode="unavailable")), rate_limit_capacity=10)
+    down_mw = down_bridge.create_middleware(lambda _req: SimpleNamespace(status_code=200))
+    assert (
+        down_mw(SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.2", "HTTP_AUTHORIZATION": "Bearer good-token"})).status_code
+        == 503
+    )
+
+    async def _async_view(req: Any) -> Any:
+        return SimpleNamespace(status_code=200, sub=req.vertebra_principal.sub)
+
+    async_mw = bridge.create_middleware(_async_view)
+    assert (await async_mw(SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.3"}))).status_code == 401
+    async_ok = await async_mw(
+        SimpleNamespace(META={"REMOTE_ADDR": "1.1.1.3", "HTTP_AUTHORIZATION": "Bearer good-token"})
+    )
+    assert async_ok.status_code == 200
+    assert async_ok.sub == "jwks-user"
+
+
+def test_django_db_backends_escape_credentials_unix_sockets_and_options() -> None:
+    """PostgreSQL, MySQL, Oracle, and Spanner backends escape DSN credentials, handle sockets, and apply options."""
+    pg = PostgresDatabaseWrapper(
+        {
+            "USER": "app@user",
+            "PASSWORD": "p:a/s#s%w",
+            "HOST": "/var/run/postgresql",
+            "PORT": 5432,
+            "NAME": "my db",
+            "TIME_ZONE": "UTC",
+            "OPTIONS": {"sslmode": "require", "connect_timeout": 5, "application_name": "dj-app"},
+        }
+    )
+    pg_cfg = pg.get_connection_params()["config"]
+    assert "app%40user:p%3Aa%2Fs%23s%25w@" in pg_cfg.dsn
+    assert "host=%2Fvar%2Frun%2Fpostgresql" in pg_cfg.dsn
+    assert "sslmode=require" in pg_cfg.dsn
+    assert "connect_timeout=5" in pg_cfg.dsn
+    assert pg_cfg.application_name == "dj-app"
+    assert pg_cfg.session_gucs["TimeZone"] == "UTC"
+
+    pg_direct = PostgresDatabaseWrapper(
+        {
+            "HOST": "ignored-host",
+            "OPTIONS": {"dsn": "postgresql://direct-user@10.9.8.7:5432/directdb"},
+        }
+    )
+    assert pg_direct.get_connection_params()["config"].dsn == "postgresql://direct-user@10.9.8.7:5432/directdb"
+
+    my = MySQLDatabaseWrapper(
+        {
+            "USER": "u@1",
+            "PASSWORD": "p:2/3",
+            "HOST": "/tmp/mysql.sock",
+            "NAME": "shop",
+            "OPTIONS": {"sslmode": "require", "connect_timeout": 7},
+        }
+    )
+    my_cfg = my.get_connection_params()["config"]
+    assert "u%401:p%3A2%2F3@" in my_cfg.dsn
+    assert my_cfg.unix_socket == "/tmp/mysql.sock"
+    assert my_cfg.ssl_mode == "require"
+    assert my_cfg.connect_timeout == 7.0
+
+    ora = OracleDatabaseWrapper(
+        {"USER": "o@user", "PASSWORD": "s:e/c#r", "HOST": "ora.test", "PORT": 1521, "NAME": "PDB1"}
+    )
+    ora_cfg = ora.get_connection_params()["config"]
+    assert "o%40user:s%3Ae%2Fc%23r@" in ora_cfg.dsn
+    assert ora.ops.max_name_length() == 128
+
+    spanner = object.__new__(SpannerDatabaseWrapper)
+    spanner.settings_dict = {"NAME": "projects/p1/instances/i1/databases/d1", "OPTIONS": {}}
+    spanner._share_pool = True
+    sentinel_broker = object()
+    spanner._broker = sentinel_broker
+    assert spanner.get_connection_params()["config"].broker is sentinel_broker
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected"),
+    [
+        ("SELECT %s, 10 %% 3", "SELECT ?, 10 % 3"),
+        ("SELECT CONCAT('%%', %s, '%%')", "SELECT CONCAT('%', ?, '%')"),
+        ("SELECT 'literal %s', %s", "SELECT 'literal %s', ?"),
+        ("SELECT %s -- comment %s\n# hash %s\n/* block %s */", "SELECT ? -- comment %s\n# hash %s\n/* block %s */"),
+    ],
+    ids=["mod-unescape", "like-concat", "quoted-literal", "comments"],
+)
+def test_mysql_format_to_qmark_escaping_and_comments(raw_sql: str, expected: str) -> None:
+    """MySQL _format_to_qmark translates unquoted %s, unescapes %%, and preserves comments and literals."""
+    assert _format_to_qmark(raw_sql) == expected
+    assert _format_to_qmark.cache_info().maxsize == 2048
+
+
+def test_oracle_and_spanner_placeholder_cursor_wrappers() -> None:
+    """Oracle (:arg0) and Spanner (@p0) cursor wrappers translate positional %s binds with LRU caching."""
+    ora_sql, ora_count = _format_to_named("SELECT * FROM t WHERE a = %s AND b = %s -- %s\nAND c LIKE '%%x'")
+    assert ora_sql == "SELECT * FROM t WHERE a = :arg0 AND b = :arg1 -- %s\nAND c LIKE '%x'"
+    assert ora_count == 2
+
+    recorded_ora: list[tuple[str, Any]] = []
+
+    class _RecCursor:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            recorded_ora.append((sql, params))
+
+        def executemany(self, sql: str, params: Any) -> None:
+            recorded_ora.append((sql, params))
+
+        def close(self) -> None:
+            return None
+
+    OracleCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [10, "hi"])
+    assert recorded_ora[-1] == ("SELECT :arg0, :arg1", {"arg0": 10, "arg1": "hi"})
+
+    sp_sql, sp_count = _format_to_spanner("SELECT * FROM t WHERE a = %s # %s\nAND b = %s")
+    assert sp_sql == "SELECT * FROM t WHERE a = @p0 # %s\nAND b = @p1"
+    assert sp_count == 2
+    SpannerCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [1, 2])
+    assert recorded_ora[-1] == ("SELECT @p0, @p1", {"p0": 1, "p1": 2})
+
+
+def test_django_select_to_arrow_uses_native_driver_when_available() -> None:
+    """DatabaseWrapperMixin.select_to_arrow delegates directly to native driver select_to_arrow()."""
+    expected_table = pa.table({"id": [1, 2], "name": ["a", "b"]})
+    calls: list[tuple[str, Any]] = []
+
+    class _NativeArrowDriver:
+        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            calls.append((sql, params))
+            return expected_table
+
+    wrapper = PostgresDatabaseWrapper({"NAME": "appdb"})
+    wrapper.connection = SimpleNamespace(driver=_NativeArrowDriver())
+    result = wrapper.select_to_arrow("SELECT id, name FROM items WHERE id > %s", [0])
+    assert result is expected_table
+    assert calls == [("SELECT id, name FROM items WHERE id > %s", [0])]
+
+
+@pytest.mark.anyio
+async def test_django_cache_batching_serializers_list_location_and_atomic_add() -> None:
+    """CacheBackend supports batched *_many, list LOCATION, configurable SERIALIZER, and single-RTT add()."""
+    cache_list = CacheBackend(["memory://", "memory://secondary"], {"KEY_PREFIX": "batch"})
+    batch_calls: list[str] = []
+    orig_sync = cache_list._sync_store
+    has_calls = 0
+
+    class _SpySyncStore:
+        def get_many(self, keys: Any) -> dict[str, bytes]:
+            batch_calls.append("get_many")
+            return orig_sync.get_many(keys)
+
+        def set_many(self, entries: Any, *, ttl: float | None = None) -> None:
+            batch_calls.append("set_many")
+            orig_sync.set_many(entries, ttl=ttl)
+
+        def delete_many(self, keys: Any) -> int:
+            batch_calls.append("delete_many")
+            return orig_sync.delete_many(keys)
+
+        def has(self, key: str) -> bool:
+            nonlocal has_calls
+            has_calls += 1
+            return orig_sync.has(key)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_sync, name)
+
+    cast("Any", cache_list)._sync_store = _SpySyncStore()
+    cache_list.set_many({"a": 1, "b": "two"})
+    assert cache_list.get_many(["a", "b"]) == {"a": 1, "b": "two"}
+    cache_list.delete_many(["a", "b"])
+    assert batch_calls == ["set_many", "get_many", "delete_many"]
+
+    assert cache_list.add("once", "val", timeout=60) is True
+    assert cache_list.add("once", "dup", timeout=60) is False
+    assert has_calls == 0
+    cache_list.close()
+
+    json_cache = CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "json"}})
+    json_cache.set("doc", {"k": [1, 2]})
+    assert json_cache.get("doc") == {"k": [1, 2]}
+    json_cache.close()
+
+    pickle_cache = CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "pickle"}})
+    payload = {"tags": {"alpha", "beta"}, "pair": (1, 2)}
+    pickle_cache.set("obj", payload)
+    assert pickle_cache.get("obj") == payload
+    pickle_cache.close()
+
+    with pytest.raises(ImproperConfigurationError, match="Unsupported cache serializer"):
+        CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "yaml"}})
+
+
+def test_django_email_backend_settings_tls_attachments_and_single_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EmailBackend reads EMAIL_* without deprecation warnings, fixes TLS/STARTTLS, keeps attachments, and batches."""
+    wrapped = getattr(settings, "_wrapped", settings)
+    monkeypatch.setitem(vars(wrapped), "EMAIL_HOST", "smtp.settings.test")
+    monkeypatch.setitem(vars(wrapped), "EMAIL_PORT", 587)
+    monkeypatch.setitem(vars(wrapped), "EMAIL_USE_TLS", True)
+    monkeypatch.setitem(vars(wrapped), "EMAIL_USE_SSL", False)
+    monkeypatch.setitem(vars(wrapped), "EMAIL_TIMEOUT", 15)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        backend = EmailBackend()
+    warning_cls = cast("type[Warning]", getattr(django_deprecation, "RemovedInDjango2028Warning", DeprecationWarning))
+    assert [w for w in caught if issubclass(w.category, warning_cls)] == []
+    assert backend.host == "smtp.settings.test"
+    assert backend.port == 587
+    assert backend._service.config.use_starttls is True
+    assert backend._service.config.use_tls is False
+    assert backend._service.config.timeout_seconds == 15.0
+
+    ssl_backend = EmailBackend(host="smtp.ssl.test", port=465, use_tls=False, use_ssl=True)
+    assert ssl_backend._service.config.use_tls is True
+    assert ssl_backend._service.config.use_starttls is False
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        EmailBackend(use_tls=True, use_ssl=True)
+
+    mem_backend = EmailBackend(use_tls=False, use_ssl=False, suppress_send=True)
+    mime_part = MIMEPart()
+    mime_part.set_content("hello mime", subtype="plain", disposition="attachment", filename="note.txt")
+    multi = EmailMultiAlternatives(
+        subject="Invoice",
+        body="Plain text",
+        from_email="billing@example.test",
+        to=["buyer@example.test"],
+    )
+    multi.attach("invoice.pdf", b"%PDF-1.4", "application/pdf")
+    multi.attach(mime_part)
+    multi.attach_alternative("<b>HTML</b>", "text/html")
+    multi.attach_alternative("BEGIN:VCALENDAR", "text/calendar")
+
+    run_calls = 0
+    orig_run = asyncio.run
+
+    def _counting_run(coro: Any) -> Any:
+        nonlocal run_calls
+        run_calls += 1
+        return orig_run(coro)
+
+    monkeypatch.setattr("vertebra.extensions.django.mail.asyncio.run", _counting_run)
+    sent = mem_backend.send_messages([multi, {"subject": "Second", "to": ["a@example.test"]}])
+    assert sent == 2
+    assert run_calls == 1
+    captured = mem_backend.outbox[0]
+    assert captured.html_body == "<b>HTML</b>"
+    filenames = [a.filename for a in captured.attachments]
+    assert "invoice.pdf" in filenames
+    assert "note.txt" in filenames
+    assert any(a.content_type == "text/calendar" for a in captured.attachments)
+
+
+@pytest.mark.anyio
+async def test_django_channel_layer_capacity_binary_separator_subscribe_and_flush() -> None:
+    """ChannelLayer raises ChannelFull, preserves bytes via msgpack, uses '!' names, avoids resubscribe, and flushes cleanly."""
+    sub_calls = 0
+
+    class _SpyChannelBus(ChannelBus):
+        async def subscribe(self, channels: Any) -> None:
+            nonlocal sub_calls
+            sub_calls += 1
+            await super().subscribe(channels)
+
+    layer = ChannelLayer(capacity=1, expiry=60, bus=_SpyChannelBus(maxsize=1))
+    try:
+        ch = await layer.new_channel("worker")
+        assert ch.startswith("specific.worker!")
+        sub_calls = 0
+        await layer.send(ch, {"type": "ws.bin", "bytes": b"\x00\x01\xff"})
+        with pytest.raises(ChannelFull):
+            await layer.send(ch, {"type": "ws.overflow"})
+        received = await layer.receive(ch)
+        assert received == {"type": "ws.bin", "bytes": b"\x00\x01\xff"}
+        assert sub_calls == 0
+
+        await layer.send("room.1", {"type": "m1"})
+        assert (await layer.receive("room.1"))["type"] == "m1"
+        await layer.send("room.1", {"type": "m2"})
+        assert (await layer.receive("room.1"))["type"] == "m2"
+        assert sub_calls == 1
+
+        err_box: list[BaseException] = []
+
+        def _bg_publish() -> None:
+            try:
+                layer.publish_sync("room.1", {"type": "from.thread", "raw": b"\xab\xcd"})
+            except BaseException as exc:
+                err_box.append(exc)
+
+        thread = threading.Thread(target=_bg_publish)
+        thread.start()
+        thread.join(timeout=5)
+        assert err_box == []
+        thread_msg = await asyncio.wait_for(layer.receive("room.1"), timeout=2.0)
+        assert thread_msg == {"type": "from.thread", "raw": b"\xab\xcd"}
+
+        await layer.flush()
+        await layer.send("room.after", {"type": "alive"})
+        assert await layer.receive("room.after") == {"type": "alive"}
+    finally:
+        await layer.aclose()
+
+
+def _module_level_burst_job(tag: str) -> str:
+    return f"done:{tag}"
+
+
+def test_django_task_backend_lru_cap_persistence_and_burst_queue_filtering() -> None:
+    """TaskBackend bounds in-memory results with LRU, persists to result_store, and --burst skips mismatched queues."""
+    persisted: dict[str, Any] = {}
+
+    class _ResultStore:
+        def store_result(self, task_id: str, record: Any) -> None:
+            persisted[task_id] = record
+
+        def get_result(self, task_id: str) -> Any:
+            return persisted.get(task_id)
+
+    backend = TaskBackend(
+        alias="lru-burst-test",
+        params={"OPTIONS": {"MAX_RESULTS": 2, "result_store": _ResultStore()}},
+    )
+
+    @backend.task("echo")
+    def echo(val: str) -> str:
+        return val
+
+    r1 = backend.enqueue("echo", "one")
+    r2 = backend.enqueue("echo", "two")
+    r3 = backend.enqueue("echo", "three")
+    assert len(backend._results) == 2
+    assert r1.id not in backend._results
+    assert backend.get_result(r1.id).id == r1.id
+    assert {r2.id, r3.id} <= set(backend._results)
+
+    burst_backend = TaskBackend(alias="burst-filter-test", params={"QUEUES": ["emails", "billing"]})
+    burst_backend.task("job")(_module_level_burst_job)
+
+    other_task = SimpleNamespace(
+        module_path="job",
+        func=_module_level_burst_job,
+        queue_name="billing",
+        priority=1,
+        run_after=None,
+        takes_context=False,
+    )
+    target_task = SimpleNamespace(
+        module_path="job",
+        func=_module_level_burst_job,
+        queue_name="emails",
+        priority=9,
+        run_after=None,
+        takes_context=False,
+    )
+    res_other = burst_backend.enqueue(other_task, "bill-1")
+    res_target = burst_backend.enqueue(target_task, "mail-1")
+    assert burst_backend.get_task_priority(res_target.id) == 9
+    assert burst_backend.get_task_queue_name(res_target.id) == "emails"
+
+    cmd = VertebraWorkerCommand()
+    asyncio.run(
+        cmd._run_async(
+            backend=burst_backend,
+            queues=["emails"],
+            explicit_queues=True,
+            concurrency=1,
+            once=False,
+            burst=True,
+            di_registry=DIRegistry(),
+        )
+    )
+    assert burst_backend.get_result(res_target.id).status == TaskResultStatus.SUCCESSFUL
+    assert burst_backend.get_result(res_target.id).return_value == "done:mail-1"
+    assert burst_backend.get_result(res_other.id).status == TaskResultStatus.READY
+
+
+@pytest.mark.anyio
+async def test_django_storage_text_mode_and_querystring_auth_false() -> None:
+    """DjangoStorage decodes UTF-8 in text mode 'r' and honors querystring_auth=False for CDN URLs."""
+    store = SyncObjectStore(
+        "memory://",
+        signing=SigningConfig(hmac_secret="cdn-secret", endpoint="https://files.test"),
+    )
+    storage = DjangoStorage(
+        store=store,
+        base_url="https://cdn.example.test/media",
+        location="docs",
+        querystring_auth=False,
+    )
+    saved = storage.save("hello.txt", "héllo world")
+    assert storage.url(saved) == "https://cdn.example.test/media/docs/hello.txt"
+    assert await storage.aurl(saved) == "https://cdn.example.test/media/docs/hello.txt"
+    with storage.open(saved, "r") as handle:
+        text = handle.read()
+        assert isinstance(text, str)
+        assert text == "héllo world"
+        handle.open("rb")
+        assert handle.read() == "héllo world".encode()
+
+
+def test_django_vite_template_tags_propagate_csp_nonce() -> None:
+    """vertebra_vite template tags propagate Django 6.0 request.csp_nonce onto rendered tags."""
+    clear_vite_bridges()
+    try:
+        attach_vite(config=ViteConfig(dev_mode=True, dev_server_url="http://localhost:5173"))
+        engine = Engine(libraries={"vertebra_vite": "vertebra.extensions.django.templatetags.vertebra_vite"})
+        tpl = engine.from_string("{% load vertebra_vite %}{% vite_hmr_client %}{% vite_asset 'src/app.ts' %}")
+        rendered = tpl.render(Context({"request": SimpleNamespace(csp_nonce="nonce-abc-123")}))
+        assert 'nonce="nonce-abc-123"' in rendered
+        assert rendered.count('nonce="nonce-abc-123"') >= 2
+    finally:
+        clear_vite_bridges()
+
+
+def test_django_mcp_lazy_app_init_is_thread_safe() -> None:
+    """Concurrent dispatch_mcp_request calls share one WsgiMCPApp instance per ToolRegistry."""
+    registry = ToolRegistry()
+    cfg = MCPConfig(server_name="threaded-mcp")
+    headers, body = _stateless_mcp_request("server/discover")
+    req = Request.from_parts(method="POST", path="/mcp", headers=headers, body=body)
+    apps_seen: list[int] = []
+    barrier = threading.Barrier(4)
+
+    def _worker() -> None:
+        barrier.wait()
+        resp = dispatch_mcp_request(registry, req, cfg)
+        assert resp.status == 200
+        apps_seen.append(id(getattr(registry, "_mcp_app", None)))
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert len(apps_seen) == 4
+    assert len(set(apps_seen)) == 1
+
+
+def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DRF and django-ninja msgspec renderers/parsers encode, decode, and activate cleanly without deps."""
+    renderer = MsgspecJSONRenderer()
+    parser = MsgspecJSONParser()
+    assert renderer.render(None) == b""
+    encoded = renderer.render({"sku": "X", "qty": 3})
+    assert decode_json(encoded) == {"sku": "X", "qty": 3}
+    pretty = renderer.render({"a": 1}, renderer_context={"indent": 2})
+    assert b"\n" in pretty
+    assert parser.parse(io.BytesIO(encoded)) == {"sku": "X", "qty": 3}
+    assert parser.parse(io.BytesIO(b"")) == {}
+    with pytest.raises(ValueError, match="JSON parse error"):
+        parser.parse(io.BytesIO(b"{bad"))
+
+    monkeypatch.setitem(sys.modules, "rest_framework", ModuleType("rest_framework"))
+    drf_settings: dict[str, Any] = {
+        "REST_FRAMEWORK": {
+            "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
+            "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
+        }
+    }
+    assert apply_drf_acceleration(drf_settings) is True
+    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_RENDERER_CLASSES"] == [
+        "vertebra.extensions.django.drf.MsgspecJSONRenderer"
+    ]
+    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_PARSER_CLASSES"] == [
+        "vertebra.extensions.django.drf.MsgspecJSONParser"
+    ]
+
+    ninja_renderer = NinjaMsgspecRenderer()
+    ninja_parser = NinjaMsgspecParser()
+    ninja_bytes = ninja_renderer.render(None, {"ok": True}, response_status=200)
+    assert decode_json(ninja_bytes) == {"ok": True}
+    assert ninja_parser.parse_body(SimpleNamespace(body=ninja_bytes)) == {"ok": True}
+    with pytest.raises(ValueError, match="Cannot parse request body"):
+        ninja_parser.parse_body(SimpleNamespace(body=b"{bad"))
+
+    class JSONRenderer:
+        pass
+
+    class Parser:
+        pass
+
+    class NinjaAPI:
+        def __init__(self) -> None:
+            self.renderer: Any = JSONRenderer()
+            self.parser: Any = Parser()
+
+    fake_api = NinjaAPI()
+    assert apply_ninja_acceleration(api=fake_api) is True
+    assert isinstance(fake_api.renderer, NinjaMsgspecRenderer)
+    assert isinstance(fake_api.parser, NinjaMsgspecParser)

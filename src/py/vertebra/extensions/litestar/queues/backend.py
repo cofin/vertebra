@@ -1150,7 +1150,7 @@ class DITaskDependencyProvider:
             existing = self._owned_app_di_contexts.get(task_registry)
             if existing is not None:
                 return existing
-            created = DIContext(task_registry, "app")
+            created = DIContext(task_registry, "app", allow_lazy_seeds=True)
             self._owned_app_di_contexts[task_registry] = created
             return created
 
@@ -1219,8 +1219,9 @@ class DITaskDependencyProvider:
                     "request",
                     parent=parent_app_ctx,
                     seeds=request_seeds,
+                    allow_lazy_seeds=True,
                 ) as request_ctx,
-                DIContext(task_registry, "handler", parent=request_ctx) as handler_ctx,
+                DIContext(task_registry, "handler", parent=request_ctx, allow_lazy_seeds=True) as handler_ctx,
             ):
                 yield await _resolve_task_dependencies(task, task_registry, handler_ctx)
         elif "request" in task_registry.scopes:
@@ -1229,6 +1230,7 @@ class DITaskDependencyProvider:
                 "request",
                 parent=parent_app_ctx,
                 seeds=request_seeds,
+                allow_lazy_seeds=True,
             ) as request_ctx:
                 yield await _resolve_task_dependencies(task, task_registry, request_ctx)
         else:
@@ -1236,5 +1238,10 @@ class DITaskDependencyProvider:
             if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
                 yield await _resolve_task_dependencies(task, task_registry, parent_app_ctx)
             else:
-                async with DIContext(task_registry, innermost_scope, parent=parent_app_ctx) as active_ctx:
+                async with DIContext(
+                    task_registry,
+                    innermost_scope,
+                    parent=parent_app_ctx,
+                    allow_lazy_seeds=True,
+                ) as active_ctx:
                     yield await _resolve_task_dependencies(task, task_registry, active_ctx)

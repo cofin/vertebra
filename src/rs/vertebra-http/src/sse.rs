@@ -312,18 +312,36 @@ impl SseHub {
         let _ = self.shutdown_tx.send(true);
     }
 
-    fn get_or_create_topic(&self, topic: &str) -> Arc<SseTopicChannel> {
+    fn get_or_create_topic(&self, topic: &str) -> Option<Arc<SseTopicChannel>> {
         let now_ms = self.scoped.now_ms();
         if let Some(existing) = self.topics.get(topic) {
             existing.last_activity_ms.store(now_ms, Ordering::Relaxed);
-            return Arc::clone(existing.value());
+            return Some(Arc::clone(existing.value()));
         }
-        Arc::clone(
+        if self.topics.len() >= self.scoped.config.max_topics && !self.evict_one_idle_public() {
+            return None;
+        }
+        Some(Arc::clone(
             self.topics
                 .entry(topic.to_owned())
                 .or_insert_with(|| Arc::new(SseTopicChannel::new(self.replay_capacity, now_ms)))
                 .value(),
-        )
+        ))
+    }
+
+    fn evict_one_idle_public(&self) -> bool {
+        let victim = self
+            .topics
+            .iter()
+            .filter(|entry| entry.value().tx.receiver_count() == 0)
+            .min_by_key(|entry| entry.value().last_activity_ms.load(Ordering::Relaxed))
+            .map(|entry| entry.key().clone());
+        let Some(name) = victim else {
+            return false;
+        };
+        self.topics
+            .remove_if(&name, |_, ch| ch.tx.receiver_count() == 0)
+            .is_some()
     }
 
     /// Number of topics in the public map.
@@ -334,7 +352,9 @@ impl SseHub {
     /// Publish an `SseEvent` to `topic`, assigning a monotonic ID if none is set,
     /// recording it in the topic's replay ring, and broadcasting to active subscribers.
     pub fn publish(&self, topic: &str, mut event: SseEvent) -> Bytes {
-        let channel = self.get_or_create_topic(topic);
+        let Some(channel) = self.get_or_create_topic(topic) else {
+            return event.encode();
+        };
         let assigned_id = match event.id {
             Some(ref id) => sanitize_header_field(id),
             None => {
@@ -355,18 +375,23 @@ impl SseHub {
 
     /// Publish raw pre-encoded SSE bytes to `topic`.
     pub fn publish_raw(&self, topic: &str, frame: Bytes) {
-        let channel = self.get_or_create_topic(topic);
+        let Some(channel) = self.get_or_create_topic(topic) else {
+            return;
+        };
         let _ = channel.tx.send(frame);
     }
 
-    /// Subscribe to `topic`, replaying missed frames since `last_event_id` and spawning
-    /// a non-blocking Tokio task that multiplexes live frames with `: ping\r\n\r\n` keepalives.
-    pub fn subscribe_response(
+    /// Try subscribing to `topic`, returning `None` when the public topic map is full of active topics.
+    ///
+    /// An optional `stream_guard` is moved into the spawned forwarding task so backpressure stream
+    /// limits stay accounted for until the client disconnects or the server shuts down.
+    pub fn try_subscribe_response_with_guard(
         &self,
         topic: &str,
         last_event_id: Option<&str>,
-    ) -> SseStreamingResponse {
-        let channel = self.get_or_create_topic(topic);
+        stream_guard: Option<crate::backpressure::StreamGuard>,
+    ) -> Option<SseStreamingResponse> {
+        let channel = self.get_or_create_topic(topic)?;
         let mut broadcast_rx = channel.tx.subscribe();
         let replayed = match last_event_id {
             Some(last_id) if !last_id.is_empty() => {
@@ -381,6 +406,7 @@ impl SseHub {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tokio::spawn(async move {
+            let _stream_guard = stream_guard;
             if *shutdown_rx.borrow_and_update() {
                 return;
             }
@@ -429,20 +455,46 @@ impl SseHub {
             }
         });
 
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream; charset=utf-8"),
-            )
-            .header(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache, no-transform"),
-            )
-            .header(header::CONNECTION, HeaderValue::from_static("keep-alive"))
-            .header("x-accel-buffering", HeaderValue::from_static("no"))
-            .body(FrameReceiver::new(rx))
-            .expect("valid SSE streaming response")
+        Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                )
+                .header(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, no-transform"),
+                )
+                .header(header::CONNECTION, HeaderValue::from_static("keep-alive"))
+                .header("x-accel-buffering", HeaderValue::from_static("no"))
+                .body(FrameReceiver::new(rx))
+                .expect("valid SSE streaming response"),
+        )
+    }
+
+    /// Subscribe to `topic`, replaying missed frames since `last_event_id` and spawning
+    /// a non-blocking Tokio task that multiplexes live frames with `: ping\r\n\r\n` keepalives.
+    ///
+    /// Returns `503 Service Unavailable` when the public topic map is full of active topics.
+    pub fn subscribe_response(
+        &self,
+        topic: &str,
+        last_event_id: Option<&str>,
+    ) -> SseStreamingResponse {
+        self.try_subscribe_response_with_guard(topic, last_event_id, None)
+            .unwrap_or_else(|| {
+                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(1);
+                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(CAP_REJECT_BODY))));
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )
+                    .body(FrameReceiver::new(rx))
+                    .expect("valid SSE 503 response")
+            })
     }
 }
 
@@ -467,6 +519,8 @@ pub struct SseHubConfig {
     pub subscriber_queue: usize,
     /// Time a topic with no subscribers is kept after its last activity.
     pub idle_ttl: Duration,
+    /// Most public topics held at once.
+    pub max_topics: usize,
     /// Most scoped topics held at once.
     pub max_scoped_topics: usize,
     /// Interval of the eviction sweeper.
@@ -480,6 +534,7 @@ impl Default for SseHubConfig {
             heartbeat_interval: Duration::from_secs(15),
             subscriber_queue: 64,
             idle_ttl: Duration::from_secs(3600),
+            max_topics: 100_000,
             max_scoped_topics: 100_000,
             sweep_interval: Duration::from_secs(30),
         }

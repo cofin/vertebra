@@ -9,11 +9,13 @@ import asyncio
 import contextvars
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
+from urllib.parse import quote
 
 import anyio
 import msgspec
 
 from vertebra.agent.core.identity import IdentityRequest
+from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
@@ -74,28 +76,66 @@ async def enter_request_task() -> None:
     await asyncio.sleep(0)
 
 
-class CallerIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CallerIdentity(msgspec.Struct, frozen=True, kw_only=True):
     """Normalized caller identity extracted from mTLS, IAP, JWT, or ASGI connection state."""
 
     user_id: str | None = None
+    """Primary subject identifier from the verified token or user record."""
     email: str | None = None
+    """Verified caller email address when present."""
     tenant_id: str = "default"
+    """Tenant isolation identifier."""
     roles: tuple[str, ...] = ()
+    """Assigned authorization roles."""
     scopes: tuple[str, ...] = ()
+    """Granted OAuth or OIDC scopes."""
     auth_scheme: Literal["mtls", "iap", "jwt", "connection", "anonymous"] = "anonymous"
+    """Authentication mechanism that established this identity."""
     client_cert_subject: str | None = None
+    """Verified client certificate subject when authenticated via mTLS."""
+    identity_source: str | None = None
+    """Upstream federated identity provider or sign-in source identifier."""
+    workforce_identity: str | None = None
+    """Federated workforce pool identity claim when present."""
+    iam_principal: str | None = None
+    """Explicit IAM or workload principal URI claim when present."""
+    hd: str | None = None
+    """Hosted domain claim when present."""
+    azp: str | None = None
+    """Authorized party claim when present."""
+    additional_claims: dict[str, Any] = msgspec.field(default_factory=FrozenDict)
+    """Immutable mapping of configured additional claims extracted from the token."""
+
+    @staticmethod
+    def _non_blank(value: str | None) -> str | None:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+        return None
 
     @property
     def is_authenticated(self) -> bool:
-        """Return True when the caller identity is authenticated."""
-        return self.user_id is not None or self.client_cert_subject is not None or self.email is not None
+        """Return True when the caller identity carries a non-blank authenticated principal."""
+        return (
+            self._non_blank(self.user_id) is not None
+            or self._non_blank(self.iam_principal) is not None
+            or self._non_blank(self.client_cert_subject) is not None
+            or self._non_blank(self.email) is not None
+        )
 
     def owner_key(self) -> str | None:
-        """Derive a canonical storage isolation key for the authenticated principal."""
-        principal = self.user_id or self.email or self.client_cert_subject
+        """Derive a canonical percent-encoded storage isolation key for the authenticated principal."""
+        principal = (
+            self._non_blank(self.user_id)
+            or self._non_blank(self.iam_principal)
+            or self._non_blank(self.email)
+            or self._non_blank(self.client_cert_subject)
+        )
         if principal is None:
             return None
-        return f"{self.tenant_id}:{principal}"
+        tenant = self._non_blank(self.tenant_id) or "default"
+        return f"{quote(tenant, safe='')}:{quote(principal, safe='')}"
 
 
 class CancellationToken:
@@ -224,6 +264,7 @@ class AgentContext:
         *,
         identity_source: "IdentitySource | None" = None,
         peer: str | None = None,
+        raw_path: str | None = None,
         user: Any = None,
         auth: Any = None,
         session_id: str | None = None,
@@ -235,6 +276,7 @@ class AgentContext:
             headers: Request headers; a :class:`LoweredHeaders` is used without lowering again.
             identity_source: Application identity resolver.
             peer: Immediate peer address.
+            raw_path: Raw ASCII request target path without consulting Host or forwarded headers.
             user: Authenticated framework user.
             auth: Framework authentication state carrying roles and scopes.
             session_id: Session identifier.
@@ -246,7 +288,7 @@ class AgentContext:
         lowered: Mapping[str, str] = (
             headers
             if type(headers) is LoweredHeaders
-            else {str(key).lower(): str(value) for key, value in headers.items()}
+            else LoweredHeaders.from_pairs((str(key), str(value)) for key, value in headers.items())
         )
         if identity_source is None and user is None and auth is None:
             bearer = lowered.get("authorization", "").lower().startswith("bearer ")
@@ -257,38 +299,45 @@ class AgentContext:
             )
         identity = CallerIdentity()
         if identity_source is not None:
-            identity = identity_source.resolve(IdentityRequest(headers=lowered, peer=peer)) or identity
-        user_id, email = identity.user_id, identity.email
-        roles, scopes = list(identity.roles), list(identity.scopes)
+            identity = (
+                identity_source.resolve(IdentityRequest(headers=lowered, peer=peer, raw_path=raw_path)) or identity
+            )
+        user_id = CallerIdentity._non_blank(identity.user_id)
+        email = CallerIdentity._non_blank(identity.email)
+        roles = list(_coerce_str_items(identity.roles))
+        scopes = list(_coerce_str_items(identity.scopes))
         scheme = identity.auth_scheme
         if scheme == "anonymous" and lowered.get("authorization", "").lower().startswith("bearer "):
             scheme = "jwt"
         if user is not None:
+            user_map = sanitize_user_snapshot(user) if isinstance(user, Mapping) else None
             raw_id = (
-                user.get("id")
-                if isinstance(user, Mapping)
+                user_map.get("id")
+                if user_map is not None
                 else getattr(user, "id", user if isinstance(user, str) else None)
             )
             if raw_id is not None:
-                user_id = str(raw_id)
-            raw_email = user.get("email") if isinstance(user, Mapping) else getattr(user, "email", None)
+                candidate_id = str(raw_id).strip()
+                if candidate_id:
+                    user_id = candidate_id
+            raw_email = user_map.get("email") if user_map is not None else getattr(user, "email", None)
             if email is None and raw_email is not None:
-                email = str(raw_email)
-            roles.extend(
-                str(role)
-                for role in (user.get("roles", ()) if isinstance(user, Mapping) else getattr(user, "roles", ()))
-            )
-            if scheme == "anonymous":
+                candidate_email = str(raw_email).strip()
+                if candidate_email:
+                    email = candidate_email
+            raw_user_roles = user_map.get("roles") if user_map is not None else getattr(user, "roles", None)
+            roles.extend(_coerce_str_items(raw_user_roles))
+            raw_user_scopes = user_map.get("scopes") if user_map is not None else getattr(user, "scopes", None)
+            scopes.extend(_coerce_str_items(raw_user_scopes))
+            if scheme == "anonymous" and (user_id is not None or email is not None):
                 scheme = "connection"
         if auth is not None:
-            roles.extend(
-                str(role)
-                for role in (auth.get("roles", ()) if isinstance(auth, Mapping) else getattr(auth, "roles", ()))
-            )
-            scopes.extend(
-                str(scope)
-                for scope in (auth.get("scopes", ()) if isinstance(auth, Mapping) else getattr(auth, "scopes", ()))
-            )
+            auth_map = sanitize_user_snapshot(auth) if isinstance(auth, Mapping) else None
+            raw_auth_roles = auth_map.get("roles") if auth_map is not None else getattr(auth, "roles", None)
+            raw_auth_scopes = auth_map.get("scopes") if auth_map is not None else getattr(auth, "scopes", None)
+            roles.extend(_coerce_str_items(raw_auth_roles))
+            scopes.extend(_coerce_str_items(raw_auth_scopes))
+        sanitized_claims = FrozenDict.from_mapping(sanitize_user_snapshot(identity.additional_claims))
         return cls(
             identity=msgspec.structs.replace(
                 identity,
@@ -297,6 +346,7 @@ class AgentContext:
                 roles=tuple(sorted(set(roles))),
                 scopes=tuple(sorted(set(scopes))),
                 auth_scheme=scheme,
+                additional_claims=sanitized_claims,
             ),
             session_id=session_id,
             metadata=metadata,
@@ -306,10 +356,14 @@ class AgentContext:
     def from_scope(cls, scope: Mapping[str, Any], *, identity_source: "IdentitySource | None" = None) -> "AgentContext":
         """Construct context from authenticated ASGI scope state and its immediate peer."""
         client = scope.get("client")
+        raw_path = cls._decode_raw_path(scope.get("raw_path"))
+        if raw_path is None and isinstance(scope.get("path"), str):
+            raw_path = scope["path"]
         return cls.from_headers(
             cls._headers(scope.get("headers", {})),
             identity_source=identity_source,
             peer=client[0] if client else None,
+            raw_path=raw_path,
             user=scope.get("user"),
             auth=scope.get("auth"),
         )
@@ -345,7 +399,9 @@ class AgentContext:
             cls.from_scope(scope, identity_source=identity_source)
             if isinstance(scope, Mapping)
             else cls.from_headers(
-                cls._headers(getattr(request_or_connection, "headers", {})), identity_source=identity_source
+                cls._headers(getattr(request_or_connection, "headers", {})),
+                identity_source=identity_source,
+                raw_path=cls._decode_raw_path(getattr(request_or_connection, "raw_path", None)),
             )
         )
         context.session_id = session_id
@@ -365,15 +421,28 @@ class AgentContext:
         )
 
     @staticmethod
-    def _headers(raw: Any) -> dict[str, str]:
-        """Normalize mappings and ASGI header pairs using latin-1 decoding."""
+    def _headers(raw: Any) -> LoweredHeaders:
+        """Normalize mappings and ASGI header pairs using latin-1 decoding while recording duplicates."""
         pairs = raw.items() if isinstance(raw, Mapping) else raw
-        return {
-            (key.decode("latin-1") if isinstance(key, bytes) else str(key)).lower(): value.decode("latin-1")
-            if isinstance(value, bytes)
-            else str(value)
+        return LoweredHeaders.from_pairs(
+            (
+                key.decode("latin-1") if isinstance(key, bytes) else str(key),
+                value.decode("latin-1") if isinstance(value, bytes) else str(value),
+            )
             for key, value in pairs
-        }
+        )
+
+    @staticmethod
+    def _decode_raw_path(raw: Any) -> str | None:
+        """Decode a raw ASCII path value from bytes or str, returning None when absent or non-ASCII."""
+        if isinstance(raw, bytes):
+            try:
+                return raw.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+        if isinstance(raw, str):
+            return raw
+        return None
 
 
 _CURRENT_AGENT_CONTEXT: contextvars.ContextVar[AgentContext | None] = contextvars.ContextVar(
@@ -392,6 +461,30 @@ def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | No
     return _CURRENT_AGENT_CONTEXT.set(ctx)
 
 
+def sanitize_user_snapshot(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow mapping copy with ``__``-prefixed keys removed."""
+    return {str(key): value for key, value in mapping.items() if not (isinstance(key, str) and key.startswith("__"))}
+
+
+def _coerce_str_items(raw: Any) -> tuple[str, ...]:
+    """Normalize role or scope fields across None, strings, bytes, iterables, and non-iterables."""
+    if raw is None or isinstance(raw, (bytes, bytearray, memoryview, Mapping)):
+        return ()
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return (stripped,) if stripped else ()
+    if not isinstance(raw, Iterable):
+        return ()
+    items: list[str] = []
+    for entry in raw:
+        if entry is None or isinstance(entry, (bytes, bytearray, memoryview)):
+            continue
+        text = str(entry).strip()
+        if text:
+            items.append(text)
+    return tuple(items)
+
+
 def reset_agent_context(token: contextvars.Token[AgentContext | None]) -> None:
     """Restore the context value preceding a binding."""
     _CURRENT_AGENT_CONTEXT.reset(token)
@@ -408,4 +501,5 @@ __all__ = [
     "current_agent_context",
     "enter_request_task",
     "reset_agent_context",
+    "sanitize_user_snapshot",
 ]

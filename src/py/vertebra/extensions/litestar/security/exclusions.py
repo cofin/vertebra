@@ -25,12 +25,18 @@ def configure_vertebra_exclusions(
     if not should_exclude and routes:
         for r in routes:
             path = str(getattr(r, "path", "") or "")
-            if path.startswith("/__vertebra"):
+            if path == "/__vertebra" or path.startswith("/__vertebra/"):
                 should_exclude = True
                 break
     if should_exclude:
-        current_exclude = list(security_config.exclude or ())
-        pattern = "^/__vertebra"
+        raw_exclude = security_config.exclude
+        if raw_exclude is None:
+            current_exclude: list[str] = []
+        elif isinstance(raw_exclude, str):
+            current_exclude = [raw_exclude]
+        else:
+            current_exclude = list(raw_exclude)
+        pattern = "^/__vertebra(?:/|$)"
         if pattern not in current_exclude:
             current_exclude.append(pattern)
             security_config.exclude = tuple(current_exclude)
@@ -42,7 +48,7 @@ def exempt_vertebra_routes(app_config: AppConfig) -> AppConfig:
     ensure_module("litestar_security", package="litestar-security")
     for handler in getattr(app_config, "route_handlers", ()):
         paths = getattr(handler, "paths", None)
-        if paths and any(str(p).startswith("/__vertebra") for p in paths):
+        if paths and any(str(p) == "/__vertebra" or str(p).startswith("/__vertebra/") for p in paths):
             opt = getattr(handler, "opt", None)
             if isinstance(opt, dict):
                 opt["exclude_from_auth"] = True

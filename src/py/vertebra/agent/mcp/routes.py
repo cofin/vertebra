@@ -379,16 +379,27 @@ class MCPHttpHandler:
         origin = None
         lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
         if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
+            request_host = lower.get("host")
             request_origin = lower.get("origin")
-            if self.service._is_origin_allowed(request_origin, lower.get("host")):
-                authorized = await policy.authorize(lower)
+            if (
+                "host" not in lower.duplicates
+                and self.service._is_host_allowed(request_host)
+                and "origin" not in lower.duplicates
+                and self.service._is_origin_allowed(request_origin, request_host)
+            ):
+                resolved_origin = (
+                    self.service._cors_allow_origin(request_origin, request_host)
+                    if request_origin is not None
+                    else None
+                )
+                authorized = await policy.authorize(lower, validated_origin=resolved_origin)
                 if isinstance(authorized, MCPHttpResponse):
                     return authorized
                 if context is None:
                     context = AgentContext(identity=authorized)
                 else:
                     context.identity = authorized
-                origin = request_origin
+                origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
         response = await self.service.handle(
             MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context),
             adopt_context=True,

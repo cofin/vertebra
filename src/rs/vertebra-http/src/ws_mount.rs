@@ -38,7 +38,7 @@ impl Default for WsConfig {
             max_message_size: 64 * 1024 * 1024,
             ping_interval: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
-            enable_permessage_deflate: true,
+            enable_permessage_deflate: false,
             fast_connect: false,
         }
     }
@@ -163,6 +163,21 @@ pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
     is_websocket_upgrade_parts(req.method(), req.version(), req.headers())
 }
 
+/// Validate RFC 8441 HTTP/2 extended `CONNECT` request for `:protocol: websocket`.
+pub fn is_h2_websocket_connect_parts(
+    method: &Method,
+    version: Version,
+    headers: &HeaderMap,
+    extensions: &http::Extensions,
+) -> bool {
+    method == Method::CONNECT
+        && version == Version::HTTP_2
+        && extensions
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|proto| proto.as_str().eq_ignore_ascii_case("websocket"))
+        && has_header_token(headers, header::SEC_WEBSOCKET_VERSION, "13")
+}
+
 /// Validate RFC 6455 upgrade method, HTTP version, and headers.
 pub fn is_websocket_upgrade_parts(method: &Method, version: Version, headers: &HeaderMap) -> bool {
     method == Method::GET
@@ -182,12 +197,22 @@ fn has_header_token(headers: &HeaderMap, name: HeaderName, expected: &str) -> bo
         .any(|token| token.trim().eq_ignore_ascii_case(expected))
 }
 
-/// Validate the `Origin` header against an allowlist of origins (empty allowlist allows all).
+/// Validate the `Origin` header against an allowlist of origins.
+///
+/// Requests without an `Origin` header are allowed when `allowed_origins` is empty so
+/// non-browser clients continue to connect; browser requests carrying an `Origin` header
+/// are rejected when `allowed_origins` is empty unless `"*"` is explicitly configured.
 pub fn validate_origin(headers: &HeaderMap, allowed_origins: &[&str]) -> bool {
-    if allowed_origins.is_empty() || allowed_origins.contains(&"*") {
+    if allowed_origins.contains(&"*") {
         return true;
     }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return allowed_origins.is_empty();
+    };
+    if allowed_origins.is_empty() {
+        return false;
+    }
+    let Ok(origin) = origin_val.to_str() else {
         return false;
     };
     allowed_origins
@@ -221,6 +246,37 @@ pub fn client_offers_permessage_deflate(headers: &HeaderMap) -> bool {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|ext| ext.to_ascii_lowercase().contains("permessage-deflate"))
+}
+
+/// Construct an RFC 8441 HTTP/2 extended `CONNECT` handshake response (`200 OK` or rejection).
+pub fn build_h2_handshake_response(decision: WebSocketHandshakeDecision) -> Response<Full<Bytes>> {
+    match decision {
+        WebSocketHandshakeDecision::Accept {
+            subprotocol,
+            headers,
+        } => {
+            let mut builder = Response::builder().status(StatusCode::OK);
+            if let Some(proto) = subprotocol
+                && let Ok(val) = HeaderValue::from_str(&proto)
+            {
+                builder = builder.header(header::SEC_WEBSOCKET_PROTOCOL, val);
+            }
+            for (name, value) in headers {
+                if let (Ok(h_name), Ok(h_val)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    builder = builder.header(h_name, h_val);
+                }
+            }
+            builder
+                .body(Full::new(Bytes::new()))
+                .expect("valid HTTP/2 200 WebSocket CONNECT response")
+        }
+        reject @ WebSocketHandshakeDecision::Reject { .. } => {
+            build_handshake_response("", false, reject)
+        }
+    }
 }
 
 /// Construct either a `101 Switching Protocols` response or a pre-upgrade HTTP rejection response.

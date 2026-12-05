@@ -6,18 +6,24 @@ import logging
 import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pytest
 
 from vertebra._vertebra import Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._router import Route, get
-from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIScopeError, Provider
+from vertebra.framework._router import Route, get, post
+from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
-from vertebra.framework.params import FromHeader, ParamConflictError, Parameter
+from vertebra.framework.params import (
+    FromHeader,
+    HeaderParameter,
+    JSONBody,
+    ParamConflictError,
+    QueryParameter,
+)
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.server import _dispatch
@@ -60,6 +66,12 @@ def _header_map(response: Any) -> dict[str, str]:
 def _spec_for(app: Vertebra, path: str) -> HandlerSpec:
     hid = next(hid for hid, info in app.handler_index.items() if info.path == path)
     return compile_handler_spec(app._handlers[hid])
+
+
+def _single_plan(req: _Req, spec: HandlerSpec) -> BatchDispatchPlan:
+    if spec.is_async:
+        return BatchDispatchPlan(async_native=[(0, req, spec)])
+    return BatchDispatchPlan(sync_native=[(0, req, spec)])
 
 
 def _dispatch_async(
@@ -306,7 +318,7 @@ def test_param_validation_error_returns_400_without_logging(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     @get("/items")
-    def items(limit: Annotated[int, Parameter(query="limit", le=10)] = 5) -> dict[str, int]:
+    def items(limit: Annotated[int, QueryParameter("limit", le=10)] = 5) -> dict[str, int]:
         return {"limit": limit}
 
     spec = _spec_for(Vertebra(route_handlers=[items], plugins=plugins), "/items")
@@ -825,3 +837,152 @@ def test_before_send_runs_for_buffered_frontend_responses_on_every_dispatch_path
     assert headers["content-type"] == "text/html; charset=utf-8"
     assert headers["x-hook"] == "1"
     assert expected_body_fragment in bytes(responses[0].body)
+
+
+@pytest.mark.parametrize("mode", ["sync-fast", "sync-scoped", "async"])
+def test_guard_rejects_before_handler_body_or_param_validation(mode: str) -> None:
+    """Unauthorized requests return 403 without parsing malformed handler bodies or returning 400."""
+    events: list[str] = []
+
+    def auth_guard(x_role: FromHeader[str]) -> bool:
+        events.append(f"guard:{x_role}")
+        return x_role == "admin"
+
+    def provide_tx() -> Iterator[str]:
+        events.append("open-tx")
+        try:
+            yield "tx"
+        finally:
+            events.append("close-tx")
+
+    if mode == "sync-fast":
+
+        @post("/items", guards=(auth_guard,))
+        def handler(payload: JSONBody[dict[str, int]]) -> dict[str, Any]:
+            events.append("handler")
+            return payload
+
+        app = Vertebra(route_handlers=[handler])
+    elif mode == "sync-scoped":
+
+        @post("/items", guards=(auth_guard,))
+        def handler(payload: JSONBody[dict[str, int]], tx: Annotated[str, Dependency("tx")]) -> dict[str, Any]:
+            events.append("handler")
+            return {"tx": tx, **payload}
+
+        app = Vertebra(route_handlers=[handler], dependencies={"tx": Provider(provide_tx, scope="request")})
+    else:
+
+        @post("/items", guards=(auth_guard,))
+        async def handler(payload: JSONBody[dict[str, int]]) -> dict[str, Any]:
+            events.append("handler")
+            return payload
+
+        app = Vertebra(route_handlers=[handler])
+
+    spec = _spec_for(app, "/items")
+
+    denied_req = _Req(request_id=1, method="POST", path="/items", headers={"x-role": "guest"})
+    denied_req.body = b"{not-valid-json"
+    denied_responses = _dispatch_async(_single_plan(denied_req, spec))
+    assert denied_responses[0].status == 403
+    assert "handler" not in events
+
+    events.clear()
+    allowed_req = _Req(request_id=2, method="POST", path="/items", headers={"x-role": "admin"})
+    allowed_req.body = b"{not-valid-json"
+    allowed_responses = _dispatch_async(_single_plan(allowed_req, spec))
+    assert allowed_responses[0].status == 400
+    assert events[0] == "guard:admin"
+    assert "handler" not in events
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_di_context_direct_injection_in_guards_and_handlers(is_async: bool) -> None:
+    """Guards and route handlers can inject DIContext directly by type annotation."""
+    seen: list[str] = []
+
+    def ctx_guard(di: DIContext) -> bool:
+        seen.append(f"guard:{di.scope}")
+        return di.scope == "request"
+
+    if is_async:
+
+        @get("/ctx", guards=(ctx_guard,))
+        async def handler(di: DIContext) -> dict[str, str]:
+            seen.append(f"handler:{di.scope}")
+            return {"scope": di.scope}
+    else:
+
+        @get("/ctx", guards=(ctx_guard,))
+        def handler(di: DIContext) -> dict[str, str]:
+            seen.append(f"handler:{di.scope}")
+            return {"scope": di.scope}
+
+    spec = _spec_for(Vertebra(route_handlers=[handler]), "/ctx")
+    responses = _dispatch_async(_single_plan(_Req(request_id=10, path="/ctx"), spec))
+    assert responses[0].status == 200
+    assert decode_json(responses[0].body) == {"scope": "handler"}
+    assert seen == ["guard:request", "handler:handler"]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_guard_rejection_closes_request_upload_resources(is_async: bool) -> None:
+    """Attached request upload resources are closed in finally even when a guard rejects the request."""
+    closed: list[str] = []
+
+    if is_async:
+
+        @post("/upload", guards=(_deny_guard,))
+        async def upload() -> dict[str, bool]:
+            return {"ok": True}
+    else:
+
+        @post("/upload", guards=(_deny_guard,))
+        def upload() -> dict[str, bool]:
+            return {"ok": True}
+
+    req = _Req(request_id=11, method="POST", path="/upload")
+    if is_async:
+
+        async def _aclose() -> None:
+            closed.append("aclose")
+
+        cast("Any", req).aclose_uploads = _aclose
+    else:
+        cast("Any", req).close_uploads = lambda: closed.append("close")
+
+    spec = _spec_for(Vertebra(route_handlers=[upload]), "/upload")
+    responses = _dispatch_async(_single_plan(req, spec))
+    assert responses[0].status == 403
+    assert closed == ["aclose" if is_async else "close"]
+
+
+def test_layer_parameters_reject_untyped_orphan_and_allow_absent_optional() -> None:
+    """Compile rejects untyped orphan layer params, validates required orphans on 0-arg handlers, skips absent optional."""
+
+    @get("/untyped")
+    def untyped() -> dict[str, bool]:
+        return {"ok": True}
+
+    with pytest.raises(ParamConflictError):
+        _spec_for(Vertebra(route_handlers=[untyped], parameters=[HeaderParameter("X-Missing-Type")]), "/untyped")
+
+    @get("/layered")
+    def layered() -> dict[str, bool]:
+        return {"ok": True}
+
+    app = Vertebra(
+        route_handlers=[layered],
+        parameters=[
+            HeaderParameter("X-Required", annotation=str),
+            QueryParameter("optional_flag", annotation=str, required=False),
+        ],
+    )
+    spec = _spec_for(app, "/layered")
+    missing_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, _Req(request_id=1, path="/layered"), spec)]))
+    assert missing_resp[0].status == 400
+
+    ok_req = _Req(request_id=2, path="/layered", headers={"x-required": "yes"})
+    ok_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, ok_req, spec)]))
+    assert ok_resp[0].status == 200

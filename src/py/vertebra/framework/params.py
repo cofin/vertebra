@@ -1,18 +1,19 @@
-"""Unified parameter and body markers with startup one-shot msgspec.Struct validation."""
+"""Unified Litestar v3 parameter, layer parameter, and body markers with startup msgspec.Struct validation."""
 
 from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import inspect
 import re
 import types
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date, datetime, time
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, TypeAliasType, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, NewType, TypeAliasType, TypeVar, Union, get_args, get_origin
 from urllib.parse import parse_qsl
 from uuid import UUID
 
@@ -20,43 +21,53 @@ import msgspec
 
 from vertebra._vertebra import Headers
 from vertebra.framework.di._core import Dependency
-from vertebra.typing import UNSET, VertebraError
+from vertebra.typing import Empty, VertebraError
 from vertebra.utils.serializers import TypeAdapterPlan, ZeroCopyCodecRegistry
 
 __all__ = (
     "Body",
-    "BodyMarker",
-    "FromBody",
+    "BodyKwarg",
+    "CookieParameter",
     "FromCookie",
     "FromHeader",
     "FromPath",
     "FromQuery",
+    "HeaderParameter",
     "JSONBody",
-    "LocationMarker",
+    "KwargDefinition",
+    "LayerParameters",
     "MsgPackBody",
     "MultipartBody",
     "ParamConflictError",
     "ParamDeclaration",
     "ParamKey",
     "ParamValidationError",
-    "Parameter",
+    "ParameterKwarg",
     "ParameterLocation",
-    "ParameterMarker",
+    "PathParameter",
+    "QueryParameter",
+    "RawBody",
+    "RequestBody",
     "RequestParams",
     "SkipValidation",
-    "SkipValidationMarker",
     "URLEncodedBody",
+    "apply_layer_parameters",
+    "coerce_layer_parameters",
     "compile_request_params",
     "extract_param_declaration",
+    "merge_parameter_kwargs",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
 type ParamKey = tuple[ParameterLocation, str]
 
+RawBody = NewType("RawBody", bytes)
+
 _T = TypeVar("_T")
 
 _EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
 _DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
+_PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
 _SCALAR_QUERY_TYPES: Final[frozenset[type[Any]]] = frozenset(
     {
@@ -82,12 +93,20 @@ _CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
     "max_length",
     "pattern",
 )
+_DOC_FIELDS: Final[tuple[str, ...]] = (
+    "title",
+    "description",
+    "examples",
+    "deprecated",
+    "read_only",
+    "const",
+)
 _AT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"- at `\$\.([A-Za-z0-9_]+)(?:\.[^`]*)?`")
 _MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([A-Za-z0-9_]+)`")
 
 
 class ParamConflictError(VertebraError):
-    """Raised at startup when declarations for the same (location, wire_name) are incompatible."""
+    """Raised at startup when declarations for the same (location, wire_name) are invalid or incompatible."""
 
 
 class ParamValidationError(msgspec.ValidationError, VertebraError):
@@ -109,85 +128,210 @@ class ParamValidationError(msgspec.ValidationError, VertebraError):
         super().__init__(message)
 
 
-class LocationMarker(msgspec.Struct, frozen=True, gc=False):
-    """Litestar v3 parameter location marker attached via ``typing.Annotated``."""
+class _Location(msgspec.Struct, frozen=True, gc=False):
+    """Internal parameter location metadata attached via ``typing.Annotated``."""
 
     location: ParameterLocation
+    """Wire location where the parameter is read."""
     media_type: str | None = None
+    """Optional explicit body media type for ``location == 'body'``."""
 
 
-class SkipValidationMarker(msgspec.Struct, frozen=True, gc=False):
-    """Litestar v3 marker indicating runtime validation is skipped while retaining schema type."""
+class _SkipValidation(msgspec.Struct, frozen=True, gc=False):
+    """Internal metadata carried by ``SkipValidation[T]`` to bypass runtime validation."""
 
 
-class ParameterMarker(msgspec.Struct, frozen=True, gc=False):
-    """Litestar v2/v3 Parameter() specification for query, header, path, and cookie constraints."""
+class KwargDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Base descriptor carrying validation constraints and OpenAPI metadata for parameters and bodies."""
 
-    query: str | None = None
-    header: str | None = None
-    cookie: str | None = None
+    default: Any = Empty
+    """Explicit default value, or ``Empty`` when no default is declared."""
     title: str | None = None
+    """Optional OpenAPI schema title."""
     description: str | None = None
+    """Optional OpenAPI schema description."""
+    examples: tuple[Any, ...] | None = None
+    """Optional OpenAPI example payloads."""
+    deprecated: bool | None = None
+    """Whether the parameter or payload is marked deprecated in OpenAPI output."""
+    read_only: bool | None = None
+    """Optional OpenAPI readOnly flag."""
+    const: bool | None = None
+    """Optional OpenAPI const constraint flag."""
     ge: int | float | None = None
+    """Inclusive lower numeric bound."""
     gt: int | float | None = None
+    """Exclusive lower numeric bound."""
     le: int | float | None = None
+    """Inclusive upper numeric bound."""
     lt: int | float | None = None
+    """Exclusive upper numeric bound."""
     multiple_of: int | float | None = None
+    """Numeric divisibility factor."""
     min_length: int | None = None
+    """Minimum length for strings, bytes, or collections."""
     max_length: int | None = None
+    """Maximum length for strings, bytes, or collections."""
     pattern: str | None = None
-    default: Any = UNSET
-    required: bool = True
+    """Regular expression pattern for string validation."""
     include_in_schema: bool = True
+    """Whether this parameter appears in generated OpenAPI and client schemas."""
+
+    def _msgspec_meta(self) -> msgspec.Meta | None:
+        """Return a cached ``msgspec.Meta`` capturing active constraints, or ``None`` when unconstrained."""
+        key = (
+            self.ge,
+            self.gt,
+            self.le,
+            self.lt,
+            self.multiple_of,
+            self.min_length,
+            self.max_length,
+            self.pattern,
+        )
+        return _cached_msgspec_meta(key)
 
 
-class BodyMarker(msgspec.Struct, frozen=True, gc=False):
-    """Litestar v2/v3 Body() specification for request payload encoding and metadata."""
+@functools.lru_cache(maxsize=512)
+def _cached_msgspec_meta(
+    values: tuple[
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | None,
+        int | None,
+        str | None,
+    ],
+) -> msgspec.Meta | None:
+    """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
+    meta_kwargs: dict[str, Any] = {}
+    for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True):
+        if val is not None:
+            meta_kwargs[field] = val
+    if not meta_kwargs:
+        return None
+    return msgspec.Meta(**meta_kwargs)
+
+
+class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+    """Litestar v3 parameter specification for query, header, cookie, and path parameters."""
+
+    name: str | None = None
+    """Explicit wire name on the request; required for sequence-only layer declarations."""
+    param_type: ParameterLocation | None = None
+    """Explicit parameter location (``query``, ``header``, ``cookie``, or ``path``)."""
+    annotation: Any = Empty
+    """Optional Python type annotation used for orphan layer parameters or validation."""
+    required: bool | None = None
+    """Optional explicit required flag overriding signature inference."""
+    documentation_only: bool = False
+    """When True, expose this layer parameter only in schema generation without runtime extraction."""
+
+    def __post_init__(self) -> None:
+        """Validate explicit wire name and parameter location values."""
+        if self.name is not None and (not isinstance(self.name, str) or not self.name):
+            msg = f"Parameter name must be a non-empty string, got {self.name!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is not None and self.param_type not in _PARAM_LOCATIONS:
+            msg = f"Parameter param_type must be one of {sorted(_PARAM_LOCATIONS)!r}, got {self.param_type!r}"
+            raise ParamConflictError(msg)
+
+    @property
+    def canonical_name(self) -> str | None:
+        """Return the normalized wire name, lowercasing ASCII characters for headers."""
+        if self.name is None:
+            return None
+        if self.param_type == "header":
+            return _ascii_lower(self.name)
+        return self.name
+
+    @property
+    def param_key(self) -> ParamKey | None:
+        """Return ``(param_type, canonical_name)`` when both are declared, else ``None``."""
+        if self.param_type is None or self.name is None:
+            return None
+        return (self.param_type, _ascii_lower(self.name) if self.param_type == "header" else self.name)
+
+
+class QueryParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 query parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit query wire name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'query'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "query":
+            msg = f"QueryParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "query")
+        super().__post_init__()
+
+
+class HeaderParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 header parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit HTTP header wire name (matched ASCII case-insensitively)."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'header'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "header":
+            msg = f"HeaderParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "header")
+        super().__post_init__()
+
+
+class CookieParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 cookie parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit HTTP cookie wire name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'cookie'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "cookie":
+            msg = f"CookieParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "cookie")
+        super().__post_init__()
+
+
+class PathParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 path parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit path template parameter name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'path'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "path":
+            msg = f"PathParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "path")
+        super().__post_init__()
+
+
+class BodyKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+    """Litestar v3 request body specification for payload encoding, limits, and metadata."""
 
     media_type: str = "application/json"
-    title: str | None = None
-    description: str | None = None
-    include_in_schema: bool = True
+    """Expected request payload media type."""
+    multipart_form_part_limit: int | None = None
+    """Optional maximum number of multipart form parts accepted during body decoding."""
 
-
-def Parameter(
-    *,
-    query: str | None = None,
-    header: str | None = None,
-    cookie: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    ge: int | float | None = None,
-    gt: int | float | None = None,
-    le: int | float | None = None,
-    lt: int | float | None = None,
-    multiple_of: int | float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | None = None,
-    default: Any = UNSET,
-    required: bool = True,
-    include_in_schema: bool = True,
-) -> ParameterMarker:
-    """Construct a Litestar v2/v3 compatible Parameter constraint marker."""
-    return ParameterMarker(
-        query=query,
-        header=header,
-        cookie=cookie,
-        title=title,
-        description=description,
-        ge=ge,
-        gt=gt,
-        le=le,
-        lt=lt,
-        multiple_of=multiple_of,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        default=default,
-        required=required,
-        include_in_schema=include_in_schema,
-    )
+    def __post_init__(self) -> None:
+        """Validate ``multipart_form_part_limit`` when provided."""
+        if self.multipart_form_part_limit is not None and self.multipart_form_part_limit <= 0:
+            msg = f"multipart_form_part_limit must be positive, got {self.multipart_form_part_limit!r}"
+            raise ParamConflictError(msg)
 
 
 def Body(
@@ -195,27 +339,264 @@ def Body(
     media_type: str = "application/json",
     title: str | None = None,
     description: str | None = None,
+    examples: Sequence[Any] | None = None,
+    deprecated: bool | None = None,
     include_in_schema: bool = True,
-) -> BodyMarker:
-    """Construct a Litestar v2/v3 compatible Body specification marker."""
-    return BodyMarker(
+    multipart_form_part_limit: int | None = None,
+) -> BodyKwarg:
+    """Construct a Litestar v3 compatible ``BodyKwarg`` specification marker."""
+    return BodyKwarg(
         media_type=media_type,
         title=title,
         description=description,
+        examples=tuple(examples) if examples is not None else None,
+        deprecated=deprecated,
         include_in_schema=include_in_schema,
+        multipart_form_part_limit=multipart_form_part_limit,
     )
 
 
-FromPath = Annotated[_T, LocationMarker("path")]
-FromQuery = Annotated[_T, LocationMarker("query")]
-FromHeader = Annotated[_T, LocationMarker("header")]
-FromCookie = Annotated[_T, LocationMarker("cookie")]
-FromBody = Annotated[_T, LocationMarker("body")]
-JSONBody = Annotated[_T, LocationMarker("body", "application/json")]
-MsgPackBody = Annotated[_T, LocationMarker("body", "application/x-msgpack")]
-MultipartBody = Annotated[_T, LocationMarker("body", "multipart/form-data")]
-URLEncodedBody = Annotated[_T, LocationMarker("body", "application/x-www-form-urlencoded")]
-SkipValidation = Annotated[_T, SkipValidationMarker()]
+class LayerParameters:
+    """Immutable sequence-only container of layered ``ParameterKwarg`` definitions with ``.over()`` merging."""
+
+    __slots__ = ("_by_key", "_items")
+
+    def __init__(self, parameters: Sequence[ParameterKwarg] = ()) -> None:
+        """Validate sequence-only parameter items, require explicit names, and reject duplicates."""
+        if isinstance(parameters, (Mapping, str, bytes, bytearray)):
+            msg = "Layer parameters must be provided as a sequence of ParameterKwarg instances, not a mapping or string"
+            raise TypeError(msg)
+        if not isinstance(parameters, Sequence):
+            msg = f"Layer parameters must be a sequence of ParameterKwarg instances, got {type(parameters).__name__}"
+            raise TypeError(msg)
+
+        by_key: dict[ParamKey, ParameterKwarg] = {}
+        items: list[ParameterKwarg] = []
+        for item in parameters:
+            if not isinstance(item, ParameterKwarg):
+                msg = f"Layer parameter entries must be ParameterKwarg instances, got {item!r}"
+                raise TypeError(msg)
+            if item.param_type is None:
+                msg = f"Layer parameter {item!r} must declare an explicit param_type (use QueryParameter, HeaderParameter, CookieParameter, or PathParameter)"
+                raise ParamConflictError(msg)
+            if not item.name:
+                msg = f"Layer {item.param_type} parameter requires an explicit non-empty name"
+                raise ParamConflictError(msg)
+            key = (item.param_type, _ascii_lower(item.name) if item.param_type == "header" else item.name)
+            if key in by_key:
+                msg = f"Duplicate layer {key[0]} parameter {item.name!r}"
+                raise ParamConflictError(msg)
+            by_key[key] = item
+            items.append(item)
+
+        self._items: tuple[ParameterKwarg, ...] = tuple(items)
+        self._by_key: MappingProxyType[ParamKey, ParameterKwarg] = MappingProxyType(by_key)
+
+    @classmethod
+    def _from_validated(
+        cls,
+        items: tuple[ParameterKwarg, ...],
+        by_key: dict[ParamKey, ParameterKwarg],
+    ) -> LayerParameters:
+        """Construct a ``LayerParameters`` from already validated entries."""
+        instance = cls.__new__(cls)
+        instance._items = items
+        instance._by_key = MappingProxyType(by_key)
+        return instance
+
+    def over(self, outer: LayerParameters | Sequence[ParameterKwarg] | None) -> LayerParameters:
+        """Return a new ``LayerParameters`` layering ``self`` (inner) on top of ``outer``."""
+        if outer is None:
+            return self
+        outer_layer = outer if isinstance(outer, LayerParameters) else LayerParameters(outer)
+        if not outer_layer._items:
+            return self
+        if not self._items:
+            return outer_layer
+
+        merged_map: dict[ParamKey, ParameterKwarg] = dict(outer_layer._by_key)
+        for item in self._items:
+            key = item.param_key
+            if key is None:
+                continue
+            existing = merged_map.get(key)
+            if existing is None:
+                merged_map[key] = item
+            else:
+                merged_map[key] = merge_parameter_kwargs(existing, item)
+        return LayerParameters._from_validated(tuple(merged_map.values()), merged_map)
+
+    def get(self, location: ParameterLocation, wire_name: str) -> ParameterKwarg | None:
+        """Look up a layer parameter by ``(location, wire_name)`` using ASCII case-folding for headers."""
+        key = (location, _ascii_lower(wire_name) if location == "header" else wire_name)
+        return self._by_key.get(key)
+
+    def as_tuple(self) -> tuple[ParameterKwarg, ...]:
+        """Return all layer parameters as an ordered tuple."""
+        return self._items
+
+    def __iter__(self) -> Iterator[ParameterKwarg]:
+        """Iterate over contained ``ParameterKwarg`` definitions in declaration order."""
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        """Return the number of declared layer parameters."""
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        """Return True when at least one layer parameter is declared."""
+        return bool(self._items)
+
+    def __contains__(self, key: object) -> bool:
+        """Return True when a ``ParamKey`` exists in this layer."""
+        if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str) and isinstance(key[1], str):
+            norm_key = (key[0], _ascii_lower(key[1]) if key[0] == "header" else key[1])
+            return norm_key in self._by_key
+        return False
+
+    def __eq__(self, other: object) -> bool:
+        """Compare layer parameters by their ordered tuples."""
+        if isinstance(other, LayerParameters):
+            return self._items == other._items
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        """Return a readable representation of contained layer parameters."""
+        return f"LayerParameters({list(self._items)!r})"
+
+
+_EMPTY_LAYER_PARAMETERS: Final[LayerParameters] = LayerParameters()
+
+
+def coerce_layer_parameters(
+    parameters: LayerParameters | Sequence[ParameterKwarg] | None,
+) -> LayerParameters:
+    """Normalize a ``LayerParameters``, sequence of ``ParameterKwarg``, or ``None``."""
+    if parameters is None:
+        return _EMPTY_LAYER_PARAMETERS
+    if isinstance(parameters, LayerParameters):
+        return parameters
+    if not parameters and isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+        return _EMPTY_LAYER_PARAMETERS
+    return LayerParameters(parameters)
+
+
+def merge_parameter_kwargs(base: ParameterKwarg, override: ParameterKwarg) -> ParameterKwarg:
+    """Merge ``override`` (inner/consumer) over ``base`` (outer/layer) for constraint and doc fields."""
+    target_cls = type(override) if type(override) is not ParameterKwarg else type(base)
+    resolved_param_type = override.param_type if override.param_type is not None else base.param_type
+    resolved_name = override.name if override.name is not None else base.name
+    resolved_annotation = override.annotation if override.annotation is not Empty else base.annotation
+    resolved_default = override.default if override.default is not Empty else base.default
+    resolved_required = override.required if override.required is not None else base.required
+    resolved_include = override.include_in_schema if override.include_in_schema is False else base.include_in_schema
+    resolved_doc_only = override.documentation_only if override.documentation_only else base.documentation_only
+
+    kwargs: dict[str, Any] = {
+        "name": resolved_name,
+        "param_type": resolved_param_type,
+        "annotation": resolved_annotation,
+        "default": resolved_default,
+        "required": resolved_required,
+        "include_in_schema": resolved_include,
+        "documentation_only": resolved_doc_only,
+    }
+    for field in (*_CONSTRAINT_FIELDS, *_DOC_FIELDS):
+        override_val = getattr(override, field)
+        kwargs[field] = override_val if override_val is not None else getattr(base, field)
+
+    if target_cls in (QueryParameter, HeaderParameter, CookieParameter, PathParameter):
+        kwargs.pop("param_type", None)
+    return target_cls(**kwargs)
+
+
+def apply_layer_parameters(
+    consumer_declarations: Sequence[ParamDeclaration],
+    layer_parameters: LayerParameters | Sequence[ParameterKwarg] | None,
+) -> tuple[ParamDeclaration, ...]:
+    """Overlay layer parameter definitions onto consumer declarations and append typed orphan parameters."""
+    layer = coerce_layer_parameters(layer_parameters)
+    if not layer:
+        return tuple(consumer_declarations)
+
+    matched_keys: set[ParamKey] = set()
+    result: list[ParamDeclaration] = []
+
+    for decl in consumer_declarations:
+        if decl.location == "body":
+            result.append(decl)
+            continue
+        layer_kw = layer.get(decl.location, decl.wire_name)
+        if layer_kw is None:
+            result.append(decl)
+            continue
+        matched_keys.add(decl.param_key)
+        merged_constraints = (
+            merge_parameter_kwargs(layer_kw, decl.constraints) if decl.constraints is not None else layer_kw
+        )
+        effective_has_default = decl.has_default
+        effective_default = decl.default
+        if not effective_has_default and decl.default_factory is None:
+            if merged_constraints.default is not Empty:
+                effective_has_default = True
+                effective_default = merged_constraints.default
+            elif merged_constraints.required is False:
+                effective_has_default = True
+                effective_default = None
+        result.append(
+            ParamDeclaration(
+                param_name=decl.param_name,
+                location=decl.location,
+                wire_name=decl.wire_name,
+                annotation=decl.annotation,
+                constraints=merged_constraints,
+                media_type=decl.media_type,
+                has_default=effective_has_default,
+                default=effective_default,
+                default_factory=decl.default_factory,
+                skip_validation=decl.skip_validation,
+            )
+        )
+
+    for layer_kw in layer:
+        key = layer_kw.param_key
+        if key is None or key in matched_keys:
+            continue
+        if layer_kw.documentation_only:
+            continue
+        if layer_kw.annotation is Empty:
+            msg = (
+                f"Orphan layer {key[0]} parameter {layer_kw.name!r} has no consumer and requires "
+                "an explicit annotation=... or documentation_only=True"
+            )
+            raise ParamConflictError(msg)
+        has_default = layer_kw.default is not Empty or layer_kw.required is False
+        default_val = layer_kw.default if layer_kw.default is not Empty else None
+        result.append(
+            ParamDeclaration(
+                param_name=layer_kw.name or key[1],
+                location=key[0],
+                wire_name=key[1],
+                annotation=layer_kw.annotation,
+                constraints=layer_kw,
+                has_default=has_default,
+                default=default_val,
+            )
+        )
+
+    return tuple(result)
+
+
+FromPath = Annotated[_T, _Location("path")]
+FromQuery = Annotated[_T, _Location("query")]
+FromHeader = Annotated[_T, _Location("header")]
+FromCookie = Annotated[_T, _Location("cookie")]
+RequestBody = Annotated[_T, _Location("body")]
+JSONBody = Annotated[_T, _Location("body", "application/json")]
+MsgPackBody = Annotated[_T, _Location("body", "application/x-msgpack")]
+MultipartBody = Annotated[_T, _Location("body", "multipart/form-data")]
+URLEncodedBody = Annotated[_T, _Location("body", "application/x-www-form-urlencoded")]
+SkipValidation = Annotated[_T, _SkipValidation()]
 
 
 class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
@@ -227,20 +608,32 @@ class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
     """
 
     param_name: str
+    """Local Python parameter name on the consuming callable."""
     location: ParameterLocation
+    """Wire location where the parameter is read."""
     wire_name: str
+    """Normalized wire parameter name (ASCII lowercase for headers, ``'body'`` for bodies)."""
     annotation: Any
-    constraints: ParameterMarker | None = None
+    """Target Python type annotation used for decoding and validation."""
+    constraints: ParameterKwarg | None = None
+    """Optional merged ``ParameterKwarg`` constraint and metadata descriptor."""
     media_type: str | None = None
+    """Optional explicit body media type."""
     has_default: bool = False
+    """True when the parameter provides a static default, factory, or ``required=False`` fallback."""
     default: Any = None
+    """Static default value when ``has_default`` is True and ``default_factory`` is None."""
     default_factory: Callable[[], Any] | None = None
+    """Zero-argument factory producing fresh mutable defaults per request."""
     skip_validation: bool = False
+    """True when runtime validation is bypassed via ``SkipValidation``."""
+    multipart_form_part_limit: int | None = None
+    """Optional maximum number of multipart parts forwarded from ``BodyKwarg``."""
 
     def __post_init__(self) -> None:
         """Normalize wire_name casing for headers and canonical body key."""
         if self.location == "header":
-            normalized = self.wire_name.lower()
+            normalized = _ascii_lower(self.wire_name)
             if normalized != self.wire_name:
                 msgspec.structs.force_setattr(self, "wire_name", normalized)
         elif self.location == "body" and self.wire_name != "body":
@@ -463,11 +856,11 @@ class RequestParams:
         """Decode and validate the request body using the precompiled ZeroCopyCodecRegistry plan."""
         decl = self.body_declaration
         plan = self._body_plan
-        if decl is None or plan is None:
+        if decl is None:
             return None
 
         target_type = decl.annotation
-        if target_type in _RAW_BUFFER_TYPES:
+        if target_type is RawBody or target_type in _RAW_BUFFER_TYPES:
             raw_bytes = _extract_raw_body_bytes(request)
             if target_type is memoryview:
                 bv = getattr(request, "body_view", None)
@@ -475,6 +868,9 @@ class RequestParams:
             if target_type is bytearray:
                 return bytearray(raw_bytes)
             return raw_bytes
+
+        if plan is None:
+            return None
 
         req_ct = _lookup_header(getattr(request, "headers", None), "content-type")
         effective_media = decl.media_type or req_ct or _DEFAULT_BODY_MEDIA_TYPE
@@ -509,17 +905,19 @@ def compile_request_params(
 ) -> RequestParams:
     """Merge declarations across handlers, providers, and layers into one startup validation plan."""
     all_decls = tuple(declarations)
-    canonical_by_key: dict[ParamKey, ParamDeclaration] = {}
+    if len(all_decls) <= 1:
+        canonical_decls = all_decls
+    else:
+        canonical_by_key: dict[ParamKey, ParamDeclaration] = {}
+        for decl in all_decls:
+            key = decl.param_key
+            existing = canonical_by_key.get(key)
+            if existing is None:
+                canonical_by_key[key] = decl
+                continue
+            canonical_by_key[key] = _merge_compatible_declarations(existing, decl)
+        canonical_decls = tuple(canonical_by_key.values())
 
-    for decl in all_decls:
-        key = decl.param_key
-        existing = canonical_by_key.get(key)
-        if existing is None:
-            canonical_by_key[key] = decl
-            continue
-        canonical_by_key[key] = _merge_compatible_declarations(existing, decl)
-
-    canonical_decls = tuple(canonical_by_key.values())
     field_names_by_key: dict[ParamKey, str] = {}
     struct_fields: list[tuple[Any, ...]] = []
     body_declaration: ParamDeclaration | None = None
@@ -528,10 +926,11 @@ def compile_request_params(
     for idx, decl in enumerate(canonical_decls):
         if decl.location == "body":
             body_declaration = decl
-            target_type = (
-                Any if (decl.skip_validation and decl.annotation not in _RAW_BUFFER_TYPES) else decl.annotation
-            )
-            body_plan = ZeroCopyCodecRegistry.compile(target_type)
+            if decl.annotation is RawBody or decl.annotation in _RAW_BUFFER_TYPES:
+                body_plan = ZeroCopyCodecRegistry.compile(bytes)
+            else:
+                target_type = Any if decl.skip_validation else decl.annotation
+                body_plan = ZeroCopyCodecRegistry.compile(target_type)
             continue
 
         if decl.skip_validation:
@@ -542,6 +941,8 @@ def compile_request_params(
         field_type = _build_constrained_field_type(decl.annotation, decl.constraints)
 
         if decl.has_default:
+            if decl.default is None and decl.default_factory is None and not _allows_none(decl.annotation):
+                field_type = field_type | None
             struct_fields.append(_make_struct_field(field_name, field_type, decl.default, decl.default_factory))
         elif _allows_none(decl.annotation):
             struct_fields.append((field_name, field_type, None))
@@ -580,18 +981,18 @@ def extract_param_declaration(
     """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""
     base_type, metadata = _unwrap_annotated(raw_annotation)
 
-    loc_marker: LocationMarker | None = None
-    param_marker: ParameterMarker | None = None
-    body_marker: BodyMarker | None = None
+    loc_marker: _Location | None = None
+    param_marker: ParameterKwarg | None = None
+    body_marker: BodyKwarg | None = None
     skip_validation = False
 
     for item in metadata:
         if isinstance(item, Dependency):
             return None
-        if isinstance(item, SkipValidationMarker):
+        if isinstance(item, _SkipValidation):
             skip_validation = True
             continue
-        if isinstance(item, LocationMarker):
+        if isinstance(item, _Location):
             if loc_marker is not None:
                 if loc_marker.location != item.location:
                     msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {item.location!r}"
@@ -603,30 +1004,41 @@ def extract_param_declaration(
                 ):
                     msg = f"Parameter {name!r} declares conflicting media types {loc_marker.media_type!r} and {item.media_type!r}"
                     raise ParamConflictError(msg)
-                loc_marker = LocationMarker(loc_marker.location, loc_marker.media_type or item.media_type)
+                loc_marker = _Location(loc_marker.location, loc_marker.media_type or item.media_type)
             else:
                 loc_marker = item
             continue
-        if isinstance(item, ParameterMarker):
+        if isinstance(item, ParameterKwarg):
             if param_marker is not None:
+                if (
+                    param_marker.param_type is not None
+                    and item.param_type is not None
+                    and param_marker.param_type != item.param_type
+                ):
+                    msg = (
+                        f"Parameter {name!r} declares conflicting locations "
+                        f"{param_marker.param_type!r} and {item.param_type!r}"
+                    )
+                    raise ParamConflictError(msg)
                 if _constraint_signature(param_marker) != _constraint_signature(item):
-                    msg = f"Parameter {name!r} declares conflicting Parameter() constraint markers"
+                    msg = f"Parameter {name!r} declares conflicting ParameterKwarg constraint markers"
                     raise ParamConflictError(msg)
             else:
                 param_marker = item
             continue
-        if isinstance(item, BodyMarker):
+        if isinstance(item, BodyKwarg):
             if body_marker is not None and body_marker.media_type != item.media_type:
                 msg = f"Parameter {name!r} declares conflicting Body() media types {body_marker.media_type!r} and {item.media_type!r}"
                 raise ParamConflictError(msg)
             body_marker = item
             continue
 
-    has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None
+    is_raw_body = base_type is RawBody
+    has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
     if require_explicit_marker and not has_explicit_marker:
         return None
 
-    param_marker_loc = _extract_param_marker_location(name, param_marker)
+    param_marker_loc = param_marker.param_type if param_marker is not None else None
     if loc_marker is not None and body_marker is not None and loc_marker.location != "body":
         msg = f"Parameter {name!r} cannot combine location {loc_marker.location!r} with Body()"
         raise ParamConflictError(msg)
@@ -634,20 +1046,23 @@ def extract_param_declaration(
         msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {param_marker_loc!r}"
         raise ParamConflictError(msg)
     if body_marker is not None and param_marker is not None:
-        msg = f"Parameter {name!r} cannot combine Body() and Parameter() markers"
+        msg = f"Parameter {name!r} cannot combine Body() and ParameterKwarg markers"
+        raise ParamConflictError(msg)
+    if is_raw_body and (param_marker is not None or (loc_marker is not None and loc_marker.location != "body")):
+        msg = f"RawBody parameter {name!r} cannot declare a non-body parameter location"
         raise ParamConflictError(msg)
 
     effective_has_default = has_default
     effective_default = default
     if param_marker is not None:
-        if param_marker.default is not UNSET:
+        if param_marker.default is not Empty:
             if default_factory is not None:
-                msg = f"Parameter {name!r} cannot combine a default factory with Parameter default {param_marker.default!r}"
+                msg = f"Parameter {name!r} cannot combine a default factory with ParameterKwarg default {param_marker.default!r}"
                 raise ParamConflictError(msg)
             if effective_has_default and (
                 effective_default != param_marker.default or type(effective_default) is not type(param_marker.default)
             ):
-                msg = f"Parameter {name!r} has conflicting signature default {effective_default!r} and Parameter default {param_marker.default!r}"
+                msg = f"Parameter {name!r} has conflicting signature default {effective_default!r} and ParameterKwarg default {param_marker.default!r}"
                 raise ParamConflictError(msg)
             effective_has_default = True
             effective_default = param_marker.default
@@ -655,7 +1070,7 @@ def extract_param_declaration(
             effective_has_default = True
             effective_default = None
 
-    if body_marker is not None or (loc_marker is not None and loc_marker.location == "body"):
+    if is_raw_body or body_marker is not None or (loc_marker is not None and loc_marker.location == "body"):
         loc_mt = loc_marker.media_type if loc_marker is not None else None
         body_mt = body_marker.media_type if body_marker is not None else None
         if loc_mt is not None and body_mt is not None and loc_mt != body_mt:
@@ -672,14 +1087,15 @@ def extract_param_declaration(
             default=effective_default,
             default_factory=default_factory,
             skip_validation=skip_validation,
+            multipart_form_part_limit=body_marker.multipart_form_part_limit if body_marker is not None else None,
         )
 
     if (loc_marker is not None and loc_marker.location == "header") or param_marker_loc == "header":
-        header_name = (
-            param_marker.header
-            if (param_marker is not None and param_marker.header is not None)
+        header_name = _ascii_lower(
+            param_marker.name
+            if (param_marker is not None and param_marker.name is not None)
             else name.replace("_", "-")
-        ).lower()
+        )
         return ParamDeclaration(
             param_name=name,
             location="header",
@@ -693,7 +1109,7 @@ def extract_param_declaration(
         )
 
     if (loc_marker is not None and loc_marker.location == "cookie") or param_marker_loc == "cookie":
-        cookie_name = param_marker.cookie if (param_marker is not None and param_marker.cookie is not None) else name
+        cookie_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
         return ParamDeclaration(
             param_name=name,
             location="cookie",
@@ -707,7 +1123,7 @@ def extract_param_declaration(
         )
 
     if (loc_marker is not None and loc_marker.location == "query") or param_marker_loc == "query":
-        query_name = param_marker.query if (param_marker is not None and param_marker.query is not None) else name
+        query_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
         return ParamDeclaration(
             param_name=name,
             location="query",
@@ -720,11 +1136,16 @@ def extract_param_declaration(
             skip_validation=skip_validation,
         )
 
-    if (loc_marker is not None and loc_marker.location == "path") or name in path_param_names:
+    if (
+        (loc_marker is not None and loc_marker.location == "path")
+        or param_marker_loc == "path"
+        or name in path_param_names
+    ):
+        path_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
         return ParamDeclaration(
             param_name=name,
             location="path",
-            wire_name=name,
+            wire_name=path_name,
             annotation=base_type,
             constraints=param_marker,
             has_default=effective_has_default,
@@ -737,7 +1158,7 @@ def extract_param_declaration(
         return ParamDeclaration(
             param_name=name,
             location="query",
-            wire_name=name,
+            wire_name=param_marker.name if param_marker.name is not None else name,
             annotation=base_type,
             constraints=param_marker,
             has_default=effective_has_default,
@@ -774,6 +1195,13 @@ def extract_param_declaration(
         )
 
     return None
+
+
+def _ascii_lower(value: str) -> str:
+    """Lowercase ASCII uppercase letters in ``value`` without locale-dependent case folding."""
+    if value.isascii():
+        return value.lower()
+    return value.encode("utf-8").lower().decode("utf-8")
 
 
 def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
@@ -829,25 +1257,8 @@ def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
     return origin[new_args]
 
 
-def _extract_param_marker_location(name: str, marker: ParameterMarker | None) -> ParameterLocation | None:
-    """Return the explicit location declared on a ParameterMarker, rejecting multi-location markers."""
-    if marker is None:
-        return None
-    locations: list[ParameterLocation] = []
-    if marker.query is not None:
-        locations.append("query")
-    if marker.header is not None:
-        locations.append("header")
-    if marker.cookie is not None:
-        locations.append("cookie")
-    if len(locations) > 1:
-        msg = f"Parameter {name!r} specifies multiple locations in Parameter(): {', '.join(locations)}"
-        raise ParamConflictError(msg)
-    return locations[0] if locations else None
-
-
-def _constraint_signature(marker: ParameterMarker | None) -> tuple[Any, ...]:
-    """Extract the normalized tuple of validation constraint values from a ParameterMarker."""
+def _constraint_signature(marker: ParameterKwarg | None) -> tuple[Any, ...]:
+    """Extract the normalized tuple of validation constraint values from a ``ParameterKwarg``."""
     if marker is None:
         return (None,) * len(_CONSTRAINT_FIELDS)
     return tuple(getattr(marker, field) for field in _CONSTRAINT_FIELDS)
@@ -901,19 +1312,14 @@ def _merge_compatible_declarations(
     return existing
 
 
-def _build_constrained_field_type(annotation: Any, marker: ParameterMarker | None) -> Any:
-    """Attach msgspec.Meta validation constraints onto annotation when present."""
+def _build_constrained_field_type(annotation: Any, marker: ParameterKwarg | None) -> Any:
+    """Attach cached ``msgspec.Meta`` validation constraints onto annotation when present."""
     if marker is None:
         return annotation
-    meta_kwargs: dict[str, Any] = {}
-    for field in _CONSTRAINT_FIELDS:
-        val = getattr(marker, field)
-        if val is not None:
-            meta_kwargs[field] = val
-    if not meta_kwargs:
+    meta = marker._msgspec_meta()
+    if meta is None:
         return annotation
 
-    meta = msgspec.Meta(**meta_kwargs)
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         args = get_args(annotation)
@@ -1099,7 +1505,7 @@ def _lookup_header(headers: Any, lower_key: str) -> str | None:
         if lower_key in headers:
             return str(headers[lower_key])
         for k, v in headers.items():
-            if str(k).lower() == lower_key:
+            if _ascii_lower(str(k)) == lower_key:
                 return str(v)
         return None
     getter = getattr(headers, "get", None)
@@ -1112,7 +1518,7 @@ def _lookup_header(headers: Any, lower_key: str) -> str | None:
             if isinstance(item, tuple | list) and len(item) == 2:
                 k, v = item
                 k_str = k.decode("latin1") if isinstance(k, bytes) else str(k)
-                if k_str.lower() == lower_key:
+                if _ascii_lower(k_str) == lower_key:
                     return v.decode("latin1") if isinstance(v, bytes) else str(v)
     return None
 
@@ -1122,7 +1528,7 @@ def _build_header_map(headers: Any) -> dict[str, str]:
     if headers is None:
         return {}
     if isinstance(headers, Mapping):
-        return {str(k).lower(): str(v) for k, v in headers.items()}
+        return {_ascii_lower(str(k)): str(v) for k, v in headers.items()}
     if isinstance(headers, Headers):
         return headers.as_dict()
     if isinstance(headers, Sequence):
@@ -1132,7 +1538,7 @@ def _build_header_map(headers: Any) -> dict[str, str]:
                 k, v = item
                 k_str = k.decode("latin1") if isinstance(k, bytes) else str(k)
                 v_str = v.decode("latin1") if isinstance(v, bytes) else str(v)
-                out[k_str.lower()] = v_str
+                out[_ascii_lower(k_str)] = v_str
         return out
     return {}
 

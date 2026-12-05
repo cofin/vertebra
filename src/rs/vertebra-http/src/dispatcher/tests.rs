@@ -50,6 +50,7 @@ async fn direct_mode_sends_batch() {
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: reply_tx,
         }],
     };
@@ -77,6 +78,7 @@ async fn direct_mode_fnf_has_no_reply() {
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: reply_tx,
         }],
     };
@@ -116,6 +118,7 @@ async fn shm_dispatcher_round_robin() {
                 headers_mp: bytes::Bytes::new(),
                 body: bytes::Bytes::new(),
                 path_params: bytes::Bytes::new(),
+                peer_addr: None,
                 reply: reply_tx,
             }],
         };
@@ -158,6 +161,7 @@ async fn shm_dispatcher_complete_through_correlation() {
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: reply_tx,
         }],
     };
@@ -212,6 +216,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::from_static(b"payload"),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         });
         rxs.push(rx);
@@ -268,6 +273,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         }],
     });
@@ -324,6 +330,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
                 headers_mp: bytes::Bytes::new(),
                 body: bytes::Bytes::new(),
                 path_params: bytes::Bytes::new(),
+                peer_addr: None,
                 reply: tx,
             },
             rx,
@@ -404,6 +411,7 @@ fn make_pending_request(
             headers_mp: bytes::Bytes::new(),
             body,
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         },
         rx,

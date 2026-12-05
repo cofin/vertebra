@@ -24,12 +24,6 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
 try:
-    from advanced_alchemy.extensions.litestar import (
-        EngineConfig,
-        SQLAlchemyAsyncConfig,
-        SQLAlchemyPlugin,
-        SQLAlchemySyncConfig,
-    )
     from advanced_alchemy.types.file_object import storages
     from advanced_alchemy.utils.dataclass import Empty
 except ImportError as exc:
@@ -59,6 +53,11 @@ if TYPE_CHECKING:
     )
     from advanced_alchemy.extensions.flask import (
         SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig,
+    )
+    from advanced_alchemy.extensions.litestar import (
+        SQLAlchemyAsyncConfig,
+        SQLAlchemyPlugin,
+        SQLAlchemySyncConfig,
     )
     from advanced_alchemy.extensions.starlette import (
         AdvancedAlchemy as StarletteAdvancedAlchemy,
@@ -91,6 +90,7 @@ if TYPE_CHECKING:
         SQLAlchemyAsyncConfig: type[AsyncAlchemyConfig]
         SQLAlchemySyncConfig: type[SyncAlchemyConfig]
         AdvancedAlchemy: Callable[..., object]
+        SQLAlchemyPlugin: Callable[..., object]
 
 
 type FrameworkHost = Literal["litestar", "fastapi", "starlette", "flask"]
@@ -149,7 +149,7 @@ def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> s
     return connection_string
 
 
-def _import_framework_extension(framework: Literal["fastapi", "starlette", "flask"]) -> _FrameworkExtensionModule:
+def _import_framework_extension(framework: FrameworkHost) -> _FrameworkExtensionModule:
     """Import the Advanced Alchemy extension module for an optional web framework host."""
     if import_optional(framework) is None:
         raise MissingDependencyError(framework, install_package=framework, extra=framework)
@@ -168,11 +168,6 @@ def _resolve_framework_types(
     if framework not in _SUPPORTED_FRAMEWORKS:
         msg = f"Unsupported framework host: {framework!r}. Expected one of {_SUPPORTED_FRAMEWORKS}"
         raise ValueError(msg)
-    if framework == "litestar":
-        cfg_cls: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
-            SQLAlchemyAsyncConfig if is_async else SQLAlchemySyncConfig
-        )
-        return cfg_cls, EngineConfig
     mod = _import_framework_extension(framework)
     resolved_cfg: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
         mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig
@@ -524,11 +519,12 @@ def create_alchemy_plugin(
     if not configs:
         msg = "create_alchemy_plugin requires at least one configuration instance"
         raise ValueError(msg)
+    mod = _import_framework_extension("litestar")
     _register_storage_if_provided(storage_backend, storage_key)
     cfg_arg: SQLAlchemyAsyncConfig | SQLAlchemySyncConfig | list[SQLAlchemyAsyncConfig | SQLAlchemySyncConfig] = (
         configs[0] if len(configs) == 1 else list(configs)
     )
-    return cast("Callable[..., SQLAlchemyPlugin]", SQLAlchemyPlugin)(config=cfg_arg, **kwargs)
+    return cast("SQLAlchemyPlugin", mod.SQLAlchemyPlugin(config=cfg_arg, **kwargs))
 
 
 def create_fastapi_alchemy(
@@ -584,7 +580,7 @@ def _prepare_engine_config(
     probe_url: str,
     broker: BrokerTransportInput | None,
     kwargs: dict[str, object],
-    engine_config_cls: type[BaseEngineConfig] = EngineConfig,
+    engine_config_cls: type[BaseEngineConfig] = BaseEngineConfig,
     *,
     is_async: bool = False,
     has_engine_instance: bool = False,

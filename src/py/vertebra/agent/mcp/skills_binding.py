@@ -137,6 +137,8 @@ class SkillsBinding:
 
     async def can_read_resource(self, uri: str, context: AgentContext) -> bool:
         """Check the same file boundary for subscriptions and delivery."""
+        if not isinstance(uri, str):
+            return False
         try:
             path = _requested_path({"uri": uri})
         except JSONRPCException:
@@ -145,7 +147,7 @@ class SkillsBinding:
 
     async def can_read_slug_resource(self, uri: str, context: AgentContext) -> bool:
         """Authorize a slug-addressed resource without changing its wire shape."""
-        if not uri.startswith(SKILL_URI_PREFIX):
+        if not isinstance(uri, str) or not uri.startswith(SKILL_URI_PREFIX):
             return False
         relative = _segments(uri.removeprefix(SKILL_URI_PREFIX).strip("/"))
         if relative is None or (skill := self.catalog.get_skill(relative[0])) is None:

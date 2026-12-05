@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import date, datetime, time, timedelta
@@ -37,7 +38,29 @@ _ISO_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$"
 )
 _SEGMENT_PARAM_RE = re.compile(r"^\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_]+))?\}$")
+_INLINE_PARAM_RE = re.compile(r"\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_]+))?\}")
 _GENERIC_PARAM_TYPES: frozenset[str] = frozenset({"str", "string", "slug"})
+_NONNEG_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+
+
+def _parse_int_param(raw: str) -> int:
+    """Parse a strict non-negative ASCII digit integer path parameter."""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        msg = f"invalid integer path parameter: {raw!r}"
+        raise ValueError(msg)
+    return int(raw)
+
+
+def _parse_float_param(raw: str) -> float:
+    """Parse a strict finite non-negative float path parameter without underscores."""
+    if not raw or "_" in raw or not _NONNEG_FLOAT_RE.match(raw):
+        msg = f"invalid float path parameter: {raw!r}"
+        raise ValueError(msg)
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        msg = f"invalid float path parameter: {raw!r}"
+        raise ValueError(msg)
+    return val
 
 
 def parse_timedelta(raw: str) -> timedelta:
@@ -60,8 +83,8 @@ def parse_path_param(raw: str) -> str:
 PARAM_CONVERTERS: dict[str, Callable[[str], Any]] = {
     "str": str,
     "string": str,
-    "int": int,
-    "float": float,
+    "int": _parse_int_param,
+    "float": _parse_float_param,
     "uuid": UUID,
     "decimal": Decimal,
     "date": date.fromisoformat,
@@ -134,10 +157,12 @@ def _extract_param_types_from_path(path: str) -> dict[str, str]:
         matched = _SEGMENT_PARAM_RE.match(segment)
         if matched is not None:
             is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3)
-            if is_catchall:
-                param_types[param_name] = "path"
-            else:
-                param_types[param_name] = param_type or "str"
+            param_types[param_name] = "path" if is_catchall else (param_type or "str")
+            continue
+        if "{" in segment:
+            for inline in _INLINE_PARAM_RE.finditer(segment):
+                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3)
+                param_types[param_name] = "path" if is_catchall else (param_type or "str")
     return param_types
 
 
@@ -145,14 +170,30 @@ def _compile_match_regex(path_template: str) -> re.Pattern[str]:
     parts: list[str] = []
     for segment in path_template.split("/"):
         matched = _SEGMENT_PARAM_RE.match(segment)
-        if matched is None:
-            parts.append(re.escape(segment))
+        if matched is not None:
+            is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3) or "str"
+            if is_catchall or param_type == "path":
+                parts.append(f"(?P<{param_name}>.+)")
+            else:
+                parts.append(f"(?P<{param_name}>[^/]+)")
             continue
-        is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3) or "str"
-        if is_catchall or param_type == "path":
-            parts.append(f"(?P<{param_name}>.+)")
-        else:
-            parts.append(f"(?P<{param_name}>[^/]+)")
+        if "{" in segment:
+            seg_parts: list[str] = []
+            cursor = 0
+            for inline in _INLINE_PARAM_RE.finditer(segment):
+                if inline.start() > cursor:
+                    seg_parts.append(re.escape(segment[cursor : inline.start()]))
+                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3) or "str"
+                if is_catchall or param_type == "path":
+                    seg_parts.append(f"(?P<{param_name}>.+)")
+                else:
+                    seg_parts.append(f"(?P<{param_name}>[^/]+?)")
+                cursor = inline.end()
+            if cursor < len(segment):
+                seg_parts.append(re.escape(segment[cursor:]))
+            parts.append("".join(seg_parts))
+            continue
+        parts.append(re.escape(segment))
     pattern = "/".join(parts) or "/"
     return re.compile(f"^{pattern}$")
 
@@ -274,7 +315,10 @@ class RouterTable:
             if matched is not None:
                 raw_groups = matched.groupdict()
                 param_types = getattr(entry, "param_types", {})
-                params = convert_path_params(raw_groups, param_types) if raw_groups else {}
+                try:
+                    params = convert_path_params(raw_groups, param_types) if raw_groups else {}
+                except (ValueError, TypeError):
+                    continue
                 return entry, params
         return None
 
@@ -415,7 +459,7 @@ def _insert_trie_route(
             if idx != len(segments) - 1:
                 return False
             param_name = segment[2:-1]
-            if not param_name:
+            if not param_name or "{" in param_name or "}" in param_name:
                 return False
             if node.wildcard_child is not None and node.wildcard_child[0] == param_name:
                 child = node.wildcard_child[1]
@@ -427,6 +471,8 @@ def _insert_trie_route(
 
         if segment.startswith("{") and segment.endswith("}"):
             inner = segment[1:-1]
+            if "{" in inner or "}" in inner:
+                return False
             param_name, _, explicit_type = inner.partition(":")
             if not param_name:
                 return False

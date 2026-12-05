@@ -260,6 +260,7 @@ async fn start() -> Harness {
         bind: addr,
         drain_timeout: Duration::from_millis(200),
         realtime_mounts: mounts.clone(),
+        enable_public_realtime: true,
         ..ServerConfig::default()
     });
     let grants = Arc::new(GrantStore::Local(LocalGrantTable::new(

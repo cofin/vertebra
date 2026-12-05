@@ -312,8 +312,8 @@ async def test_passkey_plugin_wires_service_config_di_and_leaves_caller_store_op
     assert app.state["passkeys"] is plugin.service
     assert plugin.service.config is config
     assert plugin.service.store is store
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("passkeys") is plugin.service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("passkeys") is plugin.service
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/passkeys/rp")])
     assert spec.invoker(Request.from_parts("GET", "/passkeys/rp", b"")) == {"rp_id": RP_ID, "rp_name": "Inventory"}
 

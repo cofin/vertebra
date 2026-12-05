@@ -133,7 +133,6 @@ _OPERATIONS = {
         "on_get_extended_agent_card", "GetExtendedAgentCardRequest", wire.ExtendedCardParams, inline=True
     ),
 }
-_FIELD_NAMES = {"id": "id", "taskId": "task_id"}
 _REST_ROOTS = frozenset(("message:send", "message:stream", "tasks", "extendedAgentCard"))
 _REST_SINGLE = {
     ("POST", "message:send"): "SendMessage",
@@ -439,13 +438,22 @@ class A2AHttpHandler:
             assert scope is not None
             return await self.request_context(scope, headers, identity_source)
 
+        def _extract_headers(request: Request) -> dict[str, str]:
+            headers = request.headers_dict()
+            get_all = getattr(request.headers, "get_all", None)
+            if callable(get_all):
+                versions: Any = get_all("a2a-version")
+                if len(versions) > 1:
+                    headers["a2a-version"] = ", ".join(str(v) for v in versions)
+            return headers
+
         async def endpoint(request: Request) -> HttpResponse:
             method = request.method
             raw_path, _, raw_query = request.path.partition("?")
             path = _route_path(raw_path)
             rest = self._resolve_rest(method, path)
             discovery = method == "OPTIONS" or (method == "GET" and path == self._card_path)
-            headers = request.headers_dict()
+            headers = _extract_headers(request)
             context = await resolve(request, headers, path, discovery, rest)
             response = self._route(
                 method, path, headers, request.body or b"", context, request.query or raw_query, rest
@@ -462,7 +470,7 @@ class A2AHttpHandler:
                 rest = resolve_rest(request.path_params)
                 if rest is None:
                     return _NOT_FOUND
-                headers = request.headers_dict()
+                headers = _extract_headers(request)
                 name, fields, tenant = rest
                 context = current_agent_context() if name in inline_rest else None
                 if context is None:
@@ -970,7 +978,7 @@ class A2AHttpHandler:
             case "DeleteTaskPushNotificationConfig":
                 return handler.delete_push_config(call, params.task_id, params.id, field_tenant=params.tenant)
             case _:
-                return handler.extended_card(call)
+                return handler.extended_card(call, field_tenant=params.tenant)
 
     def _encode_result(self, name: str, result: Any, tenant: str) -> bytes:
         """Encode an operation result as ProtoJSON, through protobuf when a value is outside the direct form."""

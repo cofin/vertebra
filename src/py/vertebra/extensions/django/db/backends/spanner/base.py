@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.adapters.spanner import SpannerConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
-from vertebra.extensions.django.db.backends import DatabaseWrapperMixin
+from vertebra.extensions.django.db.backends import (
+    DatabaseWrapperMixin,
+    _NamedFormatCursorWrapper,
+    translate_format_placeholders,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -34,7 +39,30 @@ else:
         "django.db.backends.base.schema", package="django"
     ).BaseDatabaseSchemaEditor
 
-__all__ = ("DatabaseWrapper",)
+__all__ = ("DatabaseWrapper", "SpannerCursorWrapper")
+
+
+@functools.lru_cache(maxsize=2048)
+def _format_to_spanner(sql: str) -> tuple[str, int]:
+    """Translate unquoted ``%s`` placeholders to Spanner ``@p0``, ``@p1``, ... and unescape ``%%``."""
+    return translate_format_placeholders(
+        sql,
+        placeholder="@p",
+        indexed=True,
+        allow_hash_comment=True,
+        string_quotes=("'", '"'),
+        identifier_quotes=("`",),
+        backslash_escape=True,
+    )
+
+
+class SpannerCursorWrapper(_NamedFormatCursorWrapper):
+    """Cursor wrapper translating Django ``%s`` placeholders to Spanner ``@p0`` named binds."""
+
+    _param_prefix = "p"
+
+    def _translate_sql(self, query: str) -> tuple[str, int]:
+        return _format_to_spanner(query)
 
 
 class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
@@ -58,14 +86,15 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         DatabaseWrapperMixin.__init__(self, settings_dict, alias=alias)
 
     def get_connection_params(self) -> dict[str, Any]:
-        """Build SpannerConfig locally from Django DATABASES settings."""
+        """Build ``SpannerConfig`` from Django ``DATABASES`` settings, preserving the shared broker."""
         options = dict(self.settings_dict.get("OPTIONS") or {})
         dsn = str(options.get("dsn") or "")
         name = str(self.settings_dict.get("NAME") or "")
+        broker = self._broker if self._share_pool else None
         if dsn:
-            cfg = SpannerConfig.from_dsn(dsn)
+            cfg = SpannerConfig.from_dsn(dsn, broker=broker)
         elif name.startswith("projects/"):
-            cfg = SpannerConfig.from_dsn(f"spanner://{name}")
+            cfg = SpannerConfig.from_dsn(f"spanner://{name}", broker=broker)
         else:
             project_id = str(options.get("project_id") or self.settings_dict.get("PROJECT") or "test-project")
             instance_id = str(options.get("instance_id") or self.settings_dict.get("INSTANCE") or "test-instance")
@@ -87,7 +116,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
                 dialect="spangres" if dialect_raw in {"spangres", "postgresql", "pg"} else "googlesql",
                 database_role=str(database_role) if database_role is not None else None,
                 endpoint=endpoint,
-                broker=self._broker if self._share_pool else None,
+                broker=broker,
             )
         return {"config": cfg}
 
@@ -99,9 +128,9 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         return conn
 
     def create_cursor(self, name: str | None = None) -> Any:
-        """Create and return a DBAPI cursor from the active connection."""
+        """Create and return a DBAPI cursor translating ``%s`` placeholders to ``@p0`` binds."""
         _ = name
-        return self.connection.cursor()
+        return SpannerCursorWrapper(self.connection.cursor())
 
     def _set_autocommit(self, autocommit: bool) -> None:
         """Set autocommit on the underlying connection."""

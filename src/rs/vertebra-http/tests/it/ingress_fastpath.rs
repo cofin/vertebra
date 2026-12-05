@@ -312,6 +312,7 @@ async fn dispatch_requests_preserves_double_buffer_allocation() {
             headers_mp: Bytes::new(),
             body: Bytes::new(),
             path_params: bytes::Bytes::new(),
+            peer_addr: None,
             reply: tx,
         });
     }
