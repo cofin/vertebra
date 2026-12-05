@@ -16,6 +16,8 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 ### Changed
 
 - Rust TLS configuration uses the `rustls` `aws-lc-rs` crypto provider across `vertebra-db`, `vertebra-http`, `vertebra-resp`, `quinn`, `tonic`, and `mysql_async` following the deprecation of `rustls::crypto::ring::default_provider()` in `rustls` 0.23.48.
+- `generate_ephemeral_keypair_pem()` in `vertebra-db` generates ECDSA P-384 (`PKCS_ECDSA_P384_SHA384`) keys instead of P-256 ([#224](https://github.com/cofin/vertebra/issues/224)).
+- `JWKSConfig.algorithms` includes `ES384`, `ES512`, `RS384`, `RS512`, `PS384`, and `PS512` ahead of `RS256`, `ES256`, and `EdDSA` by default ([#224](https://github.com/cofin/vertebra/issues/224)).
 - `OracleConnectionParams` and `OraclePoolParams` declare only keys that `OracleSyncConfig` and `OracleAsyncConfig` accept, and gain `tns_admin`, `auth_mode`, `connection_tag`, `statement_cache_size`, `prefetchrows`, and `arraysize`; the unused `OraclePoolBoundary` alias is removed ([#209](https://github.com/cofin/vertebra/issues/209)).
 - `MSSQLPoolParams` no longer declares `pool_recycle`, which `MSSQLSyncConfig` and `MSSQLAsyncConfig` reject ([#210](https://github.com/cofin/vertebra/issues/210)).
 - `MCPCore` asks `ConfirmationGate.consume_call_approval` on every tool call that needs confirmation before it starts an elicitation round, so a gate subclass that reads approvals from the tool arguments confirms the call in one round trip ([#214](https://github.com/cofin/vertebra/issues/214)).

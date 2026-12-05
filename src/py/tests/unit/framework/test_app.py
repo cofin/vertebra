@@ -713,6 +713,53 @@ async def test_jwks_verifier_caches_keys_and_coalesces_kid_rotation() -> None:
 
 
 @pytest.mark.parametrize(
+    ("alg", "key_kind"),
+    [
+        ("ES384", "p384"),
+        ("ES512", "p521"),
+        ("RS384", "rsa"),
+        ("RS512", "rsa"),
+        ("PS384", "rsa"),
+        ("PS512", "rsa"),
+    ],
+)
+def test_jwks_default_algorithms_accept_stronger_asymmetric_tokens(alg: str, key_kind: str) -> None:
+    """Default JWKSConfig accepts P-384/P-521 ECDSA and SHA-384/512 RSA/RSA-PSS tokens."""
+    if key_kind == "p384":
+        priv_key: Any = ec.generate_private_key(ec.SECP384R1())
+        jwk = pyjwt.algorithms.ECAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    elif key_kind == "p521":
+        priv_key = ec.generate_private_key(ec.SECP521R1())
+        jwk = pyjwt.algorithms.ECAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    else:
+        priv_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        jwk = pyjwt.algorithms.RSAAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    jwk["kid"] = f"kid-{alg}"
+    jwk["use"] = "sig"
+    jwk["alg"] = alg
+
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.com/jwks.json",
+            issuer="https://idp.example.com",
+            audience="api-svc",
+        ),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk]}))),
+    )
+    try:
+        token = pyjwt.encode(
+            {"sub": "user-pq", "iss": "https://idp.example.com", "aud": "api-svc", "exp": int(time.time()) + 60},
+            priv_key,
+            algorithm=alg,
+            headers={"kid": jwk["kid"]},
+        )
+        principal = verifier.verify_token_sync(token)
+        assert principal.sub == "user-pq"
+    finally:
+        verifier.close()
+
+
+@pytest.mark.parametrize(
     "case",
     ["unknown-kid", "tampered-sig", "wrong-iss", "wrong-aud", "expired", "premature", "alg-none"],
 )
