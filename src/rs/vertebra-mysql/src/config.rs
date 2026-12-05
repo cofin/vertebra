@@ -458,7 +458,7 @@ impl MySQLConnectConfig {
         effective_password: Option<String>,
         include_pool_constraints: bool,
     ) -> Result<Opts, MySQLError> {
-        vertebra_db::install_rustls_ring_provider();
+        vertebra_db::install_rustls_provider();
 
         let (target_host, target_port, force_disable_tls) = match override_host_port {
             Some((h, p)) => (h, p, true),

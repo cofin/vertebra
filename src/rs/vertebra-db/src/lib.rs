@@ -46,10 +46,10 @@ pub mod py_cursor;
 #[cfg(feature = "pyo3")]
 pub mod py_errors;
 
-/// Install `rustls`' `ring` `CryptoProvider` as the process default if none is installed yet.
-#[cfg(feature = "rustls-ring")]
-pub fn install_rustls_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
+#[cfg(feature = "rustls-provider")]
+pub fn install_rustls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(all(feature = "arrow-ffi", feature = "pyo3"))]

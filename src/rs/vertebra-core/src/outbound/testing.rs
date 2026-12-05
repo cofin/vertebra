@@ -200,7 +200,7 @@ pub(crate) async fn serve_tls(body: &'static [u8]) -> (SocketAddr, Vec<u8>) {
     let cert_der = certified.cert.der().clone();
     let key_der =
         rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("versions")

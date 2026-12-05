@@ -53,7 +53,7 @@ fn generate_ca_and_leaf(san_names: &[&str]) -> CertBundle {
 }
 
 fn make_tls_acceptor(server_cert_pem: &[u8], server_key_pem: &[u8]) -> TlsAcceptor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
             .collect::<Result<Vec<_>, _>>()
@@ -62,13 +62,14 @@ fn make_tls_acceptor(server_cert_pem: &[u8], server_key_pem: &[u8]) -> TlsAccept
         rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
             .expect("server key read")
             .expect("server key present");
-    let cfg =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("single cert");
+    let cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("single cert");
     TlsAcceptor::from(Arc::new(cfg))
 }
 
@@ -77,7 +78,7 @@ fn make_mtls_acceptor(
     server_key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> TlsAcceptor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(client_ca_pem))
@@ -86,7 +87,7 @@ fn make_mtls_acceptor(
     roots.add_parsable_certificates(ca_certs);
     let client_verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .expect("client verifier");
@@ -99,13 +100,14 @@ fn make_mtls_acceptor(
         rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
             .expect("server key read")
             .expect("server key present");
-    let cfg =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(certs, key)
-            .expect("single cert");
+    let cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_client_cert_verifier(client_verifier)
+    .with_single_cert(certs, key)
+    .expect("single cert");
     TlsAcceptor::from(Arc::new(cfg))
 }
 

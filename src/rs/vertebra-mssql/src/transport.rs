@@ -15,8 +15,7 @@ use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::{
-    BoxFuture, CancelHandle, Connection, TransportError, TransportStream,
-    install_rustls_ring_provider,
+    BoxFuture, CancelHandle, Connection, TransportError, TransportStream, install_rustls_provider,
 };
 
 use crate::bulk_load::MssqlBatchReader;
@@ -97,7 +96,7 @@ impl MssqlSession {
     /// Connect a new TDS 7.4 session, negotiating `PRELOGIN` encryption (or Cloud SQL `:3307` mTLS),
     /// authenticating via `LOGIN7`, and following up to [`MAX_ROUTING_REDIRECTS`] `ENVCHANGE` routing tokens.
     pub async fn connect(config: &MssqlClientConfig) -> Result<Self, MssqlError> {
-        install_rustls_ring_provider();
+        install_rustls_provider();
         let mut target_host = config.host.clone();
         let mut target_port = config.port;
 

@@ -12,7 +12,7 @@ use vertebra_http::config::TlsConfig;
 use vertebra_http::tls::TlsAcceptor;
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn generate_self_signed() -> (

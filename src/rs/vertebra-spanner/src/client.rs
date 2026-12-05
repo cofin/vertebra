@@ -26,7 +26,7 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
 };
-use vertebra_db::gcp::{GcpErrorInfo, install_rustls_ring_provider, official_credentials};
+use vertebra_db::gcp::{GcpErrorInfo, install_rustls_provider, official_credentials};
 
 pub use crate::arrow_ipc::*;
 pub use crate::codec::{
@@ -416,7 +416,7 @@ impl SpannerClient {
         if let Some(spanner) = guard.as_ref() {
             return Ok(Arc::clone(spanner));
         }
-        install_rustls_ring_provider();
+        install_rustls_provider();
         let mut builder = Spanner::builder()
             .with_endpoint(self.effective_endpoint.clone())
             .with_credentials(official_credentials(self.token_cache.clone()))
@@ -472,7 +472,7 @@ impl SpannerClient {
         if let Some(admin) = guard.as_ref() {
             return Ok(Arc::clone(admin));
         }
-        install_rustls_ring_provider();
+        install_rustls_provider();
         let admin_ep = self.effective_admin_endpoint()?;
         let admin = Arc::new(
             DatabaseAdmin::builder()

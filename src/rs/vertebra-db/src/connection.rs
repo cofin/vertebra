@@ -34,7 +34,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Install `rustls`' `ring` `CryptoProvider` as the process default if none is installed yet.
-pub use crate::install_rustls_ring_provider;
+pub use crate::install_rustls_provider;
 
 /// Transport-layer TLS negotiation and certificate verification policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -783,8 +783,8 @@ fn build_standard_tls_config(
     client_cert_pem: Option<&[u8]>,
     client_key_pem: Option<&[u8]>,
 ) -> Result<ClientConfig, TransportError> {
-    install_rustls_ring_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    install_rustls_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| TransportError::Tls(e.to_string()))?;
@@ -861,8 +861,8 @@ fn build_cloud_mtls_config(
     client_key_pem: &[u8],
     peer_identity: CloudPeerIdentity,
 ) -> Result<ClientConfig, TransportError> {
-    install_rustls_ring_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    install_rustls_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = Arc::new(load_root_store(Some(server_ca_pem))?);
     let inner = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
         .build()
@@ -1259,8 +1259,8 @@ mod tests {
         }
 
         fn server_acceptor(&self, require_client_cert: bool) -> TlsAcceptor {
-            install_rustls_ring_provider();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            install_rustls_provider();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let (srv_certs, srv_key) =
                 parse_client_identity(&self.server_cert_pem, &self.server_key_pem).unwrap();
             let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))

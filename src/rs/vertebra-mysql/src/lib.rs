@@ -285,7 +285,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
 
 #[pymodule(gil_used = false)]
 fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    vertebra_db::install_rustls_ring_provider();
+    vertebra_db::install_rustls_provider();
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

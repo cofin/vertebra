@@ -20,7 +20,7 @@ bytes = { workspace = true }
 parking_lot = "0.12"
 pyo3 = { workspace = true }
 tokio = { workspace = true }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-ring"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider"] }
 vertebra-resp = { path = "../vertebra-resp", features = ["pyo3"] }
 
 [build-dependencies]

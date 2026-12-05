@@ -70,7 +70,7 @@ dialer = [
     "dep:tokio",
 ]
 gcp = [
-    "rustls-ring",
+    "rustls-provider",
     "dep:bytes",
     "dep:google-cloud-auth",
     "dep:google-cloud-gax",
@@ -80,10 +80,10 @@ gcp = [
     "vertebra-core/gcp-auth",
 ]
 pyo3 = ["dep:pyo3", "dep:tokio", "vertebra-core/pyo3"]
-rustls-ring = ["dep:rustls"]
+rustls-provider = ["dep:rustls"]
 transport = [
     "dialer",
-    "rustls-ring",
+    "rustls-provider",
     "dep:bytes",
     "dep:rcgen",
     "dep:rustls",

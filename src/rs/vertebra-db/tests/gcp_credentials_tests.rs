@@ -3,7 +3,7 @@ use std::sync::Arc;
 use google_cloud_auth::credentials::{CacheableResource, Credentials};
 use http::{Extensions, HeaderMap};
 use vertebra_core::gcp_auth::{GcpAuthSource, GcpTokenCache, SharedGcpTokenCacheHandle};
-use vertebra_db::gcp::{GcpTokenCredentials, install_rustls_ring_provider, official_credentials};
+use vertebra_db::gcp::{GcpTokenCredentials, install_rustls_provider, official_credentials};
 
 fn static_cache(token: &str, quota_project: Option<&str>) -> SharedGcpTokenCacheHandle {
     SharedGcpTokenCacheHandle::from_arc(Arc::new(GcpTokenCache::new(
@@ -68,8 +68,8 @@ async fn official_credentials_with_shared_handle_reuse_token_and_quota_project()
 }
 
 #[test]
-fn install_rustls_ring_provider_is_idempotent() {
-    install_rustls_ring_provider();
-    install_rustls_ring_provider();
+fn install_rustls_provider_is_idempotent() {
+    install_rustls_provider();
+    install_rustls_provider();
     assert!(rustls::crypto::CryptoProvider::get_default().is_some());
 }
