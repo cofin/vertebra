@@ -126,7 +126,11 @@ Your application owns the extra columns: `ensure_schema()` does not create them,
 `cancel()` moves a claimed job straight to `cancelled`. To let a long-running job unwind first, set `cancel_request_column` and call `request_cancel(job_id)`. The job stays claimed, and the worker sees the request on its next lease renewal:
 
 ```python
-renewal = await store.renew_claims(job_ids, worker_id="worker-1", lease_seconds=30.0)
+renewal = await store.renew_claims(
+    job_ids,
+    worker_id="worker-1",
+    lease_seconds=30.0,
+)
 for job_id in renewal.cancel_requested_job_ids:
     await stop_job(job_id)
     await store.cancel(job_id)
