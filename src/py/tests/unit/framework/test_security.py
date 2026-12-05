@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import MutableMapping
 from typing import Any
 
 import jwt as pyjwt
@@ -463,7 +464,7 @@ async def test_oidc_invoker_guard(scenario: str, expected_status: int) -> None:
 async def test_mcp_surface_middleware(scope_type: str, path: str, include_oauth: bool, allowed: bool) -> None:
     """MCPSurfaceMiddleware forwards allowed paths, returns 404 for HTTP, and closes WebSockets with 1008."""
     forwarded: list[str] = []
-    sent: list[dict[str, Any]] = []
+    sent: list[MutableMapping[str, Any]] = []
 
     async def inner(scope: Any, _receive: Any, _send: Any) -> None:
         forwarded.append(str(scope.get("path")))
@@ -471,7 +472,7 @@ async def test_mcp_surface_middleware(scope_type: str, path: str, include_oauth:
     async def receive() -> dict[str, Any]:
         return {"type": "http.request", "body": b""}
 
-    async def send(msg: dict[str, Any]) -> None:
+    async def send(msg: MutableMapping[str, Any]) -> None:
         sent.append(msg)
 
     middleware = MCPSurfaceMiddleware(inner, include_oauth_metadata=include_oauth)

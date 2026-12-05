@@ -298,3 +298,301 @@ async fn ws_mount_upgrades_forwards_pubsub_and_closes_on_server_shutdown() {
         .expect("ws_registry drained to zero on shutdown");
     }
 }
+
+fn encode_out_record(kind: u8, is_final: bool, payload: &[u8]) -> Bytes {
+    use vertebra_http::asgi_ws::CHUNK_FLAG_FINAL;
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.push(kind);
+    out.push(if is_final { CHUNK_FLAG_FINAL } else { 0 });
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    Bytes::from(out)
+}
+
+#[tokio::test]
+async fn asgi_websocket_http1_echo_chunked_peer_addr_rejection_and_h2_connect() {
+    use hyper::body::Frame;
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use vertebra_http::asgi_ws::{
+        CHUNK_FLAG_FINAL, OP_BINARY, OP_CLOSE, OP_OPEN, OP_TEXT, OUT_BINARY, OUT_TEXT,
+    };
+    use vertebra_http::batcher::{BatchLimit, RequestBatcher};
+    use vertebra_http::body::PendingResponse;
+    use vertebra_http::config::ServerConfig;
+    use vertebra_http::dispatcher::Dispatcher;
+    use vertebra_http::response::encode_response_headers;
+    use vertebra_http::routing::{RouteTable, Router, WEBSOCKET_HANDLER_ID};
+    use vertebra_http::server::{self, ServerState};
+
+    let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(32);
+    let dispatcher = Arc::new(dispatcher);
+    let (_collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        enable_h2c_prior_knowledge: true,
+        enable_public_realtime: false,
+        drain_timeout: Duration::from_millis(200),
+        ..ServerConfig::default()
+    });
+    let state = ServerState::new(router, dispatcher, config, vec![collector_tx]);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener_state(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let seen_close: Arc<Mutex<Vec<(u16, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_peers: Arc<Mutex<Vec<Option<std::net::SocketAddr>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let worker_close = Arc::clone(&seen_close);
+    let worker_peers = Arc::clone(&seen_peers);
+
+    let worker_handle = tokio::spawn(async move {
+        let mut senders: HashMap<u64, mpsc::Sender<Result<Frame<Bytes>, Infallible>>> =
+            HashMap::new();
+        let mut pending_chunks: HashMap<u64, Vec<u8>> = HashMap::new();
+        while let Some(batch) = direct_rx.recv().await {
+            for req in batch.requests {
+                assert_eq!(req.handler_id, WEBSOCKET_HANDLER_ID);
+                let body = req.body.as_ref();
+                let op = body[0];
+                let conn_id = u64::from_le_bytes(body[1..9].try_into().unwrap());
+                match op {
+                    OP_OPEN => {
+                        worker_peers.lock().unwrap().push(req.peer_addr);
+                        if req.path() == "/chat/reject" {
+                            let hdrs = encode_response_headers(&[
+                                (b"content-type".to_vec(), b"application/json".to_vec()),
+                                (b"x-reason".to_vec(), b"denied".to_vec()),
+                            ]);
+                            let _ = req.reply.send(PendingResponse::unary(
+                                403,
+                                hdrs,
+                                Bytes::from_static(br#"{"error":"forbidden"}"#),
+                            ));
+                        } else {
+                            let (tx, rx) = mpsc::channel(32);
+                            senders.insert(conn_id, tx);
+                            let hdrs = encode_response_headers(&[
+                                (b"sec-websocket-protocol".to_vec(), b"json.v1".to_vec()),
+                                (b"x-ws-custom".to_vec(), b"yes".to_vec()),
+                            ]);
+                            let _ = req.reply.send(PendingResponse::streaming(101, hdrs, rx));
+                        }
+                    }
+                    OP_TEXT | OP_BINARY => {
+                        let flags = body[9];
+                        let buf = pending_chunks.entry(conn_id).or_default();
+                        buf.extend_from_slice(&body[10..]);
+                        if (flags & CHUNK_FLAG_FINAL) != 0 {
+                            let full = std::mem::take(buf);
+                            if let Some(tx) = senders.get(&conn_id) {
+                                let out_kind = if op == OP_TEXT { OUT_TEXT } else { OUT_BINARY };
+                                let mid = full.len() / 2;
+                                if full.len() > 16 {
+                                    let _ = tx
+                                        .send(Ok(Frame::data(encode_out_record(
+                                            out_kind,
+                                            false,
+                                            &full[..mid],
+                                        ))))
+                                        .await;
+                                    let _ = tx
+                                        .send(Ok(Frame::data(encode_out_record(
+                                            out_kind,
+                                            true,
+                                            &full[mid..],
+                                        ))))
+                                        .await;
+                                } else {
+                                    let _ = tx
+                                        .send(Ok(Frame::data(encode_out_record(
+                                            out_kind, true, &full,
+                                        ))))
+                                        .await;
+                                }
+                            }
+                        }
+                        let _ =
+                            req.reply
+                                .send(PendingResponse::unary(204, Bytes::new(), Bytes::new()));
+                    }
+                    OP_CLOSE => {
+                        let code = u16::from_le_bytes(body[9..11].try_into().unwrap());
+                        let reason = String::from_utf8_lossy(&body[11..]).into_owned();
+                        worker_close.lock().unwrap().push((code, reason));
+                        senders.remove(&conn_id);
+                        pending_chunks.remove(&conn_id);
+                        let _ =
+                            req.reply
+                                .send(PendingResponse::unary(204, Bytes::new(), Bytes::new()));
+                    }
+                    other => panic!("unexpected op {other}"),
+                }
+            }
+        }
+    });
+
+    // 1. Disabled public realtime path stays 404 without hitting ASGI WebSocket worker.
+    let disabled_err =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/__vertebra/ws/alerts"))
+            .await
+            .unwrap_err();
+    match disabled_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("expected 404 for disabled public realtime, got {other:?}"),
+    }
+    assert!(seen_peers.lock().unwrap().is_empty());
+
+    // 2. Pre-upgrade HTTP rejection carries status, headers, and body without upgrading.
+    let reject_err = tokio_tungstenite::connect_async(format!("ws://{addr}/chat/reject"))
+        .await
+        .unwrap_err();
+    match reject_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                resp.headers().get("x-reason").and_then(|v| v.to_str().ok()),
+                Some("denied")
+            );
+            assert_eq!(
+                resp.body().as_deref(),
+                Some(&br#"{"error":"forbidden"}"#[..])
+            );
+        }
+        other => panic!("expected 403 pre-upgrade rejection, got {other:?}"),
+    }
+
+    // 3. Accepted HTTP/1.1 WebSocket negotiates subprotocol, custom headers, echoes text/binary & 40 KiB chunked payload.
+    let mut req = format!("ws://{addr}/chat/echo?room=general")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        "json.v1, chat.v1".parse().unwrap(),
+    );
+    let (mut ws, upgrade_resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(upgrade_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        upgrade_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("json.v1")
+    );
+    assert_eq!(
+        upgrade_resp
+            .headers()
+            .get("x-ws-custom")
+            .and_then(|v| v.to_str().ok()),
+        Some("yes")
+    );
+
+    ws.send(Message::Text("hello".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("hello".into())
+    );
+
+    let big_bin = vec![0xABu8; 40 * 1024];
+    ws.send(Message::Binary(big_bin.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Binary(big_bin.into())
+    );
+
+    ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: CloseCode::Normal,
+        reason: "done".into(),
+    }))
+    .await
+    .unwrap();
+    let _ = ws.next().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while seen_close.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker receives OP_CLOSE");
+    assert_eq!(seen_close.lock().unwrap()[0], (1000, "done".to_owned()));
+
+    // Verify real non-zero ephemeral peer SocketAddr reached the worker on OP_OPEN.
+    let peers = seen_peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 2);
+    for peer in peers {
+        let p = peer.expect("peer_addr populated");
+        assert!(p.ip().is_loopback());
+        assert_ne!(p.port(), 0);
+    }
+
+    // 4. Verify RFC 8441 HTTP/2 extended CONNECT `:protocol: websocket` over h2c prior knowledge.
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut h2_send, h2_conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let h2_driver = tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+    let mut connect_req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://{addr}/chat/h2"))
+        .version(http::Version::HTTP_2)
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "json.v1")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    connect_req
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let h2_resp = h2_send.send_request(connect_req).await.unwrap();
+    assert_eq!(h2_resp.status(), StatusCode::OK);
+    assert_eq!(
+        h2_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("json.v1")
+    );
+    let upgraded = hyper::upgrade::on(h2_resp).await.unwrap();
+    let mut h2_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        hyper_util::rt::TokioIo::new(upgraded),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    h2_ws.send(Message::Text("over-h2".into())).await.unwrap();
+    assert_eq!(
+        h2_ws.next().await.unwrap().unwrap(),
+        Message::Text("over-h2".into())
+    );
+    let _ = h2_ws.close(None).await;
+    drop(h2_send);
+    h2_driver.abort();
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    worker_handle.abort();
+}

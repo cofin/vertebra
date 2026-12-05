@@ -2695,7 +2695,7 @@ wheels = [
 
 [[package]]
 name = "litestar-mcp"
-version = "0.20.2"
+version = "0.21.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2704,9 +2704,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/8a/bbf62285f34cae27fe3feb185e33ecd5f371cfe6cb536e648586576dbffb/litestar_mcp-0.20.2.tar.gz", hash = "sha256:1e086202b15ce303a10a098949d46f035aacaa4b22cee76ca9e4233ee7af0b5c", size = 1175687, upload-time = "2026-11-23T22:38:47.002Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1b/a7/1d9ad0516b7eb7eafbd7356d13c6851a8885a5633eeba1d5be2f03b0e0c4/litestar_mcp-0.21.0.tar.gz", hash = "sha256:3ec4574eb5de96e960dac8f086886245ff05f3c9e6fba7fb09991db27329baba", size = 1238785, upload-time = "2026-12-05T22:49:32.578Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/ec/e41f8dbbe10d4dc2a746cd36b5fe697f020bf09071069b6d8e468ce40f42/litestar_mcp-0.20.2-py3-none-any.whl", hash = "sha256:fa287e998b006455c263384fa4be355358bcb544bf6d1505b67487b2a636a7c8", size = 264357, upload-time = "2026-11-23T22:38:45.281Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/e4/7ec42785c9700412e0ef82648a9b23b0b407f8d6ee4f4fba3bd4dad9e639/litestar_mcp-0.21.0-py3-none-any.whl", hash = "sha256:2ec720d359dd15b9813c478fb0ec1cedb85c2ef0c14cddba2ccaa76cd1f32188", size = 313111, upload-time = "2026-12-05T22:49:31.235Z" },
 ]
 
 [[package]]
@@ -5871,7 +5871,7 @@ dev = [
     { name = "litestar-autowire", specifier = ">=0.2.0" },
     { name = "litestar-email", specifier = ">=0.4.0" },
     { name = "litestar-htmx", specifier = ">=0.5.0" },
-    { name = "litestar-mcp", specifier = ">=0.20.2" },
+    { name = "litestar-mcp", specifier = ">=0.21.0" },
     { name = "litestar-queues", specifier = ">=0.14.0" },
     { name = "litestar-security", specifier = ">=0.9.5" },
     { name = "litestar-vite", specifier = ">=0.32.0" },
@@ -5938,7 +5938,7 @@ test = [
     { name = "litestar-autowire", specifier = ">=0.2.0" },
     { name = "litestar-email", specifier = ">=0.4.0" },
     { name = "litestar-htmx", specifier = ">=0.5.0" },
-    { name = "litestar-mcp", specifier = ">=0.20.2" },
+    { name = "litestar-mcp", specifier = ">=0.21.0" },
     { name = "litestar-queues", specifier = ">=0.14.0" },
     { name = "litestar-security", specifier = ">=0.9.5" },
     { name = "litestar-vite", specifier = ">=0.32.0" },

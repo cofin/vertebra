@@ -327,8 +327,23 @@ impl WsgiEnviron {
             },
             "SERVER_NAME" => self.config.cached_server_name(py).into_any(),
             "SERVER_PORT" => self.config.cached_server_port(py).into_any(),
-            "REMOTE_ADDR" => pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
-            "REMOTE_PORT" => pyo3::intern!(py, "0").clone().into_any().unbind(),
+            "REMOTE_ADDR" => match self.batch.peer_addr(self.index) {
+                Some(addr) => {
+                    let ip = addr.ip();
+                    if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                        pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind()
+                    } else {
+                        PyString::new(py, &ip.to_string()).into_any().unbind()
+                    }
+                }
+                None => pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
+            },
+            "REMOTE_PORT" => match self.batch.peer_addr(self.index) {
+                Some(addr) if addr.port() != 0 => PyString::new(py, &addr.port().to_string())
+                    .into_any()
+                    .unbind(),
+                _ => pyo3::intern!(py, "0").clone().into_any().unbind(),
+            },
             "SERVER_PROTOCOL" => {
                 let ver = self.batch.node(self.index).http_version();
                 if ver.starts_with("HTTP/") {

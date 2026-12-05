@@ -219,7 +219,7 @@ def test_create_mcp_plugin_requires_litestar_mcp_0_20_2_protocol_versions(monkey
     with pytest.raises(MissingDependencyError) as exc_info:
         create_mcp_plugin(name="Old MCP", enable_tasks=False)
     assert exc_info.value.package == "litestar-mcp"
-    assert exc_info.value.install_package == "litestar-mcp>=0.20.2"
+    assert exc_info.value.install_package == "litestar-mcp>=0.21.0"
 
 
 def test_litestar_mcp_well_known_merges_skill_catalog_names(tmp_path: Path) -> None:

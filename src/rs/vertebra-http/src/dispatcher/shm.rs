@@ -78,6 +78,7 @@ struct StagedShmRequest {
     headers_mp: bytes::Bytes,
     body: bytes::Bytes,
     path_params: bytes::Bytes,
+    peer_addr_raw: [u8; vertebra_core::transport::PEER_ADDR_V6_LEN],
 }
 
 /// Reusable per-batcher scratch storage for `ShmDispatcher` to avoid per-batch heap allocations.
@@ -206,6 +207,14 @@ impl ShmDispatcher {
         self.workers.len()
     }
 
+    /// Return the request ring slot payload capacity in bytes for `worker_id`.
+    #[inline]
+    pub fn worker_request_payload_capacity(&self, worker_id: usize) -> Option<usize> {
+        self.workers
+            .get(worker_id)
+            .map(|w| w.ring_pair.request_ring.payload_capacity())
+    }
+
     /// Return the IDs of all SHM workers currently marked healthy, in ascending order.
     pub fn healthy_worker_ids(&self) -> Vec<usize> {
         (0..self.workers.len())
@@ -241,9 +250,11 @@ impl ShmDispatcher {
             headers_mp,
             body,
             path_params,
+            peer_addr,
             reply,
         } = req;
 
+        let (peer_addr_raw, peer_addr_len) = vertebra_core::transport::encode_peer_addr(peer_addr);
         let path_str = path_and_query.path();
         let query_str = path_and_query.query();
         let req_slab_bytes = request_slab_size(&TransportRequestView {
@@ -252,6 +263,7 @@ impl ShmDispatcher {
             headers_mp: &headers_mp,
             body: &body,
             path_params: &path_params,
+            peer_addr_len: peer_addr_len as usize,
         });
         let max_payload = worker.ring_pair.request_ring.payload_capacity();
         if batch_snapshot_serialized_size(1, req_slab_bytes) > max_payload {
@@ -288,7 +300,7 @@ impl ShmDispatcher {
             method_tag,
             http_version_tag,
             request_flags: vertebra_core::transport::node_request_flags(req_flags),
-            _pad: 0,
+            peer_addr_len,
             path_params_len: path_params.len() as u32,
             handler_id,
             correlation_id,
@@ -302,7 +314,7 @@ impl ShmDispatcher {
             body_len: body.len() as u32,
         };
 
-        let mut components = Vec::with_capacity(5);
+        let mut components = Vec::with_capacity(6);
         components.push(path_str.as_bytes());
         if let Some(q) = query_str {
             components.push(q.as_bytes());
@@ -311,6 +323,9 @@ impl ShmDispatcher {
         components.push(body.as_ref());
         if !path_params.is_empty() {
             components.push(path_params.as_ref());
+        }
+        if peer_addr_len > 0 {
+            components.push(&peer_addr_raw[..peer_addr_len as usize]);
         }
 
         let mut writer = ShmBatchWriter {
@@ -606,9 +621,12 @@ impl ShmDispatcher {
                     headers_mp,
                     body,
                     path_params,
+                    peer_addr,
                     reply,
                 } = req;
 
+                let (peer_addr_raw, peer_addr_len) =
+                    vertebra_core::transport::encode_peer_addr(peer_addr);
                 let path_str = path_and_query.path();
                 let query_str = path_and_query.query();
                 let req_slab_bytes = request_slab_size(&TransportRequestView {
@@ -617,6 +635,7 @@ impl ShmDispatcher {
                     headers_mp: &headers_mp,
                     body: &body,
                     path_params: &path_params,
+                    peer_addr_len: peer_addr_len as usize,
                 });
 
                 let is_fnf = (req_flags & flags::FIRE_AND_FORGET) != 0;
@@ -670,7 +689,7 @@ impl ShmDispatcher {
                     method_tag,
                     http_version_tag,
                     request_flags: vertebra_core::transport::node_request_flags(req_flags),
-                    _pad: 0,
+                    peer_addr_len,
                     path_params_len: path_params.len() as u32,
                     handler_id,
                     correlation_id,
@@ -691,6 +710,7 @@ impl ShmDispatcher {
                     headers_mp,
                     body,
                     path_params,
+                    peer_addr_raw,
                 });
             }
         }
@@ -754,6 +774,9 @@ impl ShmDispatcher {
                 components.push(item.body.as_ref());
                 if !item.path_params.is_empty() {
                     components.push(item.path_params.as_ref());
+                }
+                if item.node.peer_addr_len > 0 {
+                    components.push(&item.peer_addr_raw[..item.node.peer_addr_len as usize]);
                 }
             }
             let mut writer = ShmBatchWriter {
@@ -1100,6 +1123,7 @@ mod tests {
                 headers_mp: Bytes::new(),
                 body: Bytes::from_static(b"payload"),
                 path_params: bytes::Bytes::new(),
+                peer_addr: None,
                 reply: tx,
             },
             rx,

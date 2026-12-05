@@ -434,6 +434,14 @@ impl Request {
         )
     }
 
+    /// Connected client `(ip, port)` when propagated from ingress, otherwise `None`.
+    #[getter]
+    fn client(&self) -> Option<(String, u16)> {
+        self.batch
+            .peer_addr(self.index)
+            .map(|addr| (addr.ip().to_string(), addr.port()))
+    }
+
     /// Return a native RSGI v1.6 HTTP protocol handler for this request.
     fn rsgi_protocol(&self) -> RsgiHttpProtocol {
         RsgiHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false, None)

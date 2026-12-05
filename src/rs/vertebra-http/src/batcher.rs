@@ -95,6 +95,8 @@ pub struct PendingRequest {
     pub body: bytes::Bytes,
     /// Router-matched path parameters ([`vertebra_core::transport::encode_path_params`] format).
     pub path_params: bytes::Bytes,
+    /// Connected client socket address when known (`None` for synthetic/internal operations).
+    pub peer_addr: Option<std::net::SocketAddr>,
     pub reply: oneshot::Sender<PendingResponse>,
 }
 

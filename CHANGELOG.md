@@ -20,7 +20,9 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
   - `MCPConfig.allowed_hosts` (exact host, `host:port`, and wildcard port patterns `hostname:*` / `[::1]:*`, returning HTTP `403` on unmatched `Host` headers) and `MCPConfig.max_subscriptions_per_session` (`1024`).
   - `Tool.invoke` / `call(..., resolved_dependencies=...)` separating framework-resolved dependencies from caller arguments and raising `ToolArgumentError` on name collision.
   - `allow_client_dynamic_context = False` opt-in on chat controllers, server-generated `turn_id` on queued turns (`400` on unknown fields), owner-scoped `agent_turn_channel(turn_id, *, owner=None)`, `skills/read_file` with client `read_skill_file` and `set_logging_level`, `validate_tool_descriptions`, and `WorkflowEngine(..., store_ttl_seconds=...)`.
-- Framework extension additions:
+- Framework extension and runtime transport additions:
+  - General ASGI 3.0 WebSocket ingress over HTTP/1.1 (`Upgrade: websocket`) and HTTP/2 extended `CONNECT` (RFC 8441 `:protocol: websocket`, enabling `SETTINGS_ENABLE_CONNECT_PROTOCOL`) across embedded (`BatchBridge`) and multi-process (`ShmDispatcher`, worker-pinned per connection) topologies, with pre-upgrade `websocket.http.response` rejections, chunked frame reassembly, and graceful `WsConnectionRegistry` shutdown.
+  - Real peer socket address (`SocketAddr`) propagation from ingress through `TransportNode.peer_addr_len` and the `DataSlab` (keeping the 56-byte `TransportNode` layout) into ASGI `scope["client"]`, WSGI `REMOTE_ADDR` / `REMOTE_PORT`, RSGI `scope.client`, and `Request.client`.
   - Progressive WSGI streaming via `submit_stream_frame_inner` and interned header keys in `vertebra-py`.
   - Starlette `MsgspecJSONResponse` (`vertebra.extensions.starlette.responses`).
   - Flask `MsgspecJSONProvider` (`vertebra.extensions.flask.json_provider`) and `CacheSession` / `CacheSessionInterface` (`vertebra.extensions.flask.sessions`).
@@ -36,7 +38,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
   - `PubSubBroker`, `SseHub`, `RateLimiter`, `MemoryOAuthTransactionStore`, and `RateLimitGuard` enforce bounded table sizes with LRU eviction; outbound HTTP redirects run manually without cross-origin authorization forwarding or `https` to `http` downgrades, and IPv6 address range checks cover reserved/embedded prefixes.
   - Strict finite positive numeric validation rejects `bool`, `NaN`, `inf`, and `<= 0` values across MCP, task, skills, SSE, and workflow configurations; `ToolAnnotations` preserves explicit `False` (`bool | None = None`).
 - Flask and Django fast paths default to opt-in (`False`); `SyncDBAPIConnection` pins pooled PostgreSQL sessions via `begin()` instead of downgrading silently to autocommit.
-- Upgraded `litestar>=2.23.0` and `litestar-security>=0.9.5` floors in `pyproject.toml`, plus refreshed Python, Rust, and TypeScript lockfiles (`django-stubs` 6.1.3, `fastapi` 0.165.2, `litestar-security` 0.9.5, `pymssql` 2.4.7, `zensical` 0.1.5, `ahash` 0.8.16, `signal-hook-registry` 1.4.9, `sync_wrapper` 1.0.3).
+- Upgraded `litestar>=2.23.0`, `litestar-mcp>=0.21.0`, and `litestar-security>=0.9.5` floors in `pyproject.toml`, plus refreshed Python, Rust, and TypeScript lockfiles (`django-stubs` 6.1.3, `fastapi` 0.165.2, `litestar-mcp` 0.21.0, `litestar-security` 0.9.5, `pymssql` 2.4.7, `zensical` 0.1.5, `ahash` 0.8.16, `signal-hook-registry` 1.4.9, `sync_wrapper` 1.0.3).
 
 ### Fixed
 

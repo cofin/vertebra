@@ -786,7 +786,8 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
     fastpath = FastPath.from_app(SimpleNamespace(urlpatterns=urlpatterns))
     assert fastpath is not None
     wrapped_wsgi = fastpath.wrap_wsgi()
-    assert getattr(wrapped_wsgi, "__vertebra_fastpath__", None) is fastpath
+    attached_fastpath: Any = getattr(wrapped_wsgi, "__vertebra_fastpath__", None)
+    assert attached_fastpath is fastpath
     assert not hasattr(wrapped_wsgi, "_vertebra_fastpath")
     assert len(compiler.entries) == len(fastpath.routes)
 

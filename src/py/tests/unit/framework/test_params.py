@@ -6,7 +6,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import msgspec
@@ -321,7 +321,7 @@ def test_missing_required_parameter_raises_validation_error() -> None:
     ("annotation", "has_default", "default", "expected"),
     [
         (OptionalIntQuery, False, None, None),
-        (FromQuery[int | None], False, None, None),
+        (cast("Any", FromQuery)[int | None], False, None, None),
         (Annotated[int | None, QueryParameter("limit", ge=1)], False, None, None),
         (Annotated[int, QueryParameter("limit", default=25)], False, None, 25),
         (Annotated[str, QueryParameter("tag", required=False)], False, None, None),

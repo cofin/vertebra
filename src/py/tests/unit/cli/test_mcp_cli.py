@@ -1070,6 +1070,7 @@ def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.Mon
     """vtb ai mcp list-tools/list-resources/list-skills/export-tool-spec inspect native MCPCore apps."""
     skill = Skill.build("ops", "Ops guide", body="# Ops", files={"SKILL.md": "# Ops"})
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(skills_enabled=True)))
+    assert plugin.mcp_service is not None
     plugin.mcp_service.skill_catalog = SkillCatalog([skill])
 
     @tool(name="ping_tool", description="Short description")
@@ -1128,7 +1129,7 @@ def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.Mon
 
 
 def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai mcp serve requests litestar-mcp>=0.20.2 when delegating to LitestarMCP."""
+    """vtb ai mcp serve requests litestar-mcp>=0.21.0 when delegating to LitestarMCP."""
     captured_kwargs: dict[str, Any] = {}
     litestar_plugin = type("LitestarMCP", (), {})()
     type(litestar_plugin).__module__ = "litestar_mcp.plugin"
@@ -1153,4 +1154,4 @@ def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("vertebra.cli.ai.ensure_module", fake_ensure)
     result = CliRunner().invoke(mcp, ["serve", "--app", f"{mod_name}:app"])
     assert result.exit_code == 0, result.output
-    assert captured_kwargs["install_package"] == "litestar-mcp>=0.20.2"
+    assert captured_kwargs["install_package"] == "litestar-mcp>=0.21.0"

@@ -42,11 +42,17 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
+from vertebra.server._asgi._ws_bridge import (
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+    AsgiWebSocketTarget,
+)
 from vertebra.server._dispatch import (
     _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS,
     _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
     _REALTIME_HANDLER_ID,
+    _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     HandlerSpec,
     _AsyncErrorStub,
@@ -115,8 +121,9 @@ _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
 _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
 _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS = 5.0
-_RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID})
+_RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID, _WEBSOCKET_HANDLER_ID})
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
+_WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
 
 
 class _SharedLifespanEntry:
@@ -478,6 +485,7 @@ class Worker:
         "_shm_policy",
         "_stop_event",
         "_worker_count",
+        "_ws_bridge",
         "_zpage_tasks",
         "_zpages",
     )
@@ -557,6 +565,7 @@ class Worker:
         self._loop_pool_name = loop_pool_name or _LOOP_POOL_ZPAGES_NAME
         self._zpage_tasks: set[asyncio.Task[Any]] = set()
         self._realtime: RealtimeConnections | None = None
+        self._ws_bridge: AsgiWebSocketRegistry | None = None
         self._cgroup_quota: CgroupQuota | None = None
         self._gil_report: GilAuditReport | None = None
         self._zpages.register_worker(self._loop_pool_name, self._lame_duck, state="starting")
@@ -737,6 +746,7 @@ class Worker:
                 else:
                     colocated_future = loop_pool.schedule(colocated_runner.run())
             mount_lookup = {prefix: (adapter, proto) for prefix, adapter, proto in mount_runners}
+            self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
             has_mounts = bool(mount_runners)
             all_sync_native = not has_mounts and not has_async_handlers and not has_sync_thread
             native_only = not has_mounts and not has_sync_thread
@@ -819,6 +829,18 @@ class Worker:
                             except TimeoutError:
                                 colocated_future.cancel()
                                 raise
+            if self._ws_bridge is not None:
+                with suppress(Exception, asyncio.CancelledError):
+                    if use_inline_event_loop:
+                        loop_pool.primary_loop.run_until_complete(
+                            asyncio.wait_for(self._ws_bridge.close_all(), timeout=3.0)
+                        )
+                    else:
+                        asyncio.run_coroutine_threadsafe(
+                            self._ws_bridge.close_all(),
+                            loop_pool.primary_loop,
+                        ).result(timeout=3.0)
+                self._ws_bridge = None
             try:
                 lifespan_stack.close()
             except Exception:
@@ -1245,11 +1267,93 @@ class Worker:
             self._lame_duck.release_request(batch_len)
 
     def _handle_reserved_request(self, req: Any, loop_pool: EventLoopPool) -> None:
-        """Route a reserved-handler request to the realtime registry or the z-page renderer."""
-        if req.handler_id == _REALTIME_HANDLER_ID:
+        """Route a reserved-handler request to WebSocket, realtime, or z-page handlers."""
+        handler_id = req.handler_id
+        if handler_id == _WEBSOCKET_HANDLER_ID:
+            self._handle_websocket_request(req, loop_pool)
+        elif handler_id == _REALTIME_HANDLER_ID:
             self._handle_realtime_request(req, loop_pool)
         else:
             self._handle_zpage_request(req, loop_pool)
+
+    def _build_asgi_websocket_registry(self, mount_runners: Sequence[tuple[str, Any, str]]) -> AsgiWebSocketRegistry:
+        """Construct the worker's ASGI WebSocket bridge registry from active mounts."""
+        root_target: AsgiWebSocketTarget | None = None
+        mounted_targets: list[tuple[str, AsgiWebSocketTarget]] = []
+        for prefix, adapter, proto in mount_runners:
+            if proto != "asgi":
+                continue
+            runner = adapter._runner if isinstance(adapter, _AsgiMountRunner) else adapter
+            if not isinstance(runner, AsgiRunner):
+                continue
+            target = AsgiWebSocketTarget(
+                app=runner.dispatch_app,
+                root_path=prefix,
+                lifespan_state=runner.lifespan_state,
+            )
+            if prefix == "":
+                root_target = target
+            else:
+                mounted_targets.append((prefix, target))
+
+        def _submit_rejection(
+            request_id: int,
+            status: int,
+            headers: list[tuple[bytes, bytes]],
+            body: bytes,
+        ) -> None:
+            if not headers:
+                submit_response_raw(request_id, status, body)
+                return
+            decoded_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in headers]
+            submit_response(Response(status, body, decoded_headers, request_id))
+
+        return AsgiWebSocketRegistry(
+            root_target=root_target,
+            mounted_targets=mounted_targets,
+            submit_raw=submit_response_raw,
+            submit_rejection=_submit_rejection,
+            submit_stream=submit_stream_frame,
+        )
+
+    def _handle_websocket_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+        """Schedule an ASGI WebSocket bridge operation on the worker's primary event loop."""
+        req_id = int(req.request_id)
+        bridge = self._ws_bridge
+        if bridge is None:
+            submit_response_raw(req_id, 404, b"Not Found")
+            return
+        headers_obj = req.headers
+        asgi_headers = (
+            headers_obj.asgi_items()
+            if hasattr(headers_obj, "asgi_items")
+            else [(str(k).lower().encode("latin-1"), str(v).encode("latin-1")) for k, v in headers_obj.items()]
+        )
+        raw_path = bytes(getattr(req, "raw_path", b"") or b"")
+        raw_query = bytes(getattr(req, "raw_query", b"") or b"")
+        flags = int(getattr(req, "flags", 0) or 0)
+        client_val = getattr(req, "client", None)
+        client: tuple[str, int] | None = (str(client_val[0]), int(client_val[1])) if client_val is not None else None
+        ws_req = AsgiWebSocketRequest(
+            request_id=req_id,
+            path=str(req.path or "/"),
+            raw_path=raw_path,
+            raw_query=raw_query,
+            headers=asgi_headers,
+            http_version=str(getattr(req, "http_version", "1.1") or "1.1"),
+            tls=bool(flags & (1 << 11)),
+            client=client,
+            body=bytes(req.body or b""),
+        )
+        coro = bridge.handle(ws_req)
+        running_loop = ZPagesRegistry._running_loop_or_none()
+        if running_loop is not None:
+            task = running_loop.create_task(coro, name=_WEBSOCKET_TASK_NAME)
+            self._zpage_tasks.add(task)
+            task.add_done_callback(self._zpage_tasks.discard)
+            return
+        fut = asyncio.run_coroutine_threadsafe(coro, loop_pool.primary_loop)
+        fut.add_done_callback(_log_ws_future_error)
 
     def _handle_realtime_request(self, req: Any, loop_pool: EventLoopPool) -> None:
         """Schedule a realtime operation from the ingress and reply with its status and records."""
@@ -1394,3 +1498,12 @@ def _resolve_configured_interface() -> InterfaceMode:
     if raw == "wsgi":
         return "wsgi"
     return "auto"
+
+
+def _log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:
+    """Log unexpected exceptions from cross-thread ASGI WebSocket operations."""
+    if future.cancelled():
+        return
+    exc = future.exception()
+    if exc is not None:
+        logger.error("ASGI WebSocket operation failed", exc_info=exc)

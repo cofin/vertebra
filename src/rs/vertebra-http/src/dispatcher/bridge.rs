@@ -175,7 +175,8 @@ impl BridgeCorrelation {
             req.headers_mp,
             req.body,
             req.path_params,
-        );
+        )
+        .with_peer_addr(req.peer_addr);
         inproc_req.node.request_flags = node_request_flags(req.flags);
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
@@ -457,7 +458,8 @@ pub(super) fn dispatch_bridge_vec(
             req.headers_mp,
             req.body,
             req.path_params,
-        );
+        )
+        .with_peer_addr(req.peer_addr);
         inproc_req.node.request_flags = node_request_flags(req.flags);
         inproc_reqs.push(inproc_req);
     }
@@ -546,6 +548,7 @@ mod tests {
             headers_mp: Bytes::new(),
             body: Bytes::new(),
             path_params: Bytes::new(),
+            peer_addr: None,
             reply: tx,
         };
         (req, rx)

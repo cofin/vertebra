@@ -108,7 +108,7 @@ impl SyntheticRequest {
             method_tag: Self::method_tag(method),
             http_version_tag: Self::http_version_tag(http_version),
             request_flags,
-            _pad: 0,
+            peer_addr_len: 0,
             path_params_len: path_params_raw.len() as u32,
             handler_id,
             correlation_id,

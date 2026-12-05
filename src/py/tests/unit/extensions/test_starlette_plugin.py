@@ -1007,10 +1007,14 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     plugin_stub._offload_plan = offload_middlewares(gzip_app)
     mw = StarletteOffloadMiddleware(inner_sse, plugin=plugin_stub)
     sse_events: list[dict[str, Any]] = []
+
+    async def capture_sse(msg: dict[str, Any]) -> None:
+        sse_events.append(msg)
+
     await mw(
         {"type": "http", "method": "GET", "path": "/sse", "headers": [(b"accept-encoding", b"gzip")]},
         empty_recv,
-        lambda m: sse_events.append(m) or cast("Any", _async_noop()),
+        capture_sse,
     )
     assert len(sse_events) == 3
     assert sse_events[1]["body"] == b"data: 1\n\n"
@@ -1047,10 +1051,6 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
 
     redis_store = CacheStore.from_redis("redis://127.0.0.1:6379/0")
     assert redis_store._sync_driver is None
-
-
-async def _async_noop() -> None:
-    return None
 
 
 def test_alchemy_plugin_imports_without_litestar() -> None:

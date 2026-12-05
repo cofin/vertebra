@@ -39,6 +39,7 @@ fn dummy_request(handler_id: u64) -> (PendingRequest, oneshot::Receiver<PendingR
         headers_mp: bytes::Bytes::new(),
         body: bytes::Bytes::new(),
         path_params: bytes::Bytes::new(),
+        peer_addr: None,
         reply: tx,
     };
     (req, rx)

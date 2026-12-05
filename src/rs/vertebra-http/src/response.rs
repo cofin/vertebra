@@ -3,7 +3,7 @@
 //! `handle` is the `service_fn` target for both plain and TLS connections.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
 use crate::access_log::AccessLogEntry;
+use crate::asgi_ws::handle_asgi_websocket_upgrade;
 use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{BackpressureMetricsSnapshot, CircuitState, RejectionReason};
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
@@ -46,8 +47,8 @@ use crate::routing::{RouteResolution, ZPAGES_HANDLER_ID};
 use crate::server::{ServerState, StaticAssetMount};
 use crate::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
-    client_offers_permessage_deflate, is_websocket_upgrade_parts, negotiate_subprotocol,
-    run_ws_connection, validate_origin,
+    client_offers_permessage_deflate, is_h2_websocket_connect_parts, is_websocket_upgrade_parts,
+    negotiate_subprotocol, run_ws_connection, validate_origin,
 };
 use crate::zpages::{
     WorkerZPageOutcome, ZPAGES_REQUEST_TIMEOUT, ZPagesRequest, json_response,
@@ -117,16 +118,20 @@ async fn handle_with_peer_inner(
         let (parts, body) = hmr_resp.into_parts();
         return Ok(Response::from_parts(parts, Either::Left(body)));
     }
-    let on_upgrade = req
-        .headers()
-        .contains_key(header::UPGRADE)
-        .then(|| hyper::upgrade::on(&mut req));
+    let on_upgrade = (req.headers().contains_key(header::UPGRADE)
+        || is_h2_websocket_connect_parts(
+            req.method(),
+            req.version(),
+            req.headers(),
+            req.extensions(),
+        ))
+    .then(|| hyper::upgrade::on(&mut req));
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Incoming(body),
         on_upgrade,
-        peer.ip(),
+        peer,
         collector_shard,
         secure,
         state,
@@ -141,12 +146,21 @@ pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    handle_buffered_with_peer(req, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), state).await
+}
+
+/// Shared ingress request handler for pre-buffered requests with a known peer socket address.
+pub async fn handle_buffered_with_peer(
+    req: Request<Bytes>,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Buffered(body),
         None,
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        peer,
         None,
         true,
         state,
@@ -158,7 +172,7 @@ async fn dispatch_request(
     parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
-    peer_ip: IpAddr,
+    peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
     state: Arc<ServerState>,
@@ -167,7 +181,7 @@ async fn dispatch_request(
         parts,
         body,
         on_upgrade,
-        peer_ip,
+        peer_addr,
         collector_shard,
         secure,
         &state,
@@ -265,15 +279,16 @@ async fn dispatch_request_inner(
     mut parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
-    peer_ip: IpAddr,
+    peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
+    let peer_ip = peer_addr.ip();
     // Strip proxy-only identity headers whenever the connected peer is outside `trusted_proxies`.
     crate::tls::normalize_trusted_proxy_headers(
         &mut parts.headers,
-        SocketAddr::new(peer_ip, 0),
+        peer_addr,
         &state.config.trusted_proxies,
     );
 
@@ -380,7 +395,7 @@ async fn dispatch_request_inner(
         return Response::from_parts(resp_parts, Either::Right(body));
     }
 
-    // Native Rust RFC 6455 WebSocket pub/sub mount (`/__vertebra/ws/{topic}` and `ServerState::ws_mounts`).
+    // Native Rust RFC 6455 WebSocket pub/sub mounts and general ASGI WebSocket upgrades.
     if parts.headers.contains_key(header::UPGRADE) {
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
@@ -396,6 +411,28 @@ async fn dispatch_request_inner(
             }
             return error_response(StatusCode::BAD_REQUEST, "Invalid WebSocket upgrade request");
         }
+        if is_blocked_ws_mount_path(req_path, state) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
+        if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
+            return Box::pin(handle_asgi_websocket_upgrade(
+                &parts, on_upgrade, peer_addr, secure, false, state,
+            ))
+            .await;
+        }
+    } else if is_h2_websocket_connect_parts(
+        &parts.method,
+        parts.version,
+        &parts.headers,
+        &parts.extensions,
+    ) {
+        if is_blocked_ws_mount_path(req_path, state) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
+        return Box::pin(handle_asgi_websocket_upgrade(
+            &parts, on_upgrade, peer_addr, secure, true, state,
+        ))
+        .await;
     } else if state.config.enable_public_realtime
         && req_path
             .strip_prefix("/__vertebra/ws/")
@@ -803,6 +840,7 @@ async fn dispatch_request_inner(
         headers_mp,
         body: body_bytes,
         path_params,
+        peer_addr: (!peer_addr.ip().is_unspecified() || peer_addr.port() != 0).then_some(peer_addr),
         reply: reply_tx,
     };
 
@@ -1079,6 +1117,18 @@ fn names_private_topic(topic: &str) -> bool {
         || topic
             .get(..3)
             .is_some_and(|escape| escape.eq_ignore_ascii_case("%00"))
+}
+
+fn is_blocked_ws_mount_path(req_path: &str, state: &ServerState) -> bool {
+    if let Some(topic) = req_path.strip_prefix("/__vertebra/ws/")
+        && !topic.is_empty()
+    {
+        return !state.config.enable_public_realtime || names_private_topic(topic);
+    }
+    state
+        .ws_mounts
+        .iter()
+        .any(|mount| mount.match_topic(req_path).is_some_and(names_private_topic))
 }
 
 fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<ResolvedWsMount<'a>> {
@@ -1362,6 +1412,7 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
         headers_mp: Bytes::new(),
         body: Bytes::new(),
         path_params: Bytes::new(),
+        peer_addr: None,
         reply: tx,
     };
     (pending, rx)
@@ -2564,7 +2615,7 @@ mod tests {
             parts,
             RequestBodySource::Buffered(body),
             None,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Some(1),
             false,
             Arc::clone(&state),

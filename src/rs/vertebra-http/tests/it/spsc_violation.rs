@@ -63,6 +63,7 @@ fn test_concurrent_dispatch_to_single_worker() {
                         headers_mp: bytes::Bytes::from_static(b"host: localhost\r\n"),
                         body: bytes::Bytes::new(),
                         path_params: bytes::Bytes::new(),
+                        peer_addr: None,
                         reply: tx,
                     };
                     let batch = Batch {

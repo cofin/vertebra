@@ -4,7 +4,6 @@
 //! Plain `GET` requests return JSON status so the signal path remains debuggable
 //! even without a browser WebSocket client.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -79,32 +78,12 @@ impl HmrEvent {
     pub fn serialize(&self) -> String {
         let kind_type = self.kind.as_str();
         let kind_event = self.kind.as_event_str();
-        let escaped_path = escape_json_str(&self.path);
+        let quoted_path = serde_json::to_string(&self.path).unwrap_or_else(|_| "\"\"".to_owned());
         format!(
-            r#"{{"type":"{kind_type}","event":"{kind_event}","path":"{escaped_path}","reason":"{escaped_path}","version":"{}","generation":{},"updates":[{{"path":"{escaped_path}","timestamp":{}}}],"timestamp":{}}}"#,
+            r#"{{"type":"{kind_type}","event":"{kind_event}","path":{quoted_path},"reason":{quoted_path},"version":"{}","generation":{},"updates":[{{"path":{quoted_path},"timestamp":{}}}],"timestamp":{}}}"#,
             self.generation, self.generation, self.generation, self.generation,
         )
     }
-}
-
-fn escape_json_str(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Shared HMR state used by both the signal endpoint and WebSocket clients.

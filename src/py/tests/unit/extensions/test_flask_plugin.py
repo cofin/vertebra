@@ -25,6 +25,7 @@ from advanced_alchemy.extensions.flask import (
     SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig,
 )
 from flask import Blueprint, Flask, jsonify, make_response, request, session
+from flask import Response as FlaskResponse
 from flask.json.provider import JSONProvider
 from flask.sessions import SessionInterface
 from flask_caching import Cache as FlaskCache
@@ -295,6 +296,7 @@ async def test_flask_ecosystem_bridges() -> None:
     reg = attach_storage(app, store)
     assert isinstance(reg, SyncStorageRegistry)
     file_resp = send_storage_file(reg.get("default"), "reports/q1.txt", as_attachment=True, download_name="q1.txt")
+    assert isinstance(file_resp, FlaskResponse)
     assert file_resp.status_code == 200
     assert file_resp.get_data() == b"quarter-1"
     assert 'filename="q1.txt"' in (file_resp.headers.get("Content-Disposition") or "")
@@ -1043,6 +1045,7 @@ def test_flask_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
     sync_reg.get().put("docs/readme.txt", b"flask-storage-body")
     attach_storage(app, sync_reg)
     resp = send_storage_file(sync_reg.get(), "docs/readme.txt", as_attachment=True, download_name="readme.txt")
+    assert isinstance(resp, FlaskResponse)
     assert resp.status_code == 200
     assert resp.get_data() == b"flask-storage-body"
 
@@ -1374,6 +1377,7 @@ def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.Mon
         as_attachment=True,
         download_name='../../evil\r\nX-Injected: 1"résumé.txt',
     )
+    assert isinstance(safe_resp, FlaskResponse)
     cd = safe_resp.headers.get("Content-Disposition") or ""
     assert "\r" not in cd and "\n" not in cd
     assert ".." not in cd

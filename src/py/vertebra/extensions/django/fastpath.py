@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable
 from http import HTTPStatus
-from typing import Any, ClassVar, Self, cast, get_type_hints
+from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
 
 import msgspec
 
@@ -42,6 +42,12 @@ __all__ = (
 )
 
 _DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
+
+
+class _ViewDecorator(Protocol):
+    """Typed decorator returned by ``vertebra_view(...)`` when invoked with options."""
+
+    def __call__[F: Callable[..., Any]](self, target: F) -> F: ...
 
 
 class _PayloadTooLargeError(Exception):
@@ -316,15 +322,33 @@ class FastPath:
         return wrap_asgi_fastpath(self, fallback_app or _default_fallback)
 
 
+@overload
+def vertebra_view[F: Callable[..., Any]](
+    fn: F,
+    *,
+    methods: tuple[str, ...] | list[str] = ...,
+    status_code: int = ...,
+) -> F: ...
+
+
+@overload
 def vertebra_view(
-    fn: Callable[..., Any] | None = None,
+    fn: None = None,
+    *,
+    methods: tuple[str, ...] | list[str] = ...,
+    status_code: int = ...,
+) -> _ViewDecorator: ...
+
+
+def vertebra_view[F: Callable[..., Any]](
+    fn: F | None = None,
     *,
     methods: tuple[str, ...] | list[str] = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
     status_code: int = 200,
-) -> Any:
+) -> F | _ViewDecorator:
     """Mark a Django view function as eligible for the zero-copy Vertebra fastpath."""
 
-    def _decorate(target: Callable[..., Any]) -> Callable[..., Any]:
+    def _decorate[G: Callable[..., Any]](target: G) -> G:
         dyn = cast("Any", target)
         dyn.__vertebra_fastpath__ = True
         dyn.__vertebra_methods__ = tuple(m.upper() for m in methods)

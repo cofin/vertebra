@@ -38,6 +38,11 @@ from vertebra.server._asgi._wire import (
     compile_guard_pattern,
     is_static_route,
 )
+from vertebra.server._asgi._ws_bridge import (
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+    AsgiWebSocketTarget,
+)
 
 __all__ = (
     "DEFAULT_SSE_HEADERS",
@@ -53,6 +58,9 @@ __all__ = (
     "AsgiSend",
     "AsgiStreamReceive",
     "AsgiStreamSend",
+    "AsgiWebSocketRegistry",
+    "AsgiWebSocketRequest",
+    "AsgiWebSocketTarget",
     "ChunkCallback",
     "HeaderFilter",
     "PathSendResponse",

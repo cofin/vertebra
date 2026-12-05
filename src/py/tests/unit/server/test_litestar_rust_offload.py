@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 
@@ -543,7 +543,7 @@ def test_is_default_local_filesystem_rejects_non_local_adapters() -> None:
 
     obj_fs = ObjectStoreFileSystemAdapter("memory://")
     assert _is_default_local_filesystem(obj_fs) is False
-    assert _is_default_local_filesystem(FileSystemAdapter(obj_fs)) is False
+    assert _is_default_local_filesystem(FileSystemAdapter(cast("Any", obj_fs))) is False
 
     class _CustomSubFS(BaseLocalFileSystem):
         pass

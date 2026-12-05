@@ -33,8 +33,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from starlette.authentication import AuthCredentials, AuthenticationBackend, requires
+from starlette.background import BackgroundTask
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request
@@ -1162,7 +1164,7 @@ async def test_fastapi_offload_middleware_streaming_single_execution_and_cors(
     @app.get("/with-bg")
     async def with_bg() -> Response:
         hits["stream"] += 1
-        return Response(content=b"done", media_type="text/plain", background=_on_bg)
+        return Response(content=b"done", media_type="text/plain", background=BackgroundTask(_on_bg))
 
     plugin = VertebraPlugin(app)
     plugin.ensure_finalized(app)
@@ -1239,63 +1241,63 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
     if case_name == "multi_body":
 
         @app.post("/t")
-        async def _h(a: _PydanticItem, b: _PydanticItem) -> dict[str, Any]:
+        async def _h_multi_body(a: _PydanticItem, b: _PydanticItem) -> dict[str, Any]:
             return {"a": a.name, "b": b.name}
 
     elif case_name == "embed_body":
         embed_body: Any = Body(embed=True)
 
         @app.post("/t")
-        async def _h(a: _PydanticItem = embed_body) -> dict[str, Any]:
+        async def _h_embed_body(a: _PydanticItem = embed_body) -> dict[str, Any]:
             return {"a": a.name}
 
     elif case_name == "form_field":
 
         @app.post("/t")
-        async def _h(field: str = Form(...)) -> dict[str, str]:
+        async def _h_form_field(field: str = Form(...)) -> dict[str, str]:
             return {"field": field}
 
     elif case_name == "file_field":
 
         @app.post("/t")
-        async def _h(data: bytes = File(...)) -> dict[str, int]:
+        async def _h_file_field(data: bytes = File(...)) -> dict[str, int]:
             return {"len": len(data)}
 
     elif case_name == "upload_file":
 
         @app.post("/t")
-        async def _h(upload: UploadFile) -> dict[str, str]:
+        async def _h_upload_file(upload: UploadFile) -> dict[str, str]:
             return {"name": upload.filename or ""}
 
     elif case_name == "constrained_query":
 
         @app.get("/t")
-        async def _h(q: str = Query("ok", min_length=2)) -> dict[str, str]:
+        async def _h_constrained_query(q: str = Query("ok", min_length=2)) -> dict[str, str]:
             return {"q": q}
 
     elif case_name == "aliased_query":
 
         @app.get("/t")
-        async def _h(q: str = Query("ok", alias="query_text")) -> dict[str, str]:
+        async def _h_aliased_query(q: str = Query("ok", alias="query_text")) -> dict[str, str]:
             return {"q": q}
 
     elif case_name == "header_param":
 
         @app.get("/t")
-        async def _h(x_tok: str = Header(...)) -> dict[str, str]:
+        async def _h_header_param(x_tok: str = Header(...)) -> dict[str, str]:
             return {"tok": x_tok}
 
     elif case_name == "cookie_param":
 
         @app.get("/t")
-        async def _h(sid: str = Cookie(...)) -> dict[str, str]:
+        async def _h_cookie_param(sid: str = Cookie(...)) -> dict[str, str]:
             return {"sid": sid}
 
     else:
         list_query: Any = Query(default=[])
 
         @app.get("/t")
-        async def _h(tags: list[str] = list_query) -> dict[str, list[str]]:
+        async def _h_list_query(tags: list[str] = list_query) -> dict[str, list[str]]:
             return {"tags": tags}
 
     fp = FastPath.from_app(app)
@@ -1513,6 +1515,7 @@ def test_fastapi_plugin_refinalizes_on_lifespan_routes_jwt_middleware_and_webmcp
         assert "/late" in schema["paths"]
 
     webmcp_route = next(r for r in app.routes if getattr(r, "path", None) == "/.well-known/webmcp.json")
+    assert isinstance(webmcp_route, Route)
     manifest_resp = asyncio.run(webmcp_route.endpoint(None))
     assert isinstance(manifest_resp.body, bytes)
 
@@ -1531,3 +1534,48 @@ def test_fastapi_plugin_refinalizes_on_lifespan_routes_jwt_middleware_and_webmcp
         ok = client.get("/protected", headers={"Authorization": f"Bearer {token}"})
         assert ok.status_code == 200
         assert ok.json() == {"sub": "u-42"}
+
+
+@pytest.mark.parametrize(
+    ("template", "request_path", "expected_params"),
+    [
+        pytest.param("/items/{item_id}.json", "/items/widget-42.json", {"item_id": "widget-42"}, id="suffix-str"),
+        pytest.param("/items/{item_id:int}.json", "/items/42.json", {"item_id": 42}, id="suffix-int"),
+        pytest.param("/items/{item_id:int}.json", "/items/not-an-int.json", None, id="suffix-int-mismatch"),
+        pytest.param(
+            "/files/report-{name}-v{version:int}.csv",
+            "/files/report-q4-v3.csv",
+            {"name": "q4", "version": 3},
+            id="multi-inline",
+        ),
+        pytest.param("/items/{item_id}.json", "/items/widget-42.xml", None, id="wrong-suffix"),
+    ],
+)
+def test_fastapi_router_inline_partial_segment_parameters(
+    template: str,
+    request_path: str,
+    expected_params: dict[str, Any] | None,
+) -> None:
+    """FastAPI RouterTable delegates fallback regex compilation to shared routing for inline partial-segment params."""
+
+    async def _endpoint() -> dict[str, bool]:
+        return {"ok": True}
+
+    route_stub = SimpleNamespace(
+        path=template,
+        endpoint=_endpoint,
+        methods=["GET"],
+        status_code=200,
+        name="inline_route",
+        dependant=None,
+        body_field=None,
+        response_field=None,
+    )
+    table = RouteCompiler().compile(SimpleNamespace(routes=[route_stub]))
+    matched = table.match_with_params("GET", request_path)
+    if expected_params is None:
+        assert matched is None
+    else:
+        assert matched is not None
+        assert matched[0].path_template == template
+        assert matched[1] == expected_params

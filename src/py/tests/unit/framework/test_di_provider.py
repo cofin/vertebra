@@ -387,9 +387,10 @@ def test_provide_parenthesized_and_provider_call() -> None:
     assert class_provider.resolved_kind is ProviderKind.TYPE
     assert class_provider.return_type is SampleService
 
+    invalid_scope: Any = _sync_service_fn
     with pytest.raises(DIRegistrationError):
-        provide(cast_any := _sync_service_fn)
-    assert cast_any is _sync_service_fn
+        provide(invalid_scope)
+    assert invalid_scope is _sync_service_fn
 
     mutable_ref: Any = bare_type
     with pytest.raises(AttributeError):

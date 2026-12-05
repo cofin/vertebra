@@ -49,7 +49,7 @@ def create_mcp_plugin(
             "2025-11-25",
         }.issubset(supported)
     ):
-        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.20.2")
+        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.21.0")
     resolved = (
         config
         if config is not None

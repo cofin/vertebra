@@ -398,11 +398,26 @@ impl AsgiScope {
                 t.into_any().unbind()
             }
             11 => {
+                let (ip_obj, port_val): (Py<PyAny>, i32) = match self.batch.peer_addr(self.index) {
+                    Some(addr) => {
+                        let ip = addr.ip();
+                        let ip_py = if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                            pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind()
+                        } else {
+                            PyString::new(py, &ip.to_string()).into_any().unbind()
+                        };
+                        (ip_py, i32::from(addr.port()))
+                    }
+                    None => (
+                        pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
+                        0,
+                    ),
+                };
                 let t = PyTuple::new(
                     py,
                     [
-                        pyo3::intern!(py, "127.0.0.1").clone().into_any(),
-                        0i32.into_pyobject(py)?.into_any(),
+                        ip_obj.bind(py).clone(),
+                        port_val.into_pyobject(py)?.into_any(),
                     ],
                 )?;
                 t.into_any().unbind()

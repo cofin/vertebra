@@ -16,9 +16,13 @@ from vertebra.server._routing import (
     RouterTable as CoreRouterTable,
 )
 from vertebra.server._routing import (
+    _compile_match_regex,
     convert_path_params,
     make_handler_id,
     normalize_path_for_matchit,
+)
+from vertebra.server._routing import (
+    _extract_param_types_from_path as _extract_core_param_types,
 )
 
 __all__ = (
@@ -31,7 +35,6 @@ __all__ = (
     "normalize_path_for_matchit",
 )
 
-_SEGMENT_PARAM_RE = re.compile(r"^\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_]+))?\}$")
 _ANNOTATION_TYPE_NAMES: dict[Any, str] = {
     int: "int",
     float: "float",
@@ -192,11 +195,7 @@ def _mount_has_isolated_stack(route: Any) -> bool:
 
 
 def _extract_param_types_from_path(path: str, dependant: Any = None) -> dict[str, str]:
-    param_types: dict[str, str] = {}
-    for segment in path.split("/"):
-        matched = _SEGMENT_PARAM_RE.match(segment)
-        if matched is not None:
-            param_types[matched.group(1)] = matched.group(2) or "str"
+    param_types = _extract_core_param_types(path)
     for field in getattr(dependant, "path_params", None) or ():
         name = getattr(field, "name", None)
         if not isinstance(name, str):
@@ -208,22 +207,6 @@ def _extract_param_types_from_path(path: str, dependant: Any = None) -> dict[str
         if type_name is not None:
             param_types[name] = type_name
     return param_types
-
-
-def _compile_match_regex(path_template: str) -> re.Pattern[str]:
-    parts: list[str] = []
-    for segment in path_template.split("/"):
-        matched = _SEGMENT_PARAM_RE.match(segment)
-        if matched is None:
-            parts.append(re.escape(segment))
-            continue
-        param_name, param_type = matched.group(1), matched.group(2) or "str"
-        if param_type == "path":
-            parts.append(f"(?P<{param_name}>.+)")
-        else:
-            parts.append(f"(?P<{param_name}>[^/]+)")
-    pattern = "/".join(parts) or "/"
-    return re.compile(f"^{pattern}$")
 
 
 def _allocate_handler_id(

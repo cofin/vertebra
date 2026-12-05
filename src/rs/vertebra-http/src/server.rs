@@ -871,6 +871,7 @@ fn configure_auto_builder(
     {
         let mut h2 = builder.http2();
         h2.timer(TokioTimer::new())
+            .enable_connect_protocol()
             .adaptive_window(config.h2_adaptive_window)
             .initial_stream_window_size(config.h2_initial_stream_window_size)
             .initial_connection_window_size(config.h2_initial_connection_window_size)
@@ -935,7 +936,7 @@ async fn serve_plain(
                 state.config.keepalive_timeout,
             ));
             let builder = configure_auto_builder(&state.config, false).http2_only();
-            let conn = builder.serve_connection(
+            let conn = builder.serve_connection_with_upgrades(
                 io,
                 service_fn(move |req: Request<Incoming>| {
                     let state = Arc::clone(&state);

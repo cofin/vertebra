@@ -696,7 +696,7 @@ impl BatchBridge {
                 method_tag: req.method_tag,
                 http_version_tag: req.http_version_tag,
                 request_flags: 0,
-                _pad: 0,
+                peer_addr_len: 0,
                 path_params_len: 0,
                 handler_id: req.handler_id,
                 correlation_id: req.correlation_id,

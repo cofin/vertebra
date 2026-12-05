@@ -6,7 +6,7 @@ import logging
 import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pytest
 
@@ -66,6 +66,12 @@ def _header_map(response: Any) -> dict[str, str]:
 def _spec_for(app: Vertebra, path: str) -> HandlerSpec:
     hid = next(hid for hid, info in app.handler_index.items() if info.path == path)
     return compile_handler_spec(app._handlers[hid])
+
+
+def _single_plan(req: _Req, spec: HandlerSpec) -> BatchDispatchPlan:
+    if spec.is_async:
+        return BatchDispatchPlan(async_native=[(0, req, spec)])
+    return BatchDispatchPlan(sync_native=[(0, req, spec)])
 
 
 def _dispatch_async(
@@ -875,18 +881,17 @@ def test_guard_rejects_before_handler_body_or_param_validation(mode: str) -> Non
         app = Vertebra(route_handlers=[handler])
 
     spec = _spec_for(app, "/items")
-    bucket = "async_native" if spec.is_async else "sync_native"
 
     denied_req = _Req(request_id=1, method="POST", path="/items", headers={"x-role": "guest"})
     denied_req.body = b"{not-valid-json"
-    denied_responses = _dispatch_async(BatchDispatchPlan(**{bucket: [(0, denied_req, spec)]}))
+    denied_responses = _dispatch_async(_single_plan(denied_req, spec))
     assert denied_responses[0].status == 403
     assert "handler" not in events
 
     events.clear()
     allowed_req = _Req(request_id=2, method="POST", path="/items", headers={"x-role": "admin"})
     allowed_req.body = b"{not-valid-json"
-    allowed_responses = _dispatch_async(BatchDispatchPlan(**{bucket: [(0, allowed_req, spec)]}))
+    allowed_responses = _dispatch_async(_single_plan(allowed_req, spec))
     assert allowed_responses[0].status == 400
     assert events[0] == "guard:admin"
     assert "handler" not in events
@@ -915,8 +920,7 @@ def test_di_context_direct_injection_in_guards_and_handlers(is_async: bool) -> N
             return {"scope": di.scope}
 
     spec = _spec_for(Vertebra(route_handlers=[handler]), "/ctx")
-    bucket = "async_native" if spec.is_async else "sync_native"
-    responses = _dispatch_async(BatchDispatchPlan(**{bucket: [(0, _Req(request_id=10, path="/ctx"), spec)]}))
+    responses = _dispatch_async(_single_plan(_Req(request_id=10, path="/ctx"), spec))
     assert responses[0].status == 200
     assert decode_json(responses[0].body) == {"scope": "handler"}
     assert seen == ["guard:request", "handler:handler"]
@@ -944,13 +948,12 @@ def test_guard_rejection_closes_request_upload_resources(is_async: bool) -> None
         async def _aclose() -> None:
             closed.append("aclose")
 
-        req.aclose_uploads = _aclose
+        cast("Any", req).aclose_uploads = _aclose
     else:
-        req.close_uploads = lambda: closed.append("close")
+        cast("Any", req).close_uploads = lambda: closed.append("close")
 
     spec = _spec_for(Vertebra(route_handlers=[upload]), "/upload")
-    bucket = "async_native" if spec.is_async else "sync_native"
-    responses = _dispatch_async(BatchDispatchPlan(**{bucket: [(0, req, spec)]}))
+    responses = _dispatch_async(_single_plan(req, spec))
     assert responses[0].status == 403
     assert closed == ["aclose" if is_async else "close"]
 
