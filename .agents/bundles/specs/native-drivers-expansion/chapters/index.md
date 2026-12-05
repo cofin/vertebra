@@ -1,0 +1,19 @@
+# Chapters: `native-drivers-expansion`
+
+Chapter catalog for [Native Drivers for Databricks SQL, MongoDB, IBM Db2 LUW, and SAP ASE](../spec.md).
+
+Chapters execute in sequence because every new companion wheel updates the same shared repository files.
+
+| Chapter | Title | Depends on | Planning | State |
+| --- | --- | --- | --- | --- |
+| `ch01-databricks` | [Native Databricks SQL Driver Wheel](ch01-databricks/spec.md) | none | complete | planned |
+| `ch02-mongodb` | [Native MongoDB Driver Wheel](ch02-mongodb/spec.md) | `ch01-databricks` | complete | planned |
+| `ch03-db2` | [Native IBM Db2 LUW Driver Wheel](ch03-db2/spec.md) | `ch02-mongodb` | complete | planned |
+| `ch04-sybase` | [Native SAP ASE Driver Wheel](ch04-sybase/spec.md) | `ch03-db2` | complete | planned |
+
+## Sequencing Summary
+
+- `ch01-databricks` (`27` tasks) introduces `vertebra._databricks` (`DATABRICKS_DIALECT_TAG = 13`) and fixes the stale TLS comment in `src/rs/vertebra-db/src/connection.rs`.
+- `ch02-mongodb` (`25` tasks) introduces `vertebra._mongodb` (`MONGODB_DIALECT_TAG = 14`) with a non-SQL document API, ORDS compatibility, and `DocumentConformanceSpec`.
+- `ch03-db2` (`31` tasks) introduces `vertebra._db2` (`DB2_DIALECT_TAG = 15`) using `justybase-db2 = "=0.1.0-alpha.3"` and streaming `Db2RowReader` Arrow conversion.
+- `ch04-sybase` (`32` tasks) introduces `vertebra._sybase` (`SYBASE_DIALECT_TAG = 16`) with an in-house clean-room TDS `5.0` wire protocol client.
