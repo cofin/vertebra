@@ -799,7 +799,7 @@ async def test_native_async_cancel_inflight_and_queued_completion_race() -> None
 
 @pytest.mark.parametrize("client_cls", [SyncPostgresClient, AsyncPostgresClient])
 def test_native_constructor_signature_parity(client_cls: type[Any]) -> None:
-    """Verify SyncPostgresClient and AsyncPostgresClient expose identical 25-parameter keyword-only signatures."""
+    """Verify SyncPostgresClient and AsyncPostgresClient expose identical keyword-only signatures."""
     sig = inspect.signature(client_cls)
     expected: list[tuple[str, Any]] = [
         ("user", inspect.Parameter.empty),
@@ -809,6 +809,7 @@ def test_native_constructor_signature_parity(client_cls: type[Any]) -> None:
         ("password", None),
         ("unix_socket", None),
         ("sslmode", "verify-full"),
+        ("tls_profile", "compatible"),
         ("ca_pem", None),
         ("client_cert_pem", None),
         ("client_key_pem", None),
@@ -1681,3 +1682,41 @@ def test_postgres_cloud_auth_loopback_targets_keep_explicit_sslmode(
     opts = build_native_client_options(cfg, env={})
     assert opts.sslmode == explicit_mode
     assert opts.ca_pem is None
+
+
+@pytest.mark.parametrize("client_cls", [SyncPostgresClient, AsyncPostgresClient])
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"sslmode": "verify-full", "tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"sslmode": "disable", "tls_profile": "strict"}, "sslmode='disable'"),
+        ({"sslmode": "prefer", "tls_profile": "strict"}, "sslmode='prefer'"),
+    ],
+)
+def test_native_postgres_client_rejects_invalid_tls_profile(
+    client_cls: type[Any],
+    kwargs: dict[str, Any],
+    match_pattern: str,
+) -> None:
+    """Native PostgreSQL clients reject an unknown `tls_profile` and `strict` with a plaintext-capable `sslmode`."""
+    with pytest.raises(Exception, match=match_pattern) as exc_info:
+        client_cls(user="alice", database="app", host="db.internal", **kwargs)
+    assert not isinstance(exc_info.value, TypeError)
+
+
+@pytest.mark.parametrize("client_cls", [SyncPostgresClient, AsyncPostgresClient])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sslmode": "prefer"},
+        {"sslmode": "disable", "tls_profile": "compatible"},
+        {"sslmode": "require", "tls_profile": "strict"},
+        {"sslmode": "verify-ca", "tls_profile": "strict"},
+        {"sslmode": "verify-full", "tls_profile": "strict"},
+        {"sslmode": "prefer", "tls_profile": "strict", "cloud_sql_instance": "proj-a:us-central1:inst-1"},
+    ],
+)
+def test_native_postgres_client_accepts_valid_tls_profile(client_cls: type[Any], kwargs: dict[str, Any]) -> None:
+    """Native PostgreSQL clients accept `compatible` everywhere and `strict` with a TLS-only `sslmode` or connector."""
+    client = client_cls(user="alice", database="app", host="db.internal", **kwargs)
+    assert client is not None

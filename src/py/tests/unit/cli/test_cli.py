@@ -396,6 +396,136 @@ def test_banner_receives_startup_summary(
     assert "1 route" in result.output
 
 
+_TLS_ENV_KEYS = ("VERTEBRA_TLS_CERT", "VERTEBRA_TLS_KEY", "VERTEBRA_TLS_PROFILE")
+
+
+@pytest.fixture
+def tls_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+    """Create placeholder certificate and key files and clear inherited ``VERTEBRA_TLS_*`` values."""
+    for key in _TLS_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    cert, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert.write_text("test-token-placeholder")
+    key_file.write_text("test-token-placeholder")
+    return cert, key_file
+
+
+def test_run_help_shows_tls_profile_choices(runner: CliRunner) -> None:
+    """Verify ``vtb run --help`` lists ``--tls-profile`` with its choices and default."""
+    result = runner.invoke(cli, ["run", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--tls-profile [compatible|strict]" in result.output
+    assert "[default: compatible]" in result.output
+
+
+@pytest.mark.parametrize(
+    ("with_tls", "inherited", "args", "expected"),
+    [
+        (False, None, [], "compatible"),
+        (True, None, [], "compatible"),
+        (True, None, ["--tls-profile", "compatible"], "compatible"),
+        (True, None, ["--tls-profile", "strict"], "strict"),
+        (True, None, ["--tls-profile", "STRICT"], "strict"),
+        (True, "strict", [], "strict"),
+        (True, "Strict", [], "strict"),
+        (True, "", [], "compatible"),
+        (True, "strict", ["--tls-profile", "compatible"], "compatible"),
+        (False, "compatible", [], "compatible"),
+    ],
+    ids=[
+        "default-plaintext",
+        "default-tls",
+        "explicit-compatible",
+        "explicit-strict",
+        "strict-any-case",
+        "inherited-strict",
+        "inherited-strict-any-case",
+        "inherited-blank",
+        "flag-over-inherited",
+        "inherited-compatible-plaintext",
+    ],
+)
+def test_run_forwards_tls_profile(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    launch: dict[str, Any],
+    tls_files: tuple[Path, Path],
+    with_tls: bool,
+    inherited: str | None,
+    args: list[str],
+    expected: str,
+) -> None:
+    """Verify ``vtb run`` exports the flag, then inherited ``VERTEBRA_TLS_PROFILE``, then ``compatible``."""
+    cert, key_file = tls_files
+    if inherited is not None:
+        monkeypatch.setenv("VERTEBRA_TLS_PROFILE", inherited)
+    tls_args = ["--tls-cert", str(cert), "--tls-key", str(key_file)] if with_tls else []
+
+    result = runner.invoke(cli, ["run", "sample_app:app", "--no-banner", *tls_args, *args])
+
+    assert result.exit_code == 0, result.output
+    env = launch["env"]
+    assert env["VERTEBRA_TLS_PROFILE"] == expected
+    assert ("VERTEBRA_TLS_CERT" in env, "VERTEBRA_TLS_KEY" in env) == (with_tls, with_tls)
+
+
+def test_run_strict_tls_profile_accepts_inherited_certificate_and_key(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, launch: dict[str, Any], tls_files: tuple[Path, Path]
+) -> None:
+    """Verify a certificate and key inherited from the environment satisfy ``--tls-profile strict``."""
+    cert, key_file = tls_files
+    monkeypatch.setenv("VERTEBRA_TLS_CERT", str(cert))
+    monkeypatch.setenv("VERTEBRA_TLS_KEY", str(key_file))
+
+    result = runner.invoke(cli, ["run", "sample_app:app", "--no-banner", "--tls-profile", "strict"])
+
+    assert result.exit_code == 0, result.output
+    env = launch["env"]
+    assert (env["VERTEBRA_TLS_PROFILE"], env["VERTEBRA_TLS_CERT"], env["VERTEBRA_TLS_KEY"]) == (
+        "strict",
+        str(cert),
+        str(key_file),
+    )
+
+
+@pytest.mark.parametrize(
+    ("inherited", "args", "expected_error"),
+    [
+        (None, ["--tls-profile", "strict"], "--tls-profile strict requires both --tls-cert and --tls-key"),
+        ("strict", [], "--tls-profile strict requires both --tls-cert and --tls-key"),
+        (None, ["--tls-profile", "strict", "--tls-cert", "cert.pem"], "Both --tls-cert and --tls-key must be"),
+        (None, ["--tls-profile", "modern"], "'modern' is not one of 'compatible', 'strict'"),
+        ("modern", [], "'modern' is not one of 'compatible', 'strict'"),
+    ],
+    ids=[
+        "strict-flag-plaintext",
+        "strict-inherited-plaintext",
+        "strict-cert-only",
+        "unknown-flag",
+        "unknown-inherited",
+    ],
+)
+def test_run_rejects_unusable_tls_profile(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    launch: dict[str, Any],
+    tls_files: tuple[Path, Path],
+    inherited: str | None,
+    args: list[str],
+    expected_error: str,
+) -> None:
+    """Verify ``strict`` without a certificate and key, and unknown profile names, are usage errors."""
+    if inherited is not None:
+        monkeypatch.setenv("VERTEBRA_TLS_PROFILE", inherited)
+
+    result = runner.invoke(cli, ["run", "sample_app:app", "--no-banner", *args])
+
+    assert result.exit_code == 2, result.output
+    assert expected_error in " ".join(result.output.split())
+    assert "env" not in launch
+
+
 @pytest.mark.parametrize(
     ("command", "args"),
     [("run", []), ("dev", ["--log-format", "plain"])],

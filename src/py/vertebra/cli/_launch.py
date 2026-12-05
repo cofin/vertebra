@@ -5,21 +5,52 @@ import sys
 import sysconfig
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import msgspec
 
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.server._mounts import MountSpec, serialize_mount_specs
 from vertebra.server.platform import CgroupQuota
 from vertebra.utils.config_tools import read_pyproject_section
 
 __all__ = (
+    "TLS_PROFILE_CHOICES",
     "ServerLaunchEnv",
+    "export_tls_profile",
     "is_free_threaded_runtime",
     "load_logging_pyproject_config",
     "load_workers_pyproject_config",
     "parse_lane_concurrency_map",
 )
+
+TLS_PROFILE_CHOICES: Final = ("compatible", "strict")
+"""Values accepted by ``--tls-profile`` and ``VERTEBRA_TLS_PROFILE``."""
+
+
+def export_tls_profile(env: dict[str, str], tls_profile: str, *, cert_option: str, key_option: str) -> None:
+    """Write ``VERTEBRA_TLS_PROFILE`` into the launch environment.
+
+    Call this after the certificate and key options have been written to ``env`` so a
+    certificate and key inherited from the parent environment also satisfy the check.
+
+    Args:
+        env: Launch environment passed to the server process.
+        tls_profile: Profile name from ``TLS_PROFILE_CHOICES`` in any letter case.
+        cert_option: Command-line option that names the certificate, used in the error message.
+        key_option: Command-line option that names the private key, used in the error message.
+
+    Raises:
+        CLIError: If the ``strict`` profile is selected without both a certificate and a key.
+    """
+    profile = tls_profile.strip().lower()
+    if profile == "strict" and not (env.get("VERTEBRA_TLS_CERT") and env.get("VERTEBRA_TLS_KEY")):
+        raise CLIError(
+            f"--tls-profile strict requires both {cert_option} and {key_option}",
+            hint="The strict profile only applies to HTTPS listeners.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    env["VERTEBRA_TLS_PROFILE"] = profile
 
 
 def is_free_threaded_runtime() -> bool:

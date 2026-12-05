@@ -84,6 +84,7 @@ class SyncMySQLClient:
         ssl_ca: str | None = None,
         ssl_cert: str | None = None,
         ssl_key: str | None = None,
+        tls_profile: str = "compatible",
         connect_timeout_ms: int = 10000,
         read_timeout_ms: int = 30000,
         write_timeout_ms: int = 30000,
@@ -112,6 +113,8 @@ class SyncMySQLClient:
     def database(self) -> str: ...
     @property
     def ssl_mode(self) -> str: ...
+    @property
+    def tls_profile(self) -> str: ...
     @property
     def statement_cache_size(self) -> int: ...
     @property
@@ -184,6 +187,7 @@ class AsyncMySQLClient:
         ssl_ca: str | None = None,
         ssl_cert: str | None = None,
         ssl_key: str | None = None,
+        tls_profile: str = "compatible",
         connect_timeout_ms: int = 10000,
         read_timeout_ms: int = 30000,
         write_timeout_ms: int = 30000,
@@ -212,6 +216,8 @@ class AsyncMySQLClient:
     def database(self) -> str: ...
     @property
     def ssl_mode(self) -> str: ...
+    @property
+    def tls_profile(self) -> str: ...
     @property
     def statement_cache_size(self) -> int: ...
     @property

@@ -26,6 +26,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["rustls-provider"] }
 webpki-root-certs = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

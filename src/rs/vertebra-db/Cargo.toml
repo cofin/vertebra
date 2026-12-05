@@ -80,7 +80,7 @@ gcp = [
     "vertebra-core/gcp-auth",
 ]
 pyo3 = ["dep:pyo3", "dep:tokio", "vertebra-core/pyo3"]
-rustls-provider = ["dep:rustls"]
+rustls-provider = ["dep:rustls", "vertebra-core/rustls-provider"]
 transport = [
     "dialer",
     "rustls-provider",

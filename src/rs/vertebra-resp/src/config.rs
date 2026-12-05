@@ -22,6 +22,7 @@ use url::Url;
 use vertebra_core::gcp_auth::{GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule};
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 
+use crate::TlsProfile;
 use crate::ensure_rustls_provider;
 use crate::error::RespError;
 
@@ -390,6 +391,7 @@ pub struct RespConfig {
     pub tls_key_pem: Option<String>,
     pub tls_server_name: Option<String>,
     pub tls_insecure: bool,
+    pub tls_profile: TlsProfile,
     pub tls_config: Option<Arc<ClientConfig>>,
     pub pool_min_size: usize,
     pub pool_max_size: usize,
@@ -417,6 +419,35 @@ pub struct RespConfig {
 
 /// Backward-compatible alias for Valkey callers.
 pub type ValkeyConfigInner = RespConfig;
+
+/// Parse a `tls_profile` option value (`compatible` or `strict`) into a [`TlsProfile`].
+pub fn parse_tls_profile(raw: &str) -> Result<TlsProfile, RespError> {
+    TlsProfile::parse(raw).map_err(|e| RespError::config(e.to_string()))
+}
+
+/// Combine the `tls_profile` argument with an optional `tls_profile` URL query value and
+/// reject [`TlsProfile::Strict`] on a connection that does not use TLS.
+///
+/// `Strict` in either place selects the strict profile, so a URL cannot relax an explicit
+/// argument and an argument cannot relax a URL.
+fn resolve_tls_profile(
+    argument: TlsProfile,
+    url_value: Option<TlsProfile>,
+    tls_enabled: bool,
+    tls_hint: &str,
+) -> Result<TlsProfile, RespError> {
+    let profile = if url_value == Some(TlsProfile::Strict) {
+        TlsProfile::Strict
+    } else {
+        argument
+    };
+    if profile == TlsProfile::Strict && !tls_enabled {
+        return Err(RespError::config(format!(
+            "tls_profile `strict` requires a TLS connection; {tls_hint}"
+        )));
+    }
+    Ok(profile)
+}
 
 /// Normalize and validate a Redis connection URL scheme (`redis://`, `rediss://`, `unix://`).
 pub fn normalize_redis_url(raw: &str) -> Result<String, RespError> {
@@ -475,6 +506,7 @@ impl RespConfig {
             None,
             None,
             false,
+            TlsProfile::Compatible,
             None,
             1,
             16,
@@ -515,6 +547,7 @@ impl RespConfig {
         tls_key_pem: Option<String>,
         tls_server_name: Option<String>,
         tls_insecure: bool,
+        tls_profile: TlsProfile,
         unix_socket_path: Option<String>,
         pool_min_size: usize,
         pool_max_size: usize,
@@ -550,6 +583,7 @@ impl RespConfig {
         let mut parsed_connect_ms = connect_timeout_ms;
         let mut parsed_command_ms = command_timeout_ms;
         let mut parsed_client_name = client_name;
+        let mut url_tls_profile = None;
 
         if let Some(raw_url) = url {
             let trimmed = raw_url.trim();
@@ -652,6 +686,7 @@ impl RespConfig {
                     "client_name" if !v.is_empty() => {
                         parsed_client_name = Some(v.into_owned());
                     }
+                    "tls_profile" => url_tls_profile = Some(parse_tls_profile(&v)?),
                     _ => {}
                 }
             }
@@ -710,8 +745,16 @@ impl RespConfig {
             ));
         }
 
+        let tls_profile = resolve_tls_profile(
+            tls_profile,
+            url_tls_profile,
+            parsed_tls,
+            "use a `valkeys://` URL or set `tls=True`",
+        )?;
+
         let tls_config = if parsed_tls {
             Some(build_rustls_client_config(
+                tls_profile,
                 tls_ca_pem.as_deref(),
                 tls_cert_pem.as_deref(),
                 tls_key_pem.as_deref(),
@@ -762,6 +805,7 @@ impl RespConfig {
             tls_key_pem,
             tls_server_name,
             tls_insecure,
+            tls_profile,
             tls_config,
             pool_min_size,
             pool_max_size,
@@ -808,6 +852,7 @@ impl RespConfig {
         enable_gcp_iam_auth: bool,
         gcp_auth: Option<GcpAuthSource>,
         max_connections: usize,
+        tls_profile: TlsProfile,
     ) -> Result<Self, RespError> {
         ensure_rustls_provider();
 
@@ -838,6 +883,7 @@ impl RespConfig {
         let mut url_user: Option<String> = None;
         let mut url_pass: Option<String> = None;
         let mut parsed_tls = false;
+        let mut url_tls_profile = None;
         let target: RespTarget;
 
         if is_unix {
@@ -864,11 +910,15 @@ impl RespConfig {
                 )));
             }
             for pair in query_part.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k == "db"
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                if k == "db"
                     && let Ok(db_idx) = v.parse::<u16>()
                 {
                     parsed_db = db_idx;
+                } else if k == "tls_profile" {
+                    url_tls_profile = Some(parse_tls_profile(v)?);
                 }
             }
             parsed_host = "localhost".to_string();
@@ -910,6 +960,8 @@ impl RespConfig {
                     && let Ok(db_idx) = v.parse::<u16>()
                 {
                     parsed_db = db_idx;
+                } else if k == "tls_profile" {
+                    url_tls_profile = Some(parse_tls_profile(&v)?);
                 }
             }
             target = RespTarget::Tcp {
@@ -921,8 +973,21 @@ impl RespConfig {
         let effective_user = username.or(url_user);
         let effective_pass = password.or(url_pass);
 
+        let tls_profile = resolve_tls_profile(
+            tls_profile,
+            url_tls_profile,
+            parsed_tls,
+            "use a `rediss://` URL",
+        )?;
+
         let tls_config = if parsed_tls {
-            Some(build_rustls_client_config(None, None, None, false)?)
+            Some(build_rustls_client_config(
+                tls_profile,
+                None,
+                None,
+                None,
+                false,
+            )?)
         } else {
             None
         };
@@ -996,6 +1061,7 @@ impl RespConfig {
             tls_key_pem: None,
             tls_server_name: None,
             tls_insecure: false,
+            tls_profile,
             tls_config,
             pool_min_size: 1,
             pool_max_size: max_connections.max(1),
@@ -1179,7 +1245,11 @@ fn format_redacted_url(
 }
 
 /// Build a Rustls `ClientConfig` with WebPKI roots, optional custom CA bundle, and optional mTLS identity.
+///
+/// `profile` selects the protocol versions and key exchange groups for both the verified and
+/// the `insecure` configuration.
 pub fn build_rustls_client_config(
+    profile: TlsProfile,
     ca_pem: Option<&str>,
     client_cert_pem: Option<&str>,
     client_key_pem: Option<&str>,
@@ -1216,8 +1286,12 @@ pub fn build_rustls_client_config(
         }
     };
 
+    let builder = ClientConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
+        .with_protocol_versions(profile.protocol_versions())
+        .map_err(|e| RespError::config(format!("Invalid TLS profile configuration: {e}")))?;
+
     if insecure {
-        let builder = ClientConfig::builder()
+        let builder = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier));
         let cfg = match cert_pair {
@@ -1247,7 +1321,7 @@ pub fn build_rustls_client_config(
         }
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = builder.with_root_certificates(roots);
     let cfg = match cert_pair {
         Some((certs, key)) => builder
             .with_client_auth_cert(certs, key)
@@ -1312,4 +1386,364 @@ fn extract_capsule(capsule: &Bound<'_, PyCapsule>) -> Result<GcpAuthSource, Resp
     }
     .map_err(|e| RespError::config(format!("Invalid GcpTokenCacheCapsule: {e}")))?;
     Ok(GcpAuthSource::Handle(handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{CertificateParams, KeyPair};
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::{
+        ClientConnection, ConnectionCommon, NamedGroup, ProtocolVersion, ServerConfig,
+        ServerConnection, SideData,
+    };
+
+    use super::*;
+
+    struct TestServer {
+        ca_pem: String,
+        certs: Vec<CertificateDer<'static>>,
+        key_pem: String,
+    }
+
+    impl TestServer {
+        fn generate() -> Self {
+            let params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Self {
+                ca_pem: cert.pem(),
+                certs: vec![cert.der().clone()],
+                key_pem: key.serialize_pem(),
+            }
+        }
+
+        fn config(
+            &self,
+            versions: &[&'static rustls::SupportedProtocolVersion],
+            kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        ) -> Arc<ServerConfig> {
+            let mut provider = default_provider();
+            provider.kx_groups = kx_groups;
+            let key = rustls_pemfile::private_key(&mut Cursor::new(self.key_pem.as_bytes()))
+                .unwrap()
+                .unwrap();
+            Arc::new(
+                ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(versions)
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(self.certs.clone(), key)
+                    .unwrap(),
+            )
+        }
+
+        fn default_config(&self) -> Arc<ServerConfig> {
+            self.config(rustls::DEFAULT_VERSIONS, default_provider().kx_groups)
+        }
+    }
+
+    fn pump<A: SideData, B: SideData>(
+        from: &mut ConnectionCommon<A>,
+        to: &mut ConnectionCommon<B>,
+    ) -> Result<(), rustls::Error> {
+        let mut wire = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut wire).unwrap();
+        }
+        let mut remaining = wire.as_slice();
+        while !remaining.is_empty() {
+            to.read_tls(&mut remaining).unwrap();
+            to.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    fn handshake(
+        client_cfg: Arc<ClientConfig>,
+        server_cfg: Arc<ServerConfig>,
+    ) -> Result<(Option<ProtocolVersion>, Option<NamedGroup>), rustls::Error> {
+        let mut client =
+            ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap())?;
+        let mut server = ServerConnection::new(server_cfg)?;
+        for _ in 0..8 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            pump(&mut client, &mut server)?;
+            pump(&mut server, &mut client)?;
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        Ok((
+            client.protocol_version(),
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        ))
+    }
+
+    fn client_config(
+        profile: TlsProfile,
+        server: &TestServer,
+        insecure: bool,
+    ) -> Arc<ClientConfig> {
+        let ca_pem = (!insecure).then_some(server.ca_pem.as_str());
+        build_rustls_client_config(profile, ca_pem, None, None, insecure).unwrap()
+    }
+
+    fn group_names(cfg: &ClientConfig) -> Vec<NamedGroup> {
+        cfg.crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect()
+    }
+
+    #[test]
+    fn strict_profile_limits_verified_and_insecure_configs_to_tls13_hybrid_then_p384() {
+        let server = TestServer::generate();
+        for insecure in [false, true] {
+            let cfg = client_config(TlsProfile::Strict, &server, insecure);
+            assert_eq!(
+                group_names(&cfg),
+                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1],
+                "insecure={insecure}"
+            );
+            assert_eq!(
+                handshake(Arc::clone(&cfg), server.default_config()).unwrap(),
+                (
+                    Some(ProtocolVersion::TLSv1_3),
+                    Some(NamedGroup::X25519MLKEM768)
+                ),
+                "insecure={insecure}"
+            );
+            assert_eq!(
+                handshake(
+                    Arc::clone(&cfg),
+                    server.config(&[&rustls::version::TLS13], vec![kx_group::SECP384R1]),
+                )
+                .unwrap(),
+                (Some(ProtocolVersion::TLSv1_3), Some(NamedGroup::secp384r1)),
+                "insecure={insecure}"
+            );
+            assert!(
+                handshake(
+                    Arc::clone(&cfg),
+                    server.config(&[&rustls::version::TLS12], default_provider().kx_groups),
+                )
+                .is_err(),
+                "insecure={insecure}"
+            );
+            assert!(
+                handshake(
+                    cfg,
+                    server.config(&[&rustls::version::TLS13], vec![kx_group::X25519]),
+                )
+                .is_err(),
+                "insecure={insecure}"
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_profile_keeps_library_defaults_in_verified_and_insecure_configs() {
+        let server = TestServer::generate();
+        let default_groups: Vec<NamedGroup> = default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        for insecure in [false, true] {
+            let cfg = client_config(TlsProfile::Compatible, &server, insecure);
+            assert_eq!(group_names(&cfg), default_groups, "insecure={insecure}");
+            let (version, _) = handshake(
+                Arc::clone(&cfg),
+                server.config(&[&rustls::version::TLS12], default_provider().kx_groups),
+            )
+            .unwrap();
+            assert_eq!(
+                version,
+                Some(ProtocolVersion::TLSv1_2),
+                "insecure={insecure}"
+            );
+            assert_eq!(
+                handshake(
+                    cfg,
+                    server.config(&[&rustls::version::TLS13], vec![kx_group::X25519]),
+                )
+                .unwrap(),
+                (Some(ProtocolVersion::TLSv1_3), Some(NamedGroup::X25519)),
+                "insecure={insecure}"
+            );
+        }
+    }
+
+    fn build_valkey(
+        url: &str,
+        tls: Option<bool>,
+        profile: TlsProfile,
+    ) -> Result<RespConfig, RespError> {
+        RespConfig::build(
+            Some(url.to_string()),
+            "127.0.0.1".to_string(),
+            6379,
+            0,
+            None,
+            None,
+            tls,
+            None,
+            None,
+            None,
+            None,
+            false,
+            profile,
+            None,
+            1,
+            16,
+            5000,
+            5000,
+            8,
+            false,
+            Vec::new(),
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+            false,
+            Vec::new(),
+            4096,
+            None,
+            None,
+            false,
+            None,
+            true,
+            true,
+        )
+    }
+
+    fn build_redis(url: &str, profile: TlsProfile) -> Result<RespConfig, RespError> {
+        RespConfig::build_redis(
+            url,
+            None,
+            None,
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            8,
+            false,
+            Vec::new(),
+            4096,
+            None,
+            false,
+            None,
+            4,
+            profile,
+        )
+    }
+
+    #[test]
+    fn valkey_config_carries_the_profile_and_rejects_strict_without_tls() {
+        let default_cfg = RespConfig::from_url_str("valkeys://cache.internal/0").unwrap();
+        assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+        for cfg in [
+            build_valkey("valkeys://cache.internal/0", None, TlsProfile::Strict).unwrap(),
+            build_valkey("valkey://cache.internal/0", Some(true), TlsProfile::Strict).unwrap(),
+            build_valkey(
+                "valkeys://cache.internal/0?tls_profile=strict",
+                None,
+                TlsProfile::Compatible,
+            )
+            .unwrap(),
+            RespConfig::from_url_str("valkeys://cache.internal/0?tls_profile=Strict").unwrap(),
+        ] {
+            assert_eq!(cfg.tls_profile, TlsProfile::Strict);
+            assert_eq!(
+                group_names(cfg.tls_config.as_deref().unwrap()),
+                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]
+            );
+        }
+
+        let kept_strict = build_valkey(
+            "valkeys://cache.internal/0?tls_profile=compatible",
+            None,
+            TlsProfile::Strict,
+        )
+        .unwrap();
+        assert_eq!(kept_strict.tls_profile, TlsProfile::Strict);
+
+        for (url, tls, profile) in [
+            ("valkey://cache.internal/0", None, TlsProfile::Strict),
+            ("valkey://cache.internal/0", Some(false), TlsProfile::Strict),
+            ("unix:///var/run/valkey.sock", None, TlsProfile::Strict),
+            (
+                "valkey://cache.internal/0?tls_profile=strict",
+                None,
+                TlsProfile::Compatible,
+            ),
+        ] {
+            let message = build_valkey(url, tls, profile).unwrap_err().to_string();
+            assert!(message.contains("tls_profile `strict`"), "{message}");
+            assert!(message.contains("valkeys://"), "{message}");
+            assert!(message.contains("tls=True"), "{message}");
+        }
+
+        let message = RespConfig::from_url_str("valkeys://cache.internal/0?tls_profile=modern")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
+    }
+
+    #[test]
+    fn redis_config_carries_the_profile_and_rejects_strict_without_tls() {
+        let default_cfg = build_redis("rediss://cache.internal/0", TlsProfile::Compatible).unwrap();
+        assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+        for cfg in [
+            build_redis("rediss://cache.internal/0", TlsProfile::Strict).unwrap(),
+            build_redis(
+                "rediss://cache.internal/0?tls_profile=strict",
+                TlsProfile::Compatible,
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(cfg.tls_profile, TlsProfile::Strict);
+            assert_eq!(
+                group_names(cfg.tls_config.as_deref().unwrap()),
+                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]
+            );
+        }
+
+        for (url, profile) in [
+            ("redis://cache.internal/0", TlsProfile::Strict),
+            ("unix:///var/run/redis.sock", TlsProfile::Strict),
+            (
+                "redis://cache.internal/0?tls_profile=strict",
+                TlsProfile::Compatible,
+            ),
+            (
+                "unix:///var/run/redis.sock?tls_profile=strict",
+                TlsProfile::Compatible,
+            ),
+        ] {
+            let message = build_redis(url, profile).unwrap_err().to_string();
+            assert!(message.contains("tls_profile `strict`"), "{message}");
+            assert!(message.contains("rediss://"), "{message}");
+        }
+
+        let message = build_redis(
+            "rediss://cache.internal/0?tls_profile=modern",
+            TlsProfile::Compatible,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
+
+        assert_eq!(parse_tls_profile(" STRICT ").unwrap(), TlsProfile::Strict);
+    }
 }

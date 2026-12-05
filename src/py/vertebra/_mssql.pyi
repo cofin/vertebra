@@ -38,6 +38,7 @@ class SyncMSSQLClient:
         application_name: str | None = None,
         encryption: str | None = None,
         trust_server_certificate: bool | None = None,
+        tls_profile: str | None = None,
         ca_pem: bytes | None = None,
         client_cert_pem: bytes | None = None,
         client_key_pem: bytes | None = None,
@@ -70,6 +71,8 @@ class SyncMSSQLClient:
     def encryption(self) -> str: ...
     @property
     def trust_server_certificate(self) -> bool: ...
+    @property
+    def tls_profile(self) -> str: ...
     @property
     def pool_size(self) -> int: ...
     @property
@@ -155,6 +158,7 @@ class AsyncMSSQLClient:
         application_name: str | None = None,
         encryption: str | None = None,
         trust_server_certificate: bool | None = None,
+        tls_profile: str | None = None,
         ca_pem: bytes | None = None,
         client_cert_pem: bytes | None = None,
         client_key_pem: bytes | None = None,
@@ -187,6 +191,8 @@ class AsyncMSSQLClient:
     def encryption(self) -> str: ...
     @property
     def trust_server_certificate(self) -> bool: ...
+    @property
+    def tls_profile(self) -> str: ...
     @property
     def pool_size(self) -> int: ...
     @property

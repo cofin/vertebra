@@ -260,6 +260,7 @@ fn build_cloud_connect_options(
         target,
         connect_timeout: remaining,
         tls_mode: TlsMode::VerifyFull,
+        tls_profile: config.tls_profile,
         ca_pem: Some(prepared.server_ca_pem.clone()),
         client_cert_pem: Some(prepared.client_cert_chain_pem.clone()),
         client_key_pem: Some(prepared.client_key_pem.clone()),

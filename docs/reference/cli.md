@@ -58,6 +58,7 @@ vtb run [OPTIONS] [APP]
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
 | `--tls-cert` | `path` | - | Path to PEM certificate for HTTPS |
 | `--tls-key` | `path` | - | Path to PEM private key for HTTPS |
+| `--tls-profile` | `choice(compatible | strict)` | `"compatible"` | TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict (TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange) |
 | `--worker-only` | `flag` | `False` | Run background worker lanes with health probes only |
 | `--health-host` | `text` | - | Host for the --worker-only health probe (default: --host) |
 | `--health-port` | `integer range` | - | Port for the --worker-only health probe (default: --port) |

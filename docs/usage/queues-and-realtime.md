@@ -92,6 +92,52 @@ app = Vertebra(
 
 One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
 
+### Application columns and cancel requests on the Oracle queue store
+
+When the jobs table carries columns of your own, declare them on `SyncOracleQueueStore` or `AsyncOracleQueueStore`. Each `QueueExtraColumn` is written from `QueueEntry.metadata` on `enqueue()` and returned in `QueueEntry.metadata` by `get_entry()`, `list_entries()`, `get_entry_by_key()`, and `claim()`. `source` names the metadata key and defaults to the column name.
+
+```python
+from vertebra.db.adapters.oracle import AsyncOracleQueueStore
+from vertebra.db.driver import QueueEntry, QueueExtraColumn
+
+store = AsyncOracleQueueStore(
+    driver,
+    table_name="billing.jobs",
+    extra_columns=(
+        QueueExtraColumn("execution_id"),
+        QueueExtraColumn("tenant_code", source="tenant"),
+    ),
+    cancel_request_column="cancel_requested",
+)
+
+await store.enqueue(
+    QueueEntry(
+        job_id="job-1",
+        queue="exports",
+        task_name="exports.run",
+        payload=b"{}",
+        metadata={"execution_id": "exec-1", "tenant": "acme"},
+    )
+)
+```
+
+Your application owns the extra columns: `ensure_schema()` does not create them, and a metadata key that is missing binds `NULL`.
+
+`cancel()` moves a claimed job straight to `cancelled`. To let a long-running job unwind first, set `cancel_request_column` and call `request_cancel(job_id)`. The job stays claimed, and the worker sees the request on its next lease renewal:
+
+```python
+renewal = await store.renew_claims(
+    job_ids,
+    worker_id="worker-1",
+    lease_seconds=30.0,
+)
+for job_id in renewal.cancel_requested_job_ids:
+    await stop_job(job_id)
+    await store.cancel(job_id)
+```
+
+`renew_claims()` renews the leases and reports `touched_job_ids`, `missed_job_ids`, and `cancel_requested_job_ids` in one round trip. `ensure_schema()` adds the flag column when it is missing. The request stays set until the job reaches a terminal status, so a job that is requeued reports it again to the next worker. `WorkerRunner` and the Litestar queue backend renew leases with `heartbeat()` and do not act on cancel requests; use `renew_claims()` from a worker that drives the store directly.
+
 ## LiveState & Pub/Sub Channels
 
 Run the [live counter example](../examples/index.md#live-state) from the repository root.

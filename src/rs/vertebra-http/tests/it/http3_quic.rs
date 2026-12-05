@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use vertebra_core::bridge::BatchBridge;
+use vertebra_core::tls::TlsProfile;
 use vertebra_http::batcher::PendingRequest;
 use vertebra_http::body::{FrameReceiver, PendingResponse};
 use vertebra_http::config::{ServerConfig, TlsConfig, Topology};
@@ -482,6 +483,151 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
         .expect("server must drain cleanly on shutdown")
         .unwrap();
     let _ = driver_task.await;
+}
+
+/// Build a QUIC client endpoint that trusts `cert_der` and offers TLS 1.3 with `provider`.
+fn quic_client_endpoint(
+    cert_der: &[u8],
+    provider: rustls::crypto::CryptoProvider,
+) -> quinn::Endpoint {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+        .unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client_cfg)));
+    endpoint
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_strict_tls_profile_restricts_http3_key_exchange_groups() {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    let _guard = crate::lock_bridge();
+    let (cert_file, key_file, cert_der) = generate_test_tls_files();
+
+    let mut table = RouteTable::new();
+    table.insert("POST", "/echo");
+    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let dispatcher = Arc::new(Dispatcher::new());
+    let collector_tx = spawn_echo_and_stream_worker();
+
+    let listener = bind_tcp_with_free_udp_twin().await;
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        tls: Some(TlsConfig {
+            cert_path: cert_file.path().to_path_buf(),
+            key_path: key_file.path().to_path_buf(),
+            profile: TlsProfile::Strict,
+            ..Default::default()
+        }),
+        http3: Http3Config {
+            enabled: true,
+            ..Default::default()
+        },
+        ..ServerConfig::default()
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    for rejected_group in [kx_group::X25519, kx_group::SECP256R1] {
+        let endpoint = quic_client_endpoint(
+            &cert_der,
+            rustls::crypto::CryptoProvider {
+                kx_groups: vec![rejected_group],
+                ..default_provider()
+            },
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            endpoint.connect(addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("strict QUIC endpoint must answer the handshake")
+        .expect_err("strict QUIC endpoint must refuse groups outside its list");
+        assert!(
+            matches!(&err, quinn::ConnectionError::ConnectionClosed(close) if close.error_code == quinn::TransportErrorCode::crypto(0x28)),
+            "{:?}-only client must receive a handshake_failure alert, got {err:?}",
+            rejected_group.name()
+        );
+    }
+
+    for accepted_provider in [
+        TlsProfile::Strict.crypto_provider(),
+        rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::SECP384R1],
+            ..default_provider()
+        },
+    ] {
+        let endpoint = quic_client_endpoint(&cert_der, accepted_provider);
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            endpoint.connect(addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("strict QUIC handshake must finish")
+        .expect("strict QUIC endpoint must accept its own groups");
+        let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://localhost/echo")
+            .body(())
+            .unwrap();
+        let mut stream = send_req.send_request(request).await.unwrap();
+        stream
+            .send_data(Bytes::from_static(b"strict"))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut received = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            use bytes::Buf as _;
+            received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(received, b"h3-worker:strict");
+
+        drop(send_req);
+        endpoint.close(0u32.into(), b"done");
+        let _ = driver_task.await;
+    }
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server must drain cleanly on shutdown")
+        .unwrap();
 }
 
 #[tokio::test]

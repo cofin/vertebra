@@ -114,6 +114,8 @@ class OracleConnectionParams(TypedDict):
     """Verify server certificate distinguished name against descriptor."""
     ssl_server_cert_dn: NotRequired[str]
     """Expected server certificate distinguished name."""
+    tls_profile: NotRequired[str]
+    """TLS profile; only `compatible` is available for Oracle connections."""
     stmtcachesize: NotRequired[int]
     """Oracle client statement cache size."""
     edition: NotRequired[str]

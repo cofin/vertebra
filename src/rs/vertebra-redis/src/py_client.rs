@@ -13,7 +13,9 @@ use vertebra_resp::client::py_helpers::{
     py_to_redis_arg, slot_map_to_py_dict,
 };
 use vertebra_resp::codec::{RespValue, resp_to_py};
-use vertebra_resp::config::{RedisTopologyMode, RespConfig, extract_gcp_auth_source};
+use vertebra_resp::config::{
+    RedisTopologyMode, RespConfig, extract_gcp_auth_source, parse_tls_profile,
+};
 use vertebra_resp::error::RespError;
 
 use crate::pubsub::{AsyncRedisListener, SyncRedisListener};
@@ -51,8 +53,10 @@ fn build_engine_from_args(
     enable_gcp_iam_auth: bool,
     token_cache_capsule: Option<&Bound<'_, PyAny>>,
     max_connections: usize,
+    tls_profile: &str,
 ) -> PyResult<Arc<RespEngine>> {
     let mode = RedisTopologyMode::parse(topology).map_err(|e| e.to_py_err(py))?;
+    let tls_profile = parse_tls_profile(tls_profile).map_err(|e| e.to_py_err(py))?;
     let gcp_auth = match token_cache_capsule {
         Some(obj) if !obj.is_none() => Some(extract_gcp_auth_source(py, obj)?),
         _ => None,
@@ -75,6 +79,7 @@ fn build_engine_from_args(
         enable_gcp_iam_auth,
         gcp_auth,
         max_connections,
+        tls_profile,
     )
     .map_err(|e| e.to_py_err(py))?;
     Ok(RespEngine::new(Arc::new(cfg)))
@@ -260,7 +265,8 @@ impl SyncRedisClient {
         client_cache_ttl_seconds = None,
         enable_gcp_iam_auth = false,
         token_cache_capsule = None,
-        max_connections = 32
+        max_connections = 32,
+        tls_profile = "compatible"
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -282,6 +288,7 @@ impl SyncRedisClient {
         enable_gcp_iam_auth: bool,
         token_cache_capsule: Option<&Bound<'_, PyAny>>,
         max_connections: usize,
+        tls_profile: &str,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -302,6 +309,7 @@ impl SyncRedisClient {
             enable_gcp_iam_auth,
             token_cache_capsule,
             max_connections,
+            tls_profile,
         )?;
         Ok(Self { engine })
     }
@@ -766,7 +774,8 @@ impl AsyncRedisClient {
         client_cache_ttl_seconds = None,
         enable_gcp_iam_auth = false,
         token_cache_capsule = None,
-        max_connections = 32
+        max_connections = 32,
+        tls_profile = "compatible"
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -788,6 +797,7 @@ impl AsyncRedisClient {
         enable_gcp_iam_auth: bool,
         token_cache_capsule: Option<&Bound<'_, PyAny>>,
         max_connections: usize,
+        tls_profile: &str,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -808,6 +818,7 @@ impl AsyncRedisClient {
             enable_gcp_iam_auth,
             token_cache_capsule,
             max_connections,
+            tls_profile,
         )?;
         Ok(Self { engine })
     }

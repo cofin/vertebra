@@ -18,16 +18,20 @@ __all__ = (
     "AsyncNotificationSource",
     "AsyncPipeline",
     "AsyncPipelineCapable",
+    "AsyncQueueCancelRequestCapable",
     "AsyncQueueReleaseCapable",
     "AsyncQueueStore",
     "EmbeddingPushdown",
     "NotificationEvent",
     "QueueEntry",
+    "QueueExtraColumn",
+    "QueueHeartbeatResult",
     "QueueReservation",
     "SyncChangeSource",
     "SyncNotificationSource",
     "SyncPipeline",
     "SyncPipelineCapable",
+    "SyncQueueCancelRequestCapable",
     "SyncQueueReleaseCapable",
     "SyncQueueStore",
 )
@@ -68,6 +72,36 @@ class QueueEntry(FrozenBaseStruct, frozen=True, kw_only=True):
     heartbeat_at_ms: int | None = None
     result: bytes | None = None
     error: str | None = None
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Application values keyed by source name; a store persists the keys bound to its ``QueueExtraColumn`` declarations."""
+
+
+class QueueExtraColumn(FrozenBaseStruct, frozen=True, gc=False):
+    """Application-owned column on a queue jobs table, written on enqueue and returned on read."""
+
+    name: str
+    """Physical column name; a bare unquoted SQL identifier."""
+
+    source: str | None = None
+    """Key looked up in ``QueueEntry.metadata``; defaults to ``name``."""
+
+    @property
+    def key(self) -> str:
+        """Return the ``QueueEntry.metadata`` key this column reads from and writes to."""
+        return self.source or self.name
+
+
+class QueueHeartbeatResult(FrozenBaseStruct, frozen=True):
+    """Outcome of one lease renewal across a worker's claimed jobs."""
+
+    touched_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
+    """Jobs whose lease was renewed."""
+
+    missed_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
+    """Jobs that are no longer claimed by the worker."""
+
+    cancel_requested_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
+    """Renewed jobs flagged by ``request_cancel``; the worker should unwind them and settle the claim."""
 
 
 class QueueReservation(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -538,6 +572,34 @@ class AsyncQueueReleaseCapable(Protocol):
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
+        ...
+
+
+@runtime_checkable
+class SyncQueueCancelRequestCapable(Protocol):
+    """Optional capability protocol for synchronous queue stores supporting cooperative cancellation of claimed jobs."""
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested while leaving the claim with its worker."""
+        ...
+
+    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
+        """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs in one round trip."""
+        ...
+
+
+@runtime_checkable
+class AsyncQueueCancelRequestCapable(Protocol):
+    """Optional capability protocol for asynchronous queue stores supporting cooperative cancellation of claimed jobs."""
+
+    async def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested while leaving the claim with its worker."""
+        ...
+
+    async def renew_claims(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> QueueHeartbeatResult:
+        """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs in one round trip."""
         ...
 
 

@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 pub use vertebra_resp::config::{
     GcpAuthSource, PendingPythonTokenRx, PythonTokenProvider, RespConfig, RespTarget,
     ValkeyConfigInner, ValkeyTarget, await_pending_python_token, extract_gcp_auth_source,
+    parse_tls_profile,
 };
 
 /// Configuration object for `SyncValkeyClient`, `AsyncValkeyClient`, listeners, and pipelines.
@@ -46,6 +47,7 @@ impl ValkeyClientConfig {
         tls_key_pem = None,
         tls_server_name = None,
         tls_insecure = false,
+        tls_profile = "compatible",
         unix_socket_path = None,
         pool_min_size = 1,
         pool_max_size = 16,
@@ -86,6 +88,7 @@ impl ValkeyClientConfig {
         tls_key_pem: Option<String>,
         tls_server_name: Option<String>,
         tls_insecure: bool,
+        tls_profile: &str,
         unix_socket_path: Option<String>,
         pool_min_size: usize,
         pool_max_size: usize,
@@ -117,6 +120,7 @@ impl ValkeyClientConfig {
             Some(obj) if !obj.is_none() => Some(extract_gcp_auth_source(py, obj)?),
             _ => None,
         };
+        let tls_profile = parse_tls_profile(tls_profile).map_err(|e| e.to_py_err(py))?;
         let inner = ValkeyConfigInner::build(
             url,
             host.to_string(),
@@ -130,6 +134,7 @@ impl ValkeyClientConfig {
             tls_key_pem,
             tls_server_name,
             tls_insecure,
+            tls_profile,
             unix_socket_path,
             pool_min_size,
             pool_max_size,
@@ -196,6 +201,11 @@ impl ValkeyClientConfig {
     #[getter]
     pub fn tls(&self) -> bool {
         self.inner.tls
+    }
+
+    #[getter]
+    pub fn tls_profile(&self) -> &'static str {
+        self.inner.tls_profile.as_str()
     }
 
     #[getter]

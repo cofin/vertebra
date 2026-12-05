@@ -72,7 +72,7 @@ pprof = { version = "0.15", features = ["protobuf-codec"], optional = true }
 default = ["python", "mimalloc"]
 python = ["dep:pyo3", "dep:_vertebra"]
 mimalloc = ["dep:mimalloc"]
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "vertebra-core/rustls-provider"]
 compression = ["vertebra-core/compression"]
 http3 = ["tls", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 profiling = ["dep:pprof"]

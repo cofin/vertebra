@@ -5,7 +5,8 @@ pub mod config;
 pub mod pubsub;
 
 pub use vertebra_resp::{
-    cluster, codec, ensure_rustls_provider, error, sentinel, streams, tracking, transport,
+    TlsProfile, cluster, codec, ensure_rustls_provider, error, sentinel, streams, tracking,
+    transport,
 };
 
 use pyo3::prelude::*;

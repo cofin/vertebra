@@ -31,7 +31,7 @@ fn test_server_config_broker_env_parsing() {
         std::env::set_var("VERTEBRA_BROKER_STMT_CAPACITY", "1024");
     }
 
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().expect("environment must describe a valid server config");
     assert_eq!(config.workers.broker_pool_size, 32);
     assert_eq!(config.workers.broker_max_overflow, 16);
     assert_eq!(config.workers.broker_stmt_capacity, 1024);

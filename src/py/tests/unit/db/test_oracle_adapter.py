@@ -4162,3 +4162,29 @@ def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation(
     sync_cursor.close()
     sync_client.close()
     sync_pool.close()
+
+
+@pytest.mark.parametrize("value", ["compatible", " Compatible "])
+def test_oracle_config_accepts_compatible_tls_profile(value: str) -> None:
+    """`OracleConfig` accepts the compatible TLS profile and forwards it to the native client kwargs."""
+    cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", tls_profile=value)
+    assert cfg.tls_profile == "compatible"
+    assert cfg.to_client_kwargs()["tls_profile"] == "compatible"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"tls_profile": "strict"}, "not available for the Oracle driver"),
+        ({"tls_profile": "strict", "protocol": "tcp"}, "not available for the Oracle driver"),
+        ({"tls_profile": "strict", "protocol": "tcps"}, "not available for the Oracle driver"),
+    ],
+)
+def test_oracle_tls_profile_rejects_unknown_and_strict(kwargs: dict[str, Any], match_pattern: str) -> None:
+    """`OracleConfig` and the native client reject an unknown TLS profile and the strict profile."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        OracleConfig(host="db.internal", service_name="FREEPDB1", **kwargs)
+    with pytest.raises(Exception, match=match_pattern) as exc_info:
+        _oracle.SyncOracleClient(host="db.internal", port=1521, service_name="FREEPDB1", user="hr", **kwargs)
+    assert not isinstance(exc_info.value, TypeError)

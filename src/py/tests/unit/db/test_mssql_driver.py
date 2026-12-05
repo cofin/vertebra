@@ -2195,3 +2195,56 @@ def test_mssql_native_clients_and_cursors_support_weakref() -> None:
     assert weakref.ref(async_cursor)() is async_cursor
     sync_cursor.close()
     sync_client.close()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, "compatible"),
+        ({"encryption": "required", "tls_profile": "compatible"}, "compatible"),
+        ({"encryption": "strict", "tls_profile": "strict"}, "strict"),
+        ({"encryption": "strict", "tls_profile": " Strict "}, "strict"),
+        ({"encryption": "verify-full", "tls_profile": "strict"}, "strict"),
+        ({"encryption": "strict", "trust_server_certificate": True, "tls_profile": "strict"}, "strict"),
+    ],
+)
+def test_mssql_tls_profile_accepted_combinations(kwargs: dict[str, Any], expected: str) -> None:
+    """`MSSQLConfig` and the native client accept `strict` when TLS is established before the TDS handshake."""
+    cfg = MSSQLConfig(**kwargs)
+    assert cfg.tls_profile == expected
+    client = MSSQLCore.create_sync_rust_client(cfg)
+    try:
+        assert client.tls_profile == expected
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"tls_profile": "strict"}, "cannot be combined with"),
+        ({"encryption": "required", "tls_profile": "strict"}, "cannot be combined with"),
+        ({"encryption": "optional", "tls_profile": "strict"}, "cannot be combined with"),
+        ({"encryption": "not_supported", "tls_profile": "strict"}, "cannot be combined with"),
+    ],
+)
+def test_mssql_tls_profile_rejected_combinations(kwargs: dict[str, Any], match_pattern: str) -> None:
+    """`MSSQLConfig` and the native client reject an unknown profile and `strict` without strict encryption."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        MSSQLConfig(**kwargs)
+    with pytest.raises(InterfaceError, match=match_pattern):
+        mssql_native.SyncMSSQLClient("mssql://127.0.0.1:1433/master", **kwargs)
+
+
+def test_mssql_tls_profile_from_url_and_dsn_parameter() -> None:
+    """`MSSQLConfig.from_url` and the native DSN parser read the `tls_profile` query parameter."""
+    url = "mssql://sa:pw@sql.internal:1433/master?encrypt=strict&tls_profile=strict"
+    assert MSSQLConfig.from_url(url).tls_profile == "strict"
+    client = mssql_native.SyncMSSQLClient(url)
+    try:
+        assert client.tls_profile == "strict"
+    finally:
+        client.close()
+    with pytest.raises(InterfaceError, match="encryption mode `strict`"):
+        mssql_native.SyncMSSQLClient("mssql://sa:pw@sql.internal:1433/master?encrypt=required&tls_profile=strict")

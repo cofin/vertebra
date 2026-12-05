@@ -187,7 +187,7 @@ def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> Q
                 result=decoded_result if entry.result is not None else data.get("result"),
                 error=entry.error if entry.error is not None else data.get("error"),
                 key=data.get("key") or entry.headers.get("key"),
-                metadata=dict(data.get("metadata", {})),
+                metadata={**data.get("metadata", {}), **entry.metadata},
             )
     return QueuedTaskRecord(
         task_name=entry.task_name,
@@ -205,6 +205,7 @@ def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> Q
         result=decoded_result,
         error=entry.error,
         key=entry.headers.get("key"),
+        metadata=dict(entry.metadata),
     )
 
 
@@ -284,6 +285,7 @@ def _build_record_and_entry(
         headers=headers,
         priority=priority,
         expires_at_ms=expires_ms,
+        metadata=dict(resolved_metadata),
     )
     return record, entry
 

@@ -460,7 +460,10 @@ def litestar_tls_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[c
 
     monkeypatch.setattr(litestar_plugin_mod, "build_server_command", fake_build_cmd)
     monkeypatch.setattr(litestar_plugin_mod, "run_supervisor", fake_supervisor)
+    for key in ("VERTEBRA_TLS_CERT", "VERTEBRA_TLS_KEY", "VERTEBRA_TLS_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
     (tmp_path / "present.crt").write_text("CERT", encoding="utf-8")
+    (tmp_path / "present.key").write_text("KEY", encoding="utf-8")
     group = click.Group("litestar")
     VertebraPlugin().on_cli_init(group)
     return group, captured_env
@@ -526,6 +529,76 @@ def test_litestar_cli_run_self_signed_accepts_missing_tls_files(
     assert captured_env["VERTEBRA_TLS_CERT"] == str(missing_cert.resolve())
     assert captured_env["VERTEBRA_TLS_KEY"] == str(missing_key.resolve())
     assert captured_env["VERTEBRA_SELF_SIGNED_CERT"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("with_tls", "inherited", "args", "expected"),
+    [
+        (False, None, [], "compatible"),
+        (True, None, [], "compatible"),
+        (True, None, ["--tls-profile", "strict"], "strict"),
+        (True, None, ["--tls-profile", "Strict"], "strict"),
+        (True, "strict", [], "strict"),
+        (True, "strict", ["--tls-profile", "compatible"], "compatible"),
+    ],
+    ids=[
+        "default-plaintext",
+        "default-tls",
+        "explicit-strict",
+        "strict-any-case",
+        "inherited-strict",
+        "flag-over-inherited",
+    ],
+)
+def test_litestar_cli_run_forwards_tls_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    litestar_tls_cli: tuple[click.Group, dict[str, str]],
+    with_tls: bool,
+    inherited: str | None,
+    args: list[str],
+    expected: str,
+) -> None:
+    """Litestar run exports the --tls-profile flag, then inherited VERTEBRA_TLS_PROFILE, then compatible."""
+    group, captured_env = litestar_tls_cli
+    if inherited is not None:
+        monkeypatch.setenv("VERTEBRA_TLS_PROFILE", inherited)
+    tls_args = (
+        ["--ssl-certfile", str(tmp_path / "present.crt"), "--ssl-keyfile", str(tmp_path / "present.key")]
+        if with_tls
+        else []
+    )
+    result = CliRunner().invoke(group, ["run", "--no-banner", *tls_args, *args])
+    assert result.exit_code == 0, result.output
+    assert captured_env["VERTEBRA_TLS_PROFILE"] == expected
+    assert ("VERTEBRA_TLS_CERT" in captured_env, "VERTEBRA_TLS_KEY" in captured_env) == (with_tls, with_tls)
+
+
+@pytest.mark.parametrize(
+    ("inherited", "args", "expected_error"),
+    [
+        (None, ["--tls-profile", "strict"], "--tls-profile strict requires both --ssl-certfile and --ssl-keyfile"),
+        ("strict", [], "--tls-profile strict requires both --ssl-certfile and --ssl-keyfile"),
+        (None, ["--tls-profile", "modern"], "'modern' is not one of 'compatible', 'strict'"),
+        ("modern", [], "'modern' is not one of 'compatible', 'strict'"),
+    ],
+    ids=["strict-flag-plaintext", "strict-inherited-plaintext", "unknown-flag", "unknown-inherited"],
+)
+def test_litestar_cli_run_rejects_unusable_tls_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    litestar_tls_cli: tuple[click.Group, dict[str, str]],
+    inherited: str | None,
+    args: list[str],
+    expected_error: str,
+) -> None:
+    """Litestar run treats strict without a certificate and key, and unknown profile names, as usage errors."""
+    group, captured_env = litestar_tls_cli
+    if inherited is not None:
+        monkeypatch.setenv("VERTEBRA_TLS_PROFILE", inherited)
+    result = CliRunner().invoke(group, ["run", "--no-banner", *args])
+    assert result.exit_code == 2, result.output
+    assert expected_error in " ".join(result.output.split())
+    assert captured_env == {}
 
 
 @pytest.mark.parametrize("config", [None, ""])

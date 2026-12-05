@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use vertebra_core::tls::TlsProfile;
 
 use crate::access_log::AccessLogFormat;
 use crate::assets::CrossOriginIsolationPolicy;
@@ -293,6 +294,8 @@ pub struct TlsConfig {
     pub key_path: std::path::PathBuf,
     /// Mutual TLS (mTLS) client certificate verification settings.
     pub mtls: MtlsConfig,
+    /// Protocol versions and key exchange groups offered to clients over TCP and QUIC.
+    pub profile: TlsProfile,
 }
 
 impl Default for ServerConfig {
@@ -403,6 +406,46 @@ impl ServerConfig {
         Ok(())
     }
 
+    /// Read `VERTEBRA_TLS_CERT`, `VERTEBRA_TLS_KEY`, and `VERTEBRA_TLS_PROFILE`.
+    ///
+    /// An unset or blank `VERTEBRA_TLS_PROFILE` selects `TlsProfile::Compatible`. An
+    /// unrecognized profile name, or the `strict` profile without both a certificate and a
+    /// key, is an error so the server never starts with a different profile than requested.
+    fn apply_tls_env<F>(&mut self, get_env: F) -> Result<(), String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let profile = match get_env("VERTEBRA_TLS_PROFILE").filter(|raw| !raw.trim().is_empty()) {
+            Some(raw) => {
+                TlsProfile::parse(&raw).map_err(|err| format!("VERTEBRA_TLS_PROFILE: {err}"))?
+            }
+            None => TlsProfile::default(),
+        };
+        match (get_env("VERTEBRA_TLS_CERT"), get_env("VERTEBRA_TLS_KEY")) {
+            (Some(cert), Some(key)) => {
+                self.tls = Some(TlsConfig {
+                    cert_path: cert.into(),
+                    key_path: key.into(),
+                    mtls: MtlsConfig::default(),
+                    profile,
+                });
+            }
+            _ if profile == TlsProfile::Strict => {
+                return Err(
+                    "VERTEBRA_TLS_PROFILE=strict requires both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY"
+                        .to_string(),
+                );
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                eprintln!(
+                    "[vertebra] warning: both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY must be set for TLS"
+                );
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     fn apply_http3_env<F>(&mut self, get_env: F)
     where
         F: Fn(&str) -> Option<String>,
@@ -441,7 +484,9 @@ impl ServerConfig {
     /// Build config from environment variables, falling back to defaults.
     ///
     /// Reads `VERTEBRA_HOST`, `VERTEBRA_PORT`, TLS, and HTTP/3 settings from environment variables.
-    pub fn from_env() -> Self {
+    /// Returns an error when the TLS settings name an unknown profile or select the `strict`
+    /// profile without a certificate and key.
+    pub fn from_env() -> Result<Self, String> {
         let mut config = Self::default();
 
         let host = std::env::var("VERTEBRA_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -489,23 +534,7 @@ impl ServerConfig {
         }
 
         // TLS config
-        let tls_cert = std::env::var("VERTEBRA_TLS_CERT").ok();
-        let tls_key = std::env::var("VERTEBRA_TLS_KEY").ok();
-        match (tls_cert, tls_key) {
-            (Some(cert), Some(key)) => {
-                config.tls = Some(TlsConfig {
-                    cert_path: cert.into(),
-                    key_path: key.into(),
-                    mtls: MtlsConfig::default(),
-                });
-            }
-            (Some(_), None) | (None, Some(_)) => {
-                eprintln!(
-                    "[vertebra] warning: both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY must be set for TLS"
-                );
-            }
-            _ => {}
-        }
+        config.apply_tls_env(|key| std::env::var(key).ok())?;
 
         // Topology config
         let explicit_topology = std::env::var("VERTEBRA_TOPOLOGY").ok().and_then(|v| {
@@ -656,7 +685,7 @@ impl ServerConfig {
         config.apply_http3_env(|key| std::env::var(key).ok());
         config.apply_limits_env(|key| std::env::var(key).ok());
         config.apply_zpages_env(|key| std::env::var(key).ok());
-        config
+        Ok(config)
     }
 
     /// Resolve the access log format from `VERTEBRA_ACCESS_LOG`, `VERTEBRA_ACCESS_LOG_FORMAT`,
@@ -1092,6 +1121,109 @@ mod tests {
                 .expect_err("http3 without feature must fail loud")
                 .contains("http3")
         );
+    }
+
+    #[test]
+    fn tls_env_defaults_to_the_compatible_profile() {
+        let mut cfg = ServerConfig::default();
+        cfg.apply_tls_env(|_| None).unwrap();
+        assert!(cfg.tls.is_none());
+
+        cfg.apply_tls_env(|key| match key {
+            "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+            "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let tls = cfg.tls.as_ref().expect("cert and key enable TLS");
+        assert_eq!(tls.cert_path, std::path::PathBuf::from("/certs/server.pem"));
+        assert_eq!(tls.key_path, std::path::PathBuf::from("/certs/server.key"));
+        assert_eq!(tls.profile, TlsProfile::Compatible);
+
+        let mut blank = ServerConfig::default();
+        blank
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_PROFILE" => Some("  ".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(blank.tls.unwrap().profile, TlsProfile::Compatible);
+
+        let mut plaintext = ServerConfig::default();
+        plaintext
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_PROFILE" => Some("compatible".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(plaintext.tls.is_none());
+
+        let mut cert_only = ServerConfig::default();
+        cert_only
+            .apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cert_only.tls.is_none());
+    }
+
+    #[test]
+    fn tls_env_selects_the_strict_profile_in_any_case() {
+        for raw in ["strict", "Strict", " STRICT "] {
+            let mut cfg = ServerConfig::default();
+            cfg.apply_tls_env(|key| match key {
+                "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
+                "VERTEBRA_TLS_KEY" => Some("/certs/server.key".to_string()),
+                "VERTEBRA_TLS_PROFILE" => Some(raw.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(cfg.tls.unwrap().profile, TlsProfile::Strict, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tls_env_rejects_an_unknown_profile() {
+        for with_cert in [false, true] {
+            let mut cfg = ServerConfig::default();
+            let err = cfg
+                .apply_tls_env(|key| match key {
+                    "VERTEBRA_TLS_CERT" if with_cert => Some("/certs/server.pem".to_string()),
+                    "VERTEBRA_TLS_KEY" if with_cert => Some("/certs/server.key".to_string()),
+                    "VERTEBRA_TLS_PROFILE" => Some("modern".to_string()),
+                    _ => None,
+                })
+                .expect_err("an unknown profile must not fall back to compatible");
+            assert!(err.contains("VERTEBRA_TLS_PROFILE"), "{err}");
+            assert!(err.contains("\"modern\""), "{err}");
+            assert!(
+                err.contains("`compatible`") && err.contains("`strict`"),
+                "{err}"
+            );
+            assert!(cfg.tls.is_none());
+        }
+    }
+
+    #[test]
+    fn tls_env_rejects_strict_without_certificate_and_key() {
+        for (cert, key) in [(false, false), (true, false), (false, true)] {
+            let mut cfg = ServerConfig::default();
+            let err = cfg
+                .apply_tls_env(|name| match name {
+                    "VERTEBRA_TLS_CERT" if cert => Some("/certs/server.pem".to_string()),
+                    "VERTEBRA_TLS_KEY" if key => Some("/certs/server.key".to_string()),
+                    "VERTEBRA_TLS_PROFILE" => Some("strict".to_string()),
+                    _ => None,
+                })
+                .expect_err("strict without a certificate and key must not start plaintext");
+            assert!(err.contains("VERTEBRA_TLS_PROFILE=strict"), "{err}");
+            assert!(err.contains("VERTEBRA_TLS_CERT"), "{err}");
+            assert!(err.contains("VERTEBRA_TLS_KEY"), "{err}");
+            assert!(cfg.tls.is_none());
+        }
     }
 
     #[test]

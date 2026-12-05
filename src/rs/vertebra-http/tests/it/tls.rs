@@ -5,11 +5,16 @@
 #![cfg(feature = "tls")]
 
 use std::io::Write;
+use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+use rustls::{NamedGroup, PeerIncompatible, ProtocolVersion, SupportedProtocolVersion};
 use tempfile::NamedTempFile;
 
+use vertebra_core::tls::TlsProfile;
 use vertebra_http::config::TlsConfig;
-use vertebra_http::tls::TlsAcceptor;
+use vertebra_http::tls::{ClientAuthMode, MtlsConfig, TlsAcceptor};
 
 fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -225,4 +230,271 @@ async fn tls_connections_mark_requests_and_plaintext_does_not() {
     assert_eq!(plain_flags & TLS, 0);
     assert_eq!(node_request_flags(tls_flags), NODE_FLAG_TLS);
     assert_eq!(node_request_flags(plain_flags), 0);
+}
+
+/// Protocol version and key exchange group one side of a finished handshake agreed on.
+#[derive(Debug, PartialEq, Eq)]
+struct Negotiated {
+    version: ProtocolVersion,
+    group: NamedGroup,
+}
+
+impl Negotiated {
+    fn of(state: &rustls::CommonState) -> Self {
+        Self {
+            version: state
+                .protocol_version()
+                .expect("a finished handshake has a protocol version"),
+            group: state
+                .negotiated_key_exchange_group()
+                .expect("a full handshake has a key exchange group")
+                .name(),
+        }
+    }
+}
+
+/// Client `CryptoProvider` limited to the given key exchange groups.
+fn client_provider_offering(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..default_provider()
+    }
+}
+
+/// Return the `rustls` error carried by a failed `tokio-rustls` handshake.
+fn rustls_error(err: &std::io::Error) -> &rustls::Error {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .unwrap_or_else(|| panic!("handshake failure must carry a rustls error, got {err:?}"))
+}
+
+/// Run one handshake between a `TlsAcceptor` built for `server_profile` and `client_auth`, and a
+/// client using `client_provider` and `client_versions` without a client certificate.
+///
+/// Returns the server-side and client-side handshake results.
+async fn handshake_with_profile(
+    server_profile: TlsProfile,
+    client_auth: ClientAuthMode,
+    client_provider: CryptoProvider,
+    client_versions: &[&'static SupportedProtocolVersion],
+) -> (std::io::Result<Negotiated>, std::io::Result<Negotiated>) {
+    let (cert_file, key_file, certified_key) = generate_self_signed();
+    let acceptor = TlsAcceptor::from_config(&TlsConfig {
+        cert_path: cert_file.path().to_path_buf(),
+        key_path: key_file.path().to_path_buf(),
+        mtls: MtlsConfig {
+            mode: client_auth,
+            client_ca_path: (client_auth != ClientAuthMode::None)
+                .then(|| cert_file.path().to_path_buf()),
+        },
+        profile: server_profile,
+    })
+    .expect("acceptor must build for every profile and client auth mode");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        acceptor
+            .accept(stream)
+            .await
+            .map(|tls| Negotiated::of(tls.get_ref().1))
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified_key.cert.der().clone()).unwrap();
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+        .with_protocol_versions(client_versions)
+        .expect("client provider must support the requested protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let client = connector
+        .connect(server_name, stream)
+        .await
+        .map(|tls| Negotiated::of(tls.get_ref().1));
+
+    (server.await.unwrap(), client)
+}
+
+#[tokio::test]
+async fn strict_profile_negotiates_tls13_with_the_hybrid_group() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Strict,
+        ClientAuthMode::None,
+        TlsProfile::Strict.crypto_provider(),
+        TlsProfile::Strict.protocol_versions(),
+    )
+    .await;
+
+    let expected = Negotiated {
+        version: ProtocolVersion::TLSv1_3,
+        group: NamedGroup::X25519MLKEM768,
+    };
+    assert_eq!(server.unwrap(), expected);
+    assert_eq!(client.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn strict_profile_prefers_the_hybrid_group_for_a_default_client() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Strict,
+        ClientAuthMode::None,
+        default_provider(),
+        rustls::DEFAULT_VERSIONS,
+    )
+    .await;
+
+    let expected = Negotiated {
+        version: ProtocolVersion::TLSv1_3,
+        group: NamedGroup::X25519MLKEM768,
+    };
+    assert_eq!(server.unwrap(), expected);
+    assert_eq!(client.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn strict_profile_accepts_a_client_offering_only_secp384r1() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Strict,
+        ClientAuthMode::None,
+        client_provider_offering(&[kx_group::SECP384R1]),
+        &[&rustls::version::TLS13],
+    )
+    .await;
+
+    let expected = Negotiated {
+        version: ProtocolVersion::TLSv1_3,
+        group: NamedGroup::secp384r1,
+    };
+    assert_eq!(server.unwrap(), expected);
+    assert_eq!(client.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn strict_profile_rejects_a_tls12_only_client() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Strict,
+        ClientAuthMode::None,
+        default_provider(),
+        &[&rustls::version::TLS12],
+    )
+    .await;
+
+    let server_err = server.expect_err("strict server must refuse TLS 1.2");
+    assert!(
+        matches!(
+            rustls_error(&server_err),
+            rustls::Error::PeerIncompatible(PeerIncompatible::Tls12NotOfferedOrEnabled)
+        ),
+        "{server_err:?}"
+    );
+    assert!(
+        client.is_err(),
+        "TLS 1.2 client must not complete a handshake"
+    );
+}
+
+#[tokio::test]
+async fn strict_profile_rejects_tls13_clients_offering_only_other_groups() {
+    for group in [
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+    ] {
+        let (server, client) = handshake_with_profile(
+            TlsProfile::Strict,
+            ClientAuthMode::None,
+            client_provider_offering(&[group]),
+            &[&rustls::version::TLS13],
+        )
+        .await;
+
+        let server_err = server.expect_err("strict server must refuse groups outside its list");
+        assert!(
+            matches!(
+                rustls_error(&server_err),
+                rustls::Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon)
+            ),
+            "{:?}: {server_err:?}",
+            group.name()
+        );
+        assert!(
+            client.is_err(),
+            "{:?}-only client must not complete a handshake",
+            group.name()
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_profile_applies_to_mutual_tls_modes() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Strict,
+        ClientAuthMode::Optional,
+        TlsProfile::Strict.crypto_provider(),
+        TlsProfile::Strict.protocol_versions(),
+    )
+    .await;
+    let expected = Negotiated {
+        version: ProtocolVersion::TLSv1_3,
+        group: NamedGroup::X25519MLKEM768,
+    };
+    assert_eq!(server.unwrap(), expected);
+    assert_eq!(client.unwrap(), expected);
+
+    for client_auth in [ClientAuthMode::Optional, ClientAuthMode::Required] {
+        let (server, _) = handshake_with_profile(
+            TlsProfile::Strict,
+            client_auth,
+            client_provider_offering(&[kx_group::X25519]),
+            &[&rustls::version::TLS13],
+        )
+        .await;
+        let server_err = server.expect_err("strict mTLS server must refuse X25519-only clients");
+        assert!(
+            matches!(
+                rustls_error(&server_err),
+                rustls::Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon)
+            ),
+            "{client_auth:?}: {server_err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compatible_profile_accepts_tls12_and_classical_groups() {
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Compatible,
+        ClientAuthMode::None,
+        default_provider(),
+        &[&rustls::version::TLS12],
+    )
+    .await;
+    assert_eq!(server.unwrap().version, ProtocolVersion::TLSv1_2);
+    assert_eq!(client.unwrap().version, ProtocolVersion::TLSv1_2);
+
+    let (server, client) = handshake_with_profile(
+        TlsProfile::Compatible,
+        ClientAuthMode::None,
+        client_provider_offering(&[kx_group::X25519]),
+        &[&rustls::version::TLS13],
+    )
+    .await;
+    let expected = Negotiated {
+        version: ProtocolVersion::TLSv1_3,
+        group: NamedGroup::X25519,
+    };
+    assert_eq!(server.unwrap(), expected);
+    assert_eq!(client.unwrap(), expected);
+}
+
+#[test]
+fn tls_config_defaults_to_the_compatible_profile() {
+    assert_eq!(TlsConfig::default().profile, TlsProfile::Compatible);
 }

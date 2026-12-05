@@ -12,6 +12,7 @@ from vertebra.db.adapters.postgres.options import (
     enforce_cloud_token_sslmode,
     merge_postgres_options,
     normalize_pem_bytes,
+    normalize_tls_profile,
     parse_postgres_dsn,
     validate_cockroach_cluster,
 )
@@ -97,6 +98,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     """Optional cloud database token provider (`DatabaseTokenProvider`) supplying dynamic IAM passwords."""
     ca_pem: str | None = None
     """Optional inline Root CA PEM bundle used for PostgreSQL TLS verification."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for database connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs an `sslmode` of `require`, `verify-ca`, or `verify-full`."""
     enable_alloydb_columnar_engine: bool = False
     """When True, enable `google_columnar_engine.enabled = on` in session startup GUCs."""
     cockroach_cluster: str | None = None
@@ -134,6 +137,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
                 msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
         msgspec.structs.force_setattr(self, "session_gucs", dict(self.session_gucs))
         msgspec.structs.force_setattr(self, "iam_auth_options", dict(self.iam_auth_options))
+        msgspec.structs.force_setattr(self, "tls_profile", normalize_tls_profile(self.tls_profile))
         if self.ca_pem is not None:
             try:
                 normalized_ca = normalize_pem_bytes(self.ca_pem, field_name="ca_pem").decode("utf-8")
@@ -358,6 +362,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             kwargs["direct_dsn"] = query_params["direct_dsn"]
         if "cockroach_cluster" in query_params and "cockroach_cluster" not in kwargs:
             kwargs["cockroach_cluster"] = query_params["cockroach_cluster"]
+        if "tls_profile" in query_params and "tls_profile" not in kwargs:
+            kwargs["tls_profile"] = query_params["tls_profile"]
         if "enable_alloydb_columnar_engine" in query_params and "enable_alloydb_columnar_engine" not in kwargs:
             kwargs["enable_alloydb_columnar_engine"] = query_params["enable_alloydb_columnar_engine"].lower() in {
                 "1",

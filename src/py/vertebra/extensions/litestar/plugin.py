@@ -13,7 +13,9 @@ import click
 
 from vertebra.agent.plugin import AgentPlugin
 from vertebra.cli._launch import (
+    TLS_PROFILE_CHOICES,
     ServerLaunchEnv,
+    export_tls_profile,
     load_workers_pyproject_config,
     parse_lane_concurrency_map,
 )
@@ -361,6 +363,15 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
         default=None,
     )
     @click.option(
+        "--tls-profile",
+        type=click.Choice(TLS_PROFILE_CHOICES, case_sensitive=False),
+        default="compatible",
+        envvar="VERTEBRA_TLS_PROFILE",
+        show_default=True,
+        help="TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict "
+        "(TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange)",
+    )
+    @click.option(
         "--create-self-signed-cert",
         help="If certificate and key are not found at specified locations, create a self-signed certificate",
         is_flag=True,
@@ -411,6 +422,7 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
         reload_exclude: tuple[str, ...],
         ssl_certfile: str | None,
         ssl_keyfile: str | None,
+        tls_profile: str,
         create_self_signed_cert: bool,
         topology: str | None,
         threads: int | None,
@@ -521,6 +533,7 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
                 "Both --ssl-certfile and --ssl-keyfile must be provided together",
                 exit_code=EXIT_CONFIG_ERROR,
             )
+        export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
         if create_self_signed_cert:
             env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
 

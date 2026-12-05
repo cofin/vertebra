@@ -44,15 +44,20 @@ from vertebra.db.driver import (
     ConnectionFailure,
     DataError,
     InterfaceError,
+    NotSupportedError,
     OperationalError,
     ProgrammingError,
 )
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueueCancelRequestCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
+    QueueExtraColumn,
+    QueueHeartbeatResult,
     QueueReservation,
+    SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -996,3 +1001,222 @@ async def test_async_oracle_queue_store_release_fences_on_worker_id() -> None:
 
     drv.affected_rows = 0
     assert await store.release("j2", attempt=1, worker_id="w-other") is False
+
+
+_EXTRA_COLUMN_ROW = {
+    "JOB_ID": "ora-x1",
+    "QUEUE": "exports",
+    "TASK_NAME": "tasks.export",
+    "PAYLOAD": b"{}",
+    "ATTEMPT": 1,
+    "MAX_ATTEMPTS": 3,
+    "STATUS": "ready",
+    "LEASE_UNTIL_MS": 0,
+    "SCHEDULED_AT_MS": None,
+    "HEADERS": "{}",
+    "EXECUTION_ID": "exec-1",
+    "TENANT_CODE": "acme",
+}
+
+
+def test_sync_oracle_queue_store_writes_and_returns_extra_columns() -> None:
+    """Verify declared application columns are bound on enqueue and returned in QueueEntry.metadata on every read."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(
+        cast("Any", drv),
+        table_name="billing.jobs",
+        extra_columns=(QueueExtraColumn("execution_id"), QueueExtraColumn("tenant_code", source="tenant")),
+    )
+    assert [column.key for column in store.extra_columns] == ["execution_id", "tenant"]
+
+    store.ensure_schema()
+    assert not any("execution_id" in call[0] for call in drv.executed)
+
+    store.enqueue(
+        QueueEntry(
+            job_id="ora-x1",
+            queue="exports",
+            task_name="tasks.export",
+            payload=b"{}",
+            metadata={"execution_id": "exec-1", "tenant": "acme", "unmapped": "dropped"},
+        )
+    )
+    insert_sql, insert_params = drv.executed[-1]
+    assert insert_sql.startswith("INSERT INTO billing.jobs (job_id, ")
+    assert "updated_at_ms, execution_id, tenant_code) VALUES (" in insert_sql
+    assert insert_sql.endswith(":updated_at_ms, :x0, :x1)")
+    assert insert_params["x0"] == "exec-1"
+    assert insert_params["x1"] == "acme"
+    assert "dropped" not in insert_params.values()
+
+    store.enqueue(QueueEntry(job_id="ora-x2", queue="exports", task_name="tasks.export", payload=b"{}"))
+    assert drv.executed[-1][1]["x0"] is None
+    assert drv.executed[-1][1]["x1"] is None
+
+    expected_metadata = {"execution_id": "exec-1", "tenant": "acme"}
+    drv.select_rows = [dict(_EXTRA_COLUMN_ROW)]
+
+    fetched = store.get_entry("ora-x1")
+    assert fetched is not None
+    assert fetched.metadata == expected_metadata
+    assert "last_error, execution_id, tenant_code FROM billing.jobs" in drv.executed[-1][0]
+
+    assert [entry.metadata for entry in store.list_entries("exports")] == [expected_metadata]
+    assert "last_error, execution_id, tenant_code" in drv.executed[-1][0]
+
+    by_key = store.get_entry_by_key("export-key")
+    assert by_key is not None
+    assert by_key.metadata == expected_metadata
+    assert "j.last_error, j.execution_id, j.tenant_code" in drv.executed[-1][0]
+
+    claimed = store.claim(["exports"], worker_id="ora-w1")
+    assert [entry.metadata for entry in claimed] == [expected_metadata]
+    assert any(
+        "last_error, execution_id, tenant_code" in call[0] and "FOR UPDATE SKIP LOCKED" in call[0]
+        for call in drv.executed
+    )
+
+
+@pytest.mark.parametrize(
+    ("store_kwargs", "match"),
+    [
+        ({"extra_columns": (QueueExtraColumn("payload"),)}, "store-owned column"),
+        ({"extra_columns": (QueueExtraColumn("PAYLOAD"),)}, "store-owned column"),
+        (
+            {"extra_columns": (QueueExtraColumn("exec_id"), QueueExtraColumn("EXEC_ID", source="other"))},
+            "more than once",
+        ),
+        (
+            {"extra_columns": (QueueExtraColumn("exec_id"), QueueExtraColumn("run_id", source="exec_id"))},
+            "metadata key",
+        ),
+        ({"extra_columns": (QueueExtraColumn("exec_id", source="  "),)}, "empty source key"),
+        ({"extra_columns": (QueueExtraColumn("exec_id; DROP TABLE x"),)}, "extra_columns"),
+        ({"extra_columns": (QueueExtraColumn("app.exec_id"),)}, "extra_columns"),
+        ({"cancel_request_column": "status"}, "collides"),
+        ({"cancel_request_column": "flag; DROP TABLE x"}, "cancel_request_column"),
+        (
+            {"extra_columns": (QueueExtraColumn("cancel_flag"),), "cancel_request_column": "CANCEL_FLAG"},
+            "collides",
+        ),
+    ],
+)
+def test_oracle_queue_store_rejects_invalid_column_declarations(store_kwargs: dict[str, Any], match: str) -> None:
+    """Verify extra column and cancel-request column declarations are validated at construction."""
+    with pytest.raises(ValueError, match=match):
+        SyncOracleQueueStore(cast("Any", _FakeSyncOracleDriver()), **store_kwargs)
+    with pytest.raises(ValueError, match=match):
+        AsyncOracleQueueStore(cast("Any", _FakeAsyncOracleDriver()), **store_kwargs)
+
+
+def test_sync_oracle_queue_store_cancel_request_flag_and_renew_claims() -> None:
+    """Verify request_cancel flags a claimed job and renew_claims reports it with the lease renewal."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs", cancel_request_column="cancel_requested")
+    assert isinstance(store, SyncQueueCancelRequestCapable)
+    assert store.cancel_request_column == "cancel_requested"
+
+    store.ensure_schema()
+    assert any(
+        call[0] == "ALTER TABLE billing.jobs ADD (cancel_requested NUMBER(1) DEFAULT 0 NOT NULL)"
+        for call in drv.executed
+    )
+
+    store.enqueue(QueueEntry(job_id="ora-c1", queue="exports", task_name="tasks.export", payload=b"{}"))
+    insert_sql, insert_params = drv.executed[-1]
+    assert "updated_at_ms, cancel_requested) VALUES (" in insert_sql
+    assert insert_sql.endswith(":updated_at_ms, 0)")
+    assert "cancel_requested" not in insert_params
+
+    assert store.request_cancel("ora-c1") is True
+    cancel_sql, cancel_params = drv.executed[-1]
+    assert cancel_sql.startswith("UPDATE billing.jobs SET cancel_requested = 1, updated_at_ms = :now_ms")
+    assert cancel_sql.endswith("WHERE job_id = :job_id AND status = 'claimed'")
+    assert cancel_params["job_id"] == "ora-c1"
+
+    drv.affected_rows = 0
+    assert store.request_cancel("ora-not-claimed") is False
+
+    statements_before = len(drv.executed)
+    assert store.renew_claims([], worker_id="ora-w1", lease_seconds=30.0) == QueueHeartbeatResult()
+    assert len(drv.executed) == statements_before
+
+    drv.select_rows = [
+        {"JOB_ID": "ora-c1", "CANCEL_REQUESTED": "1"},
+        {"JOB_ID": "ora-c2", "CANCEL_REQUESTED": 0},
+    ]
+    renewal = store.renew_claims(["ora-c1", "ora-c2", "ora-c3"], worker_id="ora-w1", lease_seconds=30.0)
+    assert renewal.touched_job_ids == {"ora-c1", "ora-c2"}
+    assert renewal.missed_job_ids == {"ora-c3"}
+    assert renewal.cancel_requested_job_ids == {"ora-c1"}
+    renew_sql, renew_params = drv.executed[-1]
+    assert renew_sql.startswith("UPDATE billing.jobs SET lease_until_ms = :lease_until_ms")
+    assert "WHERE worker_id = :worker_id AND status = 'claimed' AND job_id IN (:j0, :j1, :j2)" in renew_sql
+    assert renew_sql.endswith("RETURNING job_id, cancel_requested INTO :out_job_id, :out_cancel")
+    assert renew_params["worker_id"] == "ora-w1"
+    assert len(drv.executed) == statements_before + 1
+
+
+def test_sync_oracle_queue_store_renew_claims_without_cancel_request_column() -> None:
+    """Verify renew_claims still reports renewed and missed jobs when no cancel-request column is configured."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(cast("Any", drv))
+    assert store.cancel_request_column is None
+
+    store.ensure_schema()
+    assert not any("cancel_requested" in call[0] for call in drv.executed)
+
+    with pytest.raises(NotSupportedError, match="cancel_request_column"):
+        store.request_cancel("ora-n1")
+
+    drv.select_rows = [{"JOB_ID": "ora-n1"}]
+    renewal = store.renew_claims(["ora-n1", "ora-n2"], worker_id="ora-w1", lease_seconds=15.0)
+    assert renewal.touched_job_ids == {"ora-n1"}
+    assert renewal.missed_job_ids == {"ora-n2"}
+    assert renewal.cancel_requested_job_ids == frozenset()
+    assert drv.executed[-1][0].endswith("RETURNING job_id INTO :out_job_id")
+
+
+@pytest.mark.anyio
+async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> None:
+    """Verify AsyncOracleQueueStore binds extra columns, flags cancel requests, and reports them on renewal."""
+    drv = _FakeAsyncOracleDriver()
+    store = AsyncOracleQueueStore(
+        cast("Any", drv),
+        table_name="billing.jobs",
+        extra_columns=(QueueExtraColumn("execution_id"), QueueExtraColumn("tenant_code", source="tenant")),
+        cancel_request_column="cancel_requested",
+    )
+    assert isinstance(store, AsyncQueueCancelRequestCapable)
+
+    await store.enqueue(
+        QueueEntry(
+            job_id="ora-x1",
+            queue="exports",
+            task_name="tasks.export",
+            payload=b"{}",
+            metadata={"execution_id": "exec-1", "tenant": "acme"},
+        )
+    )
+    insert_sql, insert_params = drv.executed[-1]
+    assert insert_sql.endswith(":updated_at_ms, :x0, :x1, 0)")
+    assert (insert_params["x0"], insert_params["x1"]) == ("exec-1", "acme")
+
+    drv.select_rows = [dict(_EXTRA_COLUMN_ROW)]
+    fetched = await store.get_entry("ora-x1")
+    assert fetched is not None
+    assert fetched.metadata == {"execution_id": "exec-1", "tenant": "acme"}
+    claimed = await store.claim(["exports"], worker_id="ora-w1")
+    assert claimed[0].metadata == {"execution_id": "exec-1", "tenant": "acme"}
+
+    assert await store.request_cancel("ora-x1") is True
+    assert drv.executed[-1][0].startswith("UPDATE billing.jobs SET cancel_requested = 1")
+
+    drv.select_rows = [{"job_id": "ora-x1", "cancel_requested": 1}]
+    renewal = await store.renew_claims(["ora-x1", "ora-x9"], worker_id="ora-w1", lease_seconds=30.0)
+    assert renewal.touched_job_ids == {"ora-x1"}
+    assert renewal.missed_job_ids == {"ora-x9"}
+    assert renewal.cancel_requested_job_ids == {"ora-x1"}
+    assert drv.executed[-1][0].endswith("RETURNING job_id, cancel_requested INTO :out_job_id, :out_cancel")
+
+    assert await store.renew_claims([], worker_id="ora-w1", lease_seconds=30.0) == QueueHeartbeatResult()

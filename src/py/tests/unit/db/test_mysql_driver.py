@@ -3189,3 +3189,39 @@ async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
         finally:
             stop_event.set()
             srv_thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("value", ["compatible", " Compatible "])
+def test_mysql_config_accepts_compatible_tls_profile(value: str) -> None:
+    """`MySQLConfig` accepts the compatible TLS profile and forwards it to the native client kwargs."""
+    cfg = MySQLConfig(dsn="mysql://app@db.internal:3306/app", ssl_mode="require", tls_profile=value)
+    assert cfg.tls_profile == "compatible"
+    assert MySQLCore.build_connect_kwargs(cfg)["tls_profile"] == "compatible"
+    assert MySQLConfig.from_url("mysql://app@db.internal:3306/app?tls_profile=compatible").tls_profile == "compatible"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"tls_profile": "strict"}, "not available for the MySQL and MariaDB driver"),
+        ({"tls_profile": "strict", "ssl_mode": "disable"}, "not available for the MySQL and MariaDB driver"),
+        ({"tls_profile": "strict", "ssl_mode": "require"}, "not available for the MySQL and MariaDB driver"),
+        ({"tls_profile": "strict", "ssl_mode": "verify-full"}, "not available for the MySQL and MariaDB driver"),
+    ],
+)
+def test_mysql_tls_profile_rejects_unknown_and_strict(kwargs: dict[str, Any], match_pattern: str) -> None:
+    """`MySQLConfig` and the native client reject an unknown TLS profile and the strict profile."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        MySQLConfig(dsn="mysql://app@db.internal:3306/app", **kwargs)
+    with pytest.raises(ValueError, match=match_pattern):
+        SyncMySQLClient(dsn="mysql://app@db.internal:3306/app", **kwargs)
+
+
+def test_mysql_tls_profile_strict_rejected_from_url() -> None:
+    """A `tls_profile=strict` URL parameter is rejected by `MySQLConfig.from_url` and by the native client."""
+    url = "mysql://app@db.internal:3306/app?ssl_mode=require&tls_profile=strict"
+    with pytest.raises(ImproperConfigurationError, match="not available for the MySQL and MariaDB driver"):
+        MySQLConfig.from_url(url)
+    with pytest.raises(ValueError, match="not available for the MySQL and MariaDB driver"):
+        SyncMySQLClient(dsn=url)

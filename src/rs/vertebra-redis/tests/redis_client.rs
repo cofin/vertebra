@@ -5,6 +5,7 @@ extern crate _redis as vertebra_redis;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use vertebra_redis::TlsProfile;
 use vertebra_redis::client::RespEngine;
 use vertebra_redis::cluster::ClusterTopology;
 use vertebra_redis::codec::RespValue;
@@ -35,6 +36,7 @@ fn build_cfg(
         false,
         None,
         32,
+        TlsProfile::Compatible,
     )
 }
 
@@ -82,6 +84,44 @@ fn test_topology_validation() {
         err2.message
             .contains("Unix domain socket URLs cannot be used with cluster or sentinel")
     );
+}
+
+#[test]
+fn test_tls_profile_requires_rediss_scheme() {
+    let build = |url: &str, profile: TlsProfile| {
+        RespConfig::build_redis(
+            url,
+            None,
+            None,
+            "vertebra".to_string(),
+            3,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            4096,
+            None,
+            false,
+            None,
+            32,
+            profile,
+        )
+    };
+
+    let default_cfg =
+        build_cfg("rediss://127.0.0.1:6380/0", RedisTopologyMode::Standalone).unwrap();
+    assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+    let strict_cfg = build("rediss://127.0.0.1:6380/0", TlsProfile::Strict).unwrap();
+    assert_eq!(strict_cfg.tls_profile, TlsProfile::Strict);
+    assert!(strict_cfg.tls_config.is_some());
+
+    let err = build("redis://127.0.0.1:6379/0", TlsProfile::Strict).unwrap_err();
+    assert_eq!(err.kind, RespErrorKind::ImproperConfiguration);
+    assert!(err.message.contains("rediss://"), "{}", err.message);
 }
 
 #[test]
@@ -326,6 +366,7 @@ async fn test_client_tracking_handshake_sentinel_blocking_xreadgroup_and_close()
         false,
         None,
         32,
+        TlsProfile::Compatible,
     )
     .unwrap();
 

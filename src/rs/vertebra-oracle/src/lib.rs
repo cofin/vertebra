@@ -67,6 +67,7 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<NativeOracleConfig, String> {
         protocol: "tcp".to_string(),
         ssl_server_dn_match: true,
         ssl_server_cert_dn: None,
+        tls_profile: "compatible".to_string(),
         wallet_location: None,
         wallet_password: None,
         pem_cert_data: None,

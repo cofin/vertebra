@@ -30,7 +30,7 @@ use vertebra_db::py_async::{
     TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::{
-    AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, new_broker_engine_pycapsule,
+    AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile, new_broker_engine_pycapsule,
     rewrite_mssql_placeholders,
 };
 
@@ -129,6 +129,7 @@ fn build_mssql_config(
     application_name: Option<String>,
     encryption: Option<&str>,
     trust_server_certificate: Option<bool>,
+    tls_profile: Option<&str>,
     ca_pem: Option<Vec<u8>>,
     client_cert_pem: Option<Vec<u8>>,
     client_key_pem: Option<Vec<u8>>,
@@ -148,7 +149,7 @@ fn build_mssql_config(
     let mut cfg = if dsn.trim().is_empty() {
         MssqlClientConfig::default()
     } else {
-        MssqlClientConfig::from_dsn(dsn)?
+        MssqlClientConfig::parse_dsn(dsn)?
     };
 
     if let Some(h) = host {
@@ -185,6 +186,12 @@ fn build_mssql_config(
     }
     if let Some(trust) = trust_server_certificate {
         cfg.trust_server_certificate = trust;
+    }
+    if let Some(profile) = tls_profile.filter(|s| !s.trim().is_empty())
+        && TlsProfile::parse(profile).map_err(|e| MssqlError::config(e.to_string()))?
+            == TlsProfile::Strict
+    {
+        cfg.tls_profile = TlsProfile::Strict;
     }
     if ca_pem.is_some() {
         cfg.ca_pem = ca_pem;
@@ -300,6 +307,7 @@ impl PySyncMSSQLClient {
         application_name=None,
         encryption=None,
         trust_server_certificate=None,
+        tls_profile=None,
         ca_pem=None,
         client_cert_pem=None,
         client_key_pem=None,
@@ -328,6 +336,7 @@ impl PySyncMSSQLClient {
         application_name: Option<String>,
         encryption: Option<&str>,
         trust_server_certificate: Option<bool>,
+        tls_profile: Option<&str>,
         ca_pem: Option<Vec<u8>>,
         client_cert_pem: Option<Vec<u8>>,
         client_key_pem: Option<Vec<u8>>,
@@ -354,6 +363,7 @@ impl PySyncMSSQLClient {
             application_name,
             encryption,
             trust_server_certificate,
+            tls_profile,
             ca_pem,
             client_cert_pem,
             client_key_pem,
@@ -416,6 +426,11 @@ impl PySyncMSSQLClient {
     #[getter]
     fn trust_server_certificate(&self) -> bool {
         self.inner.config().trust_server_certificate
+    }
+
+    #[getter]
+    fn tls_profile(&self) -> &'static str {
+        self.inner.config().tls_profile.as_str()
     }
 
     #[getter]
@@ -724,6 +739,7 @@ impl PyAsyncMSSQLClient {
         application_name=None,
         encryption=None,
         trust_server_certificate=None,
+        tls_profile=None,
         ca_pem=None,
         client_cert_pem=None,
         client_key_pem=None,
@@ -752,6 +768,7 @@ impl PyAsyncMSSQLClient {
         application_name: Option<String>,
         encryption: Option<&str>,
         trust_server_certificate: Option<bool>,
+        tls_profile: Option<&str>,
         ca_pem: Option<Vec<u8>>,
         client_cert_pem: Option<Vec<u8>>,
         client_key_pem: Option<Vec<u8>>,
@@ -778,6 +795,7 @@ impl PyAsyncMSSQLClient {
             application_name,
             encryption,
             trust_server_certificate,
+            tls_profile,
             ca_pem,
             client_cert_pem,
             client_key_pem,
@@ -840,6 +858,11 @@ impl PyAsyncMSSQLClient {
     #[getter]
     fn trust_server_certificate(&self) -> bool {
         self.inner.config().trust_server_certificate
+    }
+
+    #[getter]
+    fn tls_profile(&self) -> &'static str {
+        self.inner.config().tls_profile.as_str()
     }
 
     #[getter]

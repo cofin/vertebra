@@ -83,6 +83,7 @@ pub async fn connect(
             let rem = remaining_budget(deadline)?;
             let mut tls_opts = ConnectOptions::tcp(config.host.clone(), config.port)
                 .with_tls_mode(config.sslmode)
+                .with_tls_profile(config.tls_profile)
                 .with_connect_timeout(rem);
             if matches!(config.sslmode, TlsMode::VerifyCa | TlsMode::VerifyFull)
                 && let Some(ref ca) = config.ca_pem

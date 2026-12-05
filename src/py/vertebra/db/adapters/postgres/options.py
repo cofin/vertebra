@@ -35,6 +35,7 @@ __all__ = (
     "is_postgres_auth_rejection",
     "merge_postgres_options",
     "normalize_pem_bytes",
+    "normalize_tls_profile",
     "parse_libpq_conninfo",
     "parse_postgres_dsn",
     "parse_query_pairs_strict",
@@ -50,6 +51,7 @@ _CLOUD_TLS_TOKEN_PROVIDERS = (
 _VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
 _PLAINTEXT_CAPABLE_SSLMODES = frozenset({"disable", "allow", "prefer"})
 _VALID_CHANNEL_BINDINGS = frozenset({"prefer", "require", "disable"})
+_VALID_TLS_PROFILES = frozenset({"compatible", "strict"})
 _VALID_POOLER_MODES = frozenset({"direct", "transaction", "session", "statement", "auto"})
 _VALID_CLOUD_IP_TYPES = frozenset({"PUBLIC", "PRIVATE", "PSC"})
 _BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
@@ -90,6 +92,7 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
     password: str | None
     unix_socket: str | None
     sslmode: str
+    tls_profile: str
     ca_pem: bytes | None
     client_cert_pem: bytes | None
     client_key_pem: bytes | None
@@ -145,6 +148,7 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
             "password": self.password,
             "unix_socket": self.unix_socket,
             "sslmode": self.sslmode,
+            "tls_profile": self.tls_profile,
             "ca_pem": self.ca_pem,
             "client_cert_pem": self.client_cert_pem,
             "client_key_pem": self.client_key_pem,
@@ -182,6 +186,14 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
             }
         )
         return kwargs
+
+
+def normalize_tls_profile(value: object) -> str:
+    """Return the lowercase TLS profile name, rejecting values other than `compatible` and `strict`."""
+    normalized = value.strip().lower() if isinstance(value, str) else ""
+    if normalized not in _VALID_TLS_PROFILES:
+        raise ImproperConfigurationError(f"invalid TLS profile {value!r}: expected `compatible` or `strict`")
+    return normalized
 
 
 def validate_cockroach_cluster(cluster: str) -> str:
@@ -794,6 +806,12 @@ def build_native_client_options(
     if alloydb_ip_type not in _VALID_CLOUD_IP_TYPES:
         raise ImproperConfigurationError(f"Unsupported alloydb_ip_type: {alloydb_ip_type!r}")
 
+    tls_profile = _resolve_tls_profile(
+        (explicit.get("tls_profile"), parsed.params.get("tls_profile"), config.tls_profile),
+        targets,
+        uses_cloud_connector=bool(cloud_sql_instance or alloydb_instance_uri),
+    )
+
     enable_iam_raw = _resolve_scalar(
         explicit,
         parsed.params,
@@ -885,6 +903,7 @@ def build_native_client_options(
         password=password_str,
         unix_socket=primary.unix_socket,
         sslmode=primary.sslmode,
+        tls_profile=tls_profile,
         ca_pem=ca_pem,
         client_cert_pem=client_cert_pem,
         client_key_pem=client_key_pem,
@@ -1087,6 +1106,31 @@ def _resolve_scalar(
     if env_key is not None and env_key in env and env[env_key] != "":
         return env[env_key]
     return None
+
+
+def _resolve_tls_profile(
+    candidates: Iterable[object],
+    targets: Iterable[PostgresTarget],
+    *,
+    uses_cloud_connector: bool,
+) -> str:
+    """Combine the override, DSN, and config TLS profile values and check them against each target.
+
+    `strict` in any source selects the strict profile. Cloud SQL and AlloyDB connector endpoints always
+    use TLS, so they accept it with any `sslmode`; every other target needs an `sslmode` that cannot fall
+    back to plaintext.
+    """
+    profiles = {normalize_tls_profile(candidate) for candidate in candidates if candidate is not None}
+    if "strict" not in profiles:
+        return "compatible"
+    if not uses_cloud_connector:
+        for target in targets:
+            if target.sslmode in _PLAINTEXT_CAPABLE_SSLMODES:
+                raise ImproperConfigurationError(
+                    f"tls_profile='strict' cannot be combined with sslmode='{target.sslmode}' because it "
+                    "permits a plaintext connection; use sslmode 'require', 'verify-ca', or 'verify-full'"
+                )
+    return "strict"
 
 
 def _resolve_targets(

@@ -124,6 +124,7 @@ def build_redis_client_kwargs(
         "enable_gcp_iam_auth": False if uses_db_provider else config.effective_iam_enabled,
         "token_cache_capsule": None,
         "max_connections": config.max_connections,
+        "tls_profile": config.tls_profile,
     }
 
 

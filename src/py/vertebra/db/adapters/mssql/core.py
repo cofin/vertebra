@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
 from vertebra.db.driver._common import MSSQL_DIALECT_TAG
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 
@@ -23,6 +24,15 @@ __all__ = (
 
 class MSSQLCore:
     """T-SQL placeholder translation, native client construction, and Arrow coercion helpers."""
+
+    @staticmethod
+    def normalize_tls_profile(value: object) -> str:
+        """Return the lowercase TLS profile name, rejecting values other than `compatible` and `strict`."""
+        normalized = value.strip().lower() if isinstance(value, str) else ""
+        if normalized not in {"compatible", "strict"}:
+            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
+            raise ImproperConfigurationError(msg)
+        return normalized
 
     @staticmethod
     def require_native_module() -> Any:
@@ -96,6 +106,7 @@ class MSSQLCore:
             "application_name": config.application_name,
             "encryption": config.encryption,
             "trust_server_certificate": config.trust_server_certificate,
+            "tls_profile": config.tls_profile,
             "ca_pem": ca_pem,
             "client_cert_pem": client_cert_pem,
             "client_key_pem": client_key_pem,
