@@ -25,7 +25,6 @@ from vertebra.framework.queues._resp import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra._valkey import AsyncValkeyClient, SyncValkeyClient
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
         SyncValkeyNotificationSource,
@@ -43,9 +42,6 @@ class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncValkeyClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: AsyncValkeyClient) -> None:
-        super().__init__(client)
 
     async def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -79,18 +75,13 @@ class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
 
     async def aclose(self) -> None:
         """Close client connection."""
-        res = self._client.aclose()
-        if hasattr(res, "__await__"):
-            await res
+        await self._client.aclose()
 
 
 class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
     """Adapter bridging SyncValkeyClient to the SyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: SyncValkeyClient) -> None:
-        super().__init__(client)
 
     def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -139,6 +130,3 @@ class ValkeyQueueBackend(RESPStreamQueueBackend):
     @classmethod
     def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
         return _SyncValkeyStreamAdapter(client)
-
-
-_ = (_PROMOTE_SCHEDULED_LUA, _RENEW_LEASE_LUA)

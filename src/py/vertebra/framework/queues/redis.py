@@ -25,7 +25,6 @@ from vertebra.framework.queues._resp import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra._redis import AsyncRedisClient, SyncRedisClient
     from vertebra.db.adapters.redis.notify import (
         AsyncRedisNotificationSource,
         SyncRedisNotificationSource,
@@ -43,9 +42,6 @@ class _RedisStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncRedisClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: AsyncRedisClient) -> None:
-        super().__init__(client)
 
     async def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -84,9 +80,6 @@ class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
     """Adapter bridging SyncRedisClient to the SyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: SyncRedisClient) -> None:
-        super().__init__(client)
 
     def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -131,6 +124,3 @@ class RedisQueueBackend(RESPStreamQueueBackend):
     @classmethod
     def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
         return _SyncRedisStreamAdapter(client)
-
-
-_ = (_PROMOTE_SCHEDULED_LUA, _RENEW_LEASE_LUA)
