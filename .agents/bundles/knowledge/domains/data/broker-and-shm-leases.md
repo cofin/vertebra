@@ -37,8 +37,8 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/broker.rs)"
+    resource: src/rs/vertebra-core/src/broker/mod.rs
+    title: "Rust broker module root, lease table, and statement cache exports (src/rs/vertebra-core/src/broker/mod.rs)"
   - id: src-vertebra-py-src-lib-rs
     resource: src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
@@ -90,11 +90,11 @@ sources:
 - Network database pools take one broker lease at connection checkout and return it at release (never per query or statement); embedded engines (SQLite, DuckDB) take no lease. A Rust guard owns the lease and returns it on drop.
 <!-- truth: end -->
 
-Vertebra coordinates cross-process database connection leases, statement caching, and pub/sub notifications via [`src/rs/vertebra-core/src/broker.rs`](../../../../../src/rs/vertebra-core/src/broker.rs)[^src-vertebra-core-src-broker-rs] and [`src/py/vertebra/extensions/broker/transport.py`](../../../../../src/py/vertebra/extensions/broker/transport.py)[^src-extensions-broker-transport-py].
+Vertebra coordinates cross-process database connection leases, statement caching, and pub/sub notifications via [`src/rs/vertebra-core/src/broker/mod.rs`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] and [`src/py/vertebra/extensions/broker/transport.py`](../../../../../src/py/vertebra/extensions/broker/transport.py)[^src-extensions-broker-transport-py].
 
-## 1. Rust SHM Lease Table (`broker.rs`)
+## 1. Rust SHM Lease Table (`broker/lease.rs`)
 
-[`ShmLeaseTable`](../../../../../src/rs/vertebra-core/src/broker.rs) packs all broker structures into one fixed-size POSIX shared-memory segment (`VERTEBRA_BROKER_SHM_FD` / `VERTEBRA_BROKER_SHM_SIZE`):
+[`ShmLeaseTable`](../../../../../src/rs/vertebra-core/src/broker/lease.rs) packs all broker structures into one fixed-size POSIX shared-memory segment (`VERTEBRA_BROKER_SHM_FD` / `VERTEBRA_BROKER_SHM_SIZE`):
 
 - **Co-Located Layout**: `ShmLeaseHeader`, `LeaseSlot` array (64 B each), up to `MAX_POOL_PARTITIONS = 64` `ShmPartitionEntry` slots (64 B each, resolved via `lookup_partition`), `ShmChannelSlot` ring (64 x 384 B), and `ShmStatementCache` (256 B slots). All slot structs are cache-line aligned to prevent false sharing. `LeaseBroker.statement_cache()` returns a handle bound to the same segment.
 - **Slot State Machine, Single-Waiter Wake & Async Wait**: Each `LeaseSlot` tracks atomic `state_and_pid` (`Free`, `Leased`, `Quarantined`, plus transient claiming/reclaiming states), `generation`, `acquired_ns`, `expiry_ns`, and `bind_key_hash`. Single-slot `release()` and `dispose_quarantined()` call `wake_one_waiter_seqcst()` (`wake_one()` when `partition_count <= 1`, falling back to `wake_all()` when `partition_count > 1`, paired with `Ordering::Release` on `register_partition`), while multi-slot `reap_expired()` and `reclaim_worker()` call `wake_all()`. `ShmLeaseTable::{wake_seq, partition_count, record_timeout, wait_for_wake}` preserve Dekker `SeqCst` waiter ordering and bridge to Python via `LeaseBroker::{wake_seq, partition_count, record_timeout, wait_for_wake_async}` over Tokio `spawn_blocking` and `TaskAwaitable`.
@@ -103,7 +103,7 @@ Vertebra coordinates cross-process database connection leases, statement caching
 
 ## 2. Shared Statement Cache (`ShmStatementCache`)
 
-[`ShmStatementCache`](../../../../../src/rs/vertebra-core/src/broker.rs) shares compiled SQL plans across workers:
+[`ShmStatementCache`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs) shares compiled SQL plans across workers:
 
 - **Deterministic Key Hashing**: Hashes SQL text and partition keys with unseeded XXH3-64 (`stable_hash64`) plus a `u16` dialect tag (`DIALECT_TAG_*`).
 - **Seqlock Storage & Eviction**: Four-way set-associative 256 B `StatementSlot` entries store up to 224 B of compiled SQL, parameter counts, and MsgPack parameter plans under an optimistic seqlock, using clock eviction (`CLOCK_REF_BIT`) over a power-of-two capacity.
@@ -125,7 +125,7 @@ Key modules: [`transport.py`](../../../../../src/py/vertebra/extensions/broker/t
 
 Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-db-capabilities-and-purity-gates-py], [^src-tests-unit-db-test-db-drivers-channels-and-dialers-py].
 
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker.rs` — Rust implementation module (src/rs/vertebra-core/src/broker.rs).
+[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust broker module root, lease table, and statement cache exports (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module (src/rs/vertebra-py/src/lib.rs).
 [^src-extensions-broker-transport-py]: `src/py/vertebra/extensions/broker/transport.py` — Python implementation module (src/py/vertebra/extensions/broker/transport.py).
 [^src-extensions-broker-host-py]: `src/py/vertebra/extensions/broker/host.py` — Python implementation module (src/py/vertebra/extensions/broker/host.py).

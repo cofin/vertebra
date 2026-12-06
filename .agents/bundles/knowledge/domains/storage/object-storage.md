@@ -32,7 +32,7 @@ verified:
   commit: 18baadcd
 sources:
 - id: core-gcp-auth
-  resource: src/rs/vertebra-core/src/gcp_auth.rs
+  resource: src/rs/vertebra-core/src/gcp_auth/mod.rs
   title: Shared Rust GCP OAuth2 token cache and capsule name
 - id: core-gcp-identity
   resource: src/rs/vertebra-core/src/gcp_identity.rs
@@ -47,7 +47,7 @@ sources:
   resource: src/rs/vertebra-storage/src/lib.rs
   title: PyO3 module bindings, buffer extraction, and error mapping for vertebra._storage
 - id: storage-store
-  resource: src/rs/vertebra-storage/src/store.rs
+  resource: src/rs/vertebra-storage/src/store/engine.rs
   title: ObjectStoreEngine, GCS compose, file transfers, and HTTP clients
 - id: storage-gcp-auth
   resource: src/rs/vertebra-storage/src/gcp_auth.rs
@@ -104,7 +104,7 @@ sources:
   resource: src/py/vertebra/extensions/django/storage.py
   title: Deconstructible Django Storage with native readers
 - id: tests-storage-engine
-  resource: src/rs/vertebra-storage/tests/storage_engine_tests.rs
+  resource: src/rs/vertebra-storage/tests/it/main.rs
   title: Rust integration tests for vertebra-storage
 - id: tests-storage-core
   resource: src/py/tests/unit/storage/test_storage_core_and_ranges.py
@@ -138,10 +138,10 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 
 ## Rust Engine & Signing (`vertebra-storage`)
 
-- **`ObjectStoreEngine` (`store.rs`)**: Wraps `object_store` across `memory`, `file`, `s3`/`b2`, `r2`, `oci`, `gs`/`gcs`, `az`/`azure`/`abfs`, and `http`/`https`, adding conditional `put_opts`, multipart uploads (including create-only `LocalCreateOnlyUpload` and `MemoryCreateOnlyUpload` for `if_not_exists`/`if_none_match="*"`), durable `get_file`/`put_file` (>8 MiB part streaming), `rename_with_options`, fast synchronous `memory://` polling (`try_{put,get,get_range}_memory_sync`) without Tokio runtime entry, and 32-way folded GCS `compose` (cleaning temporary objects on success, failure, or cancellation) [^storage-store]. `.to_async()` and `.to_sync()` share the underlying `Arc` (including memory data and HTTP pools) [^storage-lib].
+- **`ObjectStoreEngine` (`store/engine.rs`, `store/multipart.rs`, `store/gcs_compose.rs`)**: Wraps `object_store` across `memory`, `file`, `s3`/`b2`, `r2`, `oci`, `gs`/`gcs`, `az`/`azure`/`abfs`, and `http`/`https`, adding conditional `put_opts`, multipart uploads (including create-only `LocalCreateOnlyUpload` and `MemoryCreateOnlyUpload` for `if_not_exists`/`if_none_match="*"`), durable `get_file`/`put_file` (>8 MiB part streaming), `rename_with_options`, fast synchronous `memory://` polling (`try_{put,get,get_range}_memory_sync`) without Tokio runtime entry, and 32-way folded GCS `compose` (cleaning temporary objects on success, failure, or cancellation) [^storage-store]. `.to_async()` and `.to_sync()` share the underlying `Arc` (including memory data and HTTP pools) [^storage-lib].
 - **GCS, OCI & R2 Behavior**: `allow_ambient_adc=false` uses `GoogleCloudStorageBuilder::new()`; `quota_project_id` attaches `x-goog-user-project`; GCS `if_match` resolves ETag to generation when non-numeric [^storage-store]. [`OciObjectStore`](../../../../../src/rs/vertebra-storage/src/oci.rs)[^storage-oci] streams GET bodies via `bytes_stream`. [`MultipartUploadSession`](../../../../../src/rs/vertebra-storage/src/r2.rs)[^storage-r2] buffers S3/B2/R2/GCS/OCI parts to 8 MiB so non-final parts meet the 5 MiB minimum.
 - **Checksums & Buffers**: Uploads return `PutResult` (`sha256`, `crc32c`, `md5` computed over verified bytes; never populated from user metadata); `checksum=True` hashes locally, and reads verify `expected_sha256` (`VerifyingStream`) raising `IntegrityError` on mismatch. `get_range` rejects `offset + length` overflow and answers `length == 0` with `head` + empty bytes.
-- **Presigning & Verification (`signing.rs`)**: Implements Vertebra HMAC URLs, AWS/R2 SigV4 (1–604,800 s, `virtual_hosted_style`), GCS V4 `GOOG4-RSA-SHA256` (local PKCS#8 or IAM `signBlob`, honoring `GCSConfig.endpoint`), Azure service SAS, and OCI PAR/Cavage signatures, plus matching `verify_presigned_url` verifiers [^storage-signing] [^storage-oci].
+- **Presigning & Verification (`signing.rs`)**: Implements Vertebra HMAC URLs, AWS/R2 SigV4 (1–604,800 s, `virtual_hosted_style`, sharing canonical SigV4 primitives in `vertebra-core/src/sigv4.rs` and HMAC/SHA-256/constant-time helpers in `vertebra-core/src/util.rs`), GCS V4 `GOOG4-RSA-SHA256` (local PKCS#8 or IAM `signBlob`, honoring `GCSConfig.endpoint`), Azure service SAS, and OCI PAR/Cavage signatures, plus matching `verify_presigned_url` verifiers [^storage-signing] [^storage-oci].
 
 ## Python Facade (`vertebra.storage`)
 
@@ -164,14 +164,14 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 
 ## Tests
 
-Rust engine, streaming, and signing tests live in [`storage_engine_tests.rs`](../../../../../src/rs/vertebra-storage/tests/storage_engine_tests.rs)[^tests-storage-engine]; Python unit tests live in [`test_storage_core_and_ranges.py`](../../../../../src/py/tests/unit/storage/test_storage_core_and_ranges.py)[^tests-storage-core], [`test_storage_arrow_and_streaming.py`](../../../../../src/py/tests/unit/storage/test_storage_arrow_and_streaming.py)[^tests-storage-arrow], and [`test_storage_bulk_checksums_and_backends.py`](../../../../../src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py)[^tests-storage-bulk]; emulator fixtures live in [`conftest.py`](../../../../../src/py/tests/integration/storage/conftest.py)[^tests-storage-integration]; wheel isolation is verified by [`verify_storage_wheel.py`](../../../../../tools/scripts/verify_storage_wheel.py)[^verify-storage-wheel] and `make {storage,bigquery,spanner,bundler}-wheel-check`.
+Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../../../src/rs/vertebra-storage/tests/it/main.rs)[^tests-storage-engine]; Python unit tests live in [`test_storage_core_and_ranges.py`](../../../../../src/py/tests/unit/storage/test_storage_core_and_ranges.py)[^tests-storage-core], [`test_storage_arrow_and_streaming.py`](../../../../../src/py/tests/unit/storage/test_storage_arrow_and_streaming.py)[^tests-storage-arrow], and [`test_storage_bulk_checksums_and_backends.py`](../../../../../src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py)[^tests-storage-bulk]; emulator fixtures live in [`conftest.py`](../../../../../src/py/tests/integration/storage/conftest.py)[^tests-storage-integration]; wheel isolation is verified by [`verify_storage_wheel.py`](../../../../../tools/scripts/verify_storage_wheel.py)[^verify-storage-wheel] and `make {storage,bigquery,spanner,bundler}-wheel-check`.
 
-[^core-gcp-auth]: `src/rs/vertebra-core/src/gcp_auth.rs` — Shared Rust GCP OAuth2 token cache and capsule name.
+[^core-gcp-auth]: `src/rs/vertebra-core/src/gcp_auth/mod.rs` — Shared Rust GCP OAuth2 token cache and capsule name.
 [^core-gcp-identity]: `src/rs/vertebra-core/src/gcp_identity.rs` — Audience-scoped GCP OIDC ID token cache.
 [^py-gcp-auth]: `src/rs/vertebra-py/src/gcp_auth.rs` — PyO3 GCP token cache bindings in `vertebra._vertebra`.
 [^py-gcp-identity]: `src/rs/vertebra-py/src/gcp_identity.rs` — PyO3 GCP OIDC ID token cache bindings in `vertebra._vertebra`.
 [^storage-lib]: `src/rs/vertebra-storage/src/lib.rs` — PyO3 module bindings, buffer extraction, and error mapping.
-[^storage-store]: `src/rs/vertebra-storage/src/store.rs` — `ObjectStoreEngine`, GCS compose, file transfers, and HTTP clients.
+[^storage-store]: `src/rs/vertebra-storage/src/store/engine.rs` — `ObjectStoreEngine`, GCS compose, file transfers, and HTTP clients.
 [^storage-gcp-auth]: `src/rs/vertebra-storage/src/gcp_auth.rs` — `RefreshingGcpCredentialProvider`.
 [^storage-oci]: `src/rs/vertebra-storage/src/oci.rs` — Streaming OCI REST v2 `ObjectStore` and PAR support.
 [^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
@@ -190,7 +190,7 @@ Rust engine, streaming, and signing tests live in [`storage_engine_tests.rs`](..
 [^ext-alchemy-storage]: `src/py/vertebra/extensions/alchemy/storage.py` — Advanced Alchemy StorageBackend adapter.
 [^ext-sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py` — SQLSpec ObjectStoreProtocol adapter.
 [^ext-django-storage]: `src/py/vertebra/extensions/django/storage.py` — Deconstructible Django Storage with native readers.
-[^tests-storage-engine]: `src/rs/vertebra-storage/tests/storage_engine_tests.rs` — Rust integration tests for `vertebra-storage`.
+[^tests-storage-engine]: `src/rs/vertebra-storage/tests/it/main.rs` — Rust integration tests for `vertebra-storage`.
 [^tests-storage-core]: `src/py/tests/unit/storage/test_storage_core_and_ranges.py` — Python core CRUD, range, and conditional check tests.
 [^tests-storage-arrow]: `src/py/tests/unit/storage/test_storage_arrow_and_streaming.py` — Python Arrow, Parquet, IPC streaming, and buffered reader/writer tests.
 [^tests-storage-bulk]: `src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` — Python bulk transfer, multipart, checksum, and backend wiring tests.

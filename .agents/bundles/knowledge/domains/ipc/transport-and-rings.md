@@ -69,8 +69,8 @@ sources:
     resource: src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/broker.rs)"
+    resource: src/rs/vertebra-core/src/broker/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)"
   - id: src-vertebra-py-src-broker-rs
     resource: src/rs/vertebra-py/src/broker.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/broker.rs)"
@@ -97,7 +97,7 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 | `RingLayout`, `ChannelMode`, `SlotHeader` | `buffer` | Checked header/sequence/slot offsets (`RingLayout::try_new` via `checked_mul`/`checked_add`, `RingLayout::new`, `slots_from_total_size` inverse layout calculation, and `CacheLine<AtomicU64>`-padded MPMC sequence words); 8-byte per-slot `{ len, flags }`. |
 | [`SpscRing`](../../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs], `SlotView`, `RingStats` | `channel` | Single-producer ring with checked `attach`/`from_region` layout validation, slot-length bounds checks on `read_slot_to_vec` and views, generation-synchronized cached remote heads, fast-empty `try_recv_view`, zero-copy `try_send_with` / `drain_with`, Dekker sleep helpers (`prepare_sleep`, `cancel_sleep`, `should_notify_and_clear`), bounded `Backoff` spin before `park_send`, and futex-style waits. |
 | `MpmcRing`, `MpmcSlotView`, `ChannelError` | `channel` | Vyukov bounded MPMC ring with checked `attach`/`from_region` alignment/bounds validation and cache-line-padded sequence slots; zero-copy `try_send_with`, `try_recv_with`, borrowed `MpmcSlotView` reads, and error variants (`Full`, `Empty`, `PayloadTooLarge`, `BufferTooSmall`, `CorruptedSlot`, `CorruptedSegment`, `SlotBorrowed`, `NotReady`, `InvalidLayout`, `Shm`, `Sync`). Used as the SHM request ring. |
-| [`ShmLeaseTable`, `ShmStatementCache`, `BrokerError`](../../../../../src/rs/vertebra-core/src/broker.rs)[^src-vertebra-core-src-broker-rs] | `broker` | Shared-memory connection lease table (`SHM_PUBSUB_CHANNEL` channel support) and 4-way statement cache (`insert` bounded at `MAX_STUCK_SPINS = 2048` for crashed-writer odd seqlock recovery); `checked_aligned_section` returns `BrokerError::MisalignedRegion { offset, align }` or `RegionTooSmall`. |
+| [`ShmLeaseTable`](../../../../../src/rs/vertebra-core/src/broker/lease.rs), [`ShmStatementCache`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs), [`BrokerError`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] | `broker` | Shared-memory connection lease table (`SHM_PUBSUB_CHANNEL` channel support) and 4-way statement cache (`insert` bounded at `MAX_STUCK_SPINS = 2048` for crashed-writer odd seqlock recovery); `checked_aligned_section` returns `BrokerError::MisalignedRegion { offset, align }` or `RegionTooSmall`. |
 | [`Notifier`](../../../../../src/rs/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs], `AsyncCompletionQueue`, `SyncCompletionQueue` | `notify` | Inheritable wakeup primitive (`eventfd(0, EFD_NONBLOCK)` on Linux, non-blocking pipe on other Unix, `WaitOnAddress` atomic word on Windows) plus coalesced completion queues. |
 | [`sync`](../../../../../src/rs/vertebra-core/src/sync.rs)[^src-vertebra-core-src-sync-rs] functions and types | `sync` | `wait_on_address`, `wait_on_address_timeout`, `wake_one`, `wake_all`, `WaitWord`, `SyncError`. |
 
@@ -151,6 +151,6 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 [^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
 [^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust implementation module (src/rs/vertebra-py/src/request.rs).
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker.rs` — Rust implementation module (src/rs/vertebra-core/src/broker.rs).
+[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Rust implementation module (src/rs/vertebra-py/src/broker.rs).
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).

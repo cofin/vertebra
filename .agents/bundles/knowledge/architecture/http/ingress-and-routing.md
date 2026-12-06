@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "HTTP Ingress, Request Pipeline & Native Routing"
-description: "How vertebra-server accepts connections, orders the per-request pipeline in response::handle, matches routes in Rust, and reads its environment configuration."
+description: "How vertebra-server accepts connections, orders the per-request pipeline in response::handle_with_peer_shard, matches routes in Rust, and reads its environment configuration."
 status: stable
 tags:
   - architecture
@@ -103,7 +103,7 @@ sources:
 # HTTP Ingress, Request Pipeline & Native Routing
 
 <!-- truth: start -->
-- `vertebra-server` loads `ServerConfig::from_env`, validates HTTP/3 prerequisites (`validate_http3`), terminates TCP/TLS and optional UDP HTTP/3 QUIC (`--features http3`), and runs a fixed-order ingress pipeline across `response::handle` and `response::handle_buffered`.
+- `vertebra-server` loads `ServerConfig::from_env`, validates HTTP/3 prerequisites (`validate_http3`), terminates TCP/TLS and optional UDP HTTP/3 QUIC (`--features http3`), and runs a fixed-order ingress pipeline across `response::handle_with_peer_shard` and `response::handle_buffered`.
 - `Alt-Svc` is emitted only when `ServerState::http3_port` holds a live bound QUIC port; `Topology::Embedded` registers `_vertebra` via `pyo3::append_to_inittab!(pymodule_init)` before CPython startup so Rust and Python share `BRIDGE`.
 <!-- truth: end -->
 
@@ -131,7 +131,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 
 ## Per-Request Pipeline (`response.rs`)
 
-[`response::handle`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
+[`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] and `handle_buffered` share `dispatch_request_inner` in fixed order:
 
 1. **Dev HMR**: `/__vertebra/hmr` and `/__vertebra/hmr/signal` when `VERTEBRA_DEV=1` ([`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs]).
 2. **Health Probes**: `/healthz`, `/livez`, `/readyz`, and `/__vertebra/health` (with live `BackpressureMetricsSnapshot`).
