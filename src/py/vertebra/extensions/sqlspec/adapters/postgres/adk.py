@@ -463,6 +463,7 @@ class _PostgresADKSessionSQLMixin:
 
     __slots__ = ()
 
+    extension_config_options: ClassVar[frozenset[str]] = _POSTGRES_ADK_EXTENSION_OPTIONS
     _session_not_found_template: ClassVar[str] = (
         "Session {session_id!r} not found during append_event_and_update_state."
     )
@@ -803,13 +804,25 @@ class _PostgresADKSessionSQLMixin:
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
+    def _delta_state_plan(self, table_name: str, key_columns: tuple[str, ...]) -> tuple[str, str, str, str]:
+        ensure_sql, lock_sql, update_sql = self._delta_state_sqls(table_name, key_columns)
+        return ensure_sql, lock_sql, update_sql, pg_json_dumps({}, serializer=self._json_serializer)
+
+    def _merge_delta_state_row(self, row: Any, delta: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+        existing = (
+            _decode_json_dict(pg_row_value(row, "state", 0), deserializer=self._json_deserializer)
+            if row is not None
+            else {}
+        )
+        merged = dict(existing)
+        merged.update(delta)
+        return merged, pg_json_dumps(merged, serializer=self._json_serializer)
+
 
 class PostgresSyncADKStore(_PostgresADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous PostgreSQL ADK session and event store backed by ``PostgresSyncConfig``."""
 
     __slots__ = ()
-
-    extension_config_options = _POSTGRES_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
         """Initialize the synchronous PostgreSQL ADK session store."""
@@ -837,18 +850,10 @@ class PostgresSyncADKStore(_PostgresADKSessionSQLMixin, AdapterSyncADKStore):
         key_values: tuple[Any, ...],
         delta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        ensure_sql, lock_sql, update_sql = self._delta_state_sqls(table_name, key_columns)
-        empty_json = pg_json_dumps({}, serializer=self._json_serializer)
+        ensure_sql, lock_sql, update_sql, empty_json = self._delta_state_plan(table_name, key_columns)
         driver.execute(ensure_sql, *key_values, empty_json)
         row = driver.select_one_or_none(lock_sql, *key_values)
-        existing = (
-            _decode_json_dict(pg_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            if row is not None
-            else {}
-        )
-        merged = dict(existing)
-        merged.update(delta)
-        merged_json = pg_json_dumps(merged, serializer=self._json_serializer)
+        merged, merged_json = self._merge_delta_state_row(row, delta)
         driver.execute(update_sql, merged_json, *key_values)
         return merged
 
@@ -857,8 +862,6 @@ class PostgresAsyncADKStore(_PostgresADKSessionSQLMixin, AdapterAsyncADKStore):
     """Asynchronous PostgreSQL ADK session and event store backed by ``PostgresAsyncConfig``."""
 
     __slots__ = ()
-
-    extension_config_options = _POSTGRES_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
         """Initialize the asynchronous PostgreSQL ADK session store."""
@@ -888,18 +891,10 @@ class PostgresAsyncADKStore(_PostgresADKSessionSQLMixin, AdapterAsyncADKStore):
         key_values: tuple[Any, ...],
         delta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        ensure_sql, lock_sql, update_sql = self._delta_state_sqls(table_name, key_columns)
-        empty_json = pg_json_dumps({}, serializer=self._json_serializer)
+        ensure_sql, lock_sql, update_sql, empty_json = self._delta_state_plan(table_name, key_columns)
         await driver.execute(ensure_sql, *key_values, empty_json)
         row = await driver.select_one_or_none(lock_sql, *key_values)
-        existing = (
-            _decode_json_dict(pg_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            if row is not None
-            else {}
-        )
-        merged = dict(existing)
-        merged.update(delta)
-        merged_json = pg_json_dumps(merged, serializer=self._json_serializer)
+        merged, merged_json = self._merge_delta_state_row(row, delta)
         await driver.execute(update_sql, merged_json, *key_values)
         return merged
 
@@ -908,6 +903,8 @@ class _PostgresADKMemorySQLMixin:
     """Shared PostgreSQL DDL and query builders for sync/async ADK memory stores."""
 
     __slots__ = ()
+
+    extension_config_options: ClassVar[frozenset[str]] = _POSTGRES_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
         _enable_bm25: bool
@@ -923,6 +920,8 @@ class _PostgresADKMemorySQLMixin:
         _use_fts: bool
         _vector_dimensions: int
         _vector_index_type: str
+
+        def _ensure_enabled(self) -> None: ...
 
     def _build_memory_table_ddl(self) -> str:
         return _memory_table_ddl(
@@ -1005,9 +1004,7 @@ class _PostgresADKMemorySQLMixin:
         scope_filter: Literal["all", "user", "app"],
         embedding: Sequence[float] | None,
     ) -> tuple[str, tuple[Any, ...]] | None:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         has_query = bool(query and query.strip())
         if not has_query and embedding is None:
             return None
@@ -1077,9 +1074,7 @@ class _PostgresADKMemorySQLMixin:
         app_name: str,
         user_id: str,
     ) -> tuple[str, tuple[str, str, str]]:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         table_ref = pg_table_ref(self._memory_table)
         sql = f"DELETE FROM {table_ref} WHERE session_id = $1 AND app_name = $2 AND user_id = $3"
         return sql, (session_id, app_name, user_id)
@@ -1090,9 +1085,7 @@ class _PostgresADKMemorySQLMixin:
         app_name: str | None,
         scope: str | None,
     ) -> tuple[str, list[Any]]:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         table_ref = pg_table_ref(self._memory_table)
         cutoff = datetime.now(UTC) - timedelta(days=days)
         params: list[Any] = [cutoff]
@@ -1118,8 +1111,6 @@ class PostgresSyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterSyncADKMemor
 
     __slots__ = ()
 
-    extension_config_options = _POSTGRES_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
         """Initialize synchronous PostgreSQL memory store settings."""
         super().__init__(config, read_config=read_config)
@@ -1129,8 +1120,6 @@ class PostgresAsyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterAsyncADKMem
     """Asynchronous PostgreSQL ADK memory store supporting pgvector, BM25, and ``tsvector`` FTS."""
 
     __slots__ = ()
-
-    extension_config_options = _POSTGRES_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
         """Initialize asynchronous PostgreSQL memory store settings."""

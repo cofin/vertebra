@@ -33,6 +33,7 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_sync,
     item_embedding,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     JULIAN_EPOCH,
@@ -94,6 +95,25 @@ _SQLITE_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
         "use_fts",
     }
 )
+
+
+class SQLiteADKConfig(ADKConfig, total=False):
+    """SQLite-specific ADK configuration adding PRAGMA, retention, and FTS5 tuning fields."""
+
+    pragma_overrides: NotRequired[Mapping[str, str | int | bool]]
+    """Additional validated SQLite PRAGMA overrides applied after defaults."""
+
+    fts_tokenize: NotRequired[str]
+    """Optional FTS5 tokenizer specification used when ``memory_use_fts`` is enabled."""
+
+    fts_detail: NotRequired[Literal["full", "column", "none"]]
+    """Optional FTS5 indexing detail level (``'full'``, ``'column'``, or ``'none'``)."""
+
+    memory_retention_days: NotRequired[int]
+    """Optional retention window in days for ADK memory entries."""
+
+    use_fts: NotRequired[bool]
+    """Optional FTS5 enablement flag aliased to ``memory_use_fts``."""
 
 
 def _is_missing_table_error(exc: BaseException) -> bool:
@@ -225,39 +245,54 @@ def _rank_by_embedding(
     return records[:limit]
 
 
-class SQLiteADKConfig(ADKConfig, total=False):
-    """SQLite-specific ADK configuration adding PRAGMA, retention, and FTS5 tuning fields."""
+class _SQLiteADKCommonMixin:
+    """Shared SQLite PRAGMA setup and error detection for synchronous and asynchronous ADK stores."""
 
-    pragma_overrides: NotRequired[Mapping[str, str | int | bool]]
-    """Additional validated SQLite PRAGMA overrides applied after defaults."""
+    if not TYPE_CHECKING:
+        __slots__ = ()
 
-    fts_tokenize: NotRequired[str]
-    """Optional FTS5 tokenizer specification used when ``memory_use_fts`` is enabled."""
+    adapter_name: ClassVar[str | None] = "vertebra_sqlite"
 
-    fts_detail: NotRequired[Literal["full", "column", "none"]]
-    """Optional FTS5 indexing detail level (``'full'``, ``'column'``, or ``'none'``)."""
+    if TYPE_CHECKING:
+        _configured_driver_ids: set[int]
+        _json_deserializer: Any
+        _json_serializer: Any
+        _pragma_statements: list[str]
 
-    memory_retention_days: NotRequired[int]
-    """Optional retention window in days for ADK memory entries."""
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._pragma_statements = _adk_pragma_statements(config)
+        self._configured_driver_ids = set()
 
-    use_fts: NotRequired[bool]
-    """Optional FTS5 enablement flag aliased to ``memory_use_fts``."""
+    def _is_table_missing(self, exc: Exception) -> bool:
+        return _is_missing_table_error(exc)
+
+    def _prepare_driver_sync(self, driver: Any) -> None:
+        if id(driver) not in self._configured_driver_ids:
+            apply_pragmas_sync(driver, self._pragma_statements)
+            self._configured_driver_ids.add(id(driver))
+
+    async def _prepare_driver_async(self, driver: Any) -> None:
+        if id(driver) not in self._configured_driver_ids:
+            await apply_pragmas_async(driver, self._pragma_statements)
+            self._configured_driver_ids.add(id(driver))
 
 
-class _SQLiteADKSessionSQLMixin:
+class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
     """Shared SQLite DDL and query builders for synchronous and asynchronous ADK session stores."""
 
     __slots__ = ()
 
-    _session_table: str
-    _events_table: str
-    _app_state_table: str
-    _user_state_table: str
-    _metadata_table: str
-    _owner_id_column_ddl: str | None
-    _owner_id_column_name: str | None
+    extension_config_options: ClassVar[frozenset[str]] = _SQLITE_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
+        _app_state_table: str
+        _events_table: str
+        _metadata_table: str
+        _owner_id_column_ddl: str | None
+        _owner_id_column_name: str | None
+        _session_table: str
+        _user_state_table: str
 
         def _commit_sync(self, driver: Any) -> None: ...
 
@@ -618,15 +653,6 @@ class _SQLiteADKSessionSQLMixin:
             )
             raise ValueError(msg)
 
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return _is_missing_table_error(exc)
-
-    def _prepare_driver_sync(self, driver: Any) -> None:
-        cast("Any", self)._ensure_pragmas(driver)
-
-    async def _prepare_driver_async(self, driver: Any) -> None:
-        await cast("Any", self)._ensure_pragmas(driver)
-
     def _decode_session_row(
         self,
         row: Any,
@@ -676,44 +702,37 @@ class _SQLiteADKSessionSQLMixin:
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
+    def _merge_delta_state(
+        self,
+        table_name: str,
+        key_columns: tuple[str, ...],
+        key_values: tuple[Any, ...],
+        existing: Mapping[str, Any] | None,
+        delta: Mapping[str, Any],
+        now_julian: float,
+    ) -> tuple[dict[str, Any], str, tuple[Any, ...]]:
+        merged = dict(existing) if existing else {}
+        merged.update(delta)
+        return (
+            merged,
+            self._upsert_state_delta_sql(table_name, key_columns),
+            (*key_values, to_json(merged), now_julian),
+        )
+
 
 class SQLiteSyncADKStore(_SQLiteADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous SQLite ADK session and event store over Vertebra ``SQLiteSyncDriver``."""
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    adapter_name = "vertebra_sqlite"
-    extension_config_options = _SQLITE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
         """Initialize the synchronous SQLite ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing SQLite session and event companion indexes without committing."""
         for statement in self._companion_index_statements():
             driver.execute(statement)
-
-    def create_tables(self) -> None:
-        """Create ADK sessions, events, app state, user state, and metadata tables."""
-        if not self.create_schema_enabled:
-            self.reconcile_schema()
-            return
-        with self._config.provide_session() as driver:
-            self._ensure_pragmas(driver)
-            driver.execute_script(self._sessions_table_ddl())
-            driver.execute_script(self._events_table_ddl())
-            driver.execute_script(self._app_states_table_ddl())
-            driver.execute_script(self._user_states_table_ddl())
-            driver.execute_script(self._metadata_table_ddl())
-            driver.commit()
-
-    def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            apply_pragmas_sync(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
 
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
@@ -739,9 +758,10 @@ class SQLiteSyncADKStore(_SQLiteADKSessionSQLMixin, AdapterSyncADKStore):
         existing = self._select_state_with_driver_sync(
             driver, self._select_state_sql(table_name, key_columns), key_values
         )
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        driver.execute(self._upsert_state_delta_sql(table_name, key_columns), *key_values, to_json(merged), now_julian)
+        merged, upsert_sql, upsert_params = self._merge_delta_state(
+            table_name, key_columns, key_values, existing, delta, now_julian
+        )
+        driver.execute(upsert_sql, *upsert_params)
         return merged
 
 
@@ -750,38 +770,14 @@ class SQLiteAsyncADKStore(_SQLiteADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    adapter_name = "vertebra_sqlite"
-    extension_config_options = _SQLITE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQLite ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing SQLite session and event companion indexes asynchronously."""
         for statement in self._companion_index_statements():
             await driver.execute(statement)
-
-    async def create_tables(self) -> None:
-        """Create ADK session and state tables asynchronously."""
-        if not self.create_schema_enabled:
-            await self.reconcile_schema()
-            return
-        async with self._config.provide_session() as driver:
-            await self._ensure_pragmas(driver)
-            await driver.execute_script(await self._sessions_table_ddl())
-            await driver.execute_script(await self._events_table_ddl())
-            await driver.execute_script(await self._app_states_table_ddl())
-            await driver.execute_script(await self._user_states_table_ddl())
-            await driver.execute_script(await self._metadata_table_ddl())
-            await driver.commit()
-
-    async def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            await apply_pragmas_async(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
 
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
@@ -809,26 +805,38 @@ class SQLiteAsyncADKStore(_SQLiteADKSessionSQLMixin, AdapterAsyncADKStore):
         existing = await self._select_state_with_driver_async(
             driver, self._select_state_sql(table_name, key_columns), key_values
         )
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        await driver.execute(
-            self._upsert_state_delta_sql(table_name, key_columns), *key_values, to_json(merged), now_julian
+        merged, upsert_sql, upsert_params = self._merge_delta_state(
+            table_name, key_columns, key_values, existing, delta, now_julian
         )
+        await driver.execute(upsert_sql, *upsert_params)
         return merged
 
 
-class _SQLiteADKMemorySQLMixin:
+class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
     """Shared SQLite DDL and query builders for synchronous and asynchronous ADK memory stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
 
-    _enabled: bool
-    _memory_table: str
-    _use_fts: bool
-    _max_results: int
-    _owner_id_column_ddl: str | None
-    _owner_id_column_name: str | None
-    _fts_options: dict[str, Any]
+    extension_config_options: ClassVar[frozenset[str]] = _SQLITE_ADK_EXTENSION_OPTIONS
+
+    if TYPE_CHECKING:
+        _enabled: bool
+        _fts_options: dict[str, Any]
+        _max_results: int
+        _memory_table: str
+        _owner_id_column_ddl: str | None
+        _owner_id_column_name: str | None
+        _use_fts: bool
+
+        def _ensure_enabled(self) -> None: ...
+
+    def _init_common(self, config: Any) -> None:
+        super()._init_common(config)
+        adk_cfg = adk_settings(config)
+        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
+            self._use_fts = bool(adk_cfg["use_fts"])
+        self._fts_options = validate_fts_options(config)
 
     def _memory_index_statements(self) -> list[str]:
         return [
@@ -1026,14 +1034,74 @@ class _SQLiteADKMemorySQLMixin:
             params.append(scope)
         return sql, tuple(params)
 
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return _is_missing_table_error(exc)
+    def _missing_fts_objects_query(self) -> tuple[tuple[str, ...], str, tuple[str, ...]] | None:
+        expected = tuple(self._memory_fts_statements())
+        if not expected:
+            return None
+        placeholders = ", ".join("?" for _ in expected)
+        sql = f"SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') AND lower(name) IN ({placeholders})"
+        return expected, sql, tuple(name.lower() for name in expected)
 
-    def _prepare_driver_sync(self, driver: Any) -> None:
-        cast("Any", self)._ensure_pragmas(driver)
+    @staticmethod
+    def _diff_missing_fts_objects(expected: tuple[str, ...], rows: Sequence[Mapping[str, Any]]) -> list[str]:
+        present = {str(row["name"]).lower() for row in rows}
+        return [name for name in expected if name.lower() not in present]
 
-    async def _prepare_driver_async(self, driver: Any) -> None:
-        await cast("Any", self)._ensure_pragmas(driver)
+    def _has_memory_rows_sql(self) -> str:
+        return f"SELECT 1 AS present FROM {self._memory_table} LIMIT 1"
+
+    def _prepare_insert_memory_plan(
+        self, entries: Sequence[StoredMemory], owner_id: object | None
+    ) -> tuple[str, list[tuple[Any, ...]]] | None:
+        self._ensure_enabled()
+        if not entries:
+            return None
+        return self._build_insert_sql_and_params(entries, owner_id)
+
+    def _prepare_search_plan(
+        self,
+        query: str,
+        app_name: str,
+        user_id: str,
+        limit: int | None,
+        scope_filter: Literal["all", "user", "app"],
+        embedding: Sequence[float] | None,
+    ) -> tuple[int, tuple[str, tuple[Any, ...]] | None, tuple[str, tuple[Any, ...]]] | None:
+        self._ensure_enabled()
+        has_query = bool(query and query.strip())
+        if not has_query and embedding is None:
+            return None
+        effective_limit = limit if limit is not None else self._max_results
+        fetch_limit = effective_limit if embedding is None else max(effective_limit * 5, 50)
+        fts_plan = (
+            self._build_fts_search_sql_and_params(query, app_name, user_id, fetch_limit, scope_filter)
+            if has_query and self._use_fts
+            else None
+        )
+        fallback_plan = self._build_fallback_search_sql_and_params(
+            query, has_query, app_name, user_id, fetch_limit, scope_filter
+        )
+        return effective_limit, fts_plan, fallback_plan
+
+    def _classify_fts_search_error(self, exc: Exception) -> Literal["fallback", "empty", "reraise"]:
+        if _is_missing_table_error(exc):
+            if f"{self._memory_table}_fts" in str(exc).lower():
+                logger.warning("FTS search failed; falling back to simple search: %s", exc)
+                return "fallback"
+            return "empty"
+        if "no such module: fts5" in str(exc).lower():
+            logger.warning("FTS5 unavailable; falling back to simple search: %s", exc)
+            return "fallback"
+        return "reraise"
+
+    @staticmethod
+    def _decode_and_rank_memory_rows(
+        rows: Sequence[Mapping[str, Any]] | None,
+        embedding: Sequence[float] | None,
+        limit: int,
+    ) -> list[StoredMemory]:
+        records = [_row_to_stored_memory(row) for row in (rows or ())]
+        return _rank_by_embedding(records, embedding, limit)
 
 
 class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -1041,41 +1109,9 @@ class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemorySto
 
     __slots__ = ("_configured_driver_ids", "_fts_options", "_pragma_statements")
 
-    adapter_name = "vertebra_sqlite"
-    extension_config_options = _SQLITE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
         """Initialize the synchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        self._fts_options = validate_fts_options(config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
-
-    def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            apply_pragmas_sync(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
-
-    def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
-
-    def _missing_fts_objects(self, driver: Any) -> list[str]:
-        expected = tuple(self._memory_fts_statements())
-        if not expected:
-            return []
-        placeholders = ", ".join("?" for _ in expected)
-        rows = driver.select(
-            f"SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') AND lower(name) IN ({placeholders})",
-            *(name.lower() for name in expected),
-        )
-        present = {str(row["name"]).lower() for row in rows}
-        return [name for name in expected if name.lower() not in present]
-
-    def _has_memory_rows(self, driver: Any) -> bool:
-        return bool(driver.select(f"SELECT 1 AS present FROM {self._memory_table} LIMIT 1"))
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing SQLite memory indexes and FTS5 companions without committing."""
@@ -1100,23 +1136,21 @@ class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemorySto
             self.reconcile_schema()
             return
         with self._config.provide_session() as driver:
-            self._ensure_pragmas(driver)
+            self._prepare_driver_sync(driver)
             missing = self._missing_fts_objects(driver) if self._use_fts else []
-            driver.execute_script(self._memory_table_ddl())
+            driver.execute_script(self._build_memory_table_ddl())
             if missing and self._has_memory_rows(driver):
                 driver.execute(self._memory_fts_rebuild_statement())
             driver.commit()
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert memory entries ignoring duplicate ``(app_name, user_id, event_id)`` rows."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if not entries:
+        plan = self._prepare_insert_memory_plan(entries, owner_id)
+        if plan is None:
             return 0
-        sql, params_list = self._build_insert_sql_and_params(entries, owner_id)
+        sql, params_list = plan
         with self._config.provide_session() as driver:
-            self._ensure_pragmas(driver)
+            self._prepare_driver_sync(driver)
             res = driver.execute_many(sql, params_list)
             driver.commit()
             return int(res.rows_affected or 0)
@@ -1131,47 +1165,45 @@ class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemorySto
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries via FTS5 ``MATCH``, SQL ``LIKE``, or cosine vector reranking."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        plan = self._prepare_search_plan(query, app_name, user_id, limit, scope_filter, embedding)
+        if plan is None:
             return []
-        effective_limit = limit if limit is not None else self._max_results
-        fetch_limit = effective_limit if embedding is None else max(effective_limit * 5, 50)
+        effective_limit, fts_plan, fallback_plan = plan
         rows: list[dict[str, Any]] | None = None
-        if has_query and self._use_fts:
-            fts_sql, fts_params = self._build_fts_search_sql_and_params(
-                query, app_name, user_id, fetch_limit, scope_filter
-            )
+        if fts_plan is not None:
+            fts_sql, fts_params = fts_plan
             try:
                 with self._provide_replica_session(primary=False) as driver:
-                    self._ensure_pragmas(driver)
+                    self._prepare_driver_sync(driver)
                     rows = driver.select(fts_sql, *fts_params)
             except Exception as exc:
-                if _is_missing_table_error(exc):
-                    if f"{self._memory_table}_fts" in str(exc).lower():
-                        logger.warning("FTS search failed; falling back to simple search: %s", exc)
-                    else:
-                        return []
-                elif "no such module: fts5" in str(exc).lower():
-                    logger.warning("FTS5 unavailable; falling back to simple search: %s", exc)
-                else:
+                action = self._classify_fts_search_error(exc)
+                if action == "empty":
+                    return []
+                if action == "reraise":
                     raise
         if rows is None:
-            fallback_sql, fallback_params = self._build_fallback_search_sql_and_params(
-                query, has_query, app_name, user_id, fetch_limit, scope_filter
-            )
+            fallback_sql, fallback_params = fallback_plan
             try:
                 with self._provide_replica_session(primary=False) as driver:
-                    self._ensure_pragmas(driver)
+                    self._prepare_driver_sync(driver)
                     rows = driver.select(fallback_sql, *fallback_params)
             except SQLParsingError as exc:
                 if _is_missing_table_error(exc):
                     return []
                 raise
-        records = [_row_to_stored_memory(row) for row in (rows or ())]
-        return _rank_by_embedding(records, embedding, effective_limit)
+        return self._decode_and_rank_memory_rows(rows, embedding, effective_limit)
+
+    def _missing_fts_objects(self, driver: Any) -> list[str]:
+        query_plan = self._missing_fts_objects_query()
+        if query_plan is None:
+            return []
+        expected, sql, params = query_plan
+        rows = driver.select(sql, *params)
+        return self._diff_missing_fts_objects(expected, rows)
+
+    def _has_memory_rows(self, driver: Any) -> bool:
+        return bool(driver.select(self._has_memory_rows_sql()))
 
 
 class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
@@ -1179,41 +1211,9 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     __slots__ = ("_configured_driver_ids", "_fts_options", "_pragma_statements")
 
-    adapter_name = "vertebra_sqlite"
-    extension_config_options = _SQLITE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        self._fts_options = validate_fts_options(config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
-
-    async def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            await apply_pragmas_async(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
-
-    async def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
-
-    async def _missing_fts_objects(self, driver: Any) -> list[str]:
-        expected = tuple(self._memory_fts_statements())
-        if not expected:
-            return []
-        placeholders = ", ".join("?" for _ in expected)
-        rows = await driver.select(
-            f"SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') AND lower(name) IN ({placeholders})",
-            *(name.lower() for name in expected),
-        )
-        present = {str(row["name"]).lower() for row in rows}
-        return [name for name in expected if name.lower() not in present]
-
-    async def _has_memory_rows(self, driver: Any) -> bool:
-        return bool(await driver.select(f"SELECT 1 AS present FROM {self._memory_table} LIMIT 1"))
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing SQLite memory indexes and FTS5 companions asynchronously."""
@@ -1237,25 +1237,22 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
         if not self.create_schema_enabled:
             await self.reconcile_schema()
             return
-        ddl = await self._memory_table_ddl()
         async with self._config.provide_session() as driver:
-            await self._ensure_pragmas(driver)
+            await self._prepare_driver_async(driver)
             missing = await self._missing_fts_objects(driver) if self._use_fts else []
-            await driver.execute_script(ddl)
+            await driver.execute_script(self._build_memory_table_ddl())
             if missing and await self._has_memory_rows(driver):
                 await driver.execute(self._memory_fts_rebuild_statement())
             await driver.commit()
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert memory entries asynchronously ignoring duplicate ``(app_name, user_id, event_id)`` rows."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if not entries:
+        plan = self._prepare_insert_memory_plan(entries, owner_id)
+        if plan is None:
             return 0
-        sql, params_list = self._build_insert_sql_and_params(entries, owner_id)
+        sql, params_list = plan
         async with self._config.provide_session() as driver:
-            await self._ensure_pragmas(driver)
+            await self._prepare_driver_async(driver)
             res = await driver.execute_many(sql, params_list)
             await driver.commit()
             return int(res.rows_affected or 0)
@@ -1270,58 +1267,58 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries asynchronously via FTS5 ``MATCH``, SQL ``LIKE``, or cosine reranking."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        plan = self._prepare_search_plan(query, app_name, user_id, limit, scope_filter, embedding)
+        if plan is None:
             return []
-        effective_limit = limit if limit is not None else self._max_results
-        fetch_limit = effective_limit if embedding is None else max(effective_limit * 5, 50)
+        effective_limit, fts_plan, fallback_plan = plan
         rows: list[dict[str, Any]] | None = None
-        if has_query and self._use_fts:
-            fts_sql, fts_params = self._build_fts_search_sql_and_params(
-                query, app_name, user_id, fetch_limit, scope_filter
-            )
+        if fts_plan is not None:
+            fts_sql, fts_params = fts_plan
             try:
                 async with self._provide_replica_session(primary=False) as driver:
-                    await self._ensure_pragmas(driver)
+                    await self._prepare_driver_async(driver)
                     rows = await driver.select(fts_sql, *fts_params)
             except Exception as exc:
-                if _is_missing_table_error(exc):
-                    if f"{self._memory_table}_fts" in str(exc).lower():
-                        logger.warning("FTS search failed; falling back to simple search: %s", exc)
-                    else:
-                        return []
-                elif "no such module: fts5" in str(exc).lower():
-                    logger.warning("FTS5 unavailable; falling back to simple search: %s", exc)
-                else:
+                action = self._classify_fts_search_error(exc)
+                if action == "empty":
+                    return []
+                if action == "reraise":
                     raise
         if rows is None:
-            fallback_sql, fallback_params = self._build_fallback_search_sql_and_params(
-                query, has_query, app_name, user_id, fetch_limit, scope_filter
-            )
+            fallback_sql, fallback_params = fallback_plan
             try:
                 async with self._provide_replica_session(primary=False) as driver:
-                    await self._ensure_pragmas(driver)
+                    await self._prepare_driver_async(driver)
                     rows = await driver.select(fallback_sql, *fallback_params)
             except SQLParsingError as exc:
                 if _is_missing_table_error(exc):
                     return []
                 raise
-        records = [_row_to_stored_memory(row) for row in (rows or ())]
-        return _rank_by_embedding(records, embedding, effective_limit)
+        return self._decode_and_rank_memory_rows(rows, embedding, effective_limit)
+
+    async def _missing_fts_objects(self, driver: Any) -> list[str]:
+        query_plan = self._missing_fts_objects_query()
+        if query_plan is None:
+            return []
+        expected, sql, params = query_plan
+        rows = await driver.select(sql, *params)
+        return self._diff_missing_fts_objects(expected, rows)
+
+    async def _has_memory_rows(self, driver: Any) -> bool:
+        return bool(await driver.select(self._has_memory_rows_sql()))
 
 
-class _SQLiteADKArtifactSQLMixin:
-    _transactional_artifact_delete: ClassVar[bool] = True
+class _SQLiteADKArtifactSQLMixin(_SQLiteADKCommonMixin):
     """Shared SQLite DDL and query builders for synchronous and asynchronous ADK artifact stores."""
 
     __slots__ = ()
 
-    _artifact_table: str
+    _transactional_artifact_delete: ClassVar[bool] = True
 
-    def _artifact_table_ddl(self) -> str:
+    if TYPE_CHECKING:
+        _artifact_table: str
+
+    def _build_artifact_table_ddl(self) -> str:
         return (
             f"CREATE TABLE IF NOT EXISTS {self._artifact_table} (\n"
             "    app_name TEXT NOT NULL,\n"
@@ -1498,18 +1495,6 @@ class _SQLiteADKArtifactSQLMixin:
         delete_sql = f"DELETE FROM {self._artifact_table} WHERE created_at < ?"
         return select_sql, delete_sql, (cutoff,)
 
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return _is_missing_table_error(exc)
-
-    def _prepare_driver_sync(self, driver: Any) -> None:
-        cast("Any", self)._ensure_pragmas(driver)
-
-    async def _prepare_driver_async(self, driver: Any) -> None:
-        await cast("Any", self)._ensure_pragmas(driver)
-
-    def _build_artifact_table_ddl(self) -> str:
-        return self._artifact_table_ddl()
-
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
         return _row_to_stored_artifact(row)
 
@@ -1520,40 +1505,18 @@ class _SQLiteADKArtifactSQLMixin:
 class SQLiteSyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
     """Synchronous SQLite ADK artifact metadata store supporting ``ArtifactReference`` records."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
-
-    adapter_name = "vertebra_sqlite"
 
     def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
         """Initialize the synchronous SQLite ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
-
-    def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            apply_pragmas_sync(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
 
 
 class SQLiteAsyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterAsyncADKArtifactStore):
     """Asynchronous SQLite ADK artifact metadata store supporting ``ArtifactReference`` records."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
-
-    adapter_name = "vertebra_sqlite"
 
     def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQLite ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._pragma_statements = _adk_pragma_statements(config)
-        self._configured_driver_ids: set[int] = set()
-
-    async def _ensure_pragmas(self, driver: Any) -> None:
-        if id(driver) not in self._configured_driver_ids:
-            await apply_pragmas_async(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
