@@ -1,26 +1,31 @@
-"""No-I/O host provider base managing lease bookkeeping, row normalization, and request routing."""
+"""No-I/O host provider base managing lease bookkeeping, SQLResult normalization, and request routing."""
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import msgspec
+from sqlspec.config import (
+    AsyncDatabaseConfig,
+    NoPoolAsyncConfig,
+    NoPoolSyncConfig,
+    SyncDatabaseConfig,
+)
+from sqlspec.core import SQLResult
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
-from vertebra.db.driver import CommonDriverMixin, NotFoundError
+from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpcResponse
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import (
     decode_json,
     decode_msgpack,
     encode_json_bytes,
     encode_msgpack_bytes,
 )
-from vertebra.utils.type_guards import is_msgspec_struct
 
 if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
@@ -28,9 +33,12 @@ if TYPE_CHECKING:
 
 __all__ = ()
 
+type SyncSQLSpecUpstream = SyncDatabaseConfig[Any, Any, Any] | NoPoolSyncConfig[Any, Any] | SyncDriverAdapterBase
+type AsyncSQLSpecUpstream = AsyncDatabaseConfig[Any, Any, Any] | NoPoolAsyncConfig[Any, Any] | AsyncDriverAdapterBase
 
-class _BaseSQLSpecProvider:
-    """No-I/O host provider base managing lease bookkeeping, row normalization, and request routing."""
+
+class _BaseSQLSpecProvider[UpstreamT]:
+    """No-I/O host provider base managing lease bookkeeping, SQLResult normalization, and request routing."""
 
     __slots__ = (
         "_active_arrow_buffers",
@@ -51,6 +59,15 @@ class _BaseSQLSpecProvider:
         "default_pool_name",
     )
 
+    _ALLOWED_UPSTREAM_TYPES: ClassVar[tuple[type[Any], ...]] = (
+        SyncDatabaseConfig,
+        NoPoolSyncConfig,
+        SyncDriverAdapterBase,
+        AsyncDatabaseConfig,
+        NoPoolAsyncConfig,
+        AsyncDriverAdapterBase,
+    )
+    _UPSTREAM_TYPE_LABEL: ClassVar[str] = "SQLSpec database config or driver adapter"
     _REQUEST_OP_METHODS: ClassVar[dict[str, str]] = {
         "arrow_release": "_op_arrow_release",
         "acquire": "_op_acquire",
@@ -74,19 +91,19 @@ class _BaseSQLSpecProvider:
 
     def __init__(
         self,
-        upstream: Any = None,
+        upstream: UpstreamT | Mapping[str, UpstreamT] | None = None,
         broker: Any = None,
         *,
         pool_name: str = "default",
         arrow_threshold_rows: int = 256,
         arrow_threshold_bytes: int = 65_536,
     ) -> None:
-        """Initialize provider with an upstream config/driver/factory and optional broker."""
+        """Initialize provider with a SQLSpec config or driver upstream and optional broker."""
         self.default_pool_name = pool_name
         self.broker = broker
         self.arrow_threshold_rows = arrow_threshold_rows
         self.arrow_threshold_bytes = arrow_threshold_bytes
-        self._upstreams: dict[str, Any] = {}
+        self._upstreams: dict[str, UpstreamT] = {}
         self._leased_sessions: dict[tuple[int, int], Any] = {}
         self._leased_contexts: dict[tuple[int, int], Any] = {}
         self._broker_leases: dict[tuple[int, int], Any] = {}
@@ -99,14 +116,19 @@ class _BaseSQLSpecProvider:
         self._next_stream_seq: int = 1
         self._lock = threading.RLock()
 
-        if isinstance(upstream, dict):
-            self._upstreams.update(upstream)
+        if isinstance(upstream, Mapping):
+            for key, entry in upstream.items():
+                if not isinstance(key, str):
+                    msg = f"{type(self).__name__} upstream mapping keys must be str, got {type(key).__name__}"
+                    raise TypeError(msg)
+                self._upstreams[key] = self._validate_upstream(entry)
         elif upstream is not None:
-            self._upstreams[pool_name] = upstream
-            self._upstreams.setdefault("default", upstream)
-            bind_key = getattr(upstream, "bind_key", None)
+            validated = self._validate_upstream(upstream)
+            self._upstreams[pool_name] = validated
+            self._upstreams.setdefault("default", validated)
+            bind_key = getattr(validated, "bind_key", None)
             if isinstance(bind_key, str) and bind_key:
-                self._upstreams[bind_key] = upstream
+                self._upstreams[bind_key] = validated
 
     @property
     def active_leases(self) -> int:
@@ -132,10 +154,11 @@ class _BaseSQLSpecProvider:
         if all(hasattr(cls, method_name) for method_name in cls._REQUEST_OP_METHODS.values()):
             cls._op_handlers = {op: getattr(cls, method_name) for op, method_name in cls._REQUEST_OP_METHODS.items()}
 
-    def register_pool(self, pool_name: str, upstream: Any) -> None:
-        """Register an upstream configuration, driver, or session factory under pool_name."""
+    def register_pool(self, pool_name: str, upstream: UpstreamT) -> None:
+        """Register a SQLSpec config or driver upstream under pool_name."""
+        validated = self._validate_upstream(upstream)
         with self._lock:
-            self._upstreams[pool_name] = upstream
+            self._upstreams[pool_name] = validated
 
     def is_in_transaction(self, slot_idx: int, generation: int) -> bool:
         """Return True when the lease identified by (slot_idx, generation) is in an open transaction."""
@@ -147,7 +170,7 @@ class _BaseSQLSpecProvider:
         with self._lock:
             return self._leased_sessions.get((slot_idx, generation))
 
-    def resolve_upstream_optional(self, pool_name: str) -> Any:
+    def resolve_upstream_optional(self, pool_name: str) -> UpstreamT | None:
         """Return registered upstream config or driver for pool_name when present."""
         with self._lock:
             if pool_name in self._upstreams:
@@ -160,8 +183,16 @@ class _BaseSQLSpecProvider:
                 return next(iter(self._upstreams.values()))
         return None
 
-    def _resolve_upstream(self, pool_name: str) -> Any:
-        """Resolve the upstream config, driver, or factory for pool_name."""
+    @classmethod
+    def _validate_upstream(cls, upstream: Any) -> Any:
+        """Validate that upstream is an accepted SQLSpec config or driver instance."""
+        if not isinstance(upstream, cls._ALLOWED_UPSTREAM_TYPES):
+            msg = f"{cls.__name__} upstream must be a {cls._UPSTREAM_TYPE_LABEL}, got {type(upstream).__name__}"
+            raise TypeError(msg)
+        return upstream
+
+    def _resolve_upstream(self, pool_name: str) -> UpstreamT:
+        """Resolve the upstream SQLSpec config or driver for pool_name."""
         upstream = self.resolve_upstream_optional(pool_name)
         if upstream is not None:
             return upstream
@@ -360,57 +391,24 @@ class _BaseSQLSpecProvider:
             return streams
 
     @staticmethod
-    def _read_buffered_stream_chunk(
-        stream: _ProviderStream,
-        batch_size: int,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
-        """Slice the next batch_size rows from an in-memory buffered stream."""
-        start = stream.rows_offset
-        end = start + batch_size
-        chunk = list(stream.rows_buffer[start:end])
-        stream.rows_offset = min(end, len(stream.rows_buffer))
-        has_more = stream.rows_offset < len(stream.rows_buffer)
-        return chunk, list(stream.columns), has_more
-
-    def _coerce_cursor_rows(
-        self,
-        stream: _ProviderStream,
-        fetched: Iterable[Any],
-        batch_size: int,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
-        """Normalize rows fetched from a DB-API cursor and compute columns and has_more."""
-        desc = getattr(stream.cursor, "description", None)
-        if desc is not None and not stream.columns:
-            stream.columns = [str(col[0]) for col in desc]
-        rows: list[dict[str, Any] | list[Any]] = [self._coerce_single_row(row, stream.columns) for row in fetched]
-        if not stream.columns and rows and isinstance(rows[0], dict):
-            stream.columns = list(rows[0].keys())
-        has_more = len(rows) >= batch_size
-        return rows, list(stream.columns), has_more
-
     def _finalize_stream_rows(
-        self,
         stream: _ProviderStream,
         raw_rows: list[Any],
         *,
         exhausted: bool,
         batch_size: int,
     ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
-        """Normalize streamed row objects and compute column names and has_more."""
-        if raw_rows:
-            rows, columns, _ = self._normalize_collection_result(raw_rows)
-            if not stream.columns and columns:
-                stream.columns = list(columns)
-        else:
-            rows = []
-            columns = list(stream.columns)
+        """Normalize streamed row mappings and compute column names and has_more."""
+        rows: list[dict[str, Any] | list[Any]] = [dict(row) for row in raw_rows]
         if not stream.columns:
-            col_types = getattr(stream.stream_obj, "column_types", None)
-            if isinstance(col_types, Mapping):
-                stream.columns = [str(col) for col in col_types]
-        resolved_cols = list(stream.columns) if stream.columns else columns
+            if rows and isinstance(rows[0], dict):
+                stream.columns = list(rows[0].keys())
+            elif stream.stream_obj is not None:
+                col_types = stream.stream_obj.column_types
+                if isinstance(col_types, Mapping):
+                    stream.columns = [str(col) for col in col_types]
         has_more = (not exhausted) and (len(rows) >= batch_size)
-        return rows, resolved_cols, has_more
+        return rows, list(stream.columns), has_more
 
     @staticmethod
     def _decode_raw_frame(payload: bytes | bytearray | memoryview) -> tuple[BrokerRpcRequest, bool]:
@@ -460,16 +458,24 @@ class _BaseSQLSpecProvider:
         self,
         request: BrokerRpcRequest,
         key: tuple[int, int],
-        row: dict[str, Any] | None,
-        columns: list[str],
+        row: Mapping[str, Any] | None,
     ) -> BrokerRpcResponse:
         """Build a successful BrokerRpcResponse for select_one and select_one_or_none."""
+        if row is None:
+            return self._ok_response(
+                request,
+                in_tx=self._tx_state_for(key, request.in_tx),
+                rows=[],
+                columns=[],
+                rowcount=0,
+            )
+        row_dict = dict(row)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
-            rows=[row] if row is not None else [],
-            columns=columns,
-            rowcount=1 if row is not None else 0,
+            rows=[row_dict],
+            columns=list(row_dict.keys()),
+            rowcount=1,
         )
 
     def _ok_select_value_response(
@@ -505,174 +511,26 @@ class _BaseSQLSpecProvider:
             raise LeaseQuarantinedError(key[0], key[1], str(cleanup_exc)) from cleanup_exc
         raise cleanup_exc
 
-    @classmethod
-    def _native_sqlite_driver_types(cls) -> tuple[type[Any], ...]:
-        """Resolve native SQLite driver classes when available without importing stdlib sqlite3."""
-        sqlite_mod = import_optional("vertebra.db.adapters.sqlite")
-        if sqlite_mod is None:
-            return ()
-        return tuple(
-            candidate
-            for candidate in (
-                getattr(sqlite_mod, "SyncSQLiteDriver", None),
-                getattr(sqlite_mod, "AsyncSQLiteDriver", None),
-            )
-            if isinstance(candidate, type)
-        )
-
-    @classmethod
-    def _prepare_sql_args(cls, session: Any, sql: str, params: Any) -> tuple[tuple[Any, ...], bool]:
-        """Resolve positional arguments and single-arg fallback flag for SQL execution."""
+    @staticmethod
+    def _prepare_sql_args(sql: str, params: Any) -> tuple[Any, ...]:
+        """Resolve positional arguments for SQLSpec driver execution methods."""
         if params is None or params == () or params == []:
-            return (sql,), False
+            return (sql,)
         if isinstance(params, Mapping):
-            return (sql, params), False
+            return (sql, params)
         if isinstance(params, Sequence) and not isinstance(params, str | bytes | bytearray):
-            if isinstance(session, CommonDriverMixin):
-                return (sql, params), False
-            sqlite_types = cls._native_sqlite_driver_types()
-            if sqlite_types and isinstance(session, sqlite_types):
-                return (sql, params), False
-            if isinstance(session, (SyncDriverAdapterBase, AsyncDriverAdapterBase)):
-                return (sql, *params), False
-            if hasattr(session, "cursor") or hasattr(session, "fetchmany"):
-                return (sql, params), False
-            if getattr(type(session), "dialect", None) is not None and not hasattr(session, "execute_many"):
-                return (sql, params), False
-            return (sql, *params), True
-        return (sql, params), False
+            return (sql, *params)
+        return (sql, params)
 
     @staticmethod
-    def _extract_many_rowcount(res: Any, batch_len: int) -> int:
-        """Extract affected rowcount from a batch execute_many return value."""
-        if isinstance(res, int):
-            return res
-        rowcount = getattr(res, "rowcount", getattr(res, "rows_affected", None))
-        if isinstance(rowcount, int) and rowcount >= 0:
-            return rowcount
-        return batch_len
-
-    def _finalize_direct_select_one(
-        self,
-        res: Any,
-        *,
-        allow_none: bool,
-    ) -> tuple[dict[str, Any] | None, list[str]]:
-        """Validate and coerce a direct select_one or select_one_or_none result."""
-        if res is None:
-            if not allow_none:
-                msg = "No row found for select_one"
-                raise ValueError(msg)
-            return None, []
-        row_dict = self._coerce_single_row(res)
-        return row_dict, list(row_dict.keys())
-
-    def _finalize_rows_select_one(
-        self,
-        rows: list[dict[str, Any] | list[Any]],
-        columns: list[str],
-        *,
-        allow_none: bool,
-    ) -> tuple[dict[str, Any] | None, list[str]]:
-        """Validate and coerce a row collection for select_one or select_one_or_none."""
-        if not rows:
-            if not allow_none:
-                msg = "No row found for select_one"
-                raise ValueError(msg)
-            return None, columns
-        if len(rows) > 1:
-            msg = f"Expected at most 1 row, got {len(rows)}"
-            raise ValueError(msg)
-        row_dict = self._coerce_single_row(rows[0], columns)
-        return row_dict, columns or list(row_dict.keys())
-
-    def _finalize_rows_select_value(
-        self,
-        rows: list[dict[str, Any] | list[Any]],
-        *,
-        allow_none: bool,
-    ) -> Any:
-        """Validate a row collection and extract a scalar for select_value or select_value_or_none."""
-        if not rows:
-            if allow_none:
-                return None
-            msg = "No row found for select_value"
-            raise ValueError(msg)
-        if len(rows) > 1:
-            msg = f"Expected at most 1 row, got {len(rows)}"
-            raise ValueError(msg)
-        return self._extract_scalar(rows)
-
-    def _normalize_collection_result(
-        self,
-        raw_res: Any,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], int]:
-        """Normalize a SQLResult, list of dicts, or list of tuples into (rows, columns, rowcount)."""
-        to_dicts_fn = getattr(raw_res, "to_dicts", None)
-        if callable(to_dicts_fn):
-            items = list(cast("Iterable[Any]", to_dicts_fn()))
-        elif hasattr(raw_res, "data") and isinstance(raw_res.data, list):
-            items = list(raw_res.data)
-        elif hasattr(raw_res, "rows") and isinstance(raw_res.rows, list):
-            items = list(raw_res.rows)
-        elif isinstance(raw_res, (list, tuple)):
-            items = list(raw_res)
-        else:
-            rc = getattr(raw_res, "rowcount", getattr(raw_res, "rows_affected", 0))
-            return [], [], max(0, int(rc)) if isinstance(rc, int) else 0
-
-        raw_cols = getattr(raw_res, "column_names", getattr(raw_res, "columns", None))
-        columns: list[str] = [str(c) for c in raw_cols] if isinstance(raw_cols, (list, tuple)) else []
-        if not items:
-            rc = getattr(raw_res, "rowcount", getattr(raw_res, "rows_affected", 0))
-            return [], columns, max(0, int(rc)) if isinstance(rc, int) else 0
-
-        first = items[0]
-        if isinstance(first, dict):
-            dict_rows: list[dict[str, Any] | list[Any]] = [dict(r) for r in items]
-            if not columns and dict_rows and isinstance(dict_rows[0], dict):
-                columns = list(dict_rows[0].keys())
-            return dict_rows, columns, len(dict_rows)
-        if is_msgspec_struct(first):
-            struct_rows: list[dict[str, Any] | list[Any]] = [msgspec.structs.asdict(r) for r in items]
-            if not columns and struct_rows and isinstance(struct_rows[0], dict):
-                columns = list(struct_rows[0].keys())
-            return struct_rows, columns, len(struct_rows)
-        if isinstance(first, (tuple, list)):
-            if not columns:
-                columns = [f"c{idx}" for idx in range(len(first))]
-            mapped_rows: list[dict[str, Any] | list[Any]] = [dict(zip(columns, r, strict=False)) for r in items]
-            return mapped_rows, columns, len(mapped_rows)
-        if hasattr(first, "keys"):
-            keyed_rows: list[dict[str, Any] | list[Any]] = [dict(r) for r in items]
-            if not columns and keyed_rows and isinstance(keyed_rows[0], dict):
-                columns = list(keyed_rows[0].keys())
-            return keyed_rows, columns, len(keyed_rows)
-        scalar_rows: list[dict[str, Any] | list[Any]] = [{"value": r} for r in items]
-        return scalar_rows, columns or ["value"], len(scalar_rows)
-
-    @staticmethod
-    def _coerce_single_row(row: Any, columns: Sequence[str] | None = None) -> dict[str, Any]:
-        """Coerce a single row object (dict, struct, tuple, or mapping) into a dictionary."""
-        if isinstance(row, dict):
-            return dict(row)
-        if is_msgspec_struct(row):
-            return msgspec.structs.asdict(row)
-        if isinstance(row, (tuple, list)):
-            col_names = list(columns) if columns else [f"c{idx}" for idx in range(len(row))]
-            return dict(zip(col_names, row, strict=False))
-        if hasattr(row, "keys"):
-            return dict(row)
-        return {"value": row}
-
-    @staticmethod
-    def _extract_scalar(rows: Sequence[Any]) -> Any:
-        """Extract the first scalar column value from the first row of a result sequence."""
-        if not rows:
-            return None
-        first = rows[0]
-        if isinstance(first, dict):
-            return next(iter(first.values()), None)
-        if isinstance(first, (tuple, list)):
-            return first[0] if first else None
-        return first
+    def _extract_sql_result(result: SQLResult) -> tuple[list[dict[str, Any] | list[Any]], list[str], int]:
+        """Extract normalized (rows, columns, rowcount) from a SQLSpec SQLResult."""
+        raw_rows = result.get_data()
+        columns = list(result.column_names) if result.column_names else []
+        if raw_rows:
+            rows: list[dict[str, Any] | list[Any]] = [dict(row) for row in raw_rows]
+            if not columns and isinstance(rows[0], dict):
+                columns = list(rows[0].keys())
+            return rows, columns, len(rows)
+        affected = result.rows_affected
+        return [], columns, affected if affected >= 0 else 0

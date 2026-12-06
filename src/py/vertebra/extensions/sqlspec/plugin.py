@@ -341,12 +341,12 @@ class _BaseProxyConfig:
 
     def _make_proxied_session_context(
         self,
-        provider_cls: type[Any],
-        context_cls: type[Any],
+        provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
+        context_cls: type[ProxySyncSessionContext] | type[ProxyAsyncSessionContext],
         *,
         worker_pid: int | None = None,
         statement_config: Any = None,
-    ) -> Any:
+    ) -> ProxySyncSessionContext | ProxyAsyncSessionContext:
         resolved_bind_key = self.bind_key or "default"
         if self.provider is None:
             self.provider = provider_cls(self.config, broker=self.broker, pool_name=resolved_bind_key)
