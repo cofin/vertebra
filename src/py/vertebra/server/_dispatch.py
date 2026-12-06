@@ -16,7 +16,7 @@ import types
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, Union, cast, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
@@ -27,6 +27,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     GrpcResponseStream,
     Request,
+    RequestBatch,
     Response,
     TopicSubscription,
     drive_native_batch,
@@ -84,6 +85,9 @@ from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.server._loops import EventLoopPool
 
 __all__ = (
     "BatchDispatchPlan",
@@ -1239,7 +1243,7 @@ def _submit_with_before_send(
     ctx: ExceptionDispatchContext,
     vr_cls: Any,
     submit: Callable[[Any], None],
-    scheduler: Any,
+    scheduler: EventLoopPool | None,
 ) -> None:
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
     response = _materialize_response(raw, request_id, vr_cls, status_code)
@@ -1266,7 +1270,7 @@ def _submit_exception(
     ctx: ExceptionDispatchContext,
     vr_cls: Any,
     submit: Callable[[Any], None],
-    scheduler: Any,
+    scheduler: EventLoopPool | None,
 ) -> None:
     """Submit the policy response for an exception, scheduling async handlers and hooks when configured."""
     if ctx.has_async_exception_hooks and scheduler is not None:
@@ -1375,7 +1379,7 @@ def _submit_coerced(
     submit_raw: Callable[..., None] | None = None,
     *,
     status_code: int = 200,
-    scheduler: Any = None,
+    scheduler: EventLoopPool | None = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], None] | None = None,
 ) -> None:
@@ -1589,8 +1593,8 @@ class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
 
 
 def partition_batch(
-    batch: Any,
-    handlers: Mapping[int, Any],
+    batch: RequestBatch | Sequence[Request],
+    handlers: Mapping[int, HandlerSpec],
     mount_runners: Sequence[tuple[str, Any, str]],
 ) -> BatchDispatchPlan:
     """Classify each request in a batch into sync, threaded sync, async, mount, or unmatched groups."""
@@ -1605,9 +1609,8 @@ def partition_batch(
 
     for idx, request in enumerate(batch):
         hid = request.handler_id
-        handler_obj = get_handler(hid)
-        if handler_obj is not None:
-            spec = handler_obj if isinstance(handler_obj, HandlerSpec) else compile_handler_spec(handler_obj)
+        spec = get_handler(hid)
+        if spec is not None:
             if spec.is_async:
                 async_native.append((idx, request, spec))
             elif spec.sync_to_thread:
@@ -1616,33 +1619,11 @@ def partition_batch(
                 sync_native.append((idx, request, spec))
             continue
 
-        if mount_count:
-            if hid < 0:
-                mount_idx = (-hid) - 1
-                if 0 <= mount_idx < mount_count:
-                    prefix = mount_runners[mount_idx][0]
-                    mounts_map.setdefault(prefix, []).append((idx, request))
-                    continue
-            elif (hid & _MOUNT_HANDLER_MASK) == _MOUNT_HANDLER_MASK:
-                mount_idx = hid & _MOUNT_INDEX_MASK
-                if 0 <= mount_idx < mount_count:
-                    prefix = mount_runners[mount_idx][0]
-                    mounts_map.setdefault(prefix, []).append((idx, request))
-                    continue
-
-            path = getattr(request, "path", "")
-            best_prefix: str | None = None
-            best_len = -1
-            for prefix, _adapter, _protocol in mount_runners:
-                if not prefix:
-                    if best_len < 0:
-                        best_prefix = prefix
-                        best_len = 0
-                elif (path == prefix or path.startswith(f"{prefix}/")) and len(prefix) > best_len:
-                    best_prefix = prefix
-                    best_len = len(prefix)
-            if best_prefix is not None:
-                mounts_map.setdefault(best_prefix, []).append((idx, request))
+        if mount_count and (hid & _MOUNT_HANDLER_MASK) == _MOUNT_HANDLER_MASK:
+            mount_idx = hid & _MOUNT_INDEX_MASK
+            if mount_idx < mount_count:
+                prefix = mount_runners[mount_idx][0]
+                mounts_map.setdefault(prefix, []).append((idx, request))
                 continue
 
         unmatched.append((idx, request))
@@ -1664,38 +1645,11 @@ def _spawn_tracked_task(
     return task
 
 
-def _create_tasks_batch(loop: asyncio.AbstractEventLoop, coros: list[Coroutine[Any, Any, Any]]) -> None:
-    """Create tracked tasks for a list of coroutines inside the target event loop."""
-    for coro in coros:
-        _spawn_tracked_task(loop, coro)
-
-
-async def _gather_coros_inline(coros: list[Coroutine[Any, Any, Any]]) -> None:
-    """Await a batch of coroutines inside an active event loop."""
-    await asyncio.gather(*coros)
-
-
-def _schedule_coros(scheduler: Any, coros: list[Coroutine[Any, Any, Any]]) -> None:
-    """Schedule coroutines onto a loop or event loop pool with a single cross-thread wake."""
+def _schedule_coros(scheduler: EventLoopPool, coros: list[Coroutine[Any, Any, Any]]) -> None:
+    """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
     if not coros:
         return
-    if hasattr(scheduler, "spawn_batch"):
-        scheduler.spawn_batch(coros)
-    elif isinstance(scheduler, asyncio.AbstractEventLoop):
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is scheduler:
-            _create_tasks_batch(scheduler, coros)
-        elif not scheduler.is_running():
-            scheduler.run_until_complete(_gather_coros_inline(coros))
-        else:
-            scheduler.call_soon_threadsafe(_create_tasks_batch, scheduler, coros)
-    elif hasattr(scheduler, "primary_loop"):
-        _schedule_coros(scheduler.primary_loop, coros)
-    elif hasattr(scheduler, "loop"):
-        _schedule_coros(scheduler.loop, coros)
+    scheduler.spawn_batch(coros)
 
 
 def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:
@@ -1769,7 +1723,7 @@ def dispatch_batch(
     handlers: Mapping[int, Any],
     mount_runners: Sequence[tuple[str, Any, str]],
     vr_cls: Any = Response,
-    scheduler: Any = None,
+    scheduler: EventLoopPool | None = None,
     *,
     async_mode: bool = False,
     mount_lookup: dict[str, tuple[Any, str]] | None = None,
@@ -1781,15 +1735,15 @@ def dispatch_batch(
     exception_context: ExceptionDispatchContext | None = None,
 ) -> list[Any] | None:
     """Dispatch a partitioned batch to native handlers and mounts."""
-    _ = handlers
-    loop = (
-        scheduler.primary_loop
-        if hasattr(scheduler, "primary_loop")
-        else (scheduler.loop if hasattr(scheduler, "loop") else scheduler)
-    )
     dispatch_ctx = _resolve_exception_context(exception_context, error_handler, None)
 
     if not async_mode:
+        buffered_scheduler: Any = scheduler
+        loop = (
+            buffered_scheduler.primary_loop
+            if hasattr(buffered_scheduler, "primary_loop")
+            else (buffered_scheduler.loop if hasattr(buffered_scheduler, "loop") else buffered_scheduler)
+        )
         total = (
             len(partitioned.sync_native)
             + len(partitioned.sync_thread)
@@ -1814,13 +1768,13 @@ def dispatch_batch(
                 _invoke_async_handler(spec, request, error_handler, vr_cls, exception_context=exception_context)
                 for _idx, request, spec in partitioned.async_native
             ]
-            if hasattr(scheduler, "schedule_batch"):
+            if hasattr(buffered_scheduler, "schedule_batch"):
                 resolved_batch_timeout: float | None = (
                     _resolve_asgi_batch_timeout()
                     if batch_timeout is _UNSET_BATCH_TIMEOUT
                     else cast("float | None", batch_timeout)
                 )
-                futures = scheduler.schedule_batch(coros)
+                futures = buffered_scheduler.schedule_batch(coros)
                 _done, not_done = concurrent.futures.wait(futures, timeout=resolved_batch_timeout)
                 for fut in not_done:
                     fut.cancel()
@@ -1878,8 +1832,8 @@ def dispatch_batch(
                             if hasattr(adapter, "run_single")
                             else adapter.handle_request(request)
                         )
-                        if hasattr(scheduler, "schedule"):
-                            resp = scheduler.schedule(coro).result()
+                        if hasattr(buffered_scheduler, "schedule"):
+                            resp = buffered_scheduler.schedule(coro).result()
                         elif isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
                             resp = asyncio.run_coroutine_threadsafe(coro, loop).result()
                         elif isinstance(loop, asyncio.AbstractEventLoop):
@@ -1913,7 +1867,6 @@ def dispatch_batch(
         submit_raw is None or submit_raw is submit_response_raw
     )
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
-    active_scheduler = scheduler or loop
 
     if partitioned.sync_native:
         if use_native_batch_submit:
@@ -1931,7 +1884,7 @@ def dispatch_batch(
                     raw = spec.invoker(request)
                     if effective_ctx.before_send and _runs_before_send(raw, vr_cls):
                         _submit_with_before_send(
-                            raw, request, req_id, status, effective_ctx, vr_cls, active_submit, active_scheduler
+                            raw, request, req_id, status, effective_ctx, vr_cls, active_submit, scheduler
                         )
                     elif isinstance(raw, _RAW_BUFFER_TYPES):
                         append_raw((req_id, status, raw))
@@ -1962,13 +1915,13 @@ def dispatch_batch(
                             active_submit,
                             active_submit_raw,
                             status_code=status,
-                            scheduler=active_scheduler,
+                            scheduler=scheduler,
                             on_complete=direct_complete,
                         )
                     else:
                         append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
                 except Exception as exc:
-                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, active_scheduler)
+                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
         else:
             for _idx, request, spec in partitioned.sync_native:
                 req_id = getattr(request, "request_id", 0)
@@ -1989,7 +1942,7 @@ def dispatch_batch(
                             effective_ctx,
                             vr_cls,
                             active_submit,
-                            active_scheduler,
+                            scheduler,
                         )
                     else:
                         direct_complete = (
@@ -2009,11 +1962,11 @@ def dispatch_batch(
                             active_submit,
                             active_submit_raw,
                             status_code=spec.status_code,
-                            scheduler=active_scheduler,
+                            scheduler=scheduler,
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
-                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, active_scheduler)
+                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
 
     if partitioned.sync_thread:
         active_exec = executor or get_worker_executor()
@@ -2035,7 +1988,7 @@ def dispatch_batch(
                     raw = s.invoker(req)
                     if ctx.before_send and _runs_before_send(raw, vr_cls):
                         _submit_with_before_send(
-                            raw, req, req_id, s.status_code, ctx, vr_cls, active_submit, active_scheduler
+                            raw, req, req_id, s.status_code, ctx, vr_cls, active_submit, scheduler
                         )
                     else:
                         direct_complete = (
@@ -2055,16 +2008,16 @@ def dispatch_batch(
                             active_submit,
                             active_submit_raw,
                             status_code=s.status_code,
-                            scheduler=active_scheduler,
+                            scheduler=scheduler,
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
-                    _submit_exception(exc, req, ctx, vr_cls, active_submit, active_scheduler)
+                    _submit_exception(exc, req, ctx, vr_cls, active_submit, scheduler)
 
             active_exec.submit(_dispatch_sync_item)
 
     if partitioned.async_native:
-        native_eligible = use_native_batch_submit and error_handler is None and getattr(scheduler, "size", 1) == 1
+        native_eligible = use_native_batch_submit and error_handler is None and (scheduler is None or scheduler.size == 1)
         native_items: list[tuple[int, Any, int]] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
@@ -2078,7 +2031,7 @@ def dispatch_batch(
             try:
                 coro = spec.invoker(request)
             except Exception as exc:
-                _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, active_scheduler)
+                _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
                 continue
             has_custom_pipeline = effective_ctx.has_custom_pipeline
             if native_eligible and not has_custom_pipeline:
@@ -2109,10 +2062,10 @@ def dispatch_batch(
                 raw_batch.clear()
             drive_native_batch(
                 native_items,
-                loop_obj=loop if isinstance(loop, asyncio.AbstractEventLoop) else None,
+                loop_obj=scheduler.primary_loop if scheduler is not None else None,
             )
-        if async_coros:
-            _schedule_coros(active_scheduler, async_coros)
+        if async_coros and scheduler is not None:
+            _schedule_coros(scheduler, async_coros)
 
     if partitioned.mounts:
         resolved_lookup = mount_lookup or {prefix: (adapter, protocol) for prefix, adapter, protocol in mount_runners}
@@ -2121,11 +2074,10 @@ def dispatch_batch(
             if protocol == "asgi":
                 adapter.spawn_batch([req for _idx, req in entries])
             elif protocol == "rsgi":
-                if use_native_batch_submit and hasattr(adapter, "spawn_batch"):
-                    target_loop = scheduler.next_loop() if hasattr(scheduler, "next_loop") else loop
+                if use_native_batch_submit:
                     adapter.spawn_batch(
                         [req for _idx, req in entries],
-                        loop=target_loop if isinstance(target_loop, asyncio.AbstractEventLoop) else None,
+                        loop=scheduler.next_loop() if scheduler is not None else None,
                     )
                 else:
                     rsgi_coros: list[Coroutine[Any, Any, None]] = []
@@ -2136,8 +2088,7 @@ def dispatch_batch(
                             a: Any = adapter,
                         ) -> None:
                             try:
-                                coro = a.run_single(req) if hasattr(a, "run_single") else a.handle_request(req)
-                                raw = await coro
+                                raw = await a.run_single(req)
                                 _submit_coerced(
                                     raw, getattr(req, "request_id", 0), vr_cls, active_submit, active_submit_raw
                                 )
@@ -2150,9 +2101,10 @@ def dispatch_batch(
 
                         rsgi_coros.append(_dispatch_rsgi_item())
 
-                    _schedule_coros(active_scheduler, rsgi_coros)
+                    if scheduler is not None:
+                        _schedule_coros(scheduler, rsgi_coros)
             elif protocol == "wsgi":
-                if use_native_batch_submit and hasattr(adapter, "spawn_batch"):
+                if use_native_batch_submit:
                     adapter.spawn_batch([req for _idx, req in entries])
                 elif executor is not None:
                     for _idx, request in entries:
@@ -2184,7 +2136,7 @@ def dispatch_batch(
     if partitioned.unmatched:
         if _has_custom_not_found(dispatch_ctx):
             for _idx, request in partitioned.unmatched:
-                _submit_exception(NotFoundException(), request, dispatch_ctx, vr_cls, active_submit, active_scheduler)
+                _submit_exception(NotFoundException(), request, dispatch_ctx, vr_cls, active_submit, scheduler)
         elif use_native_batch_submit:
             for _idx, request in partitioned.unmatched:
                 raw_batch.append((getattr(request, "request_id", 0), 404, b"not found"))

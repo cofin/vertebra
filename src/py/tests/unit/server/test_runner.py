@@ -169,7 +169,7 @@ def test_partition_batch_sync_native_grouped() -> None:
     def sync_handler() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {1: sync_handler}
+    handlers = compile_handler_table({1: sync_handler})
     batch = [MockRequest(handler_id=1, request_id=10)]
     result = partition_batch(batch, handlers, [])
 
@@ -188,7 +188,7 @@ def test_partition_batch_async_native_grouped() -> None:
     async def async_handler() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {2: async_handler}
+    handlers = compile_handler_table({2: async_handler})
     batch = [MockRequest(handler_id=2, request_id=20)]
     result = partition_batch(batch, handlers, [])
 
@@ -199,11 +199,11 @@ def test_partition_batch_async_native_grouped() -> None:
 
 
 def test_partition_batch_mount_grouped_by_prefix() -> None:
-    """Unregistered handler_id matching a mount prefix goes to mounts."""
+    """Mount-encoded handler_ids route directly to their mount prefix bucket."""
     mount_runners: list[tuple[str, Any, str]] = [("/api", lambda reqs: [], "asgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/api/users"),
-        MockRequest(handler_id=99, request_id=2, path="/api/items"),
+        Request.from_parts("GET", "/api/users", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/api/items", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     result = partition_batch(batch, {}, mount_runners)
 
@@ -230,13 +230,13 @@ def test_partition_batch_mixed_batch_preserves_indices() -> None:
     async def async_h() -> str:
         return "async"
 
-    handlers = {1: sync_h, 2: async_h}
+    handlers = compile_handler_table({1: sync_h, 2: async_h})
     mounts = [("/legacy", lambda req: None, "wsgi")]
     batch = [
-        MockRequest(handler_id=2, request_id=10, path="/async"),
-        MockRequest(handler_id=99, request_id=20, path="/legacy/old"),
-        MockRequest(handler_id=1, request_id=30, path="/sync"),
-        MockRequest(handler_id=999, request_id=40, path="/missing"),
+        Request.from_parts("GET", "/async", request_id=10, handler_id=2),
+        Request.from_parts("GET", "/legacy/old", request_id=20, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/sync", request_id=30, handler_id=1),
+        Request.from_parts("GET", "/missing", request_id=40, handler_id=999),
     ]
     result = partition_batch(batch, handlers, mounts)
 
@@ -299,7 +299,7 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
     def h2() -> str:
         return "hello"
 
-    handlers = {1: h1, 2: h2}
+    handlers = compile_handler_table({1: h1, 2: h2})
     batch = [
         MockRequest(handler_id=1, request_id=100),
         MockRequest(handler_id=2, request_id=200),
@@ -335,7 +335,7 @@ def test_dispatch_batch_async_handlers_run_concurrently() -> None:
         execution_order.append("fast_end")
         return "fast"
 
-    handlers = {1: slow_handler, 2: fast_handler}
+    handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
         MockRequest(handler_id=1, request_id=10),
         MockRequest(handler_id=2, request_id=20),
@@ -364,7 +364,7 @@ def test_dispatch_batch_mixed_batch_preserves_response_order() -> None:
         await asyncio.sleep(0)
         return "async_val"
 
-    handlers = {1: sync_h, 2: async_h}
+    handlers = compile_handler_table({1: sync_h, 2: async_h})
     batch = [
         MockRequest(handler_id=2, request_id=1),
         MockRequest(handler_id=999, request_id=2, path="/404"),
@@ -395,7 +395,7 @@ def test_dispatch_batch_sync_handler_exception_returns_500() -> None:
     def good() -> str:
         return "ok"
 
-    handlers = {1: bad, 2: good}
+    handlers = compile_handler_table({1: bad, 2: good})
     batch = [
         MockRequest(handler_id=1, request_id=10),
         MockRequest(handler_id=2, request_id=20),
@@ -424,7 +424,7 @@ def test_dispatch_batch_async_handler_exception_returns_500() -> None:
         await asyncio.sleep(0)
         return "survived"
 
-    handlers = {1: bad_async, 2: good_async}
+    handlers = compile_handler_table({1: bad_async, 2: good_async})
     batch = [
         MockRequest(handler_id=1, request_id=10),
         MockRequest(handler_id=2, request_id=20),
@@ -458,8 +458,8 @@ def test_dispatch_batch_asgi_mount_receives_batch() -> None:
 
     mounts = [("/app", mock_asgi_runner, "asgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/app/a"),
-        MockRequest(handler_id=99, request_id=2, path="/app/b"),
+        Request.from_parts("GET", "/app/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/app/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     loop = asyncio.new_event_loop()
     try:
@@ -483,8 +483,8 @@ def test_dispatch_batch_wsgi_mount_runs_concurrently() -> None:
 
     mounts = [("/legacy", mock_wsgi_adapter, "wsgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/legacy/a"),
-        MockRequest(handler_id=99, request_id=2, path="/legacy/b"),
+        Request.from_parts("GET", "/legacy/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/legacy/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     loop = asyncio.new_event_loop()
     try:
@@ -506,7 +506,7 @@ def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
         raise RuntimeError("wsgi crash")
 
     mounts = [("/legacy", crashing_wsgi, "wsgi")]
-    batch = [MockRequest(handler_id=99, request_id=7, path="/legacy/crash")]
+    batch = [Request.from_parts("GET", "/legacy/crash", request_id=7, handler_id=_MOUNT_HANDLER_MASK | 0)]
     loop = asyncio.new_event_loop()
     try:
         plan = partition_batch(batch, {}, mounts)
@@ -530,7 +530,7 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
         await asyncio.sleep(0)
         return "fast"
 
-    handlers = {1: slow_handler, 2: fast_handler}
+    handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
         MockRequest(handler_id=1, request_id=10),
         MockRequest(handler_id=2, request_id=20),
@@ -566,7 +566,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
     def sync_h() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {1: sync_h}
+    handlers = compile_handler_table({1: sync_h})
     batch = [MockRequest(handler_id=1, request_id=42)]
     pool = EventLoopPool(size=1)
     try:
@@ -621,7 +621,7 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
     def custom_err(request: Any, exc: Exception) -> MockResponse:
         return MockResponse(status=422, body=str(exc).encode(), request_id=request.request_id)
 
-    handlers = {1: failing}
+    handlers = compile_handler_table({1: failing})
     batch = [MockRequest(handler_id=1, request_id=55)]
     pool = EventLoopPool(size=1)
     try:
@@ -685,7 +685,7 @@ def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:
     def custom_resp() -> MockResponse:
         return MockResponse(status=201, body=b"created")
 
-    handlers = {1: custom_resp}
+    handlers = compile_handler_table({1: custom_resp})
     batch = [MockRequest(handler_id=1, request_id=88)]
     loop = asyncio.new_event_loop()
     try:
@@ -927,17 +927,19 @@ def test_async_dispatch_unpins_request_before_await() -> None:
 
 
 def test_partition_batch_o1_mount_handler_id_without_path_scan() -> None:
-    """Mount handler IDs (both negative and MOUNT_HANDLER_BASE-tagged) resolve in O(1) without reading path."""
+    """MOUNT_HANDLER_BASE-tagged IDs resolve in O(1) without reading path; unknown or out-of-range IDs are unmatched."""
     mounts = [
         ("/first", lambda reqs: reqs, "asgi"),
         ("/second", lambda reqs: reqs, "rsgi"),
     ]
-    req_first = _NoPathAccessRequest(handler_id=-1, request_id=1)
-    req_second = _NoPathAccessRequest(handler_id=0xFFFF_0000_0000_0000 | 1, request_id=2)
-    plan = partition_batch([req_first, req_second], {}, mounts)
+    req_first = _NoPathAccessRequest(handler_id=_MOUNT_HANDLER_MASK | 0, request_id=1)
+    req_second = _NoPathAccessRequest(handler_id=_MOUNT_HANDLER_MASK | 1, request_id=2)
+    req_oob = Request.from_parts("GET", "/second/oob", request_id=3, handler_id=_MOUNT_HANDLER_MASK | 9)
+    req_unknown = Request.from_parts("GET", "/first/items", request_id=4, handler_id=999)
+    plan = partition_batch([req_first, req_second, req_oob, req_unknown], {}, mounts)
     assert [r.request_id for _i, r in plan.mounts["/first"]] == [1]
     assert [r.request_id for _i, r in plan.mounts["/second"]] == [2]
-    assert not plan.unmatched
+    assert [(idx, r.request_id) for idx, r in plan.unmatched] == [(2, 3), (3, 4)]
 
 
 def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1763,7 +1765,7 @@ def test_dispatch_batch_buffered_async_native_times_out_with_504_and_cancels_tas
             raise
         return b"never"
 
-    handlers = {1: slow_handler}
+    handlers = compile_handler_table({1: slow_handler})
     batch = [MockRequest(handler_id=1, request_id=19, path="/slow-native")]
     try:
         plan = partition_batch(batch, handlers, [])
@@ -1974,8 +1976,12 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             mounts = [("/legacy", mock_wsgi, "wsgi")]
             for offset in (0, 2):
                 batch = [
-                    MockRequest(handler_id=99, request_id=20 + offset, path="/legacy/a"),
-                    MockRequest(handler_id=99, request_id=21 + offset, path="/legacy/b"),
+                    Request.from_parts(
+                        "GET", "/legacy/a", request_id=20 + offset, handler_id=_MOUNT_HANDLER_MASK | 0
+                    ),
+                    Request.from_parts(
+                        "GET", "/legacy/b", request_id=21 + offset, handler_id=_MOUNT_HANDLER_MASK | 0
+                    ),
                 ]
                 plan = partition_batch(batch, {}, mounts)
                 results = dispatch_batch(plan, {}, mounts, MockResponse, pool.primary_loop)

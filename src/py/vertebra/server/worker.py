@@ -383,16 +383,12 @@ class _AsgiMountRunner:
 
 def _instantiate_mount_runners(
     mounts: Sequence[tuple[str, Any, str]],
-    scheduler: Any = None,
+    scheduler: EventLoopPool | None = None,
     *,
     lifespan_states: dict[str, dict[str, Any]] | None = None,
 ) -> list[tuple[str, Any, str]]:
     """Build ``(prefix, runner_callable, resolved_protocol)`` tuples for each mount."""
-    primary_loop = (
-        scheduler.primary_loop
-        if hasattr(scheduler, "primary_loop")
-        else (scheduler.loop if hasattr(scheduler, "loop") else scheduler)
-    )
+    primary_loop: asyncio.AbstractEventLoop | None = scheduler.primary_loop if scheduler is not None else None
     configured_iface = _resolve_configured_interface()
     asgi_batch_timeout = _resolve_asgi_batch_timeout()
     result: list[tuple[str, Any, str]] = []
@@ -402,7 +398,7 @@ def _instantiate_mount_runners(
         app = attach_framework_fastpath(app, mount_prefix=prefix, protocol=resolved)
         state = lifespan_states.get(prefix) if lifespan_states is not None else None
         if resolved == "asgi":
-            if isinstance(scheduler, EventLoopPool) and scheduler.size > 1:
+            if scheduler is not None and scheduler.size > 1:
                 runner: Any = _AsgiMountRunner(
                     app,
                     scheduler,
@@ -413,14 +409,14 @@ def _instantiate_mount_runners(
             else:
                 runner = AsgiRunner(
                     app,
-                    loop=primary_loop if isinstance(primary_loop, asyncio.AbstractEventLoop) else None,
+                    loop=primary_loop,
                     mount_prefix=prefix,
                     lifespan_state=state,
                 )
             result.append((prefix, runner, "asgi"))
         elif resolved == "rsgi":
             init_fn = getattr(app, "__rsgi_init__", None)
-            if callable(init_fn) and isinstance(primary_loop, asyncio.AbstractEventLoop):
+            if callable(init_fn) and primary_loop is not None:
                 try:
                     init_fn(primary_loop)
                 except Exception as exc:
@@ -438,9 +434,9 @@ def _instantiate_mount_runners(
 
 def _build_mount_adapters(
     mounts: Sequence[tuple[str, Any, str]],
-    loop: Any = None,
+    loop: EventLoopPool | None = None,
 ) -> list[tuple[str, Any, str]]:
-    """Instantiate mount adapters for ``mounts`` using ``loop`` or an ``EventLoopPool``."""
+    """Instantiate mount adapters for ``mounts`` using an ``EventLoopPool``."""
     return _instantiate_mount_runners(mounts, loop)
 
 
@@ -475,6 +471,7 @@ class Worker:
         "_exception_context",
         "_gil_report",
         "_handlers",
+        "_has_custom_not_found",
         "_lame_duck",
         "_loop_pool_name",
         "_loop_recorder",
@@ -530,6 +527,7 @@ class Worker:
         self._batch_timeout_ms = batch_timeout_ms
         self._error_handler = error_handler
         self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
+        self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
         self._worker_count = worker_count
         self._before_extensions = before_extensions
         app_state = getattr(app_obj, "state", None) if app_obj is not None else None
@@ -750,6 +748,12 @@ class Worker:
             has_mounts = bool(mount_runners)
             all_sync_native = not has_mounts and not has_async_handlers and not has_sync_thread
             native_only = not has_mounts and not has_sync_thread
+            can_use_drive_native = (
+                not all_sync_native
+                and self._error_handler is None
+                and not self._exception_context.has_custom_pipeline
+                and loop_pool.size == 1
+            )
 
             single_root_asgi: AsgiRunner | None = None
             single_root_rsgi: RsgiAdapter | None = None
@@ -781,6 +785,7 @@ class Worker:
                     mount_lookup=mount_lookup,
                     all_sync_native=all_sync_native,
                     native_only=native_only,
+                    can_use_drive_native=can_use_drive_native,
                     single_root_asgi=single_root_asgi,
                     single_root_rsgi=single_root_rsgi,
                     single_root_wsgi=single_root_wsgi,
@@ -801,6 +806,7 @@ class Worker:
                         mount_lookup=mount_lookup,
                         all_sync_native=all_sync_native,
                         native_only=native_only,
+                        can_use_drive_native=can_use_drive_native,
                         single_root_asgi=single_root_asgi,
                         single_root_rsgi=single_root_rsgi,
                         single_root_wsgi=single_root_wsgi,
@@ -964,6 +970,7 @@ class Worker:
         mount_lookup: dict[str, tuple[Any, str]],
         all_sync_native: bool,
         native_only: bool = False,
+        can_use_drive_native: bool | None = None,
         single_root_asgi: AsgiRunner | None,
         single_root_rsgi: RsgiAdapter | None,
         single_root_wsgi: WsgiAdapter | None = None,
@@ -1022,6 +1029,7 @@ class Worker:
                     mount_lookup=mount_lookup,
                     all_sync_native=all_sync_native,
                     native_only=native_only,
+                    can_use_drive_native=can_use_drive_native,
                     single_root_asgi=single_root_asgi,
                     single_root_rsgi=single_root_rsgi,
                     single_root_wsgi=single_root_wsgi,
@@ -1048,6 +1056,7 @@ class Worker:
                     mount_lookup=mount_lookup,
                     all_sync_native=all_sync_native,
                     native_only=native_only,
+                    can_use_drive_native=can_use_drive_native,
                     single_root_asgi=single_root_asgi,
                     single_root_rsgi=single_root_rsgi,
                     single_root_wsgi=single_root_wsgi,
@@ -1080,6 +1089,7 @@ class Worker:
         mount_lookup: dict[str, tuple[Any, str]],
         all_sync_native: bool,
         native_only: bool = False,
+        can_use_drive_native: bool | None = None,
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None = None,
         single_root_asgi: AsgiRunner | None = None,
@@ -1089,42 +1099,32 @@ class Worker:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
         try:
-            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
-                self._handle_reserved_request(batch[0], loop_pool)
-                return
-
-            if not isinstance(batch, RequestBatch) and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch):
-                remaining: list[Any] = []
-                for req in batch:
-                    if req.handler_id in _RESERVED_HANDLER_IDS:
-                        self._handle_reserved_request(req, loop_pool)
-                    else:
-                        remaining.append(req)
-                if not remaining:
-                    return
-                batch = remaining
-
             if all_sync_native or native_only:
                 raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
                 append_raw = raw_items.append
                 get_spec = compiled_handlers.get
                 base_ctx = self._exception_context
-                can_use_drive_native = (
-                    not all_sync_native
-                    and self._error_handler is None
-                    and not base_ctx.has_custom_pipeline
-                    and getattr(loop_pool, "size", 1) == 1
+                drive_native_enabled = (
+                    can_use_drive_native
+                    if can_use_drive_native is not None
+                    else (
+                        not all_sync_native
+                        and self._error_handler is None
+                        and not base_ctx.has_custom_pipeline
+                        and loop_pool.size == 1
+                    )
                 )
                 async_native_items: list[tuple[int, Any, int]] | None = None
                 async_coros: list[Coroutine[Any, Any, None]] | None = None
                 for req in batch:
-                    if req.handler_id in _RESERVED_HANDLER_IDS:
+                    hid = req.handler_id
+                    if hid in _RESERVED_HANDLER_IDS:
                         self._handle_reserved_request(req, loop_pool)
                         continue
                     req_id = req.request_id
-                    spec = get_spec(req.handler_id)
+                    spec = get_spec(hid)
                     if spec is None:
-                        if _has_custom_not_found(base_ctx):
+                        if self._has_custom_not_found:
                             if raw_items:
                                 submit_batch_raw(raw_items)
                                 raw_items.clear()
@@ -1146,7 +1146,7 @@ class Worker:
                             _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
                             continue
                         has_custom_pipeline = effective_ctx.has_custom_pipeline
-                        if can_use_drive_native and not has_custom_pipeline:
+                        if drive_native_enabled and not has_custom_pipeline:
                             if async_native_items is None:
                                 async_native_items = []
                             stub = _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
@@ -1216,6 +1216,10 @@ class Worker:
                     drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
                 if async_coros:
                     _schedule_coros(loop_pool, async_coros)
+                return
+
+            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
+                self._handle_reserved_request(batch[0], loop_pool)
                 return
 
             if single_root_asgi is not None and isinstance(batch, RequestBatch):
