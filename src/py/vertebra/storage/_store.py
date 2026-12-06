@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import tempfile
-import time
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -24,8 +23,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from urllib.parse import unquote, urlparse
 
-import msgspec
-
 from vertebra._vertebra import (
     AsyncGcpIdTokenCache,
     AsyncGcpTokenCache,
@@ -36,6 +33,29 @@ from vertebra._vertebra import (
     SyncGcpTokenCache,
 )
 from vertebra.storage import _arrow
+from vertebra.storage._config import (
+    _EXPLICIT_GCS_CREDENTIAL_KEYS,
+    GCS_DEFAULT_SCOPES,
+    ArtifactReference,
+    AzureConfig,
+    GCSConfig,
+    HTTPConfig,
+    LocalConfig,
+    MemoryConfig,
+    ObjectMeta,
+    OCIConfig,
+    PutResult,
+    R2Config,
+    S3Config,
+    StorageConfig,
+)
+from vertebra.storage._files import (
+    AsyncReadableFile,
+    AsyncWritableFile,
+    SyncReadableFile,
+    SyncWritableFile,
+)
+from vertebra.storage._signing import _derive_signing_from_config, _ObjectStoreSigner
 from vertebra.typing import ImproperConfigurationError, IntegrityError, MissingDependencyError, PreconditionError
 from vertebra.utils.module_loader import import_optional
 
@@ -44,6 +64,7 @@ if TYPE_CHECKING:
     from vertebra._storage import ObjectMeta as NativeObjectMeta
     from vertebra._storage import StorageBuffer
     from vertebra._storage import SyncObjectStore as NativeSyncObjectStore
+    from vertebra.storage._signing import SigningConfig
 
 __all__ = (
     "AsyncGcpIdTokenCache",
@@ -66,37 +87,12 @@ __all__ = (
     "PutResult",
     "R2Config",
     "S3Config",
-    "SigningConfig",
     "StorageConfig",
     "SyncGcpIdTokenCache",
     "SyncGcpTokenCache",
     "SyncObjectStore",
     "SyncReadableFile",
     "SyncWritableFile",
-)
-
-
-from vertebra.storage._config import (
-    _EXPLICIT_GCS_CREDENTIAL_KEYS,
-    GCS_DEFAULT_SCOPES,
-    ArtifactReference,
-    AzureConfig,
-    GCSConfig,
-    HTTPConfig,
-    LocalConfig,
-    MemoryConfig,
-    ObjectMeta,
-    OCIConfig,
-    PutResult,
-    R2Config,
-    S3Config,
-    StorageConfig,
-)
-from vertebra.storage._files import (
-    AsyncReadableFile,
-    AsyncWritableFile,
-    SyncReadableFile,
-    SyncWritableFile,
 )
 
 _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
@@ -124,112 +120,9 @@ _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
 )
 
 _AZURE_SCHEME_ALIASES: Final[dict[str, str]] = {"wasb": "abfs", "wasbs": "abfss"}
-_OCI_PAR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(https?://[^/]+)/p/([^/]+)/n/([^/]+)/b/([^/]+)/o/?$")
 _GLOB_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(r"[*?\[]")
 _LOWERCASE_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]+$")
 _SHM_STAGING_DIR: Final[Path] = Path("/dev/shm")
-
-
-class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for HMAC-SHA256, S3 SigV4, Azure SAS, OCI PAR, and GCS V4 presigned URL generation."""
-
-    provider: Literal["hmac", "s3", "gcs", "azure", "oci"] = "hmac"
-    """URL signing scheme (`"hmac"`, `"s3"`, `"gcs"`, `"azure"`, or `"oci"`)."""
-    bucket: str = ""
-    """Target bucket name embedded in S3 SigV4, GCS V4, or OCI PAR presigned URLs."""
-    namespace: str = ""
-    """OCI Object Storage tenancy namespace used when `provider="oci"`."""
-    region: str = "us-east-1"
-    """Region identifier used in S3 SigV4 credential scopes or OCI PAR origins."""
-    access_key_id: str = ""
-    """Access key ID or GCS HMAC key ID used to sign presigned requests."""
-    secret_access_key: str = ""
-    """Secret access key used to derive the S3 SigV4 or GCS signing key."""
-    hmac_secret: str = ""
-    """Shared secret key used when `provider="hmac"`."""
-    service_account_email: str = ""
-    """Google Cloud service account email used for GCS V4 signing."""
-    target_service_account: str | None = None
-    """Optional target service account email for keyless IAM `signBlob` impersonation."""
-    private_key_pem: str | None = None
-    """Optional PEM-encoded RSA private key for local zero-network GCS V4 signing."""
-    verify_key_pem: str | None = None
-    """Optional PEM-encoded RSA public key for offline GCS V4 signature verification."""
-    iam_endpoint: str = "https://iamcredentials.googleapis.com"
-    """Google Cloud IAM Credentials API base URL used for keyless GCS V4 signing."""
-    access_token: str | None = None
-    """Optional OAuth2 bearer token authenticating keyless IAM `signBlob` calls."""
-    account: str = ""
-    """Azure Storage account name used when `provider="azure"`."""
-    container: str = ""
-    """Azure Blob container name used when `provider="azure"`."""
-    azure_access_key: str = ""
-    """Base64-encoded Azure Storage shared key used when `provider="azure"`."""
-    par_token: str | None = None
-    """Optional OCI Pre-Authenticated Request token used when `provider="oci"`."""
-    par_url_prefix: str | None = None
-    """Optional full OCI Pre-Authenticated Request URL prefix ending in `/o/`."""
-    endpoint: str | None = None
-    """Optional custom origin URL overriding the default cloud storage hostname."""
-    virtual_hosted_style: bool = False
-    """When True, S3 SigV4 presigned URLs address the bucket as a host subdomain (`<bucket>.<endpoint host>`)."""
-
-    @staticmethod
-    def sign_oci_headers(
-        tenancy_ocid: str,
-        user_ocid: str,
-        fingerprint: str,
-        private_key_pem: str,
-        method: str,
-        url: str,
-        *,
-        body: bytes | None = None,
-        content_type: str | None = None,
-        timestamp: int = 1_700_000_000,
-    ) -> dict[str, str]:
-        """Compute OCI draft-cavage-http-signatures-08 RSA-SHA256 signed headers."""
-        native_mod = _BaseObjectStore._ensure_native_module()
-        return dict(
-            native_mod.py_sign_oci_cavage_headers(
-                tenancy_ocid,
-                user_ocid,
-                fingerprint,
-                private_key_pem,
-                method,
-                url,
-                body,
-                content_type,
-                timestamp,
-            )
-        )
-
-    @staticmethod
-    def sign_azure_sas(
-        account: str,
-        access_key: str,
-        container: str,
-        blob_name: str,
-        *,
-        method: str = "GET",
-        expires_in_secs: int = 3600,
-        now_ts: int | None = None,
-        endpoint: str | None = None,
-    ) -> str:
-        """Compute an Azure Blob Service SAS URL (HMAC-SHA256)."""
-        resolved_ts = int(time.time()) if now_ts is None else now_ts
-        native_mod = _BaseObjectStore._ensure_native_module()
-        return str(
-            native_mod.py_sign_azure_sas_url(
-                account,
-                container,
-                access_key,
-                method,
-                blob_name,
-                expires_in_secs,
-                resolved_ts,
-                endpoint,
-            )
-        )
 
 
 class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectStore]:
@@ -241,7 +134,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         "_native",
         "_options",
         "_scheme",
-        "_signing",
+        "_signer",
         "_source_config_or_uri",
         "_source_options",
         "_url",
@@ -274,7 +167,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             merged_opts = dict(cfg_opts)
             if options:
                 merged_opts.update(options)
-            signing = signing if signing is not None else self._derive_signing_from_config(target)
+            signing = signing if signing is not None else _derive_signing_from_config(target)
         else:
             msg = f"Unsupported storage target configuration: {type(target).__name__}"
             raise ImproperConfigurationError(msg)
@@ -285,7 +178,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         self._url = cleaned_url
         self._scheme = scheme
         self._options = merged_opts
-        self._signing = signing
+        self._signer: _ObjectStoreSigner | None = _ObjectStoreSigner(self, signing) if signing is not None else None
         self._gcp_token_cache = token_cache
         self._backfill_options_from_signing()
         self._local_root: Path | None = None
@@ -322,7 +215,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
     @property
     def supports_signing(self) -> bool:
         """Return True if a SigningConfig is attached to this ObjectStore."""
-        return self._signing is not None
+        return self._signer is not None
 
     @property
     def supports_atomic_rename(self) -> bool:
@@ -344,29 +237,17 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         object_path: str | None = None,
     ) -> bool:
         """Verify an HMAC-SHA256, S3/R2 SigV4, GCS V4, Azure SAS, or OCI PAR presigned URL."""
-        if self._signing is None:
+        if self._signer is None:
             msg = "SigningConfig is required to verify presigned URLs"
             raise RuntimeError(msg)
-        now_ts = int(time.time()) if timestamp is None else timestamp
-        if self._signing.provider == "gcs":
-            return self._verify_gcs_v4(
-                signed_url,
-                method=method,
-                now_ts=now_ts,
-                verify_key_pem=verify_key_pem,
-            )
-        if self._signing.provider == "azure":
-            return self._verify_azure_sas(signed_url, method=method, now_ts=now_ts)
-        if self._signing.provider == "oci":
-            return self._verify_oci_par(
-                signed_url,
-                object_path=object_path,
-                expires_at=expires_at,
-                now_ts=now_ts,
-            )
-        if self._signing.provider == "s3":
-            return self._verify_s3_v4(signed_url, method=method, now_ts=now_ts)
-        return self._verify_hmac(signed_url, method=method, now_ts=now_ts)
+        return self._signer.verify_presigned_url(
+            signed_url,
+            method=method,
+            timestamp=timestamp,
+            expires_at=expires_at,
+            verify_key_pem=verify_key_pem,
+            object_path=object_path,
+        )
 
     @classmethod
     def from_config(
@@ -600,54 +481,55 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     def _backfill_options_from_signing(self) -> None:
         """Populate missing native builder options from an attached SigningConfig when provided."""
-        if self._signing is None:
+        if self._signer is None:
             return
-        if self._scheme in {"s3", "s3a", "r2", "b2"} and self._signing.provider == "s3":
-            if self._signing.region:
-                self._options.setdefault("region", self._signing.region)
-            if self._signing.access_key_id:
-                self._options.setdefault("access_key_id", self._signing.access_key_id)
-            if self._signing.secret_access_key:
-                self._options.setdefault("secret_access_key", self._signing.secret_access_key)
-            if self._signing.endpoint:
-                self._options.setdefault("endpoint", self._signing.endpoint)
-                if self._signing.endpoint.startswith("http://"):
+        signing = self._signer.config
+        if self._scheme in {"s3", "s3a", "r2", "b2"} and signing.provider == "s3":
+            if signing.region:
+                self._options.setdefault("region", signing.region)
+            if signing.access_key_id:
+                self._options.setdefault("access_key_id", signing.access_key_id)
+            if signing.secret_access_key:
+                self._options.setdefault("secret_access_key", signing.secret_access_key)
+            if signing.endpoint:
+                self._options.setdefault("endpoint", signing.endpoint)
+                if signing.endpoint.startswith("http://"):
                     self._options.setdefault("allow_http", "true")
-            if self._signing.virtual_hosted_style:
+            if signing.virtual_hosted_style:
                 self._options.setdefault("virtual_hosted_style", "true")
-        elif self._scheme in {"az", "azure", "abfs", "abfss", "adl"} and self._signing.provider == "azure":
-            if self._signing.account:
-                self._options.setdefault("account", self._signing.account)
-            if self._signing.azure_access_key:
-                self._options.setdefault("access_key", self._signing.azure_access_key)
-            if self._signing.endpoint:
-                self._options.setdefault("endpoint", self._signing.endpoint)
-                if self._signing.endpoint.startswith("http://"):
+        elif self._scheme in {"az", "azure", "abfs", "abfss", "adl"} and signing.provider == "azure":
+            if signing.account:
+                self._options.setdefault("account", signing.account)
+            if signing.azure_access_key:
+                self._options.setdefault("access_key", signing.azure_access_key)
+            if signing.endpoint:
+                self._options.setdefault("endpoint", signing.endpoint)
+                if signing.endpoint.startswith("http://"):
                     self._options.setdefault("allow_http", "true")
-        elif self._scheme in {"gs", "gcs"} and self._signing.provider == "gcs":
-            if self._signing.access_token:
-                self._options.setdefault("access_token", self._signing.access_token)
-            if self._signing.service_account_email:
-                self._options.setdefault("service_account_email", self._signing.service_account_email)
-            if self._signing.target_service_account:
-                self._options.setdefault("target_service_account", self._signing.target_service_account)
-            if self._signing.iam_endpoint:
-                self._options.setdefault("iam_endpoint", self._signing.iam_endpoint)
-            if self._signing.endpoint:
-                self._options.setdefault("endpoint", self._signing.endpoint)
-                if self._signing.endpoint.startswith("http://"):
+        elif self._scheme in {"gs", "gcs"} and signing.provider == "gcs":
+            if signing.access_token:
+                self._options.setdefault("access_token", signing.access_token)
+            if signing.service_account_email:
+                self._options.setdefault("service_account_email", signing.service_account_email)
+            if signing.target_service_account:
+                self._options.setdefault("target_service_account", signing.target_service_account)
+            if signing.iam_endpoint:
+                self._options.setdefault("iam_endpoint", signing.iam_endpoint)
+            if signing.endpoint:
+                self._options.setdefault("endpoint", signing.endpoint)
+                if signing.endpoint.startswith("http://"):
                     self._options.setdefault("allow_http", "true")
-        elif self._scheme == "oci" and self._signing.provider == "oci":
-            if self._signing.namespace:
-                self._options.setdefault("namespace", self._signing.namespace)
-            if self._signing.region:
-                self._options.setdefault("region", self._signing.region)
-            if self._signing.par_token:
-                self._options.setdefault("par_token", self._signing.par_token)
-            if self._signing.par_url_prefix:
-                self._options.setdefault("par_url_prefix", self._signing.par_url_prefix)
-            if self._signing.endpoint:
-                self._options.setdefault("endpoint", self._signing.endpoint)
+        elif self._scheme == "oci" and signing.provider == "oci":
+            if signing.namespace:
+                self._options.setdefault("namespace", signing.namespace)
+            if signing.region:
+                self._options.setdefault("region", signing.region)
+            if signing.par_token:
+                self._options.setdefault("par_token", signing.par_token)
+            if signing.par_url_prefix:
+                self._options.setdefault("par_url_prefix", signing.par_url_prefix)
+            if signing.endpoint:
+                self._options.setdefault("endpoint", signing.endpoint)
 
     def _require_native(self) -> NativeStoreT:
         """Return the bound native store instance or raise RuntimeError if closed."""
@@ -655,64 +537,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             msg = "ObjectStore handle is closed"
             raise RuntimeError(msg)
         return self._native
-
-    @staticmethod
-    def _derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:
-        """Derive a default SigningConfig from provider credentials when available."""
-        if isinstance(config, S3Config) and config.access_key_id and config.secret_access_key:
-            return SigningConfig(
-                provider="s3",
-                bucket=config.bucket,
-                region=config.region,
-                access_key_id=config.access_key_id,
-                secret_access_key=config.secret_access_key,
-                endpoint=config.endpoint,
-                virtual_hosted_style=config.virtual_hosted_style,
-            )
-        if isinstance(config, R2Config) and config.access_key_id and config.secret_access_key:
-            return SigningConfig(
-                provider="s3",
-                bucket=config.bucket,
-                region="auto",
-                access_key_id=config.access_key_id,
-                secret_access_key=config.secret_access_key,
-                endpoint=config.resolved_endpoint(),
-            )
-        if isinstance(config, GCSConfig):
-            email, pem = config.extract_service_account_identity()
-            if email:
-                return SigningConfig(
-                    provider="gcs",
-                    bucket=config.bucket,
-                    service_account_email=email,
-                    target_service_account=config.target_service_account,
-                    private_key_pem=pem,
-                    iam_endpoint=config.iam_endpoint,
-                    access_token=config.access_token,
-                    endpoint=config.endpoint,
-                )
-        if isinstance(config, AzureConfig) and config.access_key:
-            resolved_ep = config.endpoint or (
-                f"http://127.0.0.1:4577/{config.account}" if config.use_emulator else None
-            )
-            return SigningConfig(
-                provider="azure",
-                account=config.account,
-                container=config.container,
-                azure_access_key=config.access_key,
-                endpoint=resolved_ep,
-            )
-        if isinstance(config, OCIConfig) and (config.par_token or config.par_url_prefix):
-            return SigningConfig(
-                provider="oci",
-                bucket=config.bucket,
-                namespace=config.namespace,
-                region=config.region,
-                par_token=config.par_token,
-                par_url_prefix=config.par_url_prefix,
-                endpoint=config.endpoint,
-            )
-        return None
 
     @staticmethod
     def _native_payload(data: Buffer) -> Buffer:
@@ -795,29 +619,10 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         expires_in_secs: int,
         timestamp: int | None,
     ) -> str:
-        if self._signing is None:
+        if self._signer is None:
             msg = "SigningConfig is required for presigned URL generation"
             raise RuntimeError(msg)
-        now_ts = int(time.time()) if timestamp is None else timestamp
-        key = self._key(path)
-        if self._signing.provider == "gcs":
-            return self._sign_gcs_v4_iam(key, method=method, expires_in_secs=expires_in_secs, now_ts=now_ts)
-        if self._signing.provider == "s3":
-            return self._sign_s3_v4(key, method=method, expires_in_secs=expires_in_secs, now_ts=now_ts)
-        if self._signing.provider == "azure":
-            return SigningConfig.sign_azure_sas(
-                self._signing.account,
-                self._signing.azure_access_key,
-                self._signing.container,
-                key,
-                method=method,
-                expires_in_secs=expires_in_secs,
-                now_ts=now_ts,
-                endpoint=self._signing.endpoint,
-            )
-        if self._signing.provider == "oci":
-            return self._sign_oci_par(key, expires_in_secs=expires_in_secs)
-        return self._sign_hmac(key, method=method, expires_in_secs=expires_in_secs, now_ts=now_ts)
+        return self._signer.presign(path, method=method, expires_in_secs=expires_in_secs, timestamp=timestamp)
 
     async def _presign_async(
         self,
@@ -827,197 +632,14 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         expires_in_secs: int,
         timestamp: int | None,
     ) -> str:
-        if self._signing is None:
+        if self._signer is None:
             msg = "SigningConfig is required for presigned URL generation"
             raise RuntimeError(msg)
-        now_ts = int(time.time()) if timestamp is None else timestamp
-        key = self._key(path)
-        if self._signing.provider == "gcs":
-            return await self._sign_gcs_v4_iam_async(
-                key,
-                method=method,
-                expires_in_secs=expires_in_secs,
-                now_ts=now_ts,
-            )
-        return self._presign(path, method=method, expires_in_secs=expires_in_secs, timestamp=now_ts)
-
-    def _resolve_oci_par_params(self) -> tuple[str, str, str, str, str | None]:
-        assert self._signing is not None
-        bucket = self._signing.bucket
-        namespace = self._signing.namespace
-        region = self._signing.region
-        par_token = self._signing.par_token or ""
-        endpoint = self._signing.endpoint
-        if not par_token and self._signing.par_url_prefix:
-            matched = _OCI_PAR_PREFIX_RE.match(self._signing.par_url_prefix.strip())
-            if matched is None:
-                msg = f"Invalid OCI PAR URL prefix: {self._signing.par_url_prefix!r}"
-                raise ValueError(msg)
-            origin, raw_token, raw_namespace, raw_bucket = matched.groups()
-            par_token = unquote(raw_token)
-            namespace = namespace or unquote(raw_namespace)
-            bucket = bucket or unquote(raw_bucket)
-            endpoint = endpoint or origin
-        return bucket, namespace, region, par_token, endpoint
-
-    def _sign_oci_par(self, key: str, *, expires_in_secs: int) -> str:
-        bucket, namespace, region, par_token, endpoint = self._resolve_oci_par_params()
-        native_mod = self._ensure_native_module()
-        return str(
-            native_mod.sign_oci_par_url(
-                bucket,
-                namespace,
-                region,
-                par_token,
-                key,
-                expires_in_secs,
-                endpoint,
-            )
-        )
-
-    def _verify_oci_par(
-        self,
-        signed_url: str,
-        *,
-        object_path: str | None,
-        expires_at: int | None,
-        now_ts: int,
-    ) -> bool:
-        bucket, namespace, region, par_token, endpoint = self._resolve_oci_par_params()
-        native_mod = self._ensure_native_module()
-        norm_key = self._key(object_path) if object_path is not None else None
-        return bool(
-            native_mod.py_verify_oci_par_url(
-                bucket,
-                namespace,
-                region,
-                par_token,
-                signed_url,
-                norm_key,
-                expires_at,
-                now_ts,
-                endpoint,
-            )
-        )
-
-    def _sign_hmac(
-        self,
-        key: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        now_ts: int,
-    ) -> str:
-        assert self._signing is not None
-        base = (self._signing.endpoint or "https://storage.vertebra.local").rstrip("/")
-        native_mod = self._ensure_native_module()
-        return str(
-            native_mod.py_sign_hmac_url(
-                f"{base}/{key}",
-                self._signing.hmac_secret,
-                method,
-                expires_in_secs,
-                now_ts,
-            )
-        )
-
-    def _verify_hmac(self, signed_url: str, *, method: str, now_ts: int) -> bool:
-        assert self._signing is not None
-        native_mod = self._ensure_native_module()
-        return bool(
-            native_mod.py_verify_hmac_url(
-                signed_url,
-                self._signing.hmac_secret,
-                method,
-                now_ts,
-            )
-        )
-
-    def _sign_s3_v4(
-        self,
-        key: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        now_ts: int,
-    ) -> str:
-        assert self._signing is not None
-        native_mod = self._ensure_native_module()
-        return str(
-            native_mod.py_sign_s3_v4_url(
-                self._signing.bucket,
-                self._signing.region,
-                self._signing.access_key_id,
-                self._signing.secret_access_key,
-                method,
-                key,
-                expires_in_secs,
-                now_ts,
-                self._signing.endpoint,
-                virtual_hosted_style=self._signing.virtual_hosted_style,
-            )
-        )
-
-    def _verify_s3_v4(self, signed_url: str, *, method: str, now_ts: int) -> bool:
-        assert self._signing is not None
-        native_mod = self._ensure_native_module()
-        return bool(
-            native_mod.py_verify_s3_v4_url(
-                self._signing.bucket,
-                self._signing.region,
-                self._signing.access_key_id,
-                self._signing.secret_access_key,
-                method,
-                signed_url,
-                now_ts,
-                self._signing.endpoint,
-                virtual_hosted_style=self._signing.virtual_hosted_style,
-            )
-        )
-
-    def _verify_gcs_v4(
-        self,
-        signed_url: str,
-        *,
-        method: str,
-        now_ts: int,
-        verify_key_pem: str | None,
-    ) -> bool:
-        assert self._signing is not None
-        native_mod = self._ensure_native_module()
-        effective_email = self._signing.target_service_account or self._signing.service_account_email
-        effective_pem = (
-            verify_key_pem
-            if verify_key_pem is not None
-            else (self._signing.verify_key_pem or self._signing.private_key_pem)
-        )
-        return bool(
-            native_mod.py_verify_gcs_v4_url(
-                self._signing.bucket,
-                effective_email,
-                method,
-                signed_url,
-                now_ts,
-                effective_pem,
-                self._signing.access_key_id or None,
-                self._signing.secret_access_key or None,
-                self._signing.endpoint,
-            )
-        )
-
-    def _verify_azure_sas(self, signed_url: str, *, method: str, now_ts: int) -> bool:
-        assert self._signing is not None
-        native_mod = self._ensure_native_module()
-        return bool(
-            native_mod.py_verify_azure_sas_url(
-                self._signing.account,
-                self._signing.container,
-                self._signing.azure_access_key,
-                method,
-                signed_url,
-                now_ts,
-                self._signing.endpoint,
-            )
+        return await self._signer.presign_async(
+            path,
+            method=method,
+            expires_in_secs=expires_in_secs,
+            timestamp=timestamp,
         )
 
     def _allow_ambient_adc(self) -> bool:
@@ -1035,25 +657,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
                 msg = f"GCS credential option {key!r} must not be empty"
                 raise ImproperConfigurationError(msg)
 
-    def _build_signing_adc_helper(self, effective_email: str) -> GCSConfig:
-        """Build a source-credential GCSConfig for authenticating IAM signBlob calls."""
-        assert self._signing is not None
-        refresh_skew_seconds = 300
-        raw_skew_ms = self._options.get("refresh_skew_ms")
-        if raw_skew_ms is not None:
-            with contextlib.suppress(ValueError):
-                refresh_skew_seconds = max(0, int(raw_skew_ms) // 1000)
-        return GCSConfig(
-            bucket=self._signing.bucket,
-            service_account_path=self._options.get("service_account_path"),
-            service_account_key=self._options.get("service_account_key"),
-            application_credentials=self._options.get("application_credentials_path"),
-            service_account_email=effective_email,
-            iam_endpoint=self._signing.iam_endpoint,
-            refresh_skew_seconds=refresh_skew_seconds,
-            quota_project_id=self._options.get("quota_project_id"),
-        )
-
     def _auto_build_gcs_token_cache_options(self) -> dict[str, str] | None:
         """Build native GcpTokenCache options when dynamic GCS OAuth2 credentials can be shared."""
         if self._scheme not in {"gs", "gcs"}:
@@ -1065,96 +668,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         opts = dict(self._options)
         opts.setdefault("scopes", ",".join(GCS_DEFAULT_SCOPES))
         return opts
-
-    def _ensure_sync_gcs_token_cache(self, effective_email: str) -> SyncGcpTokenCache:
-        """Lazily initialize and return the synchronous token cache for keyless GCS IAM signing."""
-        if not isinstance(self._gcp_token_cache, SyncGcpTokenCache):
-            self._gcp_token_cache = self._build_signing_adc_helper(effective_email).sync_token_cache(
-                allow_ambient_adc=self._allow_ambient_adc()
-            )
-        return self._gcp_token_cache
-
-    def _ensure_async_gcs_token_cache(self, effective_email: str) -> AsyncGcpTokenCache:
-        """Lazily initialize and return the asynchronous token cache for keyless GCS IAM signing."""
-        if not isinstance(self._gcp_token_cache, AsyncGcpTokenCache):
-            self._gcp_token_cache = self._build_signing_adc_helper(effective_email).async_token_cache(
-                allow_ambient_adc=self._allow_ambient_adc()
-            )
-        return self._gcp_token_cache
-
-    def _sign_gcs_v4_iam(
-        self,
-        key: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        now_ts: int,
-    ) -> str:
-        assert self._signing is not None
-        effective_email = self._signing.target_service_account or self._signing.service_account_email
-        if not effective_email:
-            msg = "service_account_email or target_service_account is required for GCS V4 URL signing"
-            raise ValueError(msg)
-        private_key_pem = None if self._signing.target_service_account else self._signing.private_key_pem
-        access_token = self._signing.access_token
-        capsule: object | None = None
-        if access_token is None and private_key_pem is None:
-            cache = self._ensure_sync_gcs_token_cache(effective_email)
-            capsule = cache._capsule()
-
-        native_mod = self._ensure_native_module()
-        return str(
-            native_mod.py_sign_gcs_v4_iam_url(
-                self._signing.bucket,
-                effective_email,
-                method,
-                key,
-                expires_in_secs,
-                now_ts,
-                self._signing.iam_endpoint,
-                access_token,
-                private_key_pem,
-                self._signing.endpoint,
-                capsule,
-            )
-        )
-
-    async def _sign_gcs_v4_iam_async(
-        self,
-        key: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        now_ts: int,
-    ) -> str:
-        assert self._signing is not None
-        effective_email = self._signing.target_service_account or self._signing.service_account_email
-        if not effective_email:
-            msg = "service_account_email or target_service_account is required for GCS V4 URL signing"
-            raise ValueError(msg)
-        private_key_pem = None if self._signing.target_service_account else self._signing.private_key_pem
-        access_token = self._signing.access_token
-        capsule: object | None = None
-        if access_token is None and private_key_pem is None:
-            cache = self._ensure_async_gcs_token_cache(effective_email)
-            capsule = cache._capsule()
-
-        native_mod = self._ensure_native_module()
-        return str(
-            await native_mod.py_sign_gcs_v4_iam_url_async(
-                self._signing.bucket,
-                effective_email,
-                method,
-                key,
-                expires_in_secs,
-                now_ts,
-                self._signing.iam_endpoint,
-                access_token,
-                private_key_pem,
-                self._signing.endpoint,
-                capsule,
-            )
-        )
 
     def _resolve_local(self, key: str) -> Path:
         assert self._local_root is not None
@@ -1399,7 +912,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         return AsyncObjectStore(
             self._source_config_or_uri,
             options=self._source_options,
-            signing=self._signing,
+            signing=self._signer.config if self._signer is not None else None,
             token_cache=async_token_cache,
             _native_instance=native.to_async(),
         )
@@ -2014,7 +1527,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         return SyncObjectStore(
             self._source_config_or_uri,
             options=self._source_options,
-            signing=self._signing,
+            signing=self._signer.config if self._signer is not None else None,
             token_cache=sync_token_cache,
             _native_instance=native.to_sync(),
         )

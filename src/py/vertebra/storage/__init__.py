@@ -1,6 +1,7 @@
 """Native object storage, Arrow file bridge, and V4/OCI/Azure/GCS signing package for Vertebra."""
 
 from vertebra.storage._secrets import AsyncGcsBearerSecretProvider, SyncGcsBearerSecretProvider
+from vertebra.storage._signing import SigningConfig
 from vertebra.storage._store import (
     ArtifactReference,
     AsyncGcpIdTokenCache,
@@ -22,7 +23,6 @@ from vertebra.storage._store import (
     PutResult,
     R2Config,
     S3Config,
-    SigningConfig,
     StorageConfig,
     SyncGcpIdTokenCache,
     SyncGcpTokenCache,
