@@ -190,12 +190,6 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            lease = lease_table.acquire(os.getpid())
-            if lease is None:
-                raise self._lease_timeout_error(wait_ms)
-            return lease
         return None
 
     async def _acquire_broker_lease_async(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
@@ -243,6 +237,13 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
                 raise self._lease_timeout_error(wait_ms)
             await wait_for_wake(seq, remaining_ms)
 
+    def _attach_lease_releaser(self, client: Any, lease: Any) -> bool:
+        """Attach a broker lease releaser to ``client`` when a lease was acquired."""
+        if lease is None:
+            return False
+        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
+        return True
+
     async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int | None = None) -> bool:
         """Acquire a checkout lease without blocking the event loop and attach its releaser to ``client``.
 
@@ -250,10 +251,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             PoolExhaustedError: If no slot frees before the timeout.
         """
         lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
+        return self._attach_lease_releaser(client, lease)
 
     async def _acquire_pid_lease_async(self) -> Any:
         """Acquire a PID-bound lease without blocking the event loop.
@@ -270,10 +268,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             PoolExhaustedError: If no slot frees before the timeout.
         """
         lease = self._acquire_broker_lease(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
+        return self._attach_lease_releaser(client, lease)
 
     def _acquire_pid_lease(self) -> Any:
         """Acquire a PID-bound lease from the shared-memory broker.
@@ -379,10 +374,6 @@ class _BrokerLeasePlan:
         self._self_releasing_lease_types[lease_type] = method_name
         return method_name
 
-    def lease_releases_itself(self, lease: Any) -> bool:
-        """Return whether `lease` exposes a synchronous self-release method, cached per lease type."""
-        return self.lease_release_method(lease) is not None
-
 
 def _release_lease(broker: Any, plan: _BrokerLeasePlan, lease: Any) -> None:
     """Return a lease to its broker using the release shape the plan recorded."""
@@ -398,11 +389,6 @@ def _release_lease(broker: Any, plan: _BrokerLeasePlan, lease: Any) -> None:
     if plan.has_sync_release:
         with contextlib.suppress(RuntimeError):
             broker.release(lease.slot_index, lease.generation)
-        return
-    lease_table = getattr(broker, "lease_table", None)
-    if lease_table is not None:
-        with contextlib.suppress(RuntimeError):
-            lease_table.release(lease.slot_index, lease.generation)
 
 
 def _lease_releaser(broker: Any, plan: _BrokerLeasePlan, lease: Any) -> Callable[[], None]:
