@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from starlette.responses import JSONResponse as _StarletteJSONResponse
 
 __all__ = ("MsgspecJSONResponse",)
-
-_CACHED_RESPONSE_CLS_LOCK = threading.Lock()
-_CACHED_RESPONSE_CLS: type[Any] | None = None
 
 
 class _MsgspecJSONResponseImpl:
@@ -35,34 +31,15 @@ if TYPE_CHECKING:
         """Starlette ``JSONResponse`` subclass rendering payloads directly via ``encode_json_bytes``."""
 
 
-def _get_response_cls() -> type[MsgspecJSONResponse]:
-    global _CACHED_RESPONSE_CLS
-    cached = _CACHED_RESPONSE_CLS
-    if cached is not None:
-        return cast("type[MsgspecJSONResponse]", cached)
-    with _CACHED_RESPONSE_CLS_LOCK:
-        if _CACHED_RESPONSE_CLS is None:
-            resp_mod = ensure_module("starlette.responses", package="starlette")
-            base_cls = resp_mod.JSONResponse
-            _CACHED_RESPONSE_CLS = type(
-                "MsgspecJSONResponse",
-                (_MsgspecJSONResponseImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _MsgspecJSONResponseImpl.__doc__,
-                },
-            )
-        return cast("type[MsgspecJSONResponse]", _CACHED_RESPONSE_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``MsgspecJSONResponse`` to ``starlette.responses.JSONResponse``."""
-    if name == "MsgspecJSONResponse":
-        return _get_response_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``MsgspecJSONResponse``."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "MsgspecJSONResponse": HostBindingSpec(
+            impl_cls=_MsgspecJSONResponseImpl,
+            host_module="starlette.responses",
+            host_attr="JSONResponse",
+            package="starlette",
+        ),
+    },
+    exports=__all__,
+)
