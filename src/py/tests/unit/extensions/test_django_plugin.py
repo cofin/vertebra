@@ -540,7 +540,7 @@ def test_mysql_get_database_version_parses_server_strings(
             return _VersionCursor()
 
     wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
-    wrapper.connection = _VersionConnection()
+    wrapper.connection = cast("Any", _VersionConnection())
     assert wrapper.get_database_version() == expected
 
 
@@ -563,7 +563,7 @@ def test_mysql_get_database_version_rejects_malformed_output(bad_row: tuple[Any,
             return _BadCursor()
 
     wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
-    wrapper.connection = _BadConnection()
+    wrapper.connection = cast("Any", _BadConnection())
     with pytest.raises(ValueError, match="Unable to determine MySQL version"):
         wrapper.get_database_version()
 
@@ -2268,7 +2268,7 @@ def test_django_select_to_arrow_uses_native_driver_when_available() -> None:
             return expected_table
 
     wrapper = PostgresDatabaseWrapper({"NAME": "appdb"})
-    wrapper.connection = SimpleNamespace(driver=_NativeArrowDriver())
+    wrapper.connection = cast("Any", SimpleNamespace(driver=_NativeArrowDriver()))
     result = wrapper.select_to_arrow("SELECT id, name FROM items WHERE id > %s", [0])
     assert result is expected_table
     assert calls == [("SELECT id, name FROM items WHERE id > %s", [0])]
@@ -2630,3 +2630,78 @@ def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) 
     assert apply_ninja_acceleration(api=fake_api) is True
     assert isinstance(fake_api.renderer, NinjaMsgspecRenderer)
     assert isinstance(fake_api.parser, NinjaMsgspecParser)
+
+
+@pytest.mark.parametrize(
+    ("wrapper_cls", "expected_ping_sql"),
+    [
+        (PostgresDatabaseWrapper, "SELECT 1"),
+        (MySQLDatabaseWrapper, "SELECT 1"),
+        (OracleDatabaseWrapper, "SELECT 1 FROM DUAL"),
+        (SQLiteDatabaseWrapper, "SELECT 1"),
+        (SpannerDatabaseWrapper, "SELECT 1"),
+    ],
+    ids=["postgresql", "mysql", "oracle", "sqlite3", "spanner"],
+)
+def test_django_db_wrapper_is_usable_and_set_autocommit(
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper_cls: type[Any],
+    expected_ping_sql: str,
+) -> None:
+    """Verify is_usable ping SQL, closed/missing/failing guards, and _set_autocommit across all five Django wrappers."""
+    if wrapper_cls is SpannerDatabaseWrapper:
+        monkeypatch.setitem(sys.modules, "django_spanner", ModuleType("django_spanner"))
+        monkeypatch.setitem(sys.modules, "django_spanner.base", ModuleType("django_spanner.base"))
+
+    executed_sql: list[str] = []
+    cursor_calls = 0
+    raise_on_execute = False
+
+    class _FakeCursor:
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            executed_sql.append(sql)
+            if raise_on_execute:
+                msg = "ping failed"
+                raise RuntimeError(msg)
+
+    class _FakeConnection:
+        def __init__(self, *, closed: bool = False) -> None:
+            self.closed = closed
+            self.autocommit = True
+
+        def cursor(self) -> _FakeCursor:
+            nonlocal cursor_calls
+            cursor_calls += 1
+            return _FakeCursor()
+
+    wrapper = wrapper_cls({"NAME": ":memory:" if wrapper_cls is SQLiteDatabaseWrapper else "testdb"})
+
+    wrapper.connection = None
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 0
+
+    wrapper.connection = cast("Any", _FakeConnection(closed=True))
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 0
+
+    conn = _FakeConnection(closed=False)
+    wrapper.connection = cast("Any", conn)
+    assert wrapper.is_usable() is True
+    assert cursor_calls == 1
+    assert executed_sql == [expected_ping_sql]
+
+    raise_on_execute = True
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 2
+    assert executed_sql == [expected_ping_sql, expected_ping_sql]
+
+    wrapper._set_autocommit(False)
+    assert conn.autocommit is False
+    wrapper._set_autocommit(True)
+    assert conn.autocommit is True
