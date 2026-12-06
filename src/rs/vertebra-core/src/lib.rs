@@ -31,6 +31,7 @@ pub mod py_async;
 pub mod realtime;
 pub mod router;
 pub mod shm;
+pub mod sigv4;
 pub mod sse_control;
 pub mod sync;
 pub mod telemetry;
