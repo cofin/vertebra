@@ -18,8 +18,6 @@ from vertebra.db.adapters.postgres.change_stream import (
     PostgresCheckpointStore,
     PostgresReplicationGapError,
     SqlPostgresCheckpointStore,
-    _decode_identity_key,
-    _encode_identity_key,
 )
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.events import (
@@ -1402,7 +1400,7 @@ class _FakeSqlCheckpointDriver:
         parameters: tuple[Any, ...] | None = None,
     ) -> dict[str, Any] | None:
         self.queries.append((sql, parameters))
-        params = parameters or ()
+        params: tuple[Any, ...] = parameters or ()
 
         select_match = re.match(
             r"^\s*SELECT commit_end_lsn, next_event_id, version FROM ([A-Za-z0-9_.]+) WHERE identity_key = \$1\s*$",
@@ -1520,32 +1518,14 @@ async def test_sql_checkpoint_store_rejects_malformed_identity_keys(bad_key: Any
         await store.load(bad_key)
 
 
-@pytest.mark.parametrize(
-    "bad_raw",
-    [
-        "not-json",
-        '{"a": 1}',
-        '["sys", "appdb", "cdc_slot"]',
-        '["sys", "", "cdc_slot", "pub"]',
-        '["sys", "appdb", "bad.slot", "pub"]',
-    ],
-)
-def test_decode_identity_key_rejects_malformed_payloads(bad_raw: str) -> None:
-    """Verify _decode_identity_key rejects non-array, short, empty, or unsafe payloads."""
-    with pytest.raises(ValueError):
-        _decode_identity_key(bad_raw)
-
-
 @pytest.mark.anyio
 async def test_sql_checkpoint_store_identity_key_punctuation_roundtrip() -> None:
     """Verify canonical JSON array encoding keeps punctuated IdentityKeys collision-free."""
     key_a = ("sys:1|prod", "app.db/v2,main", "cdc_slot_a", "pub=orders:v1,2")
     key_b = ("sys:1|prod,app.db/v2", "main", "cdc_slot_a", "pub=orders:v1,2")
-    encoded_a = _encode_identity_key(key_a)
-    encoded_b = _encode_identity_key(key_b)
+    encoded_a = SqlPostgresCheckpointStore._encode_identity_key(key_a)
+    encoded_b = SqlPostgresCheckpointStore._encode_identity_key(key_b)
     assert encoded_a != encoded_b
-    assert _decode_identity_key(encoded_a) == key_a
-    assert _decode_identity_key(encoded_b) == key_b
 
     store = SqlPostgresCheckpointStore(_FakeSqlCheckpointDriver())
     cp_a = await store.save(PostgresCheckpoint(identity_key=key_a, commit_end_lsn=10, next_event_id=2))

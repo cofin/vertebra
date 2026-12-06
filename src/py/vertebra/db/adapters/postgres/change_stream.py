@@ -15,12 +15,11 @@ from vertebra.db.driver import (
     SerializationFailure,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra._postgres import AsyncPostgresReplication
-    from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
     from vertebra.db.adapters.postgres.events import PostgresReplicationDriver
 
 __all__ = (
@@ -35,58 +34,6 @@ __all__ = (
 )
 
 type IdentityKey = tuple[str, str, str, str]
-
-
-def _validate_identity_key(identity_key: IdentityKey) -> IdentityKey:
-    """Validate a 4-tuple replication identity key and its slot identifier."""
-    if (
-        not isinstance(identity_key, tuple)
-        or len(identity_key) != 4
-        or any(not isinstance(part, str) or not part for part in identity_key)
-    ):
-        raise ValueError(
-            "identity_key must be a 4-tuple of non-empty strings "
-            "(system_identifier, database, slot, publication_fingerprint)"
-        )
-    validate_identifier(identity_key[2], "slot", allow_dots=False)
-    return identity_key
-
-
-def _encode_identity_key(identity_key: IdentityKey) -> str:
-    """Serialize a validated 4-tuple IdentityKey as a canonical JSON array."""
-    validated = _validate_identity_key(identity_key)
-    return encode_json(list(validated))
-
-
-def _decode_identity_key(raw: str) -> IdentityKey:
-    """Decode and validate a canonical JSON array string into an IdentityKey."""
-    if not isinstance(raw, str):
-        raise ValueError("Encoded identity_key must be a JSON string")
-    try:
-        decoded = decode_json(raw)
-    except Exception as exc:
-        raise ValueError(f"Invalid encoded identity_key: {exc}") from exc
-    if not isinstance(decoded, list) or len(decoded) != 4:
-        raise ValueError(
-            "identity_key must decode to a 4-element JSON array "
-            "(system_identifier, database, slot, publication_fingerprint)"
-        )
-    key: IdentityKey = (decoded[0], decoded[1], decoded[2], decoded[3])
-    return _validate_identity_key(key)
-
-
-def _extract_checkpoint_row(row: Any) -> tuple[int, int, int]:
-    """Extract ``(commit_end_lsn, next_event_id, version)`` from a driver row."""
-    if isinstance(row, Mapping):
-        return (int(row["commit_end_lsn"]), int(row["next_event_id"]), int(row["version"]))
-    return (int(row[0]), int(row[1]), int(row[2]))
-
-
-def _extract_version(row: Any) -> int:
-    """Extract the scalar ``version`` column from a driver RETURNING row."""
-    if isinstance(row, Mapping):
-        return int(row["version"])
-    return int(row[0])
 
 
 class PostgresCheckpointConflictError(SerializationFailure):
@@ -330,7 +277,7 @@ class SqlPostgresCheckpointStore:
 
     def __init__(
         self,
-        driver: AsyncPostgreSQLDriver | Any,
+        driver: _AsyncSqlCheckpointDriver,
         *,
         table_name: str = "vertebra_pg_cdc_checkpoints",
     ) -> None:
@@ -362,13 +309,13 @@ class SqlPostgresCheckpointStore:
 
     async def load(self, identity_key: IdentityKey) -> PostgresCheckpoint | None:
         """Load the persisted checkpoint for ``identity_key`` or return ``None``."""
-        encoded_key = _encode_identity_key(identity_key)
+        encoded_key = self._encode_identity_key(identity_key)
         await self.ensure_table()
         sql = f"SELECT commit_end_lsn, next_event_id, version FROM {self._table_name} WHERE identity_key = $1"
         row = await self._driver.select_one_or_none(sql, (encoded_key,))
         if row is None:
             return None
-        commit_end_lsn, next_event_id, version = _extract_checkpoint_row(row)
+        commit_end_lsn, next_event_id, version = self._extract_checkpoint_row(row)
         return PostgresCheckpoint(
             identity_key=identity_key,
             commit_end_lsn=commit_end_lsn,
@@ -383,7 +330,7 @@ class SqlPostgresCheckpointStore:
         expected: PostgresCheckpoint | None = None,
     ) -> PostgresCheckpoint:
         """Persist ``checkpoint`` atomically with CAS version and monotonicity checks."""
-        encoded_key = _encode_identity_key(checkpoint.identity_key)
+        encoded_key = self._encode_identity_key(checkpoint.identity_key)
         await self.ensure_table()
         if expected is None:
             if checkpoint.version != 1:
@@ -411,7 +358,7 @@ class SqlPostgresCheckpointStore:
                     expected_version=None,
                     actual_version=None,
                 )
-            persisted_version = _extract_version(row)
+            persisted_version = self._extract_version(row)
             return PostgresCheckpoint(
                 identity_key=checkpoint.identity_key,
                 commit_end_lsn=checkpoint.commit_end_lsn,
@@ -473,13 +420,33 @@ class SqlPostgresCheckpointStore:
                 expected_version=expected.version,
                 actual_version=None,
             )
-        persisted_version = _extract_version(row)
+        persisted_version = self._extract_version(row)
         return PostgresCheckpoint(
             identity_key=checkpoint.identity_key,
             commit_end_lsn=checkpoint.commit_end_lsn,
             next_event_id=checkpoint.next_event_id,
             version=persisted_version,
         )
+
+    @staticmethod
+    def _encode_identity_key(identity_key: IdentityKey) -> str:
+        """Serialize a validated 4-tuple IdentityKey as a canonical JSON array."""
+        validated = _validate_identity_key(identity_key)
+        return encode_json(list(validated))
+
+    @staticmethod
+    def _extract_checkpoint_row(row: Any) -> tuple[int, int, int]:
+        """Extract ``(commit_end_lsn, next_event_id, version)`` from a driver row."""
+        if isinstance(row, Mapping):
+            return (int(row["commit_end_lsn"]), int(row["next_event_id"]), int(row["version"]))
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    @staticmethod
+    def _extract_version(row: Any) -> int:
+        """Extract the scalar ``version`` column from a driver RETURNING row."""
+        if isinstance(row, Mapping):
+            return int(row["version"])
+        return int(row[0])
 
 
 class PostgresChangeSource(AsyncChangeSource):
@@ -1125,3 +1092,34 @@ class PostgresChangeSource(AsyncChangeSource):
         }
         encode_json_bytes(payload)
         return payload
+
+
+class _AsyncSqlCheckpointDriver(Protocol):
+    """Structural protocol for async SQL drivers backing checkpoint persistence."""
+
+    async def execute(self, sql: str) -> Any:
+        """Execute a DDL statement."""
+        ...
+
+    async def select_one_or_none(
+        self,
+        sql: str,
+        parameters: tuple[Any, ...] | None = None,
+    ) -> Any:
+        """Execute a parameterized query returning the first row or ``None``."""
+        ...
+
+
+def _validate_identity_key(identity_key: IdentityKey) -> IdentityKey:
+    """Validate a 4-tuple replication identity key and its slot identifier."""
+    if (
+        not isinstance(identity_key, tuple)
+        or len(identity_key) != 4
+        or any(not isinstance(part, str) or not part for part in identity_key)
+    ):
+        raise ValueError(
+            "identity_key must be a 4-tuple of non-empty strings "
+            "(system_identifier, database, slot, publication_fingerprint)"
+        )
+    validate_identifier(identity_key[2], "slot", allow_dots=False)
+    return identity_key
