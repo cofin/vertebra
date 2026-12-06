@@ -91,67 +91,26 @@ __all__ = (
     "ProxySyncSessionContext",
 )
 
-_SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
-    "CheckViolationError": CheckViolationError,
-    "ConnectionTimeoutError": ConnectionTimeoutError,
-    "DataError": DataError,
-    "DatabaseConnectionError": DatabaseConnectionError,
-    "DeadlockError": DeadlockError,
-    "DialectNotSupportedError": DialectNotSupportedError,
-    "ForeignKeyViolationError": ForeignKeyViolationError,
-    "ImproperConfigurationError": SQLSpecImproperConfigurationError,
-    "IntegrityError": IntegrityError,
-    "MultipleResultsFoundError": MultipleResultsFoundError,
-    "NotFoundError": NotFoundError,
-    "NotNullViolationError": NotNullViolationError,
-    "OperationCancelledError": OperationCancelledError,
-    "OperationalError": OperationalError,
-    "PermissionDeniedError": PermissionDeniedError,
-    "QueryTimeoutError": QueryTimeoutError,
-    "ReadOnlyTransactionError": ReadOnlyTransactionError,
-    "ReplicaUnavailableError": ReplicaUnavailableError,
-    "RoutingContextError": RoutingContextError,
-    "SQLParsingError": SQLParsingError,
-    "SerializationConflictError": SerializationConflictError,
-    "TransactionError": TransactionError,
-    "UniqueViolationError": UniqueViolationError,
-}
-
-
-def _raise_for_error(response: BrokerRpcResponse) -> None:
-    """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
-    if response.ok:
-        return
-    if response.error_type == "LeaseQuarantinedError":
-        raise LeaseQuarantinedError(response.slot_idx, response.generation, response.error_message)
-    if response.error_type == "StackExecutionError":
-        msg = response.error_message or "StackExecutionError"
-        raise StackExecutionError(0, "", SQLSpecError(msg))
-    err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
-    if err_cls is not None:
-        raise err_cls(response.error_message or response.error_type)
-    err_type = response.error_type or "BrokerRpcError"
-    msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
-    raise SQLSpecError(msg)
-
-
-def _unwrap_typed_value(bound: Any) -> Any:
-    """Recursively unwrap `TypedParameter` wrappers for proxy RPC serialization."""
-    if isinstance(bound, dict):
-        return {key: _unwrap_typed_value(value) for key, value in bound.items()}
-    if isinstance(bound, tuple):
-        return tuple(_unwrap_typed_value(value) for value in bound)
-    if isinstance(bound, list):
-        return [_unwrap_typed_value(value) for value in bound]
-    if isinstance(bound, TypedParameter):
-        return bound.value
-    return bound
-
 
 class _BaseProxyDriverMixin:
     """Shared broker RPC framing and response helpers for sync and async proxy drivers."""
 
     __slots__ = ()
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return True when the driver has an active transaction pinned to its lease."""
+        return bool(cast("Any", self)._in_tx)
+
+    @property
+    def is_leased(self) -> bool:
+        """Return True when the driver holds an active broker lease."""
+        return bool(cast("Any", self)._leased)
+
+    @property
+    def data_dictionary(self) -> Any:
+        """Return optional metadata dictionary (not exposed over RPC proxy)."""
+        return None
 
     def _build_rpc_request(
         self,
@@ -173,21 +132,6 @@ class _BaseProxyDriverMixin:
             in_tx=driver._in_tx if in_tx is None else in_tx,
             **extra,
         )
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return True when the driver has an active transaction pinned to its lease."""
-        return bool(cast("Any", self)._in_tx)
-
-    @property
-    def is_leased(self) -> bool:
-        """Return True when the driver holds an active broker lease."""
-        return bool(cast("Any", self)._leased)
-
-    @property
-    def data_dictionary(self) -> Any:
-        """Return optional metadata dictionary (not exposed over RPC proxy)."""
-        return None
 
     @staticmethod
     def _raise_for_error(response: BrokerRpcResponse) -> None:
@@ -459,7 +403,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""
-        _ = cursor
         return None
 
     def execute_stack(
@@ -592,7 +535,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         kwargs: dict[str, Any] | None = None,
     ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
         """Compile a SQL statement, QueryBuilder, filters, and kwargs via SQLSpec."""
-        _ = (broker, dialect)
         effective_cfg = statement_config or driver.statement_config
         prepared = driver.prepare_statement(
             statement,
@@ -623,7 +565,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         exc_tb: TracebackType | None,
     ) -> None:
         """Exit context manager, closing open streams and releasing the lease."""
-        _ = (exc_val, exc_tb)
         self._context_entered = False
         try:
             self._close_open_streams(error=exc_type is not None)
@@ -1205,7 +1146,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with async broker `dispatch_execute`."""
-        _ = cursor
         return None
 
     async def execute_stack(
@@ -1344,7 +1284,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         exc_tb: TracebackType | None,
     ) -> None:
         """Exit async context manager, closing open streams and releasing the lease."""
-        _ = (exc_val, exc_tb)
         self._context_entered = False
         try:
             await self._close_open_streams(error=exc_type is not None)
@@ -1622,6 +1561,63 @@ class ProxyAsyncSessionContext:
         return getattr(self._driver, name)
 
 
+_SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
+    "CheckViolationError": CheckViolationError,
+    "ConnectionTimeoutError": ConnectionTimeoutError,
+    "DataError": DataError,
+    "DatabaseConnectionError": DatabaseConnectionError,
+    "DeadlockError": DeadlockError,
+    "DialectNotSupportedError": DialectNotSupportedError,
+    "ForeignKeyViolationError": ForeignKeyViolationError,
+    "ImproperConfigurationError": SQLSpecImproperConfigurationError,
+    "IntegrityError": IntegrityError,
+    "MultipleResultsFoundError": MultipleResultsFoundError,
+    "NotFoundError": NotFoundError,
+    "NotNullViolationError": NotNullViolationError,
+    "OperationCancelledError": OperationCancelledError,
+    "OperationalError": OperationalError,
+    "PermissionDeniedError": PermissionDeniedError,
+    "QueryTimeoutError": QueryTimeoutError,
+    "ReadOnlyTransactionError": ReadOnlyTransactionError,
+    "ReplicaUnavailableError": ReplicaUnavailableError,
+    "RoutingContextError": RoutingContextError,
+    "SQLParsingError": SQLParsingError,
+    "SerializationConflictError": SerializationConflictError,
+    "TransactionError": TransactionError,
+    "UniqueViolationError": UniqueViolationError,
+}
+
+
+def _raise_for_error(response: BrokerRpcResponse) -> None:
+    """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
+    if response.ok:
+        return
+    if response.error_type == "LeaseQuarantinedError":
+        raise LeaseQuarantinedError(response.slot_idx, response.generation, response.error_message)
+    if response.error_type == "StackExecutionError":
+        msg = response.error_message or "StackExecutionError"
+        raise StackExecutionError(0, "", SQLSpecError(msg))
+    err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
+    if err_cls is not None:
+        raise err_cls(response.error_message or response.error_type)
+    err_type = response.error_type or "BrokerRpcError"
+    msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
+    raise SQLSpecError(msg)
+
+
+def _unwrap_typed_value(bound: Any) -> Any:
+    """Recursively unwrap `TypedParameter` wrappers for proxy RPC serialization."""
+    if isinstance(bound, dict):
+        return {key: _unwrap_typed_value(value) for key, value in bound.items()}
+    if isinstance(bound, tuple):
+        return tuple(_unwrap_typed_value(value) for value in bound)
+    if isinstance(bound, list):
+        return [_unwrap_typed_value(value) for value in bound]
+    if isinstance(bound, TypedParameter):
+        return bound.value
+    return bound
+
+
 class _BrokerChunkSyncRowSource:
     """Chunked sync row source streaming pages via stream_open, stream_fetch, and stream_close RPC ops."""
 
@@ -1683,7 +1679,6 @@ class _BrokerChunkSyncRowSource:
 
     def close(self, error: bool = False) -> None:
         """Close the active provider stream via stream_close and release any auto-acquired lease."""
-        _ = error
         if self._closed:
             return
         self._closed = True
@@ -1765,7 +1760,6 @@ class _BrokerChunkAsyncRowSource:
 
     async def close(self, error: bool = False) -> None:
         """Close the active async provider stream via stream_close and release any auto-acquired lease."""
-        _ = error
         if self._closed:
             return
         self._closed = True

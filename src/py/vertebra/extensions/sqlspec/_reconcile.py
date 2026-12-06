@@ -28,6 +28,55 @@ if TYPE_CHECKING:
 
 __all__ = ("AdapterReconcilerSpec", "make_adapter_reconciler")
 
+
+class AdapterReconcilerSpec(msgspec.Struct, frozen=True):
+    """Dialect parameters configuring a Vertebra SQLSpec extension schema reconciler."""
+
+    label: str
+    supported_adapters: frozenset[str]
+    litestar_module: str
+    litestar_class: str
+    events_module: str
+    events_class: str
+    fallback_extension_name: str
+    adk_targets_sync: Callable[[Any, Any, Any], list[SchemaTarget]] | None = None
+    adk_targets_async: Callable[[Any, Any, Any], Awaitable[list[SchemaTarget]]] | None = None
+    adk_store_drops: Callable[[Any, Any], list[DropStatement]] | None = None
+
+
+def make_adapter_reconciler(
+    spec: AdapterReconcilerSpec,
+    *,
+    module_name: str,
+) -> tuple[
+    Callable[[MigrationContext], Awaitable[None] | None],
+    Callable[[MigrationContext], Awaitable[None] | None],
+]:
+    """Build ``(reconcile, downgrade)`` entrypoints for a SQLSpec adapter module."""
+
+    def reconcile(context: MigrationContext) -> Awaitable[None] | None:
+        config, driver, is_async = _validate_context(spec, context)
+        targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
+        if not targets:
+            return _noop_async() if is_async else None
+        if is_async:
+            return _reconcile_async(spec, driver, config, targets)
+        _reconcile_sync(spec, driver, config, targets)
+        return None
+
+    def downgrade(context: MigrationContext) -> Awaitable[None] | None:
+        config, driver, is_async = _validate_context(spec, context)
+        targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
+        if not targets:
+            return _noop_async() if is_async else None
+        if is_async:
+            return _downgrade_async(spec, driver, config, targets)
+        _downgrade_sync(spec, driver, config, targets)
+        return None
+
+    return reconcile, downgrade
+
+
 _KNOWN_EXTENSIONS: Final[tuple[str, ...]] = ("litestar", "events", "adk")
 _RECONCILE_MODULE_PREFIX: Final[str] = "_sqlspec_reconcile_"
 _UUID_HEX_SUFFIX_LEN: Final[int] = 33
@@ -93,54 +142,6 @@ _ADK_DISCRIMINATORS: Final[frozenset[str]] = frozenset(
         "vector_index_type",
     }
 )
-
-
-class AdapterReconcilerSpec(msgspec.Struct, frozen=True):
-    """Dialect parameters configuring a Vertebra SQLSpec extension schema reconciler."""
-
-    label: str
-    supported_adapters: frozenset[str]
-    litestar_module: str
-    litestar_class: str
-    events_module: str
-    events_class: str
-    fallback_extension_name: str
-    adk_targets_sync: Callable[[Any, Any, Any], list[SchemaTarget]] | None = None
-    adk_targets_async: Callable[[Any, Any, Any], Awaitable[list[SchemaTarget]]] | None = None
-    adk_store_drops: Callable[[Any, Any], list[DropStatement]] | None = None
-
-
-def make_adapter_reconciler(
-    spec: AdapterReconcilerSpec,
-    *,
-    module_name: str,
-) -> tuple[
-    Callable[[MigrationContext], Awaitable[None] | None],
-    Callable[[MigrationContext], Awaitable[None] | None],
-]:
-    """Build ``(reconcile, downgrade)`` entrypoints for a SQLSpec adapter module."""
-
-    def reconcile(context: MigrationContext) -> Awaitable[None] | None:
-        config, driver, is_async = _validate_context(spec, context)
-        targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
-        if not targets:
-            return _noop_async() if is_async else None
-        if is_async:
-            return _reconcile_async(spec, driver, config, targets)
-        _reconcile_sync(spec, driver, config, targets)
-        return None
-
-    def downgrade(context: MigrationContext) -> Awaitable[None] | None:
-        config, driver, is_async = _validate_context(spec, context)
-        targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
-        if not targets:
-            return _noop_async() if is_async else None
-        if is_async:
-            return _downgrade_async(spec, driver, config, targets)
-        _downgrade_sync(spec, driver, config, targets)
-        return None
-
-    return reconcile, downgrade
 
 
 async def _noop_async() -> None:

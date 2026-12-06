@@ -63,7 +63,6 @@ class LazyStoreAttr:
         self._extra = extra
 
     def __get__(self, instance: Any, owner: type[Any] | None = None) -> type[Any]:
-        _ = (instance, owner)
         return cast(
             "type[Any]",
             getattr(ensure_module(self._module, package=self._package, extra=self._extra), self._attr),
@@ -713,18 +712,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             is_replica=is_replica,
         )
 
-    def _build_adapter_driver(self, native: Any, *, shared_pool: bool) -> DriverT:
-        """Instantiate `driver_type` wrapping `native`."""
-        return cast(
-            "DriverT",
-            self.driver_type(
-                native,
-                statement_config=self.statement_config,
-                driver_features=dict(self.driver_features),
-                shared_pool=shared_pool,
-            ),
-        )
-
     def create_driver(self) -> DriverT:
         """Construct a fresh synchronous adapter driver over the active pool."""
         native = self.provide_pool()
@@ -734,33 +721,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         """Construct and return a fresh standalone native synchronous Vertebra driver."""
         standalone_cfg = self._build_standalone_driver_config(self.driver_config)
         return self._driver_cls(standalone_cfg, broker=None)
-
-    def _provide_session_impl(
-        self,
-        *args: Any,
-        statement_config: StatementConfig | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Build the synchronous session context manager forwarding `*args` and `**kwargs`."""
-        factory_cls = getattr(self, "_session_factory_class", None)
-        if factory_cls is not None:
-            handler = factory_cls(self)
-            return self._session_context_class(
-                *args,
-                acquire_connection=handler.acquire_connection,
-                release_connection=handler.release_connection,
-                statement_config=statement_config or self.statement_config,
-                driver_features=self.driver_features,
-                prepare_driver=self._prepare_driver,
-                **kwargs,
-            )
-        if statement_config is not None:
-            kwargs["statement_config"] = statement_config
-        return self._session_context_class(self, *args, **kwargs)
-
-    def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
-        """Build the synchronous connection context manager forwarding `*args` and `**kwargs`."""
-        return self._connection_context_class(self, *args, **kwargs)
 
     def provide_session(
         self,
@@ -787,10 +747,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractContextManager[ConnectionT]:
         """Yield a synchronous connection context, forwarding arguments to `_connection_context_class`."""
         return cast("AbstractContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
-
-    def _allow_replica_fallback(self, _error: Exception) -> bool:
-        """Return whether a failed reader checkout may fall back to this primary."""
-        return super()._allow_replica_fallback(_error)
 
     def provide_replica_session(
         self,
@@ -839,6 +795,57 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         """Provide a synchronous replica connection with primary fallback support."""
         return super().provide_replica_connection(*args, replica_group=replica_group, **kwargs)
 
+    def close(self) -> None:
+        """Close the primary pool and every configured replica pool."""
+        self.close_pool()
+
+    def derive_pool(self, **overrides: Any) -> Self:
+        """Clone this synchronous adapter config with non-mutating field overrides."""
+        return cast("Self", self._derive_adapter_pool(self, overrides))
+
+    def _build_adapter_driver(self, native: Any, *, shared_pool: bool) -> DriverT:
+        """Instantiate `driver_type` wrapping `native`."""
+        return cast(
+            "DriverT",
+            self.driver_type(
+                native,
+                statement_config=self.statement_config,
+                driver_features=dict(self.driver_features),
+                shared_pool=shared_pool,
+            ),
+        )
+
+    def _provide_session_impl(
+        self,
+        *args: Any,
+        statement_config: StatementConfig | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Build the synchronous session context manager forwarding `*args` and `**kwargs`."""
+        factory_cls = getattr(self, "_session_factory_class", None)
+        if factory_cls is not None:
+            handler = factory_cls(self)
+            return self._session_context_class(
+                *args,
+                acquire_connection=handler.acquire_connection,
+                release_connection=handler.release_connection,
+                statement_config=statement_config or self.statement_config,
+                driver_features=self.driver_features,
+                prepare_driver=self._prepare_driver,
+                **kwargs,
+            )
+        if statement_config is not None:
+            kwargs["statement_config"] = statement_config
+        return self._session_context_class(self, *args, **kwargs)
+
+    def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
+        """Build the synchronous connection context manager forwarding `*args` and `**kwargs`."""
+        return self._connection_context_class(self, *args, **kwargs)
+
+    def _allow_replica_fallback(self, _error: Exception) -> bool:
+        """Return whether a failed reader checkout may fall back to this primary."""
+        return super()._allow_replica_fallback(_error)
+
     def _create_pool(self) -> Any:
         """Acquire or instantiate the synchronous native pool."""
         stale_fin = self._pool_finalizer
@@ -876,14 +883,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         close_fn = getattr(native, "close", None)
         if callable(close_fn):
             close_fn()
-
-    def close(self) -> None:
-        """Close the primary pool and every configured replica pool."""
-        self.close_pool()
-
-    def derive_pool(self, **overrides: Any) -> Self:
-        """Clone this synchronous adapter config with non-mutating field overrides."""
-        return cast("Self", self._derive_adapter_pool(self, overrides))
 
 
 class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapterBase](
@@ -964,39 +963,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             is_replica=is_replica,
         )
 
-    def _build_adapter_driver(self, native: Any, *, shared_pool: bool) -> DriverT:
-        """Instantiate `driver_type` wrapping `native`."""
-        return cast(
-            "DriverT",
-            self.driver_type(
-                native,
-                statement_config=self.statement_config,
-                driver_features=dict(self.driver_features),
-                shared_pool=shared_pool,
-            ),
-        )
-
-    def _acquire_pool_sync(self) -> Any:
-        """Acquire and cache the underlying native async driver pool synchronously."""
-        if self.connection_instance is not None:
-            return self.connection_instance
-        stale_fin = self._pool_finalizer
-        self._pool_finalizer = None
-        if stale_fin is not None:
-            stale_fin.detach()
-        native, is_shared = self._acquire_shared_native_driver(
-            self.driver_config,
-            self._driver_cls,
-            share_pool=self.share_pool,
-            broker=self.broker,
-            is_async=True,
-        )
-        self._pool_is_shared = is_shared
-        if is_shared:
-            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
-        self.connection_instance = native
-        return native
-
     def create_driver(self) -> DriverT:
         """Construct a fresh asynchronous adapter driver over the active pool."""
         native = self._acquire_pool_sync()
@@ -1006,33 +972,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         """Construct and return a fresh standalone native asynchronous Vertebra driver."""
         standalone_cfg = self._build_standalone_driver_config(self.driver_config)
         return self._driver_cls(standalone_cfg, broker=None)
-
-    def _provide_session_impl(
-        self,
-        *args: Any,
-        statement_config: StatementConfig | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Build the asynchronous session context manager forwarding `*args` and `**kwargs`."""
-        factory_cls = getattr(self, "_session_factory_class", None)
-        if factory_cls is not None:
-            handler = factory_cls(self)
-            return self._session_context_class(
-                *args,
-                acquire_connection=handler.acquire_connection,
-                release_connection=handler.release_connection,
-                statement_config=statement_config or self.statement_config,
-                driver_features=self.driver_features,
-                prepare_driver=self._prepare_driver,
-                **kwargs,
-            )
-        if statement_config is not None:
-            kwargs["statement_config"] = statement_config
-        return self._session_context_class(self, *args, **kwargs)
-
-    def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
-        """Build the asynchronous connection context manager forwarding `*args` and `**kwargs`."""
-        return self._connection_context_class(self, *args, **kwargs)
 
     def provide_session(
         self,
@@ -1059,10 +998,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractAsyncContextManager[ConnectionT]:
         """Yield an asynchronous connection context, forwarding arguments to `_connection_context_class`."""
         return cast("AbstractAsyncContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
-
-    def _allow_replica_fallback(self, _error: Exception) -> bool:
-        """Return whether a failed reader checkout may fall back to this primary."""
-        return super()._allow_replica_fallback(_error)
 
     def provide_replica_session(
         self,
@@ -1111,6 +1046,78 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         """Provide an asynchronous replica connection with primary fallback support."""
         return super().provide_replica_connection(*args, replica_group=replica_group, **kwargs)
 
+    async def close(self) -> None:
+        """Close the primary async pool and every configured replica pool."""
+        await self.close_pool()
+
+    def derive_pool(self, **overrides: Any) -> Self:
+        """Clone this asynchronous adapter config with non-mutating field overrides."""
+        return cast("Self", self._derive_adapter_pool(self, overrides))
+
+    def _build_adapter_driver(self, native: Any, *, shared_pool: bool) -> DriverT:
+        """Instantiate `driver_type` wrapping `native`."""
+        return cast(
+            "DriverT",
+            self.driver_type(
+                native,
+                statement_config=self.statement_config,
+                driver_features=dict(self.driver_features),
+                shared_pool=shared_pool,
+            ),
+        )
+
+    def _acquire_pool_sync(self) -> Any:
+        """Acquire and cache the underlying native async driver pool synchronously."""
+        if self.connection_instance is not None:
+            return self.connection_instance
+        stale_fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if stale_fin is not None:
+            stale_fin.detach()
+        native, is_shared = self._acquire_shared_native_driver(
+            self.driver_config,
+            self._driver_cls,
+            share_pool=self.share_pool,
+            broker=self.broker,
+            is_async=True,
+        )
+        self._pool_is_shared = is_shared
+        if is_shared:
+            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
+        self.connection_instance = native
+        return native
+
+    def _provide_session_impl(
+        self,
+        *args: Any,
+        statement_config: StatementConfig | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Build the asynchronous session context manager forwarding `*args` and `**kwargs`."""
+        factory_cls = getattr(self, "_session_factory_class", None)
+        if factory_cls is not None:
+            handler = factory_cls(self)
+            return self._session_context_class(
+                *args,
+                acquire_connection=handler.acquire_connection,
+                release_connection=handler.release_connection,
+                statement_config=statement_config or self.statement_config,
+                driver_features=self.driver_features,
+                prepare_driver=self._prepare_driver,
+                **kwargs,
+            )
+        if statement_config is not None:
+            kwargs["statement_config"] = statement_config
+        return self._session_context_class(self, *args, **kwargs)
+
+    def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
+        """Build the asynchronous connection context manager forwarding `*args` and `**kwargs`."""
+        return self._connection_context_class(self, *args, **kwargs)
+
+    def _allow_replica_fallback(self, _error: Exception) -> bool:
+        """Return whether a failed reader checkout may fall back to this primary."""
+        return super()._allow_replica_fallback(_error)
+
     async def _create_pool(self) -> Any:
         """Acquire or instantiate the asynchronous native pool."""
         stale_fin = self._pool_finalizer
@@ -1150,14 +1157,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             res = close_fn()
             if isinstance(res, Awaitable):
                 await res
-
-    async def close(self) -> None:
-        """Close the primary async pool and every configured replica pool."""
-        await self.close_pool()
-
-    def derive_pool(self, **overrides: Any) -> Self:
-        """Clone this asynchronous adapter config with non-mutating field overrides."""
-        return cast("Self", self._derive_adapter_pool(self, overrides))
 
 
 class _FallbackCompanionIndex(NamedTuple):

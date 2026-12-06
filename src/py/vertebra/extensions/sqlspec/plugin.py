@@ -30,15 +30,15 @@ from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
-if TYPE_CHECKING:
-    from sqlspec.extensions.litestar import SQLSpecPlugin
-
 try:
     from sqlspec import SQLSpec
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
+
+if TYPE_CHECKING:
+    from sqlspec.extensions.litestar import SQLSpecPlugin
 
 __all__ = (
     "SQLSPEC_PLUGIN_PRIORITY",
@@ -69,7 +69,6 @@ class _ForwardedConfigTypeAttr:
         self._attr = attr
 
     def __get__(self, instance: Any, owner: type[Any] | None = None) -> type[Any]:
-        _ = owner
         if instance is None:
             return cast("type[Any]", Any)
         return cast("type[Any]", getattr(instance.config, self._attr, Any))
@@ -77,19 +76,6 @@ class _ForwardedConfigTypeAttr:
     def __set__(self, instance: Any, value: type[Any]) -> None:
         with contextlib.suppress(AttributeError):
             setattr(instance.config, self._attr, value)
-
-
-def _deep_merge_dicts(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
-    """Recursively deep-merge two mappings without mutating either input."""
-    merged: dict[str, Any] = {}
-    for key, value in base.items():
-        merged[key] = copy.deepcopy(value)
-    for key, value in override.items():
-        if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
-            merged[key] = _deep_merge_dicts(merged[key], value)
-        else:
-            merged[key] = copy.deepcopy(value)
-    return merged
 
 
 class _BaseProxyConfig:
@@ -103,6 +89,8 @@ class _BaseProxyConfig:
     provider: Any
     bind_key: str | None
     statement_config: Any
+    connection_type = _ForwardedConfigTypeAttr("connection_type")
+    driver_type = _ForwardedConfigTypeAttr("driver_type")
 
     if TYPE_CHECKING:
 
@@ -143,9 +131,6 @@ class _BaseProxyConfig:
                 getattr(self.config, "pool_key", "db_pool"),
             )
         )
-
-    connection_type = _ForwardedConfigTypeAttr("connection_type")
-    driver_type = _ForwardedConfigTypeAttr("driver_type")
 
     @property
     def pool_config(self) -> dict[str, Any]:
@@ -273,8 +258,22 @@ class _BaseProxyConfig:
         """Forward attribute lookups to the underlying configuration instance."""
         return getattr(self.config, name)
 
-    @staticmethod
+    @classmethod
+    def _deep_merge_dicts(cls, base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+        """Recursively deep-merge two mappings without mutating either input."""
+        merged: dict[str, Any] = {}
+        for key, value in base.items():
+            merged[key] = copy.deepcopy(value)
+        for key, value in override.items():
+            if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+                merged[key] = cls._deep_merge_dicts(merged[key], value)
+            else:
+                merged[key] = copy.deepcopy(value)
+        return merged
+
+    @classmethod
     def _build_merged_extension_config(
+        cls,
         config: Any,
         caller_extension_config: Mapping[str, Any] | None,
         resolved_bind_key: str | None,
@@ -283,7 +282,7 @@ class _BaseProxyConfig:
         base_raw = getattr(config, "extension_config", None)
         base_cfg: Mapping[str, Any] = base_raw if isinstance(base_raw, Mapping) else {}
         caller_cfg: Mapping[str, Any] = caller_extension_config if isinstance(caller_extension_config, Mapping) else {}
-        ext_cfg = _deep_merge_dicts(base_cfg, caller_cfg)
+        ext_cfg = cls._deep_merge_dicts(base_cfg, caller_cfg)
         litestar_raw = ext_cfg.get("litestar")
         litestar_cfg: dict[str, Any] = dict(litestar_raw) if isinstance(litestar_raw, Mapping) else {}
         for key, suffix in (("connection_key", "connection"), ("session_key", "session"), ("pool_key", "pool")):
@@ -579,7 +578,6 @@ def create_sqlspec_plugin(
     **kwargs: Any,
 ) -> SQLSpecPlugin:
     """Create a real sqlspec.extensions.litestar.SQLSpecPlugin instance with registered configs."""
-    _ = kwargs
     if store is not None:
         register_storage_alias(storage_alias, store, base_path=storage_base_path)
     sqlspec_instance = SQLSpec(

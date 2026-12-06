@@ -72,12 +72,6 @@ class _BaseSQLSpecProvider:
     }
     _op_handlers: ClassVar[Mapping[str, Callable[..., Any]]] = {}
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Build the request-operation dispatch dictionary once at subclass creation."""
-        super().__init_subclass__(**kwargs)
-        if all(hasattr(cls, method_name) for method_name in cls._REQUEST_OP_METHODS.values()):
-            cls._op_handlers = {op: getattr(cls, method_name) for op, method_name in cls._REQUEST_OP_METHODS.items()}
-
     def __init__(
         self,
         upstream: Any = None,
@@ -131,6 +125,12 @@ class _BaseSQLSpecProvider:
         """Return the set of currently active stream identifiers."""
         with self._lock:
             return frozenset(self._active_streams)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Build the request-operation dispatch dictionary once at subclass creation."""
+        super().__init_subclass__(**kwargs)
+        if all(hasattr(cls, method_name) for method_name in cls._REQUEST_OP_METHODS.values()):
+            cls._op_handlers = {op: getattr(cls, method_name) for op, method_name in cls._REQUEST_OP_METHODS.items()}
 
     def register_pool(self, pool_name: str, upstream: Any) -> None:
         """Register an upstream configuration, driver, or session factory under pool_name."""

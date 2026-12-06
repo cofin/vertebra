@@ -105,72 +105,6 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         self._created_unshared: bool = False
         self._tenant_lease: Any = None
 
-    def _unwrap_connection(self, raw_conn: Any) -> Any:
-        """Adapt or unwrap the acquired connection before running hooks."""
-        return raw_conn
-
-    def _on_first_acquire(self, conn: Any) -> None:
-        """Run one-time per-connection setup before `on_connection_create`."""
-        _ = conn
-
-    def _on_acquire(self, conn: Any) -> Any:
-        """Run per-acquisition and one-time connection initialization hooks."""
-        if not self._run_on_connection_create:
-            return conn
-        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
-        if initialized is None or conn not in initialized:
-            self._on_first_acquire(conn)
-            hook = self._config.driver_features.get("on_connection_create")
-            if callable(hook):
-                replacement = hook(conn)
-                if replacement is not None:
-                    conn = replacement
-            if initialized is not None:
-                initialized.add(conn)
-        return conn
-
-    def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
-        """Return whether release rollback/reset cleanup should execute."""
-        return exc_type is not None or reset_on_release
-
-    def _should_reset(self, reset_on_release: bool) -> bool:
-        """Return whether session reset should execute during release cleanup."""
-        return reset_on_release
-
-    def _rollback_conn(self, conn: Any) -> None:
-        """Roll back any open transaction on `conn`."""
-        in_tx = getattr(conn, "in_transaction", False)
-        if callable(in_tx):
-            in_tx = in_tx()
-        if not in_tx:
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-
-    def _reset_conn(self, conn: Any) -> None:
-        """Reset session state on `conn` prior to returning it to the pool."""
-        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-        if callable(reset_fn):
-            reset_fn()
-
-    def _cleanup_enter_failure(self, exc: BaseException) -> None:
-        """Release any partially acquired connection when `__enter__` fails."""
-        conn = self._connection
-        created_unshared = self._created_unshared
-        try:
-            self.__exit__(type(exc), exc, exc.__traceback__)
-        except BaseException as cleanup_exc:
-            if cleanup_exc is not exc:
-                exc.add_note(f"{self._engine_label} connection enter cleanup failed: {cleanup_exc!r}")
-        if created_unshared and conn is not None:
-            close_fn = getattr(conn, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
-            if self._config.connection_instance is conn:
-                self._config.connection_instance = None
-
     def __enter__(self) -> ConnectionT:
         """Acquire a native connection or tenant lease and run initialization hooks."""
         lease = self._config._create_tenant_lease()
@@ -281,6 +215,71 @@ class _AdapterSyncConnectionContext[ConnectionT]:
             raise primary_exc
         return suppressed
 
+    def _unwrap_connection(self, raw_conn: Any) -> Any:
+        """Adapt or unwrap the acquired connection before running hooks."""
+        return raw_conn
+
+    def _on_first_acquire(self, conn: Any) -> None:
+        """Run one-time per-connection setup before `on_connection_create`."""
+
+    def _on_acquire(self, conn: Any) -> Any:
+        """Run per-acquisition and one-time connection initialization hooks."""
+        if not self._run_on_connection_create:
+            return conn
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        if initialized is None or conn not in initialized:
+            self._on_first_acquire(conn)
+            hook = self._config.driver_features.get("on_connection_create")
+            if callable(hook):
+                replacement = hook(conn)
+                if replacement is not None:
+                    conn = replacement
+            if initialized is not None:
+                initialized.add(conn)
+        return conn
+
+    def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
+        """Return whether release rollback/reset cleanup should execute."""
+        return exc_type is not None or reset_on_release
+
+    def _should_reset(self, reset_on_release: bool) -> bool:
+        """Return whether session reset should execute during release cleanup."""
+        return reset_on_release
+
+    def _rollback_conn(self, conn: Any) -> None:
+        """Roll back any open transaction on `conn`."""
+        in_tx = getattr(conn, "in_transaction", False)
+        if callable(in_tx):
+            in_tx = in_tx()
+        if not in_tx:
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            rollback_fn()
+
+    def _reset_conn(self, conn: Any) -> None:
+        """Reset session state on `conn` prior to returning it to the pool."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    def _cleanup_enter_failure(self, exc: BaseException) -> None:
+        """Release any partially acquired connection when `__enter__` fails."""
+        conn = self._connection
+        created_unshared = self._created_unshared
+        try:
+            self.__exit__(type(exc), exc, exc.__traceback__)
+        except BaseException as cleanup_exc:
+            if cleanup_exc is not exc:
+                exc.add_note(f"{self._engine_label} connection enter cleanup failed: {cleanup_exc!r}")
+        if created_unshared and conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            if self._config.connection_instance is conn:
+                self._config.connection_instance = None
+
 
 class _AdapterSyncSessionContext[DriverT]:
     """Default synchronous session context manager creating a fresh driver per session entry."""
@@ -306,21 +305,6 @@ class _AdapterSyncSessionContext[DriverT]:
         self._conn_ctx: _AdapterSyncConnectionContext[Any] | None = None
         self._connection: Any = None
         self._driver: Any = None
-
-    def _driver_in_transaction(self, driver: Any) -> bool:
-        """Return whether `driver` currently holds an uncommitted transaction."""
-        in_tx_fn = getattr(driver, "_connection_in_transaction", None)
-        return bool(in_tx_fn()) if callable(in_tx_fn) else bool(getattr(driver, "in_transaction", False))
-
-    def _needs_tx_rollback(
-        self,
-        exc_type: type[BaseException] | None,
-        primary_exc: BaseException | None,
-        pooled_state: bool,
-        reset_on_release: bool,
-    ) -> bool:
-        """Return whether uncommitted driver transactions should roll back on session exit."""
-        return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
     def __enter__(self) -> DriverT:
         """Acquire a leased connection and instantiate a fresh prepared driver."""
@@ -432,6 +416,21 @@ class _AdapterSyncSessionContext[DriverT]:
             raise primary_exc
         return suppressed
 
+    def _driver_in_transaction(self, driver: Any) -> bool:
+        """Return whether `driver` currently holds an uncommitted transaction."""
+        in_tx_fn = getattr(driver, "_connection_in_transaction", None)
+        return bool(in_tx_fn()) if callable(in_tx_fn) else bool(getattr(driver, "in_transaction", False))
+
+    def _needs_tx_rollback(
+        self,
+        exc_type: type[BaseException] | None,
+        primary_exc: BaseException | None,
+        pooled_state: bool,
+        reset_on_release: bool,
+    ) -> bool:
+        """Return whether uncommitted driver transactions should roll back on session exit."""
+        return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
+
 
 class _AdapterAsyncConnectionContext[ConnectionT]:
     """Default asynchronous connection context manager for `AsyncAdapterConfig`."""
@@ -461,82 +460,6 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         self._connection: Any = None
         self._created_unshared: bool = False
         self._tenant_lease: Any = None
-
-    def _unwrap_connection(self, raw_conn: Any) -> Any:
-        """Adapt or unwrap the acquired connection before running hooks."""
-        return raw_conn
-
-    async def _on_first_acquire(self, conn: Any) -> None:
-        """Run one-time per-connection setup before `on_connection_create`."""
-        _ = conn
-
-    async def _on_acquire(self, conn: Any) -> Any:
-        """Run per-acquisition and one-time connection initialization hooks."""
-        if not self._run_on_connection_create:
-            return conn
-        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
-        if initialized is None or conn not in initialized:
-            await self._on_first_acquire(conn)
-            hook = self._config.driver_features.get("on_connection_create")
-            if callable(hook):
-                hook_res: Any = hook(conn)
-                if inspect.isawaitable(hook_res):
-                    hook_res = await hook_res
-                if hook_res is not None:
-                    conn = hook_res
-            if initialized is not None:
-                initialized.add(conn)
-        return conn
-
-    def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
-        """Return whether release rollback/reset cleanup should execute."""
-        return exc_type is not None or reset_on_release
-
-    def _should_reset(self, reset_on_release: bool) -> bool:
-        """Return whether session reset should execute during release cleanup."""
-        return reset_on_release
-
-    async def _rollback_conn(self, conn: Any) -> None:
-        """Roll back any open transaction on `conn` under cancellation shielding."""
-        in_tx = getattr(conn, "in_transaction", False)
-        if callable(in_tx):
-            in_tx = in_tx()
-        if not in_tx:
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with CancelScope(shield=True):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
-
-    async def _reset_conn(self, conn: Any) -> None:
-        """Reset session state on `conn` under cancellation shielding."""
-        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-        if callable(reset_fn):
-            with CancelScope(shield=True):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
-
-    async def _cleanup_aenter_failure(self, exc: BaseException) -> None:
-        """Release any partially acquired connection when `__aenter__` fails."""
-        conn = self._connection
-        created_unshared = self._created_unshared
-        try:
-            await self.__aexit__(type(exc), exc, exc.__traceback__)
-        except BaseException as cleanup_exc:
-            if cleanup_exc is not exc:
-                exc.add_note(f"{self._engine_label} async connection enter cleanup failed: {cleanup_exc!r}")
-        if created_unshared and conn is not None:
-            close_fn = getattr(conn, "close", None)
-            if callable(close_fn):
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
-            if self._config.connection_instance is conn:
-                self._config.connection_instance = None
 
     async def __aenter__(self) -> ConnectionT:
         """Asynchronously acquire a native connection or tenant lease and run initialization hooks."""
@@ -653,6 +576,81 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             raise primary_exc
         return suppressed
 
+    def _unwrap_connection(self, raw_conn: Any) -> Any:
+        """Adapt or unwrap the acquired connection before running hooks."""
+        return raw_conn
+
+    async def _on_first_acquire(self, conn: Any) -> None:
+        """Run one-time per-connection setup before `on_connection_create`."""
+
+    async def _on_acquire(self, conn: Any) -> Any:
+        """Run per-acquisition and one-time connection initialization hooks."""
+        if not self._run_on_connection_create:
+            return conn
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        if initialized is None or conn not in initialized:
+            await self._on_first_acquire(conn)
+            hook = self._config.driver_features.get("on_connection_create")
+            if callable(hook):
+                hook_res: Any = hook(conn)
+                if inspect.isawaitable(hook_res):
+                    hook_res = await hook_res
+                if hook_res is not None:
+                    conn = hook_res
+            if initialized is not None:
+                initialized.add(conn)
+        return conn
+
+    def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
+        """Return whether release rollback/reset cleanup should execute."""
+        return exc_type is not None or reset_on_release
+
+    def _should_reset(self, reset_on_release: bool) -> bool:
+        """Return whether session reset should execute during release cleanup."""
+        return reset_on_release
+
+    async def _rollback_conn(self, conn: Any) -> None:
+        """Roll back any open transaction on `conn` under cancellation shielding."""
+        in_tx = getattr(conn, "in_transaction", False)
+        if callable(in_tx):
+            in_tx = in_tx()
+        if not in_tx:
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with CancelScope(shield=True):
+                res = rollback_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+    async def _reset_conn(self, conn: Any) -> None:
+        """Reset session state on `conn` under cancellation shielding."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+    async def _cleanup_aenter_failure(self, exc: BaseException) -> None:
+        """Release any partially acquired connection when `__aenter__` fails."""
+        conn = self._connection
+        created_unshared = self._created_unshared
+        try:
+            await self.__aexit__(type(exc), exc, exc.__traceback__)
+        except BaseException as cleanup_exc:
+            if cleanup_exc is not exc:
+                exc.add_note(f"{self._engine_label} async connection enter cleanup failed: {cleanup_exc!r}")
+        if created_unshared and conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                with CancelScope(shield=True), contextlib.suppress(Exception):
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            if self._config.connection_instance is conn:
+                self._config.connection_instance = None
+
 
 class _AdapterAsyncSessionContext[DriverT]:
     """Default asynchronous session context manager creating a fresh driver per session entry."""
@@ -678,21 +676,6 @@ class _AdapterAsyncSessionContext[DriverT]:
         self._conn_ctx: _AdapterAsyncConnectionContext[Any] | None = None
         self._connection: Any = None
         self._driver: Any = None
-
-    def _driver_in_transaction(self, driver: Any) -> bool:
-        """Return whether `driver` currently holds an uncommitted transaction."""
-        in_tx_fn = getattr(driver, "_connection_in_transaction", None)
-        return bool(in_tx_fn()) if callable(in_tx_fn) else bool(getattr(driver, "in_transaction", False))
-
-    def _needs_tx_rollback(
-        self,
-        exc_type: type[BaseException] | None,
-        primary_exc: BaseException | None,
-        pooled_state: bool,
-        reset_on_release: bool,
-    ) -> bool:
-        """Return whether uncommitted driver transactions should roll back on session exit."""
-        return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
     async def __aenter__(self) -> DriverT:
         """Asynchronously acquire a leased connection and instantiate a fresh prepared driver."""
@@ -812,6 +795,21 @@ class _AdapterAsyncSessionContext[DriverT]:
         if primary_exc is not None and primary_exc is not exc_val:
             raise primary_exc
         return suppressed
+
+    def _driver_in_transaction(self, driver: Any) -> bool:
+        """Return whether `driver` currently holds an uncommitted transaction."""
+        in_tx_fn = getattr(driver, "_connection_in_transaction", None)
+        return bool(in_tx_fn()) if callable(in_tx_fn) else bool(getattr(driver, "in_transaction", False))
+
+    def _needs_tx_rollback(
+        self,
+        exc_type: type[BaseException] | None,
+        primary_exc: BaseException | None,
+        pooled_state: bool,
+        reset_on_release: bool,
+    ) -> bool:
+        """Return whether uncommitted driver transactions should roll back on session exit."""
+        return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
 
 class _NativeSyncCursorContext(AbstractContextManager[Any]):

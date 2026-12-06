@@ -81,8 +81,9 @@ class ArrowFlightSerializer:
 class ObjectStoreBackend(ObjectStoreBase):
     """SQLSpec ObjectStoreBase implementation backed by Vertebra's native ObjectStore."""
 
-    backend_type: ClassVar[str] = "vertebra"
     __slots__ = ("_async_store", "_base_path", "_closed", "_owns_store", "_sync_store", "protocol", "store_uri")
+
+    backend_type: ClassVar[str] = "vertebra"
 
     def __init__(
         self,
@@ -164,6 +165,26 @@ class ObjectStoreBackend(ObjectStoreBase):
         """Return True after `close()` or `aclose()` has been called."""
         return self._closed
 
+    @property
+    def sync_store(self) -> SyncObjectStore:
+        """Return the underlying SyncObjectStore instance."""
+        return self._sync_store
+
+    @property
+    def async_store(self) -> AsyncObjectStore:
+        """Return the underlying AsyncObjectStore instance."""
+        return self._async_store
+
+    @property
+    def base_path(self) -> str:
+        """Return the configured base path prefix."""
+        return self._base_path
+
+    @property
+    def supports_signing(self) -> bool:
+        """Return True when presigned URL generation is configured on the underlying store."""
+        return self._sync_store.supports_signing
+
     def close(self) -> None:
         """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
         if self._closed:
@@ -188,7 +209,6 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Close owned stores when exiting the synchronous context manager."""
-        _ = (exc_type, exc_val, exc_tb)
         self.close()
 
     async def __aenter__(self) -> Self:
@@ -197,28 +217,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Close owned stores when exiting the asynchronous context manager."""
-        _ = (exc_type, exc_val, exc_tb)
         await self.aclose()
-
-    @property
-    def sync_store(self) -> SyncObjectStore:
-        """Return the underlying SyncObjectStore instance."""
-        return self._sync_store
-
-    @property
-    def async_store(self) -> AsyncObjectStore:
-        """Return the underlying AsyncObjectStore instance."""
-        return self._async_store
-
-    @property
-    def base_path(self) -> str:
-        """Return the configured base path prefix."""
-        return self._base_path
-
-    @property
-    def supports_signing(self) -> bool:
-        """Return True when presigned URL generation is configured on the underlying store."""
-        return self._sync_store.supports_signing
 
     def resolve_uri(self, path: str | Path) -> str:
         """Resolve a backend-relative path to its unsigned canonical address."""
@@ -240,7 +239,6 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def supports_direct_arrow_write(self, file_format: StorageFormat, *, overwrite: bool = True) -> bool:
         """Return True when the backend supports direct streaming writes for `file_format`."""
-        _ = overwrite
         lowered = str(file_format).strip().lower()
         return lowered in {"parquet", "arrow", "ipc", "arrow-ipc", "feather", "csv"}
 
@@ -264,12 +262,10 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def exists_sync(self, path: str | Path, **kwargs: Any) -> bool:
         """Return True if the object exists synchronously."""
-        _ = kwargs
         return self._sync_store.exists(self._qualify(path))
 
     def delete_sync(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
         """Delete an object or key prefix synchronously."""
-        _ = kwargs
         qualified = self._qualify(path).rstrip("/")
         if recursive:
             items = self._sync_store.list(qualified)
@@ -288,17 +284,14 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def copy_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy an object within the store synchronously."""
-        _ = kwargs
         self._sync_store.copy(self._qualify(source), self._qualify(destination))
 
     def move_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Move an object within the store synchronously."""
-        _ = kwargs
         self._sync_store.rename(self._qualify(source), self._qualify(destination))
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix synchronously."""
-        _ = kwargs
         qualified_prefix = self._qualify(prefix) if prefix else self._base_path
         items = self._sync_store.list(qualified_prefix)
         rel_paths = [self._unqualify(item.path) for item in items]
@@ -310,7 +303,6 @@ class ObjectStoreBackend(ObjectStoreBase):
         The pattern is qualified with `base_path` and matched against full keys by `SyncObjectStore.glob`;
         returned keys are relative to `base_path`. An empty pattern matches nothing.
         """
-        _ = kwargs
         if not pattern.strip():
             return []
         return [self._unqualify(meta.path) for meta in self._sync_store.glob(self._qualify(pattern))]
@@ -329,7 +321,6 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def get_metadata_sync(self, path: str | Path, **kwargs: Any) -> dict[str, object]:
         """Return metadata dictionary for a stored object synchronously."""
-        _ = kwargs
         meta: ObjectMeta = self._sync_store.head(self._qualify(path))
         return {
             "path": self._unqualify(meta.path),
@@ -384,7 +375,6 @@ class ObjectStoreBackend(ObjectStoreBase):
         **kwargs: Any,
     ) -> Iterator[bytes]:
         """Stream fixed-size byte chunks from a stored object synchronously."""
-        _ = kwargs
         step = chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
         for chunk in self.get_stream_sync(path, chunk_size=step):
             yield bytes(chunk)
@@ -444,8 +434,10 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     @overload
     def sign_sync(self, paths: str, expires_in: int = 3600, for_upload: bool = False) -> str: ...
+
     @overload
     def sign_sync(self, paths: list[str], expires_in: int = 3600, for_upload: bool = False) -> list[str]: ...
+
     def sign_sync(
         self,
         paths: str | list[str],
@@ -488,18 +480,15 @@ class ObjectStoreBackend(ObjectStoreBase):
         **kwargs: Any,
     ) -> AsyncIterator[bytes]:
         """Return an asynchronous byte chunk iterator over a stored object."""
-        _ = kwargs
         step = chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
         return self._iter_bytes_async(self._qualify(path), step)
 
     async def exists_async(self, path: str | Path, **kwargs: Any) -> bool:
         """Return True if the object exists asynchronously."""
-        _ = kwargs
         return await self._async_store.exists(self._qualify(path))
 
     async def delete_async(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
         """Delete an object or key prefix asynchronously."""
-        _ = kwargs
         qualified = self._qualify(path).rstrip("/")
         if recursive:
             items = await self._async_store.list(qualified)
@@ -518,7 +507,6 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix asynchronously."""
-        _ = kwargs
         qualified_prefix = self._qualify(prefix) if prefix else self._base_path
         items = await self._async_store.list(qualified_prefix)
         rel_paths = [self._unqualify(item.path) for item in items]
@@ -526,17 +514,14 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     async def copy_async(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy an object within the store asynchronously."""
-        _ = kwargs
         await self._async_store.copy(self._qualify(source), self._qualify(destination))
 
     async def move_async(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Move an object within the store asynchronously."""
-        _ = kwargs
         await self._async_store.rename(self._qualify(source), self._qualify(destination))
 
     async def get_metadata_async(self, path: str | Path, **kwargs: Any) -> dict[str, object]:
         """Return metadata dictionary for a stored object asynchronously."""
-        _ = kwargs
         meta: ObjectMeta = await self._async_store.head(self._qualify(path))
         return {
             "path": self._unqualify(meta.path),
@@ -588,7 +573,6 @@ class ObjectStoreBackend(ObjectStoreBase):
         The pattern is qualified with `base_path` and matched against full keys by `AsyncObjectStore.glob`;
         returned keys are relative to `base_path`. An empty pattern matches nothing.
         """
-        _ = kwargs
         if not pattern.strip():
             return []
         return [self._unqualify(meta.path) for meta in await self._async_store.glob(self._qualify(pattern))]
@@ -625,8 +609,10 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     @overload
     async def sign_async(self, paths: str, expires_in: int = 3600, for_upload: bool = False) -> str: ...
+
     @overload
     async def sign_async(self, paths: list[str], expires_in: int = 3600, for_upload: bool = False) -> list[str]: ...
+
     async def sign_async(
         self,
         paths: str | list[str],
@@ -896,10 +882,6 @@ class ObjectStoreBackend(ObjectStoreBase):
         return lowered
 
 
-_NATIVE_ONLY_SCHEMES: frozenset[str] = frozenset({"memory", "oci", "r2"})
-_OBJECT_STORE_REGISTRY: ObjectStoreRegistry | None = None
-
-
 class ObjectStoreRegistry(StorageRegistry):
     """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `ObjectStoreBackend`."""
 
@@ -1036,3 +1018,7 @@ def register_storage_alias(
     get_object_store_registry().register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
     with contextlib.suppress(SQLSpecMissingDependencyError):
         reg_mod.storage_registry.register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
+
+
+_NATIVE_ONLY_SCHEMES: frozenset[str] = frozenset({"memory", "oci", "r2"})
+_OBJECT_STORE_REGISTRY: ObjectStoreRegistry | None = None
