@@ -7,8 +7,6 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, Protocol
 
-import msgspec
-
 from vertebra._vertebra import hydrate_rows_vectorcall
 from vertebra.db.driver import AsyncDatabaseDriver, DataError
 from vertebra.typing import ToolPolicyError
@@ -75,17 +73,9 @@ def hydrate_query_rows(
     if schema_type is None or schema_type is dict:
         return [dict(zip(col_tuple, row, strict=False)) for row in rows]
     if can_vectorcall_hydrate_schema(schema_type):
-        try:
-            return hydrate_rows_vectorcall(schema_type, list(rows), col_tuple)
-        except Exception:
-            pass
+        return hydrate_rows_vectorcall(schema_type, list(rows), col_tuple)
     dicts = [dict(zip(col_tuple, row, strict=False)) for row in rows]
-    try:
-        return list(to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
-    except Exception:
-        if issubclass(schema_type, msgspec.Struct):
-            return [msgspec.convert(d, type=schema_type) for d in dicts]
-        return [schema_type(**d) for d in dicts]
+    return list(to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
 
 
 async def select_rows(

@@ -496,17 +496,11 @@ def _require_channel_list(channels: Sequence[str], name: str = "channels") -> No
 def _hydrate_payload(raw_payload: bytes, change_feed: ChangeFeed | None = None) -> bytes:
     """Decode UTF-8 notification text and hydrate ChangeFeed or b64-prefixed binary payloads."""
     if change_feed is not None:
-        try:
-            text = raw_payload.decode("utf-8")
-            evt = change_feed.hydrate_notification(text)
-            if isinstance(evt.payload, dict) and "data_b64" in evt.payload:
-                return base64.b64decode(evt.payload["data_b64"])
-        except Exception:
-            pass
-    try:
         text = raw_payload.decode("utf-8")
-        if text.startswith("b64:"):
-            return base64.b64decode(text[4:])
-    except Exception:
-        pass
+        evt = change_feed.hydrate_notification(text)
+        if "data_b64" in evt.payload:
+            return base64.b64decode(evt.payload["data_b64"])
+        return bytes(raw_payload)
+    if raw_payload.startswith(b"b64:"):
+        return base64.b64decode(raw_payload[4:].decode("utf-8"))
     return bytes(raw_payload)

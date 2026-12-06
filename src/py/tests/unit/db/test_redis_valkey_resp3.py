@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import collections
 import contextlib
 import socket
@@ -12,6 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
+import msgspec
 import pytest
 
 import vertebra._redis as native_redis
@@ -46,6 +48,7 @@ from vertebra.db.adapters.valkey import (
 )
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncNotificationSource
+from vertebra.db.driver._resp_notify import _hydrate_payload
 from vertebra.server._channels import ChannelBus
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
@@ -778,9 +781,21 @@ def test_sync_redis_notification_source_loopback(resp3_server: Resp3FakeServer) 
     while getattr(source, "_listener", None) is None and time.monotonic() < deadline:
         threading.Event().wait(0.005)
     threading.Event().wait(0.02)
-    source.publish("orders", b"order-created-1")
-    source.publish("alerts:cpu", b"high-cpu")
-    source.spublish("shard:1", b"shard-msg")
+    wire_order, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "orders", "data_b64": base64.b64encode(b"order-created-1").decode("ascii")},
+    )
+    wire_alert, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "alerts:cpu", "data_b64": base64.b64encode(b"high-cpu").decode("ascii")},
+    )
+    wire_shard, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "shard:1", "data_b64": base64.b64encode(b"shard-msg").decode("ascii")},
+    )
+    source.publish("orders", wire_order)
+    source.publish("alerts:cpu", wire_alert)
+    source.spublish("shard:1", wire_shard)
 
     t.join(timeout=3.0)
     assert not t.is_alive()
@@ -955,9 +970,22 @@ async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None
         def listener(self) -> _FakeAsyncValkeyListener:
             return self._listener
 
-    sync_listener = _FakeSyncValkeyListener(
+    sync_b64_listener = _FakeSyncValkeyListener(
         [
             {"type": "message", "channel": "orders", "data": b"b64:aGk=", "pattern": None},
+            {"type": "message", "channel": "orders", "data": b"hello", "pattern": None},
+        ]
+    )
+    sync_b64_client: Any = _FakeSyncValkeyClient(sync_b64_listener)
+    sync_b64_source = SyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(channels=("orders",), timeout_ms=25),
+        client=sync_b64_client,
+    )
+    assert [evt.payload for evt in sync_b64_source.listen()] == [b"hi", b"hello"]
+    sync_b64_source.close()
+
+    sync_listener = _FakeSyncValkeyListener(
+        [
             {"type": "smessage", "channel": "shard:1", "data": wire_event.encode("utf-8"), "pattern": None},
         ]
     )
@@ -985,13 +1013,28 @@ async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None
     assert sync_client.commands == [("SPUBLISH", "shard:1", b"sh")]
 
     sync_events = list(sync_source.listen())
-    assert [evt.payload for evt in sync_events] == [b"hi", b"feed-bytes"]
-    assert sync_events[1].metadata == {"kind": "smessage", "pattern": None, "shard": True}
+    assert [evt.payload for evt in sync_events] == [b"feed-bytes"]
+    assert sync_events[0].metadata == {"kind": "smessage", "pattern": None, "shard": True}
     sync_source.close()
+
+    async_b64_listener = _FakeAsyncValkeyListener(
+        [
+            {"type": "pmessage", "channel": "alerts:db", "data": b"b64:aGk=", "pattern": "alerts:*"},
+        ]
+    )
+    async_b64_client: Any = _FakeAsyncValkeyClient(async_b64_listener)
+    async_b64_source = AsyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(patterns=("alerts:*",), timeout_ms=25),
+        client=async_b64_client,
+    )
+    async_b64_events = [evt async for evt in async_b64_source.listen()]
+    assert [evt.payload for evt in async_b64_events] == [b"hi"]
+    assert async_b64_events[0].metadata == {"kind": "pmessage", "pattern": "alerts:*", "shard": False}
+    assert ("psubscribe", ["alerts:*"]) in async_b64_listener.ops
+    await async_b64_source.aclose()
 
     async_listener = _FakeAsyncValkeyListener(
         [
-            {"type": "pmessage", "channel": "alerts:db", "data": b"b64:aGk=", "pattern": "alerts:*"},
             {"type": "message", "channel": "orders", "data": wire_event.encode("utf-8"), "pattern": None},
         ]
     )
@@ -1016,11 +1059,37 @@ async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None
     assert async_client.commands == [("SPUBLISH", "shard:1", b"sh")]
 
     async_events = [evt async for evt in async_source.listen()]
-    assert [evt.payload for evt in async_events] == [b"hi", b"feed-bytes"]
-    assert async_events[0].metadata == {"kind": "pmessage", "pattern": "alerts:*", "shard": False}
+    assert [evt.payload for evt in async_events] == [b"feed-bytes"]
     assert ("subscribe", ["orders"]) in async_listener.ops
     assert ("psubscribe", ["alerts:*"]) in async_listener.ops
     await async_source.aclose()
+
+
+def test_resp_notify_hydrate_payload_plain_and_malformed_change_feed() -> None:
+    """RESP notification hydration returns raw bytes without b64: prefix and raises on malformed payloads."""
+    feed = ChangeFeed()
+    assert _hydrate_payload(b"hello") == b"hello"
+    assert _hydrate_payload(b"\xff\xfe\x00") == b"\xff\xfe\x00"
+    assert _hydrate_payload(b"b64:aGVsbG8=") == b"hello"
+
+    with pytest.raises(binascii.Error):
+        _hydrate_payload(b"b64:a")
+
+    with pytest.raises(msgspec.DecodeError):
+        _hydrate_payload(b"{not-valid-json", change_feed=feed)
+
+    with pytest.raises(msgspec.DecodeError):
+        _hydrate_payload(b"hello", change_feed=feed)
+
+    wire_bad_b64, _ = feed.publish_event("PUBLISH", {"channel": "orders", "data_b64": "a"})
+    with pytest.raises(binascii.Error):
+        _hydrate_payload(wire_bad_b64.encode("utf-8"), change_feed=feed)
+
+    wire_ok, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "orders", "data_b64": base64.b64encode(b"payload-ok").decode("ascii")},
+    )
+    assert _hydrate_payload(wire_ok.encode("utf-8"), change_feed=feed) == b"payload-ok"
 
 
 def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> None:

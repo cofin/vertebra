@@ -73,6 +73,7 @@ from vertebra.typing import (
     reset_dependency_cache,
 )
 from vertebra.utils.module_loader import import_optional
+from vertebra.utils.schema import can_vectorcall_hydrate_schema
 
 
 class _BigQueryDataFrame:
@@ -2943,3 +2944,33 @@ async def test_bigquery_execute_cursor_closes_cursor_on_base_exception() -> None
     with pytest.raises(asyncio.CancelledError, match="async-cancelled"):
         await async_drv.execute("SELECT 1")
     assert async_cursor.closed is True
+
+
+def test_hydrate_query_rows_raises_on_invalid_schema_or_row() -> None:
+    """Row hydration propagates vectorcall and to_schema errors instead of retrying or swallowing."""
+
+    class _RejectingRow:
+        def __init__(self, *, id: int, name: str) -> None:
+            _ = (id, name)
+            msg = "rejected row payload"
+            raise ValueError(msg)
+
+    class _CamelRow(msgspec.Struct, rename="camel"):
+        row_id: int
+        label: str
+
+    assert can_vectorcall_hydrate_schema(_RejectingRow) is True
+    assert can_vectorcall_hydrate_schema(MetricRow) is True
+    assert can_vectorcall_hydrate_schema(_CamelRow) is False
+
+    with pytest.raises(ValueError, match="rejected row payload"):
+        BigQueryCore.hydrate_query_rows(("id", "name"), [(1, "alpha")], schema_type=_RejectingRow)
+
+    with pytest.raises(TypeError):
+        BigQueryCore.hydrate_query_rows(("id", "name"), [(1, "alpha")], schema_type=MetricRow)
+
+    with pytest.raises(msgspec.ValidationError):
+        BigQueryCore.hydrate_query_rows(("rowId", "label"), [("not-an-int", "alpha")], schema_type=_CamelRow)
+
+    hydrated_camel = BigQueryCore.hydrate_query_rows(("rowId", "label"), [(7, "ok")], schema_type=_CamelRow)
+    assert hydrated_camel == [_CamelRow(row_id=7, label="ok")]
