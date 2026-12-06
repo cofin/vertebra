@@ -7,7 +7,6 @@ Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.
 """
 
 import hashlib
-import inspect
 import logging
 import math
 import threading
@@ -21,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import anyio
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
@@ -692,41 +692,19 @@ class WorkflowEngine:
                         live_state.active_nodes = sorted(active_nodes)
                     await _sync_and_broadcast()
 
-                    outcome: Any = None
                     try:
-                        if self.telemetry is not None:
-                            with self.telemetry.span_workflow_step(
-                                workflow.name,
-                                ctx.run_id,
-                                target_step.name,
-                            ):
-                                if target_step.timeout_seconds is not None:
-                                    with anyio.fail_after(target_step.timeout_seconds):
-                                        res = target_step.fn(ctx)
-                                        if inspect.isawaitable(res):
-                                            outcome = await res
-                                        else:
-                                            outcome = res
-                                else:
-                                    res = target_step.fn(ctx)
-                                    if inspect.isawaitable(res):
-                                        outcome = await res
-                                    else:
-                                        outcome = res
-                        else:
-                            if target_step.timeout_seconds is not None:
-                                with anyio.fail_after(target_step.timeout_seconds):
-                                    res = target_step.fn(ctx)
-                                    if inspect.isawaitable(res):
-                                        outcome = await res
-                                    else:
-                                        outcome = res
-                            else:
-                                res = target_step.fn(ctx)
-                                if inspect.isawaitable(res):
-                                    outcome = await res
-                                else:
-                                    outcome = res
+                        span = (
+                            self.telemetry.span_workflow_step(workflow.name, ctx.run_id, target_step.name)
+                            if self.telemetry is not None
+                            else nullcontext()
+                        )
+                        timeout_cm = (
+                            anyio.fail_after(target_step.timeout_seconds)
+                            if target_step.timeout_seconds is not None
+                            else nullcontext()
+                        )
+                        with span, timeout_cm:
+                            outcome = await maybe_await(target_step.fn(ctx))
 
                         ctx.node_outputs[target_step.name] = outcome
                         ctx.completed_nodes.add(target_step.name)
