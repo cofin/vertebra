@@ -39,6 +39,7 @@ from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.db.rls import TenantPredicate
+from vertebra.typing import ImproperConfigurationError as VertebraImproperConfigurationError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional, import_optional_attr
 from vertebra.utils.serializers import ZeroCopyCodecRegistry
@@ -2482,7 +2483,243 @@ class _AdapterLifecycleMixin:
             "is_replica",
         }
     )
+    _DERIVE_META_KEYS: ClassVar[frozenset[str]] = _ADAPTER_META_KEYS | frozenset({"reset_session_on_release"})
     _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = ("url", "dsn", "conninfo", "connection_string")
+    _RETRY_FEATURE_KEYS: ClassVar[tuple[str, ...]] = (
+        "connector_retry_count",
+        "connector_retry_delay",
+        "connector_retry_max_delay",
+    )
+
+    if TYPE_CHECKING:
+        connection_type: ClassVar[type[Any]]
+        _config_cls: ClassVar[type[Any]]
+        driver_type: ClassVar[type[Any]]
+        _connection_context_class: ClassVar[type[Any]]
+        _session_context_class: ClassVar[type[Any]]
+        connection_config: dict[str, Any]
+        driver_features: dict[str, Any]
+
+    def _on_pool_close(self) -> None:
+        """Clear adapter-specific per-pool tracking state before releasing or closing the pool."""
+        initialized = getattr(self, "_initialized_conns", None)
+        if initialized is not None:
+            initialized.clear()
+
+    def _update_signature_namespace(
+        self,
+        namespace: dict[str, Any],
+        engine_types: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Register shared engine types and mode-specific driver/context classes into `namespace`."""
+        namespace.update(engine_types)
+        for cls_attr in (
+            self._config_cls,
+            self.connection_type,
+            self.driver_type,
+            self._connection_context_class,
+            self._session_context_class,
+        ):
+            namespace[cls_attr.__name__] = cls_attr
+        return namespace
+
+    @staticmethod
+    def _resolve_adapter_broker(config: Any, *, broker: Any, share_pool: bool) -> Any:
+        """Resolve the effective pool broker from explicit argument, config, or default registry."""
+        config_broker = getattr(config, "broker", None) if config is not None else None
+        if broker is not None:
+            return broker
+        if config_broker is not None:
+            return config_broker
+        if share_pool:
+            return DatabaseRegistry.default_broker()
+        return None
+
+    @staticmethod
+    def _resolve_share_pool(share_pool: bool | None, raw_conn: Mapping[str, Any]) -> bool:
+        """Normalize `share_pool` from explicit argument, connection mapping, or default `True`."""
+        if share_pool is not None:
+            return bool(share_pool)
+        if "share_pool" in raw_conn:
+            return bool(raw_conn["share_pool"])
+        return True
+
+    @classmethod
+    def _resolve_engine_config[ConfigT](
+        cls,
+        config: ConfigT | None,
+        *,
+        build_fn: Callable[..., ConfigT],
+        share_pool: bool,
+        broker: Any,
+        connection_config: Mapping[str, Any] | None,
+        driver_features: Mapping[str, Any] | None,
+        kwargs: Mapping[str, Any],
+    ) -> tuple[ConfigT, Any]:
+        """Resolve an explicit engine config or build one via `build_fn` with resolved broker."""
+        resolved_broker = cls._resolve_adapter_broker(config, broker=broker, share_pool=share_pool)
+        if config is not None:
+            return config, resolved_broker
+        built = build_fn(
+            connection_config=connection_config,
+            driver_features=driver_features,
+            broker=resolved_broker,
+            overrides=kwargs,
+        )
+        return built, resolved_broker
+
+    @classmethod
+    def _resolve_retry_engine_config[ConfigT](
+        cls,
+        config: ConfigT | None,
+        *,
+        config_cls: type[ConfigT],
+        default_dsn: str,
+        build_fn: Callable[..., ConfigT],
+        share_pool: bool,
+        broker: Any,
+        connection_config: Mapping[str, Any] | None,
+        driver_features: Mapping[str, Any] | None,
+        kwargs: Mapping[str, Any],
+        retry_features_override_connection: bool = False,
+    ) -> tuple[ConfigT, Any]:
+        """Resolve an engine config, rebuilding when connection overrides or connector retry features apply."""
+        resolved_broker = cls._resolve_adapter_broker(config, broker=broker, share_pool=share_pool)
+        if config is not None:
+            has_retry_features = isinstance(driver_features, Mapping) and any(
+                key in driver_features for key in cls._RETRY_FEATURE_KEYS
+            )
+            if not connection_config and not kwargs and not has_retry_features:
+                return config, resolved_broker
+            struct_fields: tuple[str, ...] = getattr(config_cls, "__struct_fields__", ())
+            seed_conn: dict[str, Any] = {f: getattr(config, f) for f in struct_fields if f != "dsn"}
+            config_dsn = getattr(config, "dsn", None)
+            if config_dsn != default_dsn:
+                seed_conn["url"] = config_dsn
+            if retry_features_override_connection:
+                if isinstance(connection_config, Mapping):
+                    seed_conn.update(connection_config)
+                if isinstance(driver_features, Mapping):
+                    for retry_key in cls._RETRY_FEATURE_KEYS:
+                        if retry_key in driver_features:
+                            seed_conn[retry_key] = driver_features[retry_key]
+            else:
+                if has_retry_features and isinstance(driver_features, Mapping):
+                    for retry_key in cls._RETRY_FEATURE_KEYS:
+                        if retry_key in driver_features:
+                            seed_conn[retry_key] = driver_features[retry_key]
+                if isinstance(connection_config, Mapping):
+                    seed_conn.update(connection_config)
+            rebuilt = build_fn(
+                connection_config=seed_conn,
+                driver_features=driver_features,
+                broker=resolved_broker,
+                overrides=kwargs,
+            )
+            return rebuilt, resolved_broker
+        built = build_fn(
+            connection_config=connection_config,
+            driver_features=driver_features,
+            broker=resolved_broker,
+            overrides=kwargs,
+        )
+        return built, resolved_broker
+
+    @classmethod
+    def _build_mapping_replica_overrides(cls, spec_input: Mapping[str, Any]) -> dict[str, Any]:
+        """Split a flat replica override mapping into metadata keys and `connection_config_overrides`."""
+        data = dict(spec_input)
+        if "connection_config_overrides" in data or "driver_features_overrides" in data:
+            return data
+        meta: dict[str, Any] = {}
+        conn_overrides: dict[str, Any] = {}
+        for key, value in data.items():
+            if key in cls._DERIVE_META_KEYS:
+                meta[key] = value
+            else:
+                conn_overrides[key] = value
+        if conn_overrides:
+            meta["connection_config_overrides"] = conn_overrides
+        return meta
+
+    def _build_endpoint_replica_overrides(
+        self,
+        spec_input: str | bool | Mapping[str, Any],
+        parse_endpoint: Callable[[str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build replica `derive_pool` overrides from explicit string endpoints or override mappings."""
+        if isinstance(spec_input, bool):
+            msg = f"{type(self).__name__} requires explicit replica endpoints or overrides"
+            raise VertebraImproperConfigurationError(msg)
+        if isinstance(spec_input, str):
+            return parse_endpoint(spec_input)
+        return self._build_mapping_replica_overrides(spec_input)
+
+    @staticmethod
+    def _merge_derived_features(adapter: Any, overrides: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge base `driver_features`, user connection hook, feature overrides, and reset flag."""
+        merged_features = dict(overrides.get("driver_features", adapter.driver_features))
+        merged_features.pop("_statement_cache_holder", None)
+        user_hook = getattr(adapter, "_user_connection_hook", None)
+        if user_hook is not None and "on_connection_create" not in merged_features:
+            merged_features["on_connection_create"] = user_hook
+        feature_overrides = overrides.get("driver_features_overrides")
+        if isinstance(feature_overrides, Mapping):
+            merged_features.update(feature_overrides)
+        if "reset_session_on_release" in overrides and overrides["reset_session_on_release"] is not None:
+            merged_features["reset_session_on_release"] = bool(overrides["reset_session_on_release"])
+        return merged_features
+
+    @classmethod
+    def _reconcile_derived_retry_keys(
+        cls,
+        adapter: Any,
+        merged_conn: dict[str, Any],
+        *,
+        explicit_conn: Mapping[str, Any],
+        merged_features: Mapping[str, Any],
+        feature_overrides: Any,
+    ) -> None:
+        """Preserve connector retry overrides and inherit parent retry settings when unspecified."""
+        if isinstance(feature_overrides, Mapping):
+            for retry_key in cls._RETRY_FEATURE_KEYS:
+                if retry_key in feature_overrides and retry_key not in explicit_conn:
+                    merged_conn.pop(retry_key, None)
+        for retry_key in cls._RETRY_FEATURE_KEYS:
+            if retry_key not in explicit_conn and retry_key not in merged_features and retry_key not in merged_conn:
+                merged_conn[retry_key] = getattr(adapter.driver_config, retry_key)
+
+    @staticmethod
+    def _clone_derived_adapter(
+        adapter: Any,
+        overrides: Mapping[str, Any],
+        *,
+        connection_config: dict[str, Any],
+        driver_features: dict[str, Any],
+        is_replica: bool | None = None,
+    ) -> Any:
+        """Instantiate a derived copy of `adapter` preserving metadata fields unless overridden."""
+        return type(adapter)(
+            None,
+            bind_key=str(overrides.get("bind_key", adapter.bind_key)),
+            broker=overrides.get("broker", adapter.broker),
+            share_pool=bool(overrides.get("share_pool", adapter.share_pool)),
+            arrow_threshold_rows=int(overrides.get("arrow_threshold_rows", adapter.arrow_threshold_rows)),
+            statement_config=overrides.get("statement_config", adapter.statement_config),
+            connection_config=connection_config,
+            migration_config=(
+                dict(overrides["migration_config"])
+                if isinstance(overrides.get("migration_config"), Mapping)
+                else dict(adapter.migration_config)
+                if isinstance(adapter.migration_config, Mapping)
+                else adapter.migration_config
+            ),
+            driver_features=driver_features,
+            extension_config=dict(overrides.get("extension_config", adapter.extension_config)),
+            observability_config=overrides.get("observability_config", adapter.observability_config),
+            replicas=None,
+            is_replica=bool(overrides.get("is_replica", False)) if is_replica is None else is_replica,
+        )
 
     @classmethod
     def _retain_shared_native_driver(cls, native_driver: Any) -> int:
@@ -2831,15 +3068,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
     ) -> None:
         """Initialize synchronous adapter configuration without mutating caller-supplied configs."""
         self.share_pool: bool = bool(share_pool)
-        config_broker = getattr(config, "broker", None) if config is not None else None
-        if broker is not None:
-            self.broker = broker
-        elif config_broker is not None:
-            self.broker = config_broker
-        elif self.share_pool:
-            self.broker = DatabaseRegistry.default_broker()
-        else:
-            self.broker = None
+        self.broker = self._resolve_adapter_broker(config, broker=broker, share_pool=self.share_pool)
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
         self._pool_finalizer: weakref.finalize[Any, Any] | None = None
@@ -2941,9 +3170,9 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             self._provide_session_impl(*args, statement_config=statement_config, **kwargs),
         )
 
-    def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractContextManager[Any]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractContextManager[ConnectionT]:
         """Yield a synchronous connection context, forwarding arguments to `_connection_context_class`."""
-        return cast("AbstractContextManager[Any]", self._provide_connection_impl(*args, **kwargs))
+        return cast("AbstractContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
 
     def _allow_replica_fallback(self, _error: Exception) -> bool:
         """Return whether a failed reader checkout may fall back to this primary."""
@@ -3016,6 +3245,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 
     def _close_pool(self) -> None:
         """Release the synchronous pool reference and close owned or unreferenced native drivers."""
+        self._on_pool_close()
         fin = self._pool_finalizer
         self._pool_finalizer = None
         if fin is not None:
@@ -3089,15 +3319,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     ) -> None:
         """Initialize asynchronous adapter configuration without mutating caller-supplied configs."""
         self.share_pool: bool = bool(share_pool)
-        config_broker = getattr(config, "broker", None) if config is not None else None
-        if broker is not None:
-            self.broker = broker
-        elif config_broker is not None:
-            self.broker = config_broker
-        elif self.share_pool:
-            self.broker = DatabaseRegistry.default_broker()
-        else:
-            self.broker = None
+        self.broker = self._resolve_adapter_broker(config, broker=broker, share_pool=self.share_pool)
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
         self._pool_finalizer: weakref.finalize[Any, Any] | None = None
@@ -3220,9 +3442,9 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             self._provide_session_impl(*args, statement_config=statement_config, **kwargs),
         )
 
-    def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractAsyncContextManager[Any]:
+    def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractAsyncContextManager[ConnectionT]:
         """Yield an asynchronous connection context, forwarding arguments to `_connection_context_class`."""
-        return cast("AbstractAsyncContextManager[Any]", self._provide_connection_impl(*args, **kwargs))
+        return cast("AbstractAsyncContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
 
     def _allow_replica_fallback(self, _error: Exception) -> bool:
         """Return whether a failed reader checkout may fall back to this primary."""
@@ -3295,6 +3517,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
 
     async def _close_pool(self) -> None:
         """Release the async pool reference and close owned or unreferenced native drivers."""
+        self._on_pool_close()
         fin = self._pool_finalizer
         self._pool_finalizer = None
         if fin is not None:
