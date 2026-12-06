@@ -37,9 +37,9 @@ next_step: null
 last_verified_at: "2026-12-06T12:00:00Z"
 last_verified_commit: d7ae513e
 last_reviewed_commit: null
-verification_evidence: "shared _finalize and _web/asgi_headers.py, 95 passed, ruff/mypy/pyright 0 errors"
+verification_evidence: "shared _finalize and _web/asgi_headers.py, 95 passed, chapter baseline check --baseline pre-cleanup PASSED, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T12:00:00Z"
+updated_at: "2026-12-06T12:15:00Z"
 commit: d7ae513e
 sources:
   - id: scout
