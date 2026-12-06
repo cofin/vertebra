@@ -71,12 +71,7 @@ class DataFusionCore:
         if isinstance(table, pa.RecordBatch):
             return pa.Table.from_batches([table])
         if isinstance(table, ArrowCursor):
-            converted = table.to_pyarrow()
-            if isinstance(converted, pa.Table):
-                return converted
-            converted_pylist = getattr(converted, "to_pylist", None)
-            if callable(converted_pylist):
-                return pa.Table.from_pylist(list(cast("Any", converted_pylist())))
+            return table.to_pyarrow()
         to_pyarrow_fn = getattr(table, "to_pyarrow", None)
         if callable(to_pyarrow_fn):
             converted = to_pyarrow_fn()
@@ -127,14 +122,18 @@ class DataFusionCore:
     def register_file_source(ctx: Any, registration: TableRegistration) -> None:
         """Register a Parquet, CSV, or NDJSON source with the DataFusion ``SessionContext``."""
         fmt = registration.format
+        if fmt not in ("parquet", "csv", "ndjson"):
+            msg = f"Unsupported DataFusion source format {fmt!r} for table {registration.name!r}"
+            raise NotSupportedError(msg)
+
+        target = (
+            DataFusionCore.resolve_local_path(registration.uri)
+            if registration.uri.startswith("file://")
+            else registration.uri
+        )
         if fmt == "parquet":
             register_parquet = getattr(ctx, "register_parquet", None)
             if callable(register_parquet):
-                target = (
-                    DataFusionCore.resolve_local_path(registration.uri)
-                    if registration.uri.startswith("file://")
-                    else registration.uri
-                )
                 register_parquet(registration.name, target)
                 return
             local_path = DataFusionCore.resolve_local_path(registration.uri)
@@ -145,11 +144,6 @@ class DataFusionCore:
         if fmt == "csv":
             register_csv = getattr(ctx, "register_csv", None)
             if callable(register_csv):
-                target = (
-                    DataFusionCore.resolve_local_path(registration.uri)
-                    if registration.uri.startswith("file://")
-                    else registration.uri
-                )
                 register_csv(registration.name, target)
                 return
             local_path = DataFusionCore.resolve_local_path(registration.uri)
@@ -157,30 +151,20 @@ class DataFusionCore:
             DataFusionCore.register_arrow_source(ctx, registration.name, pa_csv.read_csv(local_path))
             return
 
-        if fmt == "ndjson":
-            register_json = getattr(ctx, "register_json", None)
-            if callable(register_json):
-                target = (
-                    DataFusionCore.resolve_local_path(registration.uri)
-                    if registration.uri.startswith("file://")
-                    else registration.uri
-                )
-                suffix = Path(target).suffix
-                if suffix and suffix.lower() != ".json":
-                    try:
-                        register_json(registration.name, target, file_extension=suffix)
-                    except TypeError:
-                        register_json(registration.name, target)
-                else:
+        register_json = getattr(ctx, "register_json", None)
+        if callable(register_json):
+            suffix = Path(target).suffix
+            if suffix and suffix.lower() != ".json":
+                try:
+                    register_json(registration.name, target, file_extension=suffix)
+                except TypeError:
                     register_json(registration.name, target)
-                return
-            local_path = DataFusionCore.resolve_local_path(registration.uri)
-            pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
-            DataFusionCore.register_arrow_source(ctx, registration.name, pa_json.read_json(local_path))
+            else:
+                register_json(registration.name, target)
             return
-
-        msg = f"Unsupported DataFusion source format {fmt!r} for table {registration.name!r}"
-        raise NotSupportedError(msg)
+        local_path = DataFusionCore.resolve_local_path(registration.uri)
+        pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
+        DataFusionCore.register_arrow_source(ctx, registration.name, pa_json.read_json(local_path))
 
     @staticmethod
     def register_store_parquet(

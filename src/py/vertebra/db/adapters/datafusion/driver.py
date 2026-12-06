@@ -153,8 +153,3 @@ class DataFusionEngine:
                     DataFusionCore.register_file_source(ctx, reg)
             self._ctx = ctx
         return self._ctx
-
-    @staticmethod
-    def _coerce_arrow_table(table: Any) -> Any:
-        """Normalize an ArrowCursor, PyArrow Table/RecordBatch, or `.to_pylist()` table into a `pyarrow.Table`."""
-        return DataFusionCore.coerce_arrow_table(table)

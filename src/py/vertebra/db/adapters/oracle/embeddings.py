@@ -130,7 +130,6 @@ class OracleEmbeddingPushdown:
         Raises:
             DataError: When Oracle returns fewer or invalid vectors for the requested texts.
         """
-        _ = task
         text_list = list(texts)
         if not text_list:
             raise ValueError("texts must not be empty")
@@ -215,7 +214,7 @@ class OracleEmbeddingPushdown:
         )
         await self._execute(plsql, {"cred_name": self._credential_name})
         await self._execute(create_plsql, {"cred_name": self._credential_name, "cred_params": cred_json})
-        self._applied_token_generation = int(gen)
+        self._applied_token_generation = gen
 
     async def _select(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(self._driver, AsyncDatabaseDriver):
