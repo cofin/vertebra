@@ -636,7 +636,7 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         presign: bool = True,
         expires_in_secs: int = 3600,
     ) -> list[ObjectRef]:
-        """Query a BigQuery Object Table and hydrate zero-RTT presigned `ObjectRef` entries."""
+        """Query a BigQuery Object Table and hydrate presigned `ObjectRef` entries."""
         sql = config.build_select_sql(where=where, limit=limit)
         try:
             rows = self.select(sql)
@@ -677,7 +677,7 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         )
         try:
             cur.execute(annotated_sql, parameters or ())
-        except Exception:
+        except BaseException:
             cur.close()
             raise
         metadata = cur.query_metadata

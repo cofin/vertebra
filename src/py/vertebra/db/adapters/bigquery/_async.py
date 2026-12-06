@@ -7,6 +7,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
+from anyio import CancelScope
+
 from vertebra._vertebra import (
     ArrowCursor as _RustArrowCursor,
 )
@@ -680,8 +682,9 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         )
         try:
             await cur.execute(annotated_sql, parameters or ())
-        except Exception:
-            await cur.close()
+        except BaseException:
+            with CancelScope(shield=True):
+                await cur.close()
             raise
         metadata = cur.query_metadata
         if metadata is not None:

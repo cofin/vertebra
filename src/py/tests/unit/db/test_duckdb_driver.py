@@ -3141,3 +3141,51 @@ async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -
         SyncDuckDBDriver(bad_float_cfg)
     with pytest.raises(InterfaceError, match="pool_max_size"):
         AsyncDuckDBDriver(bad_float_cfg)
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_error() -> None:
+    """Optional dynamic secrets re-raise ImproperConfigurationError in AsyncDuckDBDriver, matching sync parity."""
+
+    def _misconfigured_provider() -> dict[str, Any]:
+        msg = "invalid secret provider config"
+        raise ImproperConfigurationError(msg)
+
+    def _transient_provider() -> dict[str, Any]:
+        msg = "transient provider failure"
+        raise RuntimeError(msg)
+
+    bad_cfg = DuckDBConfig(
+        secrets=(
+            DuckDBSecretConfig(
+                name="opt_misconfigured",
+                secret_type="http",
+                required=False,
+                value_provider=_misconfigured_provider,
+            ),
+        )
+    )
+    with pytest.raises(ImproperConfigurationError, match="invalid secret provider config"):
+        SyncDuckDBDriver(bad_cfg)
+
+    async_driver = AsyncDuckDBDriver(bad_cfg)
+    with pytest.raises(ImproperConfigurationError, match="invalid secret provider config"):
+        await async_driver.connect()
+    assert async_driver.closed is True
+
+    optional_transient_cfg = DuckDBConfig(
+        secrets=(
+            DuckDBSecretConfig(
+                name="opt_transient",
+                secret_type="http",
+                required=False,
+                value_provider=_transient_provider,
+            ),
+        )
+    )
+    tolerant_driver = AsyncDuckDBDriver(optional_transient_cfg)
+    try:
+        await tolerant_driver.connect()
+        assert await tolerant_driver.select_value("SELECT 1") == 1
+    finally:
+        await tolerant_driver.close()

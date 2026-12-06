@@ -218,7 +218,7 @@ class AsyncRedisNotificationSource(
     def _detach_reader(self) -> None:
         """Remove registered notifier_fd reader and settle pending completion futures."""
         if self._reader_registered and self._loop is not None and self._notifier_fd >= 0:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._loop.remove_reader(self._notifier_fd)
         self._reader_registered = False
         self._notifier_fd = -1

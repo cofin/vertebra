@@ -2819,3 +2819,127 @@ def test_bigquery_driver_base_query_job_config_and_preparation_parity() -> None:
     assert sync_opts["job_timeout_ms"] == 15000
     assert sync_opts["priority"] == "BATCH"
     assert sync_opts["lazy_begin"] is True
+
+
+@pytest.mark.anyio
+async def test_bigquery_execute_cursor_closes_cursor_on_base_exception() -> None:
+    """Sync and async BigQuery drivers close cursors and re-raise on BaseException cancellation."""
+
+    class _AbortError(BaseException):
+        pass
+
+    class _SyncFailingCursor:
+        arraysize = 1
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        @property
+        def description(self) -> tuple[tuple[Any, ...], ...] | None:
+            return None
+
+        @property
+        def rowcount(self) -> int:
+            return -1
+
+        @property
+        def lastrowid(self) -> int | None:
+            return None
+
+        @property
+        def query_metadata(self) -> dict[str, Any] | None:
+            return None
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            raise _AbortError("sync-cancelled")
+
+        def executemany(self, sql: str, seq_of_params: Any) -> Any:
+            return None
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return None
+
+        def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+            return []
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _AsyncFailingCursor:
+        arraysize = 1
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        @property
+        def description(self) -> tuple[tuple[Any, ...], ...] | None:
+            return None
+
+        @property
+        def rowcount(self) -> int:
+            return -1
+
+        @property
+        def lastrowid(self) -> int | None:
+            return None
+
+        @property
+        def query_metadata(self) -> dict[str, Any] | None:
+            return None
+
+        async def execute(self, sql: str, params: Any = ()) -> Any:
+            raise asyncio.CancelledError("async-cancelled")
+
+        async def executemany(self, sql: str, seq_of_params: Any) -> Any:
+            return None
+
+        async def fetchone(self) -> tuple[Any, ...] | None:
+            return None
+
+        async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+            return []
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+        async def close(self) -> None:
+            await asyncio.sleep(0)
+            self.closed = True
+
+    class _ClientStub:
+        def __init__(self, cur: Any) -> None:
+            self._cur = cur
+
+        def cursor(self, **kwargs: Any) -> Any:
+            return self._cur
+
+        def query(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def dry_run(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def append_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def close(self) -> None:
+            return None
+
+    cfg = BigQueryConfig(project_id="proj-cancel", dataset_id="analytics")
+    sync_cursor = _SyncFailingCursor()
+    sync_drv = SyncBigQueryDriver(cfg, client=_ClientStub(sync_cursor))
+    with pytest.raises(_AbortError, match="sync-cancelled"):
+        sync_drv.execute("SELECT 1")
+    assert sync_cursor.closed is True
+
+    async_cursor = _AsyncFailingCursor()
+    async_drv = AsyncBigQueryDriver(cfg, client=_ClientStub(async_cursor))
+    with pytest.raises(asyncio.CancelledError, match="async-cancelled"):
+        await async_drv.execute("SELECT 1")
+    assert async_cursor.closed is True

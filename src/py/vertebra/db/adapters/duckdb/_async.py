@@ -23,6 +23,7 @@ from vertebra.db.adapters.duckdb.core import DuckDBCore
 from vertebra.db.adapters.duckdb.pipeline import AsyncDuckDBPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver import AsyncDatabaseDriver
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 
@@ -487,6 +488,8 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
                     resolved = await candidate if inspect.isawaitable(candidate) else candidate
                     ddl = secret.to_create_secret_sql(resolved)
                     await client.execute(ddl, None)
+                except ImproperConfigurationError:
+                    raise
                 except Exception:
                     if secret.required:
                         raise

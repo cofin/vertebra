@@ -662,6 +662,7 @@ async def test_redis_and_valkey_build_drivers_propagate_broker(
     async_cls: type[AsyncRedisDriver],
 ) -> None:
     """build_sync_driver and build_async_driver propagate explicit config.broker or registry._broker."""
+
     class _StubBroker:
         def acquire(self) -> Any:
             return None
@@ -2565,3 +2566,58 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
     valkey_cfg = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
     native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
     assert native_cfg.tls_profile == "strict"
+
+
+@pytest.mark.parametrize(
+    "expected_exc",
+    [
+        OSError("bad fd"),
+        RuntimeError("loop closed"),
+        ValueError("invalid fd"),
+    ],
+)
+def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expected_exc: Exception) -> None:
+    """AsyncRedisNotificationSource._detach_reader suppresses OSError, RuntimeError, and ValueError from remove_reader."""
+
+    class _DummyClient:
+        def publish(self, channel: str, message: bytes | str) -> Any:
+            return None
+
+        def listener(self) -> Any:
+            return None
+
+    class _FailingLoop:
+        def remove_reader(self, fd: int) -> bool:
+            raise expected_exc
+
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source._reader_registered = True
+    source._notifier_fd = 99
+    source._loop = cast("Any", _FailingLoop())
+    source._detach_reader()
+    assert source._reader_registered is False
+    assert source._notifier_fd == -1
+    assert source._loop is None
+
+
+def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
+    """AsyncRedisNotificationSource._detach_reader propagates unexpected errors outside OSError/RuntimeError/ValueError."""
+
+    class _DummyClient:
+        def publish(self, channel: str, message: bytes | str) -> Any:
+            return None
+
+        def listener(self) -> Any:
+            return None
+
+    class _BrokenLoop:
+        def remove_reader(self, fd: int) -> bool:
+            msg = "unexpected remove_reader bug"
+            raise TypeError(msg)
+
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source._reader_registered = True
+    source._notifier_fd = 99
+    source._loop = cast("Any", _BrokenLoop())
+    with pytest.raises(TypeError, match="unexpected remove_reader bug"):
+        source._detach_reader()
