@@ -6,7 +6,7 @@ title: "Shared GCP row hydration, embedding, and tool helpers"
 description: "Move hydrate_query_rows, embedding _select/_extract_vector, and tool _leading_verb copies from bigquery and spanner into db/driver/_gcp.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -42,8 +42,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: b7e52049
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

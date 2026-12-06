@@ -6,7 +6,7 @@ title: "Cut twin duplication and broad catch in Spanner transactions, change str
 description: "Extract _SpannerSnapshotBase and _SpannerTransactionBase in transactions.py, narrow except ValueError and deduplicate helpers in change_stream.py, and share private _write classmethod in mutations.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -35,8 +35,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: f891b9f3
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

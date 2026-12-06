@@ -6,7 +6,7 @@ title: "Cut duplication and probes in Postgres pipeline, events, and notify"
 description: "Extract _PostgresPipelineBase and _PostgresNotificationSourceBase, move EventSessionRegistry helpers onto the class, and remove internal isinstance, dead _ = assignments, and driver config probes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -37,8 +37,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: cca0214d
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

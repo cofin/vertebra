@@ -6,7 +6,7 @@ title: "Shared SQL queue row helpers"
 description: "Move _serialize_headers, _parse_headers, _to_optional_bytes, _to_optional_int, _row_to_reservation, and _parse_table_identifier copies into db/driver/_queue_rows.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -43,8 +43,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: 54aa8024
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

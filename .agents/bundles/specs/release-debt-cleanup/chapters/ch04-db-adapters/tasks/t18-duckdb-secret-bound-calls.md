@@ -6,7 +6,7 @@ title: "DuckDB secret-aware bound calls and driver base"
 description: "Bind secret-aware closures once in _bind_client, move identical no-I/O members into _DuckDBDriverBase, keep msgspec config coercion, and delete _ = kwargs lines."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -34,8 +34,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: 27332b29
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

@@ -6,7 +6,7 @@ title: "Split spanner/queue.py into schema, SQL, and stores"
 description: "Pure move of Spanner queue DDL into spanner/_queue_schema.py and the _build_* and render helpers into spanner/_queue_sql.py, leaving the stores in queue.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -33,7 +33,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
+updated_at: "2026-12-06T18:14:00Z"
 commit: null
 sources:
   - id: scout-db-adapters

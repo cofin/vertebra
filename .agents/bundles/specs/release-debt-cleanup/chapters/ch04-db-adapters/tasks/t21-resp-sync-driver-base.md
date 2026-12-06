@@ -6,7 +6,7 @@ title: "Shared RESP sync and async driver bases"
 description: "Create db/driver/_resp_driver.py with _RESPDriverBase, _SyncRESPDriverBase, and _AsyncRESPDriverBase, and move identical Redis and Valkey driver bodies into them."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -40,8 +40,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: cef19343
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

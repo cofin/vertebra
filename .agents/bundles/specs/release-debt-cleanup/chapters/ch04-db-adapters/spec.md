@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Database Adapters"
 description: "Share sync and async driver members, merge Redis and Valkey and per-engine helper copies, drop duck probes on native clients, split oversize queue and options modules, and reorder adapter files."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -15,11 +15,11 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: ch04-db-adapters:t01
+current_task: ch04-db-adapters:t17
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
+updated_at: "2026-12-06T18:14:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -232,39 +232,39 @@ Ready at start: `t01`, `t02`, `t05`, `t06`, `t12`, `t13`, `t14`, `t18`, `t20`, `
 
 ### Shared Helpers and SQL Engines
 
-- [ ] t01 — Shared TLS profile check and dialer-aware driver builder (tasks/t01-shared-tls-and-dialer-builder.md)
-- [ ] t02 — MySQL driver base and typed native client (tasks/t02-mysql-driver-base.md)
-- [ ] t04 — Split `MySQLConfig.__post_init__` into named steps (tasks/t04-mysql-config-post-init-steps.md)
-- [ ] t05 — MSSQL driver base and typed native client (tasks/t05-mssql-driver-base-and-typed-client.md)
-- [ ] t06 — Postgres driver base and typed native client (tasks/t06-postgres-driver-base.md)
-- [ ] t08 — Break `build_native_client_options` into per-concern steps (tasks/t08-postgres-options-steps.md)
-- [ ] t09 — Move Postgres DSN parsers to `postgres/_dsn.py` (tasks/t09-postgres-dsn-move.md)
-- [ ] t10 — Oracle driver and pool base and typed native client (tasks/t10-oracle-driver-and-pool-base.md)
+- [x] [c195d9f9] t01 — Shared TLS profile check and dialer-aware driver builder (tasks/t01-shared-tls-and-dialer-builder.md)
+- [x] [355654ea] t02 — MySQL driver base and typed native client (tasks/t02-mysql-driver-base.md)
+- [x] [6b4a015f] t04 — Split `MySQLConfig.__post_init__` into named steps (tasks/t04-mysql-config-post-init-steps.md)
+- [x] [914c4e34] t05 — MSSQL driver base and typed native client (tasks/t05-mssql-driver-base-and-typed-client.md)
+- [x] [251fd6c4] t06 — Postgres driver base and typed native client (tasks/t06-postgres-driver-base.md)
+- [x] [36d9e440] t08 — Break `build_native_client_options` into per-concern steps (tasks/t08-postgres-options-steps.md)
+- [x] [f33b4366] t09 — Move Postgres DSN parsers to `postgres/_dsn.py` (tasks/t09-postgres-dsn-move.md)
+- [x] [320d701c] t10 — Oracle driver and pool base and typed native client (tasks/t10-oracle-driver-and-pool-base.md)
 
 ### Cloud Engines and Queues
 
-- [ ] t12 — Shared GCP row hydration, embedding, and tool helpers (tasks/t12-gcp-shared-helpers.md)
-- [ ] t13 — BigQuery driver base for members with no I/O (tasks/t13-bigquery-driver-base.md)
-- [ ] t14 — Spanner driver base and generic `run_in_transaction` (tasks/t14-spanner-driver-base-and-typed-transactions.md)
-- [ ] t15 — Shared SQL queue row helpers (tasks/t15-shared-sql-queue-rows.md)
-- [ ] t16 — Move FarmHash to `spanner/_farmhash.py` (tasks/t16-farmhash-module.md)
-- [ ] t17 — Split `spanner/queue.py` into schema, SQL, and stores (tasks/t17-spanner-queue-split.md)
+- [x] [b7e52049] t12 — Shared GCP row hydration, embedding, and tool helpers (tasks/t12-gcp-shared-helpers.md)
+- [x] [780a77cf] t13 — BigQuery driver base for members with no I/O (tasks/t13-bigquery-driver-base.md)
+- [x] [a79ad71c] t14 — Spanner driver base and generic `run_in_transaction` (tasks/t14-spanner-driver-base-and-typed-transactions.md)
+- [x] [54aa8024] t15 — Shared SQL queue row helpers (tasks/t15-shared-sql-queue-rows.md)
+- [x] [67a75ed7] t16 — Move FarmHash to `spanner/_farmhash.py` (tasks/t16-farmhash-module.md)
+- [~] t17 — Split `spanner/queue.py` into schema, SQL, and stores (tasks/t17-spanner-queue-split.md)
 
 ### Embedded Engines and RESP
 
-- [ ] t18 — DuckDB secret-aware bound calls and driver base (tasks/t18-duckdb-secret-bound-calls.md)
-- [ ] t20 — SQLite driver base (tasks/t20-sqlite-driver-base.md)
-- [ ] t21 — Shared RESP sync and async driver bases (tasks/t21-resp-sync-driver-base.md)
-- [ ] t23 — Shared RESP notify base (tasks/t23-resp-shared-notify.md)
-- [ ] t24 — Share members with no I/O in pipeline twins (tasks/t24-pipeline-twin-members.md)
+- [x] [27332b29] t18 — DuckDB secret-aware bound calls and driver base (tasks/t18-duckdb-secret-bound-calls.md)
+- [x] [e5919b2f] t20 — SQLite driver base (tasks/t20-sqlite-driver-base.md)
+- [x] [cef19343] t21 — Shared RESP sync and async driver bases (tasks/t21-resp-sync-driver-base.md)
+- [x] [3e97c856] t23 — Shared RESP notify base (tasks/t23-resp-shared-notify.md)
+- [x] [dc62276f] t24 — Share members with no I/O in pipeline twins (tasks/t24-pipeline-twin-members.md)
 
 ### Concrete Cuts, Layout, and Public Changes
 
-- [ ] t25 — Cut duplication and probes in Postgres pipeline, events, and notify (tasks/t25-audit-postgres-pipeline-events-notify.md)
-- [ ] t26 — Cut probes, dead helpers, and typing gaps in Postgres arrow, change stream, and types (tasks/t26-audit-postgres-arrow-change-stream-types.md)
-- [ ] t27 — Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations (tasks/t27-audit-spanner-transactions-change-stream.md)
-- [ ] t28 — Cut probes, swallows, and dead helpers in Oracle notify/embeddings and DataFusion (tasks/t28-audit-oracle-bigquery-datafusion.md)
-- [ ] t29 — Narrow exception catches and verify R2 across SQL engines (tasks/t29-error-audit-sql-engines.md)
+- [x] [cca0214d] t25 — Cut duplication and probes in Postgres pipeline, events, and notify (tasks/t25-audit-postgres-pipeline-events-notify.md)
+- [x] [061a3bfe] t26 — Cut probes, dead helpers, and typing gaps in Postgres arrow, change stream, and types (tasks/t26-audit-postgres-arrow-change-stream-types.md)
+- [x] [f891b9f3] t27 — Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations (tasks/t27-audit-spanner-transactions-change-stream.md)
+- [x] [22e46526] t28 — Cut probes, swallows, and dead helpers in Oracle notify/embeddings and DataFusion (tasks/t28-audit-oracle-bigquery-datafusion.md)
+- [~] t29 — Narrow exception catches and verify R2 across SQL engines (tasks/t29-error-audit-sql-engines.md)
 - [ ] t30 — Narrow exception catches and verify R2 across cloud, embedded, and RESP engines (tasks/t30-error-audit-other-engines.md)
 - [ ] t31 — Layout pass for Postgres, Oracle, and shared SQL modules (tasks/t31-layout-postgres-oracle.md)
 - [ ] t32 — Layout pass for MySQL, MSSQL, Redis, and Valkey (tasks/t32-layout-mysql-mssql-resp.md)
@@ -287,10 +287,10 @@ Each worksheet names its own narrower check. Full suites run at `/flow:finish` [
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
+- **Status / State:** `stable` / `in_progress` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
 - **Depends On:** `ch03-data-plane`.
-- **Completed Tasks:** `0` of `34` (`0` blocked, `0` deferred).
-- **Current Task:** `ch04-db-adapters:t01`.
+- **Completed Tasks:** `22` of `34` (`2` in progress: `t17`, `t29`; `0` blocked, `0` deferred).
+- **Current Task:** `ch04-db-adapters:t17` (in parallel with `ch04-db-adapters:t29`).
 - **Last Reviewed Commit:** none.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec with R1-R9 and the Owner Approval Register.

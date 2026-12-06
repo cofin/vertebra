@@ -6,7 +6,7 @@ title: "Cut probes, swallows, and dead helpers in Oracle notify/embeddings and D
 description: "Share _OracleNotificationSourceBase, drop client probes and normal-path suppress in oracle/notify.py, clean oracle/embeddings.py, and remove dead helpers/probes in datafusion/*.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -40,8 +40,8 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T18:13:00Z"
+commit: 22e46526
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
