@@ -261,7 +261,10 @@ class DropViewOp(MigrateOperation):
         return ("drop_view", self.view_name)
 
 
-def _execute_ddl_op(operations: Operations, operation: Any) -> None:
+def _execute_ddl_op(
+    operations: Operations,
+    operation: CreateVectorIndexOp | DropVectorIndexOp | CreateViewOp | DropViewOp,
+) -> None:
     impl = operations.impl
     dialect_name = getattr(getattr(impl, "dialect", None), "name", "postgresql")
     sql = operation.to_sql(dialect_name)

@@ -175,6 +175,26 @@ def _decode_text_vector(value: str) -> list[float]:
     return [float(item) for item in trimmed.split(",") if item.strip()]
 
 
+def _bind_pgvector_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, _vertebra.VectorView):
+        return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
+    if isinstance(value, str):
+        return value
+    return "[" + ",".join(str(float(x)) for x in value) + "]"
+
+
+def _coerce_geography_wkt(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
+    return str(value)
+
+
 class Vector(UserDefinedType[Any]):
     """Dense vector column type supporting PostgreSQL, Spangres, Oracle 23ai, MySQL 9.0, SQLite, MSSQL, BigQuery, Spanner, and DuckDB."""
 
@@ -370,19 +390,7 @@ class PgVector(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting sequence of floats to pgvector string."""
         _ = dialect
-
-        def _process(value: Any) -> Any:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-            if isinstance(value, (list, tuple)):
-                return "[" + ",".join(str(float(x)) for x in value) + "]"
-            if isinstance(value, str):
-                return value
-            return "[" + ",".join(str(float(x)) for x in value) + "]"
-
-        return _process
+        return _bind_pgvector_text
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting pgvector result to list of floats."""
@@ -444,19 +452,7 @@ class HalfVector(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting sequence of floats to halfvec string."""
         _ = dialect
-
-        def _process(value: Any) -> Any:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-            if isinstance(value, (list, tuple)):
-                return "[" + ",".join(str(float(x)) for x in value) + "]"
-            if isinstance(value, str):
-                return value
-            return "[" + ",".join(str(float(x)) for x in value) + "]"
-
-        return _process
+        return _bind_pgvector_text
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting halfvec result to list of floats."""
@@ -686,32 +682,12 @@ class BigQueryGeography(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting spatial payload to WKT string."""
         _ = dialect
-
-        def _process(value: Any) -> str | None:
-            if value is None:
-                return None
-            if isinstance(value, str):
-                return value
-            if isinstance(value, (bytes, bytearray)):
-                return bytes(value).decode("utf-8")
-            return str(value)
-
-        return _process
+        return _coerce_geography_wkt
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting GEOGRAPHY to WKT string."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> str | None:
-            if value is None:
-                return None
-            if isinstance(value, str):
-                return value
-            if isinstance(value, (bytes, bytearray)):
-                return bytes(value).decode("utf-8")
-            return str(value)
-
-        return _process
+        return _coerce_geography_wkt
 
 
 class MsgspecJSON(TypeDecorator[Any]):
@@ -767,16 +743,11 @@ class MsgspecJSON(TypeDecorator[Any]):
         _ = dialect
         if value is None or isinstance(value, (dict, list)):
             return value
-        if isinstance(value, memoryview):
+        if isinstance(value, (bytes, bytearray, memoryview)):
             raw = bytes(value)
             if raw.startswith(b"\x01"):
                 raw = raw[1:]
             return decode_json(raw)
-        if isinstance(value, (bytes, bytearray)):
-            raw_b = bytes(value)
-            if raw_b.startswith(b"\x01"):
-                raw_b = raw_b[1:]
-            return decode_json(raw_b)
         if isinstance(value, str):
             return decode_json(value)
         return value
