@@ -21,98 +21,19 @@ from typing import Any, ClassVar, Final
 
 import anyio
 
+import vertebra._vertebra as _native_vertebra
+from vertebra._vertebra import (
+    CloudSQLDialer,
+    DataError,
+    GoogleCloudAuthError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotFoundError,
+    NotSupportedError,
+    ProgrammingError,
+)
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_optional
-
-logger = logging.getLogger("vertebra.db.dialer")
-
-VALID_GCP_IP_TYPES: Final[frozenset[str]] = frozenset({"PUBLIC", "PRIVATE", "PSC"})
-DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
-DEFAULT_CONNECTOR_RETRY_DELAY: Final[float] = 0.5
-DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
-
-_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
-_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
-_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
-_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
-    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
-)
-_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ABORTED",
-        "DEADLINE_EXCEEDED",
-        "RESOURCE_EXHAUSTED",
-        "UNAVAILABLE",
-    }
-)
-_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ALREADY_EXISTS",
-        "CANCELLED",
-        "DATA_LOSS",
-        "FAILED_PRECONDITION",
-        "INVALID_ARGUMENT",
-        "NOT_FOUND",
-        "OUT_OF_RANGE",
-        "PERMISSION_DENIED",
-        "UNAUTHENTICATED",
-        "UNIMPLEMENTED",
-    }
-)
-_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AlreadyExists",
-    "BadRequest",
-    "Cancelled",
-    "Conflict",
-    "DataLoss",
-    "DuplicateCredentialArgs",
-    "FailedPrecondition",
-    "Forbidden",
-    "InvalidArgument",
-    "MethodNotAllowed",
-    "MethodNotImplemented",
-    "NotFound",
-    "OutOfRange",
-    "PermissionDenied",
-    "PreconditionFailed",
-    "Unauthenticated",
-    "Unauthorized",
-)
-_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "Aborted",
-    "BadGateway",
-    "DeadlineExceeded",
-    "GatewayTimeout",
-    "InternalServerError",
-    "ResourceExhausted",
-    "ServiceUnavailable",
-    "TooManyRequests",
-)
-_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AutoIAMAuthNotSupported",
-    "CacheClosedError",
-    "ClosedConnectorError",
-    "CloudSQLIPTypeError",
-    "ConnectorLoopError",
-    "DnsLoopError",
-    "IncompatibleDriverError",
-    "PlatformNotSupportedError",
-    "TLSVersionError",
-)
-_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "ClosedConnectorError",
-    "IPTypeNotFoundError",
-)
-_PERMANENT_NATIVE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "DataError",
-    "GoogleCloudAuthError",
-    "IntegrityError",
-    "InterfaceError",
-    "InternalError",
-    "NotFoundError",
-    "NotSupportedError",
-    "ProgrammingError",
-)
 
 __all__ = (
     "DEFAULT_CONNECTOR_RETRY_COUNT",
@@ -131,6 +52,11 @@ __all__ = (
     "validate_dialer_non_empty",
     "validate_dialer_port",
 )
+
+VALID_GCP_IP_TYPES: Final[frozenset[str]] = frozenset({"PUBLIC", "PRIVATE", "PSC"})
+DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
+DEFAULT_CONNECTOR_RETRY_DELAY: Final[float] = 0.5
+DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
 
 
 def validate_connector_retry_config(
@@ -327,40 +253,95 @@ class EphemeralCertBundle(FrozenBaseStruct, frozen=True, gc=False, kw_only=True)
     """Unix epoch timestamp when the ephemeral client certificate expires."""
 
 
-def generate_ephemeral_keypair(bits: int = 2048) -> tuple[str, str]:
-    """Generate an ephemeral client public/private RSA keypair in PEM format."""
-    native_mod = import_optional("vertebra._vertebra")
-    if native_mod is not None and bits == 2048:
-        native_cls = getattr(native_mod, "CloudSQLDialer", None)
-        if native_cls is not None and hasattr(native_cls, "generate_ephemeral_keypair"):
-            result = native_cls("p:r:i").generate_ephemeral_keypair()
-            if isinstance(result, tuple) and len(result) == 2 and "PUBLIC KEY" in str(result[0]):
-                return str(result[0]), str(result[1])
+def generate_ephemeral_keypair() -> tuple[str, str]:
+    """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
+    return CloudSQLDialer("p:r:i").generate_ephemeral_keypair()
 
-    rsa_mod = import_optional("cryptography.hazmat.primitives.asymmetric.rsa")
-    ser_mod = import_optional("cryptography.hazmat.primitives.serialization")
-    if rsa_mod is not None and ser_mod is not None:
-        priv_key = rsa_mod.generate_private_key(public_exponent=65537, key_size=max(2048, bits))
-        priv_pem = priv_key.private_bytes(
-            encoding=ser_mod.Encoding.PEM,
-            format=ser_mod.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=ser_mod.NoEncryption(),
-        ).decode("utf-8")
-        pub_pem = (
-            priv_key.public_key()
-            .public_bytes(
-                encoding=ser_mod.Encoding.PEM,
-                format=ser_mod.PublicFormat.SubjectPublicKeyInfo,
-            )
-            .decode("utf-8")
-        )
-        return pub_pem, priv_pem
 
-    if native_mod is None:
-        ensure_module("vertebra._vertebra", package="vertebra-core")
-    ensure_module("cryptography.hazmat.primitives.asymmetric.rsa", package="cryptography", extra="cryptography")
-    msg = "Ephemeral RSA keypair generation requires vertebra._vertebra or cryptography"
-    raise RuntimeError(msg)
+logger = logging.getLogger("vertebra.db.dialer")
+
+_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
+_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
+_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
+    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
+)
+_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ABORTED",
+        "DEADLINE_EXCEEDED",
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+    }
+)
+_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ALREADY_EXISTS",
+        "CANCELLED",
+        "DATA_LOSS",
+        "FAILED_PRECONDITION",
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "OUT_OF_RANGE",
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "UNIMPLEMENTED",
+    }
+)
+_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AlreadyExists",
+    "BadRequest",
+    "Cancelled",
+    "Conflict",
+    "DataLoss",
+    "DuplicateCredentialArgs",
+    "FailedPrecondition",
+    "Forbidden",
+    "InvalidArgument",
+    "MethodNotAllowed",
+    "MethodNotImplemented",
+    "NotFound",
+    "OutOfRange",
+    "PermissionDenied",
+    "PreconditionFailed",
+    "Unauthenticated",
+    "Unauthorized",
+)
+_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "Aborted",
+    "BadGateway",
+    "DeadlineExceeded",
+    "GatewayTimeout",
+    "InternalServerError",
+    "ResourceExhausted",
+    "ServiceUnavailable",
+    "TooManyRequests",
+)
+_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AutoIAMAuthNotSupported",
+    "CacheClosedError",
+    "ClosedConnectorError",
+    "CloudSQLIPTypeError",
+    "ConnectorLoopError",
+    "DnsLoopError",
+    "IncompatibleDriverError",
+    "PlatformNotSupportedError",
+    "TLSVersionError",
+)
+_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "ClosedConnectorError",
+    "IPTypeNotFoundError",
+)
+_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
+    DataError,
+    GoogleCloudAuthError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotFoundError,
+    NotSupportedError,
+    ProgrammingError,
+)
 
 
 class _BaseGCPDialer:
@@ -393,8 +374,7 @@ class _BaseGCPDialer:
         self._cached_cert_bundle: EphemeralCertBundle | None = None
         self._token_cache = token_cache
         if self._token_cache is None and default_cache_cls_name is not None:
-            native_mod = import_optional("vertebra._vertebra")
-            cache_cls = getattr(native_mod, default_cache_cls_name, None) if native_mod is not None else None
+            cache_cls = getattr(_native_vertebra, default_cache_cls_name, None)
             if cache_cls is not None:
                 self._token_cache = cache_cls()
 
@@ -414,9 +394,9 @@ class _BaseGCPDialer:
         return int(self._config.port)
 
     @staticmethod
-    def generate_ephemeral_keypair(bits: int = 2048) -> tuple[str, str]:
-        """Generate an ephemeral client public/private keypair in PEM format."""
-        return generate_ephemeral_keypair(bits)
+    def generate_ephemeral_keypair() -> tuple[str, str]:
+        """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
+        return generate_ephemeral_keypair()
 
     def needs_refresh(self, now_ts: float | None = None) -> bool:
         """Return True if the cached IAM token or certificate is within the refresh lead window."""
@@ -715,8 +695,7 @@ def _classify_connector_error(error: BaseException) -> bool | None:
     if isinstance(error, urllib.error.URLError):
         return None
 
-    native_mod = sys.modules.get("vertebra._vertebra")
-    if native_mod is not None and _instance_of_module_attrs(error, native_mod, _PERMANENT_NATIVE_ERROR_NAMES):
+    if isinstance(error, _PERMANENT_NATIVE_ERROR_TYPES):
         return False
 
     cloud_sql_exc_mod = sys.modules.get("google.cloud.sql.connector.exceptions")

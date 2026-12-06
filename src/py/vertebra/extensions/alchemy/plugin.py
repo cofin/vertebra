@@ -643,22 +643,11 @@ def _prepare_cache_config(
     """Normalize `cache_config` into a `CacheConfig` and attach upstream `CacheManager`."""
     if cache_config is None:
         return
-    if isinstance(cache_config, SyncCacheStore):
-        region = SyncCacheRegion(cache_config)
-
-        def _store_region_factory(_cfg: CacheConfig) -> SyncCacheRegion:
-            return region
-
-        resolved_cfg = CacheConfig(
-            serializer=msgspec_model_serializer,
-            deserializer=msgspec_model_deserializer,
-            region_factory=_store_region_factory,
-        )
-    elif isinstance(cache_config, SyncCacheRegion):
-        target_region = cache_config
+    if isinstance(cache_config, (SyncCacheStore, SyncCacheRegion)):
+        region = SyncCacheRegion(cache_config) if isinstance(cache_config, SyncCacheStore) else cache_config
 
         def _region_factory(_cfg: CacheConfig) -> SyncCacheRegion:
-            return target_region
+            return region
 
         resolved_cfg = CacheConfig(
             serializer=msgspec_model_serializer,

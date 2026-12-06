@@ -33,7 +33,6 @@ __all__ = (
     "SyncSpannerDialect",
 )
 
-_GRPC_UNAVAILABLE_CODE = 14
 _SPANNER_ISOLATION_LEVELS: frozenset[str] = frozenset({"SERIALIZABLE", "REPEATABLE READ"})
 
 

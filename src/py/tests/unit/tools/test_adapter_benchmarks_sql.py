@@ -51,20 +51,29 @@ class _FakeLease:
 class _FakeBroker:
     def __init__(self) -> None:
         self.registered: list[str] = []
-        self.acquired: list[tuple[str, int]] = []
+        self.acquired: list[tuple[str | None, int | None]] = []
         self.released: list[str] = []
+        self.quarantined: list[Any] = []
         self._counter = 0
 
     def register_partition(self, partition_key: str) -> None:
         self.registered.append(partition_key)
 
-    def acquire(self, *, bind_key: str, worker_id: int) -> _FakeLease:
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _FakeLease:
         self._counter += 1
         self.acquired.append((bind_key, worker_id))
         return _FakeLease(f"lease-{self._counter}", self.released)
 
     def release(self, lease_id: str) -> None:
         self.released.append(lease_id)
+
+    def quarantine(self, lease: Any, /) -> None:
+        self.quarantined.append(lease)
 
 
 def test_capture_sqlite_report_runs_offline_and_preserves_memory_isolation() -> None:

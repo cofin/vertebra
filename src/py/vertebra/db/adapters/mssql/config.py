@@ -21,8 +21,10 @@ from vertebra.db.dialer._base import (
     validate_connector_retry_config,
 )
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
-from vertebra.db.driver._cloud_auth import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider, is_loopback_host
+from vertebra.db.driver._auth_http import is_loopback_host
+from vertebra.db.driver._cloud_auth import AZURE_MSSQL_SCOPE
 from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLConfig",)

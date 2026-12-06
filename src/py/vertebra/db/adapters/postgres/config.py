@@ -26,13 +26,10 @@ from vertebra.db.dialer._base import (
 )
 from vertebra.db.dialer.alloydb import AlloyDBConfig
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
-from vertebra.db.driver._cloud_auth import (
-    AZURE_POSTGRES_SCOPE,
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
-    AzureEntraTokenProvider,
-)
+from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
 from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 

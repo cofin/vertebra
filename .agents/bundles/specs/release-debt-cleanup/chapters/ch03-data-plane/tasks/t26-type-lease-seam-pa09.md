@@ -6,7 +6,7 @@ title: "Type the lease seam to broker protocols"
 description: "Replace Any-typed brokers and leases with LeaseBroker, the SHM transports, and SyncBrokerLeaseSource or AsyncBrokerLeaseSource, deleting about 95 getattr, callable, and iscoroutinefunction guards."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -42,13 +42,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 1ec9c838
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-09 typed lease seam (0 getattr in broker/pool, broker_lease_checkout 474.6k ops/s, standalone dbapi isolation kept), 855+ passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 1ec9c838
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

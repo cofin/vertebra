@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from inspect import isawaitable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
     from types import TracebackType
 
 __all__ = (
@@ -69,14 +69,30 @@ class TenantPredicate(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
 _DEFAULT_TENANT_SCOPE = TenantScopeConfig()
 
 
-class SyncTenantConnectionScope:
+class _SyncTenantDriver(Protocol):
+    def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> object: ...
+
+    def exit_tenant_scope(self, config: TenantScopeConfig) -> object: ...
+
+    def evict_connection(self) -> object: ...
+
+
+class _AsyncTenantDriver(Protocol):
+    def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> Awaitable[object]: ...
+
+    def exit_tenant_scope(self, config: TenantScopeConfig) -> Awaitable[object]: ...
+
+    def evict_connection(self) -> Awaitable[object]: ...
+
+
+class SyncTenantConnectionScope[DriverT: _SyncTenantDriver]:
     """Synchronous tenant connection scope enforcing mandatory context reset or physical session eviction."""
 
     __slots__ = ("_config", "_driver", "_tenant_value")
 
     def __init__(
         self,
-        driver: Any,
+        driver: DriverT,
         tenant_value: str,
         config: TenantScopeConfig = _DEFAULT_TENANT_SCOPE,
     ) -> None:
@@ -84,7 +100,7 @@ class SyncTenantConnectionScope:
         self._tenant_value = tenant_value
         self._config = config
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> DriverT:
         self._driver.enter_tenant_scope(self._tenant_value, self._config)
         return self._driver
 
@@ -98,27 +114,21 @@ class SyncTenantConnectionScope:
         try:
             self._driver.exit_tenant_scope(self._config)
         except Exception as reset_exc:
-            evict_fn = getattr(self._driver, "evict_connection", None)
             with suppress(Exception):
-                if callable(evict_fn):
-                    evict_fn()
-                else:
-                    close_fn = getattr(self._driver, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+                self._driver.evict_connection()
             if exc_val is not None:
                 raise reset_exc from exc_val
             raise
 
 
-class AsyncTenantConnectionScope:
+class AsyncTenantConnectionScope[DriverT: _AsyncTenantDriver]:
     """Asynchronous tenant connection scope enforcing mandatory context reset or physical session eviction."""
 
     __slots__ = ("_config", "_driver", "_tenant_value")
 
     def __init__(
         self,
-        driver: Any,
+        driver: DriverT,
         tenant_value: str,
         config: TenantScopeConfig = _DEFAULT_TENANT_SCOPE,
     ) -> None:
@@ -126,10 +136,8 @@ class AsyncTenantConnectionScope:
         self._tenant_value = tenant_value
         self._config = config
 
-    async def __aenter__(self) -> Any:
-        result = self._driver.enter_tenant_scope(self._tenant_value, self._config)
-        if isawaitable(result):
-            await result
+    async def __aenter__(self) -> DriverT:
+        await self._driver.enter_tenant_scope(self._tenant_value, self._config)
         return self._driver
 
     async def __aexit__(
@@ -140,22 +148,10 @@ class AsyncTenantConnectionScope:
     ) -> None:
         _ = (exc_type, exc_tb)
         try:
-            result = self._driver.exit_tenant_scope(self._config)
-            if isawaitable(result):
-                await result
+            await self._driver.exit_tenant_scope(self._config)
         except Exception as reset_exc:
-            evict_fn = getattr(self._driver, "evict_connection", None)
             with suppress(Exception):
-                if callable(evict_fn):
-                    evicted = evict_fn()
-                    if isawaitable(evicted):
-                        await evicted
-                else:
-                    close_fn = getattr(self._driver, "close", None)
-                    if callable(close_fn):
-                        closed = close_fn()
-                        if isawaitable(closed):
-                            await closed
+                await self._driver.evict_connection()
             if exc_val is not None:
                 raise reset_exc from exc_val
             raise

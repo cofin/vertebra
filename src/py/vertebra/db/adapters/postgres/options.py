@@ -14,13 +14,10 @@ from urllib.parse import unquote
 import msgspec
 
 from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._cloud_auth import (
-    AZURE_POSTGRES_SCOPE,
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
-    AzureEntraTokenProvider,
-    is_loopback_host,
-)
+from vertebra.db.driver._auth_http import is_loopback_host
+from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

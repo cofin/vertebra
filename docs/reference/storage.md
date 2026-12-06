@@ -141,7 +141,7 @@ Readers support `read`, `read_at`, `seek`, `tell`, and `close`; the async reader
       heading_level: 4
       members: false
 
-::: vertebra.storage._store.SigningConfig
+::: vertebra.storage._signing.SigningConfig
     options:
       heading_level: 4
       show_bases: false

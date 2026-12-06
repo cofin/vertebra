@@ -18,6 +18,7 @@ import pytest
 
 from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
 from vertebra._mysql import MySQLWireTestServer
+from vertebra._vertebra import LeaseBroker
 from vertebra.db import (
     ArrowCursor,
     AsyncDatabaseDriver,
@@ -49,11 +50,16 @@ from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
     BaseDatabaseConfig,
     CommonDriverMixin,
-    _BrokerLeasePlan,
     _lease_releaser,
 )
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.db.registry import REGISTERED_CONFIG_TYPES
+from vertebra.extensions.broker import (
+    AsyncSHMBrokerTransport,
+    BrokerConfig,
+    SyncBrokerLeaseSource,
+    SyncSHMBrokerTransport,
+)
 from vertebra.extensions.sqlalchemy import dialects
 from vertebra.extensions.sqlalchemy.async_adapter import AsyncAdapt_vertebra_connection, SQLAlchemyAsyncDBAPI
 from vertebra.utils.serializers import (
@@ -1253,16 +1259,6 @@ class _LeaseTestDriver(CommonDriverMixin[_LeaseTestConfig]):
     __slots__ = ("__weakref__",)
 
 
-class _RecordingSlotLease:
-    """Lease double identified by slot_index and generation."""
-
-    __slots__ = ("generation", "slot_index")
-
-    def __init__(self, slot_index: int = 7, generation: int = 3) -> None:
-        self.slot_index = slot_index
-        self.generation = generation
-
-
 class _SelfReleasingLease:
     """Lease double exposing a synchronous release() method."""
 
@@ -1275,45 +1271,23 @@ class _SelfReleasingLease:
         self.releases += 1
 
 
-class _RecordingBroker:
-    """Broker double recording acquire and release calls."""
+class _RecordingLeaseSource:
+    """Protocol-conforming SyncBrokerLeaseSource double recording acquire and quarantine calls."""
 
     def __init__(self, *, fail_acquire: bool = False, lease: Any = None) -> None:
         self.fail_acquire = fail_acquire
-        self.lease = lease if lease is not None else _RecordingSlotLease()
-        self.acquired: list[tuple[int, int]] = []
-        self.released: list[tuple[int, int]] = []
+        self.lease = lease if lease is not None else _SelfReleasingLease()
+        self.acquired: list[tuple[str | None, int | None]] = []
+        self.quarantined: list[Any] = []
 
-    def acquire(self, pid: int, timeout_ms: int = 5000) -> Any:
-        self.acquired.append((pid, timeout_ms))
+    def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
+        self.acquired.append((bind_key, worker_id))
         if self.fail_acquire:
             return None
         return self.lease
 
-    def release(self, slot_index: int, generation: int) -> None:
-        self.released.append((slot_index, generation))
-
-
-class _RecordingLeaseTable:
-    """Lease table double for brokers exposing broker.lease_table."""
-
-    def __init__(self, lease: _RecordingSlotLease) -> None:
-        self.lease = lease
-        self.released: list[tuple[int, int]] = []
-
-    def acquire(self, pid: int) -> _RecordingSlotLease:
-        _ = pid
-        return self.lease
-
-    def release(self, slot_index: int, generation: int) -> None:
-        self.released.append((slot_index, generation))
-
-
-class _TableBackedBroker:
-    """Broker double delegating acquire and release to lease_table."""
-
-    def __init__(self, lease: _RecordingSlotLease) -> None:
-        self.lease_table = _RecordingLeaseTable(lease)
+    def quarantine(self, lease: Any) -> None:
+        self.quarantined.append(lease)
 
 
 class _RecordingLeaseClient:
@@ -1336,45 +1310,44 @@ def _direct_and_arg_referents(obj: Any) -> list[Any]:
     return expanded
 
 
-@pytest.mark.parametrize("shape", ["broker_release", "self_releasing", "lease_table"])
+@pytest.mark.parametrize("shape", ["native_broker", "sync_transport", "self_releasing"])
 def test_lease_releaser_invokes_expected_broker_release_shape(shape: str) -> None:
-    """_lease_releaser invokes the matching release path for every broker shape."""
-    if shape == "broker_release":
-        lease = _RecordingSlotLease(slot_index=4, generation=9)
-        broker = _RecordingBroker(lease=lease)
-        plan = _BrokerLeasePlan(broker)
-        _lease_releaser(broker, plan, lease)()
-        assert broker.released == [(4, 9)]
-    elif shape == "self_releasing":
-        self_lease = _SelfReleasingLease()
-        broker = _RecordingBroker(lease=self_lease)
-        plan = _BrokerLeasePlan(broker)
-        _lease_releaser(broker, plan, self_lease)()
-        assert self_lease.releases == 1
-        assert broker.released == []
+    """_lease_releaser invokes the matching release path for every typed broker shape."""
+    if shape == "native_broker":
+        broker = LeaseBroker(pool_size=1, max_overflow=0)
+        grant = broker.acquire(1, 0, 500, 0)
+        assert grant is not None
+        assert broker.stats().active_leases == 1
+        _lease_releaser(broker, grant)()
+        assert broker.stats().active_leases == 0
+        assert broker.stats().total_released == 1
+    elif shape == "sync_transport":
+        transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+        lease = transport.acquire(worker_id=1)
+        assert transport.metrics().active_leases == 1
+        _lease_releaser(transport, lease)()
+        assert transport.metrics().active_leases == 0
+        assert transport.metrics().total_released == 1
     else:
-        lease = _RecordingSlotLease(slot_index=11, generation=2)
-        table_broker = _TableBackedBroker(lease)
-        plan = _BrokerLeasePlan(table_broker)
-        _lease_releaser(table_broker, plan, lease)()
-        assert table_broker.lease_table.released == [(11, 2)]
+        self_lease = _SelfReleasingLease()
+        source = _RecordingLeaseSource(lease=self_lease)
+        assert isinstance(source, SyncBrokerLeaseSource)
+        _lease_releaser(source, self_lease)()
+        assert self_lease.releases == 1
 
 
 def test_lease_releaser_holds_no_driver_reference() -> None:
-    """_lease_releaser references only the broker, plan, and lease, allowing driver collection."""
-    lease = _RecordingSlotLease(slot_index=5, generation=1)
-    broker = _RecordingBroker(lease=lease)
+    """_lease_releaser references only the broker and lease, allowing driver collection."""
+    broker = LeaseBroker(pool_size=1, max_overflow=0)
     driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
-    plan = driver._lease_plan()
     client = _RecordingLeaseClient()
     assert driver._attach_checkout_lease(client) is True
     assert len(client.attached) == 1
+    assert broker.stats().active_leases == 1
     releaser = client.attached[0]
 
     referents = _direct_and_arg_referents(releaser)
     assert any(ref is broker for ref in referents)
-    assert any(ref is plan for ref in referents)
-    assert any(ref is lease for ref in referents)
     assert all(ref is not driver for ref in referents)
 
     driver_ref = weakref.ref(driver)
@@ -1383,67 +1356,109 @@ def test_lease_releaser_holds_no_driver_reference() -> None:
     assert driver_ref() is None
 
     releaser()
-    assert broker.released == [(5, 1)]
+    assert broker.stats().active_leases == 0
+    assert broker.stats().total_released == 1
 
 
 @pytest.mark.parametrize(
     ("broker_mode", "expected_attached"),
     [
         ("none", False),
-        ("granted", True),
+        ("native", True),
+        ("sync_source", True),
     ],
 )
 def test_attach_checkout_lease_behavior(broker_mode: str, expected_attached: bool) -> None:
     """_attach_checkout_lease attaches a callable on granted acquire and skips when no broker is attached."""
     client = _RecordingLeaseClient()
-    broker = None if broker_mode == "none" else _RecordingBroker(lease=_RecordingSlotLease(slot_index=8, generation=6))
-
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
-    attached = driver._attach_checkout_lease(client, timeout_ms=250)
-    assert attached is expected_attached
-
-    if expected_attached:
-        assert broker is not None
-        assert len(broker.acquired) == 1
-        assert broker.acquired[0][1] == 250
+    if broker_mode == "none":
+        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=None)
+        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
+        assert client.attached == []
+    elif broker_mode == "native":
+        native = LeaseBroker(pool_size=1, max_overflow=0)
+        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=native)
+        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
+        assert native.stats().active_leases == 1
         assert len(client.attached) == 1
         assert callable(client.attached[0])
         client.attached[0]()
-        assert broker.released == [(8, 6)]
+        assert native.stats().active_leases == 0
     else:
-        assert client.attached == []
+        self_lease = _SelfReleasingLease()
+        source = _RecordingLeaseSource(lease=self_lease)
+        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
+        assert len(source.acquired) == 1
+        assert len(client.attached) == 1
+        client.attached[0]()
+        assert self_lease.releases == 1
 
 
 def test_attach_checkout_lease_raises_when_the_broker_refuses() -> None:
     """A refused checkout lease raises ``PoolExhaustedError`` and attaches nothing."""
     client = _RecordingLeaseClient()
-    broker = _RecordingBroker(fail_acquire=True)
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+    source = _RecordingLeaseSource(fail_acquire=True)
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
 
     with pytest.raises(PoolExhaustedError, match=r"within 0\.25s"):
         driver._attach_checkout_lease(client, timeout_ms=250)
 
-    assert broker.acquired[0][1] == 250
+    assert len(source.acquired) == 1
     assert client.attached == []
 
 
 def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> None:
     """A config without ``acquire_timeout`` waits 30 seconds for a lease, matching the native pools."""
-    broker = _RecordingBroker(lease=_RecordingSlotLease(slot_index=1, generation=1))
+    broker = LeaseBroker(pool_size=1, max_overflow=0)
     driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
 
-    driver._acquire_broker_lease()
-
-    assert broker.acquired[0][1] == 30_000
+    assert driver._lease_timeout_ms() == 30_000
 
 
-def test_acquire_broker_lease_calls_recording_broker() -> None:
-    """_acquire_broker_lease acquires a lease on a recording broker with the requested timeout."""
-    lease = _RecordingSlotLease(slot_index=3, generation=7)
-    broker = _RecordingBroker(lease=lease)
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+def test_acquire_broker_lease_supports_native_transport_and_custom_source() -> None:
+    """_acquire_broker_lease works with LeaseBroker, SyncSHMBrokerTransport, and SyncBrokerLeaseSource."""
+    native = LeaseBroker(pool_size=1, max_overflow=0)
+    native_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=native)
+    grant = native_driver._acquire_broker_lease(timeout_ms=125)
+    assert grant is not None
+    assert native.stats().active_leases == 1
+    native_driver._release_pid_lease(grant)
+    assert native.stats().active_leases == 0
 
-    acquired = driver._acquire_broker_lease(timeout_ms=125)
-    assert acquired is lease
-    assert len(broker.acquired) == 1
-    assert broker.acquired[0][1] == 125
+    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=transport)
+    sync_lease = transport_driver._acquire_broker_lease(timeout_ms=125)
+    assert transport.metrics().active_leases == 1
+    transport_driver._release_pid_lease(sync_lease)
+    assert transport.metrics().active_leases == 0
+
+    self_lease = _SelfReleasingLease()
+    source = _RecordingLeaseSource(lease=self_lease)
+    source_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+    acquired = source_driver._acquire_broker_lease(timeout_ms=125)
+    assert acquired is self_lease
+    assert len(source.acquired) == 1
+    source_driver._release_pid_lease(acquired)
+    assert self_lease.releases == 1
+
+
+def test_driver_rejects_non_conforming_broker_without_quarantine() -> None:
+    """CommonDriverMixin rejects duck-typed brokers lacking quarantine() with TypeError."""
+
+    class _AcquireReleaseOnlyBroker:
+        def acquire(self, pid: int, timeout_ms: int = 5000) -> object:
+            _ = (pid, timeout_ms)
+            return object()
+
+        def release(self, slot_index: int, generation: int) -> None:
+            _ = (slot_index, generation)
+
+    with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        _LeaseTestDriver(_LeaseTestConfig(), broker=cast("Any", _AcquireReleaseOnlyBroker()))
+    with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        _LeaseTestDriver(_LeaseTestConfig(), broker=cast("Any", object()))
+
+    async_transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    async_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=async_transport)
+    assert async_driver.broker is async_transport

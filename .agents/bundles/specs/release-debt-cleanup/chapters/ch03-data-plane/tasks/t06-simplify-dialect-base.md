@@ -6,7 +6,7 @@ title: "Simplify shared SQLAlchemy dialect base"
 description: "Read __cause__ directly, keep one SQLAlchemy-boundary except in is_disconnect, inline _is_disconnect_common, and merge the twin import_dbapi binders."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -26,13 +26,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 7c777fa8
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "direct __cause__, single except Exception in is_disconnect, shared __init_subclass__, 355 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 7c777fa8
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

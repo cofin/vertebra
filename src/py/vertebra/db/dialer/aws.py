@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import ssl
 from collections.abc import Callable
 from typing import Any, Final
 from urllib.parse import quote
@@ -18,15 +17,9 @@ from vertebra.db.dialer._base import (
     validate_dialer_non_empty,
     validate_dialer_port,
 )
-from vertebra.db.driver._cloud_auth import (
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
-    DatabaseTokenProvider,
-)
+from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.typing import ImproperConfigurationError
-
-_POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
-_MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
 
 __all__ = (
     "AsyncAwsAuroraDsqlDialer",
@@ -35,12 +28,6 @@ __all__ = (
     "SyncAwsRdsDialer",
     "aws_rds_root_ca_pem",
 )
-
-
-def _ambient_aws_region() -> str | None:
-    """Return `AWS_REGION` or `AWS_DEFAULT_REGION` when set in the process environment."""
-    raw = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
-    return raw or None
 
 
 class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
@@ -452,32 +439,14 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         return self._username
 
     @property
-    def database(self) -> str:
-        """Return the default database name used in `connection_kwargs()`."""
-        return self._database
-
-    @property
     def ca_pem(self) -> str | None:
         """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
         return self._ca_pem
 
     @property
-    def ssl_context(self) -> ssl.SSLContext:
-        """Return the cached `verify-full` client `ssl.SSLContext`."""
-        return self._ssl_context
-
-    @property
     def token_provider(self) -> DatabaseTokenProvider:
         """Return the `DatabaseTokenProvider` minting Aurora DSQL IAM tokens."""
         return self._token_provider
-
-    def build_tls_context(self, *, ca_pem: str | None = None) -> ssl.SSLContext:
-        """Construct a fresh `verify-full` `ssl.SSLContext` using WebPKI roots or `ca_pem`."""
-        return build_verify_full_tls_context(self._ca_pem if ca_pem is None else ca_pem)
-
-    def invalidate_token(self) -> None:
-        """Clear any cached Aurora DSQL IAM token snapshot."""
-        self._token_provider.invalidate()
 
     def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
         """Return driver-ready `PostgreSQLConfig` keyword arguments for Aurora DSQL."""
@@ -529,3 +498,13 @@ class AsyncAwsAuroraDsqlDialer(_AsyncTokenDialerMixin, _BaseAwsAuroraDsqlDialer)
     """Asynchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
+
+
+_POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
+_MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
+
+
+def _ambient_aws_region() -> str | None:
+    """Return `AWS_REGION` or `AWS_DEFAULT_REGION` when set in the process environment."""
+    raw = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+    return raw or None

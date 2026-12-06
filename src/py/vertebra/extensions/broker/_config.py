@@ -1,0 +1,95 @@
+"""Configuration, metric, message, and statement plan structs for the SHM broker."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+import msgspec
+
+__all__ = (
+    "BrokerConfig",
+    "BrokerMetrics",
+    "ChannelMessage",
+    "PoolMetrics",
+    "StatementPlan",
+)
+
+
+class ChannelMessage(msgspec.Struct, frozen=True, gc=False, array_like=True):
+    """Zero-GC message envelope exchanged over broker pub/sub channels."""
+
+    channel: str
+    payload: bytes
+    timestamp_ns: int = 0
+    lease_id: str | None = None
+
+
+class BrokerConfig(msgspec.Struct, frozen=True, gc=False):
+    """Configuration for shared-memory connection leasing and statement caching."""
+
+    pool_size: int = 20
+    max_overflow: int = 10
+    lease_ttl_ms: int = 30_000
+    acquire_timeout_ms: int = 5_000
+    statement_cache_capacity: int = 512
+    shm_name: str | None = None
+    role: Literal["owner", "worker"] = "owner"
+    state_key: str = "db_broker"
+    metrics_state_key: str = "db_broker_metrics"
+    socket_path: str | None = None
+    attach_secret: bytes | str | None = None
+
+    def __repr__(self) -> str:
+        """Return diagnostic string with attach credentials redacted."""
+        secret_repr = "'[REDACTED]'" if self.attach_secret is not None else "None"
+        return (
+            f"BrokerConfig(pool_size={self.pool_size}, max_overflow={self.max_overflow}, "
+            f"lease_ttl_ms={self.lease_ttl_ms}, acquire_timeout_ms={self.acquire_timeout_ms}, "
+            f"statement_cache_capacity={self.statement_cache_capacity}, "
+            f"shm_name={self.shm_name!r}, role={self.role!r}, "
+            f"socket_path={self.socket_path!r}, attach_secret={secret_repr})"
+        )
+
+
+class PoolMetrics(msgspec.Struct, frozen=True, gc=False):
+    """Point-in-time and cumulative lease metrics for a named broker partition."""
+
+    pool_name: str
+    pool_id: int
+    active_leases: int = 0
+    quarantined: int = 0
+    total_acquired: int = 0
+    total_released: int = 0
+    total_reclaimed: int = 0
+    total_quarantined: int = 0
+    total_disposed: int = 0
+
+
+class BrokerMetrics(msgspec.Struct, frozen=True):
+    """Cumulative and point-in-time metrics for broker and statement cache."""
+
+    active_leases: int = 0
+    primary_in_use: int = 0
+    overflow_in_use: int = 0
+    waiting_threads: int = 0
+    quarantined: int = 0
+    total_acquired: int = 0
+    total_released: int = 0
+    total_expired: int = 0
+    total_timeouts: int = 0
+    total_reclaimed: int = 0
+    total_quarantined: int = 0
+    total_disposed: int = 0
+    statement_cache_hits: int = 0
+    statement_cache_misses: int = 0
+    statement_cache_evictions: int = 0
+    pools: dict[str, PoolMetrics] = msgspec.field(default_factory=dict)
+
+
+class StatementPlan(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
+    """Compiled statement and ordered bind-parameter plan."""
+
+    sql_hash: int
+    dialect: str
+    compiled_sql: str
+    param_names: tuple[str, ...]

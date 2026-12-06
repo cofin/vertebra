@@ -64,15 +64,15 @@ def _normalize_ttl(expiration_time: int | None) -> float | None:
     return float(expiration_time)
 
 
-class _BaseCacheRegion:
+class _BaseCacheRegion[StoreT: SyncCacheStore | AsyncCacheStore]:
     """Shared expiration configuration across sync and async cache regions."""
 
     __slots__ = ("_expiration_time", "_store")
 
     _expiration_time: int
-    _store: Any
+    _store: StoreT
 
-    def __init__(self, store: Any, *, expiration_time: int = 3600) -> None:
+    def __init__(self, store: StoreT, *, expiration_time: int = 3600) -> None:
         self._store = store
         self._expiration_time = expiration_time
 
@@ -90,12 +90,10 @@ class _BaseCacheRegion:
         return self
 
 
-class SyncCacheRegion(_BaseCacheRegion):
+class SyncCacheRegion(_BaseCacheRegion[SyncCacheStore]):
     """Synchronous cache region implementing Advanced Alchemy's ``SyncCacheRegionProtocol``."""
 
     __slots__ = ()
-
-    _store: SyncCacheStore
 
     def __init__(self, store: SyncCacheStore, *, expiration_time: int = 3600) -> None:
         """Initialize a synchronous cache region backed by ``store``."""
@@ -137,12 +135,10 @@ class SyncCacheRegion(_BaseCacheRegion):
         self._store.clear()
 
 
-class AsyncCacheRegion(_BaseCacheRegion):
+class AsyncCacheRegion(_BaseCacheRegion[AsyncCacheStore]):
     """Asynchronous cache region implementing Advanced Alchemy's ``AsyncCacheRegionProtocol``."""
 
     __slots__ = ()
-
-    _store: AsyncCacheStore
 
     def __init__(self, store: AsyncCacheStore, *, expiration_time: int = 3600) -> None:
         """Initialize an asynchronous cache region backed by ``store``."""
@@ -222,10 +218,7 @@ def msgspec_model_serializer(
     format: Literal["msgpack", "json"] = "msgpack",
 ) -> bytes:
     """Serialize a SQLAlchemy model or schema value to MessagePack or JSON bytes via msgspec."""
-    try:
-        mapper = sa_inspect(value.__class__)
-    except Exception:
-        mapper = None
+    mapper = sa_inspect(value.__class__, raiseerr=False)
 
     if mapper is not None:
         data: dict[str, object] = {
@@ -268,13 +261,7 @@ def msgspec_model_deserializer[T](
     serialized_model = parsed.pop(_MODEL_KEY, None)
     parsed.pop(_TABLE_KEY, None)
 
-    try:
-        sa_inspect(schema_type)
-        is_sa_model = True
-    except Exception:
-        is_sa_model = False
-
-    if is_sa_model:
+    if sa_inspect(schema_type, raiseerr=False) is not None:
         if serialized_model and serialized_model != schema_type.__name__:
             msg = f"Cannot deserialize {serialized_model} data as {schema_type.__name__}"
             raise ValueError(msg)

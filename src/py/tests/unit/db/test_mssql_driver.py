@@ -1843,9 +1843,14 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
 class _RecordingLeaseGrant:
     """Minimal lease grant returned by `_RecordingBroker`."""
 
-    def __init__(self, slot_index: int, generation: int) -> None:
+    def __init__(self, broker: _RecordingBroker, slot_index: int, generation: int) -> None:
+        self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
+
+    def release(self) -> None:
+        """Release this lease grant back to its recording broker."""
+        self._broker.release(self.slot_index, self.generation)
 
 
 class _RecordingBroker:
@@ -1857,19 +1862,28 @@ class _RecordingBroker:
         self.release_calls: int = 0
         self._generation: int = 0
 
-    def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant | None:
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLeaseGrant | None:
         """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
-        _ = (pid, timeout_ms, bind_key_hash)
+        _ = (bind_key, worker_id)
         self.acquire_calls += 1
         if self.refuse:
             return None
         self._generation += 1
-        return _RecordingLeaseGrant(slot_index=0, generation=self._generation)
+        return _RecordingLeaseGrant(self, slot_index=0, generation=self._generation)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a release call."""
         _ = (slot_index, generation)
         self.release_calls += 1
+
+    def quarantine(self, lease: Any, /) -> None:
+        """Record quarantine for protocol conformance."""
+        _ = lease
 
 
 class _AsyncRecordingBroker:
@@ -1889,14 +1903,23 @@ class _AsyncRecordingBroker:
         """Return the number of recorded release calls."""
         return self._inner.release_calls
 
-    async def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant | None:
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLeaseGrant | None:
         """Record an async acquire attempt and return ``None`` on refusal or a grant."""
         await asyncio.sleep(0)
-        return self._inner.acquire(pid, timeout_ms=timeout_ms, bind_key_hash=bind_key_hash)
+        return self._inner.acquire(bind_key=bind_key, worker_id=worker_id)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a release call."""
         self._inner.release(slot_index, generation)
+
+    async def quarantine(self, lease: Any, /) -> None:
+        """Record quarantine for protocol conformance."""
+        self._inner.quarantine(lease)
 
 
 def test_sync_mssql_driver_native_cursor_query_matrix() -> None:

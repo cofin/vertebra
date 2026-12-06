@@ -9,14 +9,14 @@ import os
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ("ObjectStoreStaging",)
 
@@ -220,7 +220,7 @@ class ObjectStoreStaging:
         if isinstance(store, AsyncObjectStore):
             return store, cls._resolve_store_key(store, uri)
         if isinstance(store, SyncObjectStore):
-            if getattr(store, "scheme", "") == "memory":
+            if store.scheme == "memory":
                 return store, cls._resolve_store_key(store, uri)
             async_store = store.to_async()
             return async_store, cls._resolve_store_key(async_store, uri)
