@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import time
 import urllib.parse
 import uuid
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkab
 
 import msgspec
 
+from vertebra._vertebra import DatabaseError
 from vertebra.db.driver._resp_queue import (
     AsyncRESPQueueStore,
     RESPQueueStoreBase,
@@ -43,6 +44,8 @@ __all__ = (
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
 )
+
+logger = logging.getLogger(__name__)
 
 _PROMOTE_SCHEDULED_LUA = """
 local scheduled_key = KEYS[1]
@@ -416,8 +419,14 @@ class RESPStreamQueueBackend:
             },
         )
         if self._sync_notification_source is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self._sync_notification_source.publish("vertebra_queue_wakeup", envelope.lane)
+            except DatabaseError as exc:
+                logger.warning(
+                    "Failed to publish queue wakeup notification for lane %s: %s",
+                    envelope.lane,
+                    exc,
+                )
 
         return msgspec.structs.replace(envelope, receipt_handle=entry_id)
 
@@ -441,8 +450,14 @@ class RESPStreamQueueBackend:
             },
         )
         if self._notification_source is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._notification_source.publish("vertebra_queue_wakeup", envelope.lane)
+            except DatabaseError as exc:
+                logger.warning(
+                    "Failed to publish queue wakeup notification for lane %s: %s",
+                    envelope.lane,
+                    exc,
+                )
 
         return msgspec.structs.replace(envelope, receipt_handle=entry_id)
 
@@ -495,13 +510,16 @@ class RESPStreamQueueBackend:
             if len(claimed) >= batch_size:
                 break
             stream_key = f"{self._prefix}:lane:{lane}"
-            with contextlib.suppress(Exception):
+            try:
                 await self._client.xgroup_create(
                     stream_key,
                     consumer_group,
                     id="0",
                     mkstream=True,
                 )
+            except DatabaseError as exc:
+                if not str(exc).startswith("BUSYGROUP"):
+                    raise
 
             remaining = batch_size - len(claimed)
             _, recovered_entries, _ = await self._client.xautoclaim(

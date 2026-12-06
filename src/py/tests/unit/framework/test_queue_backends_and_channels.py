@@ -6,6 +6,7 @@ import ast
 import asyncio
 import contextlib
 import inspect
+import logging
 import sys
 import time
 import types
@@ -30,6 +31,7 @@ from tests.unit.framework.queue_test_doubles import (
     InMemoryRESPQueueStoreDriver,
     StatefulAsyncQueueStore,
 )
+from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError
 from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore, SyncOracleQueueStore
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 from vertebra.db.adapters.postgres.queue import AsyncPostgresQueueStore, SyncPostgresQueueStore
@@ -1233,3 +1235,178 @@ async def test_postgres_executor_nack_dlq_uses_single_atomic_cte_statement() -> 
     assert len(executor.executed_sql) == 1
     assert "WITH del AS" in executor.executed_sql[0]
     assert len(await owner.list_dlq()) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("backend_cls", "backend_url"),
+    [
+        (RedisQueueBackend, "redis://127.0.0.1:6379/0"),
+        (ValkeyQueueBackend, "valkey://127.0.0.1:6379/0"),
+    ],
+    ids=["redis", "valkey"],
+)
+async def test_resp_enqueue_logs_warning_on_wakeup_client_error_and_propagates_non_client_errors(
+    backend_cls: type[Any],
+    backend_url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Enqueue and enqueue_sync succeed and warn on DatabaseError wakeup failures while propagating other errors."""
+
+    class _FailingAsyncNotifier:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def publish(self, channel: str, message: str) -> None:
+            del channel, message
+            raise self._exc
+
+    class _FailingSyncNotifier:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def publish(self, channel: str, message: str) -> None:
+            del channel, message
+            raise self._exc
+
+    class _MinimalSyncClient:
+        def __init__(self) -> None:
+            self.added: list[tuple[str, dict[str, Any]]] = []
+
+        def xadd(
+            self,
+            stream: str,
+            fields: dict[str, Any],
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> str:
+            del id, maxlen, approximate
+            self.added.append((stream, dict(fields)))
+            return f"1-{len(self.added)}"
+
+        def zadd(self, key: str, mapping: dict[str, float]) -> int:
+            del key, mapping
+            return 1
+
+        def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            del key, value, nx, px
+            return True
+
+        def get(self, key: str) -> str | None:
+            del key
+            return None
+
+        def publish(self, channel: str, message: Any) -> int:
+            del channel, message
+            return 0
+
+        def close(self) -> None:
+            return None
+
+    async_client = FakeRedisStreamClient()
+    sync_client = _MinimalSyncClient()
+    backend = backend_cls(
+        QueueConfig(backend_url=backend_url),
+        client=async_client,
+        sync_client=sync_client,
+        notification_source=_FailingAsyncNotifier(OperationalError("pubsub unavailable")),
+        sync_notification_source=_FailingSyncNotifier(ConnectionFailure("socket closed")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=resp_queue_mod.__name__):
+        async_env = await backend.enqueue(TaskEnvelope(task_id="w-async", task_name="job", lane="io"))
+        sync_env = backend.enqueue_sync(TaskEnvelope(task_id="w-sync", task_name="job", lane="agent"))
+
+    assert async_env.receipt_handle is not None
+    assert sync_env.receipt_handle == "1-1"
+    assert len(async_client._streams["vtb:queue:lane:io"]) == 1
+    assert len(sync_client.added) == 1
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("io" in msg and "pubsub unavailable" in msg for msg in warning_messages)
+    assert any("agent" in msg and "socket closed" in msg for msg in warning_messages)
+
+    buggy_backend = backend_cls(
+        QueueConfig(backend_url=backend_url),
+        client=FakeRedisStreamClient(),
+        sync_client=_MinimalSyncClient(),
+        notification_source=_FailingAsyncNotifier(TypeError("unexpected bug")),
+        sync_notification_source=_FailingSyncNotifier(TypeError("unexpected sync bug")),
+    )
+    with pytest.raises(TypeError, match="unexpected bug"):
+        await buggy_backend.enqueue(TaskEnvelope(task_id="w-bug-a", task_name="job", lane="io"))
+    with pytest.raises(TypeError, match="unexpected sync bug"):
+        buggy_backend.enqueue_sync(TaskEnvelope(task_id="w-bug-s", task_name="job", lane="io"))
+
+
+@pytest.mark.anyio
+async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create_errors() -> None:
+    """xgroup_create ignores BUSYGROUP DatabaseError and re-raises every other error."""
+
+    class _XGroupErrorClient(FakeRedisStreamClient):
+        def __init__(self, exc: Exception) -> None:
+            super().__init__()
+            self._exc = exc
+
+        async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> bool:
+            del stream, group, id, mkstream
+            raise self._exc
+
+    busy_client = _XGroupErrorClient(ProgrammingError("BUSYGROUP Consumer Group name already exists"))
+    busy_backend = RedisQueueBackend(QueueConfig(backend_url="redis://127.0.0.1:6379/0"), client=busy_client)
+    await busy_backend.enqueue(TaskEnvelope(task_id="bg-1", task_name="work", lane="io"))
+    claimed = await busy_backend.dequeue(["io"], batch_size=1)
+    assert [env.task_id for env in claimed] == ["bg-1"]
+
+    wrongtype_backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(
+            ProgrammingError("WRONGTYPE Operation against a key holding the wrong kind of value")
+        ),
+    )
+    with pytest.raises(ProgrammingError, match="WRONGTYPE"):
+        await wrongtype_backend.dequeue(["io"], batch_size=1)
+
+    readonly_backend = ValkeyQueueBackend(
+        QueueConfig(backend_url="valkey://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(OperationalError("READONLY You can't write against a read only replica.")),
+    )
+    with pytest.raises(OperationalError, match="READONLY"):
+        await readonly_backend.dequeue(["io"], batch_size=1)
+
+    non_client_backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(RuntimeError("BUSYGROUP spoofed")),
+    )
+    with pytest.raises(RuntimeError, match="BUSYGROUP spoofed"):
+        await non_client_backend.dequeue(["io"], batch_size=1)
+
+
+@pytest.mark.anyio
+async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly() -> None:
+    """Redis and Valkey stream adapters inherit identical members once and Valkey aclose awaits without probing."""
+    shared_async = ("__init__", "xgroup_create", "xack", "xautoclaim", "xdel", "set", "get")
+    for member in shared_async:
+        assert member not in redis_queue_mod._RedisStreamAdapter.__dict__
+        assert member not in valkey_queue_mod._ValkeyStreamAdapter.__dict__
+        assert member in resp_queue_mod._BaseRESPStreamAdapter.__dict__
+
+    shared_sync = ("__init__", "set", "get", "publish", "close")
+    for member in shared_sync:
+        assert member not in redis_queue_mod._SyncRedisStreamAdapter.__dict__
+        assert member not in valkey_queue_mod._SyncValkeyStreamAdapter.__dict__
+        assert member in resp_queue_mod._BaseSyncRESPStreamAdapter.__dict__
+
+    aclose_src = inspect.getsource(valkey_queue_mod._ValkeyStreamAdapter.aclose)
+    assert "__await__" not in aclose_src
+
+    closed = False
+
+    class _FakeAsyncValkey:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    adapter = valkey_queue_mod._ValkeyStreamAdapter(_FakeAsyncValkey())
+    await adapter.aclose()
+    assert closed is True
