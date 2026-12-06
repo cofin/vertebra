@@ -18,7 +18,7 @@ from vertebra.agent.mcp.models import (
     MCP_SESSION_PROTOCOL_VERSION,
     SESSION_PROTOCOL_VERSIONS,
 )
-from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
+from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_response
 from vertebra.agent.mcp.protocol import (
     MCP_HTTP_ACCEPT,
     SESSION_NAME_FIELDS,
@@ -500,12 +500,12 @@ class MCPStreamableHttpClient:
             request = msgspec.convert(value, MCPInputRequest)
             if request.method not in self._handlers:
                 raise MCPInputPending(result)
-            _check_request(request, self._capabilities)
+            check_request(request, self._capabilities)
             requests[key] = request
         responses = {}
         for key, request in requests.items():
             reply = await maybe_await(self._handlers[request.method](request.params or {}))
-            responses[key] = _check_response(request, dict(reply))
+            responses[key] = check_response(request, dict(reply))
         return responses
 
     def _remember_tools(self, result: dict[str, Any]) -> None:

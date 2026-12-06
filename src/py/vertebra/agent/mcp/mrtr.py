@@ -152,7 +152,8 @@ def _valid_url(value: Any, allowed_schemes: tuple[str, ...] = ("http", "https"))
     return url.scheme in allowed_schemes and bool(url.netloc or (url.scheme == "file" and url.path.startswith("/")))
 
 
-def _check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
+def check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
+    """Validate an MCP server-to-client input request against declared client capabilities."""
     capability = _CAPABILITIES.get(request.method)
     if capability is None:
         raise _invalid("Unsupported MCP input request")
@@ -241,7 +242,8 @@ def _form_value(value: Any, schema: Mapping[str, Any]) -> bool:
             return choices is not None
 
 
-def _check_response(request: MCPInputRequest, value: Any) -> dict[str, Any]:
+def check_response(request: MCPInputRequest, value: Any) -> dict[str, Any]:
+    """Validate and normalize a client response to an MCP input request."""
     if not isinstance(value, dict):
         raise _invalid("MCP input response must be an object")
     params = request.params or {}
@@ -327,7 +329,7 @@ class MRTRManager:
         if not all(isinstance(name, str) and name for name in requested.input_requests):
             raise _invalid("MCP input request names must be nonempty strings")
         for request in requested.input_requests.values():
-            _check_request(request, capabilities)
+            check_request(request, capabilities)
         identifier = secrets.token_urlsafe(32)
         now = self._clock()
         record = MCPContinuationRecord(
@@ -379,9 +381,9 @@ class MRTRManager:
         received = dict(requested.received_responses)
         missing: dict[str, MCPInputRequest] = {}
         for name, request in requested.input_requests.items():
-            _check_request(request, capabilities)
+            check_request(request, capabilities)
             if name in incoming:
-                received[name] = _check_response(request, incoming[name])
+                received[name] = check_response(request, incoming[name])
             else:
                 missing[name] = request
         if not self._store.take(identifier, self._clock()):

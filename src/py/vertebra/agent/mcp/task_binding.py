@@ -10,7 +10,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
+from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_response
 from vertebra.agent.mcp.tasks import MCPTaskStore, TaskLookupError, TaskRecord
 
 __all__ = ["MCP_TASKS_EXTENSION", "TasksBinding"]
@@ -118,8 +118,8 @@ class TasksBinding:
                 raise JSONRPCException(
                     JSONRPCError(code=INTERNAL_ERROR, message="Invalid stored task input request")
                 ) from None
-            _check_request(request, capabilities)
-            return _check_response(request, value)
+            check_request(request, capabilities)
+            return check_response(request, value)
 
         try:
             await self.store.submit_input_responses(_task_id(params), context.identity.owner_key(), responses, validate)

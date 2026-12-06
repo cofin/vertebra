@@ -23,9 +23,12 @@ if TYPE_CHECKING:
     from vertebra.agent.core.context import AgentContext
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.schema import ToolSpec
+    from vertebra.agent.core.sse import SseStreamBroker
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.extensions import ExtensionBinding
     from vertebra.agent.mcp.mrtr import MRTRManager
+    from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSessionStore
+    from vertebra.agent.mcp.tasks import MCPTaskStore
 
 __all__ = [
     "HEADER_MISMATCH",
@@ -190,11 +193,11 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Hide app-only tools from ``tools/list`` when caller capabilities lack the UI extension."""
     cache_url: str | None = None
     """Optional `vertebra.cache` backend URL for distributed sessions, tasks, and SSE replay."""
-    session_store: Any | None = None
+    session_store: "MCPSessionStore | CacheMCPSessionStore | None" = None
     """Optional pre-configured MCP session store overriding `cache_url` and in-memory defaults."""
-    task_store: Any | None = None
+    task_store: "MCPTaskStore | None" = None
     """Optional pre-configured MCP task store overriding `cache_url` and in-memory defaults."""
-    stream_broker: Any | None = None
+    stream_broker: "SseStreamBroker | None" = None
     """Optional pre-configured SSE stream broker overriding `cache_url` and in-memory defaults."""
 
     def __post_init__(self) -> None:

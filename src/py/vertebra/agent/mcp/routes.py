@@ -17,6 +17,7 @@ import msgspec
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra.agent.a2a.routes import _ResolvedIdentitySource
 from vertebra.agent.core._async import aclose_quietly
+from vertebra.agent.core._validation import cors_allow_origin, match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure
@@ -372,16 +373,15 @@ class MCPHttpHandler:
         if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
             request_host = lower.get("host")
             request_origin = lower.get("origin")
+            config = self.service.config
             if (
                 "host" not in lower.duplicates
-                and self.service._is_host_allowed(request_host)
+                and match_allowed_host(request_host, config.allowed_hosts)
                 and "origin" not in lower.duplicates
-                and self.service._is_origin_allowed(request_origin, request_host)
+                and origin_allowed(request_origin, request_host, config.allowed_origins)
             ):
                 resolved_origin = (
-                    self.service._cors_allow_origin(request_origin, request_host)
-                    if request_origin is not None
-                    else None
+                    cors_allow_origin(request_origin, request_host, config) if request_origin is not None else None
                 )
                 authorized = await policy.authorize(lower, validated_origin=resolved_origin)
                 if isinstance(authorized, MCPHttpResponse):

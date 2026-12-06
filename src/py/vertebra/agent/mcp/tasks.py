@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import anyio
 import msgspec
@@ -36,6 +36,9 @@ from vertebra.cache import AsyncCacheStore
 from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework.queues.service import QueueService
 
 MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 _UNSCOPED_OWNER: Any = object()
@@ -130,7 +133,7 @@ class MCPTaskStore:
     def __init__(
         self,
         config: MCPTaskConfig | None = None,
-        queue_service: Any | None = None,
+        queue_service: "QueueService | None" = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
@@ -187,17 +190,18 @@ class MCPTaskStore:
         """Schedule async task execution through the configured QueueService."""
         if self.queue_service is None:
             return None
+        resolved_lane = cast("TaskLane", lane)
         if (
             callable(getattr(self.queue_service, "register", None))
             and isinstance(getattr(self.queue_service, "registered_tasks", None), dict)
             and task_name not in self.queue_service.registered_tasks
         ):
-            self.queue_service.register(TaskDef(name=task_name, fn=runner, lane=cast("TaskLane", lane)))
+            self.queue_service.register(TaskDef(name=task_name, fn=runner, lane=resolved_lane))
         return await maybe_await(
             self.queue_service.enqueue(
                 task_name,
                 task_id=task_id,
-                lane=lane,
+                lane=resolved_lane,
                 idempotency_key=task_id,
                 **kwargs,
             )
@@ -654,7 +658,7 @@ class CacheMCPTaskStore(MCPTaskStore):
         cache_url: str = "memory://",
         key_prefix: str = "vtb:mcp:task:",
         config: MCPTaskConfig | None = None,
-        queue_service: Any | None = None,
+        queue_service: "QueueService | None" = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,

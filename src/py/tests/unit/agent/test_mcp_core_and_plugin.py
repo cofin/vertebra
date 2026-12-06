@@ -2979,3 +2979,83 @@ async def test_mcp_skills_read_file_and_client_methods() -> None:
         await client.set_logging_level("verbose")
 
     await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_param_value_matches_malformed_json_and_failing_comparison() -> None:
+    """_mcp_param_value_matches rejects malformed JSON via DecodeError and fails closed on raising __eq__."""
+    with pytest.raises(msgspec.DecodeError):
+        decode_json(b"{not-json")
+
+    assert MCPCore._mcp_param_value_matches({"limit": 1}, "{not-json") is False
+    assert MCPCore._mcp_param_value_matches([1, 2], "not-json") is False
+
+    class _ExplodingValue:
+        def __eq__(self, other: object) -> bool:
+            _ = other
+            raise RuntimeError("boom")
+
+    assert MCPCore._mcp_param_value_matches({"k": _ExplodingValue()}, '{"k": 1}') is False
+    assert MCPCore._mcp_param_value_matches([_ExplodingValue()], "[1]") is False
+
+    core = MCPCore()
+
+    @tool(name="accept_payload")
+    def accept_payload(payload: dict[str, Any]) -> str:
+        return str(len(payload))
+
+    core.registry.register_tool(accept_payload)
+    body = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "accept_payload", "arguments": {"payload": {"limit": 1}}},
+        }
+    )
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Param-payload": "{not-json",
+            },
+            body=body,
+        )
+    )
+    assert resp.status == 400
+    assert decode_json(resp.body)["error"]["code"] == HEADER_MISMATCH
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_core_aclose_closes_owned_cache_stores_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MCPCore.aclose closes owned CacheMCPSessionStore and CacheSseStreamBroker once even on repeated close."""
+    core = MCPCore(config=MCPConfig(cache_url="memory://"))
+    broker = core.stream_broker
+    session_store = core.session_store
+
+    session_closes = 0
+    broker_closes = 0
+    orig_session_aclose = session_store.aclose
+    orig_broker_close = broker.close
+
+    async def _tracked_session_aclose() -> None:
+        nonlocal session_closes
+        session_closes += 1
+        await orig_session_aclose()
+
+    def _tracked_broker_close(timeout: float = 5.0) -> None:
+        nonlocal broker_closes
+        broker_closes += 1
+        orig_broker_close(timeout=timeout)
+
+    monkeypatch.setattr(session_store, "aclose", _tracked_session_aclose)
+    monkeypatch.setattr(broker, "close", _tracked_broker_close)
+
+    await core.aclose()
+    await core.aclose()
+
+    assert session_closes == 1
+    assert broker_closes == 1

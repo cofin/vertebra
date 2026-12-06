@@ -257,7 +257,7 @@ def _json_yaml_loader() -> type[Any]:
     return cast(type[Any], loader)
 
 
-def _has_invalid_skill_uri_chars(value: str) -> bool:
+def has_invalid_skill_uri_chars(value: str) -> bool:
     """Return True when a skill name, path, or URI contains control or reserved query/fragment characters."""
     return any(ord(ch) < 32 or ord(ch) == 127 or ch in "?#\\" for ch in value)
 
@@ -602,7 +602,7 @@ class SkillCatalog:
 
     def get_skill(self, name_or_uri: str) -> Skill | None:
         """Retrieve a skill by slug name, ``skill://<name>``, or ``skill://<name>/SKILL.md``."""
-        if _has_invalid_skill_uri_chars(name_or_uri):
+        if has_invalid_skill_uri_chars(name_or_uri):
             return None
         direct = self._skills.get(name_or_uri)
         if direct is not None:
@@ -621,7 +621,7 @@ class SkillCatalog:
 
     def get_file_descriptor(self, uri: str) -> tuple[Skill, SkillFile | None, str] | None:
         """Resolve a ``skill://`` URI to its ``(Skill, SkillFile | None, subpath)`` triple."""
-        if not uri.startswith(SKILL_URI_PREFIX) or _has_invalid_skill_uri_chars(uri):
+        if not uri.startswith(SKILL_URI_PREFIX) or has_invalid_skill_uri_chars(uri):
             return None
         raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
         if not raw:
@@ -676,7 +676,7 @@ class SkillCatalog:
             raise SkillAccessError("Skill directory listing is disabled by MCPSkillsConfig.directory_read=False")
         if not uri.startswith(SKILL_URI_PREFIX):
             return []
-        if _has_invalid_skill_uri_chars(uri):
+        if has_invalid_skill_uri_chars(uri):
             raise SkillAccessError(f"Invalid character rejected in skill directory URI: {uri}")
         raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
         if ".." in Path(raw).parts:
@@ -696,7 +696,7 @@ class SkillCatalog:
         """Read and verify the SHA-256 digest of a skill file."""
         if not uri.startswith(SKILL_URI_PREFIX):
             raise KeyError(f"Invalid skill URI: {uri}")
-        if _has_invalid_skill_uri_chars(uri):
+        if has_invalid_skill_uri_chars(uri):
             raise SkillAccessError(f"Invalid character rejected in skill file URI: {uri}")
         raw = uri.removeprefix(SKILL_URI_PREFIX)
         if ".." in Path(raw).parts:
