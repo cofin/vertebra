@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Rust Runtime Crates"
 description: "Remove dead pub items, wrapper ladders, duplicated crypto helpers, and the double response encode, and split oversize files in vertebra-core, vertebra-http, vertebra-py, vertebra-bundler, and vertebra-storage."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,12 +16,15 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 current_task: null
-last_verified_checkpoint: f43d30d2
-last_reviewed_commit: null
+last_verified_checkpoint: 998b311b
+last_reviewed_commit: 998b311b
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T09:25:00Z"
+updated_at: "2026-12-06T09:40:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
-verified: []
+verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T09:40:00Z"
+    commit: 998b311b
 tags:
   - cleanup
   - rust
@@ -58,7 +61,7 @@ sources:
 - `broker.rs`, `gcp_auth.rs`, vertebra-py `db.rs` and `asgi.rs`, and storage `store.rs` become module directories through pure moves [^scout-rust-runtime].
 - SHM layout asserts, `SAFETY` comments, ring orderings, and wire-decode `try_into().unwrap()` after length checks stay untouched [^lock-free-shm].
 - Every Rust edit to a PyO3 crate runs `make dev-ext EXT=<core|storage|bundler>` before Python tests, and the stubtest gate stays green [^ffi-gil] [^makefile].
-- PA-21 (`t20`), PA-22 (`t21`), PA-23 (`t22`), and PA-36 (`t23`) are approved (`state: pending`) and chain `t24` -> `t20` -> `t21` -> `t22` -> `t23`; `t25` follows `t21` to expose `RateLimiter.{remaining,reset_after}` for `ch02:t11` [^root-spec].
+- PA-21 (`t20`), PA-22 (`t21`), PA-23 (`t22`), PA-36 (`t23`), and `RateLimiter.{remaining,reset_after}` (`t25`) are implemented and verified, unblocking `ch02:t11` and `ch09-rust-drivers` [^root-spec].
 - Parallel workers use `cargo test -p <crate>`; nobody runs `make rs-test` inside this chapter.
 - Typed error enums replacing `Result<_, String>` are out of scope [^root-spec].
 <!-- truth: end -->
@@ -207,7 +210,7 @@ Run `make dev-ext EXT=core`, `make dev-ext EXT=storage`, or `make dev-ext EXT=bu
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 25 tasks in `ch08-rust-runtime` are `completed` (`f43d30d2`). Workspace `cargo check`, Rust unit/integration suites, `_vertebra`/`_storage`/`_bundler` `mypy.stubtest`, and Python storage/ASGI/FFI suites pass; pending independent chapter review stamp.
+All 25 tasks in `ch08-rust-runtime` are `completed` and reviewed at `998b311b`. Workspace `cargo check`, Rust unit/integration suites, `_vertebra`/`_storage`/`_bundler` `mypy.stubtest`, `baseline check --baseline pre-cleanup`, and dual independent reviews pass.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec: requirements, classification contract, and approval register.
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates.
