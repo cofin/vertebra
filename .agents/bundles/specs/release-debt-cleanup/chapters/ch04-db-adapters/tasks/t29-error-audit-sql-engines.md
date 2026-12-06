@@ -57,10 +57,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: 4d3ea0d7
-last_reviewed_commit: null
-verification_evidence: null
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "1,283 SQL adapter tests passed; narrowed postgres/options.py, oracle/config.py, and oracle/core.py catches; verified all remaining 201 SQL handlers match the chapter keep list (BaseException rollback/reraise, error-path teardown suppress, auth retry, idempotent DDL, CDC classification)."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: 4d3ea0d7
 sources:
   - id: scout-db-adapters

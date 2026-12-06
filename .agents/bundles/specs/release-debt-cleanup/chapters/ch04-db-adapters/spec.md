@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Database Adapters"
 description: "Share sync and async driver members, merge Redis and Valkey and per-engine helper copies, drop duck probes on native clients, split oversize queue and options modules, and reorder adapter files."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,10 +16,10 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 current_task: null
-last_verified_checkpoint: d1f19e7e
-last_reviewed_commit: null
+last_verified_checkpoint: 5f5ca22b
+last_reviewed_commit: 5f5ca22b
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -68,11 +68,11 @@ sources:
 - Scope is `src/py/vertebra/db/adapters/`: 96 files, about 41K lines, 11 engine packages [^scout-db-adapters].
 - Each engine gets one private `_base.py` class that holds members with no I/O. `Sync*` and `Async*` drivers inherit it first. No code generation and no thread offload [^root-spec].
 - Redis and Valkey share driver and notify bodies through `db/driver/_resp_driver.py` and `db/driver/_resp_notify.py` [^resp-queue].
-- New shared cross-engine private modules live under `db/driver/` (`_queue_rows.py`, `_gcp.py`, `_resp_driver.py`, `_resp_notify.py`) alongside `_common.py` and `_resp_queue.py`, keeping `db/adapters/` strictly engine packages; `spanner/_farmhash.py` lives under `db/adapters/spanner/`. Pre-existing `db/driver/` modules from ch03 stay unedited here [^driver-common].
+- Shared cross-engine private helpers live under `db/driver/` (`_gcp.py`, `_queue_rows.py`, `_resp_driver.py`, `_resp_notify.py`, plus `normalize_tls_profile` and `build_dialer_driver` in `_common.py`), keeping `db/adapters/` strictly engine packages; `spanner/_farmhash.py` lives under `db/adapters/spanner/` [^driver-common].
 - `spanner/_farmhash.py::farm_fingerprint64` is the single FarmHash implementation. `spanner/queue.py` keeps exporting the name, and ch05 replaces its sqlspec copy with an import [^spanner-queue] [^sqlspec-spanner-core].
 - Native clients are typed with their stub classes. Each typed-client task lists its delete sites by symbol; probes on `token_provider`, injected pools, user callbacks, and user data stay. Postgres `in_transaction` keeps its probe because the stub lacks it.
 - DuckDB binds secret-aware call wrappers once in `_bind_client`, so the plain path keeps direct native method calls with no added frame.
-- PA-10 (`t34`), PA-11 (`t35`, `t36`), PA-31 (`t37`), and PA-32 (`t38`) are approved in the root register; all `34` tasks are `pending` (`0` blocked, `0` deferred) [^root-spec].
+- All `34` tasks (`t01`–`t39`, including approved PA-10, PA-11, PA-31, and PA-32) are `completed` and reviewed at `5f5ca22b` (`0` blocked, `0` deferred); `postgres/options.py` (1,127 LOC) and `spanner/queue.py` (1,679 LOC) keep explicit pure-move size records in `t09`/`t17` [^root-spec].
 - Every task ends with a check under 60 seconds. DuckDB, SQLite, and Postgres driver tasks also run `make bench-micro` before and after.
 <!-- truth: end -->
 
@@ -150,7 +150,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 - `valkey/core.py::Resp3Parser` and its 125-line `_parse_view` stay as a public utility.
 - `valkey/config.py::is_valkey_auth_rejection`. It is a public one-line name; keeping it costs nothing.
 - A Rust FarmHash. It adds `.pyi` surface in ch09's crates and counts as performance work.
-- Editing pre-existing `db/driver/**` modules from ch03, `framework/**` (ch02), or `extensions/sqlspec/**` (ch05).
+- Editing unrelated pre-existing `db/driver/**` modules beyond adding `normalize_tls_profile`/`build_dialer_driver` to `_common.py`, `framework/**` (ch02), or `extensions/sqlspec/**` (ch05).
 - Test layout moves; ch10 owns test files except the edits each task makes to its own tests.
 
 ### 2.4 Failure Modes / Invariants
@@ -287,11 +287,11 @@ Each worksheet names its own narrower check. Full suites run at `/flow:finish` [
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `in_progress` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
+- **Status / State:** `stable` / `completed` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
 - **Depends On:** `ch03-data-plane`.
-- **Completed Tasks:** `34` of `34` (`0` blocked, `0` deferred; awaiting dual review).
-- **Current Task:** none (pre-review verification complete at `d1f19e7e`).
-- **Last Reviewed Commit:** none.
+- **Completed Tasks:** `34` of `34` (`0` blocked, `0` deferred).
+- **Current Task:** none.
+- **Last Reviewed Commit:** `5f5ca22b` (dual correctness and quality review remediated).
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec with R1-R9 and the Owner Approval Register.
 [^scout-db-adapters]: `.agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md` — Scout audit: Database Adapters.

@@ -63,10 +63,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: 6925e5fc
-last_reviewed_commit: null
-verification_evidence: null
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "949 cloud/embedded/RESP tests passed; widened BigQuery cursor cleanup to BaseException, propagated ImproperConfigurationError in async DuckDB secret refresh, narrowed Redis _detach_reader suppress; verified all remaining handlers match the chapter keep list."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: 6925e5fc
 sources:
   - id: scout-db-adapters

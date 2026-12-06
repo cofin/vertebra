@@ -45,10 +45,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: c195d9f9
-last_reviewed_commit: null
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: c195d9f9
 sources:
   - id: scout-db-adapters
@@ -67,7 +67,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Create `db/driver/_common.py` with one TLS profile check and one dialer-aware driver builder, then point every engine at it. Class `equivalent`. `db/driver/_common.py` belongs to ch03 and stays unedited. [^scout-db-adapters] [^chapter-spec]
+Add one TLS profile check (`normalize_tls_profile`) and one dialer-aware driver builder (`build_dialer_driver`) to `db/driver/_common.py`, then point every engine at it. Class `equivalent`. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 

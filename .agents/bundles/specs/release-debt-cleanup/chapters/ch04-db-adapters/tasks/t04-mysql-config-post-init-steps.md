@@ -29,10 +29,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: 6b4a015f
-last_reviewed_commit: null
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: 6b4a015f
 sources:
   - id: scout-db-adapters

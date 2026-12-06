@@ -30,10 +30,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: e0af6437
-last_reviewed_commit: null
-verification_evidence: null
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "66 Spanner queue/CDC tests passed; schema (188 LOC) and SQL builders (780 LOC) split out cleanly. Keep reason: spanner/queue.py stands at 1,679 LOC because _BaseSpannerQueueStore and the Sync/Async store twins stay together verbatim without code generation."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: e0af6437
 sources:
   - id: scout-db-adapters

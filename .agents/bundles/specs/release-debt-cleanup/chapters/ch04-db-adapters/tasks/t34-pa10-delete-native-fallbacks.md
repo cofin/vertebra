@@ -49,10 +49,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: 45e6e825
-last_reviewed_commit: null
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: 45e6e825
 sources:
   - id: scout-db-adapters
@@ -87,7 +87,7 @@ Implement PA-10 for the adapters: `vertebra._vertebra` is mandatory, so stub-dec
 
 ## Contracts & Edge Cases
 
-- `oracle/core.py`: call `_vertebra_mod.<fn>` directly for `parse_tnsnames_ora`, `resolve_tns_alias`, `encode_ttc_session_attrs`, the eight `encode_/decode_oracle_vector_*` functions, `encode_oson_payload`, and `decode_oson_payload`; delete each fallback body. Keep the result normalization the native branch applies today.
+- `oracle/core.py`: call `_vertebra_mod.<fn>` directly for `parse_tnsnames_ora` (with `resolve_tns_alias_raw` delegating to native `parse_tnsnames_ora` so `TCPS` and TNS retry/timeout attributes are preserved), `encode_ttc_session_attrs`, the eight `encode_/decode_oracle_vector_*` functions, `encode_oson_payload`, and `decode_oson_payload`; delete each fallback body. Keep the result normalization the native branch applies today.
 - `mssql/core.py::MSSQLCore.rewrite_placeholders`: return `_vertebra.rewrite_mssql_placeholders(sql)` with the current `str`/`int` normalization; delete the `_mssql` probe and the Python state machine.
 - `postgres/core.py`: call `encode_pg_jsonb` and `decode_pgcopy_rows` directly, keeping the trailer error translation. `encode_pgcopy_rows` keeps its Python body for `flags != 0` or extension bytes and calls native otherwise.
 - `postgres/config.py` and `mysql/config.py`: use `SyncGcpTokenCache`/`AsyncGcpTokenCache` imported from `vertebra._vertebra`; delete the `access_token`/`bearer_token` fallback branch and the module-level `import_optional` in `mysql/config.py`.

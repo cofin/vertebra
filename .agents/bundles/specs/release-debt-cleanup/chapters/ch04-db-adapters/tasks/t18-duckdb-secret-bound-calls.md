@@ -31,10 +31,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: 27332b29
-last_reviewed_commit: null
-verification_evidence: null
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "353 DuckDB/OLAP tests passed; plain-path dispatch binds raw native methods directly (100k x 5 micro-bench: 89-143ns/op, zero added call frames); pre-cleanup benchmark check clean on DB/import metrics."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: 27332b29
 sources:
   - id: scout-db-adapters

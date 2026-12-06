@@ -29,10 +29,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-06T19:40:00Z"
 last_verified_commit: f33b4366
-last_reviewed_commit: null
-verification_evidence: null
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "55 options/binds tests passed; 10 DSN symbols moved verbatim to postgres/_dsn.py (327 LOC). Keep reason: postgres/options.py stands at 1,127 LOC due to t08 staged option structs/helpers while honoring the pure-move boundary."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T19:40:00Z"
+updated_at: "2026-12-06T19:58:00Z"
 commit: f33b4366
 sources:
   - id: scout-db-adapters
