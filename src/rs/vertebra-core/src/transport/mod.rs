@@ -90,6 +90,14 @@ impl Backend {
     }
 }
 
+fn map_ring_pair_error(error: RingPairError) -> TransportError {
+    match error {
+        RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
+        RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
+        _ => TransportError::Disconnected,
+    }
+}
+
 /// Primary abstraction for request batch delivery.
 ///
 /// Enables Python workers to poll for batches without knowing whether they
@@ -207,11 +215,7 @@ impl Transport {
             Backend::SharedMemory(ring_pair) => ring_pair
                 .response_rings
                 .send_response(correlation_id, status, headers_raw, body)
-                .map_err(|e| match e {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -229,11 +233,7 @@ impl Transport {
             Backend::SharedMemory(ring_pair) => ring_pair
                 .response_rings
                 .send_response_blocking(correlation_id, status, headers_raw, body)
-                .map_err(|e| match e {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -250,11 +250,7 @@ impl Transport {
             Backend::InProcess(_) => Err(TransportError::Disconnected),
             Backend::SharedMemory(pair) => pair
                 .send_stream_frame(correlation_id, status, flags, headers_raw, body)
-                .map_err(|error| match error {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -271,11 +267,7 @@ impl Transport {
             Backend::InProcess(_) => Err(TransportError::Disconnected),
             Backend::SharedMemory(pair) => pair
                 .send_stream_frame_blocking(correlation_id, status, flags, headers_raw, body)
-                .map_err(|error| match error {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -283,22 +275,6 @@ impl Transport {
         match &self.backend {
             Backend::InProcess(_) => None,
             Backend::SharedMemory(pair) => Some(pair.max_stream_frame_payload()),
-        }
-    }
-
-    /// Send a pre-encoded raw response frame back through the shared-memory transport.
-    pub fn send_response_bytes(&self, raw_frame: &[u8]) -> Result<(), TransportError> {
-        match &self.backend {
-            Backend::InProcess(_) => Ok(()),
-            Backend::SharedMemory(ring_pair) => {
-                ring_pair
-                    .send_response_bytes(raw_frame)
-                    .map_err(|e| match e {
-                        RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                        RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                        _ => TransportError::Disconnected,
-                    })
-            }
         }
     }
 
@@ -597,11 +573,6 @@ impl DataSlab {
     /// Snapshot the used portion of the slab into an owned `Vec`.
     pub fn snapshot(&self) -> Vec<u8> {
         let used = self.offset.load(Ordering::Acquire);
-        self.snapshot_used(used)
-    }
-
-    /// Snapshot exactly `used` bytes into an owned `Vec`.
-    pub fn snapshot_used(&self, used: usize) -> Vec<u8> {
         // SAFETY: no concurrent writes after seal_batch().
         let data = unsafe { &*self.data.get() };
         data[..used].to_vec()
@@ -681,11 +652,6 @@ impl TransportArena {
     /// Snapshot all written nodes into an owned `Vec`.
     pub fn snapshot(&self) -> Vec<TransportNode> {
         let len = self.len.load(Ordering::Acquire) as usize;
-        self.snapshot_len(len)
-    }
-
-    /// Snapshot exactly `len` nodes into an owned `Vec`.
-    pub fn snapshot_len(&self, len: usize) -> Vec<TransportNode> {
         // SAFETY: no concurrent writes after seal_batch() publishes the length via Acquire/Release.
         let nodes = unsafe { &*self.nodes.get() };
         nodes[..len].to_vec()
@@ -1112,27 +1078,15 @@ impl BatchSnapshot {
         nodes: Vec<TransportNode>,
         pool: std::sync::Arc<BufferPool>,
     ) -> Self {
-        Self::new_pooled_with_flags(slab, nodes, pool, 0)
-    }
-
-    /// Create a pool-backed snapshot with protocol flags.
-    pub fn new_pooled_with_flags(
-        slab: Vec<u8>,
-        nodes: Vec<TransportNode>,
-        pool: std::sync::Arc<BufferPool>,
-        flags: u32,
-    ) -> Self {
-        #[cfg(feature = "compression")]
-        let decompressed_slab = Self::try_decompress_slab_opt(&slab, flags);
         Self {
             backing: SnapshotBacking::Slab {
                 slab,
                 nodes,
                 pool: Some(pool),
                 #[cfg(feature = "compression")]
-                decompressed_slab,
+                decompressed_slab: None,
             },
-            flags,
+            flags: 0,
         }
     }
 
@@ -1148,14 +1102,9 @@ impl BatchSnapshot {
 
     /// Create a zero-copy snapshot directly from in-process `Bytes`-backed requests.
     pub fn from_inprocess(requests: Vec<InProcessRequest>) -> Self {
-        Self::from_inprocess_with_flags(requests, 0)
-    }
-
-    /// Create a zero-copy in-process snapshot with protocol flags.
-    pub fn from_inprocess_with_flags(requests: Vec<InProcessRequest>, flags: u32) -> Self {
         Self {
             backing: SnapshotBacking::InProcess { requests },
-            flags,
+            flags: 0,
         }
     }
 
@@ -1962,18 +1911,26 @@ impl<'a> ShmBatchWriter<'a> {
     #[cfg(unix)]
     pub fn write_overflow_envelope(&mut self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
-        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
-        // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
-        let written = self.serialize_into(unsafe { &mut region.as_mut_slice()[..total_len] });
-        debug_assert_eq!(written, total_len);
-        let name_bytes = name.as_bytes();
-        let mut envelope = Vec::with_capacity(16 + name_bytes.len());
-        envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
-        envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
-        envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-        envelope.extend_from_slice(name_bytes);
-        Ok((name, envelope))
+        write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))
     }
+}
+
+#[cfg(unix)]
+fn write_overflow_envelope_with(
+    total_len: usize,
+    serialize: impl FnOnce(&mut [u8]) -> usize,
+) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
+    let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
+    // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
+    let written = serialize(unsafe { &mut region.as_mut_slice()[..total_len] });
+    debug_assert_eq!(written, total_len);
+    let name_bytes = name.as_bytes();
+    let mut envelope = Vec::with_capacity(16 + name_bytes.len());
+    envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
+    envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
+    envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    envelope.extend_from_slice(name_bytes);
+    Ok((name, envelope))
 }
 
 impl BatchSnapshot {
@@ -1981,17 +1938,7 @@ impl BatchSnapshot {
     #[cfg(unix)]
     pub fn write_overflow_envelope(&self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
-        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
-        // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
-        let written = self.serialize_into(unsafe { &mut region.as_mut_slice()[..total_len] });
-        debug_assert_eq!(written, total_len);
-        let name_bytes = name.as_bytes();
-        let mut envelope = Vec::with_capacity(16 + name_bytes.len());
-        envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
-        envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
-        envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-        envelope.extend_from_slice(name_bytes);
-        Ok((name, envelope))
+        write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))
     }
 }
 

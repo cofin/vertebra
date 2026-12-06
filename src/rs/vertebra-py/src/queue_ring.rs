@@ -148,6 +148,17 @@ pub(crate) fn derive_shm_path(name: &str) -> PyResult<String> {
 }
 
 #[cfg(unix)]
+fn validate_record_key(task_id: &str) -> PyResult<&[u8]> {
+    let key_bytes = task_id.as_bytes();
+    if key_bytes.is_empty() || key_bytes.len() > MAX_RECORD_KEY_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "Record key length must be 1..={MAX_RECORD_KEY_BYTES} bytes"
+        )));
+    }
+    Ok(key_bytes)
+}
+
+#[cfg(unix)]
 struct ShmMutex<'a>(&'a AtomicU32);
 
 #[cfg(unix)]
@@ -297,6 +308,16 @@ impl MappedRing {
 
     fn find_free_record_slot(&self) -> Option<usize> {
         (0..self.layout.capacity).find(|&idx| self.record_meta(idx).occupied == 0)
+    }
+
+    fn write_record_slot(&self, idx: usize, key_bytes: &[u8], key_hash: u64, data: &[u8]) {
+        self.record_payload_mut(idx)[..data.len()].copy_from_slice(data);
+        let meta = self.record_meta_mut(idx);
+        meta.key_hash = key_hash;
+        meta.key_len = key_bytes.len() as u16;
+        meta.data_len = data.len() as u32;
+        meta.key[..key_bytes.len()].copy_from_slice(key_bytes);
+        meta.occupied = 1;
     }
 }
 
@@ -486,8 +507,6 @@ fn open_or_create_ring(shm_path: &str, capacity: usize, slot_bytes: usize) -> Py
 #[pyclass(module = "vertebra._vertebra")]
 pub struct ShmQueueRing {
     name: String,
-    #[cfg(unix)]
-    shm_path: String,
     capacity: usize,
     slot_bytes: usize,
     #[cfg(unix)]
@@ -547,7 +566,6 @@ impl ShmQueueRing {
             let actual_slot = mapping.layout.slot_bytes;
             Ok(Self {
                 name: name.to_owned(),
-                shm_path,
                 capacity: actual_cap,
                 slot_bytes: actual_slot,
                 mapping: Some(mapping),
@@ -645,12 +663,7 @@ impl ShmQueueRing {
     fn put_record(&self, task_id: &str, data: &[u8]) -> PyResult<bool> {
         #[cfg(unix)]
         {
-            let key_bytes = task_id.as_bytes();
-            if key_bytes.is_empty() || key_bytes.len() > MAX_RECORD_KEY_BYTES {
-                return Err(PyValueError::new_err(format!(
-                    "Record key length must be 1..={MAX_RECORD_KEY_BYTES} bytes"
-                )));
-            }
+            let key_bytes = validate_record_key(task_id)?;
             let ring = self.ring()?;
             if data.len() > ring.layout.slot_bytes {
                 return Err(PyValueError::new_err(format!(
@@ -675,13 +688,7 @@ impl ShmQueueRing {
                     "ShmQueueRing record table is full",
                 ));
             };
-            ring.record_payload_mut(slot_idx)[..data.len()].copy_from_slice(data);
-            let meta = ring.record_meta_mut(slot_idx);
-            meta.key_hash = key_hash;
-            meta.key_len = key_bytes.len() as u16;
-            meta.data_len = data.len() as u32;
-            meta.key[..key_bytes.len()].copy_from_slice(key_bytes);
-            meta.occupied = 1;
+            ring.write_record_slot(slot_idx, key_bytes, key_hash, data);
             Ok(true)
         }
         #[cfg(not(unix))]
@@ -702,12 +709,7 @@ impl ShmQueueRing {
     ) -> PyResult<bool> {
         #[cfg(unix)]
         {
-            let key_bytes = task_id.as_bytes();
-            if key_bytes.is_empty() || key_bytes.len() > MAX_RECORD_KEY_BYTES {
-                return Err(PyValueError::new_err(format!(
-                    "Record key length must be 1..={MAX_RECORD_KEY_BYTES} bytes"
-                )));
-            }
+            let key_bytes = validate_record_key(task_id)?;
             let ring = self.ring()?;
             if let Some(new_data) = data
                 && new_data.len() > ring.layout.slot_bytes
@@ -736,13 +738,7 @@ impl ShmQueueRing {
                     if free + 1 > hwm {
                         hdr.record_hwm.store((free + 1) as u64, Ordering::Release);
                     }
-                    ring.record_payload_mut(free)[..new_data.len()].copy_from_slice(new_data);
-                    let meta = ring.record_meta_mut(free);
-                    meta.key_hash = key_hash;
-                    meta.key_len = key_bytes.len() as u16;
-                    meta.data_len = new_data.len() as u32;
-                    meta.key[..key_bytes.len()].copy_from_slice(key_bytes);
-                    meta.occupied = 1;
+                    ring.write_record_slot(free, key_bytes, key_hash, new_data);
                     Ok(true)
                 }
                 (Some(_), None, Some(_)) => Ok(false),
@@ -932,7 +928,6 @@ impl ShmQueueRing {
     fn close(&mut self) -> PyResult<()> {
         #[cfg(unix)]
         {
-            let _ = self.shm_path.len();
             self.mapping.take();
             Ok(())
         }
