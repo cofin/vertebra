@@ -370,11 +370,10 @@ async def _example_response(
             exc,
             request,
             ExceptionDispatchContext(),
-            vr_cls=Response,
             coerce_response=_coerce_response,
         )
     else:
-        response = _coerce_response(result, request.request_id, Response, status_code=handler.status_code)
+        response = _coerce_response(result, request.request_id, status_code=handler.status_code)
     assert isinstance(response, Response)
     return response
 

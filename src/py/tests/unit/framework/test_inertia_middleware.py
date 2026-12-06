@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 import pytest
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.inertia import (
@@ -797,7 +797,6 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
     html_resp = _materialize_response(
         dash_spec.invoker(Request.from_parts("GET", "/dashboard", b"")),
         1,
-        Response,
         dash_spec.status_code,
     )
     html_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in html_resp.headers}
@@ -816,7 +815,6 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
             )
         ),
         2,
-        Response,
         dash_spec.status_code,
     )
     json_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in json_resp.headers}
@@ -836,7 +834,6 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
             )
         ),
         3,
-        Response,
         dash_spec.status_code,
     )
     conflict_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in conflict_resp.headers}
@@ -853,7 +850,7 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
             headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
         )
     )
-    async_resp = _materialize_response(async_raw, 4, Response, async_spec.status_code)
+    async_resp = _materialize_response(async_raw, 4, async_spec.status_code)
     assert async_resp.status == 200
     assert decode_json(bytes(async_resp.body))["component"] == "Pages/AsyncDashboard"
 
@@ -894,7 +891,6 @@ def _first_visit_html(app: Vertebra, path: str) -> str:
     response = _materialize_response(
         spec.invoker(Request.from_parts("GET", path, b"")),
         1,
-        Response,
         spec.status_code,
     )
     assert response.status == 200

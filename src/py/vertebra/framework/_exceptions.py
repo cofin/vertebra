@@ -283,8 +283,7 @@ def create_exception_response(
     *,
     debug: bool = False,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-    vr_cls: Any = Response,
-) -> Any:
+) -> Response:
     """Convert an exception into an HTTP response with optional custom JSON type encoders."""
     req_id = _extract_request_id(request)
     if isinstance(exc, HTTPException):
@@ -298,16 +297,16 @@ def create_exception_response(
         headers: list[tuple[str, str]] = list(exc.headers.items()) if exc.headers else []
         if not any(name.lower() == "content-type" for name, _ in headers):
             headers.append(("content-type", "application/json"))
-        return vr_cls(
+        return Response(
             status=exc.status_code,
             body=body,
             headers=headers,
             request_id=req_id,
         )
     if debug:
-        return create_debug_response(request, exc, vr_cls=vr_cls)
+        return create_debug_response(request, exc)
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
-    return vr_cls(
+    return Response(
         status=500,
         body=body,
         headers=[("content-type", "application/json")],
@@ -318,9 +317,7 @@ def create_exception_response(
 def create_debug_response(
     request: Any,
     exc: Exception,
-    *,
-    vr_cls: Any = Response,
-) -> Any:
+) -> Response:
     """Build a plain-traceback debug response formatted as text/plain or application/json."""
     status = exc.status_code if isinstance(exc, HTTPException) else 500
     method = str(getattr(request, "method", "-") or "-")
@@ -331,7 +328,7 @@ def create_debug_response(
 
     if "text/plain" in accept and "application/json" not in accept:
         text_body = f"{method} {path} -> {status} {type(exc).__qualname__}: {exc}\n\n{''.join(lines)}"
-        return vr_cls(
+        return Response(
             status=status,
             body=text_body.encode("utf-8"),
             headers=[("content-type", "text/plain; charset=utf-8")],
@@ -349,7 +346,7 @@ def create_debug_response(
             "request_id": req_id,
         },
     }
-    return vr_cls(
+    return Response(
         status=status,
         body=encode_json_bytes(payload),
         headers=[("content-type", "application/json")],
