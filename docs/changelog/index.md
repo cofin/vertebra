@@ -6,6 +6,8 @@ All notable changes to Vertebra are documented on this page.
 
 ### Changed
 
+- Moved `HandlerSpec`, `compile_handler_spec`, and `compile_handler_table` from `vertebra.server._dispatch` to `vertebra.server._handler_spec`, splitting the internal dispatch implementation across `vertebra.server._handler_spec`, `vertebra.server._guards`, `vertebra.server._args`, `vertebra.server._responses`, and `vertebra.server._dispatch` (`BatchDispatchPlan`, `partition_batch`, `dispatch_batch`), with mount runner orchestration (`_AsgiMountRunner`, `_instantiate_mount_runners`, `_build_mount_adapters`) in `vertebra.server._mounts`.
+- `vertebra.server._dispatch.partition_batch` now accepts compiled `HandlerSpec` entries only and resolves mounted sub-applications strictly via `MOUNT_HANDLER_BASE | mount_idx` bitmask encoding, removing path-prefix mount matching fallbacks.
 - Server dispatch (`vertebra.server._dispatch`, `vertebra.server.worker`, `vertebra.server._exception_policy`) and protocol adapters (`AsgiRunner`, `RsgiAdapter`, `WsgiAdapter`) now accept only the native `Request` (and `_AsyncErrorStub` on async error paths), reading `request_id`, `method`, and `path` directly and removing per-request `principal`, `security_context`, upload-hook, header duck-typing, and stub-scope fallbacks (PA-04).
 - `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, `_resolve_exception_context`, and internal dispatch helpers, and deleted the redundant `Worker._error_handler` slot.
 
