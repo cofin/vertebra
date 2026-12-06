@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from typing import Any, ClassVar
 
 from sqlalchemy.engine.default import DefaultExecutionContext
@@ -61,7 +60,7 @@ _GCP_DISCONNECT_PHRASES: tuple[str, ...] = (
 
 
 def _is_grpc_unavailable(exc_obj: BaseException) -> bool:
-    for candidate in (exc_obj, getattr(exc_obj, "__cause__", None)):
+    for candidate in (exc_obj, exc_obj.__cause__):
         if candidate is None:
             continue
         code = getattr(candidate, "code", None)
@@ -77,7 +76,7 @@ def _is_connection_closed(connection: Any) -> bool:
 
 
 def _extract_sqlstate(exc: BaseException) -> str | None:
-    for candidate in (exc, getattr(exc, "__cause__", None)):
+    for candidate in (exc, exc.__cause__):
         if candidate is None:
             continue
         raw = getattr(candidate, "sqlstate", None)
@@ -89,7 +88,7 @@ def _extract_sqlstate(exc: BaseException) -> str | None:
 
 
 def _extract_vendor_code(exc: BaseException) -> int | None:
-    for candidate in (exc, getattr(exc, "__cause__", None)):
+    for candidate in (exc, exc.__cause__):
         if candidate is None:
             continue
         for attr in ("vendor_code", "errno", "code"):
@@ -99,34 +98,6 @@ def _extract_vendor_code(exc: BaseException) -> int | None:
             if isinstance(raw, str) and raw.isdigit():
                 return int(raw)
     return None
-
-
-def _is_disconnect_common(
-    e: Exception,
-    connection: Any,
-    cursor: Any,
-    super_is_disconnect: Callable[..., object] | None,
-) -> bool:
-    try:
-        sqlstate = _extract_sqlstate(e)
-        if sqlstate in _NON_DISCONNECT_SQLSTATES or type(e).__name__ == "SerializationFailure":
-            return False
-        if sqlstate is not None and (sqlstate.startswith("08") or sqlstate in _DISCONNECT_SQLSTATES):
-            return True
-
-        vendor_code = _extract_vendor_code(e)
-        if vendor_code in _DISCONNECT_VENDOR_CODES:
-            return True
-
-        msg = str(e).lower()
-        if any(phrase in msg for phrase in _DISCONNECT_PHRASES):
-            return True
-
-        if callable(super_is_disconnect):
-            return bool(super_is_disconnect(e, connection, cursor))
-    except Exception:
-        return False
-    return False
 
 
 def _resolve_broker_pool_class(
@@ -176,6 +147,13 @@ class _CommonDialectMixin:
     _check_grpc_unavailable: ClassVar[bool] = False
     _use_null_pool_when_unbrokered: ClassVar[bool] = False
     _guard_parent_dbapi: ClassVar[bool] = False
+    _dbapi_mixin: ClassVar[type | None] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        mixin = cls._dbapi_mixin
+        if mixin is not None and "import_dbapi" not in cls.__dict__:
+            type.__setattr__(cls, "import_dbapi", mixin.__dict__["import_dbapi"])
 
     def create_connect_args(self, url: URL) -> tuple[list[Any], dict[str, Any]]:
         """Pass the rendered URL explicitly so non-SQLite connections do not fall back to SQLite."""
@@ -216,7 +194,7 @@ class _CommonDialectMixin:
             if self._check_grpc_unavailable and _is_grpc_unavailable(e):
                 return True
             if self._non_disconnect_phrases or self._extra_disconnect_phrases or self._disconnect_regex is not None:
-                for candidate in (e, getattr(e, "orig", None), getattr(e, "__cause__", None)):
+                for candidate in (e, getattr(e, "orig", None), e.__cause__):
                     if candidate is None:
                         continue
                     msg = str(candidate).lower()
@@ -226,12 +204,17 @@ class _CommonDialectMixin:
                         return True
                     if self._disconnect_regex is not None and self._disconnect_regex.search(msg):
                         return True
+            if sqlstate is not None and sqlstate in _DISCONNECT_SQLSTATES:
+                return True
+            if _extract_vendor_code(e) in _DISCONNECT_VENDOR_CODES:
+                return True
+            msg = str(e).lower()
+            if any(phrase in msg for phrase in _DISCONNECT_PHRASES):
+                return True
             raw_parent = getattr(super(), "is_disconnect", None)
-            if self._guard_parent_dbapi and getattr(self, "dbapi", None) is None:
-                parent_fn = None
-            else:
-                parent_fn = raw_parent if callable(raw_parent) else None
-            return _is_disconnect_common(e, connection, cursor, parent_fn)
+            if not (self._guard_parent_dbapi and getattr(self, "dbapi", None) is None) and callable(raw_parent):
+                return bool(raw_parent(e, connection, cursor))
+            return False
         except Exception:
             return False
 
@@ -240,11 +223,6 @@ class _SyncDialectMixin(_CommonDialectMixin):
     """Shared synchronous dialect functionality for Vertebra drivers."""
 
     is_async: bool = False
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        if "import_dbapi" not in cls.__dict__:
-            type.__setattr__(cls, "import_dbapi", _SyncDialectMixin.__dict__["import_dbapi"])
 
     @classmethod
     def import_dbapi(cls) -> Any:
@@ -263,16 +241,14 @@ class _SyncDialectMixin(_CommonDialectMixin):
         return connection
 
 
+_SyncDialectMixin._dbapi_mixin = _SyncDialectMixin
+
+
 class _AsyncDialectMixin(_CommonDialectMixin):
     """Shared asynchronous dialect functionality for Vertebra drivers."""
 
     is_async: bool = True
     has_terminate: bool = True
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        if "import_dbapi" not in cls.__dict__:
-            type.__setattr__(cls, "import_dbapi", _AsyncDialectMixin.__dict__["import_dbapi"])
 
     @classmethod
     def import_dbapi(cls) -> Any:
@@ -289,3 +265,6 @@ class _AsyncDialectMixin(_CommonDialectMixin):
     def get_driver_connection(self, connection: Any) -> Any:
         """Unwrap the async adapter connection to return the underlying AsyncDBAPIConnection."""
         return getattr(connection, "_connection", connection)
+
+
+_AsyncDialectMixin._dbapi_mixin = _AsyncDialectMixin
