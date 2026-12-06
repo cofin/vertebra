@@ -30,6 +30,114 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
+
+def offload_middlewares(
+    settings: Any,
+    *,
+    openapi_schema: dict[str, Any] | None = None,
+    openapi_path: str = "/openapi.json",
+    rust_offload_active: bool | None = None,
+) -> OffloadPlan:
+    """Extract Django middlewares (compression, CORS, WhiteNoise) and static mounts into an ``OffloadPlan``.
+
+    Existing entries in ``settings.MIDDLEWARE`` are removed only when Rust ingress offloading
+    is active and the corresponding offload specification was actually exported.
+    """
+    middlewares = tuple(str(m) for m in (getattr(settings, "MIDDLEWARE", None) or ()))
+    compression_spec: CompressionOffloadSpec | None = None
+    cors_spec: CorsOffloadSpec | None = None
+    openapi_spec: OpenApiOffloadSpec | None = None
+
+    compression_backend = _resolve_compression_backend(settings, middlewares)
+    if compression_backend is not None:
+        raw_min_size = getattr(
+            settings,
+            "COMPRESSION_MINIMUM_SIZE",
+            getattr(settings, "GZIP_MINIMUM_SIZE", 200),
+        )
+        compression_spec = CompressionOffloadSpec(
+            backend=compression_backend,
+            minimum_size=int(raw_min_size),
+            gzip_compress_level=int(getattr(settings, "GZIP_COMPRESS_LEVEL", 6)),
+            brotli_quality=int(getattr(settings, "BROTLI_QUALITY", 4)),
+            zstd_level=int(getattr(settings, "ZSTD_LEVEL", 3)),
+            exclude_patterns=(),
+            exclude_opt_key=None,
+            excluded_paths=(),
+        )
+
+    raw_origins = getattr(settings, "CORS_ALLOWED_ORIGINS", ()) or ()
+    raw_regexes = getattr(settings, "CORS_ALLOWED_ORIGIN_REGEXES", ()) or ()
+    allow_all = bool(
+        getattr(settings, "CORS_ALLOW_ALL_ORIGINS", False) or getattr(settings, "CORS_ORIGIN_ALLOW_ALL", False)
+    )
+    has_cors_middleware = any("CorsMiddleware" in m for m in middlewares)
+    if has_cors_middleware or raw_origins or raw_regexes or allow_all:
+        allow_credentials = bool(getattr(settings, "CORS_ALLOW_CREDENTIALS", False))
+        if allow_all and allow_credentials:
+            logger.warning(
+                "Skipping CORS ingress offload because CORS_ALLOW_ALL_ORIGINS and "
+                "CORS_ALLOW_CREDENTIALS cannot both be enabled safely."
+            )
+        else:
+            origins = ("*",) if allow_all else tuple(str(o) for o in raw_origins)
+            raw_methods = getattr(settings, "CORS_ALLOW_METHODS", None)
+            allow_methods = tuple(str(m).upper() for m in raw_methods) if raw_methods else _DEFAULT_CORS_METHODS
+            raw_headers = getattr(settings, "CORS_ALLOW_HEADERS", None)
+            allow_headers = tuple(str(h) for h in raw_headers) if raw_headers else ("*",)
+            raw_expose = getattr(settings, "CORS_EXPOSE_HEADERS", None)
+            expose_headers = tuple(str(h) for h in raw_expose) if raw_expose else ()
+            cors_spec = CorsOffloadSpec(
+                allow_origins=origins,
+                allow_methods=allow_methods,
+                allow_headers=allow_headers,
+                allow_credentials=allow_credentials,
+                expose_headers=expose_headers,
+                max_age=int(getattr(settings, "CORS_PREFLIGHT_MAX_AGE", 86400)),
+                allow_origin_regex=_combine_origin_regexes(raw_regexes),
+            )
+
+    static_mounts = _build_static_mounts(settings)
+
+    if openapi_schema is not None:
+        openapi_spec = build_openapi_offload_spec(openapi_path, openapi_schema)
+
+    plan = OffloadPlan(
+        compression=compression_spec,
+        cors=cors_spec,
+        static_mounts=tuple(static_mounts),
+        openapi=openapi_spec,
+    )
+
+    if settings is not None and not isinstance(settings, dict):
+        has_any_spec = any(
+            (
+                plan.compression is not None,
+                plan.cors is not None,
+                bool(plan.static_mounts),
+                plan.openapi is not None,
+            )
+        )
+        if has_any_spec:
+            with contextlib.suppress(AttributeError, TypeError):
+                settings._vertebra_offload_config_json = plan.to_server_config_json()
+
+    offload_enabled = is_rust_offload_active() if rust_offload_active is None else rust_offload_active
+    if offload_enabled and settings is not None and hasattr(settings, "MIDDLEWARE"):
+        strip_tags: list[str] = []
+        if compression_spec is not None:
+            strip_tags.extend(_COMPRESSION_MIDDLEWARE_TAGS)
+        if cors_spec is not None:
+            strip_tags.append("CorsMiddleware")
+        if static_mounts:
+            strip_tags.append("WhiteNoiseMiddleware")
+        if strip_tags:
+            target: Any = settings
+            target.MIDDLEWARE = [m for m in middlewares if not any(tag in m for tag in strip_tags)]
+
+    return plan
+
+
 _DEFAULT_CORS_METHODS: tuple[str, ...] = ("DELETE", "GET", "OPTIONS", "PATCH", "POST", "PUT")
 _VALID_COMPRESSION_BACKENDS: dict[str, str] = {
     "zstd": "zstd",
@@ -158,110 +266,3 @@ def _build_static_mounts(settings: Any) -> list[StaticMountOffloadSpec]:
             )
         )
     return static_mounts
-
-
-def offload_middlewares(
-    settings: Any,
-    *,
-    openapi_schema: dict[str, Any] | None = None,
-    openapi_path: str = "/openapi.json",
-    rust_offload_active: bool | None = None,
-) -> OffloadPlan:
-    """Extract Django middlewares (compression, CORS, WhiteNoise) and static mounts into an ``OffloadPlan``.
-
-    Existing entries in ``settings.MIDDLEWARE`` are removed only when Rust ingress offloading
-    is active and the corresponding offload specification was actually exported.
-    """
-    middlewares = tuple(str(m) for m in (getattr(settings, "MIDDLEWARE", None) or ()))
-    compression_spec: CompressionOffloadSpec | None = None
-    cors_spec: CorsOffloadSpec | None = None
-    openapi_spec: OpenApiOffloadSpec | None = None
-
-    compression_backend = _resolve_compression_backend(settings, middlewares)
-    if compression_backend is not None:
-        raw_min_size = getattr(
-            settings,
-            "COMPRESSION_MINIMUM_SIZE",
-            getattr(settings, "GZIP_MINIMUM_SIZE", 200),
-        )
-        compression_spec = CompressionOffloadSpec(
-            backend=compression_backend,
-            minimum_size=int(raw_min_size),
-            gzip_compress_level=int(getattr(settings, "GZIP_COMPRESS_LEVEL", 6)),
-            brotli_quality=int(getattr(settings, "BROTLI_QUALITY", 4)),
-            zstd_level=int(getattr(settings, "ZSTD_LEVEL", 3)),
-            exclude_patterns=(),
-            exclude_opt_key=None,
-            excluded_paths=(),
-        )
-
-    raw_origins = getattr(settings, "CORS_ALLOWED_ORIGINS", ()) or ()
-    raw_regexes = getattr(settings, "CORS_ALLOWED_ORIGIN_REGEXES", ()) or ()
-    allow_all = bool(
-        getattr(settings, "CORS_ALLOW_ALL_ORIGINS", False) or getattr(settings, "CORS_ORIGIN_ALLOW_ALL", False)
-    )
-    has_cors_middleware = any("CorsMiddleware" in m for m in middlewares)
-    if has_cors_middleware or raw_origins or raw_regexes or allow_all:
-        allow_credentials = bool(getattr(settings, "CORS_ALLOW_CREDENTIALS", False))
-        if allow_all and allow_credentials:
-            logger.warning(
-                "Skipping CORS ingress offload because CORS_ALLOW_ALL_ORIGINS and "
-                "CORS_ALLOW_CREDENTIALS cannot both be enabled safely."
-            )
-        else:
-            origins = ("*",) if allow_all else tuple(str(o) for o in raw_origins)
-            raw_methods = getattr(settings, "CORS_ALLOW_METHODS", None)
-            allow_methods = tuple(str(m).upper() for m in raw_methods) if raw_methods else _DEFAULT_CORS_METHODS
-            raw_headers = getattr(settings, "CORS_ALLOW_HEADERS", None)
-            allow_headers = tuple(str(h) for h in raw_headers) if raw_headers else ("*",)
-            raw_expose = getattr(settings, "CORS_EXPOSE_HEADERS", None)
-            expose_headers = tuple(str(h) for h in raw_expose) if raw_expose else ()
-            cors_spec = CorsOffloadSpec(
-                allow_origins=origins,
-                allow_methods=allow_methods,
-                allow_headers=allow_headers,
-                allow_credentials=allow_credentials,
-                expose_headers=expose_headers,
-                max_age=int(getattr(settings, "CORS_PREFLIGHT_MAX_AGE", 86400)),
-                allow_origin_regex=_combine_origin_regexes(raw_regexes),
-            )
-
-    static_mounts = _build_static_mounts(settings)
-
-    if openapi_schema is not None:
-        openapi_spec = build_openapi_offload_spec(openapi_path, openapi_schema)
-
-    plan = OffloadPlan(
-        compression=compression_spec,
-        cors=cors_spec,
-        static_mounts=tuple(static_mounts),
-        openapi=openapi_spec,
-    )
-
-    if settings is not None and not isinstance(settings, dict):
-        has_any_spec = any(
-            (
-                plan.compression is not None,
-                plan.cors is not None,
-                bool(plan.static_mounts),
-                plan.openapi is not None,
-            )
-        )
-        if has_any_spec:
-            with contextlib.suppress(AttributeError, TypeError):
-                settings._vertebra_offload_config_json = plan.to_server_config_json()
-
-    offload_enabled = is_rust_offload_active() if rust_offload_active is None else rust_offload_active
-    if offload_enabled and settings is not None and hasattr(settings, "MIDDLEWARE"):
-        strip_tags: list[str] = []
-        if compression_spec is not None:
-            strip_tags.extend(_COMPRESSION_MIDDLEWARE_TAGS)
-        if cors_spec is not None:
-            strip_tags.append("CorsMiddleware")
-        if static_mounts:
-            strip_tags.append("WhiteNoiseMiddleware")
-        if strip_tags:
-            target: Any = settings
-            target.MIDDLEWARE = [m for m in middlewares if not any(tag in m for tag in strip_tags)]
-
-    return plan

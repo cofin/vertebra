@@ -21,14 +21,10 @@ from vertebra.framework.email import (
 )
 from vertebra.utils.module_loader import ensure_module, import_optional
 
-_mail_base_module = import_optional("django.core.mail.backends.base")
-
 if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from django.core.mail.backends.base import BaseEmailBackend as _BaseEmailBackend
-else:
-    _BaseEmailBackend = _mail_base_module.BaseEmailBackend if _mail_base_module is not None else object
 
 __all__ = (
     "EmailAttachment",
@@ -37,97 +33,9 @@ __all__ = (
     "EmailMessage",
 )
 
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django BaseEmailBackend on demand."""
-    if name == "BaseEmailBackend":
-        return ensure_module("django.core.mail.backends.base", package="django").BaseEmailBackend
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
-    """Execute an async email coroutine synchronously even inside an active event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
-
-
-def _configured_django_settings() -> Any | None:
-    """Return ``django.conf.settings`` when Django is installed and configured."""
-    django_conf = import_optional("django.conf")
-    settings_obj = getattr(django_conf, "settings", None) if django_conf is not None else None
-    if settings_obj is not None and getattr(settings_obj, "configured", False):
-        return settings_obj
-    return None
-
-
-def _read_email_setting(
-    django_settings: Any | None,
-    setting_name: str,
-    option_key: str,
-    default: Any,
-    *,
-    alias: str | None = None,
-) -> Any:
-    """Read an email option from ``MAILERS`` or explicit ``EMAIL_*`` settings without deprecation warnings."""
-    if django_settings is None:
-        return default
-    wrapped = getattr(django_settings, "_wrapped", django_settings)
-    wrapped_dict = vars(wrapped) if hasattr(wrapped, "__dict__") else {}
-    mailers = wrapped_dict.get("MAILERS")
-    if isinstance(mailers, Mapping):
-        mailer_cfg = mailers.get(alias or "default")
-        if isinstance(mailer_cfg, Mapping):
-            mailer_opts = mailer_cfg.get("OPTIONS")
-            if isinstance(mailer_opts, Mapping) and option_key in mailer_opts and mailer_opts[option_key] is not None:
-                return mailer_opts[option_key]
-    if setting_name in wrapped_dict:
-        return wrapped_dict[setting_name]
-    default_settings = getattr(wrapped, "default_settings", None)
-    if default_settings is not None:
-        default_dict = vars(default_settings) if hasattr(default_settings, "__dict__") else {}
-        if setting_name in default_dict:
-            return default_dict[setting_name]
-    return default
-
-
-def _coerce_attachment(item: Any) -> EmailAttachment | None:
-    """Convert a Django attachment tuple, mapping, ``MIMEBase``, or ``EmailAttachment`` into ``EmailAttachment``."""
-    if isinstance(item, EmailAttachment):
-        return item
-    if isinstance(item, (MIMEBase, StdlibEmailMessage)):
-        filename = item.get_filename() or "attachment"
-        payload = item.get_payload(decode=True)
-        raw_bytes = bytes(payload) if isinstance(payload, (bytes, bytearray, memoryview)) else item.as_bytes()
-        content_type = item.get_content_type() or "application/octet-stream"
-        content_id_raw = item.get("Content-ID")
-        content_id = str(content_id_raw).strip("<>") if content_id_raw else None
-        return EmailAttachment(
-            filename=filename,
-            content=raw_bytes,
-            content_type=content_type,
-            content_id=content_id,
-        )
-    if isinstance(item, Mapping):
-        raw_content = item.get("content", b"")
-        content_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
-        return EmailAttachment(
-            filename=str(item.get("filename") or "attachment"),
-            content=content_bytes,
-            content_type=str(item.get("content_type") or item.get("mimetype") or "application/octet-stream"),
-            content_id=str(item["content_id"]) if item.get("content_id") else None,
-        )
-    if isinstance(item, tuple) and len(item) >= 2:
-        filename = str(item[0] or "attachment")
-        raw_content = item[1]
-        content_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
-        mimetype = str(item[2]) if len(item) >= 3 and item[2] else "application/octet-stream"
-        return EmailAttachment(filename=filename, content=content_bytes, content_type=mimetype)
-    return None
+_mail_base_module = import_optional("django.core.mail.backends.base")
+if not TYPE_CHECKING:
+    _BaseEmailBackend = _mail_base_module.BaseEmailBackend if _mail_base_module is not None else object
 
 
 class EmailBackend(_BaseEmailBackend):
@@ -239,7 +147,7 @@ class EmailBackend(_BaseEmailBackend):
 
     @property
     def outbox(self) -> list[EmailMessage]:
-        """Return captured ``EmailMessage`` records."""
+        """Captured ``EmailMessage`` records."""
         return list(self._service.outbox)
 
     def open(self) -> bool:
@@ -264,6 +172,25 @@ class EmailBackend(_BaseEmailBackend):
         """Close the active email transport connections."""
         self._is_open = False
         _run_sync(self._service.close())
+
+    def send_messages(self, email_messages: Iterable[Any]) -> int:
+        """Synchronously send a batch of Django ``EmailMessage`` objects inside one event loop run."""
+        batch = list(email_messages)
+        if not batch:
+            return 0
+        return _run_sync(self.asend_messages(batch))
+
+    async def asend_messages(self, email_messages: Iterable[Any]) -> int:
+        """Asynchronously send a batch of Django ``EmailMessage`` objects and return the count sent."""
+        sent = 0
+        for msg in email_messages:
+            try:
+                await self._service.send(self._normalize_message(msg))
+                sent += 1
+            except Exception:
+                if not self.fail_silently:
+                    raise
+        return sent
 
     def _normalize_message(self, email_message: Any) -> EmailMessage:
         if isinstance(email_message, EmailMessage):
@@ -355,21 +282,94 @@ class EmailBackend(_BaseEmailBackend):
             attachments=tuple(attachments_list),
         )
 
-    def send_messages(self, email_messages: Iterable[Any]) -> int:
-        """Synchronously send a batch of Django ``EmailMessage`` objects inside one event loop run."""
-        batch = list(email_messages)
-        if not batch:
-            return 0
-        return _run_sync(self.asend_messages(batch))
 
-    async def asend_messages(self, email_messages: Iterable[Any]) -> int:
-        """Asynchronously send a batch of Django ``EmailMessage`` objects and return the count sent."""
-        sent = 0
-        for msg in email_messages:
-            try:
-                await self._service.send(self._normalize_message(msg))
-                sent += 1
-            except Exception:
-                if not self.fail_silently:
-                    raise
-        return sent
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional Django BaseEmailBackend on demand."""
+    if name == "BaseEmailBackend":
+        return ensure_module("django.core.mail.backends.base", package="django").BaseEmailBackend
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Execute an async email coroutine synchronously even inside an active event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _configured_django_settings() -> Any | None:
+    """Return ``django.conf.settings`` when Django is installed and configured."""
+    django_conf = import_optional("django.conf")
+    settings_obj = getattr(django_conf, "settings", None) if django_conf is not None else None
+    if settings_obj is not None and getattr(settings_obj, "configured", False):
+        return settings_obj
+    return None
+
+
+def _read_email_setting(
+    django_settings: Any | None,
+    setting_name: str,
+    option_key: str,
+    default: Any,
+    *,
+    alias: str | None = None,
+) -> Any:
+    """Read an email option from ``MAILERS`` or explicit ``EMAIL_*`` settings without deprecation warnings."""
+    if django_settings is None:
+        return default
+    wrapped = getattr(django_settings, "_wrapped", django_settings)
+    wrapped_dict = vars(wrapped) if hasattr(wrapped, "__dict__") else {}
+    mailers = wrapped_dict.get("MAILERS")
+    if isinstance(mailers, Mapping):
+        mailer_cfg = mailers.get(alias or "default")
+        if isinstance(mailer_cfg, Mapping):
+            mailer_opts = mailer_cfg.get("OPTIONS")
+            if isinstance(mailer_opts, Mapping) and option_key in mailer_opts and mailer_opts[option_key] is not None:
+                return mailer_opts[option_key]
+    if setting_name in wrapped_dict:
+        return wrapped_dict[setting_name]
+    default_settings = getattr(wrapped, "default_settings", None)
+    if default_settings is not None:
+        default_dict = vars(default_settings) if hasattr(default_settings, "__dict__") else {}
+        if setting_name in default_dict:
+            return default_dict[setting_name]
+    return default
+
+
+def _coerce_attachment(item: Any) -> EmailAttachment | None:
+    """Convert a Django attachment tuple, mapping, ``MIMEBase``, or ``EmailAttachment`` into ``EmailAttachment``."""
+    if isinstance(item, EmailAttachment):
+        return item
+    if isinstance(item, (MIMEBase, StdlibEmailMessage)):
+        filename = item.get_filename() or "attachment"
+        payload = item.get_payload(decode=True)
+        raw_bytes = bytes(payload) if isinstance(payload, (bytes, bytearray, memoryview)) else item.as_bytes()
+        content_type = item.get_content_type() or "application/octet-stream"
+        content_id_raw = item.get("Content-ID")
+        content_id = str(content_id_raw).strip("<>") if content_id_raw else None
+        return EmailAttachment(
+            filename=filename,
+            content=raw_bytes,
+            content_type=content_type,
+            content_id=content_id,
+        )
+    if isinstance(item, Mapping):
+        raw_content = item.get("content", b"")
+        content_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
+        return EmailAttachment(
+            filename=str(item.get("filename") or "attachment"),
+            content=content_bytes,
+            content_type=str(item.get("content_type") or item.get("mimetype") or "application/octet-stream"),
+            content_id=str(item["content_id"]) if item.get("content_id") else None,
+        )
+    if isinstance(item, tuple) and len(item) >= 2:
+        filename = str(item[0] or "attachment")
+        raw_content = item[1]
+        content_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
+        mimetype = str(item[2]) if len(item) >= 3 and item[2] else "application/octet-stream"
+        return EmailAttachment(filename=filename, content=content_bytes, content_type=mimetype)
+    return None

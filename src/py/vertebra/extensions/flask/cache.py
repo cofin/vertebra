@@ -32,108 +32,6 @@ __all__ = (
 
 CacheSerializer = Literal["msgpack", "pickle", "json"]
 
-_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "pickle", "json"})
-_NONE_SENTINEL = b"vtb:fc:\x00NONE"
-_MSGPACK_PREFIX = b"vtb:fc:\x01"
-_JSON_PREFIX = b"vtb:fc:\x02"
-_PICKLE_PREFIX = b"vtb:fc:\x03"
-_RESPONSE_PREFIX = b"vtb:fc:\x04"
-
-
-def _validate_serializer(serializer: str) -> CacheSerializer:
-    if serializer not in _VALID_SERIALIZERS:
-        msg = f"Unsupported cache serializer {serializer!r}; expected one of 'msgpack', 'json', or 'pickle'."
-        raise ValueError(msg)
-    return cast("CacheSerializer", serializer)
-
-
-def _is_werkzeug_response(value: Any) -> bool:
-    return (
-        hasattr(value, "get_data")
-        and hasattr(value, "status_code")
-        and hasattr(value, "headers")
-        and hasattr(value, "mimetype")
-    )
-
-
-def _encode_response_payload(value: Any) -> bytes:
-    header_pairs = [(str(k), str(v)) for k, v in value.headers.items()]
-    body = bytes(value.get_data(as_text=False))
-    status_code = int(value.status_code)
-    mimetype = str(value.mimetype) if value.mimetype is not None else None
-    return _RESPONSE_PREFIX + encode_msgpack_bytes((status_code, header_pairs, body, mimetype))
-
-
-def _decode_response_payload(raw: bytes) -> Any:
-    status_code, header_pairs, body, mimetype = decode_msgpack(raw)
-    flask_mod = import_optional("flask")
-    if flask_mod is not None and hasattr(flask_mod, "Response"):
-        return flask_mod.Response(body, status=int(status_code), headers=header_pairs, mimetype=mimetype)
-    wz_mod = import_optional("werkzeug.wrappers")
-    if wz_mod is not None and hasattr(wz_mod, "Response"):
-        return wz_mod.Response(body, status=int(status_code), headers=header_pairs, mimetype=mimetype)
-    return {"status_code": status_code, "headers": header_pairs, "body": body, "mimetype": mimetype}
-
-
-def _encode_cached_value(value: Any, serializer: CacheSerializer = "msgpack") -> bytes:
-    """Encode ``value`` with explicit presence sentinel for ``None``, counter bytes, and response support."""
-    if value is None:
-        return _NONE_SENTINEL
-    if isinstance(value, int) and not isinstance(value, bool):
-        return str(value).encode("ascii")
-    if serializer == "pickle":
-        return _PICKLE_PREFIX + pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-    if _is_werkzeug_response(value):
-        return _encode_response_payload(value)
-    if serializer == "json":
-        return _JSON_PREFIX + encode_json_bytes(value)
-    return _MSGPACK_PREFIX + encode_msgpack_bytes(value)
-
-
-def _decode_cached_value(raw: bytes, serializer: CacheSerializer = "msgpack") -> Any:
-    """Decode a cached payload previously encoded by ``_encode_cached_value``."""
-    if raw == _NONE_SENTINEL:
-        return None
-    if raw.startswith(_MSGPACK_PREFIX):
-        return decode_msgpack(raw[len(_MSGPACK_PREFIX) :])
-    if raw.startswith(_JSON_PREFIX):
-        return decode_json(raw[len(_JSON_PREFIX) :])
-    if raw.startswith(_RESPONSE_PREFIX):
-        return _decode_response_payload(raw[len(_RESPONSE_PREFIX) :])
-    if raw.startswith(_PICKLE_PREFIX):
-        if serializer != "pickle":
-            msg = "Refusing to deserialize pickle payload when cache serializer is not set to 'pickle'."
-            raise ValueError(msg)
-        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
-    return int(raw.decode("ascii"))
-
-
-def _encode_simple_value(value: Any, serializer: CacheSerializer) -> bytes:
-    if serializer == "json":
-        return encode_json_bytes(value)
-    if serializer == "msgpack":
-        return encode_msgpack_bytes(value)
-    return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-
-
-def _decode_simple_value(raw: Any, serializer: CacheSerializer) -> Any:
-    payload = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
-    if serializer == "json":
-        return decode_json(payload)
-    if serializer == "msgpack":
-        return decode_msgpack(payload)
-    return pickle.loads(payload)
-
-
-def _flatten_keys(keys: tuple[Iterable[str] | str, ...]) -> list[str]:
-    flattened: list[str] = []
-    for k in keys:
-        if isinstance(k, str):
-            flattened.append(k)
-        else:
-            flattened.extend(k)
-    return flattened
-
 
 class CacheBackend:
     """Thread-safe in-memory and Valkey/Redis cache backend with sync and ``a*``-prefixed async methods."""
@@ -157,17 +55,8 @@ class CacheBackend:
 
     @property
     def serializer(self) -> CacheSerializer:
-        """Return the configured serialization format."""
+        """Configured serialization format."""
         return self._serializer
-
-    def _prefixed(self, key: str) -> str:
-        return f"{self._key_prefix}{key}"
-
-    def _expiry(self, timeout: int | None) -> float | None:
-        effective = self._default_timeout if timeout is None else timeout
-        if effective <= 0:
-            return None
-        return time.monotonic() + effective
 
     def get(self, key: str, default: Any = None) -> Any:
         """Synchronously retrieve ``key`` from the cache."""
@@ -444,6 +333,15 @@ class CacheBackend:
 
         return _decorator
 
+    def _prefixed(self, key: str) -> str:
+        return f"{self._key_prefix}{key}"
+
+    def _expiry(self, timeout: int | None) -> float | None:
+        effective = self._default_timeout if timeout is None else timeout
+        if effective <= 0:
+            return None
+        return time.monotonic() + effective
+
     @staticmethod
     def _call_remote_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Invoke a sync or async remote client method synchronously."""
@@ -570,7 +468,7 @@ class _FlaskCachingBackendImpl:
 
     @property
     def serializer(self) -> CacheSerializer:
-        """Return the configured value serialization format."""
+        """Configured value serialization format."""
         return self._serializer
 
     @classmethod
@@ -607,30 +505,6 @@ class _FlaskCachingBackendImpl:
                 **opts,
             ),
         )
-
-    def _prefixed(self, key: str) -> str:
-        return f"{self._relative_prefix}{key}"
-
-    def _resolve_ttl(self, timeout: int | float | timedelta | None) -> tuple[bool, float | None]:
-        """Resolve Flask-Caching timeout into ``(should_store, ttl_seconds)``.
-
-        A timeout of ``0`` indicates no expiry (``(True, None)``), negative values
-        indicate immediate expiry (``(False, None)``), and positive finite values
-        map to float TTL seconds on ``SyncCacheStore``.
-        """
-        raw = self.default_timeout if timeout is None else timeout
-        if isinstance(raw, bool):
-            msg = "timeout value must be a number or timedelta, not bool."
-            raise TypeError(msg)
-        seconds = float(raw.total_seconds()) if isinstance(raw, timedelta) else float(raw)
-        if math.isnan(seconds) or math.isinf(seconds):
-            msg = "timeout value must be a finite number."
-            raise ValueError(msg)
-        if seconds == 0.0:
-            return True, None
-        if seconds < 0.0:
-            return False, None
-        return True, seconds
 
     def get(self, key: str, default: Any = None) -> Any:
         """Synchronously retrieve ``key`` from the cache, returning ``default`` on miss."""
@@ -812,6 +686,133 @@ class _FlaskCachingBackendImpl:
             return _sync_wrapper
 
         return _decorator
+
+    def _prefixed(self, key: str) -> str:
+        return f"{self._relative_prefix}{key}"
+
+    def _resolve_ttl(self, timeout: int | float | timedelta | None) -> tuple[bool, float | None]:
+        """Resolve Flask-Caching timeout into ``(should_store, ttl_seconds)``.
+
+        A timeout of ``0`` indicates no expiry (``(True, None)``), negative values
+        indicate immediate expiry (``(False, None)``), and positive finite values
+        map to float TTL seconds on ``SyncCacheStore``.
+        """
+        raw = self.default_timeout if timeout is None else timeout
+        if isinstance(raw, bool):
+            msg = "timeout value must be a number or timedelta, not bool."
+            raise TypeError(msg)
+        seconds = float(raw.total_seconds()) if isinstance(raw, timedelta) else float(raw)
+        if math.isnan(seconds) or math.isinf(seconds):
+            msg = "timeout value must be a finite number."
+            raise ValueError(msg)
+        if seconds == 0.0:
+            return True, None
+        if seconds < 0.0:
+            return False, None
+        return True, seconds
+
+
+_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "pickle", "json"})
+_NONE_SENTINEL = b"vtb:fc:\x00NONE"
+_MSGPACK_PREFIX = b"vtb:fc:\x01"
+_JSON_PREFIX = b"vtb:fc:\x02"
+_PICKLE_PREFIX = b"vtb:fc:\x03"
+_RESPONSE_PREFIX = b"vtb:fc:\x04"
+
+
+def _validate_serializer(serializer: str) -> CacheSerializer:
+    if serializer not in _VALID_SERIALIZERS:
+        msg = f"Unsupported cache serializer {serializer!r}; expected one of 'msgpack', 'json', or 'pickle'."
+        raise ValueError(msg)
+    return cast("CacheSerializer", serializer)
+
+
+def _is_werkzeug_response(value: Any) -> bool:
+    return (
+        hasattr(value, "get_data")
+        and hasattr(value, "status_code")
+        and hasattr(value, "headers")
+        and hasattr(value, "mimetype")
+    )
+
+
+def _encode_response_payload(value: Any) -> bytes:
+    header_pairs = [(str(k), str(v)) for k, v in value.headers.items()]
+    body = bytes(value.get_data(as_text=False))
+    status_code = int(value.status_code)
+    mimetype = str(value.mimetype) if value.mimetype is not None else None
+    return _RESPONSE_PREFIX + encode_msgpack_bytes((status_code, header_pairs, body, mimetype))
+
+
+def _decode_response_payload(raw: bytes) -> Any:
+    status_code, header_pairs, body, mimetype = decode_msgpack(raw)
+    flask_mod = import_optional("flask")
+    if flask_mod is not None and hasattr(flask_mod, "Response"):
+        return flask_mod.Response(body, status=int(status_code), headers=header_pairs, mimetype=mimetype)
+    wz_mod = import_optional("werkzeug.wrappers")
+    if wz_mod is not None and hasattr(wz_mod, "Response"):
+        return wz_mod.Response(body, status=int(status_code), headers=header_pairs, mimetype=mimetype)
+    return {"status_code": status_code, "headers": header_pairs, "body": body, "mimetype": mimetype}
+
+
+def _encode_cached_value(value: Any, serializer: CacheSerializer = "msgpack") -> bytes:
+    """Encode ``value`` with explicit presence sentinel for ``None``, counter bytes, and response support."""
+    if value is None:
+        return _NONE_SENTINEL
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value).encode("ascii")
+    if serializer == "pickle":
+        return _PICKLE_PREFIX + pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    if _is_werkzeug_response(value):
+        return _encode_response_payload(value)
+    if serializer == "json":
+        return _JSON_PREFIX + encode_json_bytes(value)
+    return _MSGPACK_PREFIX + encode_msgpack_bytes(value)
+
+
+def _decode_cached_value(raw: bytes, serializer: CacheSerializer = "msgpack") -> Any:
+    """Decode a cached payload previously encoded by ``_encode_cached_value``."""
+    if raw == _NONE_SENTINEL:
+        return None
+    if raw.startswith(_MSGPACK_PREFIX):
+        return decode_msgpack(raw[len(_MSGPACK_PREFIX) :])
+    if raw.startswith(_JSON_PREFIX):
+        return decode_json(raw[len(_JSON_PREFIX) :])
+    if raw.startswith(_RESPONSE_PREFIX):
+        return _decode_response_payload(raw[len(_RESPONSE_PREFIX) :])
+    if raw.startswith(_PICKLE_PREFIX):
+        if serializer != "pickle":
+            msg = "Refusing to deserialize pickle payload when cache serializer is not set to 'pickle'."
+            raise ValueError(msg)
+        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
+    return int(raw.decode("ascii"))
+
+
+def _encode_simple_value(value: Any, serializer: CacheSerializer) -> bytes:
+    if serializer == "json":
+        return encode_json_bytes(value)
+    if serializer == "msgpack":
+        return encode_msgpack_bytes(value)
+    return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _decode_simple_value(raw: Any, serializer: CacheSerializer) -> Any:
+    payload = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+    if serializer == "json":
+        return decode_json(payload)
+    if serializer == "msgpack":
+        return decode_msgpack(payload)
+    return pickle.loads(payload)
+
+
+def _flatten_keys(keys: tuple[Iterable[str] | str, ...]) -> list[str]:
+    flattened: list[str] = []
+    for k in keys:
+        if isinstance(k, str):
+            flattened.append(k)
+        else:
+            flattened.extend(k)
+    return flattened
 
 
 if TYPE_CHECKING:

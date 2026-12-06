@@ -54,7 +54,7 @@ def http_status_line(status: int) -> str:
 
 
 class MsgspecView:
-    """Base class for high-throughput Django class-based views using zero-copy msgspec/Pydantic DTOs.
+    """Base class for Django class-based views using zero-copy msgspec/Pydantic DTOs.
 
     By default a fresh instance is created per request for thread safety. Set
     ``stateless = True`` on a subclass to opt into reusing a single instance when

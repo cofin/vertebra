@@ -123,7 +123,7 @@ class GrpcServiceRegistry:
 
     @property
     def methods(self) -> dict[str, GrpcMethodSpec]:
-        """Return a mapping of full gRPC HTTP/2 paths to GrpcMethodSpec definitions."""
+        """Mapping of full gRPC HTTP/2 paths to ``GrpcMethodSpec`` definitions."""
         return dict(self._methods)
 
     def register_proto_codec(

@@ -64,17 +64,17 @@ class QueueBackend:
 
     @property
     def queue_service(self) -> QueueService:
-        """Return the underlying active QueueService."""
+        """Underlying active ``QueueService``."""
         return self._queue_service
 
     @property
     def di_registry(self) -> DIRegistry | None:
-        """Return the bound DI registry if configured."""
+        """Bound DI registry when configured."""
         return self._di_registry
 
     @property
     def app_di_context(self) -> DIContext | None:
-        """Return the bound application DI context if configured."""
+        """Bound application DI context when configured."""
         return self._app_di_context
 
     def init_app(self, app: Flask | Any) -> None:

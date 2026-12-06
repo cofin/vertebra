@@ -1,4 +1,4 @@
-"""First-class Flask extension for Vertebra."""
+"""Flask extension for Vertebra."""
 
 from __future__ import annotations
 

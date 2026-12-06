@@ -63,7 +63,7 @@ class FlaskPluginState:
 
 
 class VertebraPlugin:
-    """First-class Vertebra integration plugin for Flask applications."""
+    """Vertebra integration plugin for Flask applications."""
 
     __slots__ = (
         "_app",
@@ -100,42 +100,42 @@ class VertebraPlugin:
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the ``VertebraConfig``."""
+        """Active ``VertebraConfig``."""
         return self._config
 
     @property
     def compiler(self) -> RouteCompiler | None:
-        """Return the ``RouteCompiler`` instance for the most recently bound application."""
+        """``RouteCompiler`` instance for the most recently bound application."""
         return self._compiler
 
     @property
     def compiled_router(self) -> CompiledRouter | None:
-        """Return the compiled Rust ``CompiledRouter``."""
+        """Compiled ``CompiledRouter``."""
         return self._compiler.router if self._compiler is not None else None
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the ``FastPath`` dispatcher for the most recently bound application."""
+        """``FastPath`` dispatcher for the most recently bound application."""
         return self._fastpath
 
     @property
     def offload_bundle(self) -> OffloadPlan | None:
-        """Return the ``OffloadPlan`` for the most recently bound application."""
+        """``OffloadPlan`` for the most recently bound application."""
         return self._offload_bundle
 
     @property
     def openapi_schema(self) -> dict[str, Any] | None:
-        """Return the generated OpenAPI 3.1.0 schema dictionary when configured."""
+        """Generated OpenAPI 3.1.0 schema dictionary when configured."""
         return self._openapi_schema
 
     @property
     def mcp_registry(self) -> ToolRegistry | None:
-        """Return the ``ToolRegistry`` if MCP is configured."""
+        """``ToolRegistry`` when MCP is configured."""
         return self._mcp_registry
 
     @property
     def vite_bridge(self) -> ViteAssetBridge | None:
-        """Return the ``ViteAssetBridge`` if Vite is configured."""
+        """``ViteAssetBridge`` when Vite is configured."""
         return self._vite_bridge
 
     def get_app_state(self, app: Flask | Any) -> FlaskPluginState | None:

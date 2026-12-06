@@ -50,39 +50,6 @@ __all__ = (
 )
 
 
-_MCP_APP_LOCK = threading.Lock()
-
-
-def _get_or_build_mcp_app(
-    registry: ToolRegistry,
-    resolved: MCPConfig,
-    skills: MCPSkillsConfig | SkillCatalog | None,
-) -> WsgiMCPApp:
-    """Return a cached ``WsgiMCPApp`` for ``registry``, initializing under a lock for thread safety."""
-    cached_app = getattr(registry, "_mcp_app", None)
-    if (
-        isinstance(cached_app, WsgiMCPApp)
-        and cached_app.config == resolved
-        and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
-    ):
-        return cached_app
-    with _MCP_APP_LOCK:
-        cached_app = getattr(registry, "_mcp_app", None)
-        if (
-            isinstance(cached_app, WsgiMCPApp)
-            and cached_app.config == resolved
-            and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
-        ):
-            return cached_app
-        resolved_skills = SkillCatalog.coerce(skills)
-        core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
-        core.validate()
-        built = WsgiMCPApp(core)
-        cast("Any", built)._skills_source = skills
-        cast("Any", registry)._mcp_app = built
-        return built
-
-
 def dispatch_mcp_request(
     registry: ToolRegistry,
     request: Request | bytes | Any,
@@ -187,3 +154,36 @@ def attach_mcp_routes(
         )
 
     return registry, static_responses
+
+
+_MCP_APP_LOCK = threading.Lock()
+
+
+def _get_or_build_mcp_app(
+    registry: ToolRegistry,
+    resolved: MCPConfig,
+    skills: MCPSkillsConfig | SkillCatalog | None,
+) -> WsgiMCPApp:
+    """Return a cached ``WsgiMCPApp`` for ``registry``, initializing under a lock for thread safety."""
+    cached_app = getattr(registry, "_mcp_app", None)
+    if (
+        isinstance(cached_app, WsgiMCPApp)
+        and cached_app.config == resolved
+        and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
+    ):
+        return cached_app
+    with _MCP_APP_LOCK:
+        cached_app = getattr(registry, "_mcp_app", None)
+        if (
+            isinstance(cached_app, WsgiMCPApp)
+            and cached_app.config == resolved
+            and (skills is None or getattr(cached_app, "_skills_source", None) == skills)
+        ):
+            return cached_app
+        resolved_skills = SkillCatalog.coerce(skills)
+        core = MCPCore(config=resolved, registry=registry, skill_catalog=resolved_skills)
+        core.validate()
+        built = WsgiMCPApp(core)
+        cast("Any", built)._skills_source = skills
+        cast("Any", registry)._mcp_app = built
+        return built

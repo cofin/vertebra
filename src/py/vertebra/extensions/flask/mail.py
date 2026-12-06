@@ -57,27 +57,13 @@ class MailBackend:
 
     @property
     def config(self) -> MailConfig:
-        """Return the ``MailConfig``."""
+        """Active ``MailConfig``."""
         return self._config
 
     @property
     def outbox(self) -> list[MailMessage]:
-        """Return captured ``MailMessage`` instances when ``suppress_send`` is enabled."""
+        """Captured ``MailMessage`` instances when ``suppress_send`` is enabled."""
         return self._outbox
-
-    def _build_mime(self, message: MailMessage) -> StdlibEmailMessage:
-        mime = StdlibEmailMessage()
-        mime["Subject"] = message.subject
-        mime["From"] = message.sender or self._config.default_sender
-        mime["To"] = ", ".join(message.recipients)
-        if message.cc:
-            mime["Cc"] = ", ".join(message.cc)
-        for k, v in message.headers.items():
-            mime[k] = v
-        mime.set_content(message.body)
-        if message.html is not None:
-            mime.add_alternative(message.html, subtype="html")
-        return mime
 
     def send(self, message: MailMessage) -> None:
         """Synchronously send ``message`` or append to ``outbox`` when ``suppress_send`` is True."""
@@ -107,3 +93,17 @@ class MailBackend:
         extensions = getattr(app, "extensions", None)
         if isinstance(extensions, dict):
             extensions["vertebra_mail"] = self
+
+    def _build_mime(self, message: MailMessage) -> StdlibEmailMessage:
+        mime = StdlibEmailMessage()
+        mime["Subject"] = message.subject
+        mime["From"] = message.sender or self._config.default_sender
+        mime["To"] = ", ".join(message.recipients)
+        if message.cc:
+            mime["Cc"] = ", ".join(message.cc)
+        for k, v in message.headers.items():
+            mime[k] = v
+        mime.set_content(message.body)
+        if message.html is not None:
+            mime.add_alternative(message.html, subtype="html")
+        return mime
