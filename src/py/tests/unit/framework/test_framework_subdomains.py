@@ -58,6 +58,7 @@ from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
     Guard,
+    IapConfig,
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
@@ -1740,15 +1741,19 @@ def test_security_plugin_iap_source_populates_principal(
     assert spec.invoker(Request.from_parts("GET", "/iap-me", b"", headers=headers)) == expected
 
 
-def test_security_plugin_iap_rejects_invalid_assertion_and_requires_audience() -> None:
-    """An unverifiable IAP assertion is a 401, and enable_iap without jwt_audience is a configuration error."""
+def test_security_plugin_iap_rejects_invalid_assertion_and_configures_iap() -> None:
+    """An unverifiable IAP assertion is a 401, and SecurityConfig.iap wires an IAP identity source."""
     spec = _iap_route(SecurityPlugin(iap_source=_StubIapSource()))
     forged = Request.from_parts("GET", "/iap-me", b"", headers=[("x-goog-iap-jwt-assertion", "forged")])
     with pytest.raises(NotAuthorizedException) as exc_info:
         spec.invoker(forged)
     assert exc_info.value.status_code == 401
-    with pytest.raises(ValueError, match=r"requires SecurityConfig\.jwt_audience"):
-        SecurityPlugin(SecurityConfig(enable_iap=True))
+    configured = SecurityPlugin(SecurityConfig(iap=IapConfig(audience="/projects/12345/global/backendServices/67890")))
+    assert configured.iap_source is not None
+    configured_spec = _iap_route(configured)
+    with pytest.raises(NotAuthorizedException) as configured_exc:
+        configured_spec.invoker(forged)
+    assert configured_exc.value.status_code == 401
 
 
 @pytest.mark.anyio

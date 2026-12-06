@@ -14,9 +14,8 @@ from typing import TYPE_CHECKING, Annotated, Any, TypeGuard
 import anyio
 import msgspec
 
+from vertebra import _vertebra
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, Request, SyncHttpClient
-from vertebra._vertebra import JWTGuard as NativeJWTGuard
-from vertebra._vertebra import RateLimiter as NativeRateLimiter
 from vertebra.framework._exceptions import (
     NotAuthorizedException,
     PermissionDeniedException,
@@ -399,9 +398,7 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
     jwt_issuer: str | None = None
     """Default expected issuer applied to JWT guards when they declare none."""
     jwt_audience: str | None = None
-    """Default expected audience applied to JWT guards and legacy ``enable_iap``."""
-    enable_iap: bool = False
-    """Enable default single IAP mechanism using ``jwt_audience``."""
+    """Default expected audience applied to JWT guards when they declare none."""
     iap: IapConfig | Sequence[IapConfig] | None = None
     """Optional single ``IapConfig`` or sequence of ``IapConfig`` with distinct names and headers."""
     csrf: CsrfConfig | None = None
@@ -650,7 +647,6 @@ class RateLimitGuard:
         capacity: int = 100,
         refill_rate: float = 10.0,
         *,
-        refill_rate_per_sec: float | None = None,
         max_keys: int = 65536,
     ) -> None:
         """Initialize the Rust-backed rate limit guard with capacity, refill rate, and bounded tracking."""
@@ -658,10 +654,9 @@ class RateLimitGuard:
             msg = "RateLimitGuard.max_keys must be at least 1"
             raise ValueError(msg)
         self._capacity = max(1, int(capacity))
-        resolved_rate = refill_rate if refill_rate_per_sec is None else refill_rate_per_sec
-        self._refill_rate = max(0.0, float(resolved_rate))
+        self._refill_rate = max(0.0, float(refill_rate))
         self._max_keys = int(max_keys)
-        self._limiter = NativeRateLimiter(self._capacity, self._refill_rate)
+        self._limiter = _vertebra.RateLimiter(self._capacity, self._refill_rate)
         self._lock = threading.Lock()
         self._state: OrderedDict[str, tuple[float, float]] = OrderedDict()
 
@@ -672,11 +667,6 @@ class RateLimitGuard:
 
     @property
     def refill_rate(self) -> float:
-        """Return the refill rate in tokens per second."""
-        return self._refill_rate
-
-    @property
-    def refill_rate_per_sec(self) -> float:
         """Return the refill rate in tokens per second."""
         return self._refill_rate
 
@@ -762,7 +752,7 @@ class JWTAuthGuard:
     ) -> None:
         """Initialize the HMAC JWT guard with secret bytes, clock leeway, and optional issuer/audience."""
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
-        self._guard = NativeJWTGuard(secret_bytes, int(leeway_secs))
+        self._guard = _vertebra.JWTGuard(secret_bytes, int(leeway_secs))
         self._issuer = issuer
         self._audience = audience
         self._scheme = scheme.lower()
@@ -1502,14 +1492,6 @@ class SecurityPlugin(InitPlugin):
                     allow_loopback_http=iap_cfg.allow_loopback_http,
                 )
                 iap_entries.append((iap_cfg.name, iap_cfg.header_name, source))
-            self._owns_iap_sources = True
-        elif self._config.enable_iap:
-            if not self._config.jwt_audience:
-                msg = "SecurityConfig.enable_iap requires SecurityConfig.jwt_audience"
-                raise ValueError(msg)
-            identity_mod = ensure_module("vertebra.agent.core.identity")
-            source = identity_mod.IapIdentitySource(self._config.jwt_audience)
-            iap_entries.append(("iap", source.header_name, source))
             self._owns_iap_sources = True
 
         self._iap_sources: tuple[tuple[str, str, Any], ...] = tuple(iap_entries)

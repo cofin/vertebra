@@ -492,6 +492,18 @@ async def test_mcp_surface_middleware(scope_type: str, path: str, include_oauth:
         assert sent == [{"type": "websocket.close", "code": 1008}]
 
 
+def test_rate_limit_guard_capacity_and_refill_rate() -> None:
+    """RateLimitGuard accepts positional or keyword capacity and refill_rate and enforces burst limits."""
+    guard = RateLimitGuard(2, 0.5)
+    assert guard.capacity == 2
+    assert guard.refill_rate == 0.5
+    assert guard.allow("client-1") is True
+    assert guard.allow("client-1") is True
+    assert guard.allow("client-1") is False
+    assert guard.remaining("client-1") == 0
+    assert guard.reset_after("client-1") > 0.0
+
+
 def test_rate_limit_guard_bounds_state_to_max_keys() -> None:
     """RateLimitGuard evicts old entries so _state never exceeds max_keys."""
     guard = RateLimitGuard(capacity=5, refill_rate=0.0, max_keys=4)
