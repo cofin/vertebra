@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from tools.benchmarks.baseline import BaselineRecord, compare_baselines
-from tools.benchmarks.micro import ArrowIpcBenchResult, benchmark_arrow_ipc_stream, run_all_micro_benchmarks
+from tools.benchmarks.micro import (
+    ArrowIpcBenchResult,
+    benchmark_arrow_ipc_stream,
+    benchmark_broker_lease_checkout,
+    benchmark_cache_memory_get_set,
+    benchmark_dispatch_compiled_async_batch,
+    benchmark_dispatch_compiled_batch,
+    benchmark_host_fastpath_dispatch,
+    run_all_micro_benchmarks,
+)
 from tools.benchmarks.targets import _ft_run
+
+from vertebra._vertebra import submit_batch_raw
+from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.server import _dispatch
 
 
 def test_ft_run_missing_binary_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -29,6 +43,13 @@ def test_micro_benchmarks_emit_expected_keys() -> None:
         "request_headers_materialization",
         "asgi_scope_build_and_copy",
         "asgi_dispatch_batch",
+        "dispatch_compiled_batch",
+        "dispatch_compiled_async_batch",
+        "params_extract_invoke",
+        "di_guard_invoke",
+        "host_fastpath_dispatch",
+        "cache_memory_get_set",
+        "broker_lease_checkout",
         "wsgi_environ_items",
         "rsgi_scope_build",
         "response_construct",
@@ -137,3 +158,81 @@ def test_benchmark_arrow_ipc_stream_missing_pyarrow_returns_none(monkeypatch: py
 
     monkeypatch.setattr("tools.benchmarks.micro.import_optional", _fake_import_optional)
     assert benchmark_arrow_ipc_stream(iterations=1, rounds=1, warmup_rounds=0) is None
+
+
+def test_dispatch_compiled_batch_uses_native_batch_submit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify dispatch_compiled_batch runs the native batch submit fast path over 8 requests."""
+    batch_lengths: list[int] = []
+
+    def spy_submit_batch_raw(items: list[Any]) -> None:
+        batch_lengths.append(len(items))
+        submit_batch_raw(items)
+
+    monkeypatch.setattr(_dispatch, "submit_batch_raw", spy_submit_batch_raw)
+    sample = benchmark_dispatch_compiled_batch(iterations=2)
+
+    assert sample.name == "dispatch_compiled_batch"
+    assert sample.median_ns > 0
+    assert sample.ops_per_sec > 0
+    assert len(batch_lengths) == 14
+    assert all(length == 8 for length in batch_lengths)
+
+
+def test_dispatch_compiled_async_batch_drives_compiled_async_and_await_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dispatch_compiled_async_batch submits 8 async responses through _invoke_compiled_async and _await_async_item."""
+    invoked_coro_names: list[str] = []
+    real_await_async_item = _dispatch._await_async_item
+
+    def spy_await_async_item(coro: Any, *args: Any, **kwargs: Any) -> Any:
+        invoked_coro_names.append(getattr(coro, "__qualname__", ""))
+        return real_await_async_item(coro, *args, **kwargs)
+
+    monkeypatch.setattr(_dispatch, "_await_async_item", spy_await_async_item)
+    sample = benchmark_dispatch_compiled_async_batch(iterations=2)
+
+    assert sample.name == "dispatch_compiled_async_batch"
+    assert sample.median_ns > 0
+    assert sample.ops_per_sec > 0
+    assert len(invoked_coro_names) == 14 * 8
+    assert all("_invoke_compiled_async" in qualname for qualname in invoked_coro_names)
+
+
+def test_cache_memory_and_broker_lease_benchmarks() -> None:
+    """Verify cache_memory_get_set and broker_lease_checkout succeed with positive timings."""
+    cache_sample = benchmark_cache_memory_get_set(iterations=2)
+    broker_sample = benchmark_broker_lease_checkout(iterations=2)
+
+    assert cache_sample.name == "cache_memory_get_set"
+    assert cache_sample.median_ns > 0
+    assert cache_sample.ops_per_sec > 0
+    assert broker_sample.name == "broker_lease_checkout"
+    assert broker_sample.median_ns > 0
+    assert broker_sample.ops_per_sec > 0
+
+
+def test_host_fastpath_dispatch_returns_response_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify host_fastpath_dispatch returns (status, headers, body) tuples rather than None."""
+    outcomes: list[Any] = []
+    real_dispatch = StarletteFastPath.dispatch
+
+    async def spy_dispatch(self: StarletteFastPath, *args: Any, **kwargs: Any) -> Any:
+        outcome = await real_dispatch(self, *args, **kwargs)
+        outcomes.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(StarletteFastPath, "dispatch", spy_dispatch)
+    sample = benchmark_host_fastpath_dispatch(iterations=1)
+
+    assert sample.name == "host_fastpath_dispatch"
+    assert sample.median_ns > 0
+    assert sample.ops_per_sec > 0
+    assert len(outcomes) >= 1
+    for outcome in outcomes:
+        assert isinstance(outcome, tuple)
+        assert len(outcome) == 3
+        status, headers, body = outcome
+        assert status == 200
+        assert isinstance(headers, list)
+        assert isinstance(body, (bytes, memoryview))
