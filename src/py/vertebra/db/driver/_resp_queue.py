@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.driver.capabilities import (
+    AsyncNotificationSource,
     AsyncQueueStore,
     QueueEntry,
     QueueReservation,
+    SyncNotificationSource,
     SyncQueueStore,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -700,7 +701,7 @@ def _parse_zrange_withscores(raw: Any) -> list[tuple[str, float]]:
     return pairs
 
 
-class RESPQueueStoreBase:
+class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNotificationSource]:
     """Shared RESP key-space, Lua script preparation, and record serialization for Redis and Valkey queue stores."""
 
     __slots__ = ("_driver", "_notification_source", "_prefix", "_tag")
@@ -709,12 +710,12 @@ class RESPQueueStoreBase:
         self,
         driver: Any,
         *,
-        notification_source: Any = None,
+        notification_source: NotificationSourceT | None = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
         """Initialize shared RESP queue store state."""
         self._driver = driver
-        self._notification_source = notification_source
+        self._notification_source: NotificationSourceT | None = notification_source
         self._prefix = key_prefix.strip(":") or "vtb:queue"
         self._tag = f"{{{self._prefix}}}"
 
@@ -856,12 +857,11 @@ class RESPQueueStoreBase:
 
     def _compute_next_due_delay(
         self,
-        zrange_raw: Any,
+        pairs: Sequence[tuple[str, float]],
         raw_records: Any,
         queues: Sequence[str],
         now_ms: int,
     ) -> float | None:
-        pairs = _parse_zrange_withscores(zrange_raw)
         if not pairs or not raw_records:
             return None
         queue_set = set(queues)
@@ -882,7 +882,7 @@ class RESPQueueStoreBase:
         return max(0.0, (min_sched - now_ms) / 1000.0)
 
 
-class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
+class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueStore):
     """Synchronous RESP queue store implementing the full SyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -897,8 +897,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
         keys, args, jid = self._build_enqueue_args(entry, now_ms)
         self._driver.eval_script(_STORE_ENQUEUE_LUA, keys=keys, args=args)
         if self._notification_source is not None:
-            with contextlib.suppress(Exception):
-                self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
+            self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
 
     def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
@@ -1184,7 +1183,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
             return None
         jids = [jid for jid, _ in pairs]
         raw_records = self._driver.execute_command("HMGET", self._jobs_key, *jids)
-        return self._compute_next_due_delay(zrange_raw, raw_records, queues, now_ms)
+        return self._compute_next_due_delay(pairs, raw_records, queues, now_ms)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -1221,7 +1220,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
         self._driver.close()
 
 
-class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
+class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueueStore):
     """Asynchronous RESP queue store implementing the full AsyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -1236,8 +1235,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
         keys, args, jid = self._build_enqueue_args(entry, now_ms)
         await self._driver.eval_script(_STORE_ENQUEUE_LUA, keys=keys, args=args)
         if self._notification_source is not None:
-            with contextlib.suppress(Exception):
-                await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
+            await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
 
     async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
@@ -1523,7 +1521,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
             return None
         jids = [jid for jid, _ in pairs]
         raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *jids)
-        return self._compute_next_due_delay(zrange_raw, raw_records, queues, now_ms)
+        return self._compute_next_due_delay(pairs, raw_records, queues, now_ms)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""

@@ -18,9 +18,9 @@ from vertebra.extensions.broker.dbrpc import (
     decode_dbrpc_response,
     encode_dbrpc_request,
 )
+from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.errors import BrokerAttachError, BrokerAuthenticationError
 from vertebra.extensions.broker.transport import BrokerConfig, SyncSHMBrokerTransport
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -270,10 +270,9 @@ class BrokerHost:
                 return
             self._stopped = False
             self._executor.start()
-            engines_mod = ensure_module("vertebra.extensions.broker.engines")
-            engines_mod.BrokerEngineDiscovery.register_installed()
+            BrokerEngineDiscovery.register_installed()
             if self._socket_path is not None:
-                if self._secret is None or (isinstance(self._secret, (bytes, str)) and len(self._secret) == 0):
+                if not self._secret:
                     raise BrokerAuthenticationError("attach secret is required when socket_path is configured")
                 shm_fd = self._transport.shm_fd
                 if shm_fd is None:

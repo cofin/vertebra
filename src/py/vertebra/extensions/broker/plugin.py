@@ -16,6 +16,7 @@ from vertebra.framework.di import Provider
 from vertebra.telemetry.otel import DbPoolMetricSample
 
 if TYPE_CHECKING:
+    from vertebra.extensions.broker.transport import BrokerMetrics, PoolMetrics
     from vertebra.server.platform import ZPagesRegistry
     from vertebra.telemetry.otel import DbPoolRecorder
 
@@ -150,7 +151,7 @@ class BrokerPlugin(InitPlugin):
         if isinstance(dependencies, dict):
             transport = self._transport
 
-            def provide_broker_metrics() -> Any:
+            def provide_broker_metrics() -> BrokerMetrics:
                 return transport.metrics()
 
             if isinstance(app_config, AppConfig):
@@ -176,7 +177,7 @@ class BrokerPlugin(InitPlugin):
                 )
             else:
 
-                def provide_broker() -> Any:
+                def provide_broker() -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
                     return transport
 
                 dependencies.setdefault(self.config.state_key, provide_broker)
@@ -184,7 +185,7 @@ class BrokerPlugin(InitPlugin):
 
         return app_config
 
-    def _resolve_pool_metrics(self, m: Any) -> Any:
+    def _resolve_pool_metrics(self, m: BrokerMetrics) -> BrokerMetrics | PoolMetrics:
         pool_m = m.pools.get(self.name)
         if pool_m is not None:
             has_pool_activity = (
