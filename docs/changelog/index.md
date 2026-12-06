@@ -19,6 +19,7 @@ All notable changes to Vertebra are documented on this page.
 - `vertebra.framework.security` and `vertebra.framework.params` are now packages; every remaining public import path on both packages is unchanged.
 - Split internal host-extension helpers into dedicated modules under `vertebra.extensions` (`_web/{host_bind,asgi_headers,wsgi_fastpath,state,offload,vite,docs}.py`, `litestar/{_handlers,_direct_plan,_responses,cli}.py`, and `grpc/{status,framing,registry,proto,plugin}.py`) and removed `_web/asgi_starlette.py`; public import paths on the host-framework and gRPC extensions remain unchanged.
 - Unified Flask and Django fast-path dispatch on `vertebra.extensions._web.wsgi_fastpath.WsgiFastPathBase`: Flask fast-path WSGI dispatch now formats standard HTTP reason-phrase status lines (for example `"404 Not Found"` instead of `"404 ERROR"`), and Flask fast-path ASGI dispatch now forwards request query strings, headers, TLS scheme, and path parameters onto `Request`.
+- Database drivers (`CommonDriverMixin`), SQLAlchemy broker pools (`SyncBrokerPool`, `AsyncBrokerPool`, `broker_creator`), and session brokers (`SyncSHMSessionBroker`, `AsyncSHMSessionBroker`) now require broker inputs implementing `LeaseBroker`, `SyncSHMBrokerTransport`, `AsyncSHMBrokerTransport`, `SyncBrokerLeaseSource`, or `AsyncBrokerLeaseSource` (or a session broker wrapping one), rejecting non-conforming duck-typed brokers with `TypeError` at construction and removing `quarantine_sync` fallback lookups and runtime `inspect.signature` lease-plan inspection.
 
 ### Removed
 

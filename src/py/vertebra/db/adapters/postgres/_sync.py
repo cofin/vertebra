@@ -23,7 +23,7 @@ from vertebra.db.adapters.postgres.notify import PostgresNotifyConfig, SyncPostg
 from vertebra.db.adapters.postgres.options import build_native_client_options, is_postgres_auth_rejection
 from vertebra.db.adapters.postgres.pipeline import SyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, _release_lease
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -924,7 +924,7 @@ class SyncPostgreSQLDriver(SyncDatabaseDriver[PostgreSQLConfig]):
                 return pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
         finally:
             if lease is not None:
-                _release_lease(self._broker, self._lease_plan(), lease)
+                self._release_pid_lease(lease)
 
     async def _open_direct_async_client(self, *, feature: str) -> Any:
         """Dial and track a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""

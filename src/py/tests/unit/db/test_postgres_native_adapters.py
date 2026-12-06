@@ -289,9 +289,19 @@ async def test_async_tenant_scope_copy_and_close_rollback() -> None:
 class _RecordingLease:
     """Minimal lease handle carrying slot and generation identifiers for recording broker tests."""
 
-    def __init__(self, slot_index: int, generation: int) -> None:
+    def __init__(
+        self,
+        broker: _RecordingBroker | _AsyncRecordingBroker,
+        slot_index: int,
+        generation: int,
+    ) -> None:
+        self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
+
+    def release(self) -> None:
+        """Release this lease handle back to its recording broker."""
+        self._broker.release(self.slot_index, self.generation)
 
 
 class _RecordingBroker:
@@ -299,20 +309,27 @@ class _RecordingBroker:
 
     def __init__(self, *, refuse: bool = False) -> None:
         self.refuse = refuse
-        self.acquire_calls: list[int] = []
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
         self.release_calls: list[tuple[int, int]] = []
         self._next_slot = 0
 
-    def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease | None:
-        _ = timeout_ms
-        self.acquire_calls.append(pid)
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLease | None:
+        self.acquire_calls.append((bind_key, worker_id))
         if self.refuse:
             return None
         self._next_slot += 1
-        return _RecordingLease(self._next_slot, 1)
+        return _RecordingLease(self, self._next_slot, 1)
 
     def release(self, slot_index: int, generation: int) -> None:
         self.release_calls.append((slot_index, generation))
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
 
 class _StubTokenProvider:
@@ -950,21 +967,28 @@ class _AsyncRecordingBroker:
 
     def __init__(self, *, refuse: bool = False) -> None:
         self.refuse = refuse
-        self.acquire_calls: list[int] = []
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
         self.release_calls: list[tuple[int, int]] = []
         self._next_slot = 0
 
-    async def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease | None:
-        _ = timeout_ms
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLease | None:
         await asyncio.sleep(0)
-        self.acquire_calls.append(pid)
+        self.acquire_calls.append((bind_key, worker_id))
         if self.refuse:
             return None
         self._next_slot += 1
-        return _RecordingLease(self._next_slot, 1)
+        return _RecordingLease(self, self._next_slot, 1)
 
     def release(self, slot_index: int, generation: int) -> None:
         self.release_calls.append((slot_index, generation))
+
+    async def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
 
 class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):

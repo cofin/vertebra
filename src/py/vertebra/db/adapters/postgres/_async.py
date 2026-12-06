@@ -35,7 +35,7 @@ from vertebra.db.adapters.postgres.options import build_native_client_options, i
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, _release_lease
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.schema import to_value_type
@@ -949,10 +949,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
                                 await self._release_pooled_client(client, evict=True)
                         else:
                             await self._release_pooled_client(client, evict=False)
-        lease: Any = None
-        plan = self._lease_plan() if self._lease_at_checkout else None
-        if plan is not None:
-            lease = await self._acquire_broker_lease_async()
+        lease = await self._acquire_broker_lease_async() if self._lease_at_checkout else None
         try:
             pool = (
                 self._pool
@@ -974,8 +971,8 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
                     pool = await self._ensure_pool_async()
                 return await pick(pool)(sql, params, parameter_oids=parameter_oids, timeout=timeout)
         finally:
-            if lease is not None and plan is not None:
-                _release_lease(self._broker, plan, lease)
+            if lease is not None:
+                self._release_pid_lease(lease)
 
     async def _open_direct_async_client(self, *, feature: str) -> Any:
         """Dial a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""

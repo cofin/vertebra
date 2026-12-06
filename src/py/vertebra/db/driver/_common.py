@@ -5,22 +5,33 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import inspect
 import os
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast, runtime_checkable
 
-from vertebra._vertebra import InterfaceError, PoolExhaustedError
+from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError
 from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
     write_arrow_shm,
 )
+from vertebra.extensions.broker._lease import (
+    AsyncBrokerLeaseSource,
+    AsyncConnectionLease,
+    SyncBrokerLeaseSource,
+    SyncConnectionLease,
+)
+from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, SyncSHMBrokerTransport
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
+
+type DriverBroker = (
+    LeaseBroker | SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
+)
 
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
@@ -37,6 +48,7 @@ __all__ = (
     "VALKEY_DIALECT_TAG",
     "BaseDatabaseConfig",
     "CommonDriverMixin",
+    "DriverBroker",
 )
 
 POSTGRES_DIALECT_TAG: Final[int] = 1
@@ -54,6 +66,67 @@ DATAFUSION_DIALECT_TAG: Final[int] = 12
 
 _DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
 """Seconds a checkout waits for a shared connection lease when the config sets no ``acquire_timeout``."""
+
+_BROKER_NONE: Final[int] = 0
+_BROKER_NATIVE: Final[int] = 1
+_BROKER_SYNC_TRANSPORT: Final[int] = 2
+_BROKER_ASYNC_TRANSPORT: Final[int] = 3
+_BROKER_SYNC_SOURCE: Final[int] = 4
+_BROKER_ASYNC_SOURCE: Final[int] = 5
+
+_CACHED_PID: int = os.getpid()
+
+
+def _refresh_cached_pid() -> None:
+    """Refresh the cached worker PID in child processes after ``os.fork()``."""
+    global _CACHED_PID
+    _CACHED_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_refresh_cached_pid)
+
+
+@runtime_checkable
+class _SyncTeardownLease(Protocol):
+    """Lease handle exposing synchronous teardown via ``release_sync()``."""
+
+    def release_sync(self) -> Any:
+        """Release the lease synchronously."""
+
+
+@runtime_checkable
+class _ReleasableLease(Protocol):
+    """Lease handle exposing a ``release()`` method."""
+
+    def release(self) -> Any:
+        """Release the lease."""
+
+
+def _classify_driver_broker(broker: object) -> int:
+    """Validate and classify a driver broker once when bound to a driver."""
+    if broker is None:
+        return _BROKER_NONE
+    if isinstance(broker, LeaseBroker):
+        return _BROKER_NATIVE
+    if isinstance(broker, SyncSHMBrokerTransport):
+        return _BROKER_SYNC_TRANSPORT
+    if isinstance(broker, AsyncSHMBrokerTransport):
+        return _BROKER_ASYNC_TRANSPORT
+    if (
+        isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
+        and callable(broker.acquire)
+        and callable(broker.quarantine)
+    ):
+        if is_coroutine_callable(broker.acquire):
+            return _BROKER_ASYNC_SOURCE
+        return _BROKER_SYNC_SOURCE
+    msg = (
+        f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "or AsyncBrokerLeaseSource"
+    )
+    raise TypeError(msg)
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
@@ -95,21 +168,22 @@ class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
         mod = ensure_module(self.driver_module)
         return getattr(mod, self.sync_driver_name), getattr(mod, self.async_driver_name)
 
-    def build_sync_driver(self, registry: Any) -> Any:
-        """Instantiate the synchronous driver for this configuration."""
-        sync_cls, _ = self.resolve_driver_classes()
+    def _resolve_registry_broker(self, registry: Any) -> DriverBroker | None:
+        """Return the broker configured on this config or inherited from ``registry``."""
         broker = getattr(self, "broker", None)
         if broker is None and registry is not None:
             broker = getattr(registry, "_broker", None)
-        return sync_cls(self, broker=broker)
+        return cast("DriverBroker | None", broker)
+
+    def build_sync_driver(self, registry: Any) -> Any:
+        """Instantiate the synchronous driver for this configuration."""
+        sync_cls, _ = self.resolve_driver_classes()
+        return sync_cls(self, broker=self._resolve_registry_broker(registry))
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate the asynchronous driver for this configuration."""
         _, async_cls = self.resolve_driver_classes()
-        broker = getattr(self, "broker", None)
-        if broker is None and registry is not None:
-            broker = getattr(registry, "_broker", None)
-        return async_cls(self, broker=broker)
+        return async_cls(self, broker=self._resolve_registry_broker(registry))
 
 
 class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
@@ -120,17 +194,18 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
 
     dialect_tag: ClassVar[int] = 0
 
-    __slots__ = ("_broker", "_broker_lease_plan", "_closed", "config")
+    __slots__ = ("_broker", "_broker_kind", "_closed", "config")
 
-    def __init__(self, config: ConfigT, *, broker: Any = None) -> None:
+    def __init__(self, config: ConfigT, *, broker: DriverBroker | None = None) -> None:
         self.config: ConfigT = config
-        self._broker: Any = broker if broker is not None else getattr(config, "broker", None)
-        self._broker_lease_plan: _BrokerLeasePlan | None = None
+        resolved_broker = broker if broker is not None else getattr(config, "broker", None)
+        self._broker_kind: int = _classify_driver_broker(resolved_broker)
+        self._broker: DriverBroker | None = cast("DriverBroker | None", resolved_broker)
         self._closed: bool = False
 
     @property
-    def broker(self) -> Any:
-        """Return the optional shared-memory `LeaseBroker` attached to this driver."""
+    def broker(self) -> DriverBroker | None:
+        """Return the optional shared-memory broker attached to this driver."""
         return self._broker
 
     @property
@@ -151,18 +226,6 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         """Hydrate tabular rows into dictionaries or typed `schema_type` instances."""
         return _hydrate_rows_with_schema(rows, columns, schema_type)
 
-    def _lease_plan(self) -> _BrokerLeasePlan:
-        """Return the cached lease call plan for the attached broker, rebuilding it when the broker changes."""
-        broker = self._broker
-        try:
-            plan = self._broker_lease_plan
-        except AttributeError:
-            plan = None
-        if plan is None or plan.broker is not broker:
-            plan = _BrokerLeasePlan(broker)
-            self._broker_lease_plan = plan
-        return plan
-
     def _acquire_broker_lease(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
         """Acquire a connection lease from the shared-memory broker, waiting up to the acquire timeout.
 
@@ -174,30 +237,35 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             The lease, or ``None`` when no broker is attached.
 
         Raises:
-            InterfaceError: If the broker is an async transport.
+            InterfaceError: If the broker is an async transport or async lease source.
             PoolExhaustedError: If no slot frees before the timeout.
         """
         broker = self._broker
         if broker is None:
             return None
+        kind = self._broker_kind
         wait_ms = self._lease_timeout_ms() if timeout_ms is None else timeout_ms
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            if plan.acquire_is_coroutine:
-                msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
-                raise InterfaceError(msg)
-            lease = broker.acquire(os.getpid(), **plan.acquire_kwargs(wait_ms, bind_key_hash))
+        if kind == _BROKER_NATIVE:
+            lease = cast("LeaseBroker", broker).acquire(_CACHED_PID, 0, wait_ms, bind_key_hash)
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
-        return None
+        if kind == _BROKER_SYNC_TRANSPORT:
+            return cast("SyncSHMBrokerTransport", broker).acquire(_CACHED_PID, wait_ms)
+        if kind == _BROKER_SYNC_SOURCE:
+            lease = cast("SyncBrokerLeaseSource", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
+            if lease is None:
+                raise self._lease_timeout_error(wait_ms)
+            return lease
+        msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
+        raise InterfaceError(msg)
 
     async def _acquire_broker_lease_async(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
         """Acquire a connection lease without blocking the event loop.
 
         A native ``LeaseBroker`` is polled with ``try_acquire``; when every slot is leased, the task
         awaits ``wait_for_wake_async`` until any process releases one or the timeout passes, so the
-        loop keeps running the tasks that hold leases. Async transports are awaited directly.
+        loop keeps running the tasks that hold leases. Async transports and lease sources are awaited directly.
 
         Args:
             timeout_ms: Longest wait for a free slot; defaults to the config's ``acquire_timeout``.
@@ -212,36 +280,37 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         broker = self._broker
         if broker is None:
             return None
+        kind = self._broker_kind
         wait_ms = self._lease_timeout_ms() if timeout_ms is None else timeout_ms
-        plan = self._lease_plan()
-        if plan.acquire_is_coroutine:
-            lease = await broker.acquire(os.getpid(), **plan.acquire_kwargs(wait_ms, bind_key_hash))
+        if kind == _BROKER_NATIVE:
+            native = cast("LeaseBroker", broker)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + wait_ms / 1000
+            pid = _CACHED_PID
+            while True:
+                seq = native.wake_seq()
+                lease = native.try_acquire(pid, 0, bind_key_hash)
+                if lease is not None:
+                    return lease
+                remaining_ms = int((deadline - loop.time()) * 1000)
+                if remaining_ms <= 0:
+                    native.record_timeout()
+                    raise self._lease_timeout_error(wait_ms)
+                await native.wait_for_wake_async(seq, remaining_ms)
+        if kind == _BROKER_ASYNC_TRANSPORT:
+            return await cast("AsyncSHMBrokerTransport", broker).acquire(_CACHED_PID, wait_ms)
+        if kind == _BROKER_ASYNC_SOURCE:
+            lease = await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
-        try_acquire = getattr(broker, "try_acquire", None)
-        wait_for_wake: Callable[[int, int], Awaitable[int]] | None = getattr(broker, "wait_for_wake_async", None)
-        if not (callable(try_acquire) and callable(wait_for_wake)):
-            return self._acquire_broker_lease(wait_ms, bind_key_hash)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + wait_ms / 1000
-        pid = os.getpid()
-        while True:
-            seq = broker.wake_seq()
-            lease = try_acquire(pid, bind_key_hash=bind_key_hash)
-            if lease is not None:
-                return lease
-            remaining_ms = int((deadline - loop.time()) * 1000)
-            if remaining_ms <= 0:
-                broker.record_timeout()
-                raise self._lease_timeout_error(wait_ms)
-            await wait_for_wake(seq, remaining_ms)
+        return self._acquire_broker_lease(wait_ms, bind_key_hash)
 
     def _attach_lease_releaser(self, client: Any, lease: Any) -> bool:
         """Attach a broker lease releaser to ``client`` when a lease was acquired."""
         if lease is None:
             return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
+        client.attach_lease(_lease_releaser(self._broker, lease))
         return True
 
     async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int | None = None) -> bool:
@@ -292,19 +361,12 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         )
 
     def _release_pid_lease(self, lease: Any) -> None:
-        """Release a previously acquired PID-bound lease back to the `LeaseBroker`."""
+        """Release a previously acquired PID-bound lease back to its broker."""
         broker = self._broker
         if lease is None or broker is None:
             return
-        plan = self._lease_plan()
-        release_method = plan.lease_release_method(lease)
-        if release_method is not None:
-            with contextlib.suppress(Exception):
-                getattr(lease, release_method)()
-            return
-        if plan.has_sync_release:
-            with contextlib.suppress(Exception):
-                broker.release(lease.slot_index, lease.generation)
+        with contextlib.suppress(Exception):
+            _release_lease(broker, lease)
 
     @staticmethod
     def _annotate_sql(sql: str, *, propagate_trace: bool = True) -> str:
@@ -317,80 +379,31 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         return sql
 
 
-class _BrokerLeasePlan:
-    """Signature facts about one broker's lease API, inspected once instead of on every query."""
-
-    __slots__ = (
-        "_self_releasing_lease_types",
-        "accepts_bind_key_hash",
-        "accepts_timeout_ms",
-        "acquire_is_coroutine",
-        "broker",
-        "has_acquire",
-        "has_sync_release",
-    )
-
-    def __init__(self, broker: Any) -> None:
-        self.broker: Any = broker
-        acquire_fn = getattr(broker, "acquire", None)
-        self.has_acquire: bool = callable(acquire_fn)
-        self.acquire_is_coroutine: bool = self.has_acquire and inspect.iscoroutinefunction(acquire_fn)
-        self.accepts_timeout_ms: bool = True
-        self.accepts_bind_key_hash: bool = False
-        if acquire_fn is not None and self.has_acquire:
-            params: Any = None
-            with contextlib.suppress(TypeError, ValueError):
-                params = inspect.signature(acquire_fn).parameters
-            if params is not None:
-                has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
-                self.accepts_timeout_ms = has_var_kw or "timeout_ms" in params
-                self.accepts_bind_key_hash = has_var_kw or "bind_key_hash" in params
-        release_fn = getattr(broker, "release", None)
-        self.has_sync_release: bool = callable(release_fn) and not inspect.iscoroutinefunction(release_fn)
-        self._self_releasing_lease_types: dict[type, str | None] = {}
-
-    def acquire_kwargs(self, timeout_ms: int, bind_key_hash: int) -> dict[str, Any]:
-        """Return the keyword arguments the broker's `acquire` accepts."""
-        kwargs: dict[str, Any] = {}
-        if self.accepts_timeout_ms:
-            kwargs["timeout_ms"] = timeout_ms
-        if self.accepts_bind_key_hash:
-            kwargs["bind_key_hash"] = bind_key_hash
-        return kwargs
-
-    def lease_release_method(self, lease: Any) -> str | None:
-        """Return the synchronous self-release method name on ``lease`` if available."""
-        lease_type = type(lease)
-        if lease_type in self._self_releasing_lease_types:
-            return self._self_releasing_lease_types[lease_type]
-        release_fn = getattr(lease, "release", None)
-        method_name: str | None = None
-        if callable(release_fn) and not inspect.iscoroutinefunction(release_fn):
-            method_name = "release"
-        else:
-            release_sync_fn = getattr(lease, "release_sync", None)
-            if callable(release_sync_fn) and not inspect.iscoroutinefunction(release_sync_fn):
-                method_name = "release_sync"
-        self._self_releasing_lease_types[lease_type] = method_name
-        return method_name
-
-
-def _release_lease(broker: Any, plan: _BrokerLeasePlan, lease: Any) -> None:
-    """Return a lease to its broker using the release shape the plan recorded."""
+def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
+    """Return a lease to its broker using the typed broker or lease contract."""
     if broker is None or lease is None:
         return
-    release_method = plan.lease_release_method(lease)
-    if release_method is not None:
+    if isinstance(lease, SyncConnectionLease):
         with contextlib.suppress(RuntimeError):
-            getattr(lease, release_method)()
+            lease.release()
         return
-    if not (hasattr(lease, "slot_index") and hasattr(lease, "generation")):
+    if isinstance(lease, AsyncConnectionLease):
+        with contextlib.suppress(RuntimeError):
+            lease.release_sync()
         return
-    if plan.has_sync_release:
+    if isinstance(broker, LeaseBroker):
         with contextlib.suppress(RuntimeError):
             broker.release(lease.slot_index, lease.generation)
+        return
+    if isinstance(lease, _SyncTeardownLease) and callable(lease.release_sync):
+        with contextlib.suppress(RuntimeError):
+            lease.release_sync()
+        return
+    if isinstance(lease, _ReleasableLease) and callable(lease.release) and not is_coroutine_callable(lease.release):
+        with contextlib.suppress(RuntimeError):
+            lease.release()
 
 
-def _lease_releaser(broker: Any, plan: _BrokerLeasePlan, lease: Any) -> Callable[[], None]:
+def _lease_releaser(broker: DriverBroker | None, lease: Any) -> Callable[[], None]:
     """Return a zero-argument callable that releases the lease and holds no driver reference."""
-    return functools.partial(_release_lease, broker, plan, lease)
+    return functools.partial(_release_lease, broker, lease)

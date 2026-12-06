@@ -6,10 +6,9 @@ import asyncio
 import logging
 import os
 import threading
-import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 from urllib.parse import unquote
 
 from sqlalchemy import event as sa_event
@@ -18,11 +17,17 @@ from sqlalchemy.pool.base import _AsyncConnDialect
 from sqlalchemy.util import await_only, hybridproperty
 from sqlalchemy.util.concurrency import in_greenlet
 
+from vertebra._vertebra import LeaseBroker
 from vertebra.db.dbapi import SyncDBAPIConnection
 from vertebra.db.driver import InterfaceError
 from vertebra.db.registry import DatabaseRegistry
+from vertebra.extensions.alchemy.broker import _BaseSHMSessionBroker
 from vertebra.extensions.broker import (
+    AsyncBrokerLeaseSource,
+    AsyncConnectionLease,
     AsyncSHMBrokerTransport,
+    SyncBrokerLeaseSource,
+    SyncConnectionLease,
     SyncSHMBrokerTransport,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import SQLAlchemyAsyncDBAPI
@@ -34,8 +39,15 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.pool.base import _ConnDialect
 
+type PoolBrokerTransport = (
+    SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
+)
+type PoolBrokerInput = PoolBrokerTransport | _BaseSHMSessionBroker
+
 __all__ = (
     "AsyncBrokerPool",
+    "PoolBrokerInput",
+    "PoolBrokerTransport",
     "SyncBrokerPool",
     "broker_creator",
 )
@@ -44,6 +56,74 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_POOL_SIZE = 5
 _DEFAULT_MAX_OVERFLOW = 10
+
+_CACHED_PID: int = os.getpid()
+
+
+def _refresh_cached_pid() -> None:
+    """Refresh the cached worker PID in child processes after ``os.fork()``."""
+    global _CACHED_PID
+    _CACHED_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_refresh_cached_pid)
+
+
+@runtime_checkable
+class _HasPoolKey(Protocol):
+    def pool_key(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasPoolSize(Protocol):
+    pool_size: Any
+
+
+@runtime_checkable
+class _HasMaxOverflow(Protocol):
+    max_overflow: Any
+
+
+@runtime_checkable
+class _SyncTeardownLease(Protocol):
+    def release_sync(self) -> Any: ...
+
+
+@runtime_checkable
+class _ReleasableLease(Protocol):
+    def release(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasLeaseId(Protocol):
+    lease_id: str
+
+
+@runtime_checkable
+class _TerminableConnection(Protocol):
+    def terminate(self) -> Any: ...
+
+
+@runtime_checkable
+class _CloseableConnection(Protocol):
+    def close(self) -> Any: ...
+
+
+def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
+    """Unwrap a session broker and validate the underlying lease transport or protocol."""
+    if isinstance(broker, _BaseSHMSessionBroker):
+        return broker.transport
+    if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+        return broker
+    if isinstance(broker, SyncBrokerLeaseSource) and callable(broker.acquire) and callable(broker.quarantine):
+        return cast("PoolBrokerTransport", broker)
+    msg = (
+        f"Unsupported broker type {type(broker).__name__!r}: expected "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "AsyncBrokerLeaseSource, or a session broker wrapping one"
+    )
+    raise TypeError(msg)
 
 
 def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tuple[int, int]:
@@ -61,7 +141,7 @@ def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tu
 def broker_creator(
     url: str,
     *,
-    broker: Any,
+    broker: LeaseBroker | PoolBrokerInput | None,
     share_pool: bool = False,
     is_async: bool = False,
     connect_fn: Callable[[], Any] | None = None,
@@ -73,6 +153,10 @@ def broker_creator(
     if not url or not url.strip():
         raise ImproperConfigurationError("broker_creator requires a non-empty database URL")
 
+    resolved_broker: LeaseBroker | PoolBrokerTransport = (
+        broker if isinstance(broker, LeaseBroker) else _resolve_pool_broker_target(broker)
+    )
+
     if connect_fn is not None:
         return connect_fn
 
@@ -81,15 +165,15 @@ def broker_creator(
     if is_async:
         dialect_name = url.split(":", 1)[0].split("+", 1)[0].lower() if ":" in url else None
         module = SQLAlchemyAsyncDBAPI(dialect=dialect_name)
-        return lambda: module.connect(url, broker=broker, share_pool=share_pool, **conn_kwargs)
+        return lambda: module.connect(url, broker=resolved_broker, share_pool=share_pool, **conn_kwargs)
 
-    return lambda: SyncDBAPIConnection(url, broker=broker, share_pool=share_pool, **conn_kwargs)
+    return lambda: SyncDBAPIConnection(url, broker=resolved_broker, share_pool=share_pool, **conn_kwargs)
 
 
 class SyncBrokerPool(Pool):
     """Synchronous SQLAlchemy ``Pool`` leasing connections per config ``pool_key()`` partition."""
 
-    _bound_broker: ClassVar[Any] = None
+    _bound_broker: ClassVar[PoolBrokerInput | None] = None
     _bound_config: ClassVar[Any] = None
     _bound_url: ClassVar[str | None] = None
     _bound_pool_key: ClassVar[str | None] = None
@@ -106,7 +190,7 @@ class SyncBrokerPool(Pool):
         pool_size: int | None = None,
         max_overflow: int | None = None,
         *,
-        broker: Any = None,
+        broker: PoolBrokerInput | None = None,
         config: Any = None,
         url: str | None = None,
         pool_key: str | None = None,
@@ -130,21 +214,20 @@ class SyncBrokerPool(Pool):
         if resolved_broker is None:
             raise ImproperConfigurationError("SyncBrokerPool requires a configured broker transport or session broker")
 
+        target = _resolve_pool_broker_target(resolved_broker)
         resolved_size, resolved_overflow = _validate_pool_bounds(pool_size, max_overflow)
 
         if resolved_config is None and resolved_url:
             try:
-                resolved_config = DatabaseRegistry.parse_url(resolved_url, broker=resolved_broker)
+                resolved_config = DatabaseRegistry.parse_url(resolved_url, broker=target)
             except ValueError:
                 resolved_config = None
 
         partition_key = resolved_key
-        if not partition_key and resolved_config is not None:
-            pool_key_fn = getattr(resolved_config, "pool_key", None)
-            if callable(pool_key_fn):
-                formatted = self._format_pool_key(pool_key_fn())
-                if formatted:
-                    partition_key = formatted
+        if not partition_key and isinstance(resolved_config, _HasPoolKey):
+            formatted = self._format_pool_key(resolved_config.pool_key())
+            if formatted:
+                partition_key = formatted
         if not partition_key and resolved_url:
             decoded_url = unquote(resolved_url)
             is_memory = (
@@ -160,12 +243,19 @@ class SyncBrokerPool(Pool):
                 raise ImproperConfigurationError("SyncBrokerPool requires a creator callable or database url")
             resolved_creator = broker_creator(
                 resolved_url,
-                broker=resolved_broker,
+                broker=target,
                 is_async=self._is_asyncio,
             )
 
-        self._broker = resolved_broker
-        self._config = resolved_config
+        self._broker: PoolBrokerInput = resolved_broker
+        self._target: PoolBrokerTransport = target
+        self._target_acquire_is_async: bool = isinstance(target, AsyncSHMBrokerTransport) or (
+            not isinstance(target, SyncSHMBrokerTransport) and is_coroutine_callable(target.acquire)
+        )
+        self._target_quarantine_is_async: bool = isinstance(target, AsyncSHMBrokerTransport) or (
+            not isinstance(target, SyncSHMBrokerTransport) and is_coroutine_callable(target.quarantine)
+        )
+        self._config: Any = resolved_config
         self._url = resolved_url
         self._partition_key = partition_key
         self._pool_key_override = resolved_key
@@ -179,9 +269,6 @@ class SyncBrokerPool(Pool):
         self._max_overflow: int = resolved_overflow
         self._lease_lock = threading.Lock()
         self._register_lock = threading.Lock()
-        self._async_register_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
         self._partition_registered = False
         self._dispose_epoch: int = 0
         self._idle_entries: deque[ConnectionPoolEntry] = deque()
@@ -207,7 +294,7 @@ class SyncBrokerPool(Pool):
     def bind_class(
         cls,
         *,
-        broker: Any,
+        broker: PoolBrokerInput | None,
         config: Any = None,
         url: str | None = None,
         pool_key: str | None = None,
@@ -219,6 +306,7 @@ class SyncBrokerPool(Pool):
         """Bind broker parameters onto a subclass compatible with SQLAlchemy's ``poolclass`` API."""
         if broker is None:
             raise ImproperConfigurationError("SyncBrokerPool.bind_class requires a non-None broker")
+        _resolve_pool_broker_target(broker)
         with SyncBrokerPool._bound_lock:
             SyncBrokerPool._bound_counter += 1
             sub_name = f"{cls.__name__}Bound{SyncBrokerPool._bound_counter}"
@@ -290,9 +378,8 @@ class SyncBrokerPool(Pool):
     def _await_if_needed(value: Any) -> Any:
         if isinstance(value, Awaitable):
             if not in_greenlet():
-                close_fn = getattr(value, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                if isinstance(value, Coroutine):
+                    value.close()
                 msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
                 raise ImproperConfigurationError(msg)
             return await_only(value)
@@ -310,7 +397,10 @@ class SyncBrokerPool(Pool):
     def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
         if SyncBrokerPool._has_running_loop():
             coro.close()
-            msg = "Async broker operations cannot block an active event loop outside greenlet; dispose inside async greenlet or implement quarantine_sync"
+            msg = (
+                "Async broker operations cannot block an active event loop outside greenlet; "
+                "dispose inside an async greenlet or use SyncSHMBrokerTransport / SyncBrokerLeaseSource"
+            )
             raise ImproperConfigurationError(msg)
 
         async def _runner() -> Any:
@@ -330,52 +420,26 @@ class SyncBrokerPool(Pool):
         if pool_ref is not None:
             pool_ref._handle_invalidate(dbapi_connection, connection_record, exception)
 
-    def _transport_target(self) -> Any:
-        return getattr(self._broker, "transport", self._broker)
+    def _transport_target(self) -> PoolBrokerTransport:
+        return self._target
 
-    def _register_partition(self, target: Any) -> None:
-        register_fn = getattr(target, "register_partition", None)
-        if not callable(register_fn):
+    def _register_partition(self, target: PoolBrokerTransport) -> None:
+        if not isinstance(target, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
             return
-        if isinstance(target, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
-            reg_kwargs: dict[str, Any] = {}
-            pool_size = self._pool_size_arg
-            if pool_size is None and self._config is not None:
-                pool_size = getattr(self._config, "pool_size", None)
-            max_overflow = self._max_overflow_arg
-            if max_overflow is None and self._config is not None:
-                max_overflow = getattr(self._config, "max_overflow", None)
-            if isinstance(pool_size, int) and not isinstance(pool_size, bool):
-                reg_kwargs["pool_size"] = pool_size
-            if isinstance(max_overflow, int) and not isinstance(max_overflow, bool):
-                reg_kwargs["max_overflow"] = max_overflow
-            register_fn(self._partition_key, **reg_kwargs)
-            return
-        if is_coroutine_callable(register_fn) and not in_greenlet():
-            msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
-            raise ImproperConfigurationError(msg)
-        self._await_if_needed(register_fn(self._partition_key))
+        pool_size = self._pool_size_arg
+        if pool_size is None and isinstance(self._config, _HasPoolSize):
+            pool_size = self._config.pool_size
+        max_overflow = self._max_overflow_arg
+        if max_overflow is None and isinstance(self._config, _HasMaxOverflow):
+            max_overflow = self._config.max_overflow
+        target.register_partition(
+            self._partition_key,
+            pool_size=pool_size if isinstance(pool_size, int) and not isinstance(pool_size, bool) else None,
+            max_overflow=max_overflow if isinstance(max_overflow, int) and not isinstance(max_overflow, bool) else None,
+        )
 
-    def _ensure_partition_registered(self, target: Any) -> None:
+    def _ensure_partition_registered(self, target: PoolBrokerTransport) -> None:
         if self._partition_registered:
-            return
-        register_fn = getattr(target, "register_partition", None)
-        if callable(register_fn) and is_coroutine_callable(register_fn) and in_greenlet() and self._is_asyncio:
-            loop = asyncio.get_running_loop()
-            with self._lease_lock:
-                if self._partition_registered:
-                    return
-                async_lock = self._async_register_locks.get(loop)
-                if async_lock is None:
-                    async_lock = asyncio.Lock()
-                    self._async_register_locks[loop] = async_lock
-            await_only(async_lock.acquire())
-            try:
-                if not self._partition_registered:
-                    self._register_partition(target)
-                    self._partition_registered = True
-            finally:
-                async_lock.release()
             return
         with self._register_lock:
             if self._partition_registered:
@@ -384,103 +448,110 @@ class SyncBrokerPool(Pool):
             self._partition_registered = True
 
     def _acquire_partition_lease(self) -> Any:
-        target = self._transport_target()
+        target = self._target
         self._ensure_partition_registered(target)
 
-        worker = self._worker_id if self._worker_id is not None else os.getpid()
-        acquire_fn = getattr(target, "acquire", None)
-        if not callable(acquire_fn):
-            raise ImproperConfigurationError(
-                f"Configured broker {type(self._broker).__name__!r} does not implement acquire()"
-            )
-        kwargs: dict[str, Any] = {"bind_key": self._partition_key, "worker_id": worker}
-        if self._acquire_timeout_ms is not None:
-            kwargs["timeout_ms"] = self._acquire_timeout_ms
+        worker = self._worker_id if self._worker_id is not None else _CACHED_PID
         if isinstance(target, AsyncSHMBrokerTransport):
             if self._is_asyncio or in_greenlet():
                 if not in_greenlet():
                     msg = "AsyncSHMBrokerTransport requires an async greenlet for acquire()"
                     raise InterfaceError(msg)
-                return self._await_if_needed(target.acquire(**kwargs))
+                return await_only(
+                    target.acquire(
+                        worker_id=worker,
+                        timeout_ms=self._acquire_timeout_ms,
+                        bind_key=self._partition_key,
+                    )
+                )
             raise InterfaceError(
                 "AsyncSHMBrokerTransport requires an async greenlet or SyncSHMBrokerTransport for synchronous acquire"
             )
         if isinstance(target, SyncSHMBrokerTransport):
             if self._is_asyncio and in_greenlet():
-                return await_only(SyncPool.default().submit_async(target.acquire, **kwargs))
-            return target.acquire(**kwargs)
-        lease_kwargs = {"bind_key": self._partition_key, "worker_id": worker}
-        if is_coroutine_callable(acquire_fn):
+                return await_only(
+                    SyncPool.default().submit_async(
+                        target.acquire,
+                        worker_id=worker,
+                        timeout_ms=self._acquire_timeout_ms,
+                        bind_key=self._partition_key,
+                    )
+                )
+            return target.acquire(
+                worker_id=worker,
+                timeout_ms=self._acquire_timeout_ms,
+                bind_key=self._partition_key,
+            )
+        if self._target_acquire_is_async:
             if not in_greenlet():
                 msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
                 raise ImproperConfigurationError(msg)
-            return self._await_if_needed(acquire_fn(**lease_kwargs))
+            return await_only(
+                cast("AsyncBrokerLeaseSource", target).acquire(bind_key=self._partition_key, worker_id=worker)
+            )
+        sync_target = cast("SyncBrokerLeaseSource", target)
         if self._is_asyncio and in_greenlet():
-            return await_only(SyncPool.default().submit_async(acquire_fn, **lease_kwargs))
-        return self._await_if_needed(acquire_fn(**lease_kwargs))
+            return await_only(
+                SyncPool.default().submit_async(
+                    sync_target.acquire,
+                    bind_key=self._partition_key,
+                    worker_id=worker,
+                )
+            )
+        return sync_target.acquire(bind_key=self._partition_key, worker_id=worker)
 
     def _release_lease(self, lease: Any) -> None:
+        if isinstance(lease, SyncConnectionLease):
+            lease.release()
+            return
+        if isinstance(lease, AsyncConnectionLease):
+            if in_greenlet():
+                await_only(lease.release())
+            else:
+                lease.release_sync()
+            return
         if not in_greenlet():
-            lease_release_sync = getattr(lease, "release_sync", None)
-            if callable(lease_release_sync):
-                lease_release_sync()
+            if isinstance(lease, _SyncTeardownLease) and callable(lease.release_sync):
+                lease.release_sync()
                 return
-            target = self._transport_target()
-            lease_id = getattr(lease, "lease_id", None)
-            if isinstance(target, AsyncSHMBrokerTransport):
+            if isinstance(self._target, AsyncSHMBrokerTransport):
                 raise InterfaceError(
                     "AsyncSHMBrokerTransport requires an async greenlet or SyncSHMBrokerTransport for synchronous release"
                 )
-            transport_release_sync = getattr(self._broker, "release_sync", None)
-            if lease_id is not None and callable(transport_release_sync):
-                transport_release_sync(lease_id)
-                return
-
-        release_fn = getattr(lease, "release", None)
-        if callable(release_fn):
-            if is_coroutine_callable(release_fn) and not in_greenlet():
+        if isinstance(lease, _ReleasableLease) and callable(lease.release):
+            if not in_greenlet() and is_coroutine_callable(lease.release):
                 msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
                 raise ImproperConfigurationError(msg)
-            self._await_if_needed(release_fn())
+            self._await_if_needed(lease.release())
             return
-        target = self._transport_target()
-        lease_id = getattr(lease, "lease_id", None)
-        transport_release = getattr(target, "release", None)
-        if lease_id is not None and callable(transport_release):
-            if is_coroutine_callable(transport_release) and not in_greenlet():
-                msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
-                raise ImproperConfigurationError(msg)
-            self._await_if_needed(transport_release(lease_id))
+        if isinstance(lease, _HasLeaseId):
+            if isinstance(self._target, AsyncSHMBrokerTransport):
+                if not in_greenlet():
+                    msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
+                    raise ImproperConfigurationError(msg)
+                await_only(self._target.release(lease.lease_id))
+            elif isinstance(self._target, SyncSHMBrokerTransport):
+                self._target.release(lease.lease_id)
 
     def _quarantine_lease(self, lease: Any, *, allow_sync_fallback: bool = False) -> None:
-        target = self._transport_target()
-        quarantine_sync_fn = (
-            None
-            if isinstance(target, AsyncSHMBrokerTransport)
-            else (getattr(self._broker, "quarantine_sync", None) or getattr(target, "quarantine_sync", None))
-        )
-        if callable(quarantine_sync_fn) and (
-            not in_greenlet() or not is_coroutine_callable(getattr(target, "quarantine", None))
-        ):
-            quarantine_sync_fn(lease)
+        target = self._target
+        if self._target_quarantine_is_async:
+            async_target = cast("AsyncSHMBrokerTransport | AsyncBrokerLeaseSource", target)
+            if not in_greenlet():
+                if allow_sync_fallback:
+                    if self._has_running_loop():
+                        msg = (
+                            "Async broker operations cannot block an active event loop outside greenlet; "
+                            "dispose inside an async greenlet or use SyncSHMBrokerTransport / SyncBrokerLeaseSource"
+                        )
+                        raise ImproperConfigurationError(msg)
+                    self._run_coro_sync(cast("Coroutine[Any, Any, Any]", async_target.quarantine(lease)))
+                    return
+                msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
+                raise ImproperConfigurationError(msg)
+            await_only(async_target.quarantine(lease))
             return
-
-        quarantine_fn = getattr(self._broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if not callable(quarantine_fn):
-            return
-
-        is_async_quarantine = is_coroutine_callable(quarantine_fn)
-        if not in_greenlet() and is_async_quarantine:
-            if allow_sync_fallback:
-                if self._has_running_loop():
-                    msg = "Async broker operations cannot block an active event loop outside greenlet; dispose inside async greenlet or implement quarantine_sync"
-                    raise ImproperConfigurationError(msg)
-                self._run_coro_sync(cast("Coroutine[Any, Any, Any]", quarantine_fn(lease)))
-                return
-            msg = "Async broker operations in SQLAlchemy pools must execute within an async greenlet context"
-            raise ImproperConfigurationError(msg)
-
-        self._await_if_needed(quarantine_fn(lease))
+        cast("SyncSHMBrokerTransport | SyncBrokerLeaseSource", target).quarantine(lease)
 
     def _close_entry_safely(self, entry: ConnectionPoolEntry) -> None:
         conn = entry.dbapi_connection
@@ -488,10 +559,9 @@ class SyncBrokerPool(Pool):
             return
         try:
             if self._is_asyncio and not in_greenlet():
-                terminate_fn = getattr(conn, "terminate", None)
-                if callable(terminate_fn):
-                    terminate_fn()
-                elif not is_coroutine_callable(getattr(conn, "close", None)):
+                if isinstance(conn, _TerminableConnection) and callable(conn.terminate):
+                    conn.terminate()
+                elif not (isinstance(conn, _CloseableConnection) and is_coroutine_callable(conn.close)):
                     entry.close()
                 cast("Any", entry).dbapi_connection = None
                 return
@@ -599,7 +669,7 @@ class AsyncBrokerPool(SyncBrokerPool):
         pool_size: int | None = None,
         max_overflow: int | None = None,
         *,
-        broker: Any = None,
+        broker: PoolBrokerInput | None = None,
         config: Any = None,
         url: str | None = None,
         pool_key: str | None = None,

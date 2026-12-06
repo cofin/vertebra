@@ -31,7 +31,7 @@ class SyncBrokerLeaseSource(Protocol):
     ) -> Any:
         """Acquire a leased connection slot for ``bind_key`` and ``worker_id``."""
 
-    def quarantine(self, lease: Any) -> None:
+    def quarantine(self, lease: Any, /) -> None:
         """Quarantine ``lease`` so its slot stays reserved until explicit disposal."""
 
 
@@ -47,7 +47,7 @@ class AsyncBrokerLeaseSource(Protocol):
     ) -> Any:
         """Acquire a leased connection slot asynchronously for ``bind_key`` and ``worker_id``."""
 
-    async def quarantine(self, lease: Any) -> Any:
+    async def quarantine(self, lease: Any, /) -> Any:
         """Quarantine ``lease`` so its slot stays reserved until explicit disposal."""
 
 
