@@ -24,7 +24,13 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
-    from vertebra.storage._store import AsyncObjectStore, AsyncReadableFile, PutResult, SyncObjectStore
+    from vertebra.storage._store import (
+        AsyncObjectStore,
+        AsyncReadableFile,
+        PutResult,
+        SyncObjectStore,
+        SyncReadableFile,
+    )
 
 __all__ = (
     "iter_batches_async",
@@ -480,7 +486,7 @@ class _BatchReader:
 
     def open(
         self,
-        source: Any,
+        source: SyncReadableFile | _RangeFile | _StreamFile,
         file_format: str,
         batch_size: int,
         columns: Sequence[str] | None,
@@ -562,7 +568,7 @@ class _BatchWriter:
         self.sink = _OutputSink()
         self._writer: Any = None
         self._source: Any = None
-        self._batches: Iterator[Any] = iter(())
+        self._batches: Generator[Any, None, None] | None = None
         self._batch_size = 65536
         self._parquet = False
 
@@ -621,7 +627,7 @@ class _BatchWriter:
         return self.sink.drain()
 
     def next(self) -> tuple[bool, list[bytes]]:
-        batch = next(self._batches, None)
+        batch = None if self._batches is None else next(self._batches, None)
         if batch is None:
             self.close()
             return True, self.sink.drain()
@@ -638,16 +644,16 @@ class _BatchWriter:
                 writer.close()
         finally:
             try:
-                close_batches = getattr(self._batches, "close", None)
-                if close_batches is not None:
-                    close_batches()
+                batches, self._batches = self._batches, None
+                if batches is not None:
+                    batches.close()
             finally:
                 source, self._source = self._source, None
                 close = getattr(source, "close", None)
                 if close is not None:
                     close()
 
-    def _split_batches(self, first: Any) -> Iterator[Any]:
+    def _split_batches(self, first: Any) -> Generator[Any, None, None]:
         batch = first
         while batch is not None:
             for offset in range(0, batch.num_rows, self._batch_size):
@@ -787,7 +793,7 @@ def _ipc_options(kwargs: dict[str, Any], options_type: Any) -> dict[str, Any]:
     return {**passthrough, "options": options_type(**kwargs)}
 
 
-def _read_table(source: Any, file_format: str, options: Mapping[str, Any] | None) -> Any:
+def _read_table(source: SyncReadableFile | _RangeFile, file_format: str, options: Mapping[str, Any] | None) -> Any:
     kwargs = dict(options or {})
     if file_format == "parquet":
         pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
