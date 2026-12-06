@@ -246,13 +246,21 @@ def _plsql_ignore_missing(stmt: str, *, code: int = -942) -> str:
     )
 
 
-def _detect_storage_mode_sync(config: Any, override: str | None) -> str:
-    """Resolve Oracle JSON storage mode synchronously using pool version cache or data dictionary."""
+def _cached_storage_mode(config: Any, override: str | None) -> str | None:
     if override is not None:
         return oracle_resolve_json_storage_mode(None, override=override)
     cache = getattr(config, "_oracle_version_cache", None)
     if cache is not None and cache.resolved:
         return oracle_resolve_json_storage_mode(cache.version, compatible_major=cache.compatible_major)
+    return None
+
+
+def _detect_storage_mode_sync(config: Any, override: str | None) -> str:
+    """Resolve Oracle JSON storage mode synchronously using pool version cache or data dictionary."""
+    cached = _cached_storage_mode(config, override)
+    if cached is not None:
+        return cached
+    cache = getattr(config, "_oracle_version_cache", None)
     try:
         with config.provide_session() as driver:
             version_info = driver.data_dictionary.get_version(driver)
@@ -265,11 +273,10 @@ def _detect_storage_mode_sync(config: Any, override: str | None) -> str:
 
 async def _detect_storage_mode_async(config: Any, override: str | None) -> str:
     """Resolve Oracle JSON storage mode asynchronously using pool version cache or data dictionary."""
-    if override is not None:
-        return oracle_resolve_json_storage_mode(None, override=override)
+    cached = _cached_storage_mode(config, override)
+    if cached is not None:
+        return cached
     cache = getattr(config, "_oracle_version_cache", None)
-    if cache is not None and cache.resolved:
-        return oracle_resolve_json_storage_mode(cache.version, compatible_major=cache.compatible_major)
     try:
         async with config.provide_session() as driver:
             version_info = await driver.data_dictionary.get_version(driver)
@@ -608,17 +615,37 @@ class _OracleADKSessionSQLMixin:
 
     __slots__ = ()
 
+    extension_config_options: ClassVar[frozenset[str]] = _ORACLE_ADK_EXTENSION_OPTIONS
+    _unpack_params: ClassVar[bool] = False
+    _session_not_found_template: ClassVar[str] = (
+        "Session {session_id!r} not found during append_event_and_update_state."
+    )
+
     if TYPE_CHECKING:
         _app_state_table: str
         _config: Any
         _events_table: str
         _json_deserializer: Any
         _json_serializer: Any
+        _json_storage_override: str | None
         _metadata_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
         _session_table: str
         _user_state_table: str
+
+    def _init_common(self: Any, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override = adk_settings(config).get("json_storage")
+
+    def _create_tables_ddls(self, storage_mode: str) -> tuple[str, ...]:
+        return (
+            self._build_sessions_ddl(storage_mode),
+            self._build_events_ddl(storage_mode),
+            self._build_app_states_ddl(storage_mode),
+            self._build_user_states_ddl(storage_mode),
+            self._build_metadata_ddl(),
+        )
 
     def _build_sessions_ddl(self, storage_mode: str) -> str:
         return _sessions_ddl(self._session_table, self._owner_id_column_ddl, storage_mode, adk_settings(self._config))
@@ -865,11 +892,6 @@ class _OracleADKSessionSQLMixin:
             "WHEN NOT MATCHED THEN INSERT (key, value, update_time) VALUES (src.key, src.value, SYSTIMESTAMP)"
         )
 
-    _unpack_params = False
-    _session_not_found_template: ClassVar[str] = (
-        "Session {session_id!r} not found during append_event_and_update_state."
-    )
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
 
@@ -963,19 +985,29 @@ class _OracleADKSessionSQLMixin:
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
         return self._set_metadata_sql(), {"key": key, "value": value}
 
+    def _prepare_merged_state_params(
+        self,
+        row: Any | None,
+        key_params: dict[str, Any],
+        delta: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if row is None:
+            merged = dict(delta)
+        else:
+            existing = _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
+            merged = {**existing, **delta}
+        merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
+        return merged, {**key_params, "state": merged_json}
+
 
 class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous Oracle ADK session and event store using ``MERGE INTO`` and PL/SQL guards."""
 
     __slots__ = ("_json_storage_override",)
 
-    extension_config_options = _ORACLE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize the synchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     def create_tables(self) -> None:
         """Create ADK session, event, app state, user state, and metadata tables idempotently."""
@@ -984,11 +1016,8 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
             return
         mode = self._storage_mode()
         with self._config.provide_session() as driver:
-            driver.execute_script(self._build_sessions_ddl(mode))
-            driver.execute_script(self._build_events_ddl(mode))
-            driver.execute_script(self._build_app_states_ddl(mode))
-            driver.execute_script(self._build_user_states_ddl(mode))
-            driver.execute_script(self._build_metadata_ddl())
+            for ddl in self._create_tables_ddls(mode):
+                driver.execute_script(ddl)
             driver.commit()
 
     def _storage_mode(self) -> str:
@@ -1005,9 +1034,6 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
 
     def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(self._storage_mode())
-
-    def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_ddl()
 
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -1056,20 +1082,16 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
         select_for_update_sql, insert_sql, update_sql = self._delta_state_sqls(table_name, key_columns)
         for _ in range(_MAX_STATE_MERGE_ATTEMPTS):
             row = driver.select_one_or_none(select_for_update_sql, key_params)
+            merged, write_params = self._prepare_merged_state_params(row, key_params, delta)
             if row is None:
-                merged = dict(delta)
-                merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
                 try:
-                    driver.execute(insert_sql, {**key_params, "state": merged_json})
+                    driver.execute(insert_sql, write_params)
                 except Exception as exc:
                     if is_oracle_unique_violation(exc):
                         continue
                     raise
                 return merged
-            existing = _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**existing, **delta}
-            merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
-            driver.execute(update_sql, {**key_params, "state": merged_json})
+            driver.execute(update_sql, write_params)
             return merged
         msg = f"Failed to lock and merge Oracle scoped state after {_MAX_STATE_MERGE_ATTEMPTS} attempts."
         raise SerializationConflictError(msg)
@@ -1080,13 +1102,9 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_json_storage_override",)
 
-    extension_config_options = _ORACLE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize the asynchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     async def create_tables(self) -> None:
         """Asynchronously create Oracle ADK tables with detected storage type."""
@@ -1095,11 +1113,8 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
             return
         mode = await self._storage_mode()
         async with self._config.provide_session() as driver:
-            await driver.execute_script(self._build_sessions_ddl(mode))
-            await driver.execute_script(self._build_events_ddl(mode))
-            await driver.execute_script(self._build_app_states_ddl(mode))
-            await driver.execute_script(self._build_user_states_ddl(mode))
-            await driver.execute_script(self._build_metadata_ddl())
+            for ddl in self._create_tables_ddls(mode):
+                await driver.execute_script(ddl)
             await driver.commit()
 
     async def _storage_mode(self) -> str:
@@ -1116,9 +1131,6 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
 
     async def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(await self._storage_mode())
-
-    async def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_ddl()
 
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -1167,20 +1179,16 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
         select_for_update_sql, insert_sql, update_sql = self._delta_state_sqls(table_name, key_columns)
         for _ in range(_MAX_STATE_MERGE_ATTEMPTS):
             row = await driver.select_one_or_none(select_for_update_sql, key_params)
+            merged, write_params = self._prepare_merged_state_params(row, key_params, delta)
             if row is None:
-                merged = dict(delta)
-                merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
                 try:
-                    await driver.execute(insert_sql, {**key_params, "state": merged_json})
+                    await driver.execute(insert_sql, write_params)
                 except Exception as exc:
                     if is_oracle_unique_violation(exc):
                         continue
                     raise
                 return merged
-            existing = _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**existing, **delta}
-            merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
-            await driver.execute(update_sql, {**key_params, "state": merged_json})
+            await driver.execute(update_sql, write_params)
             return merged
         msg = f"Failed to lock and merge Oracle scoped state after {_MAX_STATE_MERGE_ATTEMPTS} attempts."
         raise SerializationConflictError(msg)
@@ -1191,18 +1199,37 @@ class _OracleADKMemorySQLMixin:
 
     __slots__ = ()
 
+    extension_config_options: ClassVar[frozenset[str]] = _ORACLE_ADK_EXTENSION_OPTIONS
+    _unpack_params: ClassVar[bool] = False
+
     if TYPE_CHECKING:
         _config: Any
         _enabled: bool
         _fts_operator: str
         _json_deserializer: Any
         _json_serializer: Any
+        _json_storage_override: str | None
         _max_results: int
         _memory_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
+        _retention_days: int | None
         _use_fts: bool
         _vector_dim_override: int | None
+
+        def _ensure_enabled(self) -> None: ...
+
+    def _init_common(self: Any, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        adk_cfg = adk_settings(config)
+        if "use_fts" in adk_cfg and "memory_use_fts" not in adk_cfg:
+            self._use_fts = bool(adk_cfg["use_fts"])
+        dims = adk_cfg.get("vector_dimensions")
+        self._vector_dim_override = int(dims) if dims is not None else None
+        self._json_storage_override = adk_cfg.get("json_storage")
+        self._fts_operator = str(adk_cfg.get("fts_operator", "ACCUM"))
+        retention = adk_cfg.get("retention_days", adk_cfg.get("memory_retention_days"))
+        self._retention_days = int(retention) if retention is not None else None
 
     def _build_memory_table_ddl(self, storage_mode: str) -> str:
         return _memory_table_ddl(
@@ -1273,9 +1300,7 @@ class _OracleADKMemorySQLMixin:
         scope_filter: Literal["all", "user", "app"],
         embedding: Sequence[float] | None,
     ) -> tuple[str, dict[str, Any], bool, int] | None:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         has_query = bool(query and query.strip())
         if not has_query and embedding is None:
             return None
@@ -1356,9 +1381,7 @@ class _OracleADKMemorySQLMixin:
         app_name: str,
         user_id: str,
     ) -> tuple[str, dict[str, str]]:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         table_ref = oracle_table_ref(self._memory_table)
         sql = f"DELETE FROM {table_ref} WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id"
         return sql, {"session_id": session_id, "app_name": app_name, "user_id": user_id}
@@ -1369,9 +1392,7 @@ class _OracleADKMemorySQLMixin:
         app_name: str | None,
         scope: str | None,
     ) -> tuple[str, dict[str, Any]]:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         table_ref = oracle_table_ref(self._memory_table)
         cutoff = datetime.now(UTC) - timedelta(days=days)
         params: dict[str, Any] = {"cutoff": cutoff}
@@ -1384,10 +1405,32 @@ class _OracleADKMemorySQLMixin:
             clauses.append("scope = :scope")
         return f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}", params
 
-    _unpack_params = False
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
+
+    def _decode_memory_row(self, row: Any) -> StoredMemory:
+        return _row_to_stored_memory(row, deserializer=self._json_deserializer)
+
+    def _decode_search_rows(
+        self,
+        rows: Sequence[Any],
+        *,
+        post_sort_cosine: bool,
+        embedding: Sequence[float] | None,
+        effective_limit: int,
+    ) -> list[StoredMemory]:
+        records = [self._decode_memory_row(row) for row in rows]
+        if post_sort_cosine and embedding is not None:
+            return sorted(
+                records,
+                key=lambda rec: _cosine_similarity(embedding, rec.get("embedding") or ()),
+                reverse=True,
+            )[:effective_limit]
+        return records
+
+    @staticmethod
+    def _inserted_row_count(result: Any) -> int:
+        return int(getattr(result, "rows_affected", 1) or 1)
 
 
 class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -1400,33 +1443,13 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
         "_vector_dim_override",
     )
 
-    extension_config_options = _ORACLE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize the synchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        adk_cfg = adk_settings(config)
-        if "use_fts" in adk_cfg and "memory_use_fts" not in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        dims = adk_cfg.get("vector_dimensions")
-        self._vector_dim_override: int | None = int(dims) if dims is not None else None
-        self._json_storage_override: str | None = adk_cfg.get("json_storage")
-        self._fts_operator: str = str(adk_cfg.get("fts_operator", "ACCUM"))
-        retention = adk_cfg.get("retention_days", adk_cfg.get("memory_retention_days"))
-        self._retention_days: int | None = int(retention) if retention is not None else None
-
-    def _storage_mode(self) -> str:
-        return _detect_storage_mode_sync(self._config, self._json_storage_override)
-
-    def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl(self._storage_mode())
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk-insert memory entries ignoring ``ORA-00001`` duplicate ``event_id`` violations."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         inserted = 0
@@ -1435,7 +1458,7 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
                 sql, params = self._build_insert_sql_and_params(entry, owner_id)
                 try:
                     res = driver.execute(sql, params)
-                    inserted += int(getattr(res, "rows_affected", 1) or 1)
+                    inserted += self._inserted_row_count(res)
                 except Exception as exc:
                     if is_oracle_unique_violation(exc):
                         continue
@@ -1460,18 +1483,20 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
         try:
             with self._provide_replica_session(primary=False) as driver:
                 rows = driver.select(sql, params)
-            records = [_row_to_stored_memory(r, deserializer=self._json_deserializer) for r in rows]
-            if post_sort_cosine and embedding is not None:
-                return sorted(
-                    records,
-                    key=lambda rec: _cosine_similarity(embedding, rec.get("embedding") or ()),
-                    reverse=True,
-                )[:effective_limit]
-            return records
+            return self._decode_search_rows(
+                rows,
+                post_sort_cosine=post_sort_cosine,
+                embedding=embedding,
+                effective_limit=effective_limit,
+            )
         except Exception as exc:
-            if is_oracle_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
+
+    def _memory_table_ddl(self) -> str:
+        mode = _detect_storage_mode_sync(self._config, self._json_storage_override)
+        return self._build_memory_table_ddl(mode)
 
 
 class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
@@ -1484,31 +1509,13 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
         "_vector_dim_override",
     )
 
-    extension_config_options = _ORACLE_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize the asynchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        adk_cfg = adk_settings(config)
-        if "use_fts" in adk_cfg and "memory_use_fts" not in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        dims = adk_cfg.get("vector_dimensions")
-        self._vector_dim_override: int | None = int(dims) if dims is not None else None
-        self._json_storage_override: str | None = adk_cfg.get("json_storage")
-        self._fts_operator: str = str(adk_cfg.get("fts_operator", "ACCUM"))
-        retention = adk_cfg.get("retention_days", adk_cfg.get("memory_retention_days"))
-        self._retention_days: int | None = int(retention) if retention is not None else None
-
-    async def _memory_table_ddl(self) -> str:
-        mode = await _detect_storage_mode_async(self._config, self._json_storage_override)
-        return self._build_memory_table_ddl(mode)
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Asynchronously bulk-insert memory entries with duplicate suppression."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         inserted = 0
@@ -1517,7 +1524,7 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
                 sql, params = self._build_insert_sql_and_params(entry, owner_id)
                 try:
                     res = await driver.execute(sql, params)
-                    inserted += int(getattr(res, "rows_affected", 1) or 1)
+                    inserted += self._inserted_row_count(res)
                 except Exception as exc:
                     if is_oracle_unique_violation(exc):
                         continue
@@ -1542,18 +1549,20 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
         try:
             async with self._provide_replica_session(primary=False) as driver:
                 rows = await driver.select(sql, params)
-            records = [_row_to_stored_memory(r, deserializer=self._json_deserializer) for r in rows]
-            if post_sort_cosine and embedding is not None:
-                return sorted(
-                    records,
-                    key=lambda rec: _cosine_similarity(embedding, rec.get("embedding") or ()),
-                    reverse=True,
-                )[:effective_limit]
-            return records
+            return self._decode_search_rows(
+                rows,
+                post_sort_cosine=post_sort_cosine,
+                embedding=embedding,
+                effective_limit=effective_limit,
+            )
         except Exception as exc:
-            if is_oracle_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
+
+    async def _memory_table_ddl(self) -> str:
+        mode = await _detect_storage_mode_async(self._config, self._json_storage_override)
+        return self._build_memory_table_ddl(mode)
 
 
 class _OracleADKArtifactSQLMixin:
@@ -1561,10 +1570,17 @@ class _OracleADKArtifactSQLMixin:
 
     __slots__ = ()
 
+    _unpack_params: ClassVar[bool] = False
+
     if TYPE_CHECKING:
         _artifact_table: str
         _json_deserializer: Any
         _json_serializer: Any
+        _json_storage_override: str | None
+
+    def _init_common(self: Any, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override = adk_settings(config).get("json_storage")
 
     def _build_artifact_table_ddl(self, storage_mode: str) -> str:
         return _artifact_table_ddl(self._artifact_table, storage_mode)
@@ -1684,7 +1700,7 @@ class _OracleADKArtifactSQLMixin:
         )
         return sql, params
 
-    def _list_keys_sql_and_params(
+    def _list_artifact_keys_sql_and_params(
         self,
         app_name: str,
         user_id: str,
@@ -1704,7 +1720,7 @@ class _OracleADKArtifactSQLMixin:
         )
         return sql, {"app_name": app_name, "user_id": user_id}
 
-    def _list_versions_sql_and_params(
+    def _list_artifact_versions_sql_and_params(
         self,
         app_name: str,
         user_id: str,
@@ -1767,20 +1783,8 @@ class _OracleADKArtifactSQLMixin:
         delete_sql = f"DELETE FROM {table_ref} WHERE created_at < :before_ts"
         return select_sql, delete_sql, {"before_ts": cutoff}
 
-    _unpack_params = False
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
-
-    def _list_artifact_keys_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._list_keys_sql_and_params(app_name, user_id, session_id)
-
-    def _list_artifact_versions_sql_and_params(
-        self, app_name: str, user_id: str, filename: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._list_versions_sql_and_params(app_name, user_id, filename, session_id)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
         return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
@@ -1797,8 +1801,6 @@ class OracleSyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterSyncADKArtif
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize synchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     def create_table(self) -> None:
         """Create the Oracle artifact metadata table idempotently."""
@@ -1816,8 +1818,6 @@ class OracleAsyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterAsyncADKArt
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize asynchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     async def create_table(self) -> None:
         """Asynchronously create Oracle artifact metadata table idempotently."""

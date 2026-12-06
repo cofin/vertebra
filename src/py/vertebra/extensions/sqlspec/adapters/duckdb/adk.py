@@ -32,6 +32,7 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_async,
     explicit_write_tx_sync,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     build_duckdb_scope_where,
@@ -307,18 +308,20 @@ class _DuckDBADKSessionSQLMixin:
 
     __slots__ = ()
 
+    adapter_name: ClassVar[str | None] = "vertebra_duckdb"
+    _max_table_name_parts: ClassVar[int] = 2
+    extension_config_options: ClassVar[frozenset[str]] = _DUCKDB_ADK_EXTENSION_OPTIONS
     _session_not_found_template: ClassVar[str] = "Session not found: {session_id}"
 
-    _session_table: str
-    _events_table: str
-    _app_state_table: str
-    _user_state_table: str
-    _metadata_table: str
-    _owner_id_column_ddl: str | None
-    _owner_id_column_name: str | None
-    _config: Any
-
     if TYPE_CHECKING:
+        _session_table: str
+        _events_table: str
+        _app_state_table: str
+        _user_state_table: str
+        _metadata_table: str
+        _owner_id_column_ddl: str | None
+        _owner_id_column_name: str | None
+        _config: Any
 
         def _commit_sync(self, driver: Any) -> None: ...
 
@@ -809,15 +812,25 @@ class _DuckDBADKSessionSQLMixin:
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
         return duckdb_json_dict(raw) if raw is not None else None
 
+    def _merge_state_upsert_plan(
+        self,
+        table_name: str,
+        key_columns: tuple[str, ...],
+        key_values: tuple[Any, ...],
+        existing: dict[str, Any] | None,
+        delta: Mapping[str, Any],
+        now_iso: str,
+    ) -> tuple[dict[str, Any], str, tuple[Any, ...]]:
+        merged = dict(existing) if existing else {}
+        merged.update(delta)
+        sql = self._upsert_state_sql(table_name, key_columns)
+        return merged, sql, (*key_values, to_json(merged), now_iso)
+
 
 class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous DuckDB ADK session and event store over Vertebra `DuckDBSyncDriver`."""
 
     __slots__ = ()
-
-    adapter_name = "vertebra_duckdb"
-    _max_table_name_parts = 2
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
         """Initialize the synchronous DuckDB ADK session store."""
@@ -833,13 +846,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
         if not self.create_schema_enabled:
             self.reconcile_schema()
             return
-        with self._config.provide_session() as driver:
-            driver.execute_script(self._sessions_table_ddl())
-            driver.execute_script(self._events_table_ddl())
-            driver.execute_script(self._app_states_table_ddl())
-            driver.execute_script(self._user_states_table_ddl())
-            driver.execute_script(self._metadata_table_ddl())
-            driver.commit()
+        super().create_tables()
         self.reconcile_schema(assume_existing=True)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
@@ -860,7 +867,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
                     raise
             return len(rows)
         except Exception as exc:
-            if is_duckdb_table_missing(exc):
+            if self._is_table_missing(exc):
                 return 0
             raise
 
@@ -871,7 +878,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
                 val = driver.select_value_or_none(self._get_metadata_sql(), key)
             return str(val) if val is not None else None
         except Exception as exc:
-            if is_duckdb_table_missing(exc):
+            if self._is_table_missing(exc):
                 return None
             raise
 
@@ -902,9 +909,10 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
         existing = self._select_state_with_driver_sync(
             driver, self._select_state_sql(table_name, key_columns), key_values
         )
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
+        merged, sql, params = self._merge_state_upsert_plan(
+            table_name, key_columns, key_values, existing, delta, now_iso
+        )
+        driver.execute(sql, *params)
         return merged
 
 
@@ -912,10 +920,6 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
     """Asynchronous DuckDB ADK session and event store over Vertebra `DuckDBAsyncDriver`."""
 
     __slots__ = ()
-
-    adapter_name = "vertebra_duckdb"
-    _max_table_name_parts = 2
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
         """Initialize the asynchronous DuckDB ADK session store."""
@@ -931,13 +935,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
         if not self.create_schema_enabled:
             await self.reconcile_schema()
             return
-        async with self._config.provide_session() as driver:
-            await driver.execute_script(await self._sessions_table_ddl())
-            await driver.execute_script(await self._events_table_ddl())
-            await driver.execute_script(await self._app_states_table_ddl())
-            await driver.execute_script(await self._user_states_table_ddl())
-            await driver.execute_script(await self._metadata_table_ddl())
-            await driver.commit()
+        await super().create_tables()
         await self.reconcile_schema(assume_existing=True)
 
     async def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
@@ -958,7 +956,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
                     raise
             return len(rows)
         except Exception as exc:
-            if is_duckdb_table_missing(exc):
+            if self._is_table_missing(exc):
                 return 0
             raise
 
@@ -969,7 +967,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
                 val = await driver.select_value_or_none(self._get_metadata_sql(), key)
             return str(val) if val is not None else None
         except Exception as exc:
-            if is_duckdb_table_missing(exc):
+            if self._is_table_missing(exc):
                 return None
             raise
 
@@ -1002,9 +1000,10 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
         existing = await self._select_state_with_driver_async(
             driver, self._select_state_sql(table_name, key_columns), key_values
         )
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        await driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
+        merged, sql, params = self._merge_state_upsert_plan(
+            table_name, key_columns, key_values, existing, delta, now_iso
+        )
+        await driver.execute(sql, *params)
         return merged
 
 
@@ -1013,13 +1012,30 @@ class _DuckDBADKMemorySQLMixin:
 
     __slots__ = ()
 
-    _enabled: bool
-    _memory_table: str
-    _use_fts: bool
-    _max_results: int
-    _owner_id_column_ddl: str | None
-    _owner_id_column_name: str | None
-    _config: Any
+    adapter_name: ClassVar[str | None] = "vertebra_duckdb"
+    _max_table_name_parts: ClassVar[int] = 2
+    extension_config_options: ClassVar[frozenset[str]] = _DUCKDB_ADK_EXTENSION_OPTIONS
+
+    if TYPE_CHECKING:
+        _enabled: bool
+        _enable_vector: bool
+        _json_deserializer: Any
+        _json_serializer: Any
+        _memory_table: str
+        _use_fts: bool
+        _max_results: int
+        _owner_id_column_ddl: str | None
+        _owner_id_column_name: str | None
+        _config: Any
+
+        def _ensure_enabled(self) -> None: ...
+
+    def _init_common(self: Any, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        adk_cfg = adk_settings(config)
+        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
+            self._use_fts = bool(adk_cfg["use_fts"])
+        self._enable_vector = bool(adk_cfg.get("enable_vector", True))
 
     def _memory_index_statements(self) -> list[str]:
         table_ref = format_duckdb_identifier(self._memory_table)
@@ -1244,55 +1260,64 @@ class _DuckDBADKMemorySQLMixin:
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_duckdb_table_missing(exc)
 
+    def _fts_index_exists_sql_and_params(self) -> tuple[str, tuple[str]]:
+        return (
+            "SELECT 1 AS present FROM information_schema.schemata WHERE lower(schema_name) = lower(?)",
+            (self._fts_schema_name(),),
+        )
+
+    def _prepare_search_plans(
+        self,
+        query: str,
+        app_name: str,
+        user_id: str,
+        limit: int | None,
+        scope_filter: Literal["all", "user", "app"],
+        embedding: Sequence[float] | None,
+    ) -> (
+        tuple[
+            tuple[str, tuple[Any, ...]] | None,
+            tuple[str, tuple[Any, ...]] | None,
+            tuple[str, tuple[Any, ...]] | None,
+        ]
+        | None
+    ):
+        self._ensure_enabled()
+        has_query = bool(query and query.strip())
+        if not has_query and embedding is None:
+            return None
+        limit_value = limit if limit is not None else self._max_results
+        if limit_value <= 0:
+            return None
+        vec_plan = (
+            self._cosine_search_sql_and_params(app_name, user_id, scope_filter, embedding, limit_value)
+            if self._enable_vector and embedding is not None and embedding
+            else None
+        )
+        fts_plan = (
+            self._fts_search_sql_and_params(query, app_name, user_id, scope_filter, limit_value)
+            if has_query and self._use_fts
+            else None
+        )
+        ilike_plan = (
+            self._ilike_search_sql_and_params(query, app_name, user_id, scope_filter, limit_value)
+            if has_query
+            else None
+        )
+        return vec_plan, fts_plan, ilike_plan
+
+    def _decode_memory_row(self, row: Any) -> StoredMemory:
+        return _row_to_memory(row, deserializer=from_json)
+
 
 class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemoryStore):
     """Synchronous DuckDB ADK memory store with `list_cosine_similarity` vector ranking and BM25 `fts`."""
 
     __slots__ = ("_enable_vector",)
 
-    adapter_name = "vertebra_duckdb"
-    _max_table_name_parts = 2
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
         """Initialize the synchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        self._enable_vector = bool(adk_cfg.get("enable_vector", True))
-
-    def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
-
-    def _ensure_fts_extension(self, driver: Any) -> bool:
-        with contextlib.suppress(Exception):
-            driver.execute("LOAD fts")
-            return True
-        with contextlib.suppress(Exception):
-            driver.execute("INSTALL fts")
-        try:
-            driver.execute("LOAD fts")
-        except Exception as exc:
-            logger.debug("DuckDB FTS extension unavailable: %s", exc)
-            return False
-        return True
-
-    def _refresh_fts_index(self, driver: Any, *, overwrite: bool) -> None:
-        if not self._ensure_fts_extension(driver):
-            return
-        try:
-            driver.execute(self._fts_index_ddl(overwrite=overwrite))
-            driver.commit()
-        except Exception as exc:
-            logger.debug("DuckDB FTS index build skipped: %s", exc)
-
-    def _fts_index_exists(self, driver: Any) -> bool:
-        rows = driver.select(
-            "SELECT 1 AS present FROM information_schema.schemata WHERE lower(schema_name) = lower(?)",
-            self._fts_schema_name(),
-        )
-        return bool(rows)
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing DuckDB memory companion indexes and FTS index without committing."""
@@ -1320,9 +1345,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert ADK memory entries with `(app_name, user_id, event_id)` deduplication synchronously."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         sql, rows_params = self._build_memory_insert_sql_and_params(entries, owner_id)
@@ -1352,57 +1375,71 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search ADK memory via SQL `list_cosine_similarity`, DuckDB BM25 `fts`, or `ILIKE`."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        plans = self._prepare_search_plans(query, app_name, user_id, limit, scope_filter, embedding)
+        if plans is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
-
+        vec_plan, fts_plan, ilike_plan = plans
         rows: list[dict[str, Any]] | None = None
-        if self._enable_vector and embedding is not None and embedding:
-            vec_sql, vec_params = self._cosine_search_sql_and_params(
-                app_name, user_id, scope_filter, embedding, limit_value
-            )
+        if vec_plan is not None:
+            vec_sql, vec_params = vec_plan
             try:
                 with self._provide_replica_session(primary=False) as driver:
                     rows = driver.select(vec_sql, *vec_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
-        if rows is None and has_query and self._use_fts:
+        if rows is None and fts_plan is not None:
+            fts_sql, fts_params = fts_plan
             try:
                 with self._provide_replica_session(primary=False) as driver:
                     if self._ensure_fts_extension(driver):
-                        fts_sql, fts_params = self._fts_search_sql_and_params(
-                            query, app_name, user_id, scope_filter, limit_value
-                        )
                         rows = driver.select(fts_sql, *fts_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
         if rows is None:
-            if not has_query:
+            if ilike_plan is None:
                 return []
-            ilike_sql, ilike_params = self._ilike_search_sql_and_params(
-                query, app_name, user_id, scope_filter, limit_value
-            )
+            ilike_sql, ilike_params = ilike_plan
             try:
                 with self._provide_replica_session(primary=False) as driver:
                     rows = driver.select(ilike_sql, *ilike_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
-        return [_row_to_memory(row, deserializer=from_json) for row in (rows or ())]
+        return [self._decode_memory_row(row) for row in (rows or ())]
+
+    def _ensure_fts_extension(self, driver: Any) -> bool:
+        with contextlib.suppress(Exception):
+            driver.execute("LOAD fts")
+            return True
+        with contextlib.suppress(Exception):
+            driver.execute("INSTALL fts")
+        try:
+            driver.execute("LOAD fts")
+        except Exception as exc:
+            logger.debug("DuckDB FTS extension unavailable: %s", exc)
+            return False
+        return True
+
+    def _refresh_fts_index(self, driver: Any, *, overwrite: bool) -> None:
+        if not self._ensure_fts_extension(driver):
+            return
+        try:
+            driver.execute(self._fts_index_ddl(overwrite=overwrite))
+            driver.commit()
+        except Exception as exc:
+            logger.debug("DuckDB FTS index build skipped: %s", exc)
+
+    def _fts_index_exists(self, driver: Any) -> bool:
+        sql, params = self._fts_index_exists_sql_and_params()
+        return bool(driver.select(sql, *params))
 
 
 class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
@@ -1410,49 +1447,9 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     __slots__ = ("_enable_vector",)
 
-    adapter_name = "vertebra_duckdb"
-    _max_table_name_parts = 2
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
         """Initialize the asynchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
-        self._enable_vector = bool(adk_cfg.get("enable_vector", True))
-
-    async def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
-
-    async def _ensure_fts_extension(self, driver: Any) -> bool:
-        with contextlib.suppress(Exception):
-            await driver.execute("LOAD fts")
-            return True
-        with contextlib.suppress(Exception):
-            await driver.execute("INSTALL fts")
-        try:
-            await driver.execute("LOAD fts")
-        except Exception as exc:
-            logger.debug("DuckDB FTS extension unavailable: %s", exc)
-            return False
-        return True
-
-    async def _refresh_fts_index(self, driver: Any, *, overwrite: bool) -> None:
-        if not await self._ensure_fts_extension(driver):
-            return
-        try:
-            await driver.execute(self._fts_index_ddl(overwrite=overwrite))
-            await driver.commit()
-        except Exception as exc:
-            logger.debug("DuckDB FTS index build skipped: %s", exc)
-
-    async def _fts_index_exists(self, driver: Any) -> bool:
-        rows = await driver.select(
-            "SELECT 1 AS present FROM information_schema.schemata WHERE lower(schema_name) = lower(?)",
-            self._fts_schema_name(),
-        )
-        return bool(rows)
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing DuckDB memory companion indexes and FTS index without committing."""
@@ -1481,9 +1478,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert ADK memory entries with `(app_name, user_id, event_id)` deduplication asynchronously."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         sql, rows_params = self._build_memory_insert_sql_and_params(entries, owner_id)
@@ -1513,57 +1508,71 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search ADK memory asynchronously via SQL `list_cosine_similarity`, BM25 `fts`, or `ILIKE`."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        plans = self._prepare_search_plans(query, app_name, user_id, limit, scope_filter, embedding)
+        if plans is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
-
+        vec_plan, fts_plan, ilike_plan = plans
         rows: list[dict[str, Any]] | None = None
-        if self._enable_vector and embedding is not None and embedding:
-            vec_sql, vec_params = self._cosine_search_sql_and_params(
-                app_name, user_id, scope_filter, embedding, limit_value
-            )
+        if vec_plan is not None:
+            vec_sql, vec_params = vec_plan
             try:
                 async with self._provide_replica_session(primary=False) as driver:
                     rows = await driver.select(vec_sql, *vec_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
-        if rows is None and has_query and self._use_fts:
+        if rows is None and fts_plan is not None:
+            fts_sql, fts_params = fts_plan
             try:
                 async with self._provide_replica_session(primary=False) as driver:
                     if await self._ensure_fts_extension(driver):
-                        fts_sql, fts_params = self._fts_search_sql_and_params(
-                            query, app_name, user_id, scope_filter, limit_value
-                        )
                         rows = await driver.select(fts_sql, *fts_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
         if rows is None:
-            if not has_query:
+            if ilike_plan is None:
                 return []
-            ilike_sql, ilike_params = self._ilike_search_sql_and_params(
-                query, app_name, user_id, scope_filter, limit_value
-            )
+            ilike_sql, ilike_params = ilike_plan
             try:
                 async with self._provide_replica_session(primary=False) as driver:
                     rows = await driver.select(ilike_sql, *ilike_params)
             except Exception as exc:
-                if is_duckdb_table_missing(exc):
+                if self._is_table_missing(exc):
                     return []
                 raise
 
-        return [_row_to_memory(row, deserializer=from_json) for row in (rows or ())]
+        return [self._decode_memory_row(row) for row in (rows or ())]
+
+    async def _ensure_fts_extension(self, driver: Any) -> bool:
+        with contextlib.suppress(Exception):
+            await driver.execute("LOAD fts")
+            return True
+        with contextlib.suppress(Exception):
+            await driver.execute("INSTALL fts")
+        try:
+            await driver.execute("LOAD fts")
+        except Exception as exc:
+            logger.debug("DuckDB FTS extension unavailable: %s", exc)
+            return False
+        return True
+
+    async def _refresh_fts_index(self, driver: Any, *, overwrite: bool) -> None:
+        if not await self._ensure_fts_extension(driver):
+            return
+        try:
+            await driver.execute(self._fts_index_ddl(overwrite=overwrite))
+            await driver.commit()
+        except Exception as exc:
+            logger.debug("DuckDB FTS index build skipped: %s", exc)
+
+    async def _fts_index_exists(self, driver: Any) -> bool:
+        sql, params = self._fts_index_exists_sql_and_params()
+        return bool(await driver.select(sql, *params))
 
 
 class _DuckDBADKArtifactSQLMixin:
@@ -1571,9 +1580,14 @@ class _DuckDBADKArtifactSQLMixin:
 
     __slots__ = ()
 
-    _artifact_table: str
+    adapter_name: ClassVar[str | None] = "vertebra_duckdb"
+    extension_config_options: ClassVar[frozenset[str]] = _DUCKDB_ADK_EXTENSION_OPTIONS
+    _transactional_artifact_delete: ClassVar[bool] = True
 
-    def _artifact_table_ddl(self) -> str:
+    if TYPE_CHECKING:
+        _artifact_table: str
+
+    def _build_artifact_table_ddl(self) -> str:
         table_ref = format_duckdb_identifier(self._artifact_table)
         return (
             f"CREATE TABLE IF NOT EXISTS {table_ref} (\n"
@@ -1751,9 +1765,6 @@ class _DuckDBADKArtifactSQLMixin:
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_duckdb_table_missing(exc)
 
-    def _build_artifact_table_ddl(self) -> str:
-        return self._artifact_table_ddl()
-
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
         return _row_to_artifact_record(row)
 
@@ -1764,12 +1775,7 @@ class _DuckDBADKArtifactSQLMixin:
 class DuckDBSyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
     """Synchronous DuckDB ADK artifact metadata store backed by `ArtifactReference`."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ()
-
-    adapter_name = "vertebra_duckdb"
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
         """Initialize the synchronous DuckDB ADK artifact store."""
@@ -1779,12 +1785,7 @@ class DuckDBSyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterSyncADKArtif
 class DuckDBAsyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterAsyncADKArtifactStore):
     """Asynchronous DuckDB ADK artifact metadata store backed by `ArtifactReference`."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ()
-
-    adapter_name = "vertebra_duckdb"
-    extension_config_options = _DUCKDB_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
         """Initialize the asynchronous DuckDB ADK artifact store."""
