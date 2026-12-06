@@ -129,6 +129,7 @@ pub struct CompiledOpenApiCache {
     pub body: Bytes,
     pub etag: HeaderValue,
     pub content_type: HeaderValue,
+    pub content_length: HeaderValue,
     pub etag_str: String,
 }
 
@@ -152,11 +153,13 @@ impl CompiledOpenApiCache {
             cfg.content_type.as_str()
         };
         let content_type = HeaderValue::from_str(ct_raw).ok()?;
+        let content_length = HeaderValue::from_str(&body.len().to_string()).ok()?;
         Some(Self {
             schema_path: cfg.schema_path.clone(),
             body,
             etag,
             content_type,
+            content_length,
             etag_str: cfg.etag.clone(),
         })
     }
