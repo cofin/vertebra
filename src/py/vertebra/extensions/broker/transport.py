@@ -274,7 +274,7 @@ class SyncConnectionLease(_BaseConnectionLease):
             )
         if not self._released:
             if self._transport is not None:
-                self._transport._release_sync(self.lease_id)
+                self._transport._release_impl(self.lease_id)
             self._released = True
 
     def __enter__(self) -> SyncConnectionLease:
@@ -318,7 +318,7 @@ class AsyncConnectionLease(_BaseConnectionLease):
             )
         if not self._released:
             if self._transport is not None:
-                self._transport._release_sync(self.lease_id)
+                self._transport._release_impl(self.lease_id)
             self._released = True
 
     async def __aenter__(self) -> AsyncConnectionLease:
@@ -875,6 +875,10 @@ class _BaseSHMBrokerTransport:
         """Return active (pool_id, slot_index, generation) tuples for worker_pid."""
         return list(self._native.active_leases_for_worker(worker_pid))
 
+    def quarantined_count(self) -> int:
+        """Return count of currently quarantined connection slots."""
+        return self._native.quarantined_count()
+
     def invalidate_statements(self) -> None:
         """Invalidate all cached statement plans in shared memory."""
         self._stmt_cache.invalidate_all()
@@ -1029,73 +1033,6 @@ class _BaseSHMBrokerTransport:
 
     def _on_slot_freed(self, partition: int | None) -> None:
         """Hook invoked after a local release or quarantined disposal frees a slot."""
-
-    def _acquire_sync(
-        self,
-        worker_id: int | None = None,
-        timeout_ms: int | None = None,
-        bind_key: str | None = "default",
-        timeout: float | None = None,
-        partition: int | None = None,
-    ) -> SyncConnectionLease:
-        """Acquire a connection lease synchronously, detaching GIL during wait."""
-        worker = worker_id if worker_id is not None else os.getpid()
-        resolved_bind_key = bind_key if bind_key is not None else ""
-        effective_timeout = (
-            int(timeout * 1000)
-            if timeout is not None
-            else (timeout_ms if timeout_ms is not None else self._config.acquire_timeout_ms)
-        )
-        ttl_ns = self._config.lease_ttl_ms * 1_000_000
-        bind_hash = self._bind_key_hash(bind_key)
-
-        resolved_partition = self._resolve_partition(partition, bind_key, bind_hash)
-
-        if resolved_partition is not None:
-            grant = self._native.acquire_in(
-                partition=resolved_partition,
-                worker_pid=worker,
-                ttl_ns=ttl_ns,
-                timeout_ms=effective_timeout,
-                bind_key_hash=bind_hash,
-            )
-        else:
-            grant = self._native.acquire(
-                worker_pid=worker,
-                ttl_ns=ttl_ns,
-                timeout_ms=effective_timeout,
-                bind_key_hash=bind_hash,
-            )
-        if grant is None:
-            raise TimeoutError("Connection broker pool exhausted")
-
-        resolved_pool_id = resolved_partition if resolved_partition is not None else 0
-        lease_id = f"{grant.slot_index}:{grant.generation}"
-        lease = SyncConnectionLease(
-            lease_id=lease_id,
-            worker_id=worker,
-            acquired_at_ns=grant.acquired_ns,
-            ttl_ns=grant.expiry_ns - grant.acquired_ns if grant.expiry_ns > 0 else 0,
-            bind_key=resolved_bind_key,
-            is_overflow=grant.is_overflow,
-            slot_index=grant.slot_index,
-            generation=grant.generation,
-            transport=self,
-            pool_id=resolved_pool_id,
-            pool_name=resolved_bind_key,
-        )
-        lease.pool_name = self._register_acquired_lease(
-            lease,
-            grant.slot_index,
-            grant.generation,
-            resolved_partition,
-            resolved_bind_key,
-        )
-        return lease
-
-    def _release_sync(self, lease_id: str) -> bool:
-        """Release an acquired connection lease synchronously."""
-        return self._release_impl(lease_id)
 
     def _release_impl(self, lease_id: str) -> bool:
         """Release an acquired connection lease."""
@@ -1296,10 +1233,6 @@ class _BaseSHMBrokerTransport:
                 lease._pinned_session_id = None
             return lease
 
-    def _close_impl(self) -> None:
-        """Release broker resources."""
-        pass
-
 
 class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
     """Production synchronous shared-memory connection broker and statement cache transport."""
@@ -1313,17 +1246,63 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         partition: int | None = None,
     ) -> SyncConnectionLease:
         """Acquire a connection lease synchronously, detaching GIL during wait."""
-        return self._acquire_sync(
-            worker_id=worker_id,
-            timeout_ms=timeout_ms,
-            bind_key=bind_key,
-            timeout=timeout,
-            partition=partition,
+        worker = worker_id if worker_id is not None else os.getpid()
+        resolved_bind_key = bind_key if bind_key is not None else ""
+        effective_timeout = (
+            int(timeout * 1000)
+            if timeout is not None
+            else (timeout_ms if timeout_ms is not None else self._config.acquire_timeout_ms)
         )
+        ttl_ns = self._config.lease_ttl_ms * 1_000_000
+        bind_hash = self._bind_key_hash(bind_key)
+
+        resolved_partition = self._resolve_partition(partition, bind_key, bind_hash)
+
+        if resolved_partition is not None:
+            grant = self._native.acquire_in(
+                partition=resolved_partition,
+                worker_pid=worker,
+                ttl_ns=ttl_ns,
+                timeout_ms=effective_timeout,
+                bind_key_hash=bind_hash,
+            )
+        else:
+            grant = self._native.acquire(
+                worker_pid=worker,
+                ttl_ns=ttl_ns,
+                timeout_ms=effective_timeout,
+                bind_key_hash=bind_hash,
+            )
+        if grant is None:
+            raise TimeoutError("Connection broker pool exhausted")
+
+        resolved_pool_id = resolved_partition if resolved_partition is not None else 0
+        lease_id = f"{grant.slot_index}:{grant.generation}"
+        lease = SyncConnectionLease(
+            lease_id=lease_id,
+            worker_id=worker,
+            acquired_at_ns=grant.acquired_ns,
+            ttl_ns=grant.expiry_ns - grant.acquired_ns if grant.expiry_ns > 0 else 0,
+            bind_key=resolved_bind_key,
+            is_overflow=grant.is_overflow,
+            slot_index=grant.slot_index,
+            generation=grant.generation,
+            transport=self,
+            pool_id=resolved_pool_id,
+            pool_name=resolved_bind_key,
+        )
+        lease.pool_name = self._register_acquired_lease(
+            lease,
+            grant.slot_index,
+            grant.generation,
+            resolved_partition,
+            resolved_bind_key,
+        )
+        return lease
 
     def release(self, lease_id: str) -> bool:
         """Release an acquired connection lease synchronously."""
-        return self._release_sync(lease_id)
+        return self._release_impl(lease_id)
 
     def quarantine(self, target: _BaseConnectionLease | str | tuple[int, int]) -> None:
         """Move an active lease into quarantine until its session is explicitly disposed."""
@@ -1336,10 +1315,6 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
     ) -> None:
         """Release a quarantined slot back into the free pool."""
         self._dispose_quarantined_impl(target, generation)
-
-    def quarantined_count(self) -> int:
-        """Return count of currently quarantined connection slots."""
-        return self._native.quarantined_count()
 
     def reclaim_worker_leases(self, worker_pid: int) -> list[ReclaimedLease]:
         """Transition all active leases held by ``worker_pid`` into quarantine."""
@@ -1358,7 +1333,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
             existing = self._pinned_sessions.get(session_id)
             if isinstance(existing, SyncConnectionLease) and not existing.is_released and not existing.quarantined:
                 return existing
-        lease = self._acquire_sync(
+        lease = self.acquire(
             bind_key=bind_key if bind_key is not None else session_id,
             timeout_ms=timeout_ms,
             partition=partition,
@@ -1388,23 +1363,19 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         """Pin a lease to an explicit transaction and optionally send ``DbRpcOp.BEGIN``."""
         if isinstance(session_or_lease, str):
             lease = self.pin_session(session_or_lease, bind_key=bind_key, partition=partition)
+            rebind_session = False
         else:
             lease = session_or_lease
-            if lease.quarantined:
-                raise LeaseQuarantinedError(
-                    lease.slot_index,
-                    lease.generation,
-                    "cannot begin transaction on a quarantined lease",
-                )
-            if lease._pinned_session_id is not None:
-                with self._lock:
-                    self._pinned_sessions[lease._pinned_session_id] = lease
+            rebind_session = lease._pinned_session_id is not None
         if lease.quarantined:
             raise LeaseQuarantinedError(
                 lease.slot_index,
                 lease.generation,
                 "cannot begin transaction on a quarantined lease",
             )
+        if rebind_session and lease._pinned_session_id is not None:
+            with self._lock:
+                self._pinned_sessions[lease._pinned_session_id] = lease
         if dialect_tag > 0 and engine_pool_id is not None:
             self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DbRpcOp.BEGIN, lease=lease)
         lease._in_transaction = True
@@ -1540,7 +1511,6 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
 
     def close(self) -> None:
         """Release broker resources."""
-        self._close_impl()
 
 
 class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
@@ -1873,10 +1843,6 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         """Return a quarantined slot back to the free pool asynchronously without blocking on SyncPool waiters."""
         self._dispose_quarantined_impl(target, generation)
 
-    def quarantined_count(self) -> int:
-        """Return count of currently quarantined connection slots."""
-        return self._native.quarantined_count()
-
     async def reclaim_worker_leases(self, worker_pid: int) -> list[ReclaimedLease]:
         """Transition all active leases held by ``worker_pid`` into quarantine."""
         return await SyncPool.default().submit_async(self._reclaim_worker_leases_impl, worker_pid)
@@ -2091,4 +2057,3 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
 
     async def close(self) -> None:
         """Release broker resources asynchronously."""
-        await SyncPool.default().submit_async(self._close_impl)
