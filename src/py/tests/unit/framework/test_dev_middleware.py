@@ -1,6 +1,7 @@
 """Tests for DevMiddleware WebSocket broadcast."""
 
 import asyncio
+import pkgutil
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -195,3 +196,61 @@ async def test_dev_middleware_serves_valibot_schemas_and_updates_version(
     assert start["status"] == 200
     assert (b"content-type", b"application/typescript") in start["headers"]
     assert body["body"] == valibot_source.encode("utf-8")
+
+
+@pytest.mark.anyio()
+async def test_dev_middleware_client_asset_oserror_falls_through_while_send_error_propagates(
+    middleware: DevMiddleware,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pkgutil.get_data OSError falls through to the next candidate, while send_response errors propagate."""
+    attempts: list[str] = []
+
+    def fake_get_data(package: str, resource: str) -> bytes | None:
+        del package
+        attempts.append(resource)
+        if len(attempts) == 1:
+            raise OSError("missing asset")
+        return b"export const ok = true;\n"
+
+    monkeypatch.setattr(pkgutil, "get_data", fake_get_data)
+
+    send = AsyncMock()
+    await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), send)
+    sent = [c.args[0] for c in send.call_args_list]
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = next(m for m in sent if m["type"] == "http.response.body")
+    assert start["status"] == 200
+    assert body["body"] == b"export const ok = true;\n"
+    assert len(attempts) == 2
+
+    attempts.clear()
+    failing_send = AsyncMock(side_effect=RuntimeError("socket closed"))
+    with pytest.raises(RuntimeError, match="socket closed"):
+        await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), failing_send)
+
+
+@pytest.mark.anyio()
+async def test_handle_ws_ignores_invalid_json_and_propagates_send_error(middleware: DevMiddleware) -> None:
+    """Malformed WebSocket JSON is ignored without dropping later pings, while send errors propagate."""
+    send = AsyncMock()
+    messages = [
+        {"type": "websocket.receive", "text": "{not-valid-json"},
+        {"type": "websocket.receive", "text": encode_json({"type": "ping"})},
+        {"type": "websocket.disconnect"},
+    ]
+    await middleware.handle_ws({}, AsyncMock(side_effect=messages), send)
+    calls = [c.args[0] for c in send.call_args_list]
+    pong_calls = [c for c in calls if c.get("type") == "websocket.send" and "pong" in c.get("text", "")]
+    assert len(pong_calls) == 1
+
+    async def fail_on_pong(message: dict[str, Any]) -> None:
+        if message.get("type") == "websocket.send" and "pong" in message.get("text", ""):
+            raise RuntimeError("ws write failed")
+
+    ping_messages = [
+        {"type": "websocket.receive", "text": encode_json({"type": "ping"})},
+        {"type": "websocket.disconnect"},
+    ]
+    with pytest.raises(RuntimeError, match="ws write failed"):
+        await middleware.handle_ws({}, AsyncMock(side_effect=ping_messages), fail_on_pong)

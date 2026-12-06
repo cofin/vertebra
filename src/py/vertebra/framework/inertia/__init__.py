@@ -512,6 +512,32 @@ class _BaseInertiaMiddleware:
         """Parse comma-separated values from a header string."""
         return [field.strip() for field in value.split(",") if field.strip()]
 
+    def _check_version_conflict(self, request: Any) -> InertiaHttpResponse | None:
+        """Return a 409 version-conflict response for GET requests with a stale Inertia version."""
+        req_method = getattr(request, "method", "GET")
+        if req_method.upper() != "GET":
+            return None
+        if self.check_version(request) is not None:
+            return InertiaHttpResponse(
+                status=409,
+                headers={"X-Inertia-Location": _build_request_url(request)},
+                body=b"",
+            )
+        return None
+
+    @staticmethod
+    def _build_json_response(page: dict[str, Any]) -> InertiaHttpResponse:
+        """Serialize an Inertia page object into a JSON HTTP response."""
+        return InertiaHttpResponse(
+            status=200,
+            headers={
+                "Content-Type": "application/json",
+                "X-Inertia": "true",
+                "Vary": "X-Inertia",
+            },
+            body=encode_json(page, as_bytes=True),
+        )
+
 
 class SyncInertiaMiddleware(_BaseInertiaMiddleware):
     """Synchronous Inertia.js v3 protocol handler for Vertebra native handlers."""
@@ -528,32 +554,15 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
     def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response synchronously."""
         is_inertia = self.is_inertia_request(request)
-
-        req_method = getattr(request, "method", "GET")
-        req_url = _build_request_url(request)
-
-        if is_inertia and req_method.upper() == "GET":
-            conflict_version = self.check_version(request)
-            if conflict_version is not None:
-                return InertiaHttpResponse(
-                    status=409,
-                    headers={"X-Inertia-Location": req_url},
-                    body=b"",
-                )
+        if is_inertia:
+            conflict = self._check_version_conflict(request)
+            if conflict is not None:
+                return conflict
 
         page = self.build_page_object(request, response)
 
         if is_inertia:
-            body = encode_json(page, as_bytes=True)
-            return InertiaHttpResponse(
-                status=200,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Inertia": "true",
-                    "Vary": "X-Inertia",
-                },
-                body=body,
-            )
+            return self._build_json_response(page)
 
         ssr_result: SSRResult | None = None
         if self._config.ssr_enabled and self._ssr is not None:
@@ -588,32 +597,15 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
     async def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response asynchronously."""
         is_inertia = self.is_inertia_request(request)
-
-        req_method = getattr(request, "method", "GET")
-        req_url = _build_request_url(request)
-
-        if is_inertia and req_method.upper() == "GET":
-            conflict_version = self.check_version(request)
-            if conflict_version is not None:
-                return InertiaHttpResponse(
-                    status=409,
-                    headers={"X-Inertia-Location": req_url},
-                    body=b"",
-                )
+        if is_inertia:
+            conflict = self._check_version_conflict(request)
+            if conflict is not None:
+                return conflict
 
         page = await self.abuild_page_object(request, response)
 
         if is_inertia:
-            body = encode_json(page, as_bytes=True)
-            return InertiaHttpResponse(
-                status=200,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Inertia": "true",
-                    "Vary": "X-Inertia",
-                },
-                body=body,
-            )
+            return self._build_json_response(page)
 
         ssr_result: SSRResult | None = None
         if self._config.ssr_enabled and self._ssr is not None:
@@ -665,8 +657,7 @@ class InertiaPlugin(InitPlugin):
         self._sync_ssr_client: SyncSSRClient | None = None
 
         if ssr_client is not None:
-            render_fn = getattr(ssr_client, "render", None)
-            if inspect.iscoroutinefunction(render_fn):
+            if inspect.iscoroutinefunction(ssr_client.render):
                 self._async_ssr_client = cast("AsyncSSRClient", ssr_client)
             else:
                 self._sync_ssr_client = cast("SyncSSRClient", ssr_client)
@@ -696,7 +687,8 @@ class InertiaPlugin(InitPlugin):
     @property
     def has_async_ssr(self) -> bool:
         """Return True when the SSR client bound to the asynchronous middleware renders with a coroutine."""
-        return inspect.iscoroutinefunction(getattr(self._async_middleware.ssr_client, "render", None))
+        client = self._async_middleware.ssr_client
+        return client is not None and inspect.iscoroutinefunction(client.render)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Register Inertia middleware in state, DI, SSR client adoption, and shutdown hooks."""
@@ -741,7 +733,7 @@ class InertiaPlugin(InitPlugin):
             return
         ssr_plugin = app.state.get("ssr_plugin")
         client = ssr_plugin.client if isinstance(ssr_plugin, SSRPlugin) else None
-        renders_async = inspect.iscoroutinefunction(getattr(client, "render", None))
+        renders_async = client is not None and inspect.iscoroutinefunction(client.render)
         self._async_middleware.bind_ssr_client(client)
         self._sync_middleware.bind_ssr_client(None if renders_async else client)
 
