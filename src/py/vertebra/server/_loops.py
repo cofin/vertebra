@@ -8,10 +8,11 @@ import os
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Coroutine, Iterable
 from contextlib import suppress
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import msgspec
 
@@ -30,14 +31,49 @@ __all__ = (
     "configure_worker_affinity",
     "create_event_loop",
     "format_task_call_graphs",
+    "get_loop_task_set",
     "resolve_loop_backend",
     "resolve_loop_shards",
+    "spawn_loop_task",
 )
 
 logger = logging.getLogger(__name__)
 _SHARD_START_TIMEOUT_SECONDS: float = 5.0
 _STOP_TIMEOUT_SECONDS: float = 5.0
 _TASKZ_PROBE_TASK_NAME: str = "vertebra.zpages.taskz_probe"
+_LOOP_TASK_SETS_LOCK: threading.Lock = threading.Lock()
+_LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_TASK_CACHE = threading.local()
+
+
+def get_loop_task_set(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task[Any]]:
+    """Return the per-loop active task set for ``loop``, creating one for external loops on demand."""
+    cached_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = getattr(_LOOP_TASK_CACHE, "loop_ref", None)
+    if cached_ref is not None and cached_ref() is loop:
+        return cast("set[asyncio.Task[Any]]", _LOOP_TASK_CACHE.task_set)
+    with _LOOP_TASK_SETS_LOCK:
+        task_set = _LOOP_TASK_SETS.get(loop)
+        if task_set is None:
+            task_set = set()
+            _LOOP_TASK_SETS[loop] = task_set
+    _LOOP_TASK_CACHE.loop_ref = weakref.ref(loop)
+    _LOOP_TASK_CACHE.task_set = task_set
+    return task_set
+
+
+def spawn_loop_task(
+    loop: asyncio.AbstractEventLoop,
+    coro: Coroutine[Any, Any, Any],
+) -> asyncio.Task[Any]:
+    """Create a background task on ``loop`` and retain a strong reference on that loop's own slot until completion."""
+    task_set = get_loop_task_set(loop)
+    task = loop.create_task(coro)
+    if not task.done():
+        task_set.add(task)
+        task.add_done_callback(task_set.discard)
+    return task
 
 
 class LoopBackend(StrEnum):
@@ -155,32 +191,6 @@ def create_event_loop(
     with suppress(AttributeError, NotImplementedError, TypeError):
         loop.set_task_factory(_eager_task_factory)
     return loop
-
-
-def _should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:
-    """Return True when a task should start eagerly, deferring anyio TaskGroup wrappers."""
-    if eager_start is False:
-        return False
-    code = getattr(coro, "cr_code", None)
-    return not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
-
-
-def _eager_task_factory(
-    loop: asyncio.AbstractEventLoop,
-    coro: Any,
-    *,
-    name: str | None = None,
-    context: Any = None,
-    eager_start: bool | None = None,
-) -> asyncio.Task[Any]:
-    """Create an eagerly started asyncio Task compatible with uvloop 0.23+ across Python 3.12-3.15."""
-    return asyncio.Task(
-        coro,
-        loop=loop,
-        name=name,
-        context=context,
-        eager_start=_should_start_eagerly(coro, eager_start),
-    )
 
 
 def configure_worker_affinity(worker_index: int, *, enable_pinning: bool = False) -> bool:
@@ -329,8 +339,10 @@ class EventLoopPool:
                 backend=self._loop_backend,
                 quarantined_modules=self._quarantined_modules,
             )
+            inline_tasks: set[asyncio.Task[Any]] = set()
             self._loops.append(inline_loop)
-            self._task_sets.append(set())
+            self._task_sets.append(inline_tasks)
+            _register_loop_task_set(inline_loop, inline_tasks)
             self._task_counters.append(itertools.count(1))
             self._install_shard_task_naming(0, inline_loop)
             self._install_inline_exit_hook(inline_loop)
@@ -344,8 +356,10 @@ class EventLoopPool:
                 backend=self._loop_backend,
                 quarantined_modules=self._quarantined_modules,
             )
+            shard_tasks: set[asyncio.Task[Any]] = set()
             self._loops.append(loop)
-            self._task_sets.append(set())
+            self._task_sets.append(shard_tasks)
+            _register_loop_task_set(loop, shard_tasks)
             self._task_counters.append(itertools.count(1))
             self._install_shard_task_naming(shard_idx, loop)
             thread = threading.Thread(
@@ -436,42 +450,7 @@ class EventLoopPool:
             raise TypeError(msg)
         fut: concurrent.futures.Future[T] = concurrent.futures.Future()
         tasks = self._task_sets[idx]
-
-        def _schedule_named() -> None:
-            if fut.cancelled():
-                coro.close()
-                return
-            try:
-                task = loop.create_task(coro, name=name)
-            except Exception as exc:
-                if not fut.done():
-                    fut.set_exception(exc)
-                return
-
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
-
-            def _on_done(t: asyncio.Task[T]) -> None:
-                try:
-                    if t.cancelled():
-                        fut.cancel()
-                    elif exc := t.exception():
-                        fut.set_exception(exc)
-                    else:
-                        fut.set_result(t.result())
-                except Exception as exc2:
-                    if not fut.done():
-                        fut.set_exception(exc2)
-
-            task.add_done_callback(_on_done)
-
-            def _cancel_task(done: concurrent.futures.Future[T]) -> None:
-                if done.cancelled() and not loop.is_closed():
-                    loop.call_soon_threadsafe(task.cancel)
-
-            fut.add_done_callback(_cancel_task)
-
-        loop.call_soon_threadsafe(_schedule_named)
+        loop.call_soon_threadsafe(_bind_future_task, loop, tasks, coro, fut, name)
         return fut
 
     def schedule_batch[T](
@@ -499,44 +478,8 @@ class EventLoopPool:
                 target_tasks: set[asyncio.Task[Any]] = tasks,
                 shard_entries: list[tuple[Coroutine[Any, Any, T], concurrent.futures.Future[T]]] = entries,
             ) -> None:
-                discard = target_tasks.discard
                 for c, f in shard_entries:
-                    if f.cancelled():
-                        c.close()
-                        continue
-                    try:
-                        task = target_loop.create_task(c)
-                    except Exception as exc:
-                        if not f.done():
-                            f.set_exception(exc)
-                        continue
-
-                    target_tasks.add(task)
-                    task.add_done_callback(discard)
-
-                    def _on_done(t: asyncio.Task[T], fut: concurrent.futures.Future[T] = f) -> None:
-                        try:
-                            if t.cancelled():
-                                fut.cancel()
-                            elif exc := t.exception():
-                                fut.set_exception(exc)
-                            else:
-                                fut.set_result(t.result())
-                        except Exception as exc2:
-                            if not fut.done():
-                                fut.set_exception(exc2)
-
-                    task.add_done_callback(_on_done)
-
-                    def _cancel_task(
-                        done: concurrent.futures.Future[T],
-                        target_task: asyncio.Task[T] = task,
-                        owner_loop: asyncio.AbstractEventLoop = target_loop,
-                    ) -> None:
-                        if done.cancelled() and not owner_loop.is_closed():
-                            owner_loop.call_soon_threadsafe(target_task.cancel)
-
-                    f.add_done_callback(_cancel_task)
+                    _bind_future_task(target_loop, target_tasks, c, f)
 
             loop.call_soon_threadsafe(_schedule_shard)
 
@@ -635,6 +578,7 @@ class EventLoopPool:
                 finally:
                     self._inline_drained = True
                     self._task_sets[0].clear()
+                    _unregister_loop_task_set(loop)
                 if not loop.is_closed():
                     loop.close()
             return
@@ -652,10 +596,12 @@ class EventLoopPool:
         for thread in self._threads:
             thread.join(timeout=_STOP_TIMEOUT_SECONDS)
 
-        for loop, thread in zip(self._loops, self._threads, strict=True):
+        for idx, (loop, thread) in enumerate(zip(self._loops, self._threads, strict=True)):
             if thread.is_alive():
                 logger.warning("Event loop thread %s is still running; leaving its loop open", thread.name)
                 continue
+            self._task_sets[idx].clear()
+            _unregister_loop_task_set(loop)
             if not loop.is_closed():
                 loop.close()
 
@@ -809,6 +755,7 @@ class EventLoopPool:
                     logger.warning("Inline event loop did not drain within %.1fs", _STOP_TIMEOUT_SECONDS)
             self._inline_drain_task = None
             self._task_sets[0].clear()
+            _unregister_loop_task_set(loop)
             if not loop.is_closed():
                 loop.close()
 
@@ -926,6 +873,86 @@ class EventLoopPool:
         loop.run_forever()
 
 
+def _register_loop_task_set(loop: asyncio.AbstractEventLoop, task_set: set[asyncio.Task[Any]]) -> None:
+    """Bind a per-loop task tracking set to ``loop``."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS[loop] = task_set
+
+
+def _unregister_loop_task_set(loop: asyncio.AbstractEventLoop) -> None:
+    """Detach ``loop`` from the per-loop task tracking registry."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS.pop(loop, None)
+
+
+def _should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:
+    """Return True when a task should start eagerly, deferring anyio TaskGroup wrappers."""
+    if eager_start is False:
+        return False
+    code = getattr(coro, "cr_code", None)
+    return not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
+
+
+def _eager_task_factory(
+    loop: asyncio.AbstractEventLoop,
+    coro: Any,
+    *,
+    name: str | None = None,
+    context: Any = None,
+    eager_start: bool | None = None,
+) -> asyncio.Task[Any]:
+    """Create an eagerly started asyncio Task compatible with uvloop 0.23+ across Python 3.12-3.15."""
+    return asyncio.Task(
+        coro,
+        loop=loop,
+        name=name,
+        context=context,
+        eager_start=_should_start_eagerly(coro, eager_start),
+    )
+
+
+def _bind_future_task[T](
+    loop: asyncio.AbstractEventLoop,
+    tasks: set[asyncio.Task[Any]],
+    coro: Coroutine[Any, Any, T],
+    fut: concurrent.futures.Future[T],
+    name: str | None = None,
+) -> None:
+    """Create a tracked task on ``loop`` and bridge completion and cancellation with ``fut``."""
+    if fut.cancelled():
+        coro.close()
+        return
+    try:
+        task = loop.create_task(coro, name=name) if name is not None else loop.create_task(coro)
+    except Exception as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        return
+
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+    def _on_done(t: asyncio.Task[T]) -> None:
+        try:
+            if t.cancelled():
+                fut.cancel()
+            elif exc := t.exception():
+                fut.set_exception(exc)
+            else:
+                fut.set_result(t.result())
+        except Exception as exc2:
+            if not fut.done():
+                fut.set_exception(exc2)
+
+    task.add_done_callback(_on_done)
+
+    def _cancel_task(done: concurrent.futures.Future[T]) -> None:
+        if done.cancelled() and not loop.is_closed():
+            loop.call_soon_threadsafe(task.cancel)
+
+    fut.add_done_callback(_cancel_task)
+
+
 def _collect_quarantined_prefixes(quarantined_modules: frozenset[str] | tuple[str, ...]) -> set[str]:
     """Normalize explicit and ``VERTEBRA_QUARANTINED_LOOPS`` entries into lowercase module prefixes."""
     prefixes: set[str] = {mod.split("==", 1)[0].strip().lower() for mod in quarantined_modules if mod}
@@ -993,8 +1020,7 @@ def _format_task_call_graph(task: asyncio.Task[Any]) -> str:
 
     lines = [f"* Task(name={task.get_name()!r})"]
     for frame in frames:
-        qualname = getattr(frame.f_code, "co_qualname", frame.f_code.co_name)
-        lines.append(f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {qualname}")
+        lines.append(f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {frame.f_code.co_qualname}")
     return "\n".join(lines)
 
 

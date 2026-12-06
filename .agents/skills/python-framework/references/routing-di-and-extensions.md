@@ -1,6 +1,6 @@
 # Routing, Dependency Injection, and Framework Extensions
 
-## Route & Procedure Compilation (`vertebra/framework/_app.py`, `vertebra/framework/_router.py`, `vertebra/server/_dispatch.py`)
+## Route & Procedure Compilation (`vertebra/framework/_app.py`, `vertebra/framework/_router.py`, `vertebra/server/_handler_spec.py`)
 
 - **Declarative Routing**: `App`, `Router`, and `Controller` register HTTP routes (`@get`, `@post`, `@put`, `@patch`, `@delete`, `Route`) and typed RPC procedures (`@query`, `@mutation`, `@subscription`, `Procedure`, `ProcedureRouter`).
 - **Startup Compilation**: At startup, routes compile into deterministic FNV-1a 64-bit handler IDs (`handler_id(method, path)`) synchronized with the Rust radix router (`vertebra-http::routing::RouteTable`), and `compile_handler_spec` pre-builds path/query/header/cookie extractors, `msgspec` decoders (`Request.decode_msgspec`), guards, and sync/async DI resolvers.

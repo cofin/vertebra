@@ -6,7 +6,7 @@ title: "Delete buffered dispatch and test-only helpers (PA-01)"
 description: "Remove dispatch_batch(async_mode=False) and its helpers, and delete _handler_meta, _resolve_handler_args, _call_handler, and build_error_response from server/_dispatch.py before splitting the module."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -61,13 +61,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 805926ed
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 622 passed, ruff/mypy exit 0, zero async_mode/buffered-helper hits in dispatch"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 805926ed
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

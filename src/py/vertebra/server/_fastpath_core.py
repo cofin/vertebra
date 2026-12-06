@@ -17,7 +17,6 @@ import msgspec
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
-from vertebra.server._routing import RouterTable
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -31,7 +30,6 @@ __all__ = (
     "DirectPlan",
     "FastPathProvider",
     "QueryParamSpec",
-    "RouteFastPathTable",
     "coerce_path_param",
     "get_attached_fastpath",
     "get_fastpath_providers",
@@ -106,36 +104,6 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Whether custom user exception handlers apply to this route."""
 
 
-class RouteFastPathTable:
-    """Framework-neutral table indexing compiled fastpath routes by handler ID and segment path."""
-
-    __slots__ = ("_router_table", "_routes")
-
-    def __init__(self, routes: dict[int, Any] | None = None) -> None:
-        """Initialize the fastpath route table from optional pre-compiled routes."""
-        self._routes: dict[int, Any] = dict(routes) if routes is not None else {}
-        self._router_table = RouterTable(self._routes)
-
-    @property
-    def routes(self) -> dict[int, Any]:
-        """Return mapping from ``handler_id`` to compiled route entry."""
-        return self._routes
-
-    def register(self, route: Any) -> None:
-        """Register or replace a compiled route descriptor in the fastpath table."""
-        handler_id = int(route.handler_id)
-        self._routes[handler_id] = route
-        self._router_table = RouterTable(self._routes)
-
-    def get(self, handler_id: int) -> Any | None:
-        """Look up a compiled route by its handler ID."""
-        return self._routes.get(handler_id)
-
-    def match(self, method: str, path: str) -> tuple[Any, dict[str, Any]] | None:
-        """Match an HTTP method and path, returning the compiled route and converted path params."""
-        return self._router_table.match_with_params(method, path)
-
-
 def serialize_fastpath_special_result(
     result: Any,
     *,
@@ -164,19 +132,6 @@ def serialize_fastpath_special_result(
             serialized: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] = to_fastpath_tuple(result)
             return serialized
     return None
-
-
-def _loaded_buffered_response_types() -> frozenset[type]:
-    candidates: list[type] = []
-    for module_name, attr_names in _BUFFERED_RESPONSE_SPECS:
-        mod = sys.modules.get(module_name)
-        if mod is None:
-            continue
-        for attr_name in attr_names:
-            cls = getattr(mod, attr_name, None)
-            if isinstance(cls, type):
-                candidates.append(cls)
-    return frozenset(candidates)
 
 
 def serialize_buffered_response(
@@ -346,30 +301,6 @@ def parse_bool_query(raw: str) -> bool:
 def parse_lenient_bool_query(raw: str) -> bool:
     """Parse a truthy boolean query token leniently."""
     return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
-def _parse_decimal_query(raw: str) -> Decimal:
-    """Parse a Decimal query parameter, normalizing ``InvalidOperation`` to ``ValueError``."""
-    try:
-        return Decimal(raw)
-    except InvalidOperation as exc:
-        msg = f"invalid decimal query parameter: {raw!r}"
-        raise ValueError(msg) from exc
-
-
-def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enum.Enum]:
-    """Return a converter mapping query strings onto ``enum_cls`` values."""
-    if issubclass(enum_cls, enum.IntEnum):
-
-        def _convert_int_enum(raw: str) -> enum.Enum:
-            return enum_cls(int(raw))
-
-        return _convert_int_enum
-
-    def _convert_enum(raw: str) -> enum.Enum:
-        return enum_cls(raw)
-
-    return _convert_enum
 
 
 def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | None:
@@ -549,6 +480,43 @@ def resolve_fastpath_provider(app: Any) -> FastPathProvider | None:
         if provider.detect(app):
             return provider
     return None
+
+
+def _loaded_buffered_response_types() -> frozenset[type]:
+    candidates: list[type] = []
+    for module_name, attr_names in _BUFFERED_RESPONSE_SPECS:
+        mod = sys.modules.get(module_name)
+        if mod is None:
+            continue
+        for attr_name in attr_names:
+            cls = getattr(mod, attr_name, None)
+            if isinstance(cls, type):
+                candidates.append(cls)
+    return frozenset(candidates)
+
+
+def _parse_decimal_query(raw: str) -> Decimal:
+    """Parse a Decimal query parameter, normalizing ``InvalidOperation`` to ``ValueError``."""
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        msg = f"invalid decimal query parameter: {raw!r}"
+        raise ValueError(msg) from exc
+
+
+def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enum.Enum]:
+    """Return a converter mapping query strings onto ``enum_cls`` values."""
+    if issubclass(enum_cls, enum.IntEnum):
+
+        def _convert_int_enum(raw: str) -> enum.Enum:
+            return enum_cls(int(raw))
+
+        return _convert_int_enum
+
+    def _convert_enum(raw: str) -> enum.Enum:
+        return enum_cls(raw)
+
+    return _convert_enum
 
 
 def _is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:

@@ -2,7 +2,7 @@
 
 Chapter catalog for [Pre-Release Debt Cleanup Across Python, Rust, and TypeScript](../spec.md).
 
-* [ch01 — Server Dispatch, CLI, Build, and Utilities](ch01-server-runtime/spec.md) — [planned] Cleans `src/py/vertebra/{server,supervisor,cli,build,utils,telemetry,wasm}/` and root modules (19 tasks: 18 pending, 1 deferred); starts with `t20` baseline; depends on no chapter.
+* [ch01 — Server Dispatch, CLI, Build, and Utilities](ch01-server-runtime/spec.md) — [completed] Reviewed at `70fdff55` (`18` completed, `1` deferred `t14`); cleaned server dispatch/worker/adapters/utils/telemetry/CLI/build and split `_dispatch.py` into 5 modules.
 * [ch02 — Framework Package](ch02-framework/spec.md) — [planned] Cleans `src/py/vertebra/framework/` (18 tasks: 18 pending); depends on `ch01-server-runtime`, `ch08-rust-runtime`.
 * [ch03 — Broker, Drivers, Dialers, Cache, and Storage](ch03-data-plane/spec.md) — [planned] Cleans `src/py/vertebra/{cache,storage}/`, `db/{driver,dialer,dbapi}/`, `db/*.py`, `extensions/{broker,sqlalchemy,alchemy}/` (28 tasks: 28 pending); runs after `ch01:t20` baseline; depends on no chapter.
 * [ch04 — Database Adapters](ch04-db-adapters/spec.md) — [planned] Cleans `src/py/vertebra/db/adapters/` (34 tasks: 34 pending); depends on `ch03-data-plane`.

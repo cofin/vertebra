@@ -42,7 +42,7 @@ from vertebra.extensions.litestar.plugin import VertebraPlugin
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
 from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
-from vertebra.server._dispatch import compile_handler_table
+from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod

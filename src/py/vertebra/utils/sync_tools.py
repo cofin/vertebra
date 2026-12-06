@@ -30,13 +30,6 @@ __all__ = (
 )
 
 
-def _is_gil_disabled() -> bool:
-    check = getattr(sys, "_is_gil_enabled", None)
-    if callable(check):
-        return not bool(check())
-    return False
-
-
 class SyncLoopShardedResource[T]:
     """Lazily construct and cache one loop-affine synchronous resource instance per asyncio event loop."""
 
@@ -106,49 +99,6 @@ class AsyncLoopShardedResource[T]:
         """Remove all cached loop shards."""
         with self._lock:
             self._by_loop.clear()
-
-
-class _AsyncCompletionQueue:
-    """Per-event-loop completion queue coalescing worker-thread wakeups into a single callback."""
-
-    __slots__ = ("_items", "_lock", "_loop_ref", "_wake_armed")
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop_ref = weakref.ref(loop)
-        self._items: list[tuple[asyncio.Future[Any], Any, BaseException | None]] = []
-        self._lock = threading.Lock()
-        self._wake_armed = False
-
-    def complete(self, fut: asyncio.Future[Any], value: Any, exc: BaseException | None) -> None:
-        """Append a completed future outcome and schedule a loop drain if none is currently armed."""
-        should_wake = False
-        with self._lock:
-            self._items.append((fut, value, exc))
-            if not self._wake_armed:
-                self._wake_armed = True
-                should_wake = True
-        if should_wake:
-            loop = self._loop_ref()
-            if loop is not None and not loop.is_closed():
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(self.drain)
-
-    def drain(self) -> None:
-        """Resolve all queued futures on the owning event loop thread."""
-        while True:
-            with self._lock:
-                if not self._items:
-                    self._wake_armed = False
-                    return
-                batch = self._items
-                self._items = []
-            for fut, value, exc in batch:
-                if fut.done():
-                    continue
-                if exc is not None:
-                    fut.set_exception(exc)
-                else:
-                    fut.set_result(value)
 
 
 class SyncPool:
@@ -338,6 +288,56 @@ def async_[**ParamSpecT, ReturnT](
 ) -> Callable[ParamSpecT, Awaitable[ReturnT]]:
     """Convert a blocking function to an async one without redundant partial allocations."""
     return _AsyncWrapper(function, limiter)
+
+
+def _is_gil_disabled() -> bool:
+    check = getattr(sys, "_is_gil_enabled", None)
+    if callable(check):
+        return not bool(check())
+    return False
+
+
+class _AsyncCompletionQueue:
+    """Per-event-loop completion queue coalescing worker-thread wakeups into a single callback."""
+
+    __slots__ = ("_items", "_lock", "_loop_ref", "_wake_armed")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop_ref = weakref.ref(loop)
+        self._items: list[tuple[asyncio.Future[Any], Any, BaseException | None]] = []
+        self._lock = threading.Lock()
+        self._wake_armed = False
+
+    def complete(self, fut: asyncio.Future[Any], value: Any, exc: BaseException | None) -> None:
+        """Append a completed future outcome and schedule a loop drain if none is currently armed."""
+        should_wake = False
+        with self._lock:
+            self._items.append((fut, value, exc))
+            if not self._wake_armed:
+                self._wake_armed = True
+                should_wake = True
+        if should_wake:
+            loop = self._loop_ref()
+            if loop is not None and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self.drain)
+
+    def drain(self) -> None:
+        """Resolve all queued futures on the owning event loop thread."""
+        while True:
+            with self._lock:
+                if not self._items:
+                    self._wake_armed = False
+                    return
+                batch = self._items
+                self._items = []
+            for fut, value, exc in batch:
+                if fut.done():
+                    continue
+                if exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(value)
 
 
 class _RunWrapper[**ParamSpecT, ReturnT]:

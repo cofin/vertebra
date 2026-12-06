@@ -11,7 +11,6 @@ from vertebra._vertebra import (
     WsgiFileWrapper,
     drive_wsgi_batch,
     run_wsgi_callable,
-    submit_response,
 )
 from vertebra.server._fastpath import attach_framework_fastpath
 
@@ -60,7 +59,7 @@ class WsgiAdapter:
 
     def __call__(
         self,
-        request: Any,
+        request: Request,
         *,
         server_name: str = "localhost",
         server_port: int = 8000,
@@ -76,7 +75,7 @@ class WsgiAdapter:
 
     def spawn_batch(
         self,
-        requests: RequestBatch | Iterable[Any],
+        requests: RequestBatch | Iterable[Request],
         *,
         server_name: str = "localhost",
         server_port: int = 8000,
@@ -98,62 +97,36 @@ class WsgiAdapter:
         req_list = requests if isinstance(requests, list | tuple) else list(requests)
         if not req_list:
             return 0
-        if isinstance(req_list[0], Request):
-            return drive_wsgi_batch(
-                self._app,
-                req_list,
-                root_path=self._mount_prefix,
-                server_name=server_name,
-                server_port=server_port,
-                url_scheme=url_scheme,
-            )
-
-        count = 0
-        for req in req_list:
-            req_id = int(getattr(req, "request_id", 0))
-            try:
-                resp = self.handle_request(
-                    req,
-                    server_name=server_name,
-                    server_port=server_port,
-                    url_scheme=url_scheme,
-                )
-                submit_response(resp)
-            except Exception:
-                submit_response(Response.error(500, req_id))
-            count += 1
-        return count
+        return drive_wsgi_batch(
+            self._app,
+            req_list,
+            root_path=self._mount_prefix,
+            server_name=server_name,
+            server_port=server_port,
+            url_scheme=url_scheme,
+        )
 
     def handle_request(
         self,
-        request: Any,
+        request: Request,
         *,
         server_name: str = "localhost",
         server_port: int = 8000,
         url_scheme: str = "http",
     ) -> Response:
         """Execute the WSGI application for ``request`` and return a ``Response``."""
-        request_id: int = getattr(request, "request_id", 0)
-        if isinstance(request, Request):
-            environ = request.wsgi_environ(
-                server_name=server_name,
-                server_port=server_port,
-                url_scheme=url_scheme,
-            )
-            if self._mount_prefix:
-                self._apply_mount_prefix(environ)
-            try:
-                return run_wsgi_callable(self._app, environ, request_id)
-            except (RuntimeError, ValueError) as exc:
-                raise WsgiError(str(exc)) from exc
-        environ = self._build_environ(
-            request,
+        request_id = request.request_id
+        environ = request.wsgi_environ(
             server_name=server_name,
             server_port=server_port,
             url_scheme=url_scheme,
         )
-        environ["wsgi.file_wrapper"] = WsgiFileWrapper
-        return self._run_callable(environ, request_id)
+        if self._mount_prefix:
+            self._apply_mount_prefix(environ)
+        try:
+            return run_wsgi_callable(self._app, environ, request_id)
+        except RuntimeError as exc:
+            raise WsgiError(str(exc)) from exc
 
     def run_environ(
         self,
@@ -177,41 +150,6 @@ class WsgiAdapter:
         elif path_info.startswith(f"{prefix}/"):
             environ["SCRIPT_NAME"] = prefix
             environ["PATH_INFO"] = path_info[len(prefix) :]
-
-    def _build_environ(
-        self,
-        request: Any,
-        *,
-        server_name: str = "localhost",
-        server_port: int = 8000,
-        url_scheme: str = "http",
-    ) -> WsgiEnviron:
-        """Construct a Rust ``WsgiEnviron`` from a Python request double."""
-        method: str = getattr(request, "method", "GET")
-        path: str = getattr(request, "path", "/")
-        query: str = getattr(request, "query", None) or ""
-        body_raw: bytes | None = getattr(request, "body", None)
-        raw_headers = getattr(request, "headers", None)
-        header_pairs: list[tuple[bytes, bytes]] = []
-        if raw_headers is not None:
-            items = raw_headers.items() if hasattr(raw_headers, "items") else raw_headers
-            for k, v in items:
-                kb = k.encode("latin-1") if isinstance(k, str) else bytes(k)
-                vb = v.encode("latin-1") if isinstance(v, str) else bytes(v)
-                header_pairs.append((kb, vb))
-        environ = WsgiEnviron.from_parts(
-            method=method,
-            path=path,
-            query_string=query,
-            headers=header_pairs,
-            body=body_raw,
-            server_name=server_name,
-            server_port=int(server_port),
-            url_scheme=url_scheme,
-        )
-        if self._mount_prefix:
-            self._apply_mount_prefix(environ)
-        return environ
 
     def _run_callable(
         self,

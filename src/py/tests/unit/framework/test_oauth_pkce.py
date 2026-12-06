@@ -37,7 +37,7 @@ from vertebra.framework.auth.oauth import (
     OAuthTransactionBinding,
 )
 from vertebra.framework.di import TypeDependency
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:

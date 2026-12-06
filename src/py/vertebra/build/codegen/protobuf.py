@@ -25,6 +25,8 @@ from vertebra.build.codegen._ir import (
 )
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
+from vertebra.framework._app import Vertebra
+from vertebra.framework.procedures import ProcedureRouter
 from vertebra.utils.text import pascalize, snake_case
 
 if TYPE_CHECKING:
@@ -589,44 +591,37 @@ class ProtobufGenerator(SchemaEmitter):
 
 
 def _extract_procedure_routes(app: Any) -> list[RouteMetadata]:
-    """Extract RouteMetadata from ProcedureRouter instances attached to a Vertebra app or passed directly."""
-    routers: list[Any] = []
-    if hasattr(app, "procedures") and hasattr(app, "prefix"):
-        routers.append(app)
-    single_router = getattr(app, "_procedure_router", None) or getattr(app, "procedure_router", None)
-    if single_router is not None:
-        routers.append(single_router)
-    app_routers = getattr(app, "_procedure_routers", None) or getattr(app, "procedure_routers", None)
-    if app_routers:
-        routers.extend(app_routers)
+    """Extract RouteMetadata from a ProcedureRouter or a Vertebra app."""
+    if isinstance(app, ProcedureRouter):
+        router = app
+    elif isinstance(app, Vertebra):
+        router = app.procedure_router
+    else:
+        return []
 
     extractor = TypeExtractor()
     extracted: list[RouteMetadata] = []
-    for router in routers:
-        prefix = getattr(router, "prefix", "/_rpc").rstrip("/")
-        procs = getattr(router, "procedures", {})
-        for proc_name, proc in procs.items():
-            fn = getattr(proc, "fn", None)
-            if fn is None:
-                continue
-            params, return_type = extractor.extract(fn)
-            if getattr(proc, "input_type", None) is not None and not params:
-                params = {"payload": extractor.from_hint(proc.input_type)}
-            if getattr(proc, "output_type", None) is not None:
-                return_type = extractor.from_hint(proc.output_type)
-            if getattr(proc, "kind", None) == "subscription" and not isinstance(return_type, StreamType):
-                return_type = StreamType(return_type)
-            path = f"{prefix}/{proc_name}"
-            extracted.append(
-                RouteMetadata(
-                    operation_id=f"rpc.{proc_name}",
-                    handler_fn=fn,
-                    source_file=Path(inspect.getsourcefile(fn) or "<procedure>"),
-                    params=params,
-                    return_type=return_type,
-                    path=path,
-                    method="POST",
-                    handler_name=proc_name,
-                )
+    prefix = router.prefix.rstrip("/")
+    for proc_name, proc in router.procedures.items():
+        fn = proc.fn
+        params, return_type = extractor.extract(fn)
+        if proc.input_type is not None and not params:
+            params = {"payload": extractor.from_hint(proc.input_type)}
+        if proc.output_type is not None:
+            return_type = extractor.from_hint(proc.output_type)
+        if proc.kind == "subscription" and not isinstance(return_type, StreamType):
+            return_type = StreamType(return_type)
+        path = f"{prefix}/{proc_name}"
+        extracted.append(
+            RouteMetadata(
+                operation_id=f"rpc.{proc_name}",
+                handler_fn=fn,
+                source_file=Path(inspect.getsourcefile(fn) or "<procedure>"),
+                params=params,
+                return_type=return_type,
+                path=path,
+                method="POST",
+                handler_name=proc_name,
             )
+        )
     return extracted

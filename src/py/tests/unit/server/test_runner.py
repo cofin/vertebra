@@ -14,7 +14,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra._vertebra import Request, init_transport
+from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Controller, Router, get, handler_id, post
 from vertebra.framework.di import (
@@ -37,88 +37,107 @@ from vertebra.framework.params import (
     RequestBody,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server import _dispatch, worker
+from vertebra.server import _dispatch, _guards, _responses, worker
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import (
-    _JSON_CONTENT_TYPE_COMPACT,
     _MOUNT_HANDLER_MASK,
     _ZPAGES_HANDLER_ID,
     BatchDispatchPlan,
-    _call_handler,
-    _handler_meta,
-    _resolve_handler_args,
-    compile_handler_spec,
-    compile_handler_table,
     dispatch_batch,
     get_worker_executor,
     partition_batch,
     shutdown_worker_executor,
 )
+from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._gil_audit import is_free_threaded
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.platform import ZPagesRegistry
-from vertebra.server.worker import Worker, WorkerStartupError, _AsgiMountRunner, _instantiate_mount_runners, run_worker
+from vertebra.server.worker import Worker, WorkerStartupError, run_worker
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
-class MockRequest:
-    """Minimal mock mimicking a Vertebra Request object."""
-
-    def __init__(
-        self,
-        handler_id: int = 1,
-        request_id: int = 1,
-        method: str = "GET",
-        path: str = "/test",
-        body: bytes | None = None,
-        headers: dict[str, str] | None = None,
-        query: str | None = None,
-    ) -> None:
-        self.handler_id = handler_id
-        self.request_id = request_id
-        self.method = method
-        self.path = path
-        self.body = body
-        self.headers = headers or {}
-        self.query = query
-
-
-class MockResponse:
-    """Minimal mock mimicking vertebra._vertebra.Response."""
-
-    def __init__(
-        self,
-        status: int = 200,
-        body: bytes | None = None,
-        headers: dict[str, str] | list[tuple[str, str]] | None = None,
-        request_id: int = 0,
-    ) -> None:
-        self.status = status
-        self.body = body or b""
-        self.headers = headers
-        self.request_id = request_id
+def _make_request(
+    handler_id: int = 1,
+    request_id: int = 1,
+    method: str = "GET",
+    path: str = "/test",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    query: str | None = None,
+) -> Request:
+    """Build a native Request via Request.from_parts for dispatch and worker tests."""
+    full_path = f"{path}?{query}" if query else path
+    header_pairs = list(headers.items()) if headers else None
+    return Request.from_parts(
+        method,
+        full_path,
+        body=body,
+        request_id=request_id,
+        handler_id=handler_id,
+        headers=header_pairs,
+    )
 
 
 class _SubmitCollector:
     """Thread-safe submission collector using a condition variable instead of polling."""
 
     def __init__(self) -> None:
-        self.items: list[MockResponse] = []
+        self.items: list[Response] = []
         self._cond = threading.Condition()
 
-    def append(self, response: MockResponse) -> None:
+    def append(self, response: Response) -> None:
         with self._cond:
             self.items.append(response)
             self._cond.notify_all()
 
-    def wait_for(self, count: int, timeout: float = 2.0) -> list[MockResponse]:
+    def wait_for(self, count: int, timeout: float = 2.0) -> list[Response]:
         with self._cond:
             if not self._cond.wait_for(lambda: len(self.items) >= count, timeout=timeout):
                 msg = f"Timed out waiting for {count} submissions; got {len(self.items)}"
                 raise TimeoutError(msg)
             return self.items
+
+
+def _dispatch_collect(
+    plan: BatchDispatchPlan,
+    mounts: list[tuple[str, Any, str]] | None = None,
+    *,
+    pool: EventLoopPool | None = None,
+    executor: ThreadPoolExecutor | None = None,
+    exception_context: ExceptionDispatchContext | None = None,
+) -> list[Response]:
+    """Dispatch a plan asynchronously and wait for every expected response via _SubmitCollector."""
+    expected = (
+        len(plan.sync_native)
+        + len(plan.sync_thread)
+        + len(plan.async_native)
+        + sum(len(entries) for entries in plan.mounts.values())
+        + len(plan.unmatched)
+    )
+    collector = _SubmitCollector()
+    needs_pool = bool(plan.async_native) or any(
+        proto == "rsgi" for prefix, _adapter, proto in (mounts or ()) if prefix in plan.mounts
+    )
+    owned_pool = EventLoopPool(size=1) if (pool is None and needs_pool) else None
+    active_pool = pool if pool is not None else owned_pool
+    try:
+        dispatch_batch(
+            plan,
+            mounts or [],
+            active_pool,
+            submit=collector.append,
+            executor=executor,
+            exception_context=exception_context,
+        )
+        return collector.wait_for(expected) if expected else []
+    finally:
+        if owned_pool is not None:
+            owned_pool.stop()
 
 
 def test_single_loop_pool_replaces_async_runtime() -> None:
@@ -153,24 +172,14 @@ def test_worker_and_dispatch_split_ownership() -> None:
     assert BatchDispatchPlan is not None
 
 
-def test_call_handler_async_without_loop_raises() -> None:
-    """Calling an async handler via _call_handler without a loop raises RuntimeError."""
-
-    async def my_async() -> dict[str, bool]:
-        return {"ok": True}
-
-    with pytest.raises(RuntimeError, match="without an event loop"):
-        _call_handler(my_async, MockRequest())
-
-
 def test_partition_batch_sync_native_grouped() -> None:
     """Sync native handlers go to the sync_native group."""
 
     def sync_handler() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {1: sync_handler}
-    batch = [MockRequest(handler_id=1, request_id=10)]
+    handlers = compile_handler_table({1: sync_handler})
+    batch = [_make_request(handler_id=1, request_id=10)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.sync_native) == 1
@@ -188,8 +197,8 @@ def test_partition_batch_async_native_grouped() -> None:
     async def async_handler() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {2: async_handler}
-    batch = [MockRequest(handler_id=2, request_id=20)]
+    handlers = compile_handler_table({2: async_handler})
+    batch = [_make_request(handler_id=2, request_id=20)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.async_native) == 1
@@ -199,11 +208,11 @@ def test_partition_batch_async_native_grouped() -> None:
 
 
 def test_partition_batch_mount_grouped_by_prefix() -> None:
-    """Unregistered handler_id matching a mount prefix goes to mounts."""
+    """Mount-encoded handler_ids route directly to their mount prefix bucket."""
     mount_runners: list[tuple[str, Any, str]] = [("/api", lambda reqs: [], "asgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/api/users"),
-        MockRequest(handler_id=99, request_id=2, path="/api/items"),
+        Request.from_parts("GET", "/api/users", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/api/items", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     result = partition_batch(batch, {}, mount_runners)
 
@@ -214,7 +223,7 @@ def test_partition_batch_mount_grouped_by_prefix() -> None:
 
 def test_partition_batch_unmatched_for_404() -> None:
     """Requests matching neither native handlers nor mounts go to unmatched."""
-    batch = [MockRequest(handler_id=999, request_id=1, path="/nowhere")]
+    batch = [_make_request(handler_id=999, request_id=1, path="/nowhere")]
     result = partition_batch(batch, {}, [])
 
     assert len(result.unmatched) == 1
@@ -230,13 +239,13 @@ def test_partition_batch_mixed_batch_preserves_indices() -> None:
     async def async_h() -> str:
         return "async"
 
-    handlers = {1: sync_h, 2: async_h}
+    handlers = compile_handler_table({1: sync_h, 2: async_h})
     mounts = [("/legacy", lambda req: None, "wsgi")]
     batch = [
-        MockRequest(handler_id=2, request_id=10, path="/async"),
-        MockRequest(handler_id=99, request_id=20, path="/legacy/old"),
-        MockRequest(handler_id=1, request_id=30, path="/sync"),
-        MockRequest(handler_id=999, request_id=40, path="/missing"),
+        Request.from_parts("GET", "/async", request_id=10, handler_id=2),
+        Request.from_parts("GET", "/legacy/old", request_id=20, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/sync", request_id=30, handler_id=1),
+        Request.from_parts("GET", "/missing", request_id=40, handler_id=999),
     ]
     result = partition_batch(batch, handlers, mounts)
 
@@ -250,28 +259,34 @@ def test_partition_batch_mixed_batch_preserves_indices() -> None:
     assert result.unmatched[0][0] == 3
 
 
-def test_resolve_handler_args_no_params() -> None:
+def test_handler_spec_arg_resolver_no_params() -> None:
     def h() -> None:
         pass
 
-    assert _resolve_handler_args(h, MockRequest()) == ()
+    spec = compile_handler_spec(h)
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(_make_request()) == ()
 
 
-def test_resolve_handler_args_request_param() -> None:
+def test_handler_spec_arg_resolver_request_param() -> None:
     def h(request: Request) -> None:
         pass
 
-    req = MockRequest()
-    assert compile_handler_spec(h).invoker is h
-    assert _resolve_handler_args(h, req) == (req,)
+    req = _make_request()
+    spec = compile_handler_spec(h)
+    assert spec.invoker is h
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(req) == (req,)
 
 
-def test_resolve_handler_args_body_and_request_params() -> None:
+def test_handler_spec_arg_resolver_body_and_request_params() -> None:
     def h(req: Request, body: RequestBody[bytes]) -> None:
         pass
 
-    req = MockRequest(method="POST", body=b"payload")
-    assert _resolve_handler_args(h, req) == (req, b"payload")
+    req = _make_request(method="POST", body=b"payload")
+    spec = compile_handler_spec(h)
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(req) == (req, b"payload")
 
 
 @pytest.mark.parametrize(
@@ -281,7 +296,7 @@ def test_resolve_handler_args_body_and_request_params() -> None:
         pytest.param(lambda req: req, id="unannotated_req"),
     ],
 )
-def test_resolve_handler_args_rejects_unannotated_and_any(bad_handler: Callable[..., Any]) -> None:
+def test_compile_handler_spec_rejects_unannotated_and_any(bad_handler: Callable[..., Any]) -> None:
     with pytest.raises(DIRegistrationError):
         compile_handler_spec(bad_handler)
 
@@ -299,28 +314,26 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
     def h2() -> str:
         return "hello"
 
-    handlers = {1: h1, 2: h2}
+    handlers = compile_handler_table({1: h1, 2: h2})
     batch = [
-        MockRequest(handler_id=1, request_id=100),
-        MockRequest(handler_id=2, request_id=200),
+        _make_request(handler_id=1, request_id=100),
+        _make_request(handler_id=2, request_id=200),
     ]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, loop)
-        assert results is not None
-        assert len(results) == 2
-        assert results[0].status == 200
-        assert results[0].body == b'{"n":1}'
-        assert results[0].request_id == 100
-        assert results[1].body == b"hello"
-        assert results[1].request_id == 200
-    finally:
-        loop.close()
+    raw_items: list[tuple[int, int, bytes, bytes | None]] = []
+
+    def capture_raw(req_id: int, status: int, body: Any, headers: bytes | None = None) -> None:
+        raw_items.append((req_id, status, bytes(body), headers))
+
+    plan = partition_batch(batch, handlers, [])
+    dispatch_batch(plan, [], None, submit=lambda _r: None, submit_raw=capture_raw)
+    assert raw_items == [
+        (100, 200, b'{"n":1}', _JSON_CONTENT_TYPE_COMPACT),
+        (200, 200, b"hello", None),
+    ]
 
 
 def test_dispatch_batch_async_handlers_run_concurrently() -> None:
-    """Multiple async handlers in a batch run concurrently via gather, not sequentially."""
+    """Multiple async handlers in a batch run concurrently across the pool, not sequentially."""
     execution_order: list[str] = []
 
     async def slow_handler() -> str:
@@ -335,27 +348,25 @@ def test_dispatch_batch_async_handlers_run_concurrently() -> None:
         execution_order.append("fast_end")
         return "fast"
 
-    handlers = {1: slow_handler, 2: fast_handler}
+    handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=2)
     try:
         plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, pool)
-        assert results is not None
-        assert results[0].body == b"slow"
-        assert results[0].request_id == 10
-        assert results[1].body == b"fast"
-        assert results[1].request_id == 20
+        results = _dispatch_collect(plan, pool=pool)
+        by_id = {r.request_id: r for r in results}
+        assert by_id[10].body == b"slow"
+        assert by_id[20].body == b"fast"
         assert execution_order.index("fast_end") < execution_order.index("slow_end")
     finally:
         pool.stop()
 
 
-def test_dispatch_batch_mixed_batch_preserves_response_order() -> None:
-    """Responses are returned in exact original batch order regardless of handler type."""
+def test_dispatch_batch_mixed_batch_submits_all_groups() -> None:
+    """A mixed batch submits responses for sync, async, and unmatched requests."""
 
     def sync_h() -> str:
         return "sync_val"
@@ -364,26 +375,19 @@ def test_dispatch_batch_mixed_batch_preserves_response_order() -> None:
         await asyncio.sleep(0)
         return "async_val"
 
-    handlers = {1: sync_h, 2: async_h}
+    handlers = compile_handler_table({1: sync_h, 2: async_h})
     batch = [
-        MockRequest(handler_id=2, request_id=1),
-        MockRequest(handler_id=999, request_id=2, path="/404"),
-        MockRequest(handler_id=1, request_id=3),
+        _make_request(handler_id=2, request_id=1),
+        _make_request(handler_id=999, request_id=2, path="/404"),
+        _make_request(handler_id=1, request_id=3),
     ]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, loop)
-        assert results is not None
-        assert len(results) == 3
-        assert results[0].body == b"async_val"
-        assert results[0].request_id == 1
-        assert results[1].status == 404
-        assert results[1].request_id == 2
-        assert results[2].body == b"sync_val"
-        assert results[2].request_id == 3
-    finally:
-        loop.close()
+    plan = partition_batch(batch, handlers, [])
+    results = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in results}
+    assert len(by_id) == 3
+    assert by_id[1].body == b"async_val"
+    assert by_id[2].status == 404
+    assert by_id[3].body == b"sync_val"
 
 
 def test_dispatch_batch_sync_handler_exception_returns_500() -> None:
@@ -395,23 +399,18 @@ def test_dispatch_batch_sync_handler_exception_returns_500() -> None:
     def good() -> str:
         return "ok"
 
-    handlers = {1: bad, 2: good}
+    handlers = compile_handler_table({1: bad, 2: good})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, loop)
-        assert results is not None
-        assert results[0].status == 500
-        assert results[0].request_id == 10
-        assert results[1].status == 200
-        assert results[1].body == b"ok"
-        assert results[1].request_id == 20
-    finally:
-        loop.close()
+    plan = partition_batch(batch, handlers, [])
+    results = _dispatch_collect(plan)
+    assert results[0].status == 500
+    assert results[0].request_id == 10
+    assert results[1].status == 200
+    assert results[1].body == b"ok"
+    assert results[1].request_id == 20
 
 
 def test_dispatch_batch_async_handler_exception_returns_500() -> None:
@@ -424,102 +423,80 @@ def test_dispatch_batch_async_handler_exception_returns_500() -> None:
         await asyncio.sleep(0)
         return "survived"
 
-    handlers = {1: bad_async, 2: good_async}
+    handlers = compile_handler_table({1: bad_async, 2: good_async})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, loop)
-        assert results is not None
-        assert results[0].status == 500
-        assert results[0].request_id == 10
-        assert results[1].status == 200
-        assert results[1].body == b"survived"
-        assert results[1].request_id == 20
-    finally:
-        loop.close()
+    plan = partition_batch(batch, handlers, [])
+    results = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in results}
+    assert by_id[10].status == 500
+    assert by_id[20].status == 200
+    assert by_id[20].body == b"survived"
 
 
 def test_dispatch_batch_asgi_mount_receives_batch() -> None:
-    """Multiple requests to the same ASGI mount are dispatched as a single batch."""
-    batches_seen: list[int] = []
+    """Multiple requests to the same ASGI mount are dispatched as a single batch via spawn_batch."""
+    batches_seen: list[list[int]] = []
 
     class MockAsgiMount:
-        def __init__(self, status: int, body: bytes) -> None:
-            self.status = status
-            self.body = body
+        def spawn_batch(self, reqs: list[Any]) -> None:
+            batches_seen.append([r.request_id for r in reqs])
 
-    def mock_asgi_runner(reqs: list[Any]) -> list[MockAsgiMount]:
-        batches_seen.append(len(reqs))
-        return [MockAsgiMount(200, f"asgi-{r.request_id}".encode()) for r in reqs]
-
-    mounts = [("/app", mock_asgi_runner, "asgi")]
+    mounts: list[tuple[str, Any, str]] = [("/app", MockAsgiMount(), "asgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/app/a"),
-        MockRequest(handler_id=99, request_id=2, path="/app/b"),
+        Request.from_parts("GET", "/app/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/app/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
-    loop = asyncio.new_event_loop()
+    pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, mounts)
-        results = dispatch_batch(plan, {}, mounts, MockResponse, loop)
-        assert results is not None
-        assert batches_seen == [2]
-        assert results[0].body == b"asgi-1"
-        assert results[1].body == b"asgi-2"
+        dispatch_batch(plan, mounts, pool, submit=lambda _r: None)
+        assert batches_seen == [[1, 2]]
     finally:
-        loop.close()
+        pool.stop()
 
 
 def test_dispatch_batch_wsgi_mount_runs_concurrently() -> None:
-    """Multiple WSGI requests run via ThreadPoolExecutor."""
+    """Multiple WSGI requests run via ThreadPoolExecutor when an executor is supplied."""
+    caller_tid = threading.get_ident()
     threads_seen: set[int] = set()
 
-    def mock_wsgi_adapter(req: Any) -> MockResponse:
+    def mock_wsgi_adapter(req: Any) -> Response:
         threads_seen.add(threading.get_ident())
-        return MockResponse(status=200, body=b"wsgi-ok", request_id=req.request_id)
+        return Response(status=200, body=b"wsgi-ok", request_id=req.request_id)
 
-    mounts = [("/legacy", mock_wsgi_adapter, "wsgi")]
+    mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_adapter, "wsgi")]
     batch = [
-        MockRequest(handler_id=99, request_id=1, path="/legacy/a"),
-        MockRequest(handler_id=99, request_id=2, path="/legacy/b"),
+        Request.from_parts("GET", "/legacy/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/legacy/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
-    loop = asyncio.new_event_loop()
-    try:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         plan = partition_batch(batch, {}, mounts)
-        results = dispatch_batch(plan, {}, mounts, MockResponse, loop)
-        assert results is not None
-        assert results[0].body == b"wsgi-ok"
-        assert results[0].request_id == 1
-        assert results[1].body == b"wsgi-ok"
-        assert results[1].request_id == 2
-    finally:
-        loop.close()
+        results = _dispatch_collect(plan, mounts, executor=executor)
+    by_id = {r.request_id: r for r in results}
+    assert by_id[1].body == b"wsgi-ok"
+    assert by_id[2].body == b"wsgi-ok"
+    assert all(tid != caller_tid for tid in threads_seen)
 
 
 def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
     """A crashing WSGI mount returns 500 for that request."""
 
-    def crashing_wsgi(req: Any) -> MockResponse:
+    def crashing_wsgi(req: Any) -> Response:
         raise RuntimeError("wsgi crash")
 
-    mounts = [("/legacy", crashing_wsgi, "wsgi")]
-    batch = [MockRequest(handler_id=99, request_id=7, path="/legacy/crash")]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, {}, mounts)
-        results = dispatch_batch(plan, {}, mounts, MockResponse, loop)
-        assert results is not None
-        assert results[0].status == 500
-        assert results[0].request_id == 7
-    finally:
-        loop.close()
+    mounts: list[tuple[str, Any, str]] = [("/legacy", crashing_wsgi, "wsgi")]
+    batch = [Request.from_parts("GET", "/legacy/crash", request_id=7, handler_id=_MOUNT_HANDLER_MASK | 0)]
+    plan = partition_batch(batch, {}, mounts)
+    results = _dispatch_collect(plan, mounts)
+    assert results[0].status == 500
+    assert results[0].request_id == 7
 
 
 def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
-    """In async_mode, fast handlers submit before slow handlers complete."""
+    """Fast async handlers submit before slow handlers complete."""
     collector = _SubmitCollector()
 
     async def slow_handler() -> str:
@@ -530,24 +507,20 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
         await asyncio.sleep(0)
         return "fast"
 
-    handlers = {1: slow_handler, 2: fast_handler}
+    handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
-        result = dispatch_batch(
+        dispatch_batch(
             plan,
-            handlers,
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=collector.append,
         )
-        assert result is None
 
         submitted = collector.wait_for(2)
         assert len(submitted) == 2
@@ -560,27 +533,23 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
 
 
 def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
-    """In async_mode, sync handlers submit via submit callback immediately."""
-    submitted: list[MockResponse] = []
+    """Sync handlers submit via the submit callback immediately."""
+    submitted: list[Response] = []
 
     def sync_h() -> dict[str, bool]:
         return {"ok": True}
 
-    handlers = {1: sync_h}
-    batch = [MockRequest(handler_id=1, request_id=42)]
+    handlers = compile_handler_table({1: sync_h})
+    batch = [_make_request(handler_id=1, request_id=42)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
-        result = dispatch_batch(
+        dispatch_batch(
             plan,
-            handlers,
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=submitted.append,
         )
-        assert result is None
         assert len(submitted) == 1
         assert submitted[0].request_id == 42
         assert submitted[0].body == b'{"ok":true}'
@@ -589,19 +558,16 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
 
 
 def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
-    """In async_mode, unmatched requests submit 404 immediately."""
-    submitted: list[MockResponse] = []
-    batch = [MockRequest(handler_id=999, request_id=77, path="/missing")]
+    """Unmatched requests submit 404 immediately."""
+    submitted: list[Response] = []
+    batch = [_make_request(handler_id=999, request_id=77, path="/missing")]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, [])
         dispatch_batch(
             plan,
-            {},
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=submitted.append,
         )
         assert len(submitted) == 1
@@ -612,29 +578,26 @@ def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
 
 
 def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
-    """In async_mode, custom error_handler is called when a handler raises."""
+    """Custom error_handler in ExceptionDispatchContext is called when an async handler raises."""
     collector = _SubmitCollector()
 
     async def failing() -> str:
         raise ValueError("bad input")
 
-    def custom_err(request: Any, exc: Exception) -> MockResponse:
-        return MockResponse(status=422, body=str(exc).encode(), request_id=request.request_id)
+    def custom_err(request: Any, exc: Exception) -> Response:
+        return Response(status=422, body=str(exc).encode(), request_id=request.request_id)
 
-    handlers = {1: failing}
-    batch = [MockRequest(handler_id=1, request_id=55)]
+    handlers = compile_handler_table({1: failing})
+    batch = [_make_request(handler_id=1, request_id=55)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
         dispatch_batch(
             plan,
-            handlers,
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=collector.append,
-            error_handler=custom_err,
+            exception_context=ExceptionDispatchContext(error_handler=custom_err),
         )
         submitted = collector.wait_for(1)
         assert len(submitted) == 1
@@ -645,7 +608,7 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
         pool.stop()
 
 
-def test_handler_meta_identifies_sync_and_async() -> None:
+def test_compile_handler_spec_identifies_params_and_async() -> None:
     def sync_no_args() -> None:
         pass
 
@@ -658,10 +621,22 @@ def test_handler_meta_identifies_sync_and_async() -> None:
     async def async_with_args(request: Request, body: RequestBody[bytes]) -> None:
         pass
 
-    assert _handler_meta(sync_no_args) == (False, False)
-    assert _handler_meta(sync_with_args) == (True, False)
-    assert _handler_meta(async_no_args) == (False, True)
-    assert _handler_meta(async_with_args) == (True, True)
+    assert (compile_handler_spec(sync_no_args).has_params, compile_handler_spec(sync_no_args).is_async) == (
+        False,
+        False,
+    )
+    assert (compile_handler_spec(sync_with_args).has_params, compile_handler_spec(sync_with_args).is_async) == (
+        True,
+        False,
+    )
+    assert (compile_handler_spec(async_no_args).has_params, compile_handler_spec(async_no_args).is_async) == (
+        False,
+        True,
+    )
+    assert (compile_handler_spec(async_with_args).has_params, compile_handler_spec(async_with_args).is_async) == (
+        True,
+        True,
+    )
 
 
 def test_run_worker_exists_and_is_callable() -> None:
@@ -682,21 +657,16 @@ def test_run_worker_accepts_mounts_parameter() -> None:
 def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:
     """When a handler returns a Response instance directly, it is passed through with request_id set."""
 
-    def custom_resp() -> MockResponse:
-        return MockResponse(status=201, body=b"created")
+    def custom_resp() -> Response:
+        return Response(status=201, body=b"created")
 
-    handlers = {1: custom_resp}
-    batch = [MockRequest(handler_id=1, request_id=88)]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(plan, handlers, [], MockResponse, loop)
-        assert results is not None
-        assert results[0].status == 201
-        assert results[0].body == b"created"
-        assert results[0].request_id == 88
-    finally:
-        loop.close()
+    handlers = compile_handler_table({1: custom_resp})
+    batch = [_make_request(handler_id=1, request_id=88)]
+    plan = partition_batch(batch, handlers, [])
+    results = _dispatch_collect(plan)
+    assert results[0].status == 201
+    assert results[0].body == b"created"
+    assert results[0].request_id == 88
 
 
 class _CountingExecutor(ThreadPoolExecutor):
@@ -819,18 +789,15 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
     pool = EventLoopPool(size=1)
     try:
         batch = [
-            MockRequest(handler_id=fast_id, request_id=101, path="/v1/fast"),
-            MockRequest(handler_id=block_id, request_id=102, path="/blocking"),
-            MockRequest(handler_id=router_id, request_id=103, path="/v1/slow"),
+            _make_request(handler_id=fast_id, request_id=101, path="/v1/fast"),
+            _make_request(handler_id=block_id, request_id=102, path="/blocking"),
+            _make_request(handler_id=router_id, request_id=103, path="/v1/slow"),
         ]
         plan = partition_batch(batch, compiled, [])
         dispatch_batch(
             plan,
-            compiled,
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=collector.append,
             executor=exec_spy,
         )
@@ -869,11 +836,8 @@ def test_memoryview_and_bytearray_responses_serialize_zero_copy() -> None:
     plan = partition_batch([req1, req2], handlers, [])
     dispatch_batch(
         plan,
-        handlers,
         [],
-        MockResponse,
         None,
-        async_mode=True,
         submit_raw=capture_raw,
     )
     assert raw_calls == [
@@ -900,16 +864,13 @@ def test_async_dispatch_unpins_request_before_await() -> None:
     compiled = compile_handler_table({1: waiting_handler})
     pool = EventLoopPool(size=1)
     try:
-        req = MockRequest(handler_id=1, request_id=707)
+        req = _make_request(handler_id=1, request_id=707)
         weak_req = weakref.ref(req)
         plan = partition_batch([req], compiled, [])
         dispatch_batch(
             plan,
-            compiled,
             [],
-            MockResponse,
             pool,
-            async_mode=True,
             submit=collector.append,
         )
         del req
@@ -927,17 +888,19 @@ def test_async_dispatch_unpins_request_before_await() -> None:
 
 
 def test_partition_batch_o1_mount_handler_id_without_path_scan() -> None:
-    """Mount handler IDs (both negative and MOUNT_HANDLER_BASE-tagged) resolve in O(1) without reading path."""
+    """MOUNT_HANDLER_BASE-tagged IDs resolve in O(1) without reading path; unknown or out-of-range IDs are unmatched."""
     mounts = [
         ("/first", lambda reqs: reqs, "asgi"),
         ("/second", lambda reqs: reqs, "rsgi"),
     ]
-    req_first = _NoPathAccessRequest(handler_id=-1, request_id=1)
-    req_second = _NoPathAccessRequest(handler_id=0xFFFF_0000_0000_0000 | 1, request_id=2)
-    plan = partition_batch([req_first, req_second], {}, mounts)
+    req_first = _NoPathAccessRequest(handler_id=_MOUNT_HANDLER_MASK | 0, request_id=1)
+    req_second = _NoPathAccessRequest(handler_id=_MOUNT_HANDLER_MASK | 1, request_id=2)
+    req_oob = Request.from_parts("GET", "/second/oob", request_id=3, handler_id=_MOUNT_HANDLER_MASK | 9)
+    req_unknown = Request.from_parts("GET", "/first/items", request_id=4, handler_id=999)
+    plan = partition_batch(cast("Any", [req_first, req_second, req_oob, req_unknown]), {}, mounts)
     assert [r.request_id for _i, r in plan.mounts["/first"]] == [1]
     assert [r.request_id for _i, r in plan.mounts["/second"]] == [2]
-    assert not plan.unmatched
+    assert [(idx, r.request_id) for idx, r in plan.unmatched] == [(2, 3), (3, 4)]
 
 
 def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1008,8 +971,8 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
         def __len__(self) -> int:
             return 1
 
-        def __getitem__(self, _index: int) -> MockRequest:
-            return MockRequest(handler_id=0)
+        def __getitem__(self, _index: int) -> Request:
+            return _make_request(handler_id=0)
 
     app = _RootAsgiApp()
     asgi_runner = AsgiRunner(app)
@@ -1082,11 +1045,10 @@ def test_shared_root_handler_uses_each_apps_dependencies() -> None:
         Vertebra(route_handlers=[home], dependencies={"service": Provider.value("two", key="service")}),
         Vertebra(route_handlers=[home]),
     )
-    batch = [MockRequest(handler_id=handler_id("GET", "/"), path="/")]
+    batch = [_make_request(handler_id=handler_id("GET", "/"), path="/")]
     for app, expected in zip(apps, ("one", "two", "default"), strict=True):
         compiled = compile_handler_table(app._handlers)
-        replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
-        assert replies is not None
+        replies = _dispatch_collect(partition_batch(batch, compiled, []))
         assert replies[0].status == 200
         assert decode_json(replies[0].body) == {"service": expected}
 
@@ -1108,9 +1070,8 @@ def test_route_dependency_does_not_mutate_root_app_registry() -> None:
 
     app = Vertebra(route_handlers=[home, other])
     compiled = compile_handler_table(app._handlers)
-    batch = [MockRequest(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
-    replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    batch = [_make_request(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert [decode_json(reply.body) for reply in replies] == [{"prefix": "acme"}, {"prefix": None}]
     assert _TenantService not in app.dependency_registry.providers
 
@@ -1171,25 +1132,26 @@ def test_router_and_controller_bindings_preserve_guard_order_and_dispatch() -> N
     )
     compiled = compile_handler_table(app._handlers)
     template = "/outer/inner/items/{item_id:int}"
-    request = MockRequest(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
-    replies = dispatch_batch(partition_batch([request], compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    request = _make_request(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
+    replies = _dispatch_collect(partition_batch([request], compiled, []))
     assert decode_json(replies[0].body) == {"id": 42, "service": "outer"}
     assert guard_calls == ["app", "outer", "inner", "controller", "route", "handler"]
 
     guard_calls.clear()
-    request.headers["x-deny"] = "inner"
-    replies = dispatch_batch(partition_batch([request], compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    denied_request = _make_request(
+        handler_id=handler_id("GET", template),
+        path="/outer/inner/items/42",
+        headers={"x-deny": "inner"},
+    )
+    replies = _dispatch_collect(partition_batch([denied_request], compiled, []))
     assert replies[0].status == 403
     assert guard_calls == ["app", "outer", "inner"]
 
     batch = [
-        MockRequest(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
+        _make_request(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
         for prefix in ("first", "second")
     ]
-    replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert [(reply.status, decode_json(reply.body)) for reply in replies] == [
         (202, {"id": 7, "service": "first"}),
         (202, {"id": 7, "service": "second"}),
@@ -1215,7 +1177,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             cleanup_log.append(f"audit_close:{request.path}")
 
     def provide_principal(request: Request) -> Principal:
-        role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
+        role = request.headers.get("x-role") or "guest"
         return Principal(subject="u-1", roles=frozenset({role}))
 
     class OrderController(Controller):
@@ -1284,7 +1246,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
     assert compiled[promoted_hid].is_async is True
 
     batch = [
-        MockRequest(
+        _make_request(
             handler_id=create_hid,
             request_id=1,
             method="POST",
@@ -1293,7 +1255,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-tenant": "eu", "Cookie": "session_id=s-99; theme=dark"},
             body=encode_json_bytes(_OrderInput(sku="SKU-7", qty=3)),
         ),
-        MockRequest(
+        _make_request(
             handler_id=msgpack_hid,
             request_id=2,
             method="POST",
@@ -1301,20 +1263,20 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-trace": "tr-1"},
             body=encode_msgpack_bytes(_OrderInput(sku="MP-1", qty=5)),
         ),
-        MockRequest(
+        _make_request(
             handler_id=promoted_hid,
             request_id=3,
             method="GET",
             path="/orders/async-promoted/15",
         ),
-        MockRequest(
+        _make_request(
             handler_id=admin_hid,
             request_id=4,
             method="GET",
             path="/orders/admin",
             headers={"x-role": "guest"},
         ),
-        MockRequest(
+        _make_request(
             handler_id=admin_hid,
             request_id=5,
             method="GET",
@@ -1323,36 +1285,32 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
         ),
     ]
 
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, compiled, [])
-        assert len(plan.sync_native) == 4
-        assert len(plan.async_native) == 1
-        results = dispatch_batch(plan, compiled, [], MockResponse, loop)
-        assert results is not None
-        assert results[0].status == 201
-        assert decode_json(results[0].body, type=_OrderOutput) == _OrderOutput(
-            order_id=42,
-            sku="SKU-7",
-            qty=3,
-            tenant="ctrl:eu:s-99",
-            source="mobile:sync-tx",
-        )
-        assert results[1].status == 200
-        assert decode_json(results[1].body) == {"id": 77, "sku": "MP-1", "qty": 5, "trace": "tr-1"}
-        assert results[2].status == 200
-        assert decode_json(results[2].body) == {"id": 15, "audit": "async-audit"}
-        assert results[3].status == 403
-        assert results[4].status == 200
-        assert decode_json(results[4].body) == {"admin": True}
-        assert cleanup_log == [
-            "tx_open",
-            "tx_close",
-            "audit_open:/orders/async-promoted/15",
-            "audit_close:/orders/async-promoted/15",
-        ]
-    finally:
-        loop.close()
+    plan = partition_batch(batch, compiled, [])
+    assert len(plan.sync_native) == 4
+    assert len(plan.async_native) == 1
+    results = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in results}
+    assert by_id[1].status == 201
+    assert decode_json(by_id[1].body, type=_OrderOutput) == _OrderOutput(
+        order_id=42,
+        sku="SKU-7",
+        qty=3,
+        tenant="ctrl:eu:s-99",
+        source="mobile:sync-tx",
+    )
+    assert by_id[2].status == 200
+    assert decode_json(by_id[2].body) == {"id": 77, "sku": "MP-1", "qty": 5, "trace": "tr-1"}
+    assert by_id[3].status == 200
+    assert decode_json(by_id[3].body) == {"id": 15, "audit": "async-audit"}
+    assert by_id[4].status == 403
+    assert by_id[5].status == 200
+    assert decode_json(by_id[5].body) == {"admin": True}
+    assert cleanup_log == [
+        "tx_open",
+        "tx_close",
+        "audit_open:/orders/async-promoted/15",
+        "audit_close:/orders/async-promoted/15",
+    ]
 
 
 def test_dispatch_scalar_query_default_never_uses_implicit_di() -> None:
@@ -1369,11 +1327,10 @@ def test_dispatch_scalar_query_default_never_uses_implicit_di() -> None:
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/search")
     batch = [
-        MockRequest(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
-        MockRequest(handler_id=hid, request_id=2, path="/search"),
+        _make_request(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
+        _make_request(handler_id=hid, request_id=2, path="/search"),
     ]
-    replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {"service": "from-query"}
     assert replies[1].status == 400
@@ -1398,9 +1355,8 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/tenant")
-    req = MockRequest(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
-    replies = dispatch_batch(partition_batch([req], compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    req = _make_request(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
+    replies = _dispatch_collect(partition_batch([req], compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {"label": "prov:acme", "tenant": "acme"}
 
@@ -1426,7 +1382,7 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     def provide_principal_gen(request: Request) -> Iterator[Principal]:
         teardown_events.append("enter")
         try:
-            role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
+            role = request.headers.get("x-role") or "guest"
             yield Principal(subject="u-gen", roles=frozenset({role}))
         finally:
             teardown_events.append("exit")
@@ -1441,15 +1397,14 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/guarded")
-    denied_req = MockRequest(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
-    replies = dispatch_batch(partition_batch([denied_req], compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    denied_req = _make_request(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
+    replies = _dispatch_collect(partition_batch([denied_req], compiled, []))
     assert replies[0].status == 403
     assert teardown_events == ["enter", "exit"]
 
     unauth_app = Vertebra(route_handlers=[guarded])
     unauth_compiled = compile_handler_table(unauth_app._handlers)
-    unauth_req = MockRequest(handler_id=hid, request_id=2, path="/guarded")
+    unauth_req = _make_request(handler_id=hid, request_id=2, path="/guarded")
     with DIContext(
         unauth_app.dependency_registry,
         "request",
@@ -1457,15 +1412,9 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
         seeds={Request: unauth_req},
         allow_lazy_seeds=True,
     ) as req_ctx:
-        resolved = _dispatch._resolve_security_context_sync(req_ctx, unauth_req)
+        resolved = _guards._resolve_security_context_sync(req_ctx)
         assert resolved == SecurityContext(principal=None)
-    unauth_replies = dispatch_batch(
-        partition_batch([unauth_req], unauth_compiled, []),
-        unauth_compiled,
-        [],
-        MockResponse,
-    )
-    assert unauth_replies is not None
+    unauth_replies = _dispatch_collect(partition_batch([unauth_req], unauth_compiled, []))
     assert unauth_replies[0].status == 403
 
 
@@ -1494,7 +1443,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
     hid = handler_id("POST", "/items/{item_id:int}")
     body = encode_json_bytes(_OrderInput(sku="K1", qty=2))
     batch = [
-        MockRequest(
+        _make_request(
             handler_id=hid,
             request_id=1,
             method="POST",
@@ -1503,7 +1452,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
             headers={"x-trace": "t-1", "Cookie": "session=s-7"},
             body=body,
         ),
-        MockRequest(
+        _make_request(
             handler_id=hid,
             request_id=2,
             method="POST",
@@ -1513,8 +1462,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
             body=body,
         ),
     ]
-    replies = dispatch_batch(partition_batch(batch, compiled, []), compiled, [], MockResponse)
-    assert replies is not None
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {
         "id": 9,
@@ -1579,27 +1527,23 @@ def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion(
     assert compiled[async_hid].sync_to_thread is False
 
     batch = [
-        MockRequest(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
-        MockRequest(handler_id=sync_hid, request_id=2, path="/sync"),
-        MockRequest(handler_id=threaded_hid, request_id=3, path="/threaded"),
-        MockRequest(handler_id=async_hid, request_id=4, path="/async"),
+        _make_request(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
+        _make_request(handler_id=sync_hid, request_id=2, path="/sync"),
+        _make_request(handler_id=threaded_hid, request_id=3, path="/threaded"),
+        _make_request(handler_id=async_hid, request_id=4, path="/async"),
     ]
-    loop = asyncio.new_event_loop()
-    try:
-        plan = partition_batch(batch, compiled, [])
-        assert len(plan.sync_native) == 1
-        assert len(plan.sync_thread) == 1
-        assert len(plan.async_native) == 2
-        replies = dispatch_batch(plan, compiled, [], MockResponse, loop)
-        assert replies is not None
-        assert [decode_json(r.body) for r in replies] == [
-            {"val": "sync-val"},
-            {"val": "sync-val"},
-            {"val": "threaded-val"},
-            {"val": "async-val"},
-        ]
-    finally:
-        loop.close()
+    plan = partition_batch(batch, compiled, [])
+    assert len(plan.sync_native) == 1
+    assert len(plan.sync_thread) == 1
+    assert len(plan.async_native) == 2
+    replies = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in replies}
+    assert [decode_json(by_id[req_id].body) for req_id in (1, 2, 3, 4)] == [
+        {"val": "sync-val"},
+        {"val": "sync-val"},
+        {"val": "threaded-val"},
+        {"val": "async-val"},
+    ]
 
 
 def test_event_loop_pool_stop_drains_tasks_and_async_generators() -> None:
@@ -1661,7 +1605,7 @@ def test_asgi_mount_runner_times_out_and_cancels_task() -> None:
 
     try:
         runner = _AsgiMountRunner(never_responds, pool, batch_timeout=0.05)
-        responses = runner([MockRequest(handler_id=99, request_id=7, path="/slow")])
+        responses = runner([_make_request(handler_id=99, request_id=7, path="/slow")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 7)]
         assert cancelled.wait(timeout=2.0)
     finally:
@@ -1693,7 +1637,7 @@ def test_asgi_mount_runner_batch_timeout_cancels_scheduled_task_without_warnings
 
     try:
         runner = _AsgiMountRunner(slow_asgi, pool, batch_timeout=0.05)
-        responses = runner([MockRequest(handler_id=101, request_id=19, path="/hang")])
+        responses = runner([_make_request(handler_id=101, request_id=19, path="/hang")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 19)]
         assert len(scheduled_tasks) == 1
         task = scheduled_tasks[0]
@@ -1746,39 +1690,6 @@ def test_asgi_mount_batch_timeout_rejects_invalid_values(monkeypatch: pytest.Mon
     try:
         with pytest.raises(ImproperConfigurationError, match="VERTEBRA_ASGI_BATCH_TIMEOUT"):
             _instantiate_mount_runners([("/api", _ok_asgi, "asgi")], pool)
-    finally:
-        pool.stop()
-
-
-def test_dispatch_batch_buffered_async_native_times_out_with_504_and_cancels_task() -> None:
-    """Buffered dispatch_batch(async_mode=False) returns 504 and cancels timed-out async_native tasks."""
-    pool = EventLoopPool(size=2)
-    cancelled = threading.Event()
-
-    async def slow_handler() -> bytes:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
-        return b"never"
-
-    handlers = {1: slow_handler}
-    batch = [MockRequest(handler_id=1, request_id=19, path="/slow-native")]
-    try:
-        plan = partition_batch(batch, handlers, [])
-        results = dispatch_batch(
-            plan,
-            handlers,
-            [],
-            MockResponse,
-            pool,
-            async_mode=False,
-            batch_timeout=0.05,
-        )
-        assert results is not None
-        assert [(r.status, r.body, r.request_id) for r in results] == [(504, b"Gateway Timeout", 19)]
-        assert cancelled.wait(timeout=2.0)
     finally:
         pool.stop()
 
@@ -1885,7 +1796,7 @@ def test_worker_run_unsupported_lifespan_mount_stays_non_fatal(
     w.run()
 
 
-@pytest.mark.parametrize("workload", ["pure_async", "sync_to_thread", "wsgi_concurrent"])
+@pytest.mark.parametrize("workload", ["pure_async", "sync_to_thread"])
 def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
     monkeypatch: pytest.MonkeyPatch,
     workload: str,
@@ -1902,11 +1813,11 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             super().__init__(*args, **kwargs)
 
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-            seen_none_during_shutdown.append(_dispatch._WORKER_EXECUTOR is None)
+            seen_none_during_shutdown.append(_responses._WORKER_EXECUTOR is None)
             shutdown_waits.append(wait)
             super().shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    monkeypatch.setattr(_dispatch, "ThreadPoolExecutor", _TrackedExecutor)
+    monkeypatch.setattr(_responses, "ThreadPoolExecutor", _TrackedExecutor)
     pool = EventLoopPool(size=1)
     try:
         if workload == "pure_async":
@@ -1917,14 +1828,11 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
 
             compiled = compile_handler_table({1: async_route})
             for req_id in (1, 2, 3):
-                plan = partition_batch([MockRequest(handler_id=1, request_id=req_id)], compiled, [])
+                plan = partition_batch([_make_request(handler_id=1, request_id=req_id)], compiled, [])
                 dispatch_batch(
                     plan,
-                    compiled,
                     [],
-                    MockResponse,
                     pool,
-                    async_mode=True,
                     submit=collector.append,
                 )
 
@@ -1932,7 +1840,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             assert len(submitted) == 3
             assert created_kwargs == []
             assert shutdown_waits == []
-        elif workload == "sync_to_thread":
+        else:
             sync_collector = _SubmitCollector()
             app = Vertebra()
 
@@ -1944,15 +1852,12 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             handler_id = next(iter(compiled))
             for req_id in (10, 11, 12):
                 plan = partition_batch(
-                    [MockRequest(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
+                    [_make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
                 )
                 dispatch_batch(
                     plan,
-                    compiled,
                     [],
-                    MockResponse,
                     pool,
-                    async_mode=True,
                     submit=sync_collector.append,
                 )
 
@@ -1966,27 +1871,6 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             assert seen_none_during_shutdown == [True]
             shutdown_worker_executor(wait=True)
             assert shutdown_waits == [True]
-        else:
-
-            def mock_wsgi(req: Any) -> MockResponse:
-                return MockResponse(status=200, body=b"wsgi-ok", request_id=req.request_id)
-
-            mounts = [("/legacy", mock_wsgi, "wsgi")]
-            for offset in (0, 2):
-                batch = [
-                    MockRequest(handler_id=99, request_id=20 + offset, path="/legacy/a"),
-                    MockRequest(handler_id=99, request_id=21 + offset, path="/legacy/b"),
-                ]
-                plan = partition_batch(batch, {}, mounts)
-                results = dispatch_batch(plan, {}, mounts, MockResponse, pool.primary_loop)
-                assert results is not None
-                assert [r.body for r in results] == [b"wsgi-ok", b"wsgi-ok"]
-
-            assert len(created_kwargs) == 1
-            assert created_kwargs[0]["thread_name_prefix"] == "vertebra-worker"
-            shutdown_worker_executor(wait=True)
-            assert shutdown_waits == [True]
-            assert seen_none_during_shutdown == [True]
     finally:
         shutdown_worker_executor(wait=True)
         pool.stop()
@@ -2019,7 +1903,7 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
         return b"ok"
 
     monkeypatch.setattr(worker, "ThreadPoolExecutor", _WorkerTrackedExecutor)
-    monkeypatch.setattr(_dispatch, "ThreadPoolExecutor", _DispatchTrackedExecutor)
+    monkeypatch.setattr(_responses, "ThreadPoolExecutor", _DispatchTrackedExecutor)
     monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
     monkeypatch.setattr(worker, "get_batch", lambda _timeout: [object()])
 
@@ -2040,7 +1924,7 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
             w.run()
         assert worker_shutdowns == [True]
         assert dispatch_shutdowns == [True]
-        assert _dispatch._WORKER_EXECUTOR is None
+        assert _responses._WORKER_EXECUTOR is None
     finally:
         shutdown_worker_executor(wait=True)
 
@@ -2078,7 +1962,7 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
         w._process_batch(
-            [MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
+            [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
             compiled_handlers=compiled,
             mount_runners=[],
             mount_lookup={},
@@ -2138,7 +2022,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     sentinel_adapter: Any = object()
     try:
         w._process_batch(
-            _FakeRequestBatch([MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]),
+            _FakeRequestBatch([_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]),
             compiled_handlers={},
             mount_runners=[],
             mount_lookup={},
@@ -2194,7 +2078,7 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
         assert started.wait(timeout=2.0)
 
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz"),
             pool,
         )
         assert submitted.wait(timeout=2.0)
@@ -2234,7 +2118,7 @@ def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync(
     zpages.register_loop_pool("worker", pool)
     try:
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=56, path="/taskz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=56, path="/taskz"),
             pool,
         )
     finally:
@@ -2275,7 +2159,7 @@ def test_worker_custom_loop_pool_name_exports_loop_telemetry_and_lazy_active_req
     monkeypatch.setattr(
         worker,
         "get_batch",
-        lambda _timeout: [MockRequest(handler_id=1, request_id=10, path="/ping")],
+        lambda _timeout: [_make_request(handler_id=1, request_id=10, path="/ping")],
     )
     monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
@@ -2340,7 +2224,7 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz"),
             pool,
         )
     finally:
@@ -2498,3 +2382,127 @@ def test_request_state_preserved_when_request_collected_in_external_cycle() -> N
 
     assert ref() is None
     assert state == {"token": "keep-me"}
+
+
+def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_submit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all_sync_native special-return dispatch notifies before_send hooks via on_direct_submit."""
+
+    class _DirectSubmitHook:
+        def __init__(self) -> None:
+            self.before_send_calls: list[int] = []
+            self.direct_events: list[tuple[int, str, int]] = []
+
+        def __call__(self, response: Any, request: Request) -> Any:
+            self.before_send_calls.append(request.request_id)
+            return response
+
+        def on_direct_submit(self, request: Request, status_code: int) -> None:
+            self.direct_events.append((request.request_id, request.path, status_code))
+
+    hook = _DirectSubmitHook()
+
+    @get("/tuple")
+    def tuple_route() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("x-mode", "tuple")], b"created")
+
+    @get("/stream")
+    def stream_route() -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
+        return (202, [("content-type", "text/plain")], iter([b"alpha", b"beta"]))
+
+    app = Vertebra(route_handlers=[tuple_route, stream_route], before_send=[hook])
+    w = Worker(app._handlers, app_obj=app)
+    compiled = compile_handler_table(app._handlers, exception_context=w._exception_context)
+
+    submitted_responses: list[Response] = []
+    submitted_frames: list[tuple[int, int, int, Any, bytes]] = []
+    monkeypatch.setattr(worker, "submit_response", submitted_responses.append)
+    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        _responses,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, chunk: submitted_frames.append((req_id, status, flags, headers, chunk)),
+    )
+
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        w._process_batch(
+            [
+                _make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
+                _make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
+            ],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=True,
+            loop_pool=pool,
+            contexts_premerged=True,
+        )
+    finally:
+        pool.stop()
+
+    assert hook.before_send_calls == []
+    assert hook.direct_events == [(501, "/tuple", 201), (502, "/stream", 202)]
+    assert len(submitted_responses) == 1
+    assert submitted_responses[0].request_id == 501
+    assert submitted_responses[0].status == 201
+    assert submitted_responses[0].body == b"created"
+    assert [
+        chunk for req_id, status, _flags, _headers, chunk in submitted_frames if req_id == 502 and status == 202
+    ] == [
+        b"",
+        b"alpha",
+        b"beta",
+        b"",
+    ]
+
+
+def test_dispatch_batch_raises_without_scheduler_for_async_handlers() -> None:
+    """dispatch_batch fails fast with RuntimeError instead of dropping async coroutines when scheduler is None."""
+    invoked: list[int] = []
+
+    async def hello(request: Request) -> bytes:
+        invoked.append(request.request_id)
+        return b"ok"
+
+    compiled = compile_handler_table({1: hello})
+    plan = partition_batch([_make_request(handler_id=1, request_id=701, path="/hello")], compiled, [])
+    submitted: list[Response] = []
+
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(plan, [], None, submit=submitted.append)
+
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(plan, [], None, exception_context=ExceptionDispatchContext(debug=True))
+
+    assert invoked == []
+    assert submitted == []
+
+
+def test_worker_setup_runtime_stops_loop_pool_on_setup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker._setup_runtime stops newly created EventLoopPool shards if post-creation setup raises."""
+    stopped_pools: list[EventLoopPool] = []
+    orig_stop = EventLoopPool.stop
+
+    def tracked_stop(self: EventLoopPool) -> None:
+        stopped_pools.append(self)
+        orig_stop(self)
+
+    def fail_telemetry(*_args: Any, **_kwargs: Any) -> None:
+        msg = "telemetry attach failed"
+        raise RuntimeError(msg)
+
+    async def async_handler() -> bytes:
+        return b"ok"
+
+    monkeypatch.setattr(EventLoopPool, "stop", tracked_stop)
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(Worker, "_attach_loop_telemetry", fail_telemetry)
+
+    w = Worker({1: async_handler})
+    with pytest.raises(RuntimeError, match="telemetry attach failed"):
+        w._setup_runtime()
+
+    assert len(stopped_pools) == 1
+    assert all(loop.is_closed() for loop in stopped_pools[0].loops)

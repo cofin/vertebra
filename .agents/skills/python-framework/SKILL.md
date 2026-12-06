@@ -42,7 +42,7 @@ Implementation guide for the `vertebra` Python package (`src/py/vertebra/`, dist
    - Never call `json.dumps`, `json.loads`, `msgspec.json.encode`, or `msgspec.json.decode` directly outside `vertebra/utils/serializers/`.
 
 3. **Pre-Compiled Hot-Path Dispatch (`PY-09`, `PY-10`)**:
-   - Compile route parameter converters, DI dependency graphs (`DependencyGraph`), guards, and `msgspec` decoders once in `vertebra.server._dispatch.compile_handler_spec` at startup time rather than inspecting `inspect.signature` per request.
+   - Compile route parameter converters, DI dependency graphs (`DependencyGraph`), guards, and `msgspec` decoders once in `vertebra.server._handler_spec.compile_handler_spec` at startup time rather than inspecting `inspect.signature` per request.
 
 ## Verification
 

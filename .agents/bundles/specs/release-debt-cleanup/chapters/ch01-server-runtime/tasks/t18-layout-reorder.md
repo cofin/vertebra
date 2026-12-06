@@ -6,7 +6,7 @@ title: "Order public before private in 26 files"
 description: "Reorder the chapter's modules as docstring, imports, TYPE_CHECKING, __all__, public, private, and move single-class helpers onto their class, with no logic changes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -58,13 +58,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: d0435909
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "public-before-private awk check 0 failures across all chapter dirs, ruff/mypy 113 files exit 0, pytest 1603 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: d0435909
 sources:
   - id: layout-pattern
     resource: .agents/bundles/knowledge/patterns/python/module-and-class-layout.md

@@ -180,7 +180,7 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
     """Resolve both principals at registered native routes and reject an unrelated tenant."""
     from vertebra._vertebra import Request
     from vertebra.agent.core.identity import IdentityRequest
-    from vertebra.server._dispatch import compile_handler_spec
+    from vertebra.server._handler_spec import compile_handler_spec
     from vertebra.server._routing import RouterTable
 
     class TestIdentitySource:
@@ -293,7 +293,7 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
 async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
     from vertebra._vertebra import Request
-    from vertebra.server._dispatch import compile_handler_spec
+    from vertebra.server._handler_spec import compile_handler_spec
 
     guard_paths: list[str] = []
 

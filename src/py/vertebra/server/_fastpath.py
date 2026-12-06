@@ -38,22 +38,6 @@ _PAYLOAD_TOO_LARGE_HEADERS: list[tuple[bytes, bytes]] = [
 ]
 
 
-class _BodyBytesFn(Protocol):
-    """Callable protocol for zero-copy prebuffered body byte extractors."""
-
-    def __call__(self) -> bytes:
-        """Return prebuffered request body bytes."""
-        ...
-
-
-class _BufferFn(Protocol):
-    """Callable protocol for deferred buffer producers cached in scope."""
-
-    def __call__(self) -> Buffer:
-        """Return a readable byte buffer."""
-        ...
-
-
 class PayloadTooLargeError(VertebraError):
     """Raised when an incoming request payload exceeds the configured byte limit."""
 
@@ -66,8 +50,8 @@ class PayloadTooLargeError(VertebraError):
 
 def resolve_relative_path(scope: Any, mount_prefix: str = "") -> str:
     """Resolve the route-matching path from an ASGI scope by stripping mount_prefix or root_path."""
-    raw_path = str(scope.get("path", "/") if hasattr(scope, "get") else scope["path"])
-    prefix = mount_prefix or str((scope.get("root_path", "") if hasattr(scope, "get") else "") or "")
+    raw_path = str(scope.get("path", "/"))
+    prefix = mount_prefix or str(scope.get("root_path", "") or "")
     if prefix:
         norm = prefix.rstrip("/")
         if norm:
@@ -92,45 +76,15 @@ async def extract_scope_body_fast(
     if method in BODYLESS_HTTP_METHODS:
         return b""
 
-    scope_checked = False
-    if hasattr(scope, "__contains__") and "_vertebra_body_bytes" in scope:
-        scope_checked = True
-        cached = scope["_vertebra_body_bytes"]
-        if callable(cached):
-            resolved_cached = bytes(cast("_BufferFn", cached)())
-            _cache_scope_body(scope, resolved_cached)
-            return _enforce_body_limit(resolved_cached, max_body_size)
-        if isinstance(cached, bytes):
-            return _enforce_body_limit(cached, max_body_size)
-        if isinstance(cached, bytearray | memoryview):
-            resolved_buf = bytes(cached)
-            _cache_scope_body(scope, resolved_buf)
-            return _enforce_body_limit(resolved_buf, max_body_size)
-
-    if not scope_checked:
-        body_bytes_fn = getattr(scope, "body_bytes", None)
-        if callable(body_bytes_fn):
-            snap_bytes: bytes = cast("_BodyBytesFn", body_bytes_fn)()
-            if snap_bytes:
-                _cache_scope_body(scope, snap_bytes)
-                return _enforce_body_limit(snap_bytes, max_body_size)
-
-    recv_owner = getattr(receive, "__self__", None)
-    owner_body_fn = getattr(recv_owner, "body_bytes", None)
-    if callable(owner_body_fn):
-        owner_bytes: bytes = cast("_BodyBytesFn", owner_body_fn)()
-        _cache_scope_body(scope, owner_bytes)
-        return _enforce_body_limit(owner_bytes, max_body_size)
-    if not callable(receive):
-        return b""
+    prebuffered = _resolve_prebuffered_body(scope, receive, max_body_size=max_body_size)
+    if prebuffered is not None:
+        return prebuffered
 
     receive_fn = cast("Callable[[], Awaitable[Any]]", receive)
     chunks: list[bytes] = []
     total_bytes = 0
     while True:
         message = await receive_fn()
-        if not isinstance(message, dict):
-            break
         if message.get("type") == "http.disconnect":
             break
         chunk = message.get("body", b"")
@@ -182,37 +136,6 @@ async def send_asgi_direct(
     )
 
 
-def _resolve_wrapper_max_body_size(bypass: Any, fallback_app: Any) -> int | None:
-    """Resolve an outer body ceiling from app or route configuration without clamping larger limits."""
-    app_limit: int | None = None
-    has_app_limit = False
-    for candidate in (getattr(bypass, "_app", None), fallback_app):
-        if candidate is None:
-            continue
-        if hasattr(candidate, "request_max_body_size"):
-            raw = getattr(candidate, "request_max_body_size", None)
-            has_app_limit = True
-            if raw is None:
-                return None
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                app_limit = raw
-                break
-    compiled_routes = getattr(bypass, "_compiled_routes", None)
-    if isinstance(compiled_routes, dict) and compiled_routes:
-        route_limits: list[int] = []
-        for route in compiled_routes.values():
-            r_limit = getattr(route, "max_body_size", None)
-            if r_limit is None:
-                return None
-            if isinstance(r_limit, int) and not isinstance(r_limit, bool):
-                route_limits.append(r_limit)
-        if route_limits:
-            if app_limit is not None:
-                route_limits.append(app_limit)
-            return max(route_limits)
-    return app_limit if has_app_limit else None
-
-
 def wrap_asgi_fastpath(
     bypass: Any,
     fallback_app: Callable[..., Any],
@@ -226,16 +149,14 @@ def wrap_asgi_fastpath(
     )
 
     async def _fastpath_asgi_app(scope: Any, receive: Any, send: Any) -> None:
-        has_get = hasattr(scope, "get")
-        scope_type = scope.get("type", "http") if has_get else scope["type"]
-        if scope_type != "http":
+        if scope.get("type", "http") != "http":
             await fallback_app(scope, receive, send)
             return
 
         send_owner = getattr(send, "__self__", None)
         has_native_send_state = hasattr(send, "started") or (send_owner is not None and hasattr(send_owner, "started"))
-        raw_method = scope.get("method", "GET") if has_get else scope["method"]
-        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
+        raw_method: str = scope["method"]
+        method = raw_method if raw_method.isupper() else raw_method.upper()
         try:
             has_prebuffered_body = _probe_and_cache_prebuffered_body(
                 scope,
@@ -272,7 +193,7 @@ def wrap_asgi_fastpath(
         async def _buffering_receive() -> Any:
             nonlocal buffered_bytes
             msg = await receive()
-            if isinstance(msg, dict) and msg.get("type") == "http.request":
+            if msg.get("type") == "http.request":
                 chunk = msg.get("body", b"")
                 if chunk:
                     buffered_bytes += len(chunk)
@@ -409,6 +330,53 @@ def attach_framework_fastpath(
     return app
 
 
+class _BodyBytesFn(Protocol):
+    """Callable protocol for zero-copy prebuffered body byte extractors."""
+
+    def __call__(self) -> bytes:
+        """Return prebuffered request body bytes."""
+        ...
+
+
+class _BufferFn(Protocol):
+    """Callable protocol for deferred buffer producers cached in scope."""
+
+    def __call__(self) -> Buffer:
+        """Return a readable byte buffer."""
+        ...
+
+
+def _resolve_wrapper_max_body_size(bypass: Any, fallback_app: Any) -> int | None:
+    """Resolve an outer body ceiling from app or route configuration without clamping larger limits."""
+    app_limit: int | None = None
+    has_app_limit = False
+    for candidate in (getattr(bypass, "_app", None), fallback_app):
+        if candidate is None:
+            continue
+        if hasattr(candidate, "request_max_body_size"):
+            raw = getattr(candidate, "request_max_body_size", None)
+            has_app_limit = True
+            if raw is None:
+                return None
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                app_limit = raw
+                break
+    compiled_routes = getattr(bypass, "_compiled_routes", None)
+    if isinstance(compiled_routes, dict) and compiled_routes:
+        route_limits: list[int] = []
+        for route in compiled_routes.values():
+            r_limit = getattr(route, "max_body_size", None)
+            if r_limit is None:
+                return None
+            if isinstance(r_limit, int) and not isinstance(r_limit, bool):
+                route_limits.append(r_limit)
+        if route_limits:
+            if app_limit is not None:
+                route_limits.append(app_limit)
+            return max(route_limits)
+    return app_limit if has_app_limit else None
+
+
 def _enforce_body_limit(payload: bytes, max_body_size: int | None) -> bytes:
     """Raise ``PayloadTooLargeError`` when ``payload`` exceeds ``max_body_size``."""
     if max_body_size is not None and len(payload) > max_body_size:
@@ -417,10 +385,51 @@ def _enforce_body_limit(payload: bytes, max_body_size: int | None) -> bytes:
 
 
 def _cache_scope_body(scope: Any, payload: bytes | None) -> None:
-    """Store resolved body bytes in ``scope['_vertebra_body_bytes']`` when ``scope`` is mutable."""
-    if hasattr(scope, "__setitem__"):
-        with suppress(TypeError, AttributeError):
-            scope["_vertebra_body_bytes"] = payload
+    """Store resolved body bytes in ``scope['_vertebra_body_bytes']``."""
+    scope["_vertebra_body_bytes"] = payload
+
+
+def _resolve_prebuffered_body(
+    scope: Any,
+    receive: Any,
+    *,
+    max_body_size: int | None,
+    cache_miss: bool = False,
+) -> bytes | None:
+    """Resolve and cache a prebuffered body from scope or receive owner."""
+    if "_vertebra_body_bytes" in scope:
+        cached = scope["_vertebra_body_bytes"]
+        if isinstance(cached, bytes):
+            return _enforce_body_limit(cached, max_body_size)
+        if callable(cached):
+            resolved = bytes(cast("_BufferFn", cached)())
+            _cache_scope_body(scope, resolved)
+            return _enforce_body_limit(resolved, max_body_size)
+        if isinstance(cached, bytearray | memoryview):
+            resolved = bytes(cached)
+            _cache_scope_body(scope, resolved)
+            return _enforce_body_limit(resolved, max_body_size)
+        if cache_miss:
+            return None
+        scope_empty = False
+    else:
+        body_bytes_fn = getattr(scope, "body_bytes", None)
+        scope_empty = callable(body_bytes_fn)
+        if scope_empty:
+            snap_bytes: bytes = cast("_BodyBytesFn", body_bytes_fn)()
+            if snap_bytes:
+                _cache_scope_body(scope, snap_bytes)
+                return _enforce_body_limit(snap_bytes, max_body_size)
+
+    owner_body_fn = getattr(getattr(receive, "__self__", None), "body_bytes", None)
+    if callable(owner_body_fn):
+        owner_bytes: bytes = cast("_BodyBytesFn", owner_body_fn)()
+        _cache_scope_body(scope, owner_bytes)
+        return _enforce_body_limit(owner_bytes, max_body_size)
+
+    if cache_miss and scope_empty:
+        _cache_scope_body(scope, None)
+    return None
 
 
 def _probe_and_cache_prebuffered_body(
@@ -431,46 +440,8 @@ def _probe_and_cache_prebuffered_body(
     max_body_size: int | None,
 ) -> bool:
     """Inspect and cache any prebuffered body on ``scope`` or ``receive`` at most once."""
-    body_bytes_fn = getattr(scope, "body_bytes", None)
-    owner_body_fn = getattr(getattr(receive, "__self__", None), "body_bytes", None)
-    if hasattr(scope, "__contains__") and "_vertebra_body_bytes" in scope:
-        cached = scope["_vertebra_body_bytes"]
-        if callable(cached):
-            resolved = bytes(cast("_BufferFn", cached)())
-            _cache_scope_body(scope, resolved)
-            _enforce_body_limit(resolved, max_body_size)
-            return True
-        if isinstance(cached, bytes):
-            _enforce_body_limit(cached, max_body_size)
-            return True
-        if isinstance(cached, bytearray | memoryview):
-            resolved = bytes(cached)
-            _cache_scope_body(scope, resolved)
-            _enforce_body_limit(resolved, max_body_size)
-            return True
-        return False
-
-    if method in BODYLESS_HTTP_METHODS:
-        return callable(body_bytes_fn) or callable(owner_body_fn)
-
-    if callable(body_bytes_fn):
-        snap_bytes: bytes = cast("_BodyBytesFn", body_bytes_fn)()
-        if snap_bytes:
-            _cache_scope_body(scope, snap_bytes)
-            _enforce_body_limit(snap_bytes, max_body_size)
-            return True
-        if callable(owner_body_fn):
-            owner_bytes: bytes = cast("_BodyBytesFn", owner_body_fn)()
-            _cache_scope_body(scope, owner_bytes)
-            _enforce_body_limit(owner_bytes, max_body_size)
-            return True
-        _cache_scope_body(scope, None)
-        return False
-
-    if callable(owner_body_fn):
-        owner_bytes = cast("_BodyBytesFn", owner_body_fn)()
-        _cache_scope_body(scope, owner_bytes)
-        _enforce_body_limit(owner_bytes, max_body_size)
-        return True
-
-    return False
+    if method in BODYLESS_HTTP_METHODS and "_vertebra_body_bytes" not in scope:
+        return callable(getattr(scope, "body_bytes", None)) or callable(
+            getattr(getattr(receive, "__self__", None), "body_bytes", None)
+        )
+    return _resolve_prebuffered_body(scope, receive, max_body_size=max_body_size, cache_miss=True) is not None

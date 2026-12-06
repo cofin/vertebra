@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from dataclasses import is_dataclass as dataclasses_is_dataclass
@@ -26,14 +26,12 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncReadable",
-    "DictProtocol",
     "SupportsClose",
     "SyncReadable",
     "dataclass_to_dict",
     "extract_dataclass_fields",
     "extract_dataclass_items",
     "get_msgspec_rename_config",
-    "has_dict_attribute",
     "is_async_generator_callable",
     "is_async_readable",
     "is_attrs_instance",
@@ -42,10 +40,7 @@ __all__ = (
     "is_dataclass",
     "is_dataclass_instance",
     "is_dict",
-    "is_dict_row",
     "is_generator_callable",
-    "is_iterable_parameters",
-    "is_mapping_like",
     "is_msgspec_struct",
     "is_msgspec_struct_type",
     "is_pydantic_model",
@@ -57,13 +52,6 @@ __all__ = (
     "is_typed_dict",
     "supports_close",
 )
-
-
-@runtime_checkable
-class DictProtocol(Protocol):
-    """Protocol for objects with a ``__dict__`` attribute."""
-
-    __dict__: dict[str, Any]
 
 
 @runtime_checkable
@@ -201,23 +189,6 @@ def is_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
-def is_dict_row(obj: Any) -> TypeGuard[dict[str, Any]]:
-    """Check if a database row value is a ``dict``."""
-    return isinstance(obj, dict)
-
-
-def is_mapping_like(obj: Any) -> TypeGuard[Mapping[str, Any]]:
-    """Check if ``obj`` implements ``collections.abc.Mapping``."""
-    return isinstance(obj, Mapping)
-
-
-def is_iterable_parameters(obj: Any) -> TypeGuard[Iterable[Any]]:
-    """Check if ``obj`` is an iterable parameter sequence (excluding strings, bytes, and mappings)."""
-    if isinstance(obj, (str, bytes, bytearray, memoryview, Mapping)):
-        return False
-    return isinstance(obj, Iterable)
-
-
 def is_readable(obj: Any) -> TypeGuard[SyncReadable]:
     """Check if ``obj`` has a synchronous callable ``read`` method."""
     read_attr = getattr(obj, "read", None)
@@ -255,11 +226,6 @@ def is_schema_or_dict_sequence(obj: Any) -> TypeGuard[Sequence[Any]]:
     if not obj:
         return False
     return is_schema_or_dict(obj[0])
-
-
-def has_dict_attribute(obj: Any) -> TypeGuard[DictProtocol]:
-    """Check if an object has a ``__dict__`` attribute."""
-    return isinstance(obj, DictProtocol)
 
 
 def get_msgspec_rename_config(schema_type: Any) -> str | None:

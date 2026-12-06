@@ -104,56 +104,6 @@ class WASMModuleConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return raw
 
 
-def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = False) -> bool:
-    """Return True if ``target`` (or a zero-arg instance when requested) exposes ``attr``."""
-    if target is None:
-        return False
-    if hasattr(target, attr):
-        return True
-    if instantiate_if_missing and callable(target):
-        try:
-            return hasattr(target(), attr)
-        except Exception:
-            return False
-    return False
-
-
-def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
-    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields."""
-    wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
-    linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
-    store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
-    config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
-    engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
-
-    has_wasi_link = _has_runtime_attr(linker_cls, "define_wasi") and _has_runtime_attr(store_cls, "set_wasi")
-
-    if policy.allow_network and (
-        exports_mode or not _has_runtime_attr(wasi_cls, "inherit_network") or not has_wasi_link
-    ):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
-        raise ImproperConfigurationError(msg)
-
-    if policy.allowed_preopen_dirs and (
-        exports_mode or not _has_runtime_attr(wasi_cls, "preopen_dir") or not has_wasi_link
-    ):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
-        raise ImproperConfigurationError(msg)
-
-    if policy.env_vars and (exports_mode or not _has_runtime_attr(wasi_cls, "set_env") or not has_wasi_link):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
-        raise ImproperConfigurationError(msg)
-
-    if policy.epoch_timeout_ms != 500 and (
-        exports_mode
-        or not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
-        or not _has_runtime_attr(engine_cls, "increment_epoch")
-        or not _has_runtime_attr(store_cls, "set_epoch_deadline")
-    ):
-        msg = "Active WASM runtime cannot enforce custom WASMSandboxPolicy.epoch_timeout_ms"
-        raise ImproperConfigurationError(msg)
-
-
 class WASMPluginHost:
     """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules."""
 
@@ -377,3 +327,53 @@ class WASMPluginHost:
             fuel_cost=fuel_cost,
         )
         return res
+
+
+def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = False) -> bool:
+    """Return True if ``target`` (or a zero-arg instance when requested) exposes ``attr``."""
+    if target is None:
+        return False
+    if hasattr(target, attr):
+        return True
+    if instantiate_if_missing and callable(target):
+        try:
+            return hasattr(target(), attr)
+        except Exception:
+            return False
+    return False
+
+
+def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
+    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields."""
+    wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
+    linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
+    store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
+    config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
+    engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
+
+    has_wasi_link = _has_runtime_attr(linker_cls, "define_wasi") and _has_runtime_attr(store_cls, "set_wasi")
+
+    if policy.allow_network and (
+        exports_mode or not _has_runtime_attr(wasi_cls, "inherit_network") or not has_wasi_link
+    ):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
+        raise ImproperConfigurationError(msg)
+
+    if policy.allowed_preopen_dirs and (
+        exports_mode or not _has_runtime_attr(wasi_cls, "preopen_dir") or not has_wasi_link
+    ):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
+        raise ImproperConfigurationError(msg)
+
+    if policy.env_vars and (exports_mode or not _has_runtime_attr(wasi_cls, "set_env") or not has_wasi_link):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
+        raise ImproperConfigurationError(msg)
+
+    if policy.epoch_timeout_ms != 500 and (
+        exports_mode
+        or not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
+        or not _has_runtime_attr(engine_cls, "increment_epoch")
+        or not _has_runtime_attr(store_cls, "set_epoch_deadline")
+    ):
+        msg = "Active WASM runtime cannot enforce custom WASMSandboxPolicy.epoch_timeout_ms"
+        raise ImproperConfigurationError(msg)

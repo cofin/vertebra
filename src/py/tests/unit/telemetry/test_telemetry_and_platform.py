@@ -36,16 +36,18 @@ from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.server._dispatch import (
-    _await_async_item,
-    _invoke_sync_handler,
-    _materialize_response,
-    _run_before_send_sync,
-    compile_handler_spec,
+    BatchDispatchPlan,
     dispatch_batch,
     partition_batch,
 )
 from vertebra.server._exception_policy import apply_before_send_sync
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool, LoopBackend
+from vertebra.server._responses import (
+    _await_async_item,
+    _materialize_response,
+    _run_before_send_sync,
+)
 from vertebra.server.platform import (
     CgroupQuota,
     HealthProbeServer,
@@ -1767,10 +1769,9 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
     orders_raw = orders_spec.invoker(orders_req)
     assert orders_spec.exception_context is not None
     orders_resp = _run_before_send_sync(
-        _materialize_response(orders_raw, 1, NativeResponse, orders_spec.status_code),
+        _materialize_response(orders_raw, 1, orders_spec.status_code),
         orders_req,
         orders_spec.exception_context,
-        NativeResponse,
     )
     header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in orders_resp.headers}
     assert orders_resp.status == 200
@@ -1894,23 +1895,26 @@ def _unrouted_request(
 def _materialize(app: Vertebra, request: NativeRequest) -> NativeResponse:
     """Run guards and the handler ``request`` matched and return its response before any before_send hook."""
     spec = compile_handler_spec(app._handlers[request.handler_id])
-    response: NativeResponse = _materialize_response(
-        spec.invoker(request), request.request_id, NativeResponse, spec.status_code
-    )
+    response: NativeResponse = _materialize_response(spec.invoker(request), request.request_id, spec.status_code)
     return response
 
 
 def _run_hooks(app: Vertebra, request: NativeRequest, response: NativeResponse) -> NativeResponse:
     """Run the application before_send hooks for ``request`` and return the response to send."""
-    sent: NativeResponse = apply_before_send_sync(response, request, app.before_send, vr_cls=NativeResponse)
+    sent: NativeResponse = apply_before_send_sync(response, request, app.before_send)
     return sent
 
 
 def _serve(app: Vertebra, request: NativeRequest) -> NativeResponse:
     """Dispatch ``request`` through guards, its handler, the exception policy, and the before_send hooks."""
     spec = compile_handler_spec(app._handlers[request.handler_id])
-    sent: NativeResponse = _invoke_sync_handler(spec, request, vr_cls=NativeResponse)
-    return sent
+    captured: list[NativeResponse] = []
+    dispatch_batch(
+        BatchDispatchPlan(sync_native=[(0, request, spec)]),
+        [],
+        submit=captured.append,
+    )
+    return captured[0]
 
 
 def _leave_span_open_at(
@@ -1969,9 +1973,9 @@ def test_route_without_trace_dependency_gets_child_span_traceparent_and_rpcz_cou
     app = Vertebra(plugins=[zpages_plugin, telemetry_plugin])
 
     @app.get("/plain")
-    def plain() -> tuple[int, dict[str, str], bytes]:
+    def plain() -> NativeResponse:
         clock.advance(250_000_000)
-        return handler_status, {"content-type": "text/plain"}, b"body"
+        return NativeResponse(status=handler_status, body=b"body", headers=[("content-type", "text/plain")])
 
     started_ns = clock.now_ns
     response = _serve(app, _route_request("GET", "/plain", headers=[("traceparent", _INBOUND_TRACEPARENT)]))
@@ -2858,7 +2862,6 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     req_sync = _route_request("GET", "/stream-sync", request_id=401)
     dispatch_batch(
         partition_batch([req_sync], compiled, []),
-        compiled,
         [],
         submit=submitted.append,
     )
@@ -2874,8 +2877,6 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
         coro,
         req_async.request_id,
         req_async,
-        None,
-        NativeResponse,
         submitted.append,
         None,
         spec_async.status_code,

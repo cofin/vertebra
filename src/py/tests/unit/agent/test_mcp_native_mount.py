@@ -25,7 +25,7 @@ from vertebra.agent.mcp.webmcp import WebMCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra, get
 from vertebra.framework.security import requires_scope
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._routing import RouterTable
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

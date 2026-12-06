@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import logging
 import math
 import os
 import signal
 import threading
-from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import (
     Request as _NativeRequest,
@@ -40,7 +41,6 @@ from vertebra._vertebra import (
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
-from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
 from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRegistry,
@@ -48,47 +48,52 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketTarget,
 )
 from vertebra.server._dispatch import (
-    _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS,
-    _JSON_CONTENT_TYPE_COMPACT,
-    _RAW_BUFFER_TYPES,
     _REALTIME_HANDLER_ID,
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
-    HandlerSpec,
-    _AsyncErrorStub,
-    _await_async_item,
-    _guard_native_coro,
-    _has_custom_not_found,
-    _is_potential_special_return,
-    _resolve_asgi_batch_timeout,
-    _resolve_exception_context,
-    _runs_before_send,
-    _schedule_coros,
-    _submit_coerced,
-    _submit_exception,
-    _submit_with_before_send,
-    compile_handler_table,
     dispatch_batch,
     partition_batch,
     shutdown_worker_executor,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._gil_audit import GilAuditReport
+from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
 from vertebra.server._loops import (
     _TASKZ_PROBE_TASK_NAME,
     EventLoopPool,
     configure_worker_affinity,
     resolve_loop_shards,
 )
-from vertebra.server._mounts import resolve_mount_target
-from vertebra.server._protocol import InterfaceMode, detect_interface
+from vertebra.server._mounts import (
+    WorkerStartupError,
+    _AsgiMountRunner,
+    _instantiate_mount_runners,
+    _resolve_configured_interface,
+    resolve_mount_target,
+)
+from vertebra.server._protocol import detect_interface
 from vertebra.server._realtime import (
     RealtimeConnections,
     RealtimeRequest,
     ingress_realtime_prefixes,
     served_realtime_mounts,
     shared_connections,
+)
+from vertebra.server._responses import (
+    _JSON_CONTENT_TYPE_COMPACT,
+    _RAW_BUFFER_TYPES,
+    _AsyncErrorStub,
+    _await_async_item,
+    _direct_submit_status,
+    _guard_native_coro,
+    _has_custom_not_found,
+    _is_potential_special_return,
+    _notify_direct_submit,
+    _runs_before_send,
+    _schedule_coros,
+    _submit_coerced,
+    _submit_exception,
+    _submit_with_before_send,
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
@@ -100,7 +105,6 @@ from vertebra.server.platform import (
     ZPagesRegistry,
 )
 from vertebra.telemetry.otel import EventLoopRecorder
-from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -110,9 +114,6 @@ if TYPE_CHECKING:
 __all__ = (
     "Worker",
     "WorkerStartupError",
-    "_AsgiMountRunner",
-    "_build_mount_adapters",
-    "_instantiate_mount_runners",
     "run_worker",
 )
 
@@ -126,343 +127,6 @@ _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
 
 
-class _SharedLifespanEntry:
-    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
-
-    __slots__ = ("lock", "refcount", "stack", "state")
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.refcount = 0
-        self.stack: ExitStack | None = None
-        self.state: dict[str, Any] = {}
-
-
-_SHARED_LIFESPANS_LOCK = threading.Lock()
-_SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
-
-
-@contextmanager
-def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
-    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
-    app_key = id(app_obj)
-    with _SHARED_LIFESPANS_LOCK:
-        entry = _SHARED_LIFESPANS.get(app_key)
-        if entry is None:
-            entry = _SharedLifespanEntry()
-            _SHARED_LIFESPANS[app_key] = entry
-        entry.refcount += 1
-
-    acquired = False
-    try:
-        with entry.lock:
-            if entry.stack is None:
-                stack = ExitStack()
-                try:
-                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
-                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
-                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
-                    if callable(enter_fastapi):
-                        fastapi_cm: Any = enter_fastapi(app_obj)
-                        stack.enter_context(fastapi_cm)
-                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
-                except BaseException:
-                    stack.close()
-                    raise
-                entry.stack = stack
-                entry.state = state
-            shared_state = entry.state
-            acquired = True
-        yield shared_state
-    finally:
-        stack_to_close: ExitStack | None = None
-        with _SHARED_LIFESPANS_LOCK:
-            entry.refcount -= 1
-            if entry.refcount <= 0:
-                _SHARED_LIFESPANS.pop(app_key, None)
-                if acquired:
-                    stack_to_close = entry.stack
-                    entry.stack = None
-        if stack_to_close is not None:
-            stack_to_close.close()
-
-
-class WorkerStartupError(VertebraError, RuntimeError):
-    """Raised when a lazy mount import, ASGI lifespan, or RSGI ``__rsgi_init__`` hook fails during worker startup."""
-
-    def __init__(self, prefix: str, phase: Literal["import", "lifespan", "rsgi_init"]) -> None:
-        self.prefix = prefix
-        self.phase = phase
-        super().__init__(f"Worker startup failed during {phase} for mount {prefix!r}")
-
-
-def _consume_task_exception(task: asyncio.Task[Any]) -> None:
-    """Retrieve unhandled task exceptions so cancelled or failed timed-out tasks emit zero warnings."""
-    if not task.cancelled():
-        with suppress(BaseException):
-            task.exception()
-
-
-async def _cancel_and_await_task(task: asyncio.Task[Any]) -> None:
-    """Cancel a scheduled asyncio task on its owning loop and await its completion."""
-    if not task.done():
-        task.cancel()
-        with suppress(BaseException):
-            await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
-    if task.done() and not task.cancelled():
-        with suppress(BaseException):
-            task.exception()
-
-
-async def _drain_loop_tick() -> None:
-    """Yield one event-loop turn so queued call_soon_threadsafe cancellations run."""
-    return None
-
-
-class _AsgiMountRunner:
-    """Sharded ASGI mount runner dispatching across an ``EventLoopPool``."""
-
-    __slots__ = ("_batch_timeout", "_pool", "_runner")
-
-    def __init__(
-        self,
-        app: Any,
-        pool: EventLoopPool,
-        *,
-        mount_prefix: str = "",
-        lifespan_state: dict[str, Any] | None = None,
-        batch_timeout: float | None = _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS,
-    ) -> None:
-        """Initialize the sharded ASGI mount runner.
-
-        Args:
-            app: ASGI 3.0 application callable.
-            pool: Sharded event loop pool.
-            mount_prefix: Path prefix stripped before building the ASGI scope.
-            lifespan_state: Shared lifespan state dictionary.
-            batch_timeout: Seconds to wait for a buffered batch before answering 504 and
-                cancelling the request tasks. ``None`` waits without a timeout.
-        """
-        self._pool = pool
-        self._batch_timeout = batch_timeout
-        self._runner = AsgiRunner(
-            app,
-            loop=pool.primary_loop,
-            mount_prefix=mount_prefix,
-            lifespan_state=lifespan_state,
-        )
-
-    @property
-    def runner(self) -> AsgiRunner:
-        """Return the underlying ``AsgiRunner``."""
-        return self._runner
-
-    @property
-    def batch_timeout(self) -> float | None:
-        """Return the batch timeout in seconds, or None when batches wait without a timeout."""
-        return self._batch_timeout
-
-    @property
-    def __vertebra_fastpath_attached__(self) -> bool:
-        """Return True when a zero-copy FastPath wrapper is attached to the underlying runner."""
-        return self._runner.__vertebra_fastpath_attached__
-
-    def __call__(self, requests: list[Any]) -> list[AsgiResponse]:
-        """Run a batch across the sharded loop pool, answering 504 for requests past ``batch_timeout``."""
-        if not requests:
-            return []
-        tasks: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[AsgiResponse]] | None] = [None] * len(requests)
-
-        async def _run_tracked(idx: int, req: Any) -> AsgiResponse:
-            task = asyncio.current_task()
-            if task is not None:
-                tasks[idx] = (asyncio.get_running_loop(), task)
-            return await self._runner.run_single(req)
-
-        coros: list[Coroutine[Any, Any, AsgiResponse]] = [_run_tracked(idx, req) for idx, req in enumerate(requests)]
-        futures = self._pool.schedule_batch(coros)
-        _done, not_done = concurrent.futures.wait(futures, timeout=self._batch_timeout)
-        if not_done:
-            cancel_waits: list[concurrent.futures.Future[None]] = []
-            has_unstarted = False
-            for idx, fut in enumerate(futures):
-                if fut not in not_done:
-                    continue
-                fut.cancel()
-                entry = tasks[idx]
-                if entry is None:
-                    has_unstarted = True
-                    continue
-                owner_loop, task = entry
-                if not task.done() and not owner_loop.is_closed():
-                    task.add_done_callback(_consume_task_exception)
-                    with suppress(RuntimeError):
-                        cancel_waits.append(asyncio.run_coroutine_threadsafe(_cancel_and_await_task(task), owner_loop))
-                elif task.done() and not task.cancelled():
-                    with suppress(BaseException):
-                        task.exception()
-            if has_unstarted and hasattr(self._pool, "loops"):
-                for loop in self._pool.loops:
-                    if loop.is_running() and not loop.is_closed():
-                        with suppress(RuntimeError):
-                            cancel_waits.append(asyncio.run_coroutine_threadsafe(_drain_loop_tick(), loop))
-            for cancel_fut in cancel_waits:
-                with suppress(Exception):
-                    cancel_fut.result(timeout=0.5)
-        results: list[AsgiResponse] = []
-        for req, fut in zip(requests, futures, strict=True):
-            req_id = getattr(req, "request_id", 0)
-            if fut in not_done:
-                results.append(
-                    AsgiResponse(
-                        status=504,
-                        headers=[("content-type", "text/plain")],
-                        body=b"Gateway Timeout",
-                        request_id=req_id,
-                    )
-                )
-                continue
-            try:
-                results.append(fut.result())
-            except Exception:
-                logger.exception("Sharded ASGI mount request failed (request_id=%d)", req_id)
-                results.append(
-                    AsgiResponse(
-                        status=500,
-                        headers=[("content-type", "text/plain")],
-                        body=b"Internal Server Error",
-                        request_id=req_id,
-                    )
-                )
-        return results
-
-    def spawn_batch(self, requests: RequestBatch | Iterable[Any]) -> None:
-        """Schedule a batch across the sharded event loop pool via drive_asgi_batch."""
-        if self._runner._on_chunk is None:
-            if isinstance(requests, RequestBatch):
-                if len(requests) == 0:
-                    return
-                drive_asgi_batch(
-                    self._runner.dispatch_app,
-                    requests,
-                    loop_obj=self._pool.next_loop(),
-                    root_path=self._runner.mount_prefix,
-                    lifespan_state=self._runner.lifespan_state or None,
-                )
-                return
-
-            req_list = requests if isinstance(requests, list | tuple) else list(requests)
-            if not req_list:
-                return
-            if isinstance(req_list[0], _NativeRequest):
-                drive_asgi_batch(
-                    self._runner.dispatch_app,
-                    req_list,
-                    loop_obj=self._pool.next_loop(),
-                    root_path=self._runner.mount_prefix,
-                    lifespan_state=self._runner.lifespan_state or None,
-                )
-                return
-            coros = [self._execute_and_submit(req) for req in req_list]
-            self._pool.spawn_batch(coros)
-            return
-
-        coros = [self._execute_and_submit(req) for req in requests]
-        if coros:
-            self._pool.spawn_batch(coros)
-
-    async def _execute_and_submit(self, request: Any) -> None:
-        req_id = int(getattr(request, "request_id", 0))
-        await self._runner._execute_and_submit(
-            request,
-            req_id,
-            stream_submitter=submit_stream_frame,
-            unary_submitter=submit_response,
-        )
-
-
-def _instantiate_mount_runners(
-    mounts: Sequence[tuple[str, Any, str]],
-    scheduler: Any = None,
-    *,
-    lifespan_states: dict[str, dict[str, Any]] | None = None,
-) -> list[tuple[str, Any, str]]:
-    """Build ``(prefix, runner_callable, resolved_protocol)`` tuples for each mount."""
-    primary_loop = (
-        scheduler.primary_loop
-        if hasattr(scheduler, "primary_loop")
-        else (scheduler.loop if hasattr(scheduler, "loop") else scheduler)
-    )
-    configured_iface = _resolve_configured_interface()
-    asgi_batch_timeout = _resolve_asgi_batch_timeout()
-    result: list[tuple[str, Any, str]] = []
-    for prefix, app, protocol in mounts:
-        app = resolve_mount_target(app, prefix=prefix)
-        resolved: str = detect_interface(app, configured=configured_iface) if protocol == "auto" else protocol
-        app = attach_framework_fastpath(app, mount_prefix=prefix, protocol=resolved)
-        state = lifespan_states.get(prefix) if lifespan_states is not None else None
-        if resolved == "asgi":
-            if isinstance(scheduler, EventLoopPool) and scheduler.size > 1:
-                runner: Any = _AsgiMountRunner(
-                    app,
-                    scheduler,
-                    mount_prefix=prefix,
-                    lifespan_state=state,
-                    batch_timeout=asgi_batch_timeout,
-                )
-            else:
-                runner = AsgiRunner(
-                    app,
-                    loop=primary_loop if isinstance(primary_loop, asyncio.AbstractEventLoop) else None,
-                    mount_prefix=prefix,
-                    lifespan_state=state,
-                )
-            result.append((prefix, runner, "asgi"))
-        elif resolved == "rsgi":
-            init_fn = getattr(app, "__rsgi_init__", None)
-            if callable(init_fn) and isinstance(primary_loop, asyncio.AbstractEventLoop):
-                try:
-                    init_fn(primary_loop)
-                except Exception as exc:
-                    raise WorkerStartupError(prefix, "rsgi_init") from exc
-            adapter = RsgiAdapter(app, mount_prefix=prefix)
-            result.append((prefix, adapter, "rsgi"))
-        elif resolved == "wsgi":
-            wsgi_adapter = WsgiAdapter(app, mount_prefix=prefix)
-            result.append((prefix, wsgi_adapter, "wsgi"))
-        else:
-            msg = f"Unknown mount protocol: {resolved!r}"
-            raise ValueError(msg)
-    return result
-
-
-def _build_mount_adapters(
-    mounts: Sequence[tuple[str, Any, str]],
-    loop: Any = None,
-) -> list[tuple[str, Any, str]]:
-    """Instantiate mount adapters for ``mounts`` using ``loop`` or an ``EventLoopPool``."""
-    return _instantiate_mount_runners(mounts, loop)
-
-
-def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
-    """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
-
-    Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
-    ``before_send``, and ``debug`` attributes with incompatible call signatures, so only ``Vertebra`` instances
-    contribute handlers and hooks.
-    """
-    if not isinstance(app_obj, Vertebra):
-        return ExceptionDispatchContext(error_handler=error_handler)
-    return ExceptionDispatchContext(
-        exception_handlers=app_obj.exception_handlers,
-        after_exception=tuple(app_obj.after_exception),
-        before_send=tuple(app_obj.before_send),
-        debug=bool(app_obj.debug),
-        error_handler=error_handler,
-        type_encoders=app_obj.type_encoders or None,
-    )
-
-
 class Worker:
     """Single-responsibility worker orchestrating SHM validation, loop pools, and batch dispatch."""
 
@@ -471,10 +135,10 @@ class Worker:
         "_batch_timeout_ms",
         "_before_extensions",
         "_cgroup_quota",
-        "_error_handler",
         "_exception_context",
         "_gil_report",
         "_handlers",
+        "_has_custom_not_found",
         "_lame_duck",
         "_loop_pool_name",
         "_loop_recorder",
@@ -528,8 +192,8 @@ class Worker:
 
         self._mounts: list[tuple[str, Any, str]] = list(mounts) if mounts else []
         self._batch_timeout_ms = batch_timeout_ms
-        self._error_handler = error_handler
         self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
+        self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
         self._worker_count = worker_count
         self._before_extensions = before_extensions
         app_state = getattr(app_obj, "state", None) if app_obj is not None else None
@@ -621,6 +285,33 @@ class Worker:
         passed, every continuously running shard samples scheduling lag and active task counts
         into the recorder every `VERTEBRA_LOOP_TELEMETRY_INTERVAL` seconds (default `1.0`).
         """
+        runtime = self._setup_runtime()
+        try:
+            self._start_runtime_mounts(runtime)
+            if runtime.use_inline_event_loop:
+                self._run_inline_event_loop(
+                    notify_fd=runtime.notify_fd,
+                    timeout_sec=max(0.001, self._batch_timeout_ms / 1000.0),
+                    compiled_handlers=runtime.compiled_handlers,
+                    mount_runners=runtime.mount_runners,
+                    mount_lookup=runtime.mount_lookup,
+                    all_sync_native=runtime.all_sync_native,
+                    native_only=runtime.native_only,
+                    can_use_drive_native=runtime.can_use_drive_native,
+                    single_root_asgi=runtime.single_root_asgi,
+                    single_root_rsgi=runtime.single_root_rsgi,
+                    single_root_wsgi=runtime.single_root_wsgi,
+                    loop_pool=runtime.loop_pool,
+                    executor=runtime.executor,
+                    contexts_premerged=True,
+                )
+            else:
+                self._run_batch_loop(runtime)
+        finally:
+            self._shutdown_runtime(runtime)
+
+    def _setup_runtime(self) -> _WorkerRuntime:
+        """Validate environment, initialize transport, compile handlers, resolve mounts, and create loop pool and executor."""
         self._shm_policy.validate_environment()
         self._cgroup_quota = CgroupQuota.detect()
         self._gil_report = GilAuditReport.audit(before_extensions=self._before_extensions)
@@ -642,7 +333,7 @@ class Worker:
         )
 
         shard_count = resolve_loop_shards(audit_report=self._gil_report)
-        compiled_handlers = compile_handler_table(self._handlers)
+        compiled_handlers = compile_handler_table(self._handlers, exception_context=self._exception_context)
         configured_iface = _resolve_configured_interface()
         raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
         native_mode = raw_native not in {"0", "false", "no", "off"}
@@ -682,177 +373,196 @@ class Worker:
             inline_single_loop=inline_single_loop,
             gil_report=self._gil_report,
         )
-        self._zpages.register_loop_pool(self._loop_pool_name, loop_pool)
-        self._attach_loop_telemetry(
-            loop_pool,
-            loop_runs_continuously=use_inline_event_loop or not inline_single_loop,
-        )
-        executor: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(
-                max_workers=max(16, self._worker_count * 8),
-                thread_name_prefix="vertebra-worker-sync",
-            )
-            if has_sync_thread
-            else None
-        )
-
-        colocated_runner: WorkerRunner | None = None
-        colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
-        colocated_future: concurrent.futures.Future[Any] | None = None
-        colocated_task: asyncio.Task[Any] | None = None
-        lifespan_stack = ExitStack()
-        lifespan_states: dict[str, dict[str, Any]] = {}
-
         try:
-            for (_prefix, app_obj, _protocol), resolved in zip(resolved_mounts, resolved_mount_protocols, strict=True):
-                if resolved == "asgi":
-                    try:
-                        state = lifespan_stack.enter_context(
-                            _enter_shared_asgi_lifespan(app_obj, loop=loop_pool.primary_loop)
-                        )
-                        lifespan_states[_prefix] = state
-                    except Exception as exc:
-                        raise WorkerStartupError(_prefix, "lifespan") from exc
-
-            mount_runners = _instantiate_mount_runners(
-                resolved_mounts,
+            self._zpages.register_loop_pool(self._loop_pool_name, loop_pool)
+            self._attach_loop_telemetry(
                 loop_pool,
-                lifespan_states=lifespan_states,
+                loop_runs_continuously=use_inline_event_loop or not inline_single_loop,
             )
-            if has_colocated_workers:
-                queues_env = os.environ.get("VERTEBRA_WORKER_QUEUES", "default")
-                lane_env = os.environ.get("VERTEBRA_WORKER_LANE_CONCURRENCY", "")
-                colocated_drain_s = _resolve_colocated_drain_timeout_s()
-                lanes = WorkerRunner.parse_lane_concurrency(
-                    queues_env,
-                    lane_env,
-                    drain_timeout_s=colocated_drain_s,
+            executor: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(
+                    max_workers=max(16, self._worker_count * 8),
+                    thread_name_prefix="vertebra-worker-sync",
                 )
-                resolved_qs = self._resolve_colocated_queue_service(lifespan_states=lifespan_states)
-                colocated_runner = WorkerRunner(
-                    lanes,
-                    queue_service=resolved_qs,
-                    lame_duck=self._lame_duck,
-                    on_drain=getattr(resolved_qs.config, "on_drain", None) if resolved_qs is not None else None,
-                )
-                if use_inline_event_loop:
-                    colocated_task = loop_pool.primary_loop.create_task(colocated_runner.run())
-
-                    def _log_colocated_task_failure(task: asyncio.Task[Any]) -> None:
-                        if not task.cancelled() and (exc := task.exception()) is not None:
-                            logger.error("Co-located WorkerRunner task failed", exc_info=exc)
-
-                    colocated_task.add_done_callback(_log_colocated_task_failure)
-                else:
-                    colocated_future = loop_pool.schedule(colocated_runner.run())
-            mount_lookup = {prefix: (adapter, proto) for prefix, adapter, proto in mount_runners}
-            self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
-            has_mounts = bool(mount_runners)
-            all_sync_native = not has_mounts and not has_async_handlers and not has_sync_thread
-            native_only = not has_mounts and not has_sync_thread
-
-            single_root_asgi: AsgiRunner | None = None
-            single_root_rsgi: RsgiAdapter | None = None
-            single_root_wsgi: WsgiAdapter | None = None
-            if not compiled_handlers and len(mount_runners) == 1 and mount_runners[0][0] == "":
-                root_adapter, root_proto = mount_runners[0][1], mount_runners[0][2]
-                if root_proto == "asgi" and isinstance(root_adapter, AsgiRunner) and root_adapter._on_chunk is None:
-                    single_root_asgi = root_adapter
-                elif root_proto == "rsgi" and isinstance(root_adapter, RsgiAdapter):
-                    single_root_rsgi = root_adapter
-                elif root_proto == "wsgi" and isinstance(root_adapter, WsgiAdapter):
-                    single_root_wsgi = root_adapter
-
-            self._zpages.register_worker(
-                self._loop_pool_name,
-                self._lame_duck,
-                worker_id=worker_idx,
-                state="ready",
+                if has_sync_thread
+                else None
             )
-
-            timeout_sec = max(0.001, self._batch_timeout_ms / 1000.0)
-
-            if use_inline_event_loop:
-                self._run_inline_event_loop(
-                    notify_fd=notify_fd,
-                    timeout_sec=timeout_sec,
-                    compiled_handlers=compiled_handlers,
-                    mount_runners=mount_runners,
-                    mount_lookup=mount_lookup,
-                    all_sync_native=all_sync_native,
-                    native_only=native_only,
-                    single_root_asgi=single_root_asgi,
-                    single_root_rsgi=single_root_rsgi,
-                    single_root_wsgi=single_root_wsgi,
-                    loop_pool=loop_pool,
-                    executor=executor,
-                )
-            else:
-                batches_processed = 0
-                while not self._should_stop(batches_processed):
-                    batch = get_batch(self._batch_timeout_ms)
-                    if batch is None or len(batch) == 0:
-                        continue
-
-                    self._process_batch(
-                        batch,
-                        compiled_handlers=compiled_handlers,
-                        mount_runners=mount_runners,
-                        mount_lookup=mount_lookup,
-                        all_sync_native=all_sync_native,
-                        native_only=native_only,
-                        single_root_asgi=single_root_asgi,
-                        single_root_rsgi=single_root_rsgi,
-                        single_root_wsgi=single_root_wsgi,
-                        loop_pool=loop_pool,
-                        executor=executor,
-                    )
-                    batch = None
-                    batches_processed += 1
-        finally:
-            self._zpages.set_worker_state(self._loop_pool_name, "stopped")
-            if colocated_runner is not None:
-                with suppress(Exception, asyncio.CancelledError):
-                    if use_inline_event_loop:
-                        loop_pool.primary_loop.run_until_complete(
-                            asyncio.wait_for(colocated_runner.stop(), timeout=colocated_drain_s + 1.0)
-                        )
-                        if colocated_task is not None:
-                            if not colocated_task.done():
-                                colocated_task.cancel()
-                            loop_pool.primary_loop.run_until_complete(asyncio.wait_for(colocated_task, timeout=2.0))
-                    else:
-                        loop_pool.schedule(colocated_runner.stop()).result(timeout=colocated_drain_s + 1.0)
-                        if colocated_future is not None:
-                            try:
-                                colocated_future.result(timeout=2.0)
-                            except TimeoutError:
-                                colocated_future.cancel()
-                                raise
-            if self._ws_bridge is not None:
-                with suppress(Exception, asyncio.CancelledError):
-                    if use_inline_event_loop:
-                        loop_pool.primary_loop.run_until_complete(
-                            asyncio.wait_for(self._ws_bridge.close_all(), timeout=3.0)
-                        )
-                    else:
-                        asyncio.run_coroutine_threadsafe(
-                            self._ws_bridge.close_all(),
-                            loop_pool.primary_loop,
-                        ).result(timeout=3.0)
-                self._ws_bridge = None
-            try:
-                lifespan_stack.close()
-            except Exception:
-                logger.exception("ASGI lifespan shutdown error")
-            if executor is not None:
-                executor.shutdown(wait=True)
-            shutdown_worker_executor(wait=True)
-            try:
-                shutdown_wsgi_executor()
-            except Exception:
-                logger.exception("WSGI executor shutdown error")
+        except BaseException:
             loop_pool.stop()
+            raise
+        return _WorkerRuntime(
+            worker_idx=worker_idx,
+            compiled_handlers=compiled_handlers,
+            resolved_mounts=resolved_mounts,
+            resolved_mount_protocols=resolved_mount_protocols,
+            has_async_handlers=has_async_handlers,
+            has_sync_thread=has_sync_thread,
+            has_colocated_workers=has_colocated_workers,
+            notify_fd=notify_fd,
+            use_inline_event_loop=use_inline_event_loop,
+            loop_pool=loop_pool,
+            executor=executor,
+        )
+
+    def _start_runtime_mounts(self, runtime: _WorkerRuntime) -> None:
+        """Enter ASGI lifespans, build mount runners, start co-located workers, and mark worker ready."""
+        loop_pool = runtime.loop_pool
+        lifespan_states: dict[str, dict[str, Any]] = {}
+        for (_prefix, app_obj, _protocol), resolved in zip(
+            runtime.resolved_mounts, runtime.resolved_mount_protocols, strict=True
+        ):
+            if resolved == "asgi":
+                try:
+                    state = runtime.lifespan_stack.enter_context(
+                        _enter_shared_asgi_lifespan(app_obj, loop=loop_pool.primary_loop)
+                    )
+                    lifespan_states[_prefix] = state
+                except Exception as exc:
+                    raise WorkerStartupError(_prefix, "lifespan") from exc
+
+        mount_runners = _instantiate_mount_runners(
+            runtime.resolved_mounts,
+            loop_pool,
+            lifespan_states=lifespan_states,
+        )
+        if runtime.has_colocated_workers:
+            queues_env = os.environ.get("VERTEBRA_WORKER_QUEUES", "default")
+            lane_env = os.environ.get("VERTEBRA_WORKER_LANE_CONCURRENCY", "")
+            runtime.colocated_drain_s = _resolve_colocated_drain_timeout_s()
+            lanes = WorkerRunner.parse_lane_concurrency(
+                queues_env,
+                lane_env,
+                drain_timeout_s=runtime.colocated_drain_s,
+            )
+            resolved_qs = self._resolve_colocated_queue_service(lifespan_states=lifespan_states)
+            colocated_runner = WorkerRunner(
+                lanes,
+                queue_service=resolved_qs,
+                lame_duck=self._lame_duck,
+                on_drain=resolved_qs.config.on_drain if resolved_qs is not None else None,
+            )
+            runtime.colocated_runner = colocated_runner
+            if runtime.use_inline_event_loop:
+                colocated_task = loop_pool.primary_loop.create_task(colocated_runner.run())
+
+                def _log_colocated_task_failure(task: asyncio.Task[Any]) -> None:
+                    if not task.cancelled() and (exc := task.exception()) is not None:
+                        logger.error("Co-located WorkerRunner task failed", exc_info=exc)
+
+                colocated_task.add_done_callback(_log_colocated_task_failure)
+                runtime.colocated_task = colocated_task
+            else:
+                runtime.colocated_future = loop_pool.schedule(colocated_runner.run())
+
+        runtime.mount_runners = mount_runners
+        runtime.mount_lookup = {prefix: (adapter, proto) for prefix, adapter, proto in mount_runners}
+        self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
+        has_mounts = bool(mount_runners)
+        runtime.all_sync_native = not has_mounts and not runtime.has_async_handlers and not runtime.has_sync_thread
+        runtime.native_only = not has_mounts and not runtime.has_sync_thread
+        runtime.can_use_drive_native = (
+            not runtime.all_sync_native and not self._exception_context.has_custom_pipeline and loop_pool.size == 1
+        )
+
+        if not runtime.compiled_handlers and len(mount_runners) == 1 and mount_runners[0][0] == "":
+            root_adapter, root_proto = mount_runners[0][1], mount_runners[0][2]
+            if root_proto == "asgi" and isinstance(root_adapter, AsgiRunner) and root_adapter._on_chunk is None:
+                runtime.single_root_asgi = root_adapter
+            elif root_proto == "rsgi" and isinstance(root_adapter, RsgiAdapter):
+                runtime.single_root_rsgi = root_adapter
+            elif root_proto == "wsgi" and isinstance(root_adapter, WsgiAdapter):
+                runtime.single_root_wsgi = root_adapter
+
+        self._zpages.register_worker(
+            self._loop_pool_name,
+            self._lame_duck,
+            worker_id=runtime.worker_idx,
+            state="ready",
+        )
+
+    def _run_batch_loop(self, runtime: _WorkerRuntime) -> None:
+        """Poll native request batches until shutdown and dispatch each non-empty batch."""
+        compiled_handlers = runtime.compiled_handlers
+        mount_runners = runtime.mount_runners
+        mount_lookup = runtime.mount_lookup
+        all_sync_native = runtime.all_sync_native
+        native_only = runtime.native_only
+        can_use_drive_native = runtime.can_use_drive_native
+        single_root_asgi = runtime.single_root_asgi
+        single_root_rsgi = runtime.single_root_rsgi
+        single_root_wsgi = runtime.single_root_wsgi
+        loop_pool = runtime.loop_pool
+        executor = runtime.executor
+        batches_processed = 0
+        while not self._should_stop(batches_processed):
+            batch = get_batch(self._batch_timeout_ms)
+            if batch is None or len(batch) == 0:
+                continue
+
+            self._process_batch(
+                batch,
+                compiled_handlers=compiled_handlers,
+                mount_runners=mount_runners,
+                mount_lookup=mount_lookup,
+                all_sync_native=all_sync_native,
+                native_only=native_only,
+                can_use_drive_native=can_use_drive_native,
+                single_root_asgi=single_root_asgi,
+                single_root_rsgi=single_root_rsgi,
+                single_root_wsgi=single_root_wsgi,
+                loop_pool=loop_pool,
+                executor=executor,
+                contexts_premerged=True,
+            )
+            batch = None
+            batches_processed += 1
+
+    def _shutdown_runtime(self, runtime: _WorkerRuntime) -> None:
+        """Stop co-located workers, WebSocket bridges, ASGI lifespans, executors, and the loop pool."""
+        loop_pool = runtime.loop_pool
+        self._zpages.set_worker_state(self._loop_pool_name, "stopped")
+        if runtime.colocated_runner is not None:
+            with suppress(Exception, asyncio.CancelledError):
+                if runtime.use_inline_event_loop:
+                    loop_pool.primary_loop.run_until_complete(
+                        asyncio.wait_for(runtime.colocated_runner.stop(), timeout=runtime.colocated_drain_s + 1.0)
+                    )
+                    if runtime.colocated_task is not None:
+                        if not runtime.colocated_task.done():
+                            runtime.colocated_task.cancel()
+                        loop_pool.primary_loop.run_until_complete(asyncio.wait_for(runtime.colocated_task, timeout=2.0))
+                else:
+                    loop_pool.schedule(runtime.colocated_runner.stop()).result(timeout=runtime.colocated_drain_s + 1.0)
+                    if runtime.colocated_future is not None:
+                        try:
+                            runtime.colocated_future.result(timeout=2.0)
+                        except TimeoutError:
+                            runtime.colocated_future.cancel()
+                            raise
+        if self._ws_bridge is not None:
+            with suppress(Exception, asyncio.CancelledError):
+                if runtime.use_inline_event_loop:
+                    loop_pool.primary_loop.run_until_complete(
+                        asyncio.wait_for(self._ws_bridge.close_all(), timeout=3.0)
+                    )
+                else:
+                    asyncio.run_coroutine_threadsafe(
+                        self._ws_bridge.close_all(),
+                        loop_pool.primary_loop,
+                    ).result(timeout=3.0)
+            self._ws_bridge = None
+        try:
+            runtime.lifespan_stack.close()
+        except Exception:
+            logger.exception("ASGI lifespan shutdown error")
+        if runtime.executor is not None:
+            runtime.executor.shutdown(wait=True)
+        shutdown_worker_executor(wait=True)
+        try:
+            shutdown_wsgi_executor()
+        except Exception:
+            logger.exception("WSGI executor shutdown error")
+        loop_pool.stop()
 
     def _attach_loop_telemetry(self, loop_pool: EventLoopPool, *, loop_runs_continuously: bool) -> None:
         """Attach the loop recorder to `loop_pool` when loop telemetry is enabled.
@@ -964,11 +674,13 @@ class Worker:
         mount_lookup: dict[str, tuple[Any, str]],
         all_sync_native: bool,
         native_only: bool = False,
+        can_use_drive_native: bool | None = None,
         single_root_asgi: AsgiRunner | None,
         single_root_rsgi: RsgiAdapter | None,
         single_root_wsgi: WsgiAdapter | None = None,
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None,
+        contexts_premerged: bool = False,
     ) -> None:
         loop = loop_pool.primary_loop
         asyncio.set_event_loop(loop)
@@ -1022,11 +734,13 @@ class Worker:
                     mount_lookup=mount_lookup,
                     all_sync_native=all_sync_native,
                     native_only=native_only,
+                    can_use_drive_native=can_use_drive_native,
                     single_root_asgi=single_root_asgi,
                     single_root_rsgi=single_root_rsgi,
                     single_root_wsgi=single_root_wsgi,
                     loop_pool=loop_pool,
                     executor=executor,
+                    contexts_premerged=contexts_premerged,
                 )
                 batches_processed += 1
                 drained += 1
@@ -1048,11 +762,13 @@ class Worker:
                     mount_lookup=mount_lookup,
                     all_sync_native=all_sync_native,
                     native_only=native_only,
+                    can_use_drive_native=can_use_drive_native,
                     single_root_asgi=single_root_asgi,
                     single_root_rsgi=single_root_rsgi,
                     single_root_wsgi=single_root_wsgi,
                     loop_pool=loop_pool,
                     executor=executor,
+                    contexts_premerged=contexts_premerged,
                 )
                 batches_processed += 1
                 _schedule_drain()
@@ -1080,142 +796,30 @@ class Worker:
         mount_lookup: dict[str, tuple[Any, str]],
         all_sync_native: bool,
         native_only: bool = False,
+        can_use_drive_native: bool | None = None,
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None = None,
         single_root_asgi: AsgiRunner | None = None,
         single_root_rsgi: RsgiAdapter | None = None,
         single_root_wsgi: WsgiAdapter | None = None,
+        contexts_premerged: bool = False,
     ) -> None:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
         try:
-            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
-                self._handle_reserved_request(batch[0], loop_pool)
+            if all_sync_native or native_only:
+                self._process_native_batch(
+                    batch,
+                    compiled_handlers,
+                    all_sync_native,
+                    can_use_drive_native,
+                    loop_pool,
+                    contexts_premerged,
+                )
                 return
 
-            if not isinstance(batch, RequestBatch) and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch):
-                remaining: list[Any] = []
-                for req in batch:
-                    if req.handler_id in _RESERVED_HANDLER_IDS:
-                        self._handle_reserved_request(req, loop_pool)
-                    else:
-                        remaining.append(req)
-                if not remaining:
-                    return
-                batch = remaining
-
-            if all_sync_native or native_only:
-                raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
-                append_raw = raw_items.append
-                get_spec = compiled_handlers.get
-                base_ctx = self._exception_context
-                can_use_drive_native = (
-                    not all_sync_native
-                    and self._error_handler is None
-                    and not base_ctx.has_custom_pipeline
-                    and getattr(loop_pool, "size", 1) == 1
-                )
-                async_native_items: list[tuple[int, Any, int]] | None = None
-                async_coros: list[Coroutine[Any, Any, None]] | None = None
-                for req in batch:
-                    if req.handler_id in _RESERVED_HANDLER_IDS:
-                        self._handle_reserved_request(req, loop_pool)
-                        continue
-                    req_id = req.request_id
-                    spec = get_spec(req.handler_id)
-                    if spec is None:
-                        if _has_custom_not_found(base_ctx):
-                            if raw_items:
-                                submit_batch_raw(raw_items)
-                                raw_items.clear()
-                            _submit_exception(NotFoundException(), req, base_ctx, Response, submit_response, loop_pool)
-                        else:
-                            append_raw((req_id, 404, b"not found"))
-                        continue
-                    route_ctx = spec.exception_context
-                    effective_ctx = (
-                        base_ctx if route_ctx is None else _resolve_exception_context(base_ctx, None, route_ctx)
-                    )
-                    if not all_sync_native and spec.is_async:
-                        try:
-                            coro = spec.invoker(req)
-                        except Exception as exc:
-                            if raw_items:
-                                submit_batch_raw(raw_items)
-                                raw_items.clear()
-                            _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
-                            continue
-                        has_custom_pipeline = effective_ctx.has_custom_pipeline
-                        if can_use_drive_native and not has_custom_pipeline:
-                            if async_native_items is None:
-                                async_native_items = []
-                            stub = _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
-                            async_native_items.append(
-                                (req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code)
-                            )
-                        else:
-                            if async_coros is None:
-                                async_coros = []
-                            err_target = (
-                                req
-                                if has_custom_pipeline
-                                else _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
-                            )
-                            async_coros.append(
-                                _await_async_item(
-                                    coro,
-                                    req_id,
-                                    err_target,
-                                    None,
-                                    Response,
-                                    submit_response,
-                                    submit_response_raw,
-                                    status_code=spec.status_code,
-                                    exception_context=effective_ctx,
-                                )
-                            )
-                        continue
-                    try:
-                        raw = spec.invoker(req)
-                        status = spec.status_code
-                        if effective_ctx.before_send and _runs_before_send(raw, Response):
-                            _submit_with_before_send(
-                                raw, req, req_id, status, effective_ctx, Response, submit_response, loop_pool
-                            )
-                        elif isinstance(raw, _RAW_BUFFER_TYPES):
-                            append_raw((req_id, status, raw))
-                        elif isinstance(raw, str):
-                            append_raw((req_id, status, raw.encode("utf-8")))
-                        elif isinstance(raw, Response):
-                            if raw.request_id == 0:
-                                raw.request_id = req_id
-                            submit_response(raw)
-                        elif _is_potential_special_return(raw):
-                            if raw_items:
-                                submit_batch_raw(raw_items)
-                                raw_items.clear()
-                            _submit_coerced(
-                                raw,
-                                req_id,
-                                Response,
-                                submit_response,
-                                submit_response_raw,
-                                status_code=status,
-                                scheduler=loop_pool,
-                            )
-                        else:
-                            append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
-                    except Exception as exc:
-                        if raw_items:
-                            submit_batch_raw(raw_items)
-                            raw_items.clear()
-                        _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
-                if raw_items:
-                    submit_batch_raw(raw_items)
-                if async_native_items:
-                    drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
-                if async_coros:
-                    _schedule_coros(loop_pool, async_coros)
+            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
+                self._handle_reserved_request(batch[0], loop_pool)
                 return
 
             if single_root_asgi is not None and isinstance(batch, RequestBatch):
@@ -1251,22 +855,143 @@ class Worker:
             partitioned = partition_batch(batch, compiled_handlers, mount_runners)
             dispatch_batch(
                 partitioned,
-                compiled_handlers,
                 mount_runners,
-                Response,
                 loop_pool,
-                async_mode=True,
                 mount_lookup=mount_lookup,
                 submit=submit_response,
                 submit_raw=submit_response_raw,
-                error_handler=self._error_handler,
                 executor=executor,
                 exception_context=self._exception_context,
+                contexts_premerged=contexts_premerged,
             )
         finally:
             self._lame_duck.release_request(batch_len)
 
-    def _handle_reserved_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _process_native_batch(
+        self,
+        batch: Any,
+        compiled_handlers: dict[int, HandlerSpec],
+        all_sync_native: bool,
+        can_use_drive_native: bool | None,
+        loop_pool: EventLoopPool,
+        contexts_premerged: bool,
+    ) -> None:
+        """Dispatch a native-only batch with inline sync-native handling and batched async scheduling."""
+        raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
+        append_raw = raw_items.append
+        get_spec = compiled_handlers.get
+        base_ctx = self._exception_context
+        drive_native_enabled = (
+            can_use_drive_native
+            if can_use_drive_native is not None
+            else (not all_sync_native and not base_ctx.has_custom_pipeline and loop_pool.size == 1)
+        )
+        async_native_items: list[tuple[int, Any, int]] | None = None
+        async_coros: list[Coroutine[Any, Any, None]] | None = None
+        for req in batch:
+            hid = req.handler_id
+            if hid in _RESERVED_HANDLER_IDS:
+                self._handle_reserved_request(req, loop_pool)
+                continue
+            req_id = req.request_id
+            spec = get_spec(hid)
+            if spec is None:
+                if self._has_custom_not_found:
+                    if raw_items:
+                        submit_batch_raw(raw_items)
+                        raw_items.clear()
+                    _submit_exception(NotFoundException(), req, base_ctx, submit_response, loop_pool)
+                else:
+                    append_raw((req_id, 404, b"not found"))
+                continue
+            route_ctx = spec.exception_context
+            effective_ctx = (
+                base_ctx
+                if route_ctx is None
+                else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
+            )
+            if not all_sync_native and spec.is_async:
+                try:
+                    coro = spec.invoker(req)
+                except Exception as exc:
+                    if raw_items:
+                        submit_batch_raw(raw_items)
+                        raw_items.clear()
+                    _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
+                    continue
+                has_custom_pipeline = effective_ctx.has_custom_pipeline
+                if drive_native_enabled and not has_custom_pipeline:
+                    if async_native_items is None:
+                        async_native_items = []
+                    stub = _AsyncErrorStub(req_id, req.method, req.path)
+                    async_native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code))
+                else:
+                    if async_coros is None:
+                        async_coros = []
+                    err_target = req if has_custom_pipeline else _AsyncErrorStub(req_id, req.method, req.path)
+                    async_coros.append(
+                        _await_async_item(
+                            coro,
+                            req_id,
+                            err_target,
+                            submit_response,
+                            submit_response_raw,
+                            status_code=spec.status_code,
+                            exception_context=effective_ctx,
+                        )
+                    )
+                continue
+            try:
+                raw = spec.invoker(req)
+                status = spec.status_code
+                if effective_ctx.before_send and _runs_before_send(raw):
+                    _submit_with_before_send(raw, req, req_id, status, effective_ctx, submit_response, loop_pool)
+                elif isinstance(raw, _RAW_BUFFER_TYPES):
+                    append_raw((req_id, status, raw))
+                elif isinstance(raw, str):
+                    append_raw((req_id, status, raw.encode("utf-8")))
+                elif isinstance(raw, Response):
+                    if raw.request_id == 0:
+                        raw.request_id = req_id
+                    submit_response(raw)
+                elif _is_potential_special_return(raw):
+                    if raw_items:
+                        submit_batch_raw(raw_items)
+                        raw_items.clear()
+                    direct_complete = (
+                        functools.partial(
+                            _notify_direct_submit,
+                            effective_ctx,
+                            req,
+                            _direct_submit_status(raw, status),
+                        )
+                        if effective_ctx.before_send
+                        else None
+                    )
+                    _submit_coerced(
+                        raw,
+                        req_id,
+                        submit_response,
+                        submit_response_raw,
+                        status_code=status,
+                        scheduler=loop_pool,
+                        on_complete=direct_complete,
+                    )
+                else:
+                    append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
+            except Exception as exc:
+                if raw_items:
+                    submit_batch_raw(raw_items)
+                    raw_items.clear()
+                _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
+        if raw_items:
+            submit_batch_raw(raw_items)
+        if async_native_items:
+            drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
+        if async_coros:
+            _schedule_coros(loop_pool, async_coros)
+
+    def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Route a reserved-handler request to WebSocket, realtime, or z-page handlers."""
         handler_id = req.handler_id
         if handler_id == _WEBSOCKET_HANDLER_ID:
@@ -1316,32 +1041,23 @@ class Worker:
             submit_stream=submit_stream_frame,
         )
 
-    def _handle_websocket_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Schedule an ASGI WebSocket bridge operation on the worker's primary event loop."""
-        req_id = int(req.request_id)
+        req_id = req.request_id
         bridge = self._ws_bridge
         if bridge is None:
             submit_response_raw(req_id, 404, b"Not Found")
             return
-        headers_obj = req.headers
-        asgi_headers = (
-            headers_obj.asgi_items()
-            if hasattr(headers_obj, "asgi_items")
-            else [(str(k).lower().encode("latin-1"), str(v).encode("latin-1")) for k, v in headers_obj.items()]
-        )
-        raw_path = bytes(getattr(req, "raw_path", b"") or b"")
-        raw_query = bytes(getattr(req, "raw_query", b"") or b"")
-        flags = int(getattr(req, "flags", 0) or 0)
-        client_val = getattr(req, "client", None)
+        client_val = req.client
         client: tuple[str, int] | None = (str(client_val[0]), int(client_val[1])) if client_val is not None else None
         ws_req = AsgiWebSocketRequest(
             request_id=req_id,
-            path=str(req.path or "/"),
-            raw_path=raw_path,
-            raw_query=raw_query,
-            headers=asgi_headers,
-            http_version=str(getattr(req, "http_version", "1.1") or "1.1"),
-            tls=bool(flags & (1 << 11)),
+            path=req.path or "/",
+            raw_path=req.raw_path,
+            raw_query=req.raw_query,
+            headers=req.headers.asgi_items(),
+            http_version=req.http_version or "1.1",
+            tls=bool(req.flags & (1 << 11)),
             client=client,
             body=bytes(req.body or b""),
         )
@@ -1355,9 +1071,9 @@ class Worker:
         fut = asyncio.run_coroutine_threadsafe(coro, loop_pool.primary_loop)
         fut.add_done_callback(_log_ws_future_error)
 
-    def _handle_realtime_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_realtime_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Schedule a realtime operation from the ingress and reply with its status and records."""
-        req_id = int(req.request_id)
+        req_id = req.request_id
         realtime = self._realtime
         if realtime is None:
             submit_response_raw(req_id, 404, b"")
@@ -1379,10 +1095,10 @@ class Worker:
         status, body = await realtime.handle(operation)
         submit_response_raw(request_id, status, body)
 
-    def _handle_zpage_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_zpage_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Render a diagnostic z-page request without blocking background or remote event loops."""
-        req_id = int(getattr(req, "request_id", 0))
-        path = str(getattr(req, "path", "") or "").split("?", 1)[0]
+        req_id = req.request_id
+        path = req.path.split("?", 1)[0]
         try:
             if path in ("/taskz", "/debug/zpages/tasks"):
                 running_loop = ZPagesRegistry._running_loop_or_none()
@@ -1398,7 +1114,7 @@ class Worker:
                     payload = self._zpages.get_tasks_payload()
                     submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
                     return
-                if not getattr(loop_pool, "_inline_single", False):
+                if not loop_pool._inline_single:
                     loop_pool.spawn(self._submit_taskz_async(req_id), name=_TASKZ_PROBE_TASK_NAME)
                     return
                 payload = self._zpages.get_tasks_payload()
@@ -1474,6 +1190,157 @@ def run_worker(
     worker.run()
 
 
+class _SharedLifespanEntry:
+    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
+
+    __slots__ = ("lock", "refcount", "stack", "state")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refcount = 0
+        self.stack: ExitStack | None = None
+        self.state: dict[str, Any] = {}
+
+
+_SHARED_LIFESPANS_LOCK = threading.Lock()
+_SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
+
+
+@contextmanager
+def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
+    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
+    app_key = id(app_obj)
+    with _SHARED_LIFESPANS_LOCK:
+        entry = _SHARED_LIFESPANS.get(app_key)
+        if entry is None:
+            entry = _SharedLifespanEntry()
+            _SHARED_LIFESPANS[app_key] = entry
+        entry.refcount += 1
+
+    acquired = False
+    try:
+        with entry.lock:
+            if entry.stack is None:
+                stack = ExitStack()
+                try:
+                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
+                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
+                    if callable(enter_fastapi):
+                        fastapi_cm: Any = enter_fastapi(app_obj)
+                        stack.enter_context(fastapi_cm)
+                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
+                except BaseException:
+                    stack.close()
+                    raise
+                entry.stack = stack
+                entry.state = state
+            shared_state = entry.state
+            acquired = True
+        yield shared_state
+    finally:
+        stack_to_close: ExitStack | None = None
+        with _SHARED_LIFESPANS_LOCK:
+            entry.refcount -= 1
+            if entry.refcount <= 0:
+                _SHARED_LIFESPANS.pop(app_key, None)
+                if acquired:
+                    stack_to_close = entry.stack
+                    entry.stack = None
+        if stack_to_close is not None:
+            stack_to_close.close()
+
+
+class _WorkerRuntime:
+    """Mutable per-run resources and dispatch configuration for ``Worker.run``."""
+
+    __slots__ = (
+        "all_sync_native",
+        "can_use_drive_native",
+        "colocated_drain_s",
+        "colocated_future",
+        "colocated_runner",
+        "colocated_task",
+        "compiled_handlers",
+        "executor",
+        "has_async_handlers",
+        "has_colocated_workers",
+        "has_sync_thread",
+        "lifespan_stack",
+        "loop_pool",
+        "mount_lookup",
+        "mount_runners",
+        "native_only",
+        "notify_fd",
+        "resolved_mount_protocols",
+        "resolved_mounts",
+        "single_root_asgi",
+        "single_root_rsgi",
+        "single_root_wsgi",
+        "use_inline_event_loop",
+        "worker_idx",
+    )
+
+    def __init__(
+        self,
+        *,
+        worker_idx: int,
+        compiled_handlers: dict[int, HandlerSpec],
+        resolved_mounts: list[tuple[str, Any, str]],
+        resolved_mount_protocols: list[str],
+        has_async_handlers: bool,
+        has_sync_thread: bool,
+        has_colocated_workers: bool,
+        notify_fd: int,
+        use_inline_event_loop: bool,
+        loop_pool: EventLoopPool,
+        executor: ThreadPoolExecutor | None,
+    ) -> None:
+        self.worker_idx = worker_idx
+        self.compiled_handlers = compiled_handlers
+        self.resolved_mounts = resolved_mounts
+        self.resolved_mount_protocols = resolved_mount_protocols
+        self.has_async_handlers = has_async_handlers
+        self.has_sync_thread = has_sync_thread
+        self.has_colocated_workers = has_colocated_workers
+        self.notify_fd = notify_fd
+        self.use_inline_event_loop = use_inline_event_loop
+        self.loop_pool = loop_pool
+        self.executor = executor
+        self.lifespan_stack = ExitStack()
+        self.mount_runners: list[tuple[str, Any, str]] = []
+        self.mount_lookup: dict[str, tuple[Any, str]] = {}
+        self.all_sync_native = False
+        self.native_only = False
+        self.can_use_drive_native = False
+        self.single_root_asgi: AsgiRunner | None = None
+        self.single_root_rsgi: RsgiAdapter | None = None
+        self.single_root_wsgi: WsgiAdapter | None = None
+        self.colocated_runner: WorkerRunner | None = None
+        self.colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
+        self.colocated_future: concurrent.futures.Future[Any] | None = None
+        self.colocated_task: asyncio.Task[Any] | None = None
+
+
+def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
+    """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
+
+    Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
+    ``before_send``, and ``debug`` attributes with incompatible call signatures, so only ``Vertebra`` instances
+    contribute handlers and hooks.
+    """
+    if not isinstance(app_obj, Vertebra):
+        return ExceptionDispatchContext(error_handler=error_handler)
+    return ExceptionDispatchContext(
+        exception_handlers=app_obj.exception_handlers,
+        after_exception=tuple(app_obj.after_exception),
+        before_send=tuple(app_obj.before_send),
+        debug=bool(app_obj.debug),
+        error_handler=error_handler,
+        type_encoders=app_obj.type_encoders or None,
+    )
+
+
 def _resolve_colocated_drain_timeout_s() -> float:
     """Return co-located worker drain timeout in seconds from ``VERTEBRA_DRAIN_TIMEOUT_MS``."""
     raw = os.environ.get("VERTEBRA_DRAIN_TIMEOUT_MS", "").strip()
@@ -1486,18 +1353,6 @@ def _resolve_colocated_drain_timeout_s() -> float:
     if parsed_ms < 0:
         return _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
     return parsed_ms / 1000.0
-
-
-def _resolve_configured_interface() -> InterfaceMode:
-    """Resolve optional VERTEBRA_INTERFACE override when mount protocol is 'auto'."""
-    raw = os.environ.get("VERTEBRA_INTERFACE", "auto").strip().lower()
-    if raw == "asgi":
-        return "asgi"
-    if raw == "rsgi":
-        return "rsgi"
-    if raw == "wsgi":
-        return "wsgi"
-    return "auto"
 
 
 def _log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:

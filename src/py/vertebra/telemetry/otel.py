@@ -37,6 +37,11 @@ __all__ = (
     "calculate_percentile",
 )
 
+_ACTIVE_TRACE_CTX: ContextVar[TraceContext | None] = ContextVar(
+    "_ACTIVE_TRACE_CTX",
+    default=None,
+)
+
 
 class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):
     """W3C Trace Context traceparent representation (00-<trace_id>-<span_id>-<flags>)."""
@@ -45,6 +50,11 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     span_id: str
     trace_flags: int = 1
     version: int = 0
+
+    @property
+    def is_sampled(self) -> bool:
+        """Return whether the sampled bit (0x01) is set."""
+        return bool(self.trace_flags & 0x01)
 
     @classmethod
     def parse(cls, header: str) -> TraceContext | None:
@@ -73,8 +83,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     @staticmethod
     def current() -> TraceContext | None:
         """Return the active TraceContext from the current execution context."""
-        val = _ACTIVE_TRACE_CTX.get()
-        return val if val is None or type(val) is TraceContext or isinstance(val, TraceContext) else None
+        return _ACTIVE_TRACE_CTX.get()
 
     @staticmethod
     def set_current(ctx: TraceContext | None) -> Token[TraceContext | None]:
@@ -98,17 +107,6 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     def format(self) -> str:
         """Format as a canonical 55-character traceparent header."""
         return format_traceparent(self.trace_id, self.span_id, self.trace_flags)
-
-    @property
-    def is_sampled(self) -> bool:
-        """Return whether the sampled bit (0x01) is set."""
-        return bool(self.trace_flags & 0x01)
-
-
-_ACTIVE_TRACE_CTX: ContextVar[TraceContext | None] = ContextVar(
-    "_ACTIVE_TRACE_CTX",
-    default=None,
-)
 
 
 class SpanData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -164,22 +162,6 @@ class SpanExporter:
     def drain_spans(self) -> list[SpanData]:
         """Drain and return all buffered spans for batch OTLP export."""
         return [_span_data(record) for record in self._ring.drain()]
-
-
-def _span_data(record: SpanData | tuple[Any, ...]) -> SpanData:
-    if isinstance(record, SpanData):
-        return record
-    name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
-    return SpanData(
-        name=name,
-        trace_id=trace_id,
-        span_id=span_id,
-        parent_span_id=parent_span_id,
-        start_ns=start_ns,
-        duration_ns=duration_ns,
-        status_code=status_code,
-        attributes=attributes,
-    )
 
 
 class GenAiUsage(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):
@@ -311,31 +293,6 @@ def calculate_percentile(sorted_values: list[float], percentile: float) -> float
     d0 = sorted_values[int(f)] * (c - k)
     d1 = sorted_values[int(c)] * (k - f)
     return d0 + d1
-
-
-def _compute_histogram(
-    values: list[float],
-    *,
-    count: int | None = None,
-    total_sum: float | None = None,
-    min_val: float | None = None,
-    max_val: float | None = None,
-    buckets: tuple[HistogramBucket, ...] = (),
-) -> HistogramSnapshot:
-    effective_count = len(values) if count is None else count
-    if effective_count == 0:
-        return HistogramSnapshot(count=0, sum=0.0, min=0.0, max=0.0, buckets=buckets, p50=0.0, p90=0.0, p99=0.0)
-    ordered = sorted(values)
-    return HistogramSnapshot(
-        count=effective_count,
-        sum=sum(ordered) if total_sum is None else total_sum,
-        min=ordered[0] if min_val is None else min_val,
-        max=ordered[-1] if max_val is None else max_val,
-        buckets=buckets,
-        p50=calculate_percentile(ordered, 50.0),
-        p90=calculate_percentile(ordered, 90.0),
-        p99=calculate_percentile(ordered, 99.0),
-    )
 
 
 class GenAiMetricSample(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -796,3 +753,44 @@ class EventLoopRecorder:
                 self._active_tasks_instrument.set(sample.active_tasks, attributes=attrs)
             else:
                 self._active_tasks_instrument.add(active_tasks_delta, attributes=attrs)
+
+
+def _span_data(record: SpanData | tuple[Any, ...]) -> SpanData:
+    if isinstance(record, SpanData):
+        return record
+    name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
+    return SpanData(
+        name=name,
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        start_ns=start_ns,
+        duration_ns=duration_ns,
+        status_code=status_code,
+        attributes=attributes,
+    )
+
+
+def _compute_histogram(
+    values: list[float],
+    *,
+    count: int | None = None,
+    total_sum: float | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    buckets: tuple[HistogramBucket, ...] = (),
+) -> HistogramSnapshot:
+    effective_count = len(values) if count is None else count
+    if effective_count == 0:
+        return HistogramSnapshot(count=0, sum=0.0, min=0.0, max=0.0, buckets=buckets, p50=0.0, p90=0.0, p99=0.0)
+    ordered = sorted(values)
+    return HistogramSnapshot(
+        count=effective_count,
+        sum=sum(ordered) if total_sum is None else total_sum,
+        min=ordered[0] if min_val is None else min_val,
+        max=ordered[-1] if max_val is None else max_val,
+        buckets=buckets,
+        p50=calculate_percentile(ordered, 50.0),
+        p90=calculate_percentile(ordered, 90.0),
+        p99=calculate_percentile(ordered, 99.0),
+    )

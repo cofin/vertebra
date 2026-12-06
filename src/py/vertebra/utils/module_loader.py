@@ -34,7 +34,6 @@ __all__ = (
     "module_to_os_path",
     "reset_dependency_cache",
     "resolve_app",
-    "resolve_optional_attr",
 )
 
 _NON_FACTORY_ATTRS: tuple[str, ...] = ("handler_index", "__rsgi__", "__asgi__", "asgi_app", "wsgi_app")
@@ -135,23 +134,6 @@ def import_optional_attr(module_name: str, attr_name: str, default: Any = None) 
     if mod is None:
         return default
     return getattr(mod, attr_name, default)
-
-
-def resolve_optional_attr(
-    module_name: str,
-    attr_name: str,
-    *,
-    fallback: Any = None,
-) -> tuple[Any, bool]:
-    """Resolve ``(attr, True)`` from an optional module when installed, or ``(fallback, False)``."""
-    mod = import_optional(module_name)
-    if mod is None:
-        return fallback, False
-    sentinel = object()
-    resolved = getattr(mod, attr_name, sentinel)
-    if resolved is sentinel:
-        return fallback, False
-    return resolved, True
 
 
 def module_to_os_path(dotted_path: str = "vertebra") -> Path:

@@ -147,7 +147,7 @@ class WorkerRunner:
         self._last_reap_at: float = 0.0
         resolved_on_drain = on_drain
         if resolved_on_drain is None and queue_service is not None:
-            resolved_on_drain = getattr(queue_service.config, "on_drain", None)
+            resolved_on_drain = queue_service.config.on_drain
         self._on_drain = resolved_on_drain
         self._metrics: dict[str, LaneMetrics] = {
             lane.queue_name: LaneMetrics(queue_name=lane.queue_name) for lane in lanes
@@ -629,9 +629,7 @@ class WorkerRunner:
         assert self._queue_service is not None
         backend = self._queue_service.backend
         store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        worker_id = str(
-            getattr(backend, "claim_id", None) or getattr(self._queue_service.config, "consumer_name", "worker")
-        )
+        worker_id = str(getattr(backend, "claim_id", None) or self._queue_service.config.consumer_name)
         heartbeat_task: asyncio.Task[None] | None = None
         stop_heartbeat = asyncio.Event()
 
@@ -698,8 +696,7 @@ class WorkerRunner:
             if track_metric:
                 self._adjust_in_flight_metric(resolved_key, -1)
             end_nano = time.time_ns()
-            old_ctx = getattr(token, "old_value", None)
-            TraceContext.set_current(old_ctx if isinstance(old_ctx, TraceContext) else None)
+            TraceContext.reset_current(token)
             if self._span_exporter is not None:
                 backend_scheme = self._queue_service.config.backend_url.split("://")[0]
                 attrs: dict[str, Any] = {
@@ -740,7 +737,7 @@ class WorkerRunner:
                         await res
                 except Exception:
                     log.exception("Queue backend on_drain hook raised an exception")
-        if callable(self._on_drain) and self._on_drain != backend_hook:
+        if self._on_drain is not None and self._on_drain != backend_hook:
             try:
                 res = self._on_drain()
                 if inspect.isawaitable(res):

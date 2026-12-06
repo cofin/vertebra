@@ -57,7 +57,8 @@ from vertebra.framework.security import (
     SecurityContext,
 )
 from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import compile_handler_table, dispatch_batch, partition_batch
+from vertebra.server._dispatch import dispatch_batch, partition_batch
+from vertebra.server._handler_spec import compile_handler_table
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -1249,9 +1250,10 @@ def _guarded_route_status(app: Vertebra) -> int:
     """Dispatch GET /guarded through the compiled handler table and return the response status."""
     compiled = compile_handler_table(app._handlers)
     request = Request.from_parts("GET", "/guarded", b"", handler_id=_make_handler_id("GET", "/guarded"), request_id=1)
-    replies = dispatch_batch(partition_batch([request], compiled, []), compiled, [], Response)
-    assert replies is not None
-    return int(replies[0].status)
+    submitted: list[Response] = []
+    dispatch_batch(partition_batch([request], compiled, []), [], submit=submitted.append)
+    assert len(submitted) == 1
+    return int(submitted[0].status)
 
 
 def _guarded_procedure_status(app: Vertebra) -> int:

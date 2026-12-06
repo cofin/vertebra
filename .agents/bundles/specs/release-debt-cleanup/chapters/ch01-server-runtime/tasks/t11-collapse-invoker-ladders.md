@@ -6,7 +6,7 @@ title: "Collapse invoker ladders and optimize hot-path dispatch"
 description: "Specialize _invoke_sync_scoped and _invoke_compiled_async by (has_guards, has_req_scope, has_handler_scope), pre-merge effective_ctx per route once in Worker.run, move _BACKGROUND_STREAM_TASKS onto per-loop EventLoopPool slots, merge _assemble_*_args, and keep the sync-native result ladder inline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -47,13 +47,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 2d868ae1
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 315 passed, ruff/mypy/pyright exit 0, dispatch_compiled_async_batch +56.9% (22.1k ops/s), di_guard_invoke +11.2% (110.7k ops/s)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 2d868ae1
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

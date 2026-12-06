@@ -24,27 +24,6 @@ __all__ = (
 type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
 
 
-class _CallableLogFormatter(logging.Formatter):
-    """Standard library logging.Formatter that is also callable on event dicts."""
-
-    def __call__(self, record: dict[str, Any] | logging.LogRecord) -> str:
-        """Format a structured event dictionary or logging.LogRecord into a string."""
-        if isinstance(record, logging.LogRecord):
-            return self.format(record)
-        level_name = str(record.get("level", "INFO")).upper()
-        level_no = getattr(logging, level_name, logging.INFO)
-        log_record = logging.LogRecord(
-            name=str(record.get("logger", "vertebra")),
-            level=level_no,
-            pathname="",
-            lineno=0,
-            msg=str(record.get("message", record.get("event", ""))),
-            args=(),
-            exc_info=None,
-        )
-        return self.format(log_record)
-
-
 class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for Vertebra's non-blocking structured and access logging."""
 
@@ -251,7 +230,7 @@ class LogHandler(logging.Handler):
         """Encode record to UTF-8 JSON bytes and enqueue into self.sink."""
         trace_id: str | None = getattr(record, "trace_id", None)
         span_id: str | None = getattr(record, "span_id", None)
-        if (trace_id is None or span_id is None) and self._trace_context_getter is not None:
+        if trace_id is None or span_id is None:
             ctx = self._trace_context_getter()
             if isinstance(ctx, TraceContext):
                 trace_id = trace_id or ctx.trace_id
@@ -281,3 +260,24 @@ class LogHandler(logging.Handler):
                 self.formatter.formatStack(record.stack_info) if self.formatter is not None else str(record.stack_info)
             )
         self.sink.write_bytes(encode_json_bytes(payload))
+
+
+class _CallableLogFormatter(logging.Formatter):
+    """Standard library logging.Formatter that is also callable on event dicts."""
+
+    def __call__(self, record: dict[str, Any] | logging.LogRecord) -> str:
+        """Format a structured event dictionary or logging.LogRecord into a string."""
+        if isinstance(record, logging.LogRecord):
+            return self.format(record)
+        level_name = str(record.get("level", "INFO")).upper()
+        level_no = getattr(logging, level_name, logging.INFO)
+        log_record = logging.LogRecord(
+            name=str(record.get("logger", "vertebra")),
+            level=level_no,
+            pathname="",
+            lineno=0,
+            msg=str(record.get("message", record.get("event", ""))),
+            args=(),
+            exc_info=None,
+        )
+        return self.format(log_record)

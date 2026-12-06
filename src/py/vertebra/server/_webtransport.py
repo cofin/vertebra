@@ -4,101 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Buffer, Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-import vertebra._vertebra as _native
-
-if TYPE_CHECKING:
-
-    @runtime_checkable
-    class WebTransportStream(Protocol):
-        """Bidirectional WebTransport stream over HTTP/3."""
-
-        @property
-        def stream_id(self) -> int:
-            """Return the underlying QUIC stream identifier."""
-            ...
-
-        async def recv(self, max_bytes: int = 65536) -> bytes:
-            """Read up to ``max_bytes`` from the stream receive half."""
-            ...
-
-        async def send(self, data: Buffer) -> None:
-            """Write all bytes in ``data`` to the stream send half."""
-            ...
-
-        async def finish(self) -> None:
-            """Send FIN on the stream send half."""
-            ...
-
-    @runtime_checkable
-    class WebTransportSession(Protocol):
-        """Accepted HTTP/3 WebTransport session."""
-
-        @property
-        def session_id(self) -> int:
-            """Return the WebTransport session identifier."""
-            ...
-
-        @property
-        def path(self) -> str:
-            """Return the request path and query from the extended CONNECT request."""
-            ...
-
-        @property
-        def headers(self) -> list[tuple[bytes, bytes]]:
-            """Return the request headers from the extended CONNECT request."""
-            ...
-
-        async def accept_bi(self) -> WebTransportStream:
-            """Accept the next client-initiated bidirectional stream."""
-            ...
-
-        async def open_bi(self) -> WebTransportStream:
-            """Open a new server-initiated bidirectional stream."""
-            ...
-
-        async def recv_datagram(self) -> bytes:
-            """Receive the next incoming QUIC datagram for this session."""
-            ...
-
-        def send_datagram(self, data: Buffer) -> None:
-            """Send a QUIC datagram framed for this WebTransport session."""
-            ...
-
-        async def close(self, error_code: int = 0, reason: str = "") -> None:
-            """Close this WebTransport session and finish its CONNECT stream."""
-            ...
-
-else:
-    WebTransportStream = vars(_native)["WebTransportStream"]
-    WebTransportSession = vars(_native)["WebTransportSession"]
-
-type WebTransportHandler = Callable[[WebTransportSession], Awaitable[None]]
+from vertebra._vertebra import (
+    WebTransportSession,
+    WebTransportStream,
+)
+from vertebra._vertebra import (
+    register_webtransport_handler as _native_register_webtransport_handler,
+)
 
 __all__ = (
     "WebTransportDispatcher",
     "WebTransportHandler",
     "WebTransportSession",
     "WebTransportStream",
-    "create_webtransport_dispatcher",
     "register_webtransport_handler",
 )
 
+type WebTransportHandler = Callable[[WebTransportSession], Awaitable[None]]
+
 logger = logging.getLogger(__name__)
-
-
-def _strip_query(path: str) -> str:
-    return path.split("?", 1)[0] or "/"
-
-
-def _log_session_task_error(task: asyncio.Task[Any]) -> None:
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.error("WebTransport session handler failed", exc_info=exc)
 
 
 def register_webtransport_handler(
@@ -113,12 +40,8 @@ def register_webtransport_handler(
             or ``None`` to clear the active sink.
         loop: Target ``asyncio`` event loop. Defaults to the running event loop.
     """
-    native_register = cast(
-        Callable[[Callable[[WebTransportSession], None] | None, asyncio.AbstractEventLoop | None], None],
-        vars(_native)["register_webtransport_handler"],
-    )
     if handler is None:
-        native_register(None, None)
+        _native_register_webtransport_handler(None, None)
         return
 
     target_loop = loop if loop is not None else asyncio.get_running_loop()
@@ -136,34 +59,7 @@ def register_webtransport_handler(
         task.add_done_callback(active_tasks.discard)
         task.add_done_callback(_log_session_task_error)
 
-    native_register(_on_session, target_loop)
-
-
-def create_webtransport_dispatcher(
-    routes: Mapping[str, WebTransportHandler],
-    *,
-    fallback: WebTransportHandler | None = None,
-) -> WebTransportHandler:
-    """Build a path-routing async WebTransport session dispatcher.
-
-    Args:
-        routes: Mapping of exact request paths (without query string) to handlers.
-        fallback: Optional fallback handler invoked when no exact path matches.
-
-    Returns:
-        An async handler suitable for ``register_webtransport_handler``.
-    """
-    compiled = {path or "/": fn for path, fn in routes.items()}
-
-    async def _dispatch(session: WebTransportSession) -> None:
-        route_path = _strip_query(session.path)
-        target = compiled.get(route_path, fallback)
-        if target is None:
-            await session.close(404, "Not Found")
-            return
-        await target(session)
-
-    return _dispatch
+    _native_register_webtransport_handler(_on_session, target_loop)
 
 
 class WebTransportDispatcher:
@@ -205,3 +101,15 @@ class WebTransportDispatcher:
             await session.close(404, "Not Found")
             return
         await target(session)
+
+
+def _strip_query(path: str) -> str:
+    return path.split("?", 1)[0] or "/"
+
+
+def _log_session_task_error(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("WebTransport session handler failed", exc_info=exc)

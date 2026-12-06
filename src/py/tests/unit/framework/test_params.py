@@ -50,7 +50,7 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.typing import Empty, VertebraError
 
 

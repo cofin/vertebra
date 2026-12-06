@@ -23,8 +23,6 @@ from vertebra.framework._router import (
     put,
 )
 from vertebra.server._fastpath_core import (
-    CompiledRoute,
-    RouteFastPathTable,
     serialize_buffered_response,
     serialize_fastpath_special_result,
 )
@@ -403,16 +401,7 @@ def test_offload_plan_serialization_and_rust_offload_flag(monkeypatch: pytest.Mo
     assert is_rust_offload_active() is True
 
 
-def test_fastpath_core_table_and_serializers() -> None:
-    table = RouteFastPathTable()
-    route = CompiledRoute(
-        handler_id=make_handler_id("GET", "/items/{item_id}"), method="GET", path_template="/items/{item_id:int}"
-    )
-    table.register(route)
-    assert table.get(route.handler_id) == route
-    matched = table.match("GET", "/items/7")
-    assert matched == (route, {"item_id": 7})
-
+def test_fastpath_core_serializers() -> None:
     cursor = ArrowCursor(bytearray(b"ARROW1\x00\x00test"), rows=[(1,)], columns=["id"])
     special = serialize_fastpath_special_result(cursor, default_status=200)
     assert special is not None and special[0] == 200
@@ -482,7 +471,7 @@ def _typed_route_app(seen: list[tuple[Any, ...]]) -> Any:
 def test_router_path_params_bind_like_the_python_split(template: str, path: str, params: dict[str, str]) -> None:
     """Handlers receive the same converted values from `Request.path_params` as from splitting `path`."""
     from vertebra._vertebra import Request
-    from vertebra.server._dispatch import compile_handler_spec
+    from vertebra.server._handler_spec import compile_handler_spec
 
     seen: list[tuple[Any, ...]] = []
     app = _typed_route_app(seen)
@@ -497,7 +486,7 @@ def test_router_path_params_raise_the_same_conversion_error() -> None:
     """A value the converter rejects fails the same way whether it came from the router or the path."""
     from vertebra._vertebra import Request
     from vertebra.framework import Vertebra
-    from vertebra.server._dispatch import compile_handler_spec
+    from vertebra.server._handler_spec import compile_handler_spec
 
     app = Vertebra()
 

@@ -6,7 +6,7 @@ title: "Update docs, changelog, and knowledge"
 description: "Record the moved HandlerSpec path and internal dispatch changes in the changelog, and rewrite knowledge chapters that cite the partition_batch prefix fallback or the pre-split server/_dispatch.py and worker.py paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -51,13 +51,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 42790b7e
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "docs/changelog/knowledge synced, pytest test_examples 20/20, review_setup validate & catalog lint exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 42790b7e
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

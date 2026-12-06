@@ -34,18 +34,6 @@ _FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
     Principal,
 )
 
-
-def _is_seed_type(annotation: Any, seed_types: tuple[type[Any], ...]) -> bool:
-    """Return True when ``annotation`` matches one of ``seed_types`` or its Optional union."""
-    candidate = annotation
-    origin = typing.get_origin(candidate)
-    if origin is typing.Union or origin is types.UnionType:
-        non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
-        if len(non_none) == 1:
-            candidate = non_none[0]
-    return inspect.isclass(candidate) and issubclass(candidate, seed_types)
-
-
 _INTERNAL_WS_HANDLER_NAMES: frozenset[str] = frozenset(
     {
         "_vite_hmr_ws",
@@ -364,3 +352,14 @@ class RouteCollector:
         if len(parts) == 1:
             parts.append("root")
         return ".".join(parts)
+
+
+def _is_seed_type(annotation: Any, seed_types: tuple[type[Any], ...]) -> bool:
+    """Return True when ``annotation`` matches one of ``seed_types`` or its Optional union."""
+    candidate = annotation
+    origin = typing.get_origin(candidate)
+    if origin is typing.Union or origin is types.UnionType:
+        non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
+        if len(non_none) == 1:
+            candidate = non_none[0]
+    return inspect.isclass(candidate) and issubclass(candidate, seed_types)
