@@ -19,6 +19,21 @@ if TYPE_CHECKING:
 
 __all__ = ("ChannelFull", "ChannelLayer")
 
+_channels_exc_mod = import_optional("channels.exceptions")
+_host_channel_full = getattr(_channels_exc_mod, "ChannelFull", None) if _channels_exc_mod is not None else None
+ChannelFull: type[Exception] = (
+    _host_channel_full
+    if isinstance(_host_channel_full, type) and issubclass(_host_channel_full, Exception)
+    else type(
+        "ChannelFull",
+        (Exception,),
+        {
+            "__module__": __name__,
+            "__doc__": "Raised when a channel queue has reached its configured capacity.",
+        },
+    )
+)
+
 
 class ChannelLayer:
     """Drop-in ``CHANNEL_LAYERS`` backend implementing the Django Channels ASGI specification."""
@@ -268,19 +283,6 @@ class ChannelLayer:
         if slot is not None and slot.queue.full():
             msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
             raise ChannelFull(msg)
-
-
-class _FallbackChannelFull(Exception):
-    """Raised when a channel queue has reached its configured capacity."""
-
-
-_channels_exc_mod = import_optional("channels.exceptions")
-
-ChannelFull: type[Exception] = (
-    getattr(_channels_exc_mod, "ChannelFull", _FallbackChannelFull)
-    if _channels_exc_mod is not None
-    else _FallbackChannelFull
-)
 
 
 class _ChannelSlot:

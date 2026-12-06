@@ -16,12 +16,15 @@ if TYPE_CHECKING:
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
     "AsgiFastPathBase",
+    "get_buffered_response_types",
     "get_starlette_request_cls",
     "preseed_request_body",
+    "register_buffered_response_type",
     "serialize_buffered_response",
 )
 
 _BUFFERED_TYPES_LOCK = threading.Lock()
+_REGISTERED_BUFFERED_RESPONSE_TYPES: set[type] = set()
 _CACHED_BUFFERED_RESPONSE_TYPES: frozenset[type] | None = None
 _REQUEST_CLS_LOCK = threading.Lock()
 _CACHED_STARLETTE_REQUEST_CLS: Any | None = None
@@ -131,7 +134,7 @@ def serialize_buffered_response(
     default_status: int = 200,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Serialize an exact-type buffered response without copying its body buffer."""
-    if type(response) not in _get_buffered_response_types():
+    if type(response) not in get_buffered_response_types():
         return None
     if getattr(response, "background", None) is not None:
         return None
@@ -141,6 +144,32 @@ def serialize_buffered_response(
         status_code = int(getattr(response, "status_code", default_status))
         return status_code, list(raw_headers), resp_body
     return None
+
+
+def register_buffered_response_type(cls: type[Any]) -> None:
+    """Register an exact response class as eligible for zero-copy buffered serialization."""
+    global _CACHED_BUFFERED_RESPONSE_TYPES
+    with _BUFFERED_TYPES_LOCK:
+        if cls in _REGISTERED_BUFFERED_RESPONSE_TYPES:
+            return
+        _REGISTERED_BUFFERED_RESPONSE_TYPES.add(cls)
+        if _CACHED_BUFFERED_RESPONSE_TYPES is not None:
+            _CACHED_BUFFERED_RESPONSE_TYPES = _CACHED_BUFFERED_RESPONSE_TYPES | frozenset((cls,))
+
+
+def get_buffered_response_types() -> frozenset[type]:
+    """Return the cached set of exact-type buffered response classes."""
+    global _CACHED_BUFFERED_RESPONSE_TYPES
+    cached = _CACHED_BUFFERED_RESPONSE_TYPES
+    if cached is not None:
+        return cached
+    with _BUFFERED_TYPES_LOCK:
+        cached = _CACHED_BUFFERED_RESPONSE_TYPES
+        if cached is not None:
+            return cached
+        resolved = _build_buffered_response_types()
+        _CACHED_BUFFERED_RESPONSE_TYPES = resolved
+        return resolved
 
 
 def get_starlette_request_cls() -> Any:
@@ -170,8 +199,8 @@ def preseed_request_body(scope: Any, request: Any, body: bytes | None = None) ->
 
 
 def _build_buffered_response_types() -> frozenset[type]:
-    """Collect exact Starlette, FastAPI, and Vertebra buffered Response classes when installed."""
-    candidates: list[type] = []
+    """Collect exact Starlette, FastAPI, and registered buffered Response classes when installed."""
+    candidates: list[type] = list(_REGISTERED_BUFFERED_RESPONSE_TYPES)
     starlette_mod = import_optional("starlette.responses")
     if starlette_mod is not None:
         for name in ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse"):
@@ -184,36 +213,12 @@ def _build_buffered_response_types() -> frozenset[type]:
             cls = getattr(fastapi_mod, name, None)
             if isinstance(cls, type):
                 candidates.append(cls)
-        vertebra_fastapi_mod = import_optional("vertebra.extensions.fastapi.responses")
-        if vertebra_fastapi_mod is not None:
-            candidates.append(vertebra_fastapi_mod.MsgspecJSONResponse)
-    if starlette_mod is not None:
-        vertebra_starlette_mod = import_optional("vertebra.extensions.starlette.responses")
-        if vertebra_starlette_mod is not None:
-            candidates.append(vertebra_starlette_mod.MsgspecJSONResponse)
     return frozenset(candidates)
-
-
-def _get_buffered_response_types() -> frozenset[type]:
-    """Return the cached set of exact-type buffered response classes."""
-    global _CACHED_BUFFERED_RESPONSE_TYPES
-    cached = _CACHED_BUFFERED_RESPONSE_TYPES
-    if cached is not None:
-        return cached
-    with _BUFFERED_TYPES_LOCK:
-        cached = _CACHED_BUFFERED_RESPONSE_TYPES
-        if cached is not None:
-            return cached
-        resolved = _build_buffered_response_types()
-        _CACHED_BUFFERED_RESPONSE_TYPES = resolved
-        return resolved
 
 
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Starlette/FastAPI response types on first attribute access."""
     if name == "BUFFERED_RESPONSE_TYPES":
-        resolved = _get_buffered_response_types()
-        globals()[name] = resolved
-        return resolved
+        return get_buffered_response_types()
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)

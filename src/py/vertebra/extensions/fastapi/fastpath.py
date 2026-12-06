@@ -6,15 +6,15 @@ import contextlib
 import inspect
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import Any, ClassVar, Self, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
 import msgspec
 
 from vertebra.extensions._web.fastpath_base import (
-    BUFFERED_RESPONSE_TYPES,
     AsgiFastPathBase,
+    get_buffered_response_types,
 )
 from vertebra.extensions._web.fastpath_base import (
     get_starlette_request_cls as _get_starlette_request_cls,
@@ -57,6 +57,9 @@ from vertebra.utils.type_guards import (
     is_msgspec_struct_type,
     is_pydantic_model_type,
 )
+
+if TYPE_CHECKING:
+    BUFFERED_RESPONSE_TYPES: frozenset[type]
 
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
@@ -563,7 +566,7 @@ async def _serialize_fastapi_result(
     buffered = serialize_buffered_response(
         result,
         default_status=compiled.status_code,
-        buffered_types=BUFFERED_RESPONSE_TYPES,
+        buffered_types=get_buffered_response_types(),
     )
     if buffered is not None:
         return buffered
@@ -853,3 +856,11 @@ def _build_synthetic_dependant(sig: inspect.Signature, hints: dict[str, Any]) ->
                 )
             )
     return SimpleNamespace(dependencies=tuple(children), security_requirements=())
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve buffered response types on first attribute access."""
+    if name == "BUFFERED_RESPONSE_TYPES":
+        return get_buffered_response_types()
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

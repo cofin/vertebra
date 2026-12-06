@@ -20,6 +20,7 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
+from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
 from vertebra.framework.di import (
     DIContext,
     DIRegistrationError,
@@ -1005,20 +1006,6 @@ class _EntryStatusStore(Protocol):
 @runtime_checkable
 class _SyncClosableStore(Protocol):
     def close(self) -> Any: ...
-
-
-def _ensure_utc(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def _parse_dt(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return _ensure_utc(value)
-    if isinstance(value, str):
-        return _ensure_utc(datetime.fromisoformat(value))
-    return None
 
 
 def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -> TaskStatus:
