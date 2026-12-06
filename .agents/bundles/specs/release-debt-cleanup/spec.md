@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch01-server-runtime
-current_task: null
+current_chapter: ch08-rust-runtime
+current_task: "ch08-rust-runtime:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: d0435909
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: 70fdff55
+last_reviewed_chapter: ch01-server-runtime
+last_reviewed_commit: 70fdff55
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -327,7 +327,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 
 ## 5. Implementation Plan
 
-- [~] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
+- [x] [70fdff55] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
 - [ ] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
 - [ ] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve chapters are planned (`plan_revision: 2`, `plan_commit: a75234db`) with 317 concrete task worksheets (311 `pending`, 0 `blocked`, 6 `deferred`), zero unaudited placeholder sweeps, and zero open Owner Approval Register rows. The owner approved 30 register rows (including scoped approvals for PA-03, PA-06, PA-07, PA-11, PA-19, PA-26, and full approval for PA-27) and declined 6 (PA-14, PA-16, PA-20, PA-29, PA-34, PA-37), leaving `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`, and `ch12:t31` deferred with `deferred_by: "user"`. Execution begins with `ch01-server-runtime:t20` to record the `pre-cleanup` micro-benchmark and Criterion baseline before any chapter edits production code; after `t20`, `ch01-server-runtime`, `ch03-data-plane`, and `ch07-agent` proceed in parallel, followed by `ch08-rust-runtime` (after `ch01`), `ch02-framework` (after `ch01` and `ch08`), and `ch09-rust-drivers` (after `ch08`).
+`ch01-server-runtime` is `completed` and reviewed at `70fdff55` (`18` completed, `1` deferred `t14`). `11` chapters remain (`ch08-rust-runtime` next to unblock `ch02-framework` and `ch09-rust-drivers`, followed by `ch02`, `ch06`, `ch03`, `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
 
 Provenance: [^pyproject], [^makefile].
 
