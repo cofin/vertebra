@@ -40,7 +40,10 @@ from vertebra.typing import ImproperConfigurationError, IntegrityError, MissingD
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
+    from vertebra._storage import AsyncObjectStore as NativeAsyncObjectStore
+    from vertebra._storage import ObjectMeta as NativeObjectMeta
     from vertebra._storage import StorageBuffer
+    from vertebra._storage import SyncObjectStore as NativeSyncObjectStore
 
 __all__ = (
     "AsyncGcpIdTokenCache",
@@ -229,7 +232,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
 
-class _BaseObjectStore:
+class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectStore]:
     """Base class providing fail-closed target validation, native backend binding, and URL signing helpers."""
 
     __slots__ = (
@@ -294,7 +297,7 @@ class _BaseObjectStore:
                 msg = f"Local storage root {str(root_path)!r} does not exist and create_dirs is disabled"
                 raise ImproperConfigurationError(msg)
             self._local_root = root_path
-        self._native: Any = None
+        self._native: NativeStoreT | None = None
 
     @property
     def url(self) -> str:
@@ -646,7 +649,7 @@ class _BaseObjectStore:
             if self._signing.endpoint:
                 self._options.setdefault("endpoint", self._signing.endpoint)
 
-    def _require_native(self) -> Any:
+    def _require_native(self) -> NativeStoreT:
         """Return the bound native store instance or raise RuntimeError if closed."""
         if self._native is None:
             msg = "ObjectStore handle is closed"
@@ -751,14 +754,14 @@ class _BaseObjectStore:
         cls._validate_expected_hex("expected_md5", expected_md5, 32)
 
     @classmethod
-    def _native_to_put_result(cls, native_meta: Any, fallback_etag: str = "") -> PutResult:
+    def _native_to_put_result(cls, native_meta: NativeObjectMeta) -> PutResult:
         """Convert a native ObjectMeta instance into a PutResult."""
         path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
         return PutResult(
             path=path,
             size=size,
             last_modified=last_modified,
-            etag=(etag or fallback_etag) or None,
+            etag=etag or f"{size:016x}",
             version=version,
             content_type=content_type,
             attributes=attributes,
@@ -768,7 +771,7 @@ class _BaseObjectStore:
         )
 
     @classmethod
-    def _native_to_object_meta(cls, native_meta: Any) -> ObjectMeta:
+    def _native_to_object_meta(cls, native_meta: NativeObjectMeta) -> ObjectMeta:
         """Convert a native ObjectMeta instance into an ObjectMeta."""
         path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
         return ObjectMeta(
@@ -1322,7 +1325,7 @@ class _BaseObjectStore:
         return [self._key(source) for source in sources], self._key(dst)
 
 
-class SyncObjectStore(_BaseObjectStore):
+class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     """Synchronous object store supporting zero-copy buffers, blocking I/O, and multi-cloud URL signing."""
 
     __slots__ = ()
@@ -1452,9 +1455,7 @@ class SyncObjectStore(_BaseObjectStore):
                 expected_md5=expected_md5,
                 kms_key_name=kms_key_name,
             )
-        etag = native_meta.etag
-        fallback_etag = "" if etag else f"{int(native_meta.size):016x}"
-        return self._native_to_put_result(native_meta, fallback_etag)
+        return self._native_to_put_result(native_meta)
 
     def put_file(
         self,
@@ -1479,7 +1480,7 @@ class SyncObjectStore(_BaseObjectStore):
             expected_md5=expected_md5,
             kms_key_name=kms_key_name,
         )
-        return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
+        return self._native_to_put_result(native_meta)
 
     def upload_many(
         self,
@@ -1500,7 +1501,7 @@ class SyncObjectStore(_BaseObjectStore):
         native_metas = self._require_native().put_files(
             [(key, str(local)) for key, local in sources], concurrency=concurrency
         )
-        return [self._native_to_put_result(meta, f"{int(meta.size):016x}") for meta in native_metas]
+        return [self._native_to_put_result(meta) for meta in native_metas]
 
     def put_multipart(
         self,
@@ -1532,7 +1533,7 @@ class SyncObjectStore(_BaseObjectStore):
         """
         source_keys, dst_key = self._compose_keys(sources, dst)
         native_meta = self._require_native().compose(source_keys, dst_key, content_type=content_type)
-        return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
+        return self._native_to_put_result(native_meta)
 
     def put_stream(
         self,
@@ -1579,8 +1580,7 @@ class SyncObjectStore(_BaseObjectStore):
             with contextlib.suppress(Exception):
                 upload.abort()
             raise
-        fallback_etag = "" if getattr(native_meta, "etag", None) else f"{int(native_meta.size):016x}"
-        return self._native_to_put_result(native_meta, fallback_etag)
+        return self._native_to_put_result(native_meta)
 
     def get(self, path: str, *, expected_sha256: str | None = None) -> bytes:
         """Read full object bytes for the given key."""
@@ -1936,7 +1936,7 @@ class SyncObjectStore(_BaseObjectStore):
         return self._presign(path, method="PUT", expires_in_secs=expires_in_secs, timestamp=timestamp)
 
 
-class AsyncObjectStore(_BaseObjectStore):
+class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     """Asynchronous object store supporting zero-copy buffers, Tokio awaitables, and multi-cloud URL signing."""
 
     __slots__ = ()
@@ -2053,8 +2053,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_md5=expected_md5,
             kms_key_name=kms_key_name,
         )
-        fallback_etag = "" if getattr(native_meta, "etag", None) else f"{int(native_meta.size):016x}"
-        return self._native_to_put_result(native_meta, fallback_etag)
+        return self._native_to_put_result(native_meta)
 
     async def put_file(
         self,
@@ -2079,7 +2078,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_md5=expected_md5,
             kms_key_name=kms_key_name,
         )
-        return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
+        return self._native_to_put_result(native_meta)
 
     async def upload_many(
         self,
@@ -2100,7 +2099,7 @@ class AsyncObjectStore(_BaseObjectStore):
         native_metas = await self._require_native().put_files(
             [(key, str(local)) for key, local in sources], concurrency=concurrency
         )
-        return [self._native_to_put_result(meta, f"{int(meta.size):016x}") for meta in native_metas]
+        return [self._native_to_put_result(meta) for meta in native_metas]
 
     async def put_multipart(
         self,
@@ -2132,7 +2131,7 @@ class AsyncObjectStore(_BaseObjectStore):
         """
         source_keys, dst_key = self._compose_keys(sources, dst)
         native_meta = await self._require_native().compose(source_keys, dst_key, content_type=content_type)
-        return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
+        return self._native_to_put_result(native_meta)
 
     async def put_stream(
         self,
@@ -2183,8 +2182,7 @@ class AsyncObjectStore(_BaseObjectStore):
             with contextlib.suppress(Exception):
                 await upload.abort()
             raise
-        fallback_etag = "" if getattr(native_meta, "etag", None) else f"{int(native_meta.size):016x}"
-        return self._native_to_put_result(native_meta, fallback_etag)
+        return self._native_to_put_result(native_meta)
 
     async def get(self, path: str, *, expected_sha256: str | None = None) -> bytes:
         """Asynchronously read an object from the store via Rust Tokio awaitable."""

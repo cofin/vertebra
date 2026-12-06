@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
+    from vertebra._storage import ObjectMeta as NativeObjectMeta
     from vertebra.storage._config import PutResult
     from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
 
@@ -602,11 +603,10 @@ class _WritableFileMixin:
             "kms_key_name": self._kms_key_name,
         }
 
-    def _finalize_result(self, native_meta: Any) -> None:
+    def _finalize_result(self, native_meta: NativeObjectMeta) -> None:
         self._upload = None
         self._closed = True
-        fallback_etag = "" if getattr(native_meta, "etag", None) else f"{int(native_meta.size):016x}"
-        self._result = self._store._native_to_put_result(native_meta, fallback_etag)
+        self._result = self._store._native_to_put_result(native_meta)
 
 
 class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
