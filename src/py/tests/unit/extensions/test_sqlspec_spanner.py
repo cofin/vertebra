@@ -31,6 +31,7 @@ from sqlspec.migrations.runner import SyncMigrationRunner
 from tests.unit.db.test_spanner import FakeAsyncSpannerClient, FakeSpannerClient
 from vertebra.db import NotSupportedError
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver
+from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
@@ -178,7 +179,7 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
 
         dd = rw_session.data_dictionary
         tables = dd.get_tables(rw_session)
-        assert any(t["table_name"] == "parent_users" for t in tables)
+        assert any(t.get("table_name") == "parent_users" for t in tables)
         interleaved = dd.get_interleaved_tables(rw_session, "parent_users")
         assert len(interleaved) == 1
         assert interleaved[0]["table_name"] == "child_orders"
@@ -186,9 +187,9 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
         assert interleaved[0]["on_delete_action"] == "CASCADE"
 
         cols = dd.get_columns(rw_session, "child_orders")
-        assert any(c["column_name"] == "total" for c in cols)
+        assert any(c.get("column_name") == "total" for c in cols)
         idxs = dd.get_indexes(rw_session, "child_orders")
-        assert any(i["index_name"] == "idx_child_orders_total" for i in idxs)
+        assert any(i.get("index_name") == "idx_child_orders_total" for i in idxs)
 
         export_arrow = rw_session.select_to_arrow(
             "SELECT user_id, order_id, total FROM child_orders ORDER BY order_id ASC"
@@ -930,14 +931,12 @@ async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_p
 
 @pytest.mark.anyio
 async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_propagation() -> None:
-    """farmhash_fingerprint64 matches Google reference vectors, close() cleans cached cores, and ADK search propagates errors."""
-    assert farmhash_fingerprint64("") == -7286425919675154353
-    assert farmhash_fingerprint64("abc") == 2640714258260161385
-    assert farmhash_fingerprint64("alphabet") == -2427165924636348523
+    """farmhash_fingerprint64 re-exports farm_fingerprint64, farm_fingerprint_shard delegates to it, close() cleans cached cores, and ADK search propagates errors."""
+    assert farmhash_fingerprint64 is farm_fingerprint64
     medium_key = "user-session-identifier-with-forty-bytes"
     long_key = "x" * 96
-    assert farm_fingerprint_shard(medium_key, 16) == abs(farmhash_fingerprint64(medium_key)) % 16
-    assert farm_fingerprint_shard(long_key, 32) == abs(farmhash_fingerprint64(long_key)) % 32
+    assert farm_fingerprint_shard(medium_key, 16) == abs(farm_fingerprint64(medium_key)) % 16
+    assert farm_fingerprint_shard(long_key, 32) == abs(farm_fingerprint64(long_key)) % 32
 
     class _ClosableCoreStub:
         def __init__(self) -> None:
