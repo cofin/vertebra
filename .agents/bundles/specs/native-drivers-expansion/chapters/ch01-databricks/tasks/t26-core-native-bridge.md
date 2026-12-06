@@ -3,7 +3,7 @@ type: Task
 id: "ch01-databricks:t26"
 chapter_id: ch01-databricks
 title: "Implement DatabricksCore"
-description: "Add DatabricksCore to load vertebra._databricks lazily, build sync and async native clients with the right token argument, and encode parameters to JSON."
+description: "Add DatabricksCore to load vertebra._databricks lazily with typed TYPE_CHECKING imports, build sync and async native clients with the right token argument, and encode parameters to JSON."
 worksheet_format: compact
 status: stable
 state: pending
@@ -20,10 +20,10 @@ read_set:
 files:
   - src/py/vertebra/db/adapters/databricks/core.py
 tests:
-  - src/py/tests/unit/db/test_databricks_core.py
+  - src/py/tests/unit/db/adapters/databricks/test_core.py
 estimated_loc: 260
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,6 +33,9 @@ sources:
   - id: bigquery-core
     resource: src/py/vertebra/db/adapters/bigquery/core.py
     title: "Reference ensure_module native client helper"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "R1 typed native seams, R5 Python layout, and R8 lint rules"
 tags:
   - databricks
   - core
@@ -43,18 +46,20 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/py/vertebra/db/adapters/databricks/core.py` with `DatabricksCore` (`REQ-13`, `REQ-14`).
+Add `src/py/vertebra/db/adapters/databricks/core.py` with `DatabricksCore` (`REQ-13`, `REQ-14`) [^bigquery-core] and unit tests at `src/py/tests/unit/db/adapters/databricks/test_core.py`.
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/adapters/bigquery/core.py:51-85` — `ensure_module(..., package=..., extra=...)` pattern.
+- `src/py/vertebra/db/adapters/bigquery/core.py:51-85` — `ensure_module(..., package=..., extra=...)` pattern [^bigquery-core].
 - `src/py/vertebra/db/adapters/databricks/config.py:1-80` — `DatabricksConfig`, `effective_host_and_path`.
 - `src/py/vertebra/db/adapters/databricks/auth.py:1-60` — `DatabricksTokenProvider`.
 - `src/py/vertebra/_databricks.pyi:1-80` — Native client constructor.
 
 ## Contracts & Edge Cases
 
-- `load_native_module() -> Any` calls `ensure_module("vertebra._databricks", package="vertebra-core[databricks]", extra="databricks")`.
+- Module and class ordering follow R5: docstring, imports, `TYPE_CHECKING`, `__all__` sorted per `RUF022`, public symbols, private helpers; no function-scoped imports (`PLC0415`), no `BLE001`/`S110`/`S112`, Pyright unnecessary rules clean, and complexity within workspace limits [^cleanup-spec].
+- **Typed native bridge (R1):** import `AsyncDatabricksClient` and `SyncDatabricksClient` from `vertebra._databricks` (plus `ModuleType` from `types` or a typed module `Protocol`) under `TYPE_CHECKING` so `load_native_module() -> ModuleType`, `create_sync_rust_client(config) -> SyncDatabricksClient`, and `create_async_rust_client(config) -> AsyncDatabricksClient` use real stub types instead of `Any` [^cleanup-spec].
+- `load_native_module()` calls `ensure_module("vertebra._databricks", package="vertebra-core[databricks]", extra="databricks")`.
 - `build_token_provider(config) -> DatabricksTokenProvider` maps config auth fields one-to-one.
 - `create_sync_rust_client(config)` and `create_async_rust_client(config)` pass `token=` when the provider `is_static()`, and `token_provider=provider.make_callback()` otherwise. Exactly one is passed.
 - `config.token_provider` set by the caller passes through as `token_provider`.
@@ -78,14 +83,16 @@ Add `src/py/vertebra/db/adapters/databricks/core.py` with `DatabricksCore` (`REQ
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/db/test_databricks_core.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/databricks/core.py src/py/tests/unit/db/test_databricks_core.py
+uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/test_core.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/db/adapters/databricks/core.py src/py/tests/unit/db/adapters/databricks/test_core.py
 uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/core.py
 ```
 
 ## Acceptance Criteria
 
+- Native client factory methods return `SyncDatabricksClient` and `AsyncDatabricksClient` typed via `TYPE_CHECKING` with no `Any`.
 - Native clients always receive exactly one of `token` or `token_provider`.
 - `pytest`, `ruff check`, and `mypy` exit `0`.
 
 [^bigquery-core]: `src/py/vertebra/db/adapters/bigquery/core.py` — Reference core helper.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1 typed native seams, R5 Python layout, and R8 lint rules.

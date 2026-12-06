@@ -29,8 +29,8 @@ files:
 tests:
   - src/rs/vertebra-core/tests/it/broker.rs
 estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -53,7 +53,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Reduce `vertebra-core/src/broker.rs` wrapper ladders to one function per behavior and remove comments that restate code [^scout-rust-runtime]. Class: `equivalent`. The header-v1 branch in `ShmCache::validate_header_layout` belongs to blocked `t22`. The file split belongs to `t14`.
+Reduce `vertebra-core/src/broker.rs` wrapper ladders to one function per behavior and remove comments that restate code [^scout-rust-runtime]. Class: `equivalent`. The header-v1 branch in `ShmCache::validate_header_layout` belongs to `t22` (PA-23). The file split belongs to `t14`.
 
 ## Bounded Read Manifest
 

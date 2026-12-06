@@ -60,8 +60,8 @@ files:
   - CHANGELOG.md
 tests: []
 estimated_loc: 150
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -86,7 +86,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Bring `.agents/bundles/knowledge/**` in line with the moved and deleted Rust items from this chapter's unblocked tasks [^root-spec] [^chapter-spec]. Blocked tasks `t20` to `t23` update their own docs and CHANGELOG lines. No production code changes.
+Bring `.agents/bundles/knowledge/**` in line with the moved and deleted Rust items from this chapter's internal tasks (`t01`–`t19`) [^root-spec] [^chapter-spec]. Approved public-change tasks `t20` to `t23` update their own docs and CHANGELOG lines. No production code changes.
 
 ## Bounded Read Manifest
 
@@ -99,7 +99,7 @@ Bring `.agents/bundles/knowledge/**` in line with the moved and deleted Rust ite
 - Remove deleted symbols (`validate_jwt`, `RateLimiter` in core guards, `dispatch_shm`, wrapper names, `current_unix_ms`) from prose. Mention `vertebra-core/src/sigv4.rs` and `util.rs` helpers where the chapter describes signing or clocks.
 - Do not add `verified:` entries or bump `generated:`; the archive step owns that.
 - Keep OKF rules: no standalone `---` body rules, no history notes, truth blocks at most 40 lines.
-- `CHANGELOG.md` gets no entry for equivalent internal Rust changes. Blocked tasks `t20` to `t23` run after this task and write their own CHANGELOG and knowledge edits.
+- `CHANGELOG.md` gets no entry for equivalent internal Rust changes. Approved public-change tasks `t20` to `t23` run after this task and write their own CHANGELOG and knowledge edits.
 - If any `docs/**` page cites a moved Rust path, update it too and add the file to the commit.
 
 ## Test Matrix

@@ -26,8 +26,8 @@ files:
 tests:
   - src/py/tests/unit/extensions/litestar/
 estimated_loc: 2300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -39,7 +39,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout-tests-other
@@ -73,7 +73,7 @@ Class: `equivalent` (pure move).
 - Before deleting the old file, run `git grep -n -F "<old path>"` and `git grep -n -F "<old basename>"`. Update every hit in `.agents/bundles/**`, `.agents/skills/**`, `docs/**`, `Makefile`, `.github/workflows/**`, and `.pre-commit-config.yaml` in this task, including OKF `sources:` resources and `[^id]:` footnotes.
 - Count tests before and after with `uv run --no-sync pytest <old and new paths> --collect-only -q | tail -1`. The totals match.
 - Targets: `extensions/litestar/test_fastpath.py`, `extensions/litestar/test_router.py`, `extensions/litestar/test_offload.py`. If chapter 10 already created files with these names, append to them.
-- `unit/extensions/` belongs to chapter 10. Chapter 10 (`ch10-tests-data:t48`) creates `extensions/litestar/` with its `__init__.py`; this task adds files to that directory and does not recreate `__init__.py`.
+- `unit/extensions/` belongs to chapter 10. Chapter 10 (`ch10-tests-data:t37`) creates `extensions/litestar/` with its `__init__.py`; this task adds files to that directory and does not recreate `__init__.py`.
 
 ## Test Matrix
 

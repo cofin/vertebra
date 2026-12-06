@@ -37,8 +37,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_native_mount.py"
   - "src/py/tests/unit/agent/test_mcp_client_wire.py"
 estimated_loc: 180
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -93,6 +93,7 @@ Collapse three repeated idioms into shared helpers (scout findings 11, 12, 13)[^
 - Delete `AsgiMCPApp._close_async_stream`; its two callers use `aclose_quietly`. `_WsgiStreamIterator.close` calls `self._portal.call(aclose_quietly, self._stream)`.
 - Replace the inline `getattr(stream, "aclose")` plus `suppress(BaseException)` blocks in `a2a/routes.py`, `plugin.py`, and `mcp/stdio.py` with `aclose_quietly`.
 - Delete `bridge._maybe_await`; its callers import `maybe_await`.
+- Hot-path perf guard: keep inline `x = f(); if inspect.isawaitable(x): x = await x` on hot per-request MCP and A2A paths (`MCPCore._handle_http`, tool dispatch) instead of `await maybe_await(f())`, because `maybe_await` allocates a coroutine object on every synchronous callback. Use `maybe_await` only on cold or lifecycle paths (bridge, teardown, registration, async DAG workflow steps).
 - Keep `suppress(BaseException)` semantics exactly; changing cancellation behavior is out of scope.
 
 ## Test Matrix

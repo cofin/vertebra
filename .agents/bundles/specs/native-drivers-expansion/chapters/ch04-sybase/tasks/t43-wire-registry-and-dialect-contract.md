@@ -10,18 +10,20 @@ state: pending
 priority: P2
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch04-sybase:t42"
+  - "ch04-sybase:t41"
 read_set:
   - "src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES"
   - "src/py/vertebra/db/registry.py::provide_driver"
-  - "src/py/tests/unit/db/test_db_unified_driver_contracts.py:1195-1212"
+  - "src/py/tests/unit/db/driver/test_contracts.py"
+  - "src/py/tests/unit/db/test_registry.py"
 files:
   - src/py/vertebra/db/registry.py
 tests:
-  - src/py/tests/unit/db/test_db_unified_driver_contracts.py
+  - src/py/tests/unit/db/driver/test_contracts.py
+  - src/py/tests/unit/db/test_registry.py
 estimated_loc: 35
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,7 +35,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: registry
@@ -58,12 +60,14 @@ Make `DatabaseRegistry` dispatch `sybase://` and `sybases://`. `SYBASE_DIALECT_T
 
 - `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES`
 - `src/py/vertebra/db/registry.py::provide_driver`
-- `src/py/tests/unit/db/test_db_unified_driver_contracts.py:1195-1212`
+- `src/py/tests/unit/db/driver/test_contracts.py`
+- `src/py/tests/unit/db/test_registry.py`
 
 ## Contracts & Edge Cases
 
 - `registry.py`: import `SybaseConfig`; under `TYPE_CHECKING` import both drivers; add them to `AnyDatabaseConfig`, `AnyDatabaseDriver`, `AnySyncDatabaseDriver`, and `REGISTERED_CONFIG_TYPES`; add `@overload` entries where `provide_driver` declares per-config overloads.
-- `test_db_unified_driver_contracts.py`: append `SYBASE_DIALECT_TAG` and assert `len(tags) == 16` and `set(tags) == set(range(1, 17))`.
+- `src/py/tests/unit/db/driver/test_contracts.py`: append `SYBASE_DIALECT_TAG` and assert `len(tags) == 16` and `set(tags) == set(range(1, 17))`.
+- `src/py/tests/unit/db/test_registry.py`: assert `sybase://` and `sybases://` scheme dispatch to `SybaseConfig` with distinct TLS defaults.
 
 ## Test Matrix
 
@@ -76,7 +80,7 @@ Make `DatabaseRegistry` dispatch `sybase://` and `sybases://`. `SYBASE_DIALECT_T
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/db/test_sybase_config.py src/py/tests/unit/db/test_sybase_core.py src/py/tests/unit/db/test_sybase_sync_driver.py src/py/tests/unit/db/test_sybase_async_driver.py src/py/tests/unit/db/test_db_unified_driver_contracts.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/ src/py/tests/unit/db/driver/test_contracts.py src/py/tests/unit/db/test_registry.py -q --tb=short
 uv run --no-sync python -c "from vertebra.db.registry import SCHEME_REGISTRY; from vertebra.db.adapters.sybase import SybaseConfig; assert SCHEME_REGISTRY['sybase'] is SybaseConfig and SCHEME_REGISTRY['sybases'] is SybaseConfig"
 uv run --no-sync mypy src/py/vertebra/db/adapters/sybase src/py/vertebra/db/registry.py
 ```

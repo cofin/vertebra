@@ -21,8 +21,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/codec.rs
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -45,13 +45,13 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/codec.rs` with the value, schema, option, and result types shared by REST and Thrift, plus HTTP path routing and parameter handling (`REQ-10`, `REQ-12`).
+Add `src/codec.rs` with the value, schema, option, and result types shared by REST and Thrift, plus HTTP path routing and parameter handling (`REQ-10`, `REQ-12`) [^root-spec] [^bigquery-codec].
 
 Add `pub mod codec;` to `src/lib.rs`. REST serde structs belong to `t07`.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-bigquery/src/codec.rs:1-120` — Cell value and parameter JSON conventions.
+- `src/rs/vertebra-bigquery/src/codec.rs:1-120` — Cell value and parameter JSON conventions [^bigquery-codec].
 - `src/rs/vertebra-databricks/src/errors.rs:1-60` — `DatabricksError` variants.
 - `src/rs/vertebra-databricks/src/lib.rs:1-30` — Module declarations.
 

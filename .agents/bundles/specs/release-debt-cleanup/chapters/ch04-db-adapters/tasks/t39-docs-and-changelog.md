@@ -13,6 +13,7 @@ depends_on:
   - "ch04-db-adapters:t31"
   - "ch04-db-adapters:t32"
   - "ch04-db-adapters:t33"
+  - "ch04-db-adapters:t38"
 read_set:
   - CHANGELOG.md
   - docs/reference/db.md
@@ -31,8 +32,8 @@ files:
   - .agents/bundles/knowledge/domains/data/database-driver-limitations.md
 tests: []
 estimated_loc: 120
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -44,7 +45,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -65,7 +66,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Bring docs in step with this chapter (R9). Deferred register rows get no CHANGELOG entry. [^scout-db-adapters] [^chapter-spec] [^root-spec]
+Bring docs, knowledge chapters, and the final `CHANGELOG.md` / removed-symbol grep gate in step with all chapter 4 changes (R9), including approved PA-10, PA-11, PA-31, and PA-32 outcomes. [^scout-db-adapters] [^chapter-spec] [^root-spec]
 
 ## Bounded Read Manifest
 
@@ -74,9 +75,9 @@ Bring docs in step with this chapter (R9). Deferred register rows get no CHANGEL
 
 ## Contracts & Edge Cases
 
-- This task covers unblocked work only. Each blocked task (`t34`–`t38`) adds its own CHANGELOG entry and doc edits when its register row is approved.
+- `t34`–`t38` write their individual `CHANGELOG.md` entries in serial order (`t34 -> t35 -> t36 -> t37 -> t38`); this task runs after `t38` to reconcile `CHANGELOG.md`, update `docs/reference/db.md`, `docs/usage/databases.md`, and `docs/usage/cloud-dialers.md`, sync the three knowledge chapters, and run the final removed-symbol grep gate.
 - Knowledge chapters cite `db/adapters/_gcp.py`, `spanner/_farmhash.py`, `spanner/_queue_schema.py`, `spanner/_queue_sql.py`, `postgres/_dsn.py`, and the per-engine `_base.py` pattern by path and symbol, with no line numbers.
-- Docs use only names that exist after the chapter.
+- Docs use only names that exist after the chapter (`parse_dsn_params_sync`, `AsyncOracleDriver.exec_returning`, `hash_slot`).
 - Knowledge edits keep OKF frontmatter and footnotes matched.
 
 ## Test Matrix
@@ -90,7 +91,7 @@ Bring docs in step with this chapter (R9). Deferred register rows get no CHANGEL
 
 ```bash
 uv run --no-sync python -m tools.scripts.review_setup validate
-! git grep -n -F -e pgbouncer_mode -e to_redis_config -e redis_hash_slot -- docs .agents/bundles/knowledge
+! git grep -n -F -e pgbouncer_mode -e to_redis_config -e redis_hash_slot -e valkey_hash_slot -e exec_returning_async -- docs .agents/bundles/knowledge
 ```
 
 ## Acceptance Criteria

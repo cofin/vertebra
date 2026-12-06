@@ -2,8 +2,8 @@
 type: Task
 id: "ch03-db2:t15"
 chapter_id: ch03-db2
-title: "Implement shared PyO3 config, token, and lease helpers"
-description: "Add build_config_from_kwargs, the Python token provider bridge, run_sync, and the single-release lease slot shared by sync and async classes."
+title: "Implement shared PyO3 config and token helpers"
+description: "Add build_config_from_kwargs, the Python token provider bridge, and redacted_repr while reusing vertebra-db run_sync_with_completion_queue, LeaseSlot, py_bytes, and arrow_ffi."
 worksheet_format: compact
 status: stable
 state: pending
@@ -13,15 +13,17 @@ depends_on:
   - "ch03-db2:t03"
   - "ch03-db2:t14"
 read_set:
-  - "src/rs/vertebra-mssql/src/lib.rs:51-67"
+  - "src/rs/vertebra-db/src/py_async.rs:1-65"
   - "src/rs/vertebra-db/src/lease_guard.rs:1-60"
+  - "src/rs/vertebra-db/src/py_bytes.rs::copy_bytes_like"
+  - "src/rs/vertebra-db/src/arrow_ffi.rs:1-60"
 files:
   - src/rs/vertebra-db2/src/py_common.rs
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
-estimated_loc: 200
-plan_revision: 3
-plan_commit: ca4b96e4
+estimated_loc: 140
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -33,40 +35,48 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
-  - id: mssql-lib
-    resource: src/rs/vertebra-mssql/src/lib.rs
-    title: "Reference SyncCompletionQueue GIL detach helper"
+  - id: db-py-async
+    resource: src/rs/vertebra-db/src/py_async.rs
+    title: "Shared PyO3 Tokio bridge and hoisted run_sync_with_completion_queue"
   - id: lease-guard
     resource: src/rs/vertebra-db/src/lease_guard.rs
-    title: "LeaseGuard single-release contract"
+    title: "Shared LeaseGuard and hoisted LeaseSlot single-release contract"
+  - id: cleanup-py-bytes
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    title: "Hoisted vertebra_db::py_bytes critical-section buffer helpers"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "R3 shared helpers and PA-22 mutex poison recovery policy"
 tags:
   - db2
   - rust
   - pyo3
 ---
 
-# Implement shared PyO3 config, token, and lease helpers
+# Implement shared PyO3 config and token helpers
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/py_common.rs` and add `pub mod py_common;` to `src/lib.rs`. Sync and async PyO3 classes (`t16`, `t17`, `t18`) share these helpers instead of copying them.
+Implement `src/rs/vertebra-db2/src/py_common.rs` and add `pub mod py_common;` to `src/lib.rs`. Reuse hoisted `vertebra_db::py_async::run_sync_with_completion_queue` [^db-py-async], `vertebra_db::lease_guard::LeaseSlot` [^lease-guard], `vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer}` [^cleanup-py-bytes], and `vertebra_db::arrow_ffi` instead of re-implementing them locally [^cleanup-spec]. Sync and async PyO3 classes (`t16`, `t17`, `t18`) share `build_config_from_kwargs` and `redacted_repr` from this module.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-mssql/src/lib.rs:51-67` [^mssql-lib]
-- `src/rs/vertebra-db/src/lease_guard.rs:1-60` [^lease-guard]
+- `src/rs/vertebra-db/src/py_async.rs:1-65`
+- `src/rs/vertebra-db/src/lease_guard.rs:1-60`
+- `src/rs/vertebra-db/src/py_bytes.rs::copy_bytes_like`
+- `src/rs/vertebra-db/src/arrow_ffi.rs:1-60`
 
 ## Contracts & Edge Cases
 
-- `pub(crate) fn run_sync<F, T>(py: Python<'_>, fut: F) -> T` runs `fut` on `db_runtime_handle()` under `py.detach` with `SyncCompletionQueue`.
+- Re-export or import hoisted `vertebra_db::py_async::run_sync_with_completion_queue` and `vertebra_db::lease_guard::LeaseSlot` directly from `vertebra-db` (`pyo3` feature); do not define local `run_sync` or `LeaseSlot` duplicates.
 - `pub(crate) fn build_config_from_kwargs(dsn: Option<&str>, kwargs: Option<&Bound<'_, PyDict>>) -> Result<Db2ClientConfig, Db2Error>` accepts `dsn`, `host`, `port`, `database`, `user`, `password`, `application_name`, `current_schema`, `security`, `secmec`, `tls_enabled`, `tls_profile`, `trust_server_certificate`, `ca_pem`, `server_name`, `krb_token`, `krb_principal`, `token_provider`, `connect_timeout_ms`, `query_timeout_ms`, `pool_min_size`, `pool_max_size`, `statement_cache_capacity`, `fetch_batch_size`, `lob_chunk_size`, then calls `Db2ClientConfig::validate`. Unknown keys raise `Db2Error::programming`.
-- `krb_token` accepts `bytes` or `bytearray` (read under `with_critical_section`) and becomes `Db2TokenSource::Static`; empty bytes fail.
+- Extract `krb_token` and `ca_pem` using `vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer}` (critical-section safe for `bytearray` and contiguous buffers); empty bytes fail.
 - `token_provider` must be a sync callable. It becomes `Db2TokenSource::Provider` wrapping `Py<PyAny>`; each call runs `Python::attach(|py| callable.call0(py)?.extract::<Vec<u8>>())`. An awaitable or non-bytes result returns `Db2Error::config("token_provider must return bytes")`.
 - `krb_token` together with `token_provider` raises `Db2Error::config`.
-- `pub(crate) struct LeaseSlot` wraps `Mutex<Option<LeaseGuard>>`: `attach(release)`, `release()`, and `Drop` all release at most once.
+- Any `std::sync::Mutex` lock in this module recovers via `.unwrap_or_else(PoisonError::into_inner)` or `vertebra_db::py_cursor::lock_state` (PA-22) [^cleanup-spec].
 - `pub(crate) fn redacted_repr(class: &str, cfg: &Db2ClientConfig) -> String` omits password and tokens.
 
 ## Test Matrix
@@ -75,11 +85,11 @@ Implement `src/rs/vertebra-db2/src/py_common.rs` and add `pub mod py_common;` to
 | --- | --- | --- |
 | Kwargs override DSN | `dsn` plus `port=50010` | Port `50010`. |
 | Unknown kwarg | `foo=1` | `Db2Error::programming`. |
-| Static token | `krb_token=b"t"`, `pool_max_size=5` | `Gssapi` auth, `pool_max_size == 1`. |
+| Static token | `krb_token=bytearray(b"t")`, `pool_max_size=5` | `Gssapi` auth via `py_bytes`, `pool_max_size == 1`. |
 | Provider token | `token_provider=lambda: b"t"` | `Provider` source; calling it returns `b"t"`. |
 | Bad provider result | `token_provider=lambda: "x"` | `Db2Error::config`. |
 | Both token forms | `krb_token` and `token_provider` | `Db2Error::config`. |
-| Lease single release | `attach`, `release`, drop | Python callback runs once. |
+| Lease single release | `LeaseSlot` `attach`, `release`, drop | Python callback runs once. |
 | Repr redaction | password and token set | Neither appears. |
 
 ## Verification
@@ -91,8 +101,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 ## Acceptance Criteria
 
-- Sync and async classes share one kwargs parser, token bridge, and lease slot.
+- Sync and async classes share one kwargs parser and token bridge, and reuse `run_sync_with_completion_queue`, `LeaseSlot`, and `py_bytes` from `vertebra-db` with zero local copies.
 - Provider tokens are fetched per connect through a sync Python call.
 
-[^mssql-lib]: `src/rs/vertebra-mssql/src/lib.rs` — Reference SyncCompletionQueue GIL detach helper.
-[^lease-guard]: `src/rs/vertebra-db/src/lease_guard.rs` — LeaseGuard single-release contract.
+[^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Shared PyO3 Tokio bridge and hoisted `run_sync_with_completion_queue`.
+[^lease-guard]: `src/rs/vertebra-db/src/lease_guard.rs` — Shared `LeaseGuard` and hoisted `LeaseSlot` single-release contract.
+[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R3 shared helpers and PA-22 mutex poison recovery policy.

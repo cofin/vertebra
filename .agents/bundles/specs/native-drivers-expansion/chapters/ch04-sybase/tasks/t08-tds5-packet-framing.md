@@ -22,8 +22,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/tds/packet.rs
 estimated_loc: 260
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -35,7 +35,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: research-dossier
@@ -67,10 +67,10 @@ Implement TDS 5.0 packet headers, chunked writes, and reads that cross packet bo
 - `#[repr(u8)] pub enum PacketType`: `Query = 0x01`, `Login = 0x02`, `Rpc = 0x03`, `Reply = 0x04`, `Attention = 0x06`, `Bulk = 0x07`, `Normal = 0x0F`; `TryFrom<u8>` returns `SybaseError::protocol` on unknown bytes.
 - `pub struct PacketHeader { packet_type, status: u8, length: u16, channel: u16, packet_number: u8, window: u8 }` with `decode(&[u8; 8])` (rejects `length < 8`) and `encode() -> [u8; 8]` (big-endian `length` and `channel`).
 - `pub fn encode_attention_packet() -> [u8; 8]` returns `[0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00]`.
-- `pub async fn write_tds_message<W: AsyncWrite + Unpin>(writer, packet_type, payload, packet_size)` splits payload into `packet_size.max(512) - 8` byte chunks, sets `STATUS_EOM` only on the last packet, emits one header-only packet for an empty payload, increments `packet_number` modulo `256`, and flushes.
+- `pub async fn write_tds_message<W: AsyncWrite + Unpin>(writer, packet_type, payload, packet_size)` splits payload into `packet_size.max(512) - 8` byte chunks, sets `STATUS_EOM` only on the last packet, emits one header-only packet for an empty payload, increments `packet_number` modulo `256`, coalesces each 8-byte header with its payload chunk via `write_vectored` (`IoSlice`) or a single reused frame buffer (never two separate socket writes per packet), and flushes once after the final packet.
 - `pub struct TdsPacketStream` (`BytesMut` buffer, position, `eom_reached`, `max_message_bytes`):
   - `read_exact_bytes(reader, dst)` crosses packet boundaries and returns `SybaseError::connection_failure` on early EOF.
-  - `read_full_message(reader, max_bytes) -> (PacketType, u8, Vec<u8>)` reassembles one message and returns `SybaseError::protocol` above `max_bytes`.
+  - `read_full_message(reader, max_bytes) -> (PacketType, u8, Bytes)` reassembles one message directly in `BytesMut` and returns `Bytes` via `freeze()` without copying into a separate `Vec<u8>`, returning `SybaseError::protocol` above `max_bytes`.
 
 ## Test Matrix
 
@@ -94,7 +94,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib tds::packe
 ## Acceptance Criteria
 
 - [ ] Headers reject lengths below `8` and unknown packet types.
-- [ ] Chunked writes and boundary-crossing reads neither drop nor duplicate bytes.
+- [ ] Chunked writes coalesce header and payload per packet without separate header writes, and `read_full_message` returns `Bytes` without a `BytesMut -> Vec<u8>` copy.
 - [ ] `cargo test --lib tds::packet::` passes with all eight matrix rows.
 
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility dossier for pure-Rust companion driver wheels.

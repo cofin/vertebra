@@ -12,21 +12,22 @@ verification_strategy: behavior_tdd
 depends_on:
   - "ch02-mongodb:t25"
 read_set:
-  - "src/py/vertebra/db/adapters/mongodb/_sync.py"
+  - "src/py/vertebra/db/adapters/mongodb/_base.py::_MongoDBDriverBase"
+  - "src/py/vertebra/db/adapters/mongodb/_sync.py::SyncMongoDBDriver"
 files:
   - src/py/vertebra/db/adapters/mongodb/_sync.py
 tests:
-  - src/py/tests/unit/db/test_mongodb_sync_driver.py
+  - src/py/tests/unit/db/adapters/mongodb/test_driver.py
 estimated_loc: 230
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
@@ -42,11 +43,12 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add the query methods to `SyncMongoDBDriver` in `_sync.py` from `t25`, with tests appended to `test_mongodb_sync_driver.py` [^root-spec].
+Add the query methods to `SyncMongoDBDriver` in `_sync.py` from `t25`, with `mode`-parametrized query tests appended to `src/py/tests/unit/db/adapters/mongodb/test_driver.py` [^root-spec].
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/adapters/mongodb/_sync.py` — Driver class from `t25`.
+- `src/py/vertebra/db/adapters/mongodb/_base.py::_MongoDBDriverBase` — Shared non-I/O base class from `t25`.
+- `src/py/vertebra/db/adapters/mongodb/_sync.py::SyncMongoDBDriver` — Driver class from `t25`.
 
 ## Contracts & Edge Cases
 
@@ -58,6 +60,7 @@ Signatures (keyword-only after the positional arguments shown):
 - `aggregate_arrow(collection, pipeline, *, database=None, schema=None, max_time_ms=None, allow_disk_use=None, batch_size=None) -> ArrowCursor`.
 - `schema` accepts `Mapping[str, str] | Sequence[tuple[str, str]] | None` and passes through `normalize_arrow_schema`.
 - `find("")` raises `ImproperConfigurationError`; calls after `close()` raise `InterfaceError`.
+- Omit docstrings on `@overload` stubs (`D418`) and keep the file clean under R5 ordering and Pyright unnecessary rules.
 
 ## Test Matrix
 
@@ -71,9 +74,10 @@ Signatures (keyword-only after the positional arguments shown):
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/db/test_mongodb_sync_driver.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/_sync.py src/py/tests/unit/db/test_mongodb_sync_driver.py
-uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/_sync.py src/py/tests/unit/db/test_mongodb_sync_driver.py
+uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/test_driver.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/_sync.py src/py/tests/unit/db/adapters/mongodb/test_driver.py
+uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/_sync.py src/py/tests/unit/db/adapters/mongodb/test_driver.py
+uv run --no-sync pyright src/py/vertebra/db/adapters/mongodb/_sync.py
 ```
 
 ## Acceptance Criteria

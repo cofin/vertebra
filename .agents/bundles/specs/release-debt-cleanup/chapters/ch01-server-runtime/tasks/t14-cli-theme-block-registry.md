@@ -3,10 +3,12 @@ type: Task
 id: "ch01-server-runtime:t14"
 chapter_id: ch01-server-runtime
 title: "Delete the CLI theme block registry (PA-29)"
-description: "Delete register_startup_block, register_shutdown_block, get_startup_blocks, get_shutdown_blocks, and the render helpers in cli/theme.py, which nothing in production registers into."
+description: "Deferred: PA-29 declined by user because register_startup_block and register_shutdown_block are end-user plugin hooks rendered by cli/banner/renderer.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: deferred
+deferred_by: "user"
+deferred_reason: "PA-29 declined: register_startup_block and register_shutdown_block are end-user plugin hooks rendered by cli/banner/renderer.py"
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -27,20 +29,18 @@ tests:
   - src/py/tests/unit/cli/test_cli_theme.py
   - src/py/tests/unit/cli
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
-state_revision: 1
+plan_revision: 2
+plan_commit: a75234db
+state_revision: 2
 claimed_by: null
 claimed_at: null
-blocked_reason: null
-unblock_condition: null
 next_step: null
 last_verified_at: null
 last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -59,40 +59,32 @@ tags:
 
 ## Objective & Scope Boundary
 
-`cli/theme.py` keeps two module lists, `_STARTUP_BLOCKS` and `_SHUTDOWN_BLOCKS`, that nothing in production fills [^scout]. The register functions are documented in the CLI knowledge chapter [^cli-knowledge]. The root spec treats a documented dead symbol as public, so this task implements register row PA-29 and stays blocked until the owner approves it. Class: `behavior_change`, public.
+Deferred by user decision: PA-29 is declined because `register_startup_block` and `register_shutdown_block` in `cli/theme.py` [^scout] are end-user plugin hooks rendered by `cli/banner/renderer.py` and documented in the CLI knowledge chapter [^cli-knowledge]. No files are modified; the registry remains part of the public CLI surface.
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/cli/theme.py`: `register_startup_block`, `register_shutdown_block`, `get_startup_blocks`, `get_shutdown_blocks`, `render_startup_blocks`, `render_shutdown_blocks`, `_STARTUP_BLOCKS`, `_SHUTDOWN_BLOCKS`, `__all__`.
+- `src/py/vertebra/cli/theme.py`: `register_startup_block`, `register_shutdown_block`, `get_startup_blocks`, `get_shutdown_blocks`, `render_startup_blocks`, `render_shutdown_blocks`.
 - `src/py/vertebra/cli/banner/renderer.py` calls to `render_startup_blocks` and `render_shutdown_blocks`.
 - `.agents/bundles/knowledge/domains/framework/cli.md` lines naming the registry.
 
 ## Contracts & Edge Cases
 
-- Confirm no producer: `git grep -n -w register_startup_block` and `register_shutdown_block` show only `theme.py`, its test, and the knowledge chapter. Check `src/py/vertebra/extensions` for plugin hooks too.
-- Delete the six functions and two lists, and remove the two render calls from `banner/renderer.py`.
-- Delete the registry tests in `test_cli_theme.py`; keep tests of `Console` and the theme constants.
-- Remove the registry sentence from `cli.md` in present tense.
-- Add one entry to `docs/changelog/index.md` for the removed registry, and mirror it in `CHANGELOG.md` if that file carries release notes.
+- Keep `register_startup_block`, `register_shutdown_block`, `get_startup_blocks`, `get_shutdown_blocks`, `render_startup_blocks`, `render_shutdown_blocks`, and the renderer hooks unchanged.
+- No downstream task depends on `t14`.
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
-| Startup banner | Banner renderer tests in `src/py/tests/unit/cli` | Same output, no block section |
-| Theme suite | `test_cli_theme.py` | Passes without registry tests |
+| Theme registry preserved | `test_cli_theme.py` | Existing registry tests stay passing |
 
 ## Verification
 
-```bash
-uv run --no-sync pytest src/py/tests/unit/cli -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/cli src/py/tests/unit/cli
-```
+No execution required while `state: deferred`.
 
 ## Acceptance Criteria
 
-- `git grep -n "register_startup_block\|render_startup_blocks"` returns only changelog files.
-- The CLI suite and Ruff pass.
+- Task remains `deferred` with `cli/theme.py`, `cli/banner/renderer.py`, and `cli.md` untouched.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md` — Scout finding 14, CLI part.
 [^cli-knowledge]: `.agents/bundles/knowledge/domains/framework/cli.md` — Knowledge chapter that documents the block registry.

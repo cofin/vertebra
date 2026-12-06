@@ -24,17 +24,17 @@ files:
   - pyproject.toml
   - uv.lock
 tests:
-  - src/py/tests/unit/db/test_mongodb_core.py
+  - src/py/tests/unit/db/adapters/mongodb/test_core.py
 estimated_loc: 270
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-core
     resource: src/py/vertebra/db/adapters/redis/core.py
@@ -59,7 +59,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Create `src/py/vertebra/db/adapters/mongodb/core.py` with `src/py/tests/unit/db/test_mongodb_core.py`, and update root `pyproject.toml` and `uv.lock` in the same task [^redis-core] [^root-pyproject]. `check_extras.py` fails if `extra="mongodb"` exists without a declared extra, or the reverse; `test_check_extras_bidirectional_parity_on_repo` runs it in pytest [^check-extras]. `build_ci_wheels.py` and `Makefile` live in `t31`.
+Create `src/py/vertebra/db/adapters/mongodb/core.py` with `src/py/tests/unit/db/adapters/mongodb/test_core.py`, and update root `pyproject.toml` and `uv.lock` in the same task [^redis-core] [^root-pyproject]. `check_extras.py` fails if `extra="mongodb"` exists without a declared extra, or the reverse; `test_check_extras.py` runs it in pytest [^check-extras]. `verify_wheels.py`, `build_ci_wheels.py`, and `Makefile` live in `t31`.
 
 ## Bounded Read Manifest
 
@@ -95,27 +95,27 @@ In root `pyproject.toml` (all versions equal `[tool.bumpversion].current_version
 - `build_mongodb_client_kwargs` passes `use_aws_rds_ca=False`, because `MongoDBConfig` already injected the CA.
 - `normalize_arrow_schema` rejects non-string names or types with `ImproperConfigurationError`.
 - `uv lock` reads static metadata from `src/rs/vertebra-mongodb/pyproject.toml` (`t02`).
+- Follow R5/R8 rules: `__all__` sorted per `RUF022`, top-level imports only (no `PLC0415`), no `BLE001`/`S110`/`S112`, clean under Pyright unnecessary rules and Ruff complexity limits, no inline `#` comments.
 - Tests stay offline; they do not import `vertebra._mongodb`.
 
 ## Public-Seam Test Blueprint
 
-In `test_mongodb_core.py`:
+In `src/py/tests/unit/db/adapters/mongodb/test_core.py`:
 
 1. `test_adapt_oidc_callback_variants` — provider stub, zero-arg callable, one-arg callable, and `None`.
 2. `test_build_kwargs_sets_oidc_mechanism_and_copies_fields` — OIDC defaults, DocumentDB `retry_writes=False`, and `tls_ca_pem` reach the kwargs.
 3. `test_normalize_arrow_schema` — mapping, sequence, `None`, and bad entries.
 4. `test_load_native_mongodb_raises_missing_dependency` — `sys.modules["vertebra._mongodb"] = None` raises `MissingDependencyError` matching `vertebra-core\[mongodb\]`.
-5. `test_root_pyproject_wires_mongodb_extra` — `mongodb` extra, uv source, and three bumpversion entries exist; the pin equals `[tool.bumpversion].current_version`.
 
 ## Verification
 
 ```bash
 uv lock
-uv run --no-sync pytest src/py/tests/unit/db/test_mongodb_core.py -q --tb=short
-uv run --no-sync pytest src/py/tests/unit/build/test_packaging_and_pgo.py -k check_extras -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/test_core.py src/py/tests/unit/tools/test_check_extras.py -q --tb=short
 uv run --no-sync python tools/scripts/check_extras.py
-uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/core.py src/py/tests/unit/db/test_mongodb_core.py
-uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/core.py src/py/tests/unit/db/test_mongodb_core.py
+uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/core.py src/py/tests/unit/db/adapters/mongodb/test_core.py
+uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/core.py src/py/tests/unit/db/adapters/mongodb/test_core.py
+uv run --no-sync pyright src/py/vertebra/db/adapters/mongodb/core.py
 ```
 
 ## Acceptance Criteria

@@ -34,8 +34,8 @@ tests:
   - "src/rs/vertebra-mssql/tests/tds_wire_loopback.rs"
   - "src/rs/vertebra-spanner/tests/spanner_wire_tests.rs"
 estimated_loc: 320
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

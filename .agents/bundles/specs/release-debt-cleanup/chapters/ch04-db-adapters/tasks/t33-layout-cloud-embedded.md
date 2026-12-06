@@ -31,9 +31,9 @@ tests:
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
   - src/py/tests/unit/db/test_duckdb_driver.py
   - src/py/tests/unit/db/test_sqlite_driver.py
-estimated_loc: 0
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 150
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -45,7 +45,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -78,9 +78,9 @@ Apply the layout rules to the remaining packages. Class `equivalent`. [^scout-db
 - Module order: docstring, imports, `TYPE_CHECKING` block, `__all__`, public definitions, private definitions.
 - Class order: `__slots__`, class variables, `__init__`, properties, public methods, private methods.
 - Module-level private helpers used by one class become private static methods of that class.
-- Rename private `*_sync`/`*_async` methods inside `Sync*`/`Async*` classes to the unsuffixed name, for example `_ensure_token_sync` to `_ensure_token`.
+- Apply the naming rule for private methods: on a sync-only or async-only class, drop the `_sync`/`_async` suffix to the regular name; on a mixed class, suffix both `_sync` and `_async` and remove the unsuffixed name.
+- Sync-only/async-only suffix drops: rename `SyncBigQueryDriver._run_query_sync` -> `_run_query`, `AsyncBigQueryDriver._run_query_async` -> `_run_query`, and `AsyncDuckDBDriver._refresh_dynamic_secrets_async` -> `_refresh_dynamic_secrets`.
 - No body changes beyond the moves and private renames.
-- Private renames here include `_run_query_sync`, `_run_query_async`, and `_refresh_dynamic_secrets_async`.
 
 ## Test Matrix
 

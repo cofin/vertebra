@@ -11,8 +11,9 @@ priority: P2
 verification_strategy: characterization
 depends_on:
   - "ch11-tests-core:t02"
+  - "ch11-tests-core:t05"
   - "ch11-tests-core:t06"
-  - "ch11-tests-core:t07"
+  - "ch11-tests-core:t17"
 read_set:
   - src/py/tests/unit/framework/
   - src/py/tests/unit/codegen/
@@ -52,8 +53,8 @@ tests:
   - src/py/tests/unit/test_typing.py
   - src/py/tests/unit/cli/test_plugin_registry.py
 estimated_loc: 5300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -65,7 +66,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout-tests-other
@@ -117,10 +118,10 @@ Class: `equivalent` (pure move and rename).
 | `framework/queue_test_doubles.py` | `framework/_queue_doubles.py` | matches `agent/_cache_doubles.py` naming |
 | `cli/test_realtime_offload.py` | `cli/test_plugin_registry.py` | it tests `vertebra.cli.plugin_registry` |
 
-- Update every importer of `queue_test_doubles`, including `unit/extensions/litestar/test_queues.py`, where `ch10-tests-data:t48` moved `test_litestar_ecosystem_queues.py`. Change only that import line.
+- Update every importer of `queue_test_doubles`, including `unit/extensions/litestar/test_queues.py`, where `ch10-tests-data:t37` moved `test_litestar_ecosystem_queues.py`. Change only that import line.
 - Replace `src/py/tests/unit/framework/test_typing.py` with `src/py/tests/unit/test_typing.py` in `allowed_private_typing`.
 - `unit/codegen/test_codegen_valibot.py` uses `parents[5]`; recompute for the new depth.
-- `unit/build/codegen/` already exists from `ch10-tests-data:t48`, with `__init__.py` and `test_codegen_suite.py`. Move the `unit/codegen/*` files in beside them; do not recreate `__init__.py` or touch `test_codegen_suite.py`. Add `__init__.py` to `unit/cache/`.
+- `unit/build/codegen/` already exists from `ch10-tests-data:t37`, with `__init__.py` and `test_codegen_suite.py`. Move the `unit/codegen/*` files in beside them; do not recreate `__init__.py` or touch `test_codegen_suite.py`. Add `__init__.py` to `unit/cache/`.
 
 ## Test Matrix
 

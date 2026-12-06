@@ -36,8 +36,8 @@ tests:
   - src/py/tests/unit/server/test_wsgi.py
   - src/py/tests/unit/extensions/test_fastapi_plugin.py
 estimated_loc: 220
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -49,7 +49,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -73,7 +73,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`AsgiRunner` builds scopes from duck-typed request objects through a 60-line stub builder whose docstring says it serves tests [^scout]. `AsgiRunner`, `RsgiAdapter`, and `WsgiAdapter` are documented [^server-reference], so this is the adapter half of PA-04 [^root-spec]. Class: `behavior_change`, public. This task runs after `t09` and after `t18` reordered `_asgi/_runner.py`. It leaves the trailer-frame code in `_runner.py` to `ch08` (PA-21).
+`AsgiRunner` builds scopes from duck-typed request objects through a 60-line stub builder whose docstring says it serves tests [^scout]. `AsgiRunner`, `RsgiAdapter`, and `WsgiAdapter` are documented [^server-reference], so this is the adapter half of approved PA-04 [^root-spec]. Class: `behavior_change`, public. This task runs after `t09` and before `t12` and `t18`. It leaves the trailer-frame code in `_runner.py` to `ch08` (PA-21).
 
 Keep: `RsgiAdapter.__call__` and `WsgiAdapter.__call__` acceptance of `RequestBatch | Iterable[Request]`. Keep `AsgiRunner._resolve_fastpath` probes of host-framework app state, which are foreign objects.
 

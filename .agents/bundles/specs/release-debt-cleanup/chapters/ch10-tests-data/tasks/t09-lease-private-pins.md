@@ -11,8 +11,7 @@ priority: P1
 verification_strategy: characterization
 depends_on:
   - "ch10-tests-data:t01"
-  - "ch10-tests-data:t02"
-  - "ch10-tests-data:t06"
+  - "ch10-tests-data:t03"
 read_set:
   - src/py/tests/unit/extensions/test_shm_lease_broker.py
   - src/py/tests/unit/db/test_db_unified_driver_contracts.py
@@ -27,8 +26,8 @@ tests:
   - src/py/tests/unit/db/test_db_unified_driver_contracts.py
   - src/py/tests/unit/db/test_oracle_adapter.py
 estimated_loc: 150
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -40,7 +39,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec

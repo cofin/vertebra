@@ -14,12 +14,14 @@ read_set:
   - "tools/benchmarks/fixtures.py"
   - "tools/benchmarks/adapters/sql.py"
   - "tools/benchmarks/apps/data_frameworks.py"
+  - "tools/benchmarks/targets.py"
   - "tools/docs/generate_cli_docs.py"
   - "tools/benchmarks/adapters/base.py::from_postgres_report"
 files:
   - "tools/benchmarks/fixtures.py"
   - "tools/benchmarks/adapters/sql.py"
   - "tools/benchmarks/apps/data_frameworks.py"
+  - "tools/benchmarks/targets.py"
   - "tools/docs/generate_cli_docs.py"
   - "tools/benchmarks/adapters/base.py"
 tests:
@@ -28,8 +30,8 @@ tests:
   - "src/py/tests/unit/tools/test_data_apps_frameworks.py"
   - "src/py/tests/unit/tools/test_cli_docs.py"
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -41,7 +43,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -70,13 +72,14 @@ Benchmark tools probe symbols that pinned dependencies always export, and pyrigh
 - `tools/benchmarks/fixtures.py`: the three `import_optional` call sites followed by `getattr(mod, name, None)` and `callable()` or `hasattr()` [^fixtures]
 - `tools/benchmarks/adapters/sql.py`: the four `getattr`/`callable` probes inside `_sqlspec_adapter_classes`, `_build_aa_bench_types`, and the SQLSpec and Advanced Alchemy capture functions [^sql-adapter]
 - `tools/benchmarks/apps/data_frameworks.py` `isinstance(..., bytes)` that pyright reports as always true
+- `tools/benchmarks/targets.py:97` `getattr(scope, "proto", "http")` probe on typed scope
 - `tools/docs/generate_cli_docs.py` `str is None` comparison
 - `tools/benchmarks/adapters/base.py::from_postgres_report` docstring
 
 ## Contracts & Edge Cases
 
 - After `import_optional`, use direct attribute access. A missing symbol now raises `AttributeError` instead of a silent skip; class `behavior_change`, internal.
-- Delete the always-true `isinstance` and the impossible `is None` branch. Class `equivalent`.
+- Delete the always-true `isinstance` and the impossible `is None` branch, and replace `getattr(scope, "proto", "http")` at `tools/benchmarks/targets.py:97` with direct typed attribute access. Class `equivalent`.
 - `from_postgres_report` is live: `capture_postgres_adapter_report` calls it. Keep the function and replace "legacy" in its docstring with a plain description.
 - Keep list: `getattr(sys, "_is_gil_enabled", None)` in `adapters/base.py` stays (Python 3.12 lacks it) [^scout].
 

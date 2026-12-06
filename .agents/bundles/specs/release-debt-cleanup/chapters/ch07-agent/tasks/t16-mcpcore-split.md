@@ -13,7 +13,6 @@ depends_on:
   - "ch07-agent:t03"
   - "ch07-agent:t04"
   - "ch07-agent:t06"
-  - "ch07-agent:t12"
 read_set:
   - "src/py/vertebra/agent/mcp/service.py::MCPCore"
   - "src/py/vertebra/agent/mcp/service.py::_PendingServerRequest"
@@ -38,8 +37,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_native_mount.py"
   - "src/py/tests/unit/agent/test_mcp_tasks_wire.py"
 estimated_loc: 4400
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -77,7 +76,7 @@ Split `mcp/service.py` along the scout's seams (scout section 3, R6)[^scout-agen
 
 ## Bounded Read Manifest
 
-- `mcp/service.py`, read in full after `t03`, `t04`, `t06`, and `t12` land
+- `mcp/service.py`, read in full after `t03`, `t04`, and `t06` land
 - `docs/reference/mcp.md` (`::: vertebra.agent.mcp.service.MCPCore`)
 
 ## Contracts & Edge Cases

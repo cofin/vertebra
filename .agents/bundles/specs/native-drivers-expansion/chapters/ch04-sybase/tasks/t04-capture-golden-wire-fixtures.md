@@ -20,8 +20,8 @@ files:
   - src/rs/vertebra-sybase/tests/fixtures/*.bin
 tests: []
 estimated_loc: 200
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,11 +33,11 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: pytest-databases-sybase
-    resource: pytest_databases.docker.sybase::provide_sybase_service
+    resource: https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py
     title: "Sybase container service (datagrip/sybase:16.0, port 5000)"
   - id: go-dblib-login
     resource: https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go
@@ -102,6 +102,6 @@ uv run --no-sync python -c "import pathlib; d = pathlib.Path('src/rs/vertebra-sy
 - [ ] The README records the LOGIN record length, row format token, negotiation message id, `UNITEXT` format, and `BIGDATETIMEN`/`BIGTIMEN` format bytes.
 - [ ] The capture script passes Ruff and Mypy.
 
-[^pytest-databases-sybase]: `pytest_databases.docker.sybase::provide_sybase_service` — Sybase container service (datagrip/sybase:16.0, port 5000).
+[^pytest-databases-sybase]: `https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py` — Sybase container service (datagrip/sybase:16.0, port 5000).
 [^go-dblib-login]: `https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go` — Apache-2.0 TDS 5.0 login record field order and widths.
 [^go-dblib-auth]: `https://github.com/SAP/go-dblib/blob/main/tds/login.go` — Apache-2.0 ENCRYPT4 negotiation and LOGPWD3, REMPWD3, SYMKEY replies.

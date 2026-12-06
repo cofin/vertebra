@@ -3,7 +3,7 @@ type: Task
 id: "ch04-sybase:t28"
 chapter_id: ch04-sybase
 title: "Implement the PyO3 AsyncSybaseCursor"
-description: "Create cursor_async.rs exposing a frozen async PEP 249-shaped cursor returning awaitables through spawn_rust_db_task_with_attr."
+description: "Create cursor_async.rs exposing a frozen immutable_type async PEP 249-shaped cursor backed by vertebra_db::py_cursor helpers and spawn_rust_db_task_with_attr."
 worksheet_format: compact
 status: stable
 state: pending
@@ -21,8 +21,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/cursor_async.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -34,7 +34,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-cursor
@@ -67,7 +67,7 @@ Expose the async cursor in Rust. Add `mod cursor_async;` to `lib.rs`. [^mssql-cu
 
 ## Contracts & Edge Cases
 
-- `#[pyclass(name = "AsyncSybaseCursor", module = "vertebra._sybase", frozen)]` with the sync cursor's properties.
+- `#[pyclass(name = "AsyncSybaseCursor", module = "vertebra._sybase", frozen, immutable_type)] pub struct AsyncSybaseCursor` (`immutable_type` is required for `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`), sharing non-I/O properties through `SybaseCursorCore` and using `vertebra_db::py_cursor::{BufferedCursorState, lock_state, BufferedExecutingGuard}` (`BufferedExecutingGuard` never calls `Python::attach` in `Drop`, keeping Tokio worker drops GIL-safe).
 - Async methods return `TaskAwaitable` or `ReadyAwaitable` through `spawn_rust_db_task_with_attr(..., SYBASE_COMPLETION_DRAINER_ATTR)`: `execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`, `close`, `__aenter__`, `__aexit__`, `__aiter__`, `__anext__`.
 - Buffered fetches return `ReadyAwaitable` without a runtime hop.
 - Closed cursors raise `InterfaceError("cursor is closed")`.
@@ -89,7 +89,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib cursor_asy
 
 ## Acceptance Criteria
 
-- [ ] `AsyncSybaseCursor` uses the Sybase drainer attribute.
+- [ ] `AsyncSybaseCursor` declares `frozen, immutable_type`, reuses `vertebra_db::py_cursor::{BufferedCursorState, lock_state, BufferedExecutingGuard}`, and uses the Sybase drainer attribute.
 - [ ] `cargo test --lib cursor_async::` passes with all three matrix rows.
 
 [^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs` — Reference PyO3 PEP 249 sync and async cursors.

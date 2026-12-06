@@ -3,7 +3,7 @@ type: Task
 id: "ch01-server-runtime:t01"
 chapter_id: ch01-server-runtime
 title: "Remove scheduler, batch, and per-batch recomputation checks"
-description: "Type the async dispatch path on EventLoopPool and RequestBatch, delete hasattr scheduler probes, and hoist per-batch constants in Worker._process_batch to startup."
+description: "Type the async dispatch path on EventLoopPool and RequestBatch, delete hasattr scheduler probes, hoist per-batch constants in Worker._process_batch to startup, and keep the sync-native result ladder inline."
 worksheet_format: compact
 status: stable
 state: pending
@@ -31,8 +31,8 @@ tests:
   - src/py/tests/unit/server/test_worker_exceptions.py
   - src/py/tests/unit/ffi/test_ffi.py
 estimated_loc: 140
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -44,7 +44,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -65,7 +65,7 @@ tags:
 
 Delete duck typing on Vertebra's own scheduler and batch types in the async dispatch path, and compute per-batch constants once at startup [^scout]. Class: `equivalent` in production. Tests that pass a bare event loop as the scheduler move onto `EventLoopPool` [^loops].
 
-Out of scope: the `if not async_mode:` branch of `dispatch_batch` (deleted by `t06`), `vr_cls` (`t07`), `error_handler` (`t08`), and `getattr` on `Request` (`t09`).
+Out of scope: the `if not async_mode:` branch of `dispatch_batch` (`t06`), `vr_cls` (`t07`), `error_handler` (`t08`), and `getattr` on `Request` (`t09`).
 
 ## Bounded Read Manifest
 
@@ -83,7 +83,7 @@ Out of scope: the `if not async_mode:` branch of `dispatch_batch` (deleted by `t
 - Hoist `can_use_drive_native` inputs that are fixed at startup (`self._error_handler is None`, `loop_pool.size == 1`) into one boolean computed in `Worker.run` and passed to `_process_batch`. Replace `getattr(loop_pool, "size", 1)` with `loop_pool.size`.
 - Compute `_has_custom_not_found(base_ctx)` once per worker, not per unmatched request.
 - Test the reserved handler id at most once per request.
-- Keep the inline form wherever a helper would add a call frame per request.
+- Perf guard: keep the sync-native result ladder inline inside `Worker._process_batch`; never extract a per-request helper call frame (such as `_route_sync_result(...)`) inside the sync-native inner loop.
 
 ## Test Matrix
 
@@ -103,13 +103,14 @@ uv run --no-sync pytest src/py/tests/unit/server/test_hotpath_dispatch_and_freet
 make bench-micro
 ```
 
-Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` and `asgi_dispatch_batch` results in `verification_evidence`. `t20` adds `dispatch_compiled_batch`.
+Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch`, `dispatch_compiled_async_batch`, and `asgi_dispatch_batch` results in `verification_evidence`.
 
 ## Acceptance Criteria
 
 - `git grep -nE 'hasattr\((scheduler|adapter|a), ' src/py/vertebra/server/_dispatch.py` returns only lines inside the `if not async_mode:` branch.
 - `getattr(loop_pool, "size"` no longer appears in `server/worker.py`.
-- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch`.
+- The sync-native result ladder stays inline inside `Worker._process_batch`.
+- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch` or `dispatch_compiled_async_batch`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md` — Scout findings 7 and 8.
 [^loops]: `src/py/vertebra/server/_loops.py` — EventLoopPool.

@@ -28,8 +28,8 @@ tests:
   - src/py/tests/unit/server/test_asgi.py
   - src/py/tests/unit/storage/test_gcs_token_refresh.py
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -54,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Rename Rust-internal `Native*` names that break the clean-break naming rule [^product-guidelines] [^scout-rust-runtime]. Class: `equivalent`; no Python-visible name changes. The `_NativeBatchLoopCallback` pyclass and its Rust struct `NativeBatchLoopCallback` belong to blocked `t22`. Broker `Task 2.1` banners belong to `t03`.
+Rename Rust-internal `Native*` names that break the clean-break naming rule [^product-guidelines] [^scout-rust-runtime]. Class: `equivalent`; no Python-visible name changes. The `_NativeBatchLoopCallback` pyclass and its Rust struct `NativeBatchLoopCallback` belong to `t22` (PA-23). Broker `Task 2.1` banners belong to `t03`.
 
 ## Bounded Read Manifest
 

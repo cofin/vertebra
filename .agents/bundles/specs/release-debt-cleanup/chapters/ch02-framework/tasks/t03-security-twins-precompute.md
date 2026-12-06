@@ -22,8 +22,8 @@ tests:
   - src/py/tests/unit/framework/test_security.py
   - src/py/tests/unit/framework/test_framework_subdomains.py
 estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -34,7 +34,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -60,7 +60,7 @@ Class `equivalent`. All edits stay in `src/py/vertebra/framework/security.py` [^
 - **Twins:** move the shared non-I/O prelude of `verify_token` and `verify_token_sync` (header parse, clock read, cached lookup) and the post-lookup error into private methods so each twin keeps only its lock and fetch calls. Merge the Bearer parsing in `JWTAuthGuard.verify_header` and `JWKSVerifier.verify_header` into one module function that takes the scheme.
 - **Context providers:** `SecurityPlugin._make_sync_context_provider` and `_make_async_context_provider` share their header and client-address reads; move those into one private method.
 - **Precompute:** `SecurityPlugin._is_excluded_path` normalizes every pattern on every request. Normalize patterns once at plugin construction and pass the normalized tuple into the guards.
-- **Typed reads:** in `JWKSVerifier._lookup_key`, read `jwk_set.keys` and `key.key_id` directly instead of `list(getattr(...))`, if the PyJWT `PyJWKSet` type guarantees them. In `_decode_request_raw_path`, read `request.raw_path` directly; the stub types it as `bytes`.
+- **Typed reads:** in `JWKSVerifier._lookup_key`, read `jwk_set.keys` and `key.key_id` directly instead of `list(getattr(...))`, if the PyJWT `PyJWKSet` type guarantees them. In `_decode_request_raw_path`, read `request.raw_path` directly; the stub types it as `bytes` [^native-stub].
 
 ## Bounded Read Manifest
 
@@ -75,7 +75,7 @@ Class `equivalent`. All edits stay in `src/py/vertebra/framework/security.py` [^
 - Keep list items in this file stay: config `__post_init__` checks, `RequestPathAudience`, `OidcInvokerGuard.__init__`, JWT claim checks, `_principal_from_claims`.
 - Empty, whitespace, or non-`str` tokens still raise `ValueError`; non-Bearer or non-`str` headers still return `None`.
 - The exclude match result is identical for every pattern in `SecurityConfig.exclude_paths`, `CsrfConfig.exclude_paths`, and `RateLimitConfig.exclude_paths`.
-- `RateLimitGuard`, `RateLimiter`, `enable_iap`, and `Native*` aliases stay; `t10` and `t11` own them.
+- `RateLimitGuard`, `RateLimiter`, `enable_iap`, and `Native*` aliases stay here; `t10` and `t11` remove them next before `t14` splits `security.py`.
 - Run `make bench-micro` before the change and after it, and record the `di_guard_invoke` medians in the commit message. `ch01-server-runtime:t20` adds these cases. A regression beyond the `make bench-check` threshold reverts the commit and blocks the task with the numbers.
 
 ## Test Matrix

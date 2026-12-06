@@ -6,13 +6,13 @@ title: "Rename mixed sync and async store methods"
 description: "Replace get_sync/set_sync on the Starlette and FastAPI CacheStore and aget-style methods on Flask cache classes with the Sync*/Async* class split, as decided under PA-16."
 worksheet_format: compact
 status: stable
-state: blocked
+state: deferred
 priority: P3
 verification_strategy: regression_tdd
 depends_on:
-  - "ch06-host-frameworks:t15"
   - "ch06-host-frameworks:t21"
   - "ch06-host-frameworks:t22"
+  - "ch06-host-frameworks:t25"
   - "ch06-host-frameworks:t27"
 read_set:
   - "src/py/vertebra/extensions/starlette/store.py::CacheStore"
@@ -33,13 +33,13 @@ tests:
   - src/py/tests/unit/extensions/test_fastapi_plugin.py
   - src/py/tests/unit/extensions/test_flask_plugin.py
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
-blocked_reason: "Owner approval pending for PA-16"
-unblock_condition: "Root spec Owner Approval Register marks PA-16 approved"
+deferred_by: "user"
+deferred_reason: "PA-16 declined: starlette/store.py already exports SyncCacheStore and AsyncCacheStore (name collision) and mixed sync/async host stores (including Flask aget/aset) match host-framework ergonomics"
 next_step: null
 last_verified_at: null
 last_verified_commit: null
@@ -66,7 +66,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implements register row PA-16 (scout finding 14, class `behavior_change`, public) [^scout] [^root-spec]. The register recommendation is "Decide", so apply only the option the owner approves.
+Deferred by user decision: register row PA-16 is declined because `starlette/store.py` already exports `SyncCacheStore` and `AsyncCacheStore` (name collision) and mixed sync/async host stores (including Flask `aget`/`aset`) match host-framework ergonomics (scout finding 14, class `behavior_change`, public) [^scout] [^root-spec].
 
 - `starlette/store.py::CacheStore` and `fastapi/store.py::CacheStore` mix `get_sync`/`set_sync` with async `get`/`set`. Split into `SyncCacheStore` and `AsyncCacheStore` sharing non-I/O members through a base (settled sync/async rule).
 - `flask/cache.py::CacheBackend` and `_FlaskCachingBackendImpl` mix sync `get` with `aget`, `aset`, `aget_many`, and `aset_many`.

@@ -20,11 +20,11 @@ chapters:
   - ch11-tests-core
   - ch12-tooling-enforcement
 current_chapter: ch01-server-runtime
-current_task: ch01-server-runtime:t01
+current_task: "ch01-server-runtime:t20"
 planning_quality: standard
 planning_degraded_reason: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 last_verified_checkpoint: null
 last_reviewed_chapter: null
@@ -160,8 +160,11 @@ Twelve read-only scouts audited one subsystem each. Their reports under `researc
 | Check policy | Boundary-only validation. Internal misuse fails with a natural Python or Rust error. |
 | Restructuring | Public surface stable, private surface free. No compatibility aliases. |
 | Public changes | Each one needs explicit owner approval through the register in section 2. |
-| Tests | Prune low-signal tests and reorganize files. Line coverage may drop where only removed branches were covered. |
+| End-user utilities | Preserve documented and user-facing utilities (`vertebra.utils` toolkits, plugin hooks, `EmailService.send`, `RateLimitGuard` introspection, `PlanTree`/`WorkflowEngine`/`ToolAnnotations`/`MCPSkillsConfig`/`SkillController`, `ModelProvider`) even when internal code does not call them. |
+| Sync/async naming | Sync-only and async-only classes use regular unsuffixed names; classes exposing both variants suffix both (`_sync` and `_async`) with no unsuffixed alias. |
+| Tests | Prune low-signal tests and reorganize files while preserving import-boundary and release-security gates. Line coverage may drop where only removed branches were covered. |
 | Sync and async twins | Share members that perform no I/O through a common base. No code generation and no thread offload. |
+| Spec ordering | `release-debt-cleanup` executes first; `native-drivers-expansion` (`plan_revision: 4`) targets the post-cleanup foundations. |
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
@@ -196,37 +199,37 @@ A task that implements a row stays `blocked` until this table shows `approved`. 
 | --- | --- | --- | --- | --- |
 | PA-01 | ch01 | Remove `dispatch_batch(async_mode=False)` and the `vr_cls` parameter in `server/`, `framework/_exceptions.py`, and `framework/problem_details.py` | Approve | approved |
 | PA-02 | ch01 | Make `ExceptionDispatchContext` the only internal carrier of the error handler; the `Worker(error_handler=...)` and `run_worker(error_handler=...)` keywords stay | Approve | approved |
-| PA-03 | ch01 | Delete `utils/{dispatch,correlation,deprecation}.py` and about 30 unused `vertebra.utils` symbols | Approve | approved |
+| PA-03 | ch01 | Delete `utils/deprecation.py` and 14 internal/port-over symbols (`config_tools`, `type_guards`, `type_converters`, `module_loader`); preserve all end-user utility toolkits (`uuids`, `correlation`, `dispatch`, `SingletonMeta`, `get_config_val*`, `is_schema*`, `is_readable`, `ensure_numpy`/`pandas`, `module_to_os_path`, live callers `find_pyproject_toml` and `extract_dataclass_fields`) | Approve (scoped) | approved |
 | PA-04 | ch01, ch02 | Server protocol adapters (`AsgiRunner`, `RsgiAdapter`, `WsgiAdapter`), dispatch, and framework request readers accept only the native `Request`; drop `request.principal` and upload-hook attribute probes | Approve | approved |
 | PA-05 | ch02 | Remove queue `executor=` argument and `*QueueExecutor` protocols | Approve | approved |
-| PA-06 | ch02 | Remove `enable_iap`, `refill_rate_per_sec`, `EmailService.send`, and `Native*` import aliases | Approve | approved |
-| PA-07 | ch02 | Remove `RateLimitGuard.remaining`/`reset_after` and the pure-Python `RateLimiter`, including its Flask and Starlette re-exports; `SecurityPlugin.rate_limiter` returns `RateLimitGuard`; keys past `max_keys` follow the Rust limiter's eviction | Approve | approved |
+| PA-06 | ch02 | Remove `enable_iap`, `refill_rate_per_sec`, and `Native*` import aliases; keep `EmailService.send` (documented in `docs/usage/queues-and-realtime.md`) | Approve (scoped) | approved |
+| PA-07 | ch02, ch08 | Remove the pure-Python `RateLimiter` (including Flask/Starlette re-exports) and the Python shadow bucket inside `RateLimitGuard`; `SecurityPlugin.rate_limiter` returns `RateLimitGuard`; keep `RateLimitGuard.remaining` and `reset_after` backed by native Rust `RateLimiter` methods added in `ch08:t25`; keys past `max_keys` follow the Rust limiter's eviction | Approve (scoped) | approved |
 | PA-08 | ch02 | Corrupt queue payloads and native SigV4 failures raise instead of degrading | Approve | approved |
 | PA-09 | ch03, ch05 | Lease sources must satisfy `SyncBrokerLeaseSource`/`AsyncBrokerLeaseSource`; other duck-typed brokers are rejected | Approve | approved |
-| PA-10 | ch03, ch04 | Native extensions are mandatory for `vertebra.db`: delete the Python fallbacks behind native-symbol probes (RESP CRC16 and redirect parsing, dialer keypair and AlloyDB protobuf, Oracle, MSSQL, MySQL, and Postgres codecs, DuckDB `bootstrap_statements`, and the Postgres and MySQL GCP token-cache path) and the unused `bits` parameter of `generate_ephemeral_keypair` | Approve | approved |
-| PA-11 | ch04 | Remove the `pgbouncer_mode` alias and `to_redis_config`. Separately: rename mixed `*_sync`/`*_async` adapter methods. The `PostgreSQL*` class spelling stays | Approve aliases, decide renames | aliases approved; renames pending |
+| PA-10 | ch03, ch04 | Native extensions are mandatory for `vertebra.db`: delete the Python fallbacks behind native-symbol probes (RESP CRC16 and redirect parsing while keeping optional `native_module` default on `vertebra.db.driver`, dialer keypair and AlloyDB protobuf, Oracle, MSSQL, MySQL, and Postgres codecs, DuckDB `bootstrap_statements`, and the Postgres and MySQL GCP token-cache path) and the unused `bits` parameter of `generate_ephemeral_keypair` | Approve | approved |
+| PA-11 | ch04 | Remove `pgbouncer_mode` and `to_redis_config`; apply the sync/async naming rule (sync-only and async-only classes use unsuffixed names; mixed classes use explicit `_sync` and `_async` with no unsuffixed alias), renaming `MySQLConfig.parse_dsn_params` to `parse_dsn_params_sync` and `AsyncOracleDriver.exec_returning_async` to `exec_returning`. The `PostgreSQL*` class spelling stays | Approve | approved |
 | PA-12 | ch05 | Narrow `SQLSpec*Provider(upstream=...)` to SQLSpec configs and drivers | Approve | approved |
 | PA-13 | ch05 | Strict rollback and reset cleanup on every engine | Approve | approved |
 | PA-14 | ch05 | Drop duplicate root re-exports of adapter names in `extensions/sqlspec/__init__.py` | Decline; keep names, switch to `lazy_exports` | declined |
-| PA-15 | ch06 | Remove host-not-installed stand-in classes from host-framework extensions | Approve | approved |
-| PA-16 | ch06 | Rename mixed `get_sync`/`aget` store and cache methods to the `Sync*`/`Async*` class split | Decide | pending |
+| PA-15 | ch06 | Remove host-not-installed stand-in classes from host-framework extensions and bind eager subclasses through `_web/host_bind.py` | Approve | approved |
+| PA-16 | ch06 | Rename mixed `get_sync`/`aget` store and cache methods to the `Sync*`/`Async*` class split | Decline; avoids `starlette/store.py` `SyncCacheStore` collision and preserves Flask async views | declined |
 | PA-17 | ch06 | Unify Flask fast-path status lines, query string, and headers with the Django path | Approve | approved |
 | PA-18 | ch07 | Move `GoogleGenAIProvider`, `ConfirmationGate`, `ConfirmationTicket`, `ConfirmationCapacityError`, `A2AConfig`, `PushNotificationDispatcher`, and `CacheA2ATaskStore` to new modules with package-level names kept | Approve | approved |
-| PA-19 | ch07 | Session stores take one typed backend each (async SQLSpec driver, `AsyncObjectStore`); remove `SQLSpecSessionStore(adk_store=...)` and six unreferenced public methods (`PlanTree.mark_failed`/`mark_skipped`, `WorkflowEngine.to_checkpoint`, `ToolAnnotations.to_webmcp_dict`, `MCPSkillsConfig.resolved_paths`, `SkillController.get_guard_chain`) | Approve | approved |
+| PA-19 | ch07 | Session stores take one typed backend each (async SQLSpec driver, `AsyncObjectStore`) and remove the broken `SQLSpecSessionStore(adk_store=...)` parameter; preserve all six end-user public methods (`PlanTree.mark_failed`/`mark_skipped`, `WorkflowEngine.to_checkpoint`, `ToolAnnotations.to_webmcp_dict`, `MCPSkillsConfig.resolved_paths`, `SkillController.get_guard_chain`) and wire `webmcp.py`/`skills.py` to use them | Approve (scoped) | approved |
 | PA-20 | ch07 | Replace the `Embedder()` factory constructor and `*_sync` embedder twins | Decline for this release | declined |
-| PA-21 | ch08 | `submit_raw_response` stops returning the second encoded frame | Approve after benchmark | approved |
+| PA-21 | ch08 | `submit_raw_response` stops returning the second encoded frame and generalizes `encode_headers_compact` to avoid intermediate `Vec<u8>` allocations | Approve | approved |
 | PA-22 | ch08, ch09 | One mutex-poison policy: recover everywhere with the inline `unwrap_or_else(PoisonError::into_inner)` form (runtime crates and `vertebra-postgres`) | Approve | approved |
 | PA-23 | ch08 | Remove the header-v1 detection branch and rename `_NativeBatchLoopCallback` | Approve | approved |
 | PA-24 | ch09 | Share Redis and Valkey binding bodies; keep each Python signature | Approve | approved |
 | PA-25 | ch09 | Put `MySQLWireTestServer` behind a Cargo feature enabled in dev builds | Approve | approved |
-| PA-26 | ch10, ch11 | Delete tests that read repository source or config text: style and tombstone scanners and Makefile, CI, `pyproject.toml`, and docs-config pins. Import-boundary gates stay. Runtime tombstone and structure-pin tests fall under R7 and need no approval | Approve | approved |
-| PA-27 | ch12 | `make py-test` stops rebuilding extensions; `make check` runs pytest once | Decide | pending |
-| PA-28 | ch12 | Enable `BLE001`, complexity ratchets, and Pyright "unnecessary" rules repo-wide as errors | Approve | approved |
-| PA-29 | ch01 | Remove the `cli/theme.py` startup and shutdown block registry (`register_startup_block`, `register_shutdown_block`) | Approve | approved |
+| PA-26 | ch10, ch11 | Delete brittle source-text and config-pin tests (style/tombstone scanners, Makefile text pins, `pyproject.toml` and docs-config pins) while preserving import-boundary gates (`test_sqlspec_package_uses_public_driver_and_result_seams`) and release/relocatability/CI-semantics checks (`test_release_workflow_guards_sdist_pypi_and_git_pins`, `test_build_rs_and_maturin_wheel_include_for_relocatable_server`, `test_ci_jobs_behind_build_native_state_their_own_status_check`, `test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves`) | Approve (scoped) | approved |
+| PA-27 | ch12 | `make py-test` stops rebuilding extensions and running stubtest; `make check` runs `dev`, `lint` (single stubtest), `rs-test`, `ts-test`, and `coverage` (single pytest run) | Approve | approved |
+| PA-28 | ch12 | Enable `BLE001`, complexity ratchets, and Pyright "unnecessary" rules repo-wide as errors (fixing `Makefile` `pyright` invocation to cover `tools/`) | Approve | approved |
+| PA-29 | ch01 | Remove the `cli/theme.py` startup and shutdown block registry (`register_startup_block`, `register_shutdown_block`) | Decline; active third-party plugin hook rendered by `cli/banner/renderer.py` | declined |
 | PA-30 | ch02 | Move documented `queues.base.QueueService` and `MemoryQueueBackend` to `queues.service` and `queues.memory`, with `vertebra.framework.queues` names kept | Approve | approved |
 | PA-31 | ch04 | BigQuery and Spanner `hydrate_query_rows` and Redis and Valkey payload hydration raise instead of swallowing the first error | Approve | approved |
-| PA-32 | ch04 | Remove the unused `redis_hash_slot` and `valkey_hash_slot` exports | Approve | approved |
-| PA-34 | ch07 | Declare `model`, `replay_key`, `provider_name`, and `operation` on the `ModelProvider` protocol; providers without them fail instead of getting defaults | Approve | approved |
+| PA-32 | ch04 | Remove the unused `redis_hash_slot` and `valkey_hash_slot` adapter exports (native stubs and `db/driver/_resp.py` keep them) | Approve | approved |
+| PA-34 | ch07 | Declare `model`, `replay_key`, `provider_name`, and `operation` on the `ModelProvider` protocol | Decline; bundled providers omit `operation` and `ModelProvider` is a public user-extension protocol | declined |
 | PA-35 | ch07 | Move `CacheSseStreamBroker` to `agent/core/sse_cache.py` and rename `agent/mcp/bridge.py` to `agent/mcp/stdio_bridge.py` | Approve | approved |
 | PA-36 | ch08 | Delete crate-internal Rust `pub` items that have no caller but are named in knowledge chapters (`recv_view`, `recv_view_timeout`, `recv_timeout_with`, `run_with_collector`, `AsyncLogCore::spawn_stdout`, `SpanRecord`, `TieredRingSet::select_ring`) | Approve | approved |
 | PA-37 | ch12 | Enable `TRY004`: type-check failures raise `TypeError` where they raise `ValueError` today | Decline; leave `TRY004` off | declined |
@@ -268,8 +271,8 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ### Non-Goals / Out-of-Scope
 
-- New features, new public API, and performance work beyond removing checks.
-- The `native-drivers-expansion` spec, except that chapters 10, 11, and 12 update the paths their moves change.
+- New features, new public API (except exposing `remaining()`/`reset_after()` on native `RateLimiter` in `ch08:t25` to preserve `RateLimitGuard`'s existing public introspection without a Python shadow bucket), and speculative micro-optimizations outside hot paths already touched by cleanup tasks.
+- Implementing `native-drivers-expansion`, which targets the post-cleanup codebase after this spec finishes.
 - A Rust port of FarmHash for Spanner enqueue.
 - Running `review_setup validate` in CI.
 - Replacing `context.metadata["mcp_*"]` request state in `MCPCore`.
@@ -345,9 +348,10 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 | Rate-limit and compat-name callers in `extensions/{django,litestar,flask,starlette}` | ch02 (PA-06, PA-07) | ch06 runs after ch02 and does not plan the same edits. |
 | `vertebra.cache._sync._parse_url_scheme` | ch03 | ch03 renames it to `parse_url_scheme` and updates the two agent imports; ch07 leaves them alone. |
 | `farm_fingerprint64` | ch04 (`spanner/_farmhash.py`) | ch05 deletes its copy and imports this one. |
-| `submit_raw_response` callers in `server/_asgi/_runner.py`, `_vertebra.pyi`, and their tests | ch08 (PA-21) | ch01 and ch11 leave trailer-frame code and tests to ch08. The ch08 task runs after ch01 `t18`; whichever of ch01 `t10` and the ch08 task lands second rebases. |
+| `submit_raw_response` callers in `server/_asgi/_runner.py`, `_vertebra.pyi`, and their tests | ch08 (PA-21) | `ch08` depends on `ch01`, so `ch01:t18` lands before `ch08:t20` edits `_runner.py`. |
+| Native `RateLimiter.remaining`/`reset_after` (`vertebra-py/src/telemetry.rs`, `_vertebra.pyi`) | ch08 (`t25`, PA-07) | `ch02` depends on `ch08` so `ch02:t11` delegates `RateLimitGuard.remaining`/`reset_after` to the native methods and deletes the Python shadow bucket. |
 | `cli/ai.py` import of the MCP stdio bridge | ch07 (PA-35) | ch01 leaves that import alone. |
-| `gcp_auth::current_unix_ms` import in `vertebra-postgres` | ch08 | ch09 expects the one-line import change. |
+| `gcp_auth::current_unix_ms` import in `vertebra-postgres` | ch08 (`t07`) | `ch09` depends on `ch08`, so `ch08:t07` updates `cloud/material.rs` before `ch09:t02` runs. |
 | MySQL `test-server` feature in `Makefile`, `tools/scripts/build_ci_wheels.py`, and the packaging test | ch09 (PA-25) | ch11 and ch12 keep the feature flag when they move or rewrite those files. |
 | Test files moved between `unit/{db,extensions}` and other test directories | ch10 first, then ch11 | ch11 depends on ch10. |
 | Scanner tests replaced by lint rules | ch11 collects them in `unit/test_import_boundaries.py` | ch12 deletes each one in the task that enables its rule. |
@@ -387,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve chapters are planned with 355 task worksheets and none has started. The owner approved 32 Owner Approval Register rows and declined 3 (PA-14, PA-20, PA-37), which leaves 3 tasks deferred. 3 tasks stay blocked on the open rows: the PA-11 renames, PA-16, and PA-27. Execution starts with `ch01-server-runtime`, `ch03-data-plane`, `ch07-agent`, `ch08-rust-runtime`, and `ch09-rust-drivers`, which have no dependencies.
+All twelve chapters are planned (`plan_revision: 2`, `plan_commit: a75234db`) with 317 concrete task worksheets (311 `pending`, 0 `blocked`, 6 `deferred`), zero unaudited placeholder sweeps, and zero open Owner Approval Register rows. The owner approved 30 register rows (including scoped approvals for PA-03, PA-06, PA-07, PA-11, PA-19, PA-26, and full approval for PA-27) and declined 6 (PA-14, PA-16, PA-20, PA-29, PA-34, PA-37), leaving `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`, and `ch12:t31` deferred with `deferred_by: "user"`. Execution begins with `ch01-server-runtime:t20` to record the `pre-cleanup` micro-benchmark and Criterion baseline before any chapter edits production code; after `t20`, `ch01-server-runtime`, `ch03-data-plane`, and `ch07-agent` proceed in parallel, followed by `ch08-rust-runtime` (after `ch01`), `ch02-framework` (after `ch01` and `ch08`), and `ch09-rust-drivers` (after `ch08`).
 
 Provenance: [^pyproject], [^makefile].
 

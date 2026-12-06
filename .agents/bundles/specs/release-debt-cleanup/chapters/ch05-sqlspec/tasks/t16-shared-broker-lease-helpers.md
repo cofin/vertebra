@@ -24,8 +24,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py
   - src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -66,7 +66,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Remove scout finding 11 [^scout]. One module owns lease handling for the provider and the proxy. This is a pure consolidation: every `getattr`, `callable`, and `is_coroutine_callable` probe moves into `_leases.py` unchanged. The broker comes from the user (`ProxySyncConfig`, `ProxyAsyncConfig`), so deleting those probes is PA-09 behavior and belongs to the blocked `t34`. Class: `equivalent`. Requirement: R3.
+Remove scout finding 11 [^scout]. One module owns lease handling for the provider and the proxy. This is a pure consolidation: every `getattr`, `callable`, and `is_coroutine_callable` probe moves into `_leases.py` unchanged. The broker comes from the user (`ProxySyncConfig`, `ProxyAsyncConfig`), so deleting those probes is PA-09 behavior and belongs to `t34`. Class: `equivalent`. Requirement: R3.
 
 ## Bounded Read Manifest
 

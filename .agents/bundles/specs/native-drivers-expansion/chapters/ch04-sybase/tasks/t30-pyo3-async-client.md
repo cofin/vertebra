@@ -21,8 +21,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/py_async.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -34,7 +34,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-lib
@@ -64,7 +64,7 @@ Expose the async client, reusing `build_client_config`. Add `mod py_async;` to `
 
 ## Contracts & Edge Cases
 
-- `#[pyclass(name = "AsyncSybaseClient", module = "vertebra._sybase", frozen)]` with the sync constructor signature and properties.
+- `#[pyclass(name = "AsyncSybaseClient", module = "vertebra._sybase", frozen, immutable_type)] pub struct AsyncSybaseClient` (`immutable_type` required for `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`) with the single-session sync constructor signature (omitting unused `pool_size`/`max_overflow` kwargs) and properties, reusing `build_client_config` and hoisted `LeaseSlot` from `vertebra-db`.
 - Methods mirror `SyncSybaseClient`; I/O methods return awaitables from `spawn_rust_db_task_with_attr(..., SYBASE_COMPLETION_DRAINER_ATTR)`; `cursor(*, lazy_begin=False)` returns `AsyncSybaseCursor` synchronously.
 - `cancel()` triggers the cancel state without awaiting.
 
@@ -84,7 +84,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib py_async::
 
 ## Acceptance Criteria
 
-- [ ] `AsyncSybaseClient` reuses `build_client_config` and the shared runner.
+- [ ] `AsyncSybaseClient` declares `frozen, immutable_type`, omits unused `pool_size`/`max_overflow` kwargs, and reuses `build_client_config`, hoisted `LeaseSlot`, and the shared runner.
 - [ ] `cargo test --lib py_async::` passes with all three matrix rows.
 
 [^mssql-lib]: `src/rs/vertebra-mssql/src/lib.rs` — Reference PyO3 clients, completion queue helper, and pymodule.

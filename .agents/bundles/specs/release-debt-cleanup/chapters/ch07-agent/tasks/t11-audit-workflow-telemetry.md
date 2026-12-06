@@ -2,8 +2,8 @@
 type: Task
 id: "ch07-agent:t11"
 chapter_id: ch07-agent
-title: "Audit and cut workflow, planning, and telemetry"
-description: "Audit workflow.py, workflow_store.py, planning.py, and telemetry.py for R1 to R5 patterns the scout covered only by grep, and apply the cuts."
+title: "Cut workflow step duplication and planning PlanNode copies"
+description: "Collapse the 4-way telemetry and timeout copy-paste in workflow.py:_run_single_step and replace manual 10-field PlanNode reconstructions in planning.py with msgspec.structs.replace."
 worksheet_format: compact
 status: stable
 state: pending
@@ -13,22 +13,16 @@ depends_on:
   - "ch07-agent:t01"
 read_set:
   - "src/py/vertebra/agent/workflow.py"
-  - "src/py/vertebra/agent/workflow_store.py"
   - "src/py/vertebra/agent/planning.py"
-  - "src/py/vertebra/agent/telemetry.py"
 files:
   - "src/py/vertebra/agent/workflow.py"
-  - "src/py/vertebra/agent/workflow_store.py"
   - "src/py/vertebra/agent/planning.py"
-  - "src/py/vertebra/agent/telemetry.py"
 tests:
   - "src/py/tests/unit/agent/test_workflow_planning.py"
-  - "src/py/tests/unit/agent/test_workflow_store.py"
-  - "src/py/tests/unit/agent/test_agent_telemetry.py"
   - "src/py/tests/unit/agent/test_runtime_and_workflows.py"
-estimated_loc: 150
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 90
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -55,43 +49,44 @@ tags:
   - audit
 ---
 
-# Audit and cut workflow, planning, and telemetry
+# Cut workflow step duplication and planning PlanNode copies
 
 ## Objective & Scope Boundary
 
-The scout gave these four files grep-level coverage only (scout section 6)[^scout-agent]. Audit them against R1 to R5 and apply `equivalent` cuts[^root-spec]. Removing `PlanTree.mark_failed`, `PlanTree.mark_skipped`, and `WorkflowEngine.to_checkpoint` belongs to `t21`.
+Apply concrete `equivalent` cuts in `agent/workflow.py` and `agent/planning.py` (`workflow_store.py` and `telemetry.py` audited clean)[^scout-agent][^root-spec]. Public methods `PlanTree.mark_failed`, `PlanTree.mark_skipped`, and `WorkflowEngine.to_checkpoint` stay untouched.
 
 ## Bounded Read Manifest
 
-- Every file in `files`, read in full
+- `src/py/vertebra/agent/workflow.py:10,697-730` (`_run_single_step` and imports)
+- `src/py/vertebra/agent/planning.py:92-104,149-177,263-275` (`PlanNode` updates)
 
 ## Contracts & Edge Cases
 
-- Look for: `isinstance`, `hasattr`, `getattr` with default, and `callable` on values our code produced; `Any` on our own types; two-step `isawaitable` (four sites in `workflow.py`); `except Exception` or `suppress(Exception)` around our own code; private helpers with one caller; zero-reference private functions.
-- Replace two-step `isawaitable` sites with `maybe_await`.
-- Keep: `suppress(Exception)` around `_OpenTelemetry` calls in `telemetry.py` (they reach user-supplied tracer and meter providers); `assert x is not None` after lock or optional lookups; `isawaitable` on user step callbacks.
-- Any cut that changes a public name, argument, return value, or error stops here: record it under `Root Spec Issues` in `planner-notes.md` through `/flow:revise` instead of applying it.
-- Record each file's outcome (cuts made, or "no cuts") in `verification_evidence`.
+- `src/py/vertebra/agent/workflow.py:697-730`: collapse the 4-way telemetry × timeout copy-paste in `_run_single_step` using `contextlib.nullcontext()` and `await maybe_await(target_step.fn(ctx))`; delete the unused `import inspect` at `:10`.
+- `src/py/vertebra/agent/planning.py:92-104,149-177,263-275`: replace all 4 manual 10-field `PlanNode(...)` reconstructions with `msgspec.structs.replace(...)`.
+- Keep `assert x is not None` after lock or optional lookups and `isawaitable` semantics on user step callbacks via `maybe_await`.
+- Keep `PlanTree.mark_failed`, `PlanTree.mark_skipped`, and `WorkflowEngine.to_checkpoint` intact.
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
-| Workflow run and resume | Existing workflow tests | Pass unchanged. |
-| Telemetry export failure | OTel provider raising | Request still completes. |
+| Workflow run, timeout, and resume | Existing workflow tests with and without telemetry | Pass unchanged. |
+| Plan tree transitions | Existing planning tests | Identical `PlanNode` field updates. |
 
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/agent/test_workflow_planning.py src/py/tests/unit/agent/test_workflow_store.py src/py/tests/unit/agent/test_agent_telemetry.py src/py/tests/unit/agent/test_runtime_and_workflows.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/agent/workflow.py src/py/vertebra/agent/workflow_store.py src/py/vertebra/agent/planning.py src/py/vertebra/agent/telemetry.py
-uv run --no-sync mypy src/py/vertebra/agent/workflow.py src/py/vertebra/agent/workflow_store.py src/py/vertebra/agent/planning.py src/py/vertebra/agent/telemetry.py
+uv run --no-sync pytest src/py/tests/unit/agent/test_workflow_planning.py src/py/tests/unit/agent/test_runtime_and_workflows.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/agent/workflow.py src/py/vertebra/agent/planning.py
+uv run --no-sync mypy src/py/vertebra/agent/workflow.py src/py/vertebra/agent/planning.py
 ```
 
 ## Acceptance Criteria
 
-- Each file has a recorded audit outcome.
-- The listed tests pass; only tests of removed guards change.
+- `workflow.py` has no unused `import inspect` and one unified `_run_single_step` execution body.
+- `planning.py` uses `msgspec.structs.replace` for all four `PlanNode` updates.
+- The listed tests pass unchanged.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification contract, and Owner Approval Register.
 [^scout-agent]: `.agents/bundles/specs/release-debt-cleanup/research/scout-agent.md` — Scout audit: Agent and Embeddings.

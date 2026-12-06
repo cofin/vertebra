@@ -23,8 +23,8 @@ files:
 tests:
   - src/py/tests/unit/db/test_conformance_gate.py
 estimated_loc: 70
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -36,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: conftest-root

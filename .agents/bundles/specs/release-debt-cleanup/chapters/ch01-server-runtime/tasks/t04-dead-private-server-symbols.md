@@ -23,8 +23,8 @@ tests:
   - src/py/tests/unit/server/test_routing.py
   - src/py/tests/unit/server/test_webtransport.py
 estimated_loc: 70
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -36,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -53,7 +53,7 @@ tags:
 
 Two names in private modules have no production caller and no docs entry [^scout]. Delete them and their tests. Class: `behavior_change`, internal.
 
-Not in scope: `_asgi/_runner.py::_InlineAsgiRequest`, which `AsgiRunner.handle_path` uses (`t10` replaces it). `cli/theme.py` block registry is `t14`.
+Not in scope: `_asgi/_runner.py::_InlineAsgiRequest`, which `AsgiRunner.handle_path` uses (`t10` replaces it). `cli/theme.py` block registry (`t14`) is deferred.
 
 ## Bounded Read Manifest
 

@@ -20,15 +20,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/bson_encode.rs
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
@@ -47,7 +47,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement Python-to-BSON conversion in `src/rs/vertebra-mongodb/src/bson_encode.rs`, add `pub mod bson_encode;` to `lib.rs`, and export `encode_bson`, `bson_size`, and `bson_type_name` [^root-spec]. Decoding lives in `t07`.
+Implement Python-to-BSON conversion in `src/rs/vertebra-mongodb/src/bson_encode.rs`, add `pub mod bson_encode;` to `lib.rs`, and export `encode_bson`, `bson_size`, and `bson_type_name` against `bson` `3.1.0` [^root-spec] [^crate-bson]. Decoding lives in `t07`.
 
 ## Bounded Read Manifest
 
@@ -65,8 +65,9 @@ pub const MAX_BSON_NESTING_DEPTH: usize = 128;
 - `pub fn py_mapping_to_document(obj: &Bound<'_, PyAny>) -> Result<bson::Document, MongoError>`
 - `pub fn py_seq_to_documents(obj: &Bound<'_, PyAny>) -> Result<Vec<bson::Document>, MongoError>`
 - `pub fn encode_document_checked(doc: &bson::Document) -> Result<Vec<u8>, MongoError>`
+- `pub fn py_bson_document_size(obj: &Bound<'_, PyAny>, depth: usize) -> Result<usize, MongoError>` and `py_bson_value_size` — compute the exact BSON wire byte length by walking the Python object tree directly (4-byte header + per-element `1 + key.len() + 1 + wire_value_len` + 1-byte trailing NUL; arrays use decimal index keys) with zero intermediate `bson::Document` or `Vec<u8>` allocation.
 - `#[pyfunction] encode_bson(doc) -> PyResult<Py<PyBytes>>`
-- `#[pyfunction] bson_size(doc) -> PyResult<usize>` (equals `len(encode_bson(doc))`)
+- `#[pyfunction] bson_size(doc) -> PyResult<usize>` (calls `py_bson_document_size`, always equal to `len(encode_bson(doc))`, without building an intermediate `bson::Document` or `Vec<u8>`)
 - `#[pyfunction] bson_type_name(value) -> PyResult<&'static str>` returning MongoDB `$type` aliases: `"null"`, `"bool"`, `"int"`, `"long"`, `"double"`, `"string"`, `"binData"`, `"objectId"`, `"date"`, `"decimal"`, `"timestamp"`, `"regex"`, `"javascript"`, `"javascriptWithScope"`, `"symbol"`, `"undefined"`, `"minKey"`, `"maxKey"`, `"array"`, `"object"`.
 - `pub fn register_bson_encode(m: &Bound<'_, PyModule>) -> PyResult<()>` called from `lib.rs`.
 
@@ -77,7 +78,8 @@ pub const MAX_BSON_NESTING_DEPTH: usize = 128;
 - Non-string keys and keys containing `\0` raise `DataError`.
 - `datetime.datetime` converts to UTC milliseconds; naive values are treated as UTC.
 - `uuid.UUID` encodes as `Binary` subtype `4`; `decimal.Decimal` via `Decimal128::from_str`; `re.Pattern` via `bson::Regex`.
-- Documents over `MAX_BSON_OBJECT_SIZE` or deeper than `MAX_BSON_NESTING_DEPTH` raise `DataError`.
+- Documents over `MAX_BSON_OBJECT_SIZE` or deeper than `MAX_BSON_NESTING_DEPTH` raise `DataError` in both `encode_bson` and `bson_size`.
+- `bson_size` walks the Python mapping/sequence tree directly with checked arithmetic and enforces the exact same NUL-key, integer-range, depth, and `MAX_BSON_OBJECT_SIZE` checks as `encode_bson` without allocating an intermediate `bson::Document` or byte buffer.
 - Cache stdlib type handles (`datetime.datetime`, `uuid.UUID`, `decimal.Decimal`, `re.Pattern`) with `PyOnceLock`.
 
 ## Public-Seam Test Blueprint
@@ -98,7 +100,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] `encode_bson`, `bson_size`, and `bson_type_name` export from `vertebra._mongodb`.
+- [ ] `encode_bson`, `bson_size`, and `bson_type_name` export from `vertebra._mongodb`, and `bson_size` computes wire size directly without intermediate `bson::Document` or `Vec<u8>` allocation.
 - [ ] Overflow, NUL keys, depth, and size limits raise `DataError`.
 - [ ] `bson_encode::` tests and `cargo clippy` pass.
 

@@ -27,6 +27,7 @@ read_set:
   - "src/py/vertebra/agent/core/_validation.py::match_allowed_host"
   - "src/py/vertebra/agent/mcp/models.py::MCPConfig"
   - "src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore.__init__"
+  - "src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore.__init__"
   - "src/py/vertebra/agent/mcp/sessions.py::CacheMCPSessionStore.aclose"
   - "src/py/vertebra/agent/core/sse.py::SseStreamBroker.has_subscribers"
 files:
@@ -46,8 +47,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_mrtr.py"
   - "src/py/tests/unit/agent/test_mcp_skills_wire.py"
 estimated_loc: 240
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -88,7 +89,7 @@ Remove internal re-checks around `MCPCore` (scout findings 2, 3, 4, 9, 11, 17, 1
 
 - `MCPCore._handle_http`, `reject_early`, `_handle_get`, `_dispatch_request`, `_handle_tools_call`, `aclose`, `_resolve_broker`, the `stream_broker` setter, and the `has_subscribers` site
 - `MCPCore._is_host_allowed`, `_is_origin_allowed`, `_cors_allow_origin`, and `_mcp_param_value_matches` (the confirmation-header comparison that wraps `decode_json` in `except Exception`)
-- `core/_validation.py::match_allowed_host`[^validation]; `mcp/models.py::MCPConfig`; `mcp/tasks.py::MCPTaskStore.__init__`
+- `core/_validation.py::match_allowed_host`[^validation]; `mcp/models.py::MCPConfig`; `mcp/tasks.py::MCPTaskStore.__init__` and `CacheMCPTaskStore.__init__` (`tasks.py:658`)
 
 ## Contracts & Edge Cases
 
@@ -96,9 +97,9 @@ Remove internal re-checks around `MCPCore` (scout findings 2, 3, 4, 9, 11, 17, 1
 - Replace `_owns_session_store: bool` with `_owned_session_store: CacheMCPSessionStore | None`, and `_owns_stream_broker` with `_owned_stream_broker: CacheSseStreamBroker | None`. `aclose` calls `aclose()` and `close()` on them directly. The setter clears `_owned_stream_broker`.
 - Call `self.stream_broker.has_subscribers(session_id)` directly; `SseStreamBroker` defines it.
 - Annotate `MCPCore.__init__(skill_catalog=...)` as `SkillCatalog | None`. Annotate `MCPConfig.session_store`, `task_store`, and `stream_broker` with `MCPSessionStore | CacheMCPSessionStore | None`, `MCPTaskStore | None`, and `SseStreamBroker | None`. If a runtime import would create a cycle, keep `Any` and record it here.
-- Annotate `MCPTaskStore.__init__(queue_service=...)` as `QueueService | None` under `TYPE_CHECKING`. Its `register` and `registered_tasks` probes stay; the argument is public.
+- Annotate `MCPTaskStore.__init__(queue_service=...)` and `CacheMCPTaskStore.__init__(queue_service: QueueService | None = None)` (`tasks.py:658`) as `QueueService | None` under `TYPE_CHECKING`. Their `register` and `registered_tasks` probes stay; the argument is public.
 - Replace the frame-kind literals `0`, `1`, `2` in `_handle_http` with `FRAME_KIND_NOTIFICATION`, `FRAME_KIND_SINGLE_REQUEST`, and `FRAME_KIND_BATCH_REQUEST` from `core/jsonrpc.py`.
-- Replace the ten two-step `isawaitable` sites in `mcp/service.py` with `maybe_await`.
+- Use `maybe_await` only on cold/lifecycle paths in `mcp/service.py` (registration, teardown, session lifecycle). Keep inline `x = f(); if inspect.isawaitable(x): x = await x` on hot per-request paths (`MCPCore._handle_http`, tool dispatch) so synchronous callbacks do not allocate a coroutine object.
 - Move host, origin, and CORS checks to `core/_validation.py` as `origin_allowed(origin, host, allowed_origins)` and `cors_allow_origin(origin, host, config)`. Delete `MCPCore._is_host_allowed`, `_is_origin_allowed`, and `_cors_allow_origin`. `MCPCore`, `MCPHttpHandler.dispatch`, and `AgentPlugin` call the functions with `service.config`.
 - Delete the version check at the top of `_handle_get` only after confirming every caller reaches it through `reject_early`. If any path skips `reject_early`, keep the check and record the path here.
 - Rename `mrtr._check_request`, `mrtr._check_response`, and `skills._has_invalid_skill_uri_chars` to names without the underscore. Do not add them to `__all__`.

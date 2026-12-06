@@ -29,8 +29,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_tasks_wire.py"
   - "src/py/tests/unit/agent/test_mcp_protocol_sessions_and_sse.py"
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

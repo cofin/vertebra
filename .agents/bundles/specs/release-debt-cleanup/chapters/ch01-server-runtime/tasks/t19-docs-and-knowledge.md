@@ -3,13 +3,14 @@ type: Task
 id: "ch01-server-runtime:t19"
 chapter_id: ch01-server-runtime
 title: "Update docs, changelog, and knowledge"
-description: "Record the moved HandlerSpec path and the internal dispatch changes in the changelog, and rewrite knowledge chapters that cite the partition_batch prefix fallback or the pre-split server/_dispatch.py and worker.py paths."
+description: "Record the moved HandlerSpec path and internal dispatch changes in the changelog, and rewrite knowledge chapters that cite the partition_batch prefix fallback or the pre-split server/_dispatch.py and worker.py paths."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P2
 verification_strategy: static_validation
 depends_on:
+  - "ch01-server-runtime:t13"
   - "ch01-server-runtime:t18"
 read_set:
   - "docs/changelog/index.md"
@@ -42,8 +43,8 @@ files:
 tests:
   - src/py/tests/unit/docs/test_examples.py
 estimated_loc: 140
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -55,7 +56,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -77,14 +78,14 @@ tags:
 
 ## Objective & Scope Boundary
 
-Bring docs and knowledge in step with the chapter's unblocked tasks per R9 [^root-spec]. This task covers `t01` to `t05`, `t11`, `t12`, and `t15` to `t21`. Each blocked task (`t06` to `t10`, `t13`, `t14`) adds its own changelog entry and knowledge edits when it lands. `docs/reference/server.md` is already updated by `t12`.
+Bring docs and knowledge in step with the chapter's completed tasks per R9 [^root-spec]. Runs last in `ch01-server-runtime` (after `t13` and `t18`), so PA-01 through PA-04 changelog and knowledge updates from `t06`–`t10` and `t13` are already in place, and `docs/reference/server.md` is already updated by `t12`.
 
 R10 note: `.agents/skills/python-framework/references/routing-di-and-extensions.md` sits outside the knowledge tree. This task edits only its `server/_dispatch.py` path citations.
 
 ## Bounded Read Manifest
 
 - `docs/changelog/index.md` top section and `CHANGELOG.md`, which carries release notes.
-- `hot-path-and-async-dispatch.md` lines that cite the `partition_batch` prefix fallback and the `HandlerSpec` snippet [^hot-path-pattern].
+- `hot-path-and-async-dispatch.md` lines that cite the `partition_batch` prefix fallback, `_CONTEXT_CACHE`, and the `HandlerSpec` snippet [^hot-path-pattern].
 - `asgi-and-wsgi-runners.md` and `pyo3-ffi-and-batch-dispatch.md` lines that say "longest boundary-safe prefix" fallback, and their `server/_dispatch.py` links for `HandlerSpec`, `compile_handler_table`, `_submit_coerced`, and `_coerce_response` [^batch-dispatch].
 - `platform-and-lifecycle.md` "Sharded ASGI Mounts" bullet and `worker-and-protocols.md` rows naming moved symbols.
 - Every other hit of the verification grep below.
@@ -95,9 +96,9 @@ R10 note: `.agents/skills/python-framework/references/routing-di-and-extensions.
 - Each `server/_dispatch.py` link moves to the module that now holds the symbol, per the chapter spec's module table. Links to `BatchDispatchPlan`, `partition_batch`, and `dispatch_batch` stay on `server/_dispatch.py`.
 - `_AsgiMountRunner`, `_instantiate_mount_runners`, and `_build_mount_adapters` links move to `server/_mounts.py`.
 - Remove "with longest boundary-safe prefix fallback" wording; mounts resolve only through `MOUNT_HANDLER_BASE | mount_idx`.
+- Update any remaining `_CONTEXT_CACHE` or process-global `_BACKGROUND_STREAM_TASKS` citations to reflect pre-merged per-route exception contexts and per-loop stream-task tracking.
 - Knowledge chapters: present tense, current state only, no history words. Keep footnotes 1:1 with `sources:`, and update `sources:` resource paths that point at moved symbols.
 - Update each knowledge chapter's `verified:` list with this commit only if its frontmatter already carries that key.
-- Leave wording about `async_mode`, `vr_cls`, `error_handler is None`, `_build_scope_from_stub`, and the deleted utilities in place; the blocked tasks change it.
 
 ## Test Matrix
 

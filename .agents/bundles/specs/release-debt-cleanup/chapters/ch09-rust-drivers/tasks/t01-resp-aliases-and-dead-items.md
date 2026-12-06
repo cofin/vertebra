@@ -40,8 +40,8 @@ tests:
   - "src/rs/vertebra-valkey/tests/valkey_client.rs"
   - "src/py/tests/unit/db/test_redis_valkey_resp3.py"
 estimated_loc: 180
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

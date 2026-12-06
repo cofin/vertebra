@@ -30,8 +30,8 @@ tests:
   - "src/py/tests/unit/db/test_spanner.py"
   - "src/py/tests/unit/db/test_mssql_driver.py"
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

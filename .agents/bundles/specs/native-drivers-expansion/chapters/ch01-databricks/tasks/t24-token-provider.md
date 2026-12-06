@@ -17,10 +17,10 @@ read_set:
 files:
   - src/py/vertebra/db/adapters/databricks/auth.py
 tests:
-  - src/py/tests/unit/db/test_databricks_auth.py
+  - src/py/tests/unit/db/adapters/databricks/test_auth.py
 estimated_loc: 290
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,6 +33,9 @@ sources:
   - id: root-spec
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "Requirement REQ-13"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "R5 Python layout, R7 mirrored tests, and R8 lint rules"
 tags:
   - databricks
   - auth
@@ -44,15 +47,16 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/py/vertebra/db/adapters/databricks/auth.py` with `DatabricksTokenProvider` (`REQ-13`). CLI execution comes from `_cli.py` (`t23`).
+Add `src/py/vertebra/db/adapters/databricks/auth.py` with `DatabricksTokenProvider` (`REQ-13`) [^root-spec] [^cloud-auth]. CLI execution comes from `_cli.py` (`t23`), and unit tests live at `src/py/tests/unit/db/adapters/databricks/test_auth.py` [^cleanup-spec].
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/driver/_cloud_auth.py:1-60` — `urllib.request`, `configparser`, `threading`, `decode_json` conventions.
+- `src/py/vertebra/db/driver/_cloud_auth.py:1-60` — `urllib.request`, `configparser`, `threading`, `decode_json` conventions [^cloud-auth].
 - `src/py/vertebra/db/adapters/databricks/_cli.py:1-60` — `cli_argv`, `parse_cli_output`, `run_cli_token_command`, `DatabricksCliProvider`.
 
 ## Symbol & Signature Contracts
 
+- Module and class ordering follow R5: docstring, imports, `TYPE_CHECKING`, `__all__` sorted per `RUF022`, public symbols, private helpers; class ordered as `__slots__`, `__init__`, properties, public methods, private methods; no `PLC0415`, no `BLE001`/`S110`/`S112`, Pyright unnecessary rules clean, and complexity split into small helper methods [^cleanup-spec].
 - Constants: `DEFAULT_OAUTH_SCOPE = "all-apis"`, `DEFAULT_OAUTH_TIMEOUT_SECONDS = 10.0`, `DEFAULT_EXPIRY_MARGIN_SECONDS = 60.0`.
 - `type DatabricksAuthType = Literal["auto", "pat", "oauth-m2m", "env", "config-file", "cli", "callback"]`.
 - `class DatabricksTokenProvider` with `__slots__`:
@@ -97,7 +101,7 @@ def __init__(
 
 ## Public-Seam Test Blueprint
 
-In `src/py/tests/unit/db/test_databricks_auth.py`:
+In `src/py/tests/unit/db/adapters/databricks/test_auth.py`:
 
 1. PAT resolution wins over env and config values; blank and CRLF tokens fail.
 2. OAuth against a loopback `/oidc/v1/token`: Basic auth header, form body, cache reuse, pre-expiry refresh, and `force_refresh=True` bypass.
@@ -109,15 +113,15 @@ In `src/py/tests/unit/db/test_databricks_auth.py`:
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/db/test_databricks_auth.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/databricks/auth.py src/py/tests/unit/db/test_databricks_auth.py
+uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/test_auth.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/db/adapters/databricks/auth.py src/py/tests/unit/db/adapters/databricks/test_auth.py
 uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/auth.py
 ```
 
 ## Acceptance Criteria
 
 - The six sources follow the precedence above and cache under a lock.
-- `pytest`, `ruff check`, and `mypy` exit `0`.
+- Module layout, `__all__`, and complexity comply with R5/R8; `pytest`, `ruff check`, and `mypy` exit `0`.
 
 ## Notes & Discoveries
 
@@ -125,3 +129,4 @@ None yet.
 
 [^cloud-auth]: `src/py/vertebra/db/driver/_cloud_auth.py` — Cloud token provider conventions.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Requirement REQ-13.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R5 Python layout, R7 mirrored tests, and R8 lint rules.

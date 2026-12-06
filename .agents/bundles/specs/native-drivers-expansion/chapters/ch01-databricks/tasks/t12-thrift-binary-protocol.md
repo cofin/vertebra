@@ -20,8 +20,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/thrift_proto.rs
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -42,7 +42,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/thrift_proto.rs` with a `TBinaryProtocol` writer and reader, with no external Thrift crate (`REQ-12`).
+Add `src/thrift_proto.rs` with a `TBinaryProtocol` writer and reader for `TCLIService` messages, with no external Thrift crate (`REQ-12`) [^tcliservice-idl].
 
 Add `pub mod thrift_proto;` to `src/lib.rs`. `TCLIService` structs belong to `t13` and `t14`.
 

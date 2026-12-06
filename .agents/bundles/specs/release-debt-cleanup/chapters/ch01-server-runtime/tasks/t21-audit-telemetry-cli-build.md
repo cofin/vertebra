@@ -2,41 +2,47 @@
 type: Task
 id: "ch01-server-runtime:t21"
 chapter_id: ch01-server-runtime
-title: "Audit and cut telemetry, CLI inspect, and build codegen"
-description: "Apply R1, R2, and R4 to telemetry/{otel,logger,db_propagation}.py, cli/{workers,inspect_cmd}.py, build/{_vite,_import_map}.py, and build/codegen/, which no other audit task covers."
+title: "Cut R1, R2, R3, and R4 sites in telemetry, CLI, codegen, and serializers"
+description: "Apply concrete R1, R2, R3, and R4 cuts across telemetry/{otel,logger}.py, cli/{workers,run}.py, build/codegen/{procedures,protobuf,_watch}.py, and utils/serializers/{_json,_msgpack,_schema}.py."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P3
 verification_strategy: characterization
-depends_on:
-  - "ch01-server-runtime:t05"
+depends_on: []
 read_set:
   - "src/py/vertebra/telemetry/otel.py"
   - "src/py/vertebra/telemetry/logger.py"
-  - "src/py/vertebra/telemetry/db_propagation.py"
   - "src/py/vertebra/cli/workers.py"
-  - "src/py/vertebra/cli/inspect_cmd.py"
-  - "src/py/vertebra/build/_vite.py"
-  - "src/py/vertebra/build/_import_map.py"
-  - "src/py/vertebra/build/codegen/"
+  - "src/py/vertebra/cli/run.py"
+  - "src/py/vertebra/build/codegen/procedures.py"
+  - "src/py/vertebra/build/codegen/protobuf.py"
+  - "src/py/vertebra/build/codegen/_watch.py"
+  - "src/py/vertebra/utils/serializers/_json.py"
+  - "src/py/vertebra/utils/serializers/_msgpack.py"
+  - "src/py/vertebra/utils/serializers/_schema.py"
 files:
   - src/py/vertebra/telemetry/otel.py
   - src/py/vertebra/telemetry/logger.py
-  - src/py/vertebra/telemetry/db_propagation.py
   - src/py/vertebra/cli/workers.py
-  - src/py/vertebra/cli/inspect_cmd.py
-  - src/py/vertebra/build/_vite.py
-  - src/py/vertebra/build/_import_map.py
-  - src/py/vertebra/build/codegen/
+  - src/py/vertebra/cli/run.py
+  - src/py/vertebra/build/codegen/procedures.py
+  - src/py/vertebra/build/codegen/protobuf.py
+  - src/py/vertebra/build/codegen/_watch.py
+  - src/py/vertebra/utils/serializers/_json.py
+  - src/py/vertebra/utils/serializers/_msgpack.py
+  - src/py/vertebra/utils/serializers/_schema.py
 tests:
   - src/py/tests/unit/telemetry
   - src/py/tests/unit/cli
-  - src/py/tests/unit/build
   - src/py/tests/unit/codegen
-estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+  - src/py/tests/unit/build
+  - src/py/tests/unit/utils
+  - src/py/tests/unit/test_utils_json.py
+  - src/py/tests/unit/test_utils_misc.py
+estimated_loc: 200
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -48,7 +54,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -56,66 +62,74 @@ sources:
     title: "Scout risks section listing unaudited areas"
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
-    title: "R1, R2, and R4"
+    title: "R1, R2, R3, and R4"
 tags:
   - telemetry
   - cli
   - build
+  - serializers
   - audit
 ---
 
-# Audit and cut telemetry, CLI inspect, and build codegen
+# Cut R1, R2, R3, and R4 sites in telemetry, CLI, codegen, and serializers
 
 ## Objective & Scope Boundary
 
-These modules sit in chapter scope, but the scout audited none of them and no other task reads them for R1, R2, or R4 [^scout]. They hold about 5,000 lines. Read each one, apply R1, R2, and R4 [^root-spec], and cut what qualifies. Class: `equivalent` or `behavior_change`, internal. A cut that changes a documented name, CLI option, argument, or fallback stops and goes under Root Spec Issues instead.
+Apply all concrete R1, R2, R3, and R4 cuts identified across telemetry, CLI, build codegen, and serializers [^scout] [^root-spec]. This task consolidates the three concrete sites from the former CLI/build/utils audit (`cli/run.py`, `utils/serializers/{_json,_msgpack,_schema}.py`) with the seven concrete telemetry/CLI/codegen sites; all other audited files in those packages (`telemetry/plugin.py`, `telemetry/db_propagation.py`, `cli/dev.py`, `cli/inspect_cmd.py`, `build/_vite.py`, `build/_import_map.py`, `build/packaging/*`, `build/spa.py`, `typing.py`, `_typing.py`) are clean and stay untouched. Class: `equivalent` or `behavior_change`, internal.
 
 Limits from the chapter keep list:
 
-- `cli/inspect_cmd.py` and `build/codegen/_metadata.py` keep their `getattr` probes of Litestar, FastAPI, Starlette, Flask, and Django objects.
-- `telemetry/otel.py` keeps its optional third-party version probes.
-- `telemetry/db_propagation.py` keeps its probes of foreign connection objects.
-- Do not edit `cli/ai.py`; `ch07` owns its MCP bridge import.
-- Do not edit `telemetry/plugin.py`; `t05` owns it.
+- `telemetry/otel.py` keeps optional third-party version probes.
+- `utils/serializers/__init__.py` public names (`encode_json_bytes`, `encode_json_sorted`, `JSONSerializer`, `MsgPackSerializer`) keep their signatures.
+- Do not edit `cli/ai.py` (`ch07` owns its MCP bridge import) or `telemetry/plugin.py` (its `suppress(Exception)` calls guard external OTel SDK and eviction cleanup boundaries).
 
 ## Bounded Read Manifest
 
-- The files in `files:`, read in full.
-- Their tests under the directories in `tests:`.
+- `src/py/vertebra/telemetry/otel.py` (lines 70–85).
+- `src/py/vertebra/telemetry/logger.py` (lines 245–265).
+- `src/py/vertebra/cli/workers.py` (lines 140–160).
+- `src/py/vertebra/cli/run.py` (lines 495–520).
+- `src/py/vertebra/build/codegen/procedures.py` (lines 125–145).
+- `src/py/vertebra/build/codegen/protobuf.py` (lines 585–625).
+- `src/py/vertebra/build/codegen/_watch.py` (lines 65–150).
+- `src/py/vertebra/utils/serializers/_json.py` (lines 190–230), `_msgpack.py` (lines 115–160), and `_schema.py`.
 
 ## Contracts & Edge Cases
 
-Look for these patterns and record each cut in the table below:
+Apply every concrete cut below:
 
-- `isinstance`, `hasattr`, `getattr` with default, and `callable` on values Vertebra code produces (R1).
-- `except Exception` or `suppress(Exception)` around Vertebra code that is not cleanup, a user-callback boundary, or an OpenTelemetry SDK call (R2). CLI top-level handlers that print a user message and exit stay.
-- Private symbols and branches with no production caller, proved with `git grep -n -F` (R4).
-- Function-local imports that are not optional imports and break no cycle move to module level.
-- If the audit would change more than about 1,000 lines, stop after the telemetry and CLI files and record the build files under Open Questions in the planner notes.
-
-| File | Site | Pattern | Cut or keep reason |
+| File | Site | Pattern | Cut |
 | --- | --- | --- | --- |
-| Fill in during execution | | | |
+| `telemetry/otel.py` | `:76-77` | R1 (redundant `ContextVar` probe) | Return `_ACTIVE_TRACE_CTX.get()` directly |
+| `telemetry/logger.py` | `:254` | R1 (always-true check) | Drop always-true `and self._trace_context_getter is not None` |
+| `cli/workers.py` | `:148` | R1 (`getattr` on `QueueService.config`) | Read `queue_service.config.on_drain` directly |
+| `cli/run.py` | `:507` | R2 (broad `except Exception` around `BuildConfig.load`) | Narrow `except Exception:` to `except (OSError, ValueError):` |
+| `build/codegen/procedures.py` | `:132` | R1 (`getattr` on own initialized flag) | Use `if self._initialized:` directly |
+| `build/codegen/protobuf.py` | `:591-618` | R1/R4 (dead router probes) | Delete dead `_procedure_routers`/`procedure_routers` probes; dispatch on `ProcedureRouter`/`Vertebra` and read attributes directly |
+| `build/codegen/_watch.py` | `:72,132,139` | R1/R2 (broad `except` and `getattr` on `SourceWatcher`) | Narrow `urlopen` to `except (urllib.error.URLError, OSError, http.client.HTTPException):`; access `bundler_mod.SourceWatcher` directly; narrow `.start()` to `except (OSError, RuntimeError):` |
+| `utils/serializers/_json.py`, `_msgpack.py`, `_schema.py` | `_json.py:194-223`, `_msgpack.py:118-154` | R3/R1 (duplicated fallback encoder tail) | Deduplicate `_dump_pydantic_model` and the 8-branch fallback encoder tail into `_schema.py`; simplify `os.PathLike`/`pathlib.PurePath` checks |
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
 | Telemetry suite | `src/py/tests/unit/telemetry` | Passes |
-| CLI suite | `src/py/tests/unit/cli` | Passes |
+| CLI suite | `src/py/tests/unit/cli` | Passes, including `BuildConfig.load` invalid/missing config handling |
 | Build and codegen suites | `src/py/tests/unit/build`, `src/py/tests/unit/codegen` | Passes |
+| Serializer round trips | `src/py/tests/unit/utils`, `test_utils_json.py`, `test_utils_misc.py` | JSON and MsgPack fallback encoders produce identical output |
 
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/telemetry src/py/tests/unit/cli src/py/tests/unit/codegen src/py/tests/unit/build -q --tb=short --ignore=src/py/tests/unit/build/test_tauri_sidecar.py --ignore=src/py/tests/unit/build/test_sidecar_runtime.py
-uv run --no-sync ruff check src/py/vertebra/telemetry src/py/vertebra/cli src/py/vertebra/build
+uv run --no-sync pytest src/py/tests/unit/telemetry src/py/tests/unit/cli src/py/tests/unit/codegen src/py/tests/unit/build src/py/tests/unit/utils src/py/tests/unit/test_utils_json.py src/py/tests/unit/test_utils_misc.py -q --tb=short --ignore=src/py/tests/unit/build/test_tauri_sidecar.py --ignore=src/py/tests/unit/build/test_sidecar_runtime.py
+uv run --no-sync ruff check src/py/vertebra/telemetry src/py/vertebra/cli src/py/vertebra/build src/py/vertebra/utils/serializers
 ```
 
 ## Acceptance Criteria
 
-- The audit table lists every R1, R2, and R4 site found, with its decision.
+- All eight concrete rows in the table above are cut as specified.
+- `utils/serializers/_json.py` and `_msgpack.py` share one fallback encoder helper in `_schema.py`.
 - The listed tests and Ruff pass.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md` — Scout risks section listing unaudited areas.
-[^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1, R2, and R4.
+[^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1, R2, R3, and R4.

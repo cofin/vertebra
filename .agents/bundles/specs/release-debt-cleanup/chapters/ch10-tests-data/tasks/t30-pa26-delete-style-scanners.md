@@ -24,8 +24,8 @@ tests:
   - src/py/tests/unit/db/test_import_boundaries.py
   - src/py/tests/unit/extensions/test_import_boundaries.py
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -37,7 +37,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -59,9 +59,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Delete the style and tombstone source scanners listed in `t28` and `t29` under PA-26[^root-spec]. Import-boundary gates stay. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
-
-This task stays `blocked` until the root Owner Approval Register marks PA-26 approved. A `declined` row turns it into `deferred` with `deferred_by: "user"`.
+Delete the PA-26 approved style and tombstone source scanners listed in `t28` and `t29`[^root-spec]. Every import-boundary gate stays, including `test_sqlspec_package_uses_public_driver_and_result_seams` and the `sqlspec.adapters` import ban split out of `test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene`. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
 
 ## Bounded Read Manifest
 
@@ -71,8 +69,8 @@ This task stays `blocked` until the root Owner Approval Register marks PA-26 app
 
 ## Contracts & Edge Cases
 
-- Delete every test in the PA-26 candidate section of `db/test_import_boundaries.py` and `extensions/test_import_boundaries.py`.
-- Keep every test in the kept-gate sections. They encode architecture rules that lint does not check, including the thread-offload, Cargo-dependency, and crate-`dbapi` gates, which are permanent.
+- Delete every test in the PA-26 candidate section of `db/test_import_boundaries.py` and `extensions/test_import_boundaries.py` (including only the `__slots__`/`__future__` pin half split out of `test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene`).
+- Keep every test in the kept-gate sections. They encode architecture rules that lint does not check, including `test_sqlspec_package_uses_public_driver_and_result_seams`, the `sqlspec.adapters` import ban, and the permanent thread-offload, Cargo-dependency, and crate-`dbapi` gates.
 - `test_queues_config_has_no_function_scoped_imports` is not a candidate; `ch12-tooling-enforcement:t23` removes it when `PLC0415` lands.
 - Add one `CHANGELOG.md` line under the unreleased internal section stating that style and tombstone source scanners left the unit suite.
 

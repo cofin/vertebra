@@ -44,7 +44,6 @@
 - `tasks/t39-python-sync-driver.md`
 - `tasks/t40-python-async-driver-and-exports.md`
 - `tasks/t41-wire-wheel-builder-and-makefile.md`
-- `tasks/t42-wire-ci-and-release-workflows.md`
 - `tasks/t43-wire-registry-and-dialect-contract.md`
 - `tasks/t44-wire-container-fixture-and-native-tests.md`
 - `tasks/t45-wire-gil-and-conformance-specs.md`
@@ -89,12 +88,11 @@
 - `t35` (260 LOC, depends on t34): Add loopback login, ENCRYPT4, and TLS scenarios.
 - `t36` (280 LOC, depends on t34,t35): Add loopback query, dynamic SQL, Arrow, and cancel scenarios.
 - `t37` (260 LOC, depends on t03): Register SYBASE_DIALECT_TAG and implement SybaseConfig.
-- `t38` (170 LOC, depends on t32,t37): Implement SybaseCore and its unit tests.
-- `t39` (300 LOC, depends on t38): Implement SyncSybaseDriver and sync unit tests.
-- `t40` (300 LOC, depends on t39): Implement AsyncSybaseDriver, package exports, and async unit tests.
-- `t41` (60 LOC, depends on t33,t35,t36,t40): Wire build_ci_wheels.py and Makefile sybase targets.
-- `t42` (40 LOC, depends on t41): Wire GitHub Actions ci.yml and release.yaml rows.
-- `t43` (35 LOC, depends on t42): Wire SybaseConfig into registry.py and the dialect tag contract test.
+- `t38` (210 LOC, depends on t32,t37): Implement SybaseCore, _SybaseDriverBase, and core unit tests.
+- `t39` (300 LOC, depends on t38): Implement SyncSybaseDriver and sync unit tests (`adapters/sybase/test_driver.py`).
+- `t40` (300 LOC, depends on t39): Implement AsyncSybaseDriver, package exports, and mode-parametrized driver tests (`adapters/sybase/test_driver.py`).
+- `t41` (100 LOC, depends on t33,t35,t36,t40): Wire verify_wheels.py, build_ci_wheels.py, Makefile, CI, and release workflows.
+- `t43` (35 LOC, depends on t41): Wire SybaseConfig into registry.py and the dialect tag contract test.
 - `t44` (150 LOC, depends on t43): Wire the Sybase container fixture, ConformanceGate, and native tests.
 - `t45` (80 LOC, depends on t44): Wire free-threaded GIL checks and the Sybase conformance spec.
 - `t46` (35 LOC, depends on t45): Update areas.toml, native stub docs, and AGENTS.md.

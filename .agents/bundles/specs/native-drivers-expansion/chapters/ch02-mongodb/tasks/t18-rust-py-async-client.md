@@ -20,15 +20,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/py_async_client.rs
 estimated_loc: 290
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-py-client
     resource: src/rs/vertebra-redis/src/py_client.rs
@@ -56,7 +56,7 @@ Create `src/rs/vertebra-mongodb/src/py_async_client.rs`, add `pub mod py_async_c
 
 ## Contracts & Edge Cases
 
-- `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)] AsyncMongoDBClient` holding `Arc<MongoEngine>`; `#[new]` uses `t16` `build_engine`.
+- `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)] AsyncMongoDBClient` (no `Py` struct prefix) holding `Arc<MongoEngine>`; `#[new]` uses `t16` `build_engine` (workspace `[lints]` already allows `clippy::too_many_arguments`; never add bare allows).
 - Same method names and keywords as `t17`; each returns `TaskAwaitable` from `spawn_rust_db_task_with_attr(py, MONGODB_COMPLETION_DRAINER_ATTR, ...)`.
 - Cursor-returning methods resolve to `AsyncMongoDBCursor` or `AsyncMongoDBRawCursor`; Arrow methods resolve to `ArrowCursor` via `construct_py_arrow_cursor`.
 - Adds `close()` and `aclose()` (both awaitable), `__aenter__`, `__aexit__` (returns `False`), and a redacted `__repr__`.

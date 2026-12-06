@@ -3,7 +3,7 @@ type: Task
 id: "ch01-server-runtime:t09"
 chapter_id: ch01-server-runtime
 title: "Drop request attribute probes in dispatch (PA-04)"
-description: "Read request_id, method, and path directly from the native Request, and delete principal, security_context, and upload-hook attribute probes in the post-split server dispatch modules, server/worker.py, and server/_exception_policy.py."
+description: "Read request_id, method, and path directly from the native Request, and delete principal, security_context, and upload-hook attribute probes in server/_dispatch.py, server/worker.py, and server/_exception_policy.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -12,23 +12,19 @@ verification_strategy: regression_tdd
 depends_on:
   - "ch01-server-runtime:t08"
 read_set:
-  - "src/py/vertebra/server/_handler_spec.py::_iter_request_upload_resources"
-  - "src/py/vertebra/server/_handler_spec.py::_close_request_uploads_sync"
-  - "src/py/vertebra/server/_handler_spec.py::_close_request_uploads_async"
-  - "src/py/vertebra/server/_handler_spec.py::_seed_post_guard_request_attrs"
-  - "src/py/vertebra/server/_args.py::_resolve_standalone_seed"
-  - "src/py/vertebra/server/_guards.py::_resolve_security_context_sync"
-  - "src/py/vertebra/server/_guards.py::_resolve_security_context_async"
-  - "src/py/vertebra/server/_responses.py::_AsyncErrorStub"
+  - "src/py/vertebra/server/_dispatch.py::_iter_request_upload_resources"
+  - "src/py/vertebra/server/_dispatch.py::_close_request_uploads_sync"
+  - "src/py/vertebra/server/_dispatch.py::_close_request_uploads_async"
+  - "src/py/vertebra/server/_dispatch.py::_seed_post_guard_request_attrs"
+  - "src/py/vertebra/server/_dispatch.py::_resolve_standalone_seed"
+  - "src/py/vertebra/server/_dispatch.py::_resolve_security_context_sync"
+  - "src/py/vertebra/server/_dispatch.py::_resolve_security_context_async"
+  - "src/py/vertebra/server/_dispatch.py::_AsyncErrorStub"
   - "src/py/vertebra/server/_exception_policy.py::_extract_request_id"
   - "src/py/vertebra/server/_exception_policy.py::_extract_request_context"
   - "src/py/vertebra/_vertebra.pyi::Request"
 files:
   - src/py/vertebra/server/_dispatch.py
-  - src/py/vertebra/server/_handler_spec.py
-  - src/py/vertebra/server/_args.py
-  - src/py/vertebra/server/_guards.py
-  - src/py/vertebra/server/_responses.py
   - src/py/vertebra/server/worker.py
   - src/py/vertebra/server/_exception_policy.py
   - docs/changelog/index.md
@@ -44,8 +40,8 @@ tests:
   - src/py/tests/unit/server/test_worker_exceptions.py
   - src/py/tests/unit/test_benchmarks_cli.py
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -57,7 +53,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -80,13 +76,12 @@ tags:
 
 ## Objective & Scope Boundary
 
-The native `Request` is a frozen pyclass with real `request_id`, `method`, and `path` properties and no `__dict__` [^native-stub]. Dispatch still reads them through `getattr(..., default)` and probes six upload attribute names plus `principal` and `security_context` on every guarded request [^scout]. Delete the probes. This is the server half of PA-04 [^root-spec]; `t10` covers the protocol adapters and `ch02-framework` covers framework reads. Class: `behavior_change`, public. This task runs after `t08`, on the module layout from `t12` and `t17`.
+The native `Request` is a frozen pyclass with real `request_id`, `method`, and `path` properties and no `__dict__` [^native-stub]. Dispatch still reads them through `getattr(..., default)` and probes six upload attribute names plus `principal` and `security_context` on every guarded request [^scout]. Delete the probes under approved PA-04 [^root-spec]. `t10` covers the protocol adapters and `ch02-framework` covers framework reads. Class: `behavior_change`, public. This task runs after `t08`, before `t11` and `t12` split `server/_dispatch.py`.
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/server/_handler_spec.py`: `_seed_post_guard_request_attrs`, `_iter_request_upload_resources`, `_close_request_uploads_sync`, `_close_request_uploads_async`.
-- `src/py/vertebra/server/_args.py::_resolve_standalone_seed`; `src/py/vertebra/server/_guards.py`: `_resolve_security_context_sync`, `_resolve_security_context_async`.
-- Every `getattr(request, "request_id"` or `getattr(req, ...)` site in the split modules: `git grep -n 'getattr(req' src/py/vertebra/server`.
+- `src/py/vertebra/server/_dispatch.py`: `_seed_post_guard_request_attrs`, `_iter_request_upload_resources`, `_close_request_uploads_sync`, `_close_request_uploads_async`, `_resolve_standalone_seed`, `_resolve_security_context_sync`, `_resolve_security_context_async`, `_AsyncErrorStub`.
+- Every `getattr(request, "request_id"` or `getattr(req, ...)` site in `server/`: `git grep -n 'getattr(req' src/py/vertebra/server`.
 - `src/py/vertebra/server/worker.py`: `getattr(req, "method", "-")` and `getattr(req, "path", "-")` sites in `Worker._process_batch`.
 - `src/py/vertebra/server/_exception_policy.py`: `_extract_request_id`, `_extract_request_context`.
 - `src/py/vertebra/_vertebra.pyi::Request`.

@@ -20,8 +20,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -33,7 +33,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -60,7 +60,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/transport.rs` and add `pub mod transport;` to `src/lib.rs`. This module is the only caller of `justybase_db2::Db2Session::connect` and `Db2InterruptHandle::interrupt` [^crate-justybase-db2]. Pooling belongs to `t10`.
+Implement `src/rs/vertebra-db2/src/transport.rs` and add `pub mod transport;` to `src/lib.rs`. This module implements the DRDA transport, rustls provider install, GSSAPI fail-closed auth, and interrupt contracts from the parent spec [^root-spec] and is the only caller of `justybase_db2::Db2Session::connect` and `Db2InterruptHandle::interrupt` [^crate-justybase-db2]. Pooling belongs to `t10`.
 
 ## Bounded Read Manifest
 
@@ -99,7 +99,7 @@ pub async fn open_drda_connection(cfg: &Db2ClientConfig, secrets: &Arc<Db2Staged
 
 - **Crypto provider:** Upstream enables `tokio-rustls/ring` and calls `ClientConfig::builder()` with no provider (`connect_tls`, `session.rs:6761`), while the workspace `rustls` enables `aws_lc_rs`. With both providers compiled, rustls panics unless a process default exists. `open_drda_connection` and `Db2CancelHandle::interrupt` call `vertebra_db::install_rustls_provider()` first, so aws-lc-rs is the active provider [^db-lib]. `ring` stays linked only because upstream EUSRIDPWD uses `ring::rand` (`security/mod.rs:17`).
 - `build_upstream_config` fills `host`, `port`, `database`, `use_ssl`, `timeout_ms` (`connect_timeout_ms`), `client_appl_name`, `ssl_root_ca_path` (from `secrets.ca_path()`), and auth. `Password` maps `Auto`/`Plaintext`/`Encrypted`/`EncryptedUserAndPassword` to `0`/`3`/`7`/`9`. `Gssapi` sets `security_mechanism = 11`, `gssapi_token_file` (static path or the per-connect `token_file`), and an empty `password`.
-- `open_drda_connection` resolves a `Provider` token on `tokio::task::spawn_blocking`, stages it with `TempSecretFile::new`, then runs `Db2Session::connect` under `tokio::time::timeout(connect_timeout_ms)`. Upstream errors convert through `From<justybase_db2::Db2Error>` (`t02`).
+- `open_drda_connection` resolves a `Provider` token on `tokio::task::spawn_blocking`, stages it with `vertebra_db::temp_secret::TempSecretFile`, then runs `Db2Session::connect` under `tokio::time::timeout(connect_timeout_ms)`. Upstream errors convert through `From<justybase_db2::Db2Error>` (`t02`).
 - The interrupt handle is optional. `session.interrupt_handle()` errors when the server sent no RDB interrupt token (`session.rs:2084-2090`), so the transport stores `.ok()` and never fails the connect on it.
 - `Db2CancelHandle::cancel` returns `Ok(())` when closed and `Db2Error::not_supported` when no handle exists. Otherwise it spawns `self.interrupt()` on `db_runtime_handle()` and returns. `interrupt` installs the provider and awaits `Db2InterruptHandle::interrupt` under `tokio::time::timeout(query_timeout_ms)`. Upstream opens a new TCP or TLS connection for each interrupt, so the handle keeps its `Arc<Db2StagedSecrets>` clone.
 - The interrupted operation completes with SQLCODE `-952` (mapped to `QueryCancelled`) or finishes normally if it won the race; callers await the original operation for the outcome.
@@ -132,6 +132,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 - Every connect and interrupt installs the aws-lc-rs provider first; TLS connect never panics on provider selection.
 - Missing interrupt tokens degrade to `NotSupported` cancel instead of failed connects.
 - Cancel runs on the DB runtime bounded by `query_timeout_ms` and keeps staged secrets alive.
+
+## Notes & Discoveries
+
+- `Db2OpenedSession.token_file` uses `vertebra_db::temp_secret::TempSecretFile` so per-connect provider tokens zeroize and unlink automatically when the connection closes or connect times out.
 
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Parent spec REQ-06, REQ-30, REQ-31, and REQ-33.
 [^db-lib]: `src/rs/vertebra-db/src/lib.rs` — install_rustls_provider installs aws-lc-rs as process default.

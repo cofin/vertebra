@@ -16,6 +16,7 @@ depends_on:
   - "ch07-agent:t17"
   - "ch07-agent:t18"
   - "ch07-agent:t19"
+  - "ch07-agent:t21"
   - "ch07-agent:t22"
 read_set:
   - "src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker"
@@ -30,6 +31,7 @@ files:
   - "src/py/vertebra/agent/core/sse_hub.py"
   - "src/py/vertebra/agent/controller.py"
   - "src/py/vertebra/agent/a2a/service.py"
+  - "src/py/vertebra/agent/a2a/task_cache.py"
   - "src/py/vertebra/agent/mcp/service.py"
   - "src/py/vertebra/agent/mcp/bridge.py"
   - "src/py/vertebra/agent/mcp/stdio_bridge.py"
@@ -51,8 +53,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_client_wire.py"
   - "src/py/tests/unit/cli/test_mcp_cli.py"
 estimated_loc: 700
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -94,10 +96,10 @@ tags:
 
 - New `src/py/vertebra/agent/core/sse_cache.py` holds `CacheSseStreamBroker`, `_WriteOp`, `_decode_slot`, and `_pending_after`, with `__all__ = ("CacheSseStreamBroker",)`. Remove the name from `core/sse.py::__all__`.
 - `git mv src/py/vertebra/agent/mcp/bridge.py src/py/vertebra/agent/mcp/stdio_bridge.py`. `vertebra.agent.mcp.run_stdio_http_bridge` stays as a package-level name.
-- Update importers: `controller.py`, `core/sse_hub.py`, `a2a/service.py` (or `a2a/task_cache.py` if `t20` has landed), the `mcp/_core` module that imports the broker, `mcp/__init__.py`, `cli/ai.py`, and the listed tests, including the `monkeypatch.setattr` target string in `test_mcp_cli.py`.
+- Update importers: `controller.py`, `core/sse_hub.py`, `a2a/task_cache.py` and `a2a/service.py`, the `mcp/_core` module that imports the broker, `mcp/__init__.py`, `cli/ai.py`, and the listed tests, including the `monkeypatch.setattr` target string in `test_mcp_cli.py`.
 - The `SseSubscription`, `SseByteStream`, and `SseAttachStream` readers stay in `core/sse.py`.
 - Update module paths in `docs/usage/agent-protocols.md` and the two knowledge chapters; add a `CHANGELOG.md` entry.
-- `t20` and this task both edit `a2a/service.py` imports. They have no dependency on each other so neither waits on the other's approval; whichever lands second rebases the import line.
+- Depends on `t21` (transitively after `t20` and `t24`) and deferred `t22` (which counts as satisfied), serializing `a2a/service.py`, `a2a/task_cache.py`, `mcp/service.py`, `docs/usage/agent-protocols.md`, the two knowledge chapters, and `CHANGELOG.md` cleanly.
 
 ## Test Matrix
 

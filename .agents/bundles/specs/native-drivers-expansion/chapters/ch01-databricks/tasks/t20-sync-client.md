@@ -3,7 +3,7 @@ type: Task
 id: "ch01-databricks:t20"
 chapter_id: ch01-databricks
 title: "Implement SyncDatabricksClient"
-description: "Add the frozen SyncDatabricksClient PyO3 class with shared constructor parsing, single-call methods, query_arrow, cursor factory, leases, and module registration."
+description: "Add the frozen immutable_type SyncDatabricksClient PyO3 class using hoisted run_sync_with_completion_queue, LeaseSlot, py_bytes helpers, cursor factory, and module registration."
 worksheet_format: full
 status: stable
 state: pending
@@ -13,7 +13,7 @@ depends_on:
   - "ch01-databricks:t19"
 read_set:
   - "src/rs/vertebra-bigquery/src/lib.rs:810-874"
-  - "src/rs/vertebra-db/src/py_async.rs:60-110"
+  - "src/rs/vertebra-db/src/py_async.rs:60-115"
   - "src/rs/vertebra-databricks/src/client.rs:1-120"
   - "src/rs/vertebra-databricks/src/cursor.rs:1-120"
 files:
@@ -22,8 +22,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/sync_client.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -35,7 +35,10 @@ sources:
     title: "Reference gil_used = false module entry point"
   - id: db-py-async
     resource: src/rs/vertebra-db/src/py_async.rs
-    title: "construct_py_arrow_cursor and ShmCapsule wrapping"
+    title: "construct_py_arrow_cursor, ShmCapsule wrapping, and run_sync_with_completion_queue"
+  - id: cleanup-py-bytes
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    title: "Shared vertebra_db::py_bytes copy_bytes_like and copy_contiguous_buffer helpers"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Single statement runner and leases"
@@ -49,15 +52,15 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/sync_client.rs` with `PySyncDatabricksClient` (`#[pyclass(name = "SyncDatabricksClient", frozen)]`) and the constructor parsing shared with `t21` (`REQ-02`, `REQ-03`, `REQ-14`).
+Add `src/sync_client.rs` with `SyncDatabricksClient` (`#[pyclass(name = "SyncDatabricksClient", frozen, immutable_type, module = "vertebra._databricks")]`, no `Py` struct prefix) and the constructor parsing shared with `t21` (`REQ-02`, `REQ-03`, `REQ-14`) [^bigquery-lib] [^adr-006].
 
 Add `pub mod sync_client;` to `src/lib.rs` and register `SyncDatabricksClient` and `SyncDatabricksCursor` in `#[pymodule(gil_used = false)] _databricks`.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-bigquery/src/lib.rs:810-874` — Single-call method pattern and module entry point.
-- `src/rs/vertebra-db/src/py_async.rs:60-110` — `wrap_shm_region_capsule`, `construct_py_arrow_cursor` (line 95).
-- `src/rs/vertebra-databricks/src/client.rs:1-120` — `DatabricksClient`.
+- `src/rs/vertebra-bigquery/src/lib.rs:810-874` — Single-call method pattern and module entry point [^bigquery-lib].
+- `src/rs/vertebra-db/src/py_async.rs:60-115` — `wrap_shm_region_capsule`, `construct_py_arrow_cursor`, and hoisted `run_sync_with_completion_queue` [^db-py-async].
+- `src/rs/vertebra-databricks/src/client.rs:1-120` — `DatabricksClient` and `LeaseSlot` delegation.
 - `src/rs/vertebra-databricks/src/cursor.rs:1-120` — Helpers.
 
 ## Symbol & Signature Contracts
@@ -84,12 +87,14 @@ def __new__(
 ) -> Self: ...
 ```
 
+- `#[pyclass(name = "SyncDatabricksClient", frozen, immutable_type, module = "vertebra._databricks")] pub struct SyncDatabricksClient`.
+- When extracting bytes-like buffers (such as `ca_pem`), reuse `vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer}` instead of re-implementing `PyByteArray`/`PyBuffer` extraction [^cleanup-py-bytes].
 - Properties: `host`, `http_path`, `warehouse_id`, `protocol`, `closed`.
-- Methods (GIL released around `block_on_db`):
+- Methods (GIL detached via `vertebra_db::py_async::run_sync_with_completion_queue` [^db-py-async]):
   - `query(sql, *, parameters_json=None, catalog=None, schema=None, wait_timeout_secs=None, query_timeout_ms=None, disposition=None, byte_limit=None, row_limit=None) -> dict` (`columns`, `schema`, `rows`, `metadata`).
   - `query_arrow(...same keywords...) -> ArrowCursor` via `execute_arrow_shm` and `construct_py_arrow_cursor`.
   - `fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml` with `(sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None)`.
-  - `cancel(statement_id=None)`, `attach_lease(release)`, `close()`.
+  - `cancel(statement_id=None)`, `attach_lease(release)` (delegates to `DatabricksClient` / `vertebra_db::LeaseSlot`), `close()`.
   - `cursor(*, catalog=None, schema=None, wait_timeout_secs=None, query_timeout_ms=None, disposition=None, param_encoder=None, lazy_begin=False) -> SyncDatabricksCursor`.
 
 ## Edge Cases & Error Semantics
@@ -99,8 +104,8 @@ def __new__(
 - Invalid `protocol` or `disposition`, or a cluster path with `protocol="rest"`, raises `InterfaceError` through `databricks_error_to_py`.
 - `fetch_value` returns `None` for zero rows or zero columns.
 - `execute_dml` returns `(num_dml_affected_rows or 0, None)`.
-- Every method goes through `DatabricksClient::execute_statement` or `execute_arrow_shm`; there is no second execution path.
-- `close()` calls `close_async()` and releases the lease.
+- Every method goes through `DatabricksClient::execute_statement` or `execute_arrow_shm`; there is no second execution path [^adr-006].
+- `close()` calls `close_async()` through `run_sync_with_completion_queue` and releases the `LeaseSlot`.
 
 ## Public-Seam Test Blueprint
 
@@ -118,14 +123,15 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --lib sync_c
 
 ## Acceptance Criteria
 
+- `SyncDatabricksClient` drops the `Py` struct prefix, declares `#[pyclass(name = "SyncDatabricksClient", frozen, immutable_type, module = "vertebra._databricks")]`, and uses `vertebra_db::py_async::run_sync_with_completion_queue`.
 - The token rule raises exactly the errors above.
-- `SyncDatabricksClient` and `SyncDatabricksCursor` are registered in `vertebra._databricks`.
-- `sync_client::` tests pass.
+- `SyncDatabricksClient` and `SyncDatabricksCursor` are registered in `vertebra._databricks`, and `sync_client::` tests pass.
 
 ## Notes & Discoveries
 
 None yet.
 
 [^bigquery-lib]: `src/rs/vertebra-bigquery/src/lib.rs` — Reference PyO3 module entry point.
-[^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Arrow cursor construction helpers.
+[^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Arrow cursor construction and sync completion queue helpers.
+[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Shared `vertebra_db::py_bytes` extraction helpers.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Single runner rules.

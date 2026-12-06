@@ -35,6 +35,8 @@ depends_on:
   - "ch03-data-plane:t23"
   - "ch03-data-plane:t24"
   - "ch03-data-plane:t25"
+  - "ch03-data-plane:t26"
+  - "ch03-data-plane:t27"
 read_set:
   - "CHANGELOG.md"
   - "docs/changelog/index.md"
@@ -55,8 +57,8 @@ files:
   - .agents/bundles/knowledge/domains/extensions/alchemy-limitations.md
 tests: []
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -68,7 +70,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -93,7 +95,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Bring docs in step with chapter 3 (root R9 and section 3)[^root-spec]. `t26` and `t27` add their own changelog entries when they unblock.
+Bring docs in step with chapter 3 (root R9 and section 3)[^root-spec]. `t26` and `t27` write the PA-09 and PA-10 `CHANGELOG.md` entries; this task adds the remaining chapter 3 changelog notes, mirrors them in `docs/changelog/index.md`, and syncs reference and knowledge chapters.
 
 ## Bounded Read Manifest
 

@@ -19,8 +19,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 220
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: py-cursor
@@ -54,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/connection.rs` and add `pub mod connection;` to `src/lib.rs`. `Db2Connection` owns one live upstream session plus the resources that must outlive it [^crate-justybase-db2]. The local name avoids a clash with the upstream `Db2Session` re-export. Pooling belongs to `t10`.
+Implement `src/rs/vertebra-db2/src/connection.rs` and add `pub mod connection;` to `src/lib.rs`. `Db2Connection` owns one live upstream session, plan cache, and connection-scoped transaction state [^adr-006] [^crate-justybase-db2]. The local name avoids a clash with the upstream `Db2Session` re-export. Pooling belongs to `t10`.
 
 ## Bounded Read Manifest
 
@@ -75,7 +75,7 @@ pub struct Db2Connection {
     pub plan_cache: PlanLruCache<PreparedPlanEntry>,
     upstream: justybase_db2::Db2Session,
     secrets: Arc<Db2StagedSecrets>,
-    token_file: Option<TempSecretFile>,
+    token_file: Option<vertebra_db::temp_secret::TempSecretFile>,
 }
 
 impl Db2Connection {
@@ -127,6 +127,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 - Transactions keep streaming available by using auto-commit control, never `Db2Transaction`.
 - Savepoint and schema identifiers are validated before SQL is built.
 - Each connection holds the staged secrets and its own token file for its lifetime.
+
+## Notes & Discoveries
+
+- Keeping `set_auto_commit(false)` for explicit transactions instead of `Db2Transaction` preserves `Db2Session::query_stream*` inside transactions for `t12` and `t13`.
 
 [^py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared bounded PlanLruCache for SQL plans.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.

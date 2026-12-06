@@ -21,8 +21,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 260
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -34,7 +34,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: adr-006
@@ -118,6 +118,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 - One runner serves cursors and single-call methods; neither duplicates validation or row reading.
 - Every row read goes through `Db2RowReader`, and unfinished readers are closed explicitly.
+
+## Notes & Discoveries
+
+- `validate_and_plan` and `with_timeout` stay `pub(crate)` so `streaming.rs` (`t13`) reuses the same plan validation and timeout-cancel handling without duplication.
 
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.
 [^crate-justybase-db2]: https://crates.io/crates/justybase-db2/0.1.0-alpha.3 — Pure-Rust DRDA client crate for IBM Db2 LUW.

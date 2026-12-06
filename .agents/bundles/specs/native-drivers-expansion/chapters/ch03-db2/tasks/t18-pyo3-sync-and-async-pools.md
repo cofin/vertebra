@@ -21,8 +21,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -34,7 +34,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: adr-006
@@ -60,12 +60,13 @@ Implement `src/rs/vertebra-db2/src/sync_pool.rs` and `src/rs/vertebra-db2/src/as
 
 ## Contracts & Edge Cases
 
+- Both `SyncDb2Pool` and `AsyncDb2Pool` declare `#[pyclass(module = "vertebra._db2", frozen, immutable_type)]` (no `Py` prefix). Sync blocking methods run through hoisted `vertebra_db::py_async::run_sync_with_completion_queue`.
 - `__new__(dsn=None, **kwargs)` uses `build_config_from_kwargs`; `Db2PoolCore::new` stages secrets once for the pool lifetime.
 - Properties on both: `min_size`, `max_size`, `size`, `idle_size`, `borrowed_size`, `closed`.
-- `SyncDb2Pool`: `acquire() -> SyncDb2Client`, `release(client)`, `close()`, `fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml`, `select_to_arrow`, `stream_arrow_batches`, `__enter__`, `__exit__`.
-- `AsyncDb2Pool`: the same methods as awaitables plus `__aenter__`/`__aexit__`, on `DB2_COMPLETION_DRAINER_ATTR`.
-- Pool single-call methods borrow a connection for one runner call and return it.
-- `acquire()` returns a client bound to a `PooledDb2Connection`; `release(client)` or client `close()` returns it.
+- `SyncDb2Pool`: `acquire() -> SyncDb2Client`, `release(client)`, `close()`, `fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml`, `select_to_arrow`, `stream_arrow_batches -> SyncDb2ArrowStream`, `__enter__`, `__exit__`.
+- `AsyncDb2Pool`: the same methods as awaitables (`stream_arrow_batches -> Awaitable[AsyncDb2ArrowStream]`) plus `__aenter__`/`__aexit__`, on `DB2_COMPLETION_DRAINER_ATTR`.
+- Pool single-call methods borrow a `PooledDb2Connection` for one runner call and return it. Pool `stream_arrow_batches` moves `Db2OwnedConn::Pooled` into `open_arrow_batch_stream` so the borrowed slot returns automatically on EOF or early stream drop.
+- `acquire()` returns a client bound to `Db2OwnedConn::Pooled(PooledDb2Connection)`; `release(client)` or client `close()` returns it.
 - A static `krb_token` yields `max_size == 1` (`t03`); a `token_provider` is called once per new physical connection.
 - After `close()`, methods raise `InterfaceError`; borrowed clients returned later are dropped.
 
@@ -87,7 +88,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 ## Acceptance Criteria
 
-- Both pools share `Db2PoolCore` and the token rules from `t03`.
-- Released clients return their connections exactly once.
+- Both pools declare `#[pyclass(module = "vertebra._db2", frozen, immutable_type)]`, share `Db2PoolCore`, and enforce the token rules from `t03`.
+- Released clients and early-dropped streams return their connections cleanly without leaking pool slots.
 
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.

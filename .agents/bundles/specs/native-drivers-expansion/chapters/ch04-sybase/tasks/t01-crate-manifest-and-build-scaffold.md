@@ -23,8 +23,8 @@ files:
   - src/rs/vertebra-sybase/src/lib.rs
 tests: []
 estimated_loc: 80
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -36,7 +36,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-crate
@@ -71,11 +71,11 @@ Create the `vertebra-sybase` crate skeleton and register it as a workspace membe
 
 - `src/rs/vertebra-sybase/Cargo.toml`:
   - Package `vertebra-sybase` inherits workspace `version`, `edition`, `authors`, `license`, and `repository`, with description `Native pure-Rust Sybase (TDS 5.0) client extension for Vertebra`.
-  - `[lib]` sets `name = "_sybase"` and `crate-type = ["cdylib", "rlib"]`; `[features]` sets `default = []` and `extension-module = ["pyo3/extension-module"]`.
+  - `[lib]` sets `name = "_sybase"` and `crate-type = ["cdylib", "rlib"]`; `[features]` sets `default = []` and `extension-module = ["pyo3/extension-module"]`; `[lints]` sets `workspace = true` so workspace Clippy and rustc lint rules apply automatically.
   - Dependencies use workspace pins: `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `bytes`, `chrono`, `getrandom`, `pyo3`, `rustls`, `rustls-pemfile`, `thiserror`, `tokio`, `tokio-rustls`, `url`, `webpki-root-certs`.
   - Add `rsa = { version = "0.9", features = ["pem"] }` and `sha1 = "0.10"`, matching the `vertebra-mysql` lockfile entries.
   - `vertebra-core = { path = "../vertebra-core", default-features = false, features = ["rustls-provider"] }`.
-  - `vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-shm", "broker", "pyo3", "rustls-provider"] }`. The `transport` feature is omitted because it enables `dialer`, which pulls `rcgen` and `ring`; `vertebra_db::connection` is therefore unavailable to this crate.
+  - `vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3", "rustls-provider"] }`. The `transport` feature is omitted because it enables `dialer`, which pulls `rcgen` and `ring`; `vertebra_db::connection` is therefore unavailable to this crate.
   - `[build-dependencies]` sets `pyo3-build-config = { workspace = true }`.
   - `[dev-dependencies]` sets `pyo3 = { workspace = true, features = ["auto-initialize"] }` and `rcgen = { workspace = true }`.
 - `src/rs/vertebra-sybase/build.rs` matches `src/rs/vertebra-mssql/build.rs`.
@@ -90,19 +90,20 @@ Create the `vertebra-sybase` crate skeleton and register it as a workspace membe
 | No `ring` in normal deps | `cargo tree -e normal -i ring` | No `ring v` line |
 | No `tiberius` | `Cargo.toml` `[dependencies]` | Key absent |
 | Build dependency | `[build-dependencies]` | Contains `pyo3-build-config` |
+| Workspace lints | `[lints]` | `workspace = true` |
 
 ## Verification
 
 ```bash
 cargo check --manifest-path src/rs/Cargo.toml -p vertebra-sybase --quiet
 ! cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-sybase -e normal -i ring 2>/dev/null | grep -q '^ring v'
-uv run --no-sync python -c "import pathlib, tomllib; c = tomllib.loads(pathlib.Path('src/rs/vertebra-sybase/Cargo.toml').read_text()); assert c['lib']['name'] == '_sybase'; assert 'tiberius' not in c['dependencies']; assert 'transport' not in c['dependencies']['vertebra-db']['features']; assert 'pyo3-build-config' in c['build-dependencies']"
+uv run --no-sync python -c "import pathlib, tomllib; c = tomllib.loads(pathlib.Path('src/rs/vertebra-sybase/Cargo.toml').read_text()); assert c['lib']['name'] == '_sybase'; assert c['lints']['workspace'] is True; assert 'tiberius' not in c['dependencies']; assert 'transport' not in c['dependencies']['vertebra-db']['features']; assert 'pyo3-build-config' in c['build-dependencies']"
 ```
 
 ## Acceptance Criteria
 
 - [ ] `cargo check -p vertebra-sybase` passes and `cargo tree -e normal -i ring` prints no `ring v` line.
-- [ ] `Cargo.toml` omits `tiberius` and `vertebra-db/transport` and declares `pyo3-build-config` as a build dependency.
+- [ ] `Cargo.toml` sets `[lints] workspace = true`, omits `tiberius` and `vertebra-db/transport`, and declares `pyo3-build-config` as a build dependency.
 - [ ] `build.rs` matches `vertebra-mssql/build.rs`.
 
 [^mssql-crate]: `src/rs/vertebra-mssql/Cargo.toml` — Reference wire-protocol companion crate manifest.

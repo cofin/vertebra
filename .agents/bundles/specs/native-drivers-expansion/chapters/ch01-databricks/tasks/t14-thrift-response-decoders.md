@@ -21,8 +21,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/thrift_decode.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -43,9 +43,9 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/thrift_decode.rs` with decoders for every response the client reads (`REQ-12`).
+Add `src/thrift_decode.rs` with decoders for every response the client reads (`REQ-12`) [^tcliservice-idl].
 
-Add `pub mod thrift_decode;` to `src/lib.rs`. Field ids come from `TCLIService.thrift` in `databricks-sql-python`; loopback tests here and the opt-in live test check them.
+Add `pub mod thrift_decode;` to `src/lib.rs`. Field ids come from `TCLIService.thrift` in `databricks-sql-python` [^tcliservice-idl]; loopback tests here and the opt-in live test check them.
 
 ## Bounded Read Manifest
 

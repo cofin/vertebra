@@ -31,9 +31,9 @@ tests:
   - src/py/tests/unit/db/test_mssql_driver.py
   - src/py/tests/unit/db/test_redis_valkey_driver.py
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
-estimated_loc: 0
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 200
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -45,7 +45,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -78,9 +78,10 @@ Apply the layout rules to these packages, including `valkey/_sync.py::SyncValkey
 - Module order: docstring, imports, `TYPE_CHECKING` block, `__all__`, public definitions, private definitions.
 - Class order: `__slots__`, class variables, `__init__`, properties, public methods, private methods.
 - Module-level private helpers used by one class become private static methods of that class.
-- Rename private `*_sync`/`*_async` methods inside `Sync*`/`Async*` classes to the unsuffixed name, for example `_ensure_token_sync` to `_ensure_token`.
+- Apply the naming rule for private methods: on a sync-only or async-only class, drop the `_sync`/`_async` suffix to the regular name; on a mixed class that defines both sync and async variants of the same operation, suffix both `_sync` and `_async` and remove the unsuffixed name.
+- Mixed-class rename (avoiding collision): rename `AsyncMySQLDriver._get_client` (`mysql/_async.py:560`) to `_get_client_sync` and keep `_get_client_async` (do NOT rename `_get_client_async` to `_get_client`).
+- Sync-only/async-only suffix drops: rename `AsyncMySQLDriver._close_owned_client_async` -> `_close_owned_client`, `SyncMSSQLDriver._refresh_aad_token_sync` -> `_refresh_aad_token`, `AsyncMSSQLDriver._refresh_aad_token_async` -> `_refresh_aad_token`, and the six Redis/Valkey `_apply_token_*`/`_ensure_token_*` methods moved into `_resp_driver.py` (`_SyncRESPDriverBase` and `_AsyncRESPDriverBase`).
 - No body changes beyond the moves and private renames.
-- Private renames here include `_ensure_token_sync`, `_apply_token_sync`, `_close_owned_client_async`, `_get_client_async`, and `_refresh_aad_token_sync`.
 
 ## Test Matrix
 
@@ -99,6 +100,7 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql src/py/vertebra/db
 ## Acceptance Criteria
 
 - No public method follows a private method in any class in the listed files.
+- `AsyncMySQLDriver._get_client` is renamed to `_get_client_sync` (paired with `_get_client_async` with no collision), and all listed sync-only/async-only private methods drop their `_sync`/`_async` suffixes.
 
 [^scout-db-adapters]: `.agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md` — Scout audit: Database Adapters.
 [^chapter-spec]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md` — Chapter contracts, keep list, and shared base rules.

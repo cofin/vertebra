@@ -12,7 +12,7 @@ verification_strategy: characterization
 depends_on:
   - "ch09-rust-drivers:t04"
 read_set:
-  - "src/rs/vertebra-postgres/src/session.rs::close_on_err"
+  - "src/rs/vertebra-postgres/src/session.rs::mark_closed"
   - "src/rs/vertebra-postgres/src/portal.rs"
   - "src/rs/vertebra-postgres/src/copy.rs"
   - "src/rs/vertebra-postgres/src/pipeline.rs"
@@ -25,8 +25,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/postgres_copy_wire_tests.rs"
   - "src/rs/vertebra-postgres/tests/pipeline_wire.rs"
 estimated_loc: 220
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -59,7 +59,7 @@ Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-postgres/src/session.rs::close_on_err`
+- `src/rs/vertebra-postgres/src/session.rs::mark_closed` (and the `close_on_err` helper added in `t04`)
 - `src/rs/vertebra-postgres/src/portal.rs`
 - `src/rs/vertebra-postgres/src/copy.rs`
 - `src/rs/vertebra-postgres/src/pipeline.rs`

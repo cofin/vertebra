@@ -29,8 +29,8 @@ tests:
   - src/py/tests/unit/extensions/test_fastapi_plugin.py
   - src/py/tests/unit/extensions/test_flask_plugin.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -82,6 +82,7 @@ Remove probes on types this package owns (scout findings 2 and 3, class `equival
 
 - `_web` must not import `vertebra.extensions.starlette` or `vertebra.extensions.fastapi` config modules. `test_fastapi_plugin.py` forbids FastAPI importing the Starlette extension; the `Protocol` avoids both imports.
 - The Starlette and FastAPI `getattr(starlette_mod, name, None)` reads on the host `starlette.responses` module stay; they are host lookups.
+- Keep `_web/fastpath_base.py` hot-path helpers (`serialize_buffered_response`, `preseed_request_body`) free of extra call frames or per-request probes.
 - Hot path: Run `make bench-micro` before the first edit and after the last edit, and record the `host_fastpath_dispatch` result (Starlette `FastPath.dispatch`, added by `ch01-server-runtime:t20`) in `verification_evidence`. A regression beyond the `make bench-check` threshold reverts the commit and blocks the task with the measurement.
 
 ## Test Matrix

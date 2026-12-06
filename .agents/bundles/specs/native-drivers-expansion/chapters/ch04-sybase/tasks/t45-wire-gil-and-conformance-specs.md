@@ -24,8 +24,8 @@ tests:
   - src/py/tests/unit/test_freethreaded_gil.py
   - src/py/tests/integration/db/test_driver_conformance.py
 estimated_loc: 80
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -37,7 +37,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: gil-test
@@ -68,7 +68,7 @@ Finish test registration. Sibling stub lists already changed in `t33`. [^gil-tes
 
 ## Contracts & Edge Cases
 
-- `test_freethreaded_gil.py`: add `"vertebra._sybase"` to `_GIL_EXEMPT_MODULES` and the four classes to `_IMMUTABLE_PYCLASSES`.
+- `test_freethreaded_gil.py`: add `"vertebra._sybase"` to `_GIL_EXEMPT_MODULES` and the four `frozen, immutable_type` classes (`SyncSybaseClient`, `AsyncSybaseClient`, `SyncSybaseCursor`, `AsyncSybaseCursor`) to `_IMMUTABLE_PYCLASSES`.
 - `test_driver_conformance.py`:
   - Import the Sybase config and drivers; define `_SYBASE_ITEMS_DDL` and `_SYBASE_TYPES_DDL` with Sybase types (`VARCHAR`, `UNIVARCHAR`, `NUMERIC`, `INT`, `BIT`, `FLOAT`, `VARBINARY`, `DATE`, `BIGDATETIME`), never SQL Server-only types.
   - Register `EngineConformanceSpec(engine="sybase", config_cls=SybaseConfig, sync_driver_cls=SyncSybaseDriver, async_driver_cls=AsyncSybaseDriver, sample_url="sybase://sa:secret@127.0.0.1:5000/master", placeholder_style="qmark", items_ddl=_SYBASE_ITEMS_DDL, types_ddl=_SYBASE_TYPES_DDL, supports_pipeline=False, native_extension_module="vertebra._sybase", env_dsn_vars=("VERTEBRA_CONFORMANCE_SYBASE_DSN",), container_fixture="vtb_sybase_config")`.

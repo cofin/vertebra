@@ -12,14 +12,14 @@ planning_quality: standard
 planning_degraded_reason: null
 depends_on_chapters: []
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 current_task: ch03-data-plane:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -66,18 +66,18 @@ sources:
 - `db/adapters/**` belongs to chapter 4. Chapter 4 and chapter 5 depend on this chapter typing the lease seam first [^root-spec].
 - The lease seam runs driver -> `db/driver/_common.py` lease plan -> `SyncSHMBrokerTransport`/`AsyncSHMBrokerTransport` -> native `LeaseBroker` [^driver-common] [^transport].
 - `_vertebra.pyi` declares every `LeaseBroker` and `ArrowCursor` member the Python code probes today [^vertebra-stub].
-- PA-09 (`t26`) and PA-10 (`t27`) stay `blocked` until the root register marks them approved [^root-spec].
+- PA-09 (`t26`) and PA-10 (`t27`) are approved in the root register; all `28` tasks are `pending` (`0` blocked, `0` deferred) [^root-spec].
 - `t05` decides with regression tests whether a DBAPI connection closes a caller-supplied driver; it does not assume [^dbapi-sync].
-- Splits are pure moves in their own tasks, after the logic cuts for the same file.
-- Lease acquire and release, broker transport acquire, and cache get/set are hot paths. Their tasks run `make bench-micro` before and after [^product-guidelines].
-- Run `make dev` before the first task. Stale extension builds fail 57 tests in the gate set at `83450587`.
+- Splits are pure moves in their own tasks, after the logic cuts for the same file (except `t13`, which also hoists msgpack imports and removes a double `bytes(...)` copy in `_keys.py`).
+- Lease acquire and release, broker transport acquire, and cache get/set are hot paths. Record the `ch01-server-runtime:t20` baseline (`cache_memory_get_set` and `broker_lease_checkout`) before executing this chapter, and run `make bench-micro` before and after each hot-path task [^product-guidelines].
+- Run `make dev` before the first task so native extensions match the working tree.
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
 
 This chapter cleans the Python data plane: the SHM broker, driver base classes, dialers, PEP 249 layer, cache, storage, and the SQLAlchemy and Advanced Alchemy extensions [^scout]. Readers get typed lease code, one implementation per behavior, and modules under about 1,500 lines.
 
-The scout read about a third of the files in full. Six areas were outlined only; tasks `t16` to `t21` audit them against R1 to R5 with this chapter's keep list as the limit.
+Tasks `t16` to `t21` carry concrete, audited `file:line` targets across the 18 files in those six areas that hold R1 to R5 debt; clean files in those areas are excluded from write scopes.
 
 ### 1.1 Scout Findings to Tasks
 
@@ -96,7 +96,7 @@ The scout read about a third of the files in full. Six areas were outlined only;
 | 11 | Private helpers before public API | `t22`, `t24`, `t25` |
 | Section 3 | File splits | `t10`, `t12`, `t13`, `t14`, `t15`, `t22`, `t23` |
 | Risk list | `_owns_driver` closes caller drivers | `t05` |
-| Not audited | Six file groups | `t16` to `t21` |
+| Audited target groups | Concrete `file:line` cuts across 18 files | `t16` to `t21` |
 
 ### 1.2 Oversize Files
 
@@ -157,7 +157,6 @@ Root requirements R1 to R6 and R9 apply [^root-spec]. Every cut carries one clas
 | A split creates an import cycle | Use `TYPE_CHECKING` imports; add no function-local imports. |
 | A hot-path task regresses past the `make bench-check` threshold | Revert that commit and mark the task `blocked` with the measurement. |
 | `t05` finds callers keep their driver after `close()` | Mark `t05` blocked on a new register row; do not change `close()`. |
-| A blocked task unblocks after the layout tasks ran | Apply it to the reordered files; its read set names symbols, not lines. |
 
 ## 3. Documentation & OKF Knowledge Plan
 
@@ -186,7 +185,7 @@ Root requirements R1 to R6 and R9 apply [^root-spec]. Every cut carries one clas
 
 ## 5. Implementation Plan
 
-Tasks on disjoint files run in parallel. Same-file tasks chain through `depends_on`. Blocked tasks `t26` and `t27` depend on the layout tasks so they apply last.
+Tasks on disjoint files run in parallel. Same-file tasks chain through `depends_on`. `t26` (PA-09) and `t27` (PA-10) run after the layout tasks and serialize `CHANGELOG.md` edits into `t28`.
 
 - [ ] t01 — Remove dead lease and broker shapes (tasks/t01-remove-dead-lease-shapes.md)
 - [ ] t02 — Drop native and transport probes in broker (tasks/t02-drop-transport-native-probes.md)
@@ -203,12 +202,12 @@ Tasks on disjoint files run in parallel. Same-file tasks chain through `depends_
 - [ ] t13 — Move cache key and memory helpers out (tasks/t13-move-cache-helpers.md)
 - [ ] t14 — Replace sync cache backend chains with classes (tasks/t14-split-sync-cache-backends.md)
 - [ ] t15 — Replace async cache backend chains with classes (tasks/t15-split-async-cache-backends.md)
-- [ ] t16 — Audit and cut the SQLAlchemy extension (tasks/t16-audit-sqlalchemy-extension.md)
-- [ ] t17 — Audit and cut the Advanced Alchemy extension (tasks/t17-audit-alchemy-extension.md)
-- [ ] t18 — Audit and cut storage helper modules (tasks/t18-audit-storage-modules.md)
-- [ ] t19 — Audit and cut dialers and driver base modules (tasks/t19-audit-dialers-and-driver-base.md)
-- [ ] t20 — Audit and cut db root modules (tasks/t20-audit-db-root-modules.md)
-- [ ] t21 — Audit RESP queue store and broker host modules (tasks/t21-audit-resp-queue-and-broker-host.md)
+- [ ] t16 — Cut over-checks and duplication in SQLAlchemy extension (tasks/t16-audit-sqlalchemy-extension.md)
+- [ ] t17 — Cut over-checks and duplication in Advanced Alchemy extension (tasks/t17-audit-alchemy-extension.md)
+- [ ] t18 — Type storage file and arrow native handles (tasks/t18-audit-storage-modules.md)
+- [ ] t19 — Cut duplicate dialer methods and Arrow cursor probe (tasks/t19-audit-dialers-and-driver-base.md)
+- [ ] t20 — Type RLS tenant drivers and drop scheme probe in staging (tasks/t20-audit-db-root-modules.md)
+- [ ] t21 — Cut swallowed publish errors and untyped fields in RESP queue and broker host (tasks/t21-audit-resp-queue-and-broker-host.md)
 - [ ] t22 — Split broker transport into private modules (tasks/t22-split-broker-transport.md)
 - [ ] t23 — Move RESP queue Lua scripts to their own module (tasks/t23-move-resp-queue-scripts.md)
 - [ ] t24 — Reorder db module layout (tasks/t24-reorder-db-modules.md)
@@ -229,6 +228,7 @@ Tasks on disjoint files run in parallel. Same-file tasks chain through `depends_
 | `t11` -> `t12` | `db/driver/_cloud_auth.py` |
 | `t13` -> `t14` -> `t15` -> `t25` | `cache/_sync.py`, `cache/_async.py` |
 | `t21` -> `t23` -> `t24` | `db/driver/_resp_queue.py` |
+| `t26` -> `t27` -> `t28` | `CHANGELOG.md` |
 
 ### Fast Chapter Gate
 
@@ -241,7 +241,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/test_shm_lease_broker.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned and no task has started. 26 tasks are ready and 2 are blocked on PA-09 and PA-10. Execution starts with the independent tasks `t01`, `t02`, `t04`, `t06` to `t09`, `t11`, `t13`, and `t16` to `t21`.
+The chapter is planned (`plan_revision: 2`, `plan_commit: a75234db`) and no task has started. All `28` tasks are `pending` (`0` blocked, `0` deferred). Record the `ch01-server-runtime:t20` baseline (`cache_memory_get_set` and `broker_lease_checkout`) and run `make dev` before executing. Execution starts with the independent tasks `t01`, `t02`, `t04`, `t06` to `t09`, `t11`, `t13`, `t16`, `t17`, and `t19` to `t21`.
 
 Provenance: [^layout-pattern].
 

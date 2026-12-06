@@ -30,8 +30,8 @@ tests:
   - src/rs/vertebra-http/tests/it/dispatcher.rs
   - src/rs/vertebra-http/tests/it/broker_shm.rs
 estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -54,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Delete the dead `ShmDispatcher::dispatch_shm` and fold the dispatcher wrapper ladders in `vertebra-http/src/dispatcher/` [^scout-rust-runtime]. Class: `equivalent`. The body of `dispatch_shm_vec_from_shard_with_scratch` stays untouched (keep list). Mutex-poison style changes belong to blocked `t21`.
+Delete the dead `ShmDispatcher::dispatch_shm` and fold the dispatcher wrapper ladders in `vertebra-http/src/dispatcher/` [^scout-rust-runtime]. Class: `equivalent`. The body of `dispatch_shm_vec_from_shard_with_scratch` stays untouched (keep list). Mutex-poison style changes belong to `t21` (PA-22).
 
 ## Bounded Read Manifest
 

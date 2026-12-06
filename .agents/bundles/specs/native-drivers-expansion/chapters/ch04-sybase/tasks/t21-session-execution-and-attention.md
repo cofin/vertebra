@@ -22,8 +22,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/exec.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -35,7 +35,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-transport
@@ -66,8 +66,8 @@ Add the statement and transaction methods to `SybaseSession` in a separate `impl
 ## Contracts & Edge Cases
 
 - `execute_language(&mut self, sql) -> Result<SybaseQueryResult, SybaseError>`.
-- `execute_language_streaming(&mut self, sql, on_schema, on_row)` hands rows to callbacks without buffering the whole result.
-- `prepare_dynamic(id, sql)`, `execute_dynamic(id, params) -> SybaseQueryResult`, `dealloc_dynamic(id)`.
+- `execute_language_streaming(&mut self, sql, on_schema, on_row)` hands decoded rows to callbacks without buffering the whole result.
+- `prepare_dynamic(id, sql)`, `execute_dynamic(id, params) -> SybaseQueryResult`, `execute_dynamic_streaming(&mut self, id, params, on_schema, on_row)` (feeding `decode_row` directly to callbacks without buffering a full `SybaseQueryResult`), `dealloc_dynamic(id)`.
 - `begin(isolation: Option<SybaseIsolationLevel>)`, `commit`, `rollback`, `savepoint(name)`, `rollback_to_savepoint(name)` send `BEGIN TRANSACTION`, `COMMIT TRANSACTION`, `ROLLBACK TRANSACTION`, `SAVE TRANSACTION <name>`, and `ROLLBACK TRANSACTION <name>`; `in_transaction` follows both the command and `DoneStatus::INXACT`.
 - Reply loop: collects `EED` with severity `<= 10` into `warnings`; keeps the first severity `>= 11` error and returns it after reading to the final `Done`, so the stream stays in sync.
 - `ATTENTION`: each read races `cancel.notified()` and `query_timeout`. On either, write `encode_attention_packet()`, flush, and drain until a `Done` carries `ATTN` (`0x0020`) within 5 seconds. A drain timeout or IO failure sets `broken = true`. Return `SybaseError::cancelled("Sybase query cancelled")` (SQLSTATE `57014`).

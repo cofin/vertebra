@@ -20,15 +20,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/bson_types.rs
 estimated_loc: 250
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-py-client
     resource: src/rs/vertebra-redis/src/py_client.rs
@@ -56,7 +56,7 @@ Create four frozen PyO3 wrapper classes in `src/rs/vertebra-mongodb/src/bson_typ
 
 ## Symbol & Signature Contracts
 
-All classes use `module = "vertebra._mongodb"` and `frozen`:
+All classes use `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]` with no `Py` prefix on Rust struct names (required for free-threaded `3.14t`/`3.15t` and `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`):
 
 - `ObjectId`: `#[new] fn new(value: Option<&Bound<'_, PyAny>>)` (`None` generates; `str` parses 24 hex chars; `bytes` needs length `12`), `#[getter] hex`, `#[getter] binary`, `generation_timestamp() -> i64`, `__str__`, `__repr__`, `__eq__`, `__hash__`.
 - `Decimal128`: `#[new] fn new(value: &Bound<'_, PyAny>)` (`str`, `decimal.Decimal`, or 16-byte `bytes`), `#[getter] bytes`, `to_decimal()`, `__str__`, `__repr__`, `__eq__`, `__hash__`.
@@ -69,7 +69,7 @@ All classes use `module = "vertebra._mongodb"` and `frozen`:
 
 - Bad `ObjectId` hex length, non-hex characters, or byte length other than `12` raise `DataError` via `MongoError::data`.
 - Bad `Decimal128` strings or byte length other than `16` raise `DataError`.
-- Classes are `Send + Sync` and `frozen`, so free-threaded reads need no locks [^redis-py-client].
+- Classes are `Send + Sync`, `frozen`, and `immutable_type`, so free-threaded reads need no locks and `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES` passes [^redis-py-client].
 - Equal values hash identically.
 - `Int32(1) == Int64(1)` is `False`; equality requires the same wrapper type.
 
@@ -90,7 +90,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] Four `frozen` wrappers register in `vertebra._mongodb`.
+- [ ] Four `frozen`, `immutable_type` wrappers (without `Py` prefixes) register in `vertebra._mongodb`.
 - [ ] Invalid `ObjectId` and `Decimal128` input raises `DataError`.
 - [ ] `bson_types::` tests and `cargo clippy` pass.
 

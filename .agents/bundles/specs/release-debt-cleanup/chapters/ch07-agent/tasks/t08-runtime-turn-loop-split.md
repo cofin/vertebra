@@ -22,8 +22,8 @@ tests:
   - "src/py/tests/unit/agent/test_runtime_and_workflows.py"
   - "src/py/tests/unit/agent/test_core_and_observability.py"
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

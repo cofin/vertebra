@@ -12,9 +12,11 @@ verification_strategy: regression_tdd
 depends_on:
   - "ch08-rust-runtime:t01"
   - "ch08-rust-runtime:t08"
+  - "ch08-rust-runtime:t12"
   - "ch08-rust-runtime:t24"
 read_set:
   - "src/rs/vertebra-py/src/transport.rs::submit_raw_response"
+  - "src/rs/vertebra-core/src/transport/mod.rs::encode_headers_compact"
   - "src/rs/vertebra-core/src/ipc.rs::ResponseSlot"
   - src/rs/vertebra-core/tests/it/shm_streaming.rs
   - "src/py/vertebra/server/_asgi/_runner.py::AsgiRunner._emit_trailers"
@@ -23,6 +25,7 @@ read_set:
   - "src/py/tests/unit/ffi/test_ffi.py::test_submit_stream_frame_splits_payload_above_max_stream_frame_payload"
 files:
   - src/rs/vertebra-py/src/transport.rs
+  - src/rs/vertebra-core/src/transport/mod.rs
   - src/rs/vertebra-core/src/ipc.rs
   - src/rs/vertebra-core/src/lib.rs
   - src/rs/vertebra-core/tests/it/shm_streaming.rs
@@ -38,8 +41,8 @@ tests:
   - src/py/tests/unit/server/test_asgi_scope_and_extensions.py
   - src/rs/vertebra-core/tests/it/shm_streaming.rs
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -77,6 +80,7 @@ tags:
 ## Contracts & Edge Cases
 
 - New signature: `submit_raw_response(request_id, status, headers, body, flags=FLAG_FINAL, slot_capacity=16384) -> None`. `_vertebra.pyi` changes `-> list[bytes]` to `-> None`.
+- **P0 optimization (`transport/mod.rs:2050`):** generalize `pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]) -> Vec<u8>` so `submit_raw_response` passes `&headers` directly with zero intermediate `2*N + 1` `Vec<u8>` allocations and skips encoding empty subsequent chunk headers.
 - The unary branch sends `headers_raw` and the body slice without building a `ResponseSlot` frame. The chunked loop computes chunk boundaries from `slot_capacity` and header overhead with arithmetic, not by encoding.
 - Chunk boundaries, flags per chunk, and SHM and bridge delivery stay identical; the `_set_stream_sink` capture proves it.
 - Delete `ResponseSlot`, `RESPONSE_SLOT_HEADER_LEN`, and `IpcError` if no production caller remains; keep `FLAG_*` constants that other code uses. Delete the `ResponseSlot` tests in `tests/it/shm_streaming.rs`, and delete the file if nothing else remains.
@@ -84,7 +88,7 @@ tags:
 - Rewrite `test_asgi_trailers_forwarded_to_native_response` to monkeypatch `vertebra.server._asgi._runner._native_submit_raw_response` and assert the request id, status, trailer pairs, and `FLAG_TRAILERS | FLAG_FINAL`.
 - Rewrite the chunked assertions in `test_ffi.py` and `test_zero_copy_buffer.py` onto the `_set_stream_sink` capture. Delete assertions that only decoded the returned bytes.
 - Keep the writable-buffer copy behavior; rewrite its test to mutate the buffer after the call and assert the sink received the original bytes.
-- `_runner.py` and the Python tests sit in `ch01-server-runtime` and `ch11-tests-core` scope; rebase onto their commits if they landed first.
+- `_runner.py` is ordered cleanly after `ch01-server-runtime` via `depends_on_chapters: ["ch01-server-runtime"]`; `transport/mod.rs` is ordered cleanly after `t12` and before `t21`.
 - Hot path: run `make bench-micro` before and after; revert on regression beyond the `make bench-check` threshold.
 - Run `make dev-ext EXT=core` and the `_vertebra` stubtest before Python tests.
 - Add a `CHANGELOG.md` entry: `submit_raw_response` returns `None`; `AsgiRunner.last_trailer_frames` is removed.

@@ -11,10 +11,9 @@ priority: P3
 verification_strategy: static_validation
 depends_on:
   - "ch06-host-frameworks:t05"
+  - "ch06-host-frameworks:t07"
   - "ch06-host-frameworks:t10"
   - "ch06-host-frameworks:t14"
-  - "ch06-host-frameworks:t15"
-  - "ch06-host-frameworks:t16"
   - "ch06-host-frameworks:t19"
 read_set:
   - ".agents/bundles/knowledge/patterns/python/module-and-class-layout.md"
@@ -29,8 +28,8 @@ tests:
   - src/py/tests/unit/extensions/test_grpc_service.py
   - src/py/tests/unit/extensions/test_oracle_apex.py
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

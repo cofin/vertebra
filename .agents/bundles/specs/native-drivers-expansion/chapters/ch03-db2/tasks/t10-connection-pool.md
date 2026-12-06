@@ -18,8 +18,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 240
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -31,7 +31,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: oracle-pool
@@ -40,6 +40,9 @@ sources:
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Native cursor, single runner, and connection-scoped lease rules"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "PA-22 uniform mutex poison recovery policy"
 tags:
   - db2
   - rust
@@ -85,11 +88,12 @@ impl Db2PoolCore {
 - `acquire` fails fast when closed, reuses a healthy idle connection, opens a new one under `max_size`, or waits on `Notify` until `acquire_timeout` and then returns `Db2Error::pool_exhausted`.
 - A static GSSAPI token arrives with `max_size == 1` from `Db2ClientConfig::validate` (`t03`).
 - Returning a connection rolls back `in_transaction` sessions; broken sessions, or a failed rollback, drop the connection and free capacity.
+- Every `std::sync::Mutex` lock in `Db2PoolCore` (acquire, return, metrics, close, and `PooledDb2Connection::drop`) recovers with `.unwrap_or_else(PoisonError::into_inner)` or `vertebra_db::py_cursor::lock_state` per PA-22 [^cleanup-spec]; never call `.lock().unwrap()` or `.lock().expect(...)`.
 
 ## Edge Cases & Error Semantics
 
 - `close` drains idle connections, wakes waiters with `Db2Error::config("pool is closed")`, and drops connections returned later.
-- `PooledDb2Connection` dropped without an explicit return spawns the rollback-and-return on `db_runtime_handle()`.
+- `PooledDb2Connection` dropped without an explicit return spawns the rollback-and-return on `db_runtime_handle()` (or decrements `borrowed_size` immediately if `broken` or the pool is closed), so early LOB/Arrow stream drops (`t13`) never leak pool slots.
 
 ## Public-Seam Test Blueprint
 
@@ -109,6 +113,12 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 - The pool enforces `max_size`, honors `acquire_timeout`, and recovers capacity after broken connections.
 - Staged secret files live as long as the pool.
+- Every `std::sync::Mutex` lock uses `PoisonError::into_inner` recovery.
+
+## Notes & Discoveries
+
+- `PooledDb2Connection` derefs mutably to `Db2Connection` and exposes `mark_broken()` so `t13` can move a pooled connection into a streaming producer task and rely on `Drop` for immediate capacity recovery on early cancellation.
 
 [^oracle-pool]: `src/rs/vertebra-oracle/src/pool.rs` — Reference pool accounting.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 uniform mutex poison recovery policy.

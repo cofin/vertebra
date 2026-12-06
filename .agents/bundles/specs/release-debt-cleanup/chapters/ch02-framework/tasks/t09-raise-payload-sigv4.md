@@ -24,8 +24,8 @@ tests:
   - src/py/tests/unit/framework/test_queue_backends_and_channels.py
   - src/py/tests/unit/framework/test_email_providers.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -36,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -57,7 +57,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Class `behavior_change`, public (PA-08) [^root-spec]. This task runs after `t08`, which removes the executor branches from `queues/_sql.py`. `queues/base.py` is still one module here.
+Class `behavior_change`, public (approved PA-08) [^root-spec] [^scout-framework]. This task runs after `t08`, which removes the executor branches from `queues/_sql.py`, and before `t16` splits `queues/base.py`.
 
 - `queues/_sql.py::decode_entry_envelope` wraps decode in `except Exception` and returns a `TaskEnvelope` with empty `args` and `kwargs`. Catch `(msgspec.DecodeError, msgspec.ValidationError)` only and raise a queue error naming `entry.job_id` and `entry.task_name`, chained from the cause. Use the existing queue exception type in `queues/base.py` if one fits; otherwise raise `msgspec.DecodeError` unchanged.
 - `email/ses.py::SESEmailTransport` signs with native `py_sign_aws_sigv4_headers` and falls back to `_fallback_sigv4` on any exception. Delete the `try`/`except Exception: pass`; a native error propagates.

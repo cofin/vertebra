@@ -23,8 +23,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_spanner_adapter.py
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
 estimated_loc: 180
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

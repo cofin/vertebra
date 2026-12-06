@@ -3,7 +3,7 @@ type: Task
 id: "ch01-server-runtime:t07"
 chapter_id: ch01-server-runtime
 title: "Remove vr_cls threading (PA-01)"
-description: "Delete the vr_cls response-class parameter from the server dispatch and response modules, server/_exception_policy.py, framework/_exceptions.py, and framework/problem_details.py, and use the native Response directly."
+description: "Delete the vr_cls response-class parameter from server/_dispatch.py, server/worker.py, server/_exception_policy.py, supervisor/_worker.py, framework/_exceptions.py, and framework/problem_details.py, and use the native Response directly."
 worksheet_format: compact
 status: stable
 state: pending
@@ -12,10 +12,10 @@ verification_strategy: regression_tdd
 depends_on:
   - "ch01-server-runtime:t06"
 read_set:
-  - "src/py/vertebra/server/_responses.py::_coerce_response"
-  - "src/py/vertebra/server/_responses.py::_submit_coerced"
-  - "src/py/vertebra/server/_responses.py::_await_async_item"
-  - "src/py/vertebra/server/_responses.py::_guard_native_coro"
+  - "src/py/vertebra/server/_dispatch.py::_coerce_response"
+  - "src/py/vertebra/server/_dispatch.py::_submit_coerced"
+  - "src/py/vertebra/server/_dispatch.py::_await_async_item"
+  - "src/py/vertebra/server/_dispatch.py::_guard_native_coro"
   - "src/py/vertebra/server/_dispatch.py::dispatch_batch"
   - "src/py/vertebra/server/_exception_policy.py::handle_exception_sync"
   - "src/py/vertebra/server/_exception_policy.py::apply_before_send_sync"
@@ -27,8 +27,6 @@ read_set:
   - "src/py/vertebra/supervisor/_worker.py"
 files:
   - src/py/vertebra/server/_dispatch.py
-  - src/py/vertebra/server/_responses.py
-  - src/py/vertebra/server/_mounts.py
   - src/py/vertebra/server/_exception_policy.py
   - src/py/vertebra/server/worker.py
   - src/py/vertebra/supervisor/_worker.py
@@ -53,8 +51,8 @@ tests:
   - src/py/tests/unit/framework/test_problem_details.py
   - src/py/tests/unit/test_benchmarks_cli.py
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -66,7 +64,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -86,7 +84,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Every production call passes `Response` as `vr_cls`, yet each request pays for `isinstance(raw, vr_cls)`, `vr_cls is Response`, and `hasattr(vr_cls, "error")` with a `try` [^scout]. Delete the parameter and use `Response` from `vertebra._vertebra` directly. This is the second half of PA-01 [^root-spec]. Class: `behavior_change`, public.
+Every production call passes `Response` as `vr_cls`, yet each request pays for `isinstance(raw, vr_cls)`, `vr_cls is Response`, and `hasattr(vr_cls, "error")` with a `try` [^scout]. Delete the parameter and use `Response` from `vertebra._vertebra` directly. This is the second half of approved PA-01 [^root-spec], running before `t11` and `t12` split `server/_dispatch.py`. Class: `behavior_change`, public.
 
 This task owns `vr_cls` in the framework too. `framework/_exceptions.py::create_exception_response` and `create_debug_response` are in `vertebra.framework.__all__`, and `framework/problem_details.py::create_problem_details_response` is public. The root ordering table gives these to ch01, and `ch02-framework:t07` leaves them alone.
 
@@ -94,9 +92,9 @@ R10 note: `framework/_exceptions.py`, `framework/problem_details.py`, their test
 
 ## Bounded Read Manifest
 
-- Every `vr_cls` occurrence: `git grep -n vr_cls src/py/vertebra tools`. After `t12`, the server hits sit in `server/_dispatch.py` and `server/_responses.py`, plus `server/_exception_policy.py`.
+- Every `vr_cls` occurrence: `git grep -n vr_cls src/py/vertebra tools`. Before `t12`, the server hits sit in `server/_dispatch.py`, `server/worker.py`, and `server/_exception_policy.py`.
 - `src/py/vertebra/supervisor/_worker.py` call `_coerce_response(result, 0, Response)`.
-- `src/py/vertebra/server/worker.py` and `server/_mounts.py` calls that pass `Response` positionally to `_submit_exception`, `_submit_coerced`, `_await_async_item`, and `_submit_with_before_send`.
+- `src/py/vertebra/server/worker.py` calls that pass `Response` positionally to `_submit_exception`, `_submit_coerced`, `_await_async_item`, and `_submit_with_before_send`.
 - `src/py/vertebra/framework/_exceptions.py`: `create_exception_response`, `create_debug_response`. `src/py/vertebra/framework/problem_details.py::create_problem_details_response`.
 - `test_exception_policy.py` custom-coerce test that takes `vr_cls`.
 
@@ -132,13 +130,13 @@ uv run --no-sync pytest src/py/tests/unit/server/test_exception_policy.py src/py
 make bench-micro
 ```
 
-Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` and `di_guard_invoke` results in `verification_evidence`.
+Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch`, `dispatch_compiled_async_batch`, and `di_guard_invoke` results in `verification_evidence`.
 
 ## Acceptance Criteria
 
 - `git grep -n vr_cls src tools docs .agents/bundles/knowledge ':!docs/changelog'` returns no hits.
 - The changelog carries one PA-01 entry for `vr_cls`.
-- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch` or `di_guard_invoke`.
+- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch`, `dispatch_compiled_async_batch`, or `di_guard_invoke`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md` — Scout finding 3.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Owner Approval Register row PA-01 and the vr_cls ordering row.

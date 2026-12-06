@@ -27,15 +27,15 @@ tests:
   - src/py/tests/integration/db/test_driver_conformance.py
   - src/py/tests/unit/db/test_conformance_gate.py
 estimated_loc: 200
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: conftest
     resource: src/py/tests/conftest.py

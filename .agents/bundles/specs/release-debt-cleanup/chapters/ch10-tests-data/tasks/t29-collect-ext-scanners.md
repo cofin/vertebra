@@ -11,8 +11,7 @@ priority: P1
 verification_strategy: characterization
 depends_on:
   - "ch10-tests-data:t12"
-  - "ch10-tests-data:t23"
-  - "ch10-tests-data:t24"
+  - "ch10-tests-data:t19"
   - "ch10-tests-data:t25"
   - "ch10-tests-data:t26"
 read_set:
@@ -50,8 +49,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_spanner_adapter.py
   - src/py/tests/unit/extensions/test_sqlspec_bigquery_adapter.py
 estimated_loc: 500
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -63,7 +62,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -103,8 +102,8 @@ Gather all extension source scanners in one file so PA-26 touches one file. This
 
 ## Contracts & Edge Cases
 
-- Kept gates move here: `test_isolated_adapter_core_has_no_driver_or_sibling_imports`, `test_sqlspec_adapters_use_public_upstream_imports_only`, `test_spanner_package_has_no_forbidden_imports`, `test_store_queue_backend_no_vendor_imports`, the import half of `test_provider_has_no_sqlite3_imports_and_declares_slots`, and the no-top-level-pyarrow half of `test_bigquery_module_invariants_slots_and_no_top_level_pyarrow`.
-- PA-26 candidates move here too: `test_sqlspec_package_ast_headers_and_zero_comments`, `test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene`, `test_sqlspec_package_uses_public_driver_and_result_seams`, `test_sqlspec_proxy_and_provider_have_no_inspect_signature`, `test_proxy_drivers_inherit_dispatch_hooks_declare_slots_and_drop_driver_transition`, `test_postgres_and_oracle_event_litestar_stores_declare_slots`, `test_agent_tool_exports_and_removed_database_module`, and the clean-break half of `test_deterministic_bind_keys_partitions_and_clean_break`.
+- Kept gates move here: `test_isolated_adapter_core_has_no_driver_or_sibling_imports`, `test_sqlspec_adapters_use_public_upstream_imports_only`, `test_sqlspec_package_uses_public_driver_and_result_seams` (`test_sqlspec_driver_dispatch.py:3648`, public-seam import-boundary gate), `test_spanner_package_has_no_forbidden_imports`, `test_store_queue_backend_no_vendor_imports`, the import half of `test_provider_has_no_sqlite3_imports_and_declares_slots`, the no-top-level-pyarrow half of `test_bigquery_module_invariants_slots_and_no_top_level_pyarrow`, and the `sqlspec.adapters` import-ban half of `test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene` (`test_sqlspec_driver_dispatch.py:1366`) unless `test_sqlspec_adapters_use_public_upstream_imports_only` already covers the exact same import ban.
+- PA-26 candidates move here too: `test_sqlspec_package_ast_headers_and_zero_comments`, the `__slots__`/`__future__` pin half of `test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene` (split from its kept `sqlspec.adapters` import ban), `test_sqlspec_proxy_and_provider_have_no_inspect_signature`, `test_proxy_drivers_inherit_dispatch_hooks_declare_slots_and_drop_driver_transition`, `test_postgres_and_oracle_event_litestar_stores_declare_slots`, `test_agent_tool_exports_and_removed_database_module`, and the clean-break half of `test_deterministic_bind_keys_partitions_and_clean_break`.
 - `test_queues_config_has_no_function_scoped_imports` moves to the kept section, not the candidate section. `PLC0415` replaces it, and `ch12-tooling-enforcement:t23` deletes it in the commit that enables that rule. `ch11-tests-core:t01` moves it into `src/py/tests/unit/test_import_boundaries.py` beside the other function-scoped-import scanner.
 - Split a mixed test so its kept half and candidate half are separate tests. Behavior assertions in a mixed test stay in the original file.
 - A test that reads a file it wrote itself is not a scanner and stays.

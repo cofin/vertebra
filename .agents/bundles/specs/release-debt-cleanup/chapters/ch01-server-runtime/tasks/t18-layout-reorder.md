@@ -11,9 +11,7 @@ priority: P3
 verification_strategy: characterization
 depends_on:
   - "ch01-server-runtime:t03"
-  - "ch01-server-runtime:t04"
   - "ch01-server-runtime:t15"
-  - "ch01-server-runtime:t16"
   - "ch01-server-runtime:t21"
 read_set:
   - ".agents/bundles/knowledge/patterns/python/module-and-class-layout.md"
@@ -52,8 +50,8 @@ tests:
   - src/py/tests/unit/build/test_packaging_and_pgo.py
   - src/py/tests/unit/build/test_spa_export.py
 estimated_loc: 2500
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -65,7 +63,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: layout-pattern
@@ -83,7 +81,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-These 26 files define public symbols after private ones [^scout]. Reorder them per R5 and the layout pattern [^layout-pattern]. Class: `equivalent`. Pure reorder; no renames and no logic edits. Run it after every unblocked task that edits these files. Blocked tasks `t06` to `t10` run later and keep this order. Also reorder the five modules `t12` creates if any fails the check below.
+These 26 files define public symbols after private ones [^scout]. Reorder them per R5 and the layout pattern [^layout-pattern]. Class: `equivalent`. Pure reorder; no renames and no logic edits. Runs after every logic, split, and audit task in this chapter (`t01`–`t12`, `t15`, `t17`, `t21`). Also check the four new modules `t12` creates (`_handler_spec.py`, `_guards.py`, `_args.py`, `_responses.py`) and reorder any that fail the ordering check.
 
 ## Bounded Read Manifest
 

@@ -2,8 +2,8 @@
 type: Task
 id: "ch09-rust-drivers:t19"
 chapter_id: ch09-rust-drivers
-title: "Audit Postgres sync and async client twins"
-description: "Measure duplication between Postgres sync_client.rs and async_client.rs and share non-I/O members through core structs."
+title: "Deduplicate Postgres sync and async client twin helpers"
+description: "Extract the seven measured non-I/O duplicated blocks (~170 LOC) shared by Postgres sync_client.rs and async_client.rs."
 worksheet_format: compact
 status: stable
 state: pending
@@ -21,9 +21,9 @@ tests:
   - "src/py/tests/unit/db/test_postgres_native_queries.py"
   - "src/py/tests/unit/db/test_postgres_native_copy.py"
   - "src/py/tests/unit/db/test_postgres_native_portals.py"
-estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 200
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -47,11 +47,11 @@ tags:
   - audit
 ---
 
-# Audit Postgres sync and async client twins
+# Deduplicate Postgres sync and async client twin helpers
 
 ## Objective & Scope Boundary
 
-The scout did not audit `sync_client.rs` against `async_client.rs` [^scout]. Diff the paired pyclasses (client, copy-out, copy-in, portal, Arrow stream, listener). Share non-I/O members where 40 or more lines match. Also cut R1-R4 debt found in the two files.
+Extract the 7 measured non-I/O duplicated blocks (~170 LOC) across `vertebra-postgres/src/sync_client.rs` and `vertebra-postgres/src/async_client.rs` [^scout]. Class `equivalent`.
 
 Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
@@ -62,10 +62,15 @@ Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Contracts & Edge Cases
 
-- Same core-struct pattern as `t14`; no new macros.
-- R1: remove re-checks of values our own Rust code produced. R2: no swallowed `Err`. R4: delete items with one repo-wide hit.
-- Keep the chapter keep list. Python signatures and pyclass names stay.
-- If nothing reaches the threshold, record the measured overlap in the commit message and change nothing.
+- Extract the 7 measured non-I/O shared helpers (no new `macro_rules!`):
+  1. `attach_client_lease` / `release_client_lease`
+  2. `session_parameters_dict`
+  3. `validate_no_nul_sql`, `prepare_budgeted_op`, `prepare_extended_query`, and `query_results_to_py_tuple`
+  4. `extract_or_fail_pipeline_batch`
+  5. `resolve_arrow_load_input`
+  6. `ensure_copy_in_open` (collapsing the 8×8-line open-check blocks)
+  7. `spawn_aenter_self` (collapsing the 4 identical `__aenter__` methods in `async_client.rs`)
+- Keep the chapter keep list. Python signatures, return types, error messages, and pyclass names stay byte-identical.
 
 ## Test Matrix
 
@@ -85,8 +90,8 @@ Before any Python test or stubtest, rebuild each touched extension with `make de
 
 ## Acceptance Criteria
 
-- Overlap is measured and recorded.
-- Shared members live once where the threshold is met.
+- All seven shared helpers are extracted (~170 net LOC removed across `sync_client.rs` and `async_client.rs`).
+- All three Python test suites and `stubtest vertebra._postgres` pass unchanged.
 
 Provenance: [^root-spec].
 

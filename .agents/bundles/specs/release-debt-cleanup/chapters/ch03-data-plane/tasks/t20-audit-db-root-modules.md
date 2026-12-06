@@ -2,8 +2,8 @@
 type: Task
 id: "ch03-data-plane:t20"
 chapter_id: ch03-data-plane
-title: "Audit and cut db root modules"
-description: "Audit db/{cdc,rls,_staging,__init__}.py for R1-R5 patterns, keeping the hasattr store probes in _staging.py."
+title: "Type RLS tenant drivers and drop scheme probe in staging"
+description: "Define _SyncTenantDriver/_AsyncTenantDriver protocols and drop isawaitable/getattr probes in db/rls.py, and read store.scheme directly in db/_staging.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -11,22 +11,18 @@ priority: P3
 verification_strategy: characterization
 depends_on: []
 read_set:
-  - "src/py/vertebra/db/cdc.py"
   - "src/py/vertebra/db/rls.py"
   - "src/py/vertebra/db/_staging.py"
-  - "src/py/vertebra/db/__init__.py"
 files:
-  - src/py/vertebra/db/cdc.py
   - src/py/vertebra/db/rls.py
   - src/py/vertebra/db/_staging.py
-  - src/py/vertebra/db/__init__.py
 tests:
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
   - src/py/tests/unit/db/test_postgres_change_stream.py
   - src/py/tests/unit/db/test_db_unified_driver_contracts.py
-estimated_loc: 100
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 70
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -38,7 +34,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -52,39 +48,34 @@ sources:
     title: "Bulk staging helpers"
 tags:
   - db
-  - audit
+  - typing
+  - over-check
 ---
 
-# Audit and cut db root modules
+# Type RLS tenant drivers and drop scheme probe in staging
 
 ## Objective & Scope Boundary
 
-The scout did not audit `cdc.py`, `rls.py`, or `_staging.py` bodies[^scout]. Read them and cut what R1 to R5 cover.
+Apply concrete R1 typing cuts to `db/rls.py` and `db/_staging.py`[^scout][^root-spec]. `db/cdc.py` and `db/__init__.py` are clean and out of scope. Class: `equivalent` or `behavior_change`, internal.
 
 ## Bounded Read Manifest
 
-- `db/cdc.py`, `db/rls.py`, `db/_staging.py`[^staging], `db/__init__.py`.
+- `db/rls.py:6,72-161`: unused `inspect` import, four `isawaitable(...)` probes, and `getattr(..., "evict_connection" | "close")` probes.
+- `db/_staging.py:223`: `getattr(store, "scheme", "") == "memory"` probe[^staging].
 
 ## Contracts & Edge Cases
 
-Look for these patterns from root R1 to R5[^root-spec]:
-
-- `isinstance`, `hasattr`, 3-argument `getattr`, `callable`, and `inspect.isawaitable` on values our code produces or our stubs declare.
-- `except Exception` or `suppress(Exception)` around our own code that is not cleanup, a user-callback boundary, or a fail-closed auth path.
-- Verbatim or near-verbatim copies, including sync and async twins with identical non-I/O bodies.
-- Symbols with no production caller, proven with `git grep -n -F` plus `__all__`, docs, and dynamic-dispatch checks.
-- `Any` or `cast()` on our own types.
-
-The chapter keep list in `spec.md` section 2 limits every cut. Each cut is `equivalent` or `behavior_change`, internal. A public change found here stops the cut; report it as a new register row.
-
-- Keep `hasattr(store, "write_*_sync")` in `_staging.py`; it probes the upstream SQLSpec `ObjectStoreBackend` protocol (keep list).
-- `db/__init__.py` exports stay unchanged.
+- `db/rls.py:6,72-161`: define `_SyncTenantDriver(Protocol)` and `_AsyncTenantDriver(Protocol)`, remove all four `isawaitable(...)` checks, remove the unused `inspect` import, remove `getattr(..., "evict_connection" | "close")` probes, and call `evict_connection()` directly.
+- Keep `suppress(Exception)` inside `except Exception as reset_exc:` in `db/rls.py` (cleanup on failed reset).
+- `db/_staging.py:223`: replace `getattr(store, "scheme", "") == "memory"` with `store.scheme == "memory"`.
+- Keep `hasattr(store, "write_*_sync")` in `db/_staging.py`; it probes the upstream SQLSpec `ObjectStoreBackend` protocol (keep list).
 
 ## Test Matrix
 
 | Case | Input | Expected outcome |
 | --- | --- | --- |
-| CDC and staging suites | Listed tests | Pass. |
+| RLS tenant reset failure | Sync and async tenant drivers | `evict_connection()` invoked directly; original exception preserved. |
+| Staging memory store | Store with `scheme == "memory"` | Direct attribute check matches previous behavior. |
 
 ## Verification
 
@@ -95,7 +86,8 @@ make lint-py
 
 ## Acceptance Criteria
 
-- Every listed file is read and either changed or recorded as clean in the commit message.
+- `db/rls.py` defines `_SyncTenantDriver` and `_AsyncTenantDriver`, contains zero `isawaitable` calls, and calls `evict_connection()` directly.
+- `db/_staging.py` reads `store.scheme == "memory"` directly and keeps the SQLSpec `write_*_sync` probes.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md` — Scout audit: Broker, Drivers, Dialers, Cache, and Storage.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements R1-R9 and Owner Approval Register.

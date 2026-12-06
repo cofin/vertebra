@@ -3,7 +3,7 @@ type: Task
 id: "ch04-sybase:t27"
 chapter_id: ch04-sybase
 title: "Implement the PyO3 SyncSybaseCursor"
-description: "Create cursor_sync.rs exposing a frozen PEP 249 sync cursor backed by BufferedCursorState and SybaseClient::execute_statement."
+description: "Create cursor_sync.rs exposing a frozen immutable_type PEP 249 sync cursor backed by vertebra_db::py_cursor helpers and SybaseClient::execute_statement."
 worksheet_format: compact
 status: stable
 state: pending
@@ -20,8 +20,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/cursor_sync.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,7 +33,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-cursor
@@ -65,11 +65,11 @@ Expose the sync PEP 249 cursor in Rust. Add `mod cursor_sync;` to `lib.rs`. [^ms
 
 ## Contracts & Edge Cases
 
-- `#[pyclass(name = "SyncSybaseCursor", module = "vertebra._sybase", frozen)]` with interior `Mutex` state.
-- Properties: `arraysize` (setter rejects `< 1` with `InterfaceError`), `description`, `rowcount` (`-1` before execute or for unknown counts), `lastrowid` (`None`).
+- `#[pyclass(name = "SyncSybaseCursor", module = "vertebra._sybase", frozen, immutable_type)] pub struct SyncSybaseCursor` (`immutable_type` is required for free-threaded `3.14t`/`3.15t` `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`) with interior `Mutex<BufferedCursorState>` locked through `vertebra_db::py_cursor::lock_state` (or `.unwrap_or_else(PoisonError::into_inner)` per PA-22) and `vertebra_db::py_cursor::BufferedExecutingGuard`.
+- Properties (delegating to `SybaseCursorCore` in `cursor_common.rs`): `arraysize` (setter rejects `< 1` with `InterfaceError`), `description`, `rowcount` (`-1` before execute or for unknown counts), `lastrowid` (`None`).
 - Methods: `execute(sql, params=None)`, `executemany(sql, seq_of_params)`, `fetchone`, `fetchmany(size=None)`, `fetchall`, `close`, `__enter__`, `__exit__`, `__iter__`, `__next__`.
 - `lazy_begin = True` opens `BEGIN TRANSACTION` before the first statement when no transaction is open.
-- Statements call `SybaseClient::execute_statement` or `execute_many` through `run_sync_with_completion_queue`.
+- Statements call `SybaseClient::execute_statement` or `execute_many` through the hoisted `run_sync_with_completion_queue` from `vertebra-db`.
 - Closed cursors raise `InterfaceError("cursor is closed")`; fetch before execute follows `BufferedCursorState` semantics.
 - `pub(crate) fn register(m)` adds the class.
 
@@ -90,7 +90,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib cursor_syn
 
 ## Acceptance Criteria
 
-- [ ] `SyncSybaseCursor` is frozen and delegates to the shared runner.
+- [ ] `SyncSybaseCursor` declares `frozen, immutable_type`, uses `vertebra_db::py_cursor::{BufferedCursorState, lock_state, BufferedExecutingGuard}` and hoisted `run_sync_with_completion_queue`, and delegates to the shared runner.
 - [ ] `cargo test --lib cursor_sync::` passes with all four matrix rows.
 
 [^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs` — Reference PyO3 PEP 249 sync and async cursors.

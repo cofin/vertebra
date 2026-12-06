@@ -21,8 +21,8 @@ tests:
   - src/py/tests/unit/framework/test_app.py
   - src/py/tests/unit/framework/test_router_di.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -33,7 +33,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -68,7 +68,7 @@ Class `equivalent`. Three small cuts in `src/py/vertebra/framework/_app.py` and 
 - `__vertebra_bound_route__` and `__vertebra_app_hooks__` stay on the wrapped handler: `server/_dispatch.py` reads them.
 - Merge semantics stay: app values first, route values override, and a route with no own value falls back to the bound route field.
 - The record is created in `add_route` for every handler, so the refresh loop never meets a missing entry.
-- The `hasattr` and `getattr` request probes in `_register_procedure_and_mount` and `_router.py::_compile_path_extractor` stay unchanged; blocked task `t07` removes them under PA-04.
+- The `hasattr` and `getattr` request probes in `_register_procedure_and_mount` and `_router.py::_compile_path_extractor` stay unchanged here; `t07` removes them next under approved PA-04.
 
 ## Test Matrix
 

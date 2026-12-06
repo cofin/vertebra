@@ -30,8 +30,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
   - src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py
 estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

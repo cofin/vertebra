@@ -21,15 +21,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/py_cursor.rs
 estimated_loc: 280
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: db-py-async
     resource: src/rs/vertebra-db/src/py_async.rs
@@ -68,7 +68,7 @@ Create `src/rs/vertebra-mongodb/src/py_cursor.rs`, add `pub mod py_cursor;` to `
 pub const MONGODB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_mongodb_completion_drainer";
 ```
 
-Both classes are `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)]` and hold `Arc<MongoCursorHandle>` plus `DecodeOptions`:
+Both classes are `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)]` (no `Py` struct prefix) and hold `Arc<MongoCursorHandle>` plus `DecodeOptions`:
 
 - `SyncMongoDBCursor`: `#[getter] closed`, `fetch_one() -> dict | None`, `fetch_batch(max_docs=None) -> list[dict]`, `fetch_all() -> list[dict]`, `to_arrow(schema=None) -> ArrowCursor`, `close()`, `__iter__`, `__next__`, `__enter__`, `__exit__` (closes, returns `False`).
 - `AsyncMongoDBCursor`: same methods returning `TaskAwaitable`, plus `aclose()`, `__aiter__`, `__anext__` (raises `StopAsyncIteration` at the end), `__aenter__`, `__aexit__`.
@@ -102,7 +102,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] Both typed cursors register as `frozen` free-threaded classes.
+- [ ] Both typed cursors register as `frozen`, `immutable_type` free-threaded classes.
 - [ ] Sync methods release the GIL; async methods use the MongoDB drainer attribute.
 - [ ] `to_arrow` hands off a producer-owned `ShmCapsule` `ArrowCursor`.
 - [ ] `py_cursor::` tests and `cargo clippy` pass.

@@ -20,8 +20,8 @@ tests:
   - src/py/tests/unit/extensions/test_litestar_plugin.py
   - src/py/tests/unit/extensions/test_litestar_ecosystem_autowire.py
 estimated_loc: 40
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

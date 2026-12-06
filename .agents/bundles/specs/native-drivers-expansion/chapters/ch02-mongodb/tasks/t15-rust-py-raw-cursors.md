@@ -19,15 +19,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/py_raw_cursor.rs
 estimated_loc: 250
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: db-py-async
     resource: src/rs/vertebra-db/src/py_async.rs
@@ -54,7 +54,7 @@ Create `src/rs/vertebra-mongodb/src/py_raw_cursor.rs`, add `pub mod py_raw_curso
 
 ## Contracts & Edge Cases
 
-- Both classes are `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)]` holding `Arc<MongoCursorHandle>`.
+- Both classes are `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)]` (no `Py` struct prefix) holding `Arc<MongoCursorHandle>`.
 - `SyncMongoDBRawCursor`: `closed`, `fetch_one() -> bytes | None`, `fetch_batch(max_docs=None) -> list[bytes]`, `fetch_all() -> list[bytes]`, `to_arrow(schema=None)`, `close()`, `__iter__`, `__next__`, `__enter__`, `__exit__`.
 - `AsyncMongoDBRawCursor`: async mirror returning `TaskAwaitable` through `spawn_rust_db_task_with_attr(py, MONGODB_COMPLETION_DRAINER_ATTR, ...)`, plus `aclose()`, `__aiter__`, `__anext__`, `__aenter__`, `__aexit__`.
 - Reads use `next_raw_doc`, `next_raw_batch`, and `drain_all_raw`; `to_arrow` delegates to `MongoCursorHandle::to_shm_arrow` and `construct_py_arrow_cursor` [^adr-004].

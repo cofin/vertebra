@@ -2,8 +2,8 @@
 type: Task
 id: "ch01-databricks:t11"
 chapter_id: ch01-databricks
-title: "Implement REST results and presigned downloads"
-description: "Add the unauthenticated presigned downloader and REST result collection with EXTERNAL_LINKS pagination, manifest-driven LZ4 decompression, expired-link refresh, and INLINE decoding."
+title: "Implement REST results and pooled presigned downloads"
+description: "Add the pooled unauthenticated presigned downloader on RestStatementClient and REST result collection with 4-way concurrent prefetch streaming decompressed LZ4_FRAME chunks directly into ShmArrowStreamWriter."
 worksheet_format: full
 status: stable
 state: pending
@@ -14,17 +14,18 @@ depends_on:
 read_set:
   - "src/rs/vertebra-databricks/src/rest_client.rs:1-120"
   - "src/rs/vertebra-databricks/src/rest_models.rs:1-140"
-  - "src/rs/vertebra-databricks/src/arrow_ipc.rs:1-60"
+  - "src/rs/vertebra-databricks/src/arrow_ipc.rs:1-90"
   - "src/rs/vertebra-databricks/tests/common/mod.rs:1-80"
 files:
   - src/rs/vertebra-databricks/src/download.rs
+  - src/rs/vertebra-databricks/src/rest_client.rs
   - src/rs/vertebra-databricks/src/rest_results.rs
   - src/rs/vertebra-databricks/src/lib.rs
 tests:
   - src/rs/vertebra-databricks/tests/databricks_rest_links_tests.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -44,35 +45,42 @@ tags:
   - rust
 ---
 
-# Implement REST results and presigned downloads
+# Implement REST results and pooled presigned downloads
 
 ## Objective & Scope Boundary
 
-Add `src/download.rs` (presigned downloader shared with Thrift Cloud Fetch) and `src/rest_results.rs` (result collection and `RestStatementClient::execute_raw`) (`REQ-11`, `REQ-15`).
+Add `src/download.rs` (pooled presigned downloader shared with Thrift Cloud Fetch) and `src/rest_results.rs` (result collection, `RestStatementClient::execute_raw`, and streaming `RestStatementClient::execute_arrow_shm_raw`) (`REQ-11`, `REQ-15`) [^statement-api] [^root-spec].
 
-Add `pub mod download;` and `pub mod rest_results;` to `src/lib.rs`.
+Store one `downloader: PresignedDownloader` on `RestStatementClient` inside `src/rest_client.rs` (constructed once in `RestStatementClient::new` so the `reqwest::Client` connection pool is reused across all chunks and queries). Add `pub mod download;` and `pub mod rest_results;` to `src/lib.rs`.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-databricks/src/rest_client.rs:1-120` — `submit_and_wait`, `get_chunk`, `get_internal_link`.
+- `src/rs/vertebra-databricks/src/rest_client.rs:1-120` — `RestStatementClient`, `submit_and_wait`, `get_chunk`, `get_internal_link`.
 - `src/rs/vertebra-databricks/src/rest_models.rs:1-140` — `ExternalLinkChunk`, `manifest_compression`, `decode_inline_rows`.
-- `src/rs/vertebra-databricks/src/arrow_ipc.rs:1-60` — `decompress_lz4_frame`.
+- `src/rs/vertebra-databricks/src/arrow_ipc.rs:1-90` — `decompress_lz4_frame`, `DatabricksArrowShmStream`.
 - `src/rs/vertebra-databricks/tests/common/mod.rs:1-80` — Loopback harness.
 
 ## Symbol & Signature Contracts
 
-- `pub struct PresignedDownloader` wraps a `reqwest::Client` with `redirect::Policy::none()`, no default headers, and optional `ca_pem`.
+- `pub const PRESIGNED_PREFETCH_CONCURRENCY: usize = 4;`
+- `#[derive(Clone)] pub struct PresignedDownloader` wraps a single pooled `reqwest::Client` with `redirect::Policy::none()`, no default headers, and optional `ca_pem`.
 - `pub fn new(ca_pem: Option<&[u8]>, user_agent: &str) -> Result<Self, DatabricksError>`.
 - `pub async fn download(&self, url: &str, headers: Option<&HashMap<String, String>>) -> Result<Bytes, DownloadError>`, where `DownloadError` separates `Expired` (`403`/`404`) from other failures.
+- `RestStatementClient` stores `downloader: PresignedDownloader` initialized once in `RestStatementClient::new` and exposes `pub(crate) fn downloader(&self) -> &PresignedDownloader`.
 - `pub enum RestExecutionOutcome { ArrowStreams { metadata: StatementOutcomeMeta, streams: Vec<Bytes> }, InlineRows { metadata: StatementOutcomeMeta, rows: Vec<Vec<DatabricksCellValue>> } }`.
+- `pub enum RestArrowShmOutcome { Shm { metadata: StatementOutcomeMeta, shm_name: String, byte_len: usize, row_count: usize, region: Arc<ShmRegion> }, InlineRows { metadata: StatementOutcomeMeta, rows: Vec<Vec<DatabricksCellValue>> } }`.
 - `pub struct StatementOutcomeMeta { statement_id, schema, total_rows, total_byte_count, truncated, disposition, format, compression }`.
-- `impl RestStatementClient { pub async fn execute_raw(&self, sql, opts, active_id) -> Result<RestExecutionOutcome, DatabricksError> }`.
+- `impl RestStatementClient`:
+  - `pub async fn execute_raw(&self, sql, opts, active_id) -> Result<RestExecutionOutcome, DatabricksError>`
+  - `pub async fn execute_arrow_shm_raw(&self, sql, opts, active_id) -> Result<RestArrowShmOutcome, DatabricksError>` streams decompressed chunks directly into `DatabricksArrowShmStream` (`ShmArrowStreamWriter`).
 
 ## Edge Cases & Error Semantics
 
-- **No credentials on storage:** the downloader never sets `Authorization`. It drops any `authorization` key (case-insensitive) from link `http_headers`, which may be absent.
+- **Pooled downloader & bounded prefetch:** never construct a `PresignedDownloader` per query or per chunk; reuse `self.downloader()`. Download external links with 4-way bounded concurrency (`futures_util::stream::iter(...).map(...).buffered(PRESIGNED_PREFETCH_CONCURRENCY)` or `buffer_unordered(PRESIGNED_PREFETCH_CONCURRENCY)` ordered by chunk index) so chunks arrive in deterministic order while saturating storage throughput.
+- **Streaming SHM write:** `execute_arrow_shm_raw` decompresses each completed chunk (when `manifest_compression(manifest) == "LZ4_FRAME"`) and feeds it immediately into `DatabricksArrowShmStream::append_compressed_or_raw`, appending raw IPC record-batch messages directly into `ShmArrowStreamWriter` without retaining all chunk buffers in memory.
+- **No credentials on storage:** the downloader never sets `Authorization`. It drops any `authorization` key (case-insensitive) from link `http_headers`, which may be absent [^root-spec].
 - **Redirects:** follow at most `5` hops manually; each hop is a fresh request with the filtered headers only. More hops return `Http`.
-- **Pagination:** download every link in `result.external_links`, then follow `next_chunk_internal_link` or `next_chunk_index` via `t10` helpers until neither is present.
+- **Pagination:** collect links from `result.external_links`, then follow `next_chunk_internal_link` or `next_chunk_index` via `t10` helpers until neither is present [^statement-api].
 - **Decompression:** `manifest_compression(manifest)` decides. `"LZ4_FRAME"` uses `decompress_lz4_frame`; `"NONE"` or absent uses raw bytes.
 - **Expired links:** on `Expired`, re-fetch that chunk once with `get_chunk` and retry the download once.
 - **Inline:** `result.data_array` decodes with `decode_inline_rows`, including when `EXTERNAL_LINKS` was requested; follow `next_chunk_index` for later inline chunks.
@@ -82,7 +90,7 @@ Add `pub mod download;` and `pub mod rest_results;` to `src/lib.rs`.
 
 In `tests/databricks_rest_links_tests.rs`:
 
-1. Two chunks, each with two `LZ4_FRAME` links, decode to the full row set; no storage request carries `Authorization`.
+1. Two chunks, each with two `LZ4_FRAME` links (4+ links total), stream concurrently through the single pooled `PresignedDownloader` into both `execute_raw` and `execute_arrow_shm_raw` preserving chunk order; no storage request carries `Authorization`.
 2. A `302` from storage to a second loopback path: neither hop carries `Authorization`, and an `authorization` entry in `http_headers` is dropped.
 3. A manifest without `result_compression` returns raw IPC bytes unchanged.
 4. A `403` on a link re-fetches the chunk once and succeeds.
@@ -97,9 +105,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --test datab
 
 ## Acceptance Criteria
 
-- Presigned downloads never send `Authorization`, on the first request or any redirect.
-- Decompression follows `manifest.result_compression`, defaulting to `NONE`.
-- All 6 scenarios pass.
+- `RestStatementClient` owns and reuses a single `PresignedDownloader` across all downloads.
+- `EXTERNAL_LINKS` prefetch uses 4-way bounded concurrency and streams decompressed `LZ4_FRAME` chunks directly into `ShmArrowStreamWriter` on the SHM path.
+- Presigned downloads never send `Authorization`, on the first request or any redirect, and all 6 scenarios pass.
 
 ## Notes & Discoveries
 

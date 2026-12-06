@@ -17,9 +17,9 @@ read_set:
 files:
   - src/py/vertebra/_db2.pyi
 tests: []
-estimated_loc: 220
-plan_revision: 3
-plan_commit: ca4b96e4
+estimated_loc: 230
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -31,7 +31,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-stub
@@ -59,10 +59,11 @@ Create `src/py/vertebra/_db2.pyi` with PEP 585/604 signatures for every export o
 
 ## Contracts & Edge Cases
 
-- `__all__`: `FREE_THREADED`, `GIL_USED`, `__version__`, `AsyncDb2Client`, `AsyncDb2Cursor`, `AsyncDb2LobReader`, `AsyncDb2Pool`, `SyncDb2Client`, `SyncDb2Cursor`, `SyncDb2LobReader`, `SyncDb2Pool`, `broker_engine_capsule`.
+- `__all__` (sorted per `RUF022`): `FREE_THREADED`, `GIL_USED`, `__version__`, `AsyncDb2ArrowStream`, `AsyncDb2Client`, `AsyncDb2Cursor`, `AsyncDb2LobReader`, `AsyncDb2Pool`, `SyncDb2ArrowStream`, `SyncDb2Client`, `SyncDb2Cursor`, `SyncDb2LobReader`, `SyncDb2Pool`, `broker_engine_capsule`.
 - Every class is `@final`; `ArrowCursor` comes from `vertebra._vertebra`.
 - Constructor kwargs match `build_config_from_kwargs` (`t15`), including `krb_token: bytes | bytearray | None` and `token_provider: Callable[[], bytes] | None`.
 - `cancel_supported: bool` property on clients; `cancel() -> None` on both clients.
+- `SyncDb2Client.stream_arrow_batches(...) -> SyncDb2ArrowStream` (`Iterator[ArrowCursor]`) and `AsyncDb2Client.stream_arrow_batches(...) -> Awaitable[AsyncDb2ArrowStream]` (`AsyncIterator[ArrowCursor]`), matching pool signatures.
 - Async methods return `Awaitable[...]`.
 - Cursor `description` returns `tuple[tuple[str, str | None, int | None, None, int | None, int | None, bool], ...] | None`.
 

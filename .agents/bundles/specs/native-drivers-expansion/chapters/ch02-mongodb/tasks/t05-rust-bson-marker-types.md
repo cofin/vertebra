@@ -19,15 +19,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/bson_markers.rs
 estimated_loc: 240
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-py-client
     resource: src/rs/vertebra-redis/src/py_client.rs
@@ -54,7 +54,7 @@ Create eight frozen PyO3 classes in `src/rs/vertebra-mongodb/src/bson_markers.rs
 
 ## Symbol & Signature Contracts
 
-All classes use `module = "vertebra._mongodb"` and `frozen`:
+All classes use `#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]` with no `Py` prefix on Rust struct names (required for free-threaded `3.14t`/`3.15t` and `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`):
 
 - `BsonBinary`: `#[new] fn new(data: Vec<u8>, subtype: u8 = 0)`, `#[getter] data`, `#[getter] subtype`, `__bytes__`, `__len__`, `__repr__`, `__eq__`, `__hash__`.
 - `BsonTimestamp`: `#[new] fn new(time: u32, increment: u32)`, getters `time` and `increment`, `__repr__`, `__eq__`, `__hash__`.
@@ -88,7 +88,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] Eight `frozen` wrappers register in `vertebra._mongodb`.
+- [ ] Eight `frozen`, `immutable_type` wrappers (without `Py` prefixes) register in `vertebra._mongodb`.
 - [ ] Invalid JavaScript scope bytes raise `DataError`.
 - [ ] `bson_markers::` tests and `cargo clippy` pass.
 

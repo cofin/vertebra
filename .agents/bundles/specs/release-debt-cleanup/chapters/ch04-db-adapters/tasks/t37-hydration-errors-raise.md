@@ -10,9 +10,7 @@ state: pending
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
-  - "ch04-db-adapters:t32"
-  - "ch04-db-adapters:t33"
-  - "ch04-db-adapters:t39"
+  - "ch04-db-adapters:t36"
 read_set:
   - "src/py/vertebra/db/adapters/_gcp.py::hydrate_query_rows"
   - src/py/vertebra/db/adapters/_resp_notify.py
@@ -27,8 +25,8 @@ tests:
   - src/py/tests/unit/db/test_spanner.py
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -40,7 +38,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -62,7 +60,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Stop hiding hydration failures. The change is public, so the task waits for PA-31. Class `behavior_change`, public. [^scout-db-adapters] [^chapter-spec] [^root-spec]
+Stop hiding hydration failures under approved PA-31. Class `behavior_change`, public. [^scout-db-adapters] [^chapter-spec] [^root-spec]
 
 ## Bounded Read Manifest
 

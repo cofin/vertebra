@@ -2,15 +2,15 @@
 type: Task
 id: "ch10-tests-data:t49"
 chapter_id: ch10-tests-data
-title: "Point native-drivers-expansion at the engine layout"
-description: "Rewrite planned and moved test paths in the native-drivers-expansion spec to the per-engine directories."
+title: "Verify native-drivers-expansion alignment to the engine layout"
+description: "Verify zero remaining flat-path references in native-drivers-expansion and fix any stray path to match the per-engine directory layout."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P2
 verification_strategy: static_validation
 depends_on:
-  - "ch10-tests-data:t48"
+  - "ch10-tests-data:t37"
 read_set:
   - .agents/bundles/specs/native-drivers-expansion/spec.md
   - .agents/bundles/specs/native-drivers-expansion/chapters/ch01-databricks/spec.md
@@ -27,8 +27,8 @@ files:
   - .agents/bundles/specs/native-drivers-expansion/chapters/*/tasks/*.md
 tests: []
 estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -40,7 +40,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -58,11 +58,11 @@ tags:
   - layout
 ---
 
-# Point native-drivers-expansion at the engine layout
+# Verify native-drivers-expansion alignment to the engine layout
 
 ## Objective & Scope Boundary
 
-Make the native-drivers-expansion plan create its unit tests in the layout this chapter establishes. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
+`native-drivers-expansion` aligns directly to the post-cleanup `db/adapters/<engine>/` layout in `plan_revision: 4`. Verify zero remaining flat-path references across its spec, chapters, and task worksheets, and rewrite any stray flat path found. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
 
 ## Bounded Read Manifest
 

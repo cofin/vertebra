@@ -10,7 +10,7 @@ state: pending
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
-  - "ch04-db-adapters:t32"
+  - "ch04-db-adapters:t37"
 read_set:
   - "src/py/vertebra/db/adapters/redis/core.py::RedisCore.redis_hash_slot"
   - "src/py/vertebra/db/adapters/valkey/core.py::ValkeyCore.redis_hash_slot"
@@ -22,12 +22,13 @@ files:
   - src/py/vertebra/db/adapters/valkey/core.py
   - src/py/vertebra/db/adapters/redis/__init__.py
   - src/py/vertebra/db/adapters/valkey/__init__.py
+  - CHANGELOG.md
 tests:
   - src/py/tests/unit/db/test_redis_valkey_driver.py
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
 estimated_loc: 40
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -39,7 +40,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -62,7 +63,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Delete hash-slot aliases that duplicate `hash_slot`. They are in package `__all__`, so the change is public and waits for PA-32. Class `behavior_change`, public. [^scout-db-adapters] [^chapter-spec] [^root-spec]
+Delete hash-slot aliases that duplicate `hash_slot` in the Redis and Valkey adapter packages under approved PA-32. Class `behavior_change`, public. Native companion extensions (`_redis.pyi`, `_valkey.pyi`, Rust crates) and `db/driver/_resp.py` keep their low-level native names untouched. [^scout-db-adapters] [^chapter-spec] [^root-spec]
 
 ## Bounded Read Manifest
 
@@ -71,9 +72,10 @@ Delete hash-slot aliases that duplicate `hash_slot`. They are in package `__all_
 
 ## Contracts & Edge Cases
 
-- Delete `RedisCore.redis_hash_slot`, `ValkeyCore.redis_hash_slot`, `ValkeyCore.valkey_hash_slot`, and the matching module-level names and `__all__` entries.
-- `hash_slot` stays.
-- Prove zero callers with `git grep -n -F 'redis_hash_slot'` and `'valkey_hash_slot'` across `src/` and `docs/`.
+- Delete `RedisCore.redis_hash_slot`, `ValkeyCore.redis_hash_slot`, `ValkeyCore.valkey_hash_slot`, and the matching module-level names and `__all__` entries in `db/adapters/{redis,valkey}`.
+- `hash_slot` stays. Native companion stubs (`_redis.pyi`, `_valkey.pyi`), Rust crates, and `db/driver/_resp.py` keep `redis_hash_slot`/`valkey_hash_slot`.
+- Prove zero adapter/doc callers with `git grep -n -F -e 'redis_hash_slot' -e 'valkey_hash_slot' -- src/py/vertebra/db/adapters docs/`.
+- Add one `CHANGELOG.md` entry under the unreleased heading for PA-32, in the same commit.
 
 ## Test Matrix
 
@@ -91,7 +93,8 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/redis src/py/vertebra/db
 
 ## Acceptance Criteria
 
-- Neither alias appears in `src/` or `docs/` outside `CHANGELOG.md`.
+- `git grep -n -F -e 'redis_hash_slot' -e 'valkey_hash_slot' -- src/py/vertebra/db/adapters docs/` returns nothing outside `CHANGELOG.md`.
+- `CHANGELOG.md` records PA-32.
 
 [^scout-db-adapters]: `.agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md` — Scout audit: Database Adapters.
 [^chapter-spec]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md` — Chapter contracts, keep list, and shared base rules.

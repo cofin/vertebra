@@ -1,9 +1,9 @@
 ---
 type: Task
-id: "ch10-tests-data:t24"
+id: "ch10-tests-data:t19"
 chapter_id: ch10-tests-data
-title: "Parametrize remaining extension twin tests"
-description: "Merge sync and async twin tests across broker, storage, SQLAlchemy, BigQuery, and proxy extension files."
+title: "Parametrize SQLSpec and extension twin tests"
+description: "Merge sync and async twin tests in SQLSpec dispatch, cache-hit, broker, storage, compiler, SQLAlchemy, and BigQuery extension tests."
 worksheet_format: compact
 status: stable
 state: pending
@@ -15,6 +15,7 @@ depends_on:
   - "ch10-tests-data:t14"
   - "ch10-tests-data:t15"
 read_set:
+  - src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py
   - src/py/tests/unit/extensions/test_broker_transport.py
   - src/py/tests/unit/extensions/test_data_storage_integrations.py
   - src/py/tests/unit/extensions/test_postgres_compiler_transport.py
@@ -24,6 +25,7 @@ read_set:
   - src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py
   - .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
 files:
+  - src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py
   - src/py/tests/unit/extensions/test_broker_transport.py
   - src/py/tests/unit/extensions/test_data_storage_integrations.py
   - src/py/tests/unit/extensions/test_postgres_compiler_transport.py
@@ -32,6 +34,7 @@ files:
   - src/py/tests/unit/extensions/test_sqlspec_bigquery.py
   - src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py
 tests:
+  - src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py
   - src/py/tests/unit/extensions/test_broker_transport.py
   - src/py/tests/unit/extensions/test_data_storage_integrations.py
   - src/py/tests/unit/extensions/test_postgres_compiler_transport.py
@@ -39,9 +42,9 @@ tests:
   - src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py
   - src/py/tests/unit/extensions/test_sqlspec_bigquery.py
   - src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py
-estimated_loc: 350
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 750
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -53,7 +56,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -71,30 +74,23 @@ tags:
   - parametrize
 ---
 
-# Parametrize remaining extension twin tests
+# Parametrize SQLSpec and extension twin tests
 
 ## Objective & Scope Boundary
 
-Merge the 11 remaining sync and async twin pairs in extension tests[^scout]. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
+Merge sync and async twin tests across SQLSpec dispatch, cache-hit, and the remaining extension suites[^scout]. This task follows the chapter rules[^chapter-spec], the root spec[^root-spec], and the scout evidence[^scout].
 
 ## Bounded Read Manifest
 
-- `src/py/tests/unit/extensions/test_broker_transport.py`
-- `src/py/tests/unit/extensions/test_data_storage_integrations.py`
-- `src/py/tests/unit/extensions/test_postgres_compiler_transport.py`
-- `src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py`
-- `src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py`
-- `src/py/tests/unit/extensions/test_sqlspec_bigquery.py`
-- `src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py`
-- Chapter spec section 2 rules and keep list.
+- All 8 extension test files listed in `files:`
+- Chapter spec section 2.2 twin rules[^chapter-spec]
 
 ## Contracts & Edge Cases
 
-- Merge a `test_sync_<x>`/`test_async_<x>` pair into one `@pytest.mark.anyio` test `test_<x>` parametrized over `mode` when the bodies differ only in `await`, `async with`/`with`, and the sync or async class.
-- Inside the merged test, pick the class from a two-entry mapping keyed by `mode` and pass each call result through `tests.unit.db._doubles.settle(mode, ...)`.
-- When the pair differs in `with` against `async with`, wrap the sync manager in a local `asynccontextmanager` adapter. Skip the merge if the adapter is longer than the duplicated body.
-- Pairs whose assertions differ stay separate.
+- Merge each `test_sync_<x>`/`test_async_<x>` pair into one `@pytest.mark.anyio` test `test_<x>` parametrized over `mode` using `tests.unit.db._doubles.settle(mode, ...)` per chapter spec section 2.2.
+- Keep pairs separate when their assertions differ or when a sync context-manager adapter would exceed the duplicated body.
 - Find candidates with `grep -nE '^(async )?def test_(a)?sync_' <file>`.
+- In `test_sqlspec_driver_dispatch.py`, collapse the sync cache-hit block and its async copy into one block parametrized over `mode` and the registered adapter list.
 
 ## Test Matrix
 
@@ -106,12 +102,12 @@ Merge the 11 remaining sync and async twin pairs in extension tests[^scout]. Thi
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/extensions/test_broker_transport.py src/py/tests/unit/extensions/test_data_storage_integrations.py src/py/tests/unit/extensions/test_postgres_compiler_transport.py src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py src/py/tests/unit/extensions/test_sqlspec_bigquery.py src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py -q --tb=short -n auto
+uv run --no-sync pytest src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py src/py/tests/unit/extensions/test_broker_transport.py src/py/tests/unit/extensions/test_data_storage_integrations.py src/py/tests/unit/extensions/test_postgres_compiler_transport.py src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py src/py/tests/unit/extensions/test_sqlspec_bigquery.py src/py/tests/unit/extensions/test_sqlspec_shm_proxy.py -q --tb=short -n auto
 ```
 
 ## Acceptance Criteria
 
-- No mergeable twin pair remains in the listed files.
+- No mergeable sync/async twin pair remains in the 8 listed extension files.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R1-R9 and Owner Approval Register.
 [^chapter-spec]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Chapter rules, keep list, and target layout.

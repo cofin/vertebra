@@ -18,9 +18,9 @@ files:
   - src/rs/vertebra-db2/src/py_codecs.rs
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
-estimated_loc: 220
-plan_revision: 3
-plan_commit: ca4b96e4
+estimated_loc: 210
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-params
@@ -41,6 +41,9 @@ sources:
   - id: mssql-codecs
     resource: src/rs/vertebra-mssql/src/codecs.rs
     title: "Reference cell to Python conversion"
+  - id: cleanup-py-bytes
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    title: "Hoisted vertebra_db::py_bytes critical-section buffer helpers"
 tags:
   - db2
   - rust
@@ -58,6 +61,7 @@ Implement `src/rs/vertebra-db2/src/py_codecs.rs` and add `pub mod py_codecs;` to
 
 - `src/rs/vertebra-mssql/src/params.rs:1-80`
 - `src/rs/vertebra-mssql/src/codecs.rs:100-180`
+- `src/rs/vertebra-db/src/py_bytes.rs::copy_bytes_like` and `::copy_contiguous_buffer` [^cleanup-py-bytes]
 
 ## Contracts & Edge Cases
 
@@ -66,7 +70,7 @@ Implement `src/rs/vertebra-db2/src/py_codecs.rs` and add `pub mod py_codecs;` to
 - Check `bool` before `int`. Integers outside `i64` become `Db2Param::Decimal(str)` up to 31 digits, else `Db2Error::data`.
 - `decimal.Decimal` values become `Db2Param::Decimal`; `NaN` and `Infinity` fail with `Db2Error::data`. Cache the `Decimal` type in a `PyOnceLock<Py<PyType>>`.
 - `datetime.date`, `datetime.time`, and naive `datetime.datetime` map to the temporal params; aware datetimes fail with `Db2Error::data`.
-- Read `bytearray` under `pyo3::sync::critical_section::with_critical_section`.
+- Reuse `vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer}` for `bytes`, `bytearray` (critical-section safe), and contiguous `memoryview` reads instead of duplicating `PyByteArray` critical-section code [^cleanup-py-bytes].
 - `cell_to_py(py, value: &Db2CellValue) -> PyResult<Py<PyAny>>`: `Decimal` to `decimal.Decimal`, temporals to `datetime` types, `Bytes` to `bytes`, `Null` to `None`; `Lob` raises `InterfaceError` telling callers to use `stream_lob`.
 - `row_to_py_tuple(py, row) -> PyResult<Py<PyTuple>>` and `row_to_py_dict(py, cols, row) -> PyResult<Py<PyDict>>`.
 
@@ -95,3 +99,4 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 [^mssql-params]: `src/rs/vertebra-mssql/src/params.rs` — Reference Python parameter extraction.
 [^mssql-codecs]: `src/rs/vertebra-mssql/src/codecs.rs` — Reference cell to Python conversion.
+[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.

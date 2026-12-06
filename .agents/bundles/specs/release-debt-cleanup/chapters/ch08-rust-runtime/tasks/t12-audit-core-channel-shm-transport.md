@@ -3,7 +3,7 @@ type: Task
 id: "ch08-rust-runtime:t12"
 chapter_id: ch08-rust-runtime
 title: "Audit and cut core channel, SHM, transport, and queue ring"
-description: "Audit the files the scout did not reach in vertebra-core and vertebra-py for dead pub items, wrapper ladders, restating comments, and swallowed errors, and cut what the evidence supports."
+description: "Cut dead methods, duplicate read_slot/try_recv bodies, unused try_create_exclusive name param, transport/mod.rs wrappers, and queue_ring.rs duplication while preserving all SHM asserts, SAFETY comments, and atomic orderings."
 worksheet_format: compact
 status: stable
 state: pending
@@ -27,8 +27,8 @@ tests:
   - src/rs/vertebra-core/tests/it/mpmc.rs
   - src/rs/vertebra-core/tests/it/shm.rs
 estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -54,20 +54,24 @@ tags:
 
 ## Objective & Scope Boundary
 
-The scout stopped before `channel.rs` (3,098 lines), `shm.rs` (2,020), `transport/mod.rs` (2,936), and vertebra-py `queue_ring.rs` [^scout-rust-runtime]. Audit them for R2, R3, R4, and R5 patterns and cut what has evidence. Class: `equivalent` only; any behavior change stops the task and goes to `Root Spec Issues` via the planner. A dead item named in `.agents/bundles/knowledge/**` stays and goes to `/flow:revise`; `t23` already lists every knowledge-named dead item found at plan time.
+Apply concrete `equivalent` cuts across `channel.rs`, `shm.rs`, `transport/mod.rs`, and `vertebra-py/src/queue_ring.rs` [^scout-rust-runtime]. Keep all SHM layout asserts, `SAFETY` comments, and atomic `Ordering::` arguments byte-identical. Knowledge-named dead items (`SpscRing::{recv_view,recv_view_timeout}`, `MpmcRing::recv_timeout_with`) stay for `t23` (PA-36, which depends on `t12`).
 
 ## Bounded Read Manifest
 
-- The four files in full, read against the chapter keep list and [Lock-Free Shared Memory](../../../../../knowledge/patterns/rust/lock-free-shm-and-sharding.md)[^lock-free-shm].
-- `tests/it/{ring,mpmc,shm}.rs` for test-only callers.
+- `src/rs/vertebra-core/src/channel.rs:858-868,923-971,1254-1300,1817-1907,2008-2094,2116-2162`
+- `src/rs/vertebra-core/src/shm.rs:403,455,479,541`
+- `src/rs/vertebra-core/src/transport/mod.rs:210-278,290-303,604-608,688-692,1119-1160,1963-1996`
+- `src/rs/vertebra-py/src/queue_ring.rs:489-490,550,648-685,705-746,935`
+- [Lock-Free Shared Memory](../../../../../knowledge/patterns/rust/lock-free-shm-and-sharding.md)[^lock-free-shm] and `tests/it/{ring,mpmc,shm}.rs`
 
 ## Contracts & Edge Cases
 
-- Look for: pub items with only a definition hit (`git grep -n -w -F`), wrappers that forward a default argument, `//` comments that restate the next line, `let _ = <fallible>` or `.ok()` on our own `Result` with no reason, and duplicated decode or bounds helpers.
-- Keep list applies in full: `SAFETY` comments, `Ordering::` arguments, `CacheLine` padding, `#[repr(C)]` layouts, length-checked `try_into().unwrap()`, cfg-gated allows in `shm.rs`, `mut_from_ref` in `queue_ring.rs`, and keep-alive `#[allow(dead_code)]` fields in `channel.rs`.
-- `.ok()` or `let _ =` on wake or notify syscalls during shutdown is cancellation-safe cleanup and stays.
-- Write each cut into the commit message as `file::symbol — pattern — evidence`.
-- If the audit finds nothing to cut in a file, record "no cut" with the reason in the commit message.
+- `channel.rs:858-868,923-971,2008-2094`: delete dead `MpmcRing::try_recv_with` (and confirm `SpscRing::{recv_with_flags,recv_timeout_with_flags}` are removed by `t01`). Keep `SpscRing::{recv_view,recv_view_timeout}` and `MpmcRing::recv_timeout_with` for `t23` (PA-36, ordered after `t12`) so there is zero overlap on `channel.rs`.
+- `channel.rs:1254-1300,1817-1907,2116-2162`: delegate `SpscRing::read_slot`, `MpmcRing::try_recv`, and `MpmcRing::read_slot` to their `*_with_flags` implementations.
+- `shm.rs:403,455,479,541`: remove the unused `name: &str` parameter from `try_create_exclusive` and update its call sites.
+- `transport/mod.rs:210-278,290-303,604-608,688-692,1119-1160,1963-1996`: delete dead `Transport::send_response_bytes`; extract `map_ring_pair_error` and `write_overflow_envelope_with`; inline `snapshot_used`, `snapshot_len`, `new_pooled_with_flags`, and `from_inprocess_with_flags`.
+- `queue_ring.rs:489-490,550,648-685,705-746,935`: delete dead `shm_path` field; extract `validate_record_key` and `MappedRing::write_record_slot`.
+- Keep list applies in full: `SAFETY` comments, `Ordering::` arguments, `CacheLine` padding, `#[repr(C)]` layouts, length-checked `try_into().unwrap()`, cfg-gated allows in `shm.rs`, `mut_from_ref` in `queue_ring.rs`, keep-alive `#[allow(dead_code)]` fields in `channel.rs`, and `.ok()`/`let _ =` on shutdown wake/notify syscalls.
 - `queue_ring.rs` edits need `make dev-ext EXT=core` and the `_vertebra` stubtest.
 
 ## Test Matrix
@@ -87,8 +91,8 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-http 
 
 ## Acceptance Criteria
 
-- Each file has a recorded cut list or a "no cut" reason.
-- Keep-list lines are byte-identical.
+- All listed cuts in `channel.rs`, `shm.rs`, `transport/mod.rs`, and `queue_ring.rs` are applied and pass tests.
+- Keep-list lines (SHM asserts, `SAFETY` comments, `Ordering::` arguments) are byte-identical.
 
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates (not-audited list).
 [^lock-free-shm]: `.agents/bundles/knowledge/patterns/rust/lock-free-shm-and-sharding.md` — Lock-free shared memory rules.

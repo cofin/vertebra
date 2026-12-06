@@ -31,8 +31,8 @@ tests:
   - "src/py/tests/unit/db/test_redis_valkey_driver.py"
   - "src/py/tests/unit/db/test_redis_valkey_resp3.py"
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -62,7 +62,7 @@ tags:
 
 Redis and Valkey bind 25 shared commands twice over one `RespEngine`, and each crate repeats sync and async method bodies (findings 11 and 12) [^scout]. PA-24 approves sharing the bodies while each Python signature stays [^root-spec]. This task builds the shared layer and moves Redis onto it.
 
-Stay inside the `files:` list and the chapter keep list [^chapter-spec]. Do not start until the root Owner Approval Register marks PA-24 approved.
+Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 

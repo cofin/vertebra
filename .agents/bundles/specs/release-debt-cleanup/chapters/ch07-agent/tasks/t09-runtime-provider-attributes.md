@@ -6,7 +6,7 @@ title: "Declare provider attributes instead of probing them"
 description: "Declare model, replay_key, provider_name, and operation on ModelProvider and stop reading them through getattr with defaults."
 worksheet_format: compact
 status: stable
-state: pending
+state: deferred
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -26,13 +26,13 @@ tests:
   - "src/py/tests/unit/agent/test_runtime_and_workflows.py"
   - "src/py/tests/unit/agent/test_provider_chat.py"
 estimated_loc: 60
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
-blocked_reason: null
-unblock_condition: null
+deferred_by: "user"
+deferred_reason: "PA-34 declined: bundled providers (Anthropic, Bedrock, OpenAI/AzureOpenAI) do not define operation, and ModelProvider is a documented public user-extension protocol (docs/usage/a2a-and-workflows.md:318)"
 next_step: null
 last_verified_at: null
 last_verified_commit: null
@@ -58,7 +58,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`AgentRuntime` reads `model`, `replay_key`, `provider_name`, and `operation` with `getattr(provider, ..., default)` because `ModelProvider` does not declare them (scout finding 5)[^scout-agent]. Every bundled provider sets them. Declaring them breaks third-party providers that omit them, so this is `behavior_change`, public, under register row PA-34[^root-spec].
+`AgentRuntime` reads `model`, `replay_key`, `provider_name`, and `operation` with `getattr(provider, ..., default)` because `ModelProvider` does not declare them (scout finding 5)[^scout-agent]. PA-34 is declined for this release (`state: deferred`, `deferred_by: "user"`): bundled providers (Anthropic, Bedrock, OpenAI/AzureOpenAI) do not define `operation`, and `ModelProvider` is a documented public user-extension protocol (`docs/usage/a2a-and-workflows.md:318`)[^root-spec].
 
 ## Bounded Read Manifest
 

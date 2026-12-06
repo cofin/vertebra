@@ -25,8 +25,8 @@ files:
 tests:
   - src/rs/vertebra-core/tests/it/gcp_auth.rs
 estimated_loc: 4200
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

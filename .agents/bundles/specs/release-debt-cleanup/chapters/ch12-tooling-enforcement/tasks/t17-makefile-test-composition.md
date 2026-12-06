@@ -6,12 +6,11 @@ title: "Stop py-test rebuilding and run pytest once in check"
 description: "Drop the dev prerequisite and stubtest from py-test, and compose check so stubtest and the pytest suite each run once."
 worksheet_format: compact
 status: stable
-state: blocked
+state: pending
 priority: P2
 verification_strategy: static_validation
 depends_on:
   - "ch12-tooling-enforcement:t16"
-  - "ch12-tooling-enforcement:t32"
 read_set:
   - "Makefile"
   - "AGENTS.md"
@@ -20,20 +19,20 @@ files:
   - "CHANGELOG.md"
 tests: []
 estimated_loc: 20
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
-blocked_reason: "Owner approval pending for PA-27"
-unblock_condition: "Root spec Owner Approval Register marks PA-27 approved"
+blocked_reason: null
+unblock_condition: null
 next_step: null
 last_verified_at: null
 last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -55,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`make check` runs stubtest twice and the full pytest suite twice, and `make py-test` rebuilds all 13 extensions [^scout] [^makefile]. This task implements register row PA-27 [^root-spec]. Docs for the new behavior are in `t32`.
+`make check` runs stubtest twice and the full pytest suite twice, and `make py-test` rebuilds all 13 extensions [^scout] [^makefile]. This task implements approved register row PA-27 [^root-spec]. `t32` runs after this task to update `AGENTS.md` and `workflow.md` for `py-test` and `check`.
 
 ## Bounded Read Manifest
 

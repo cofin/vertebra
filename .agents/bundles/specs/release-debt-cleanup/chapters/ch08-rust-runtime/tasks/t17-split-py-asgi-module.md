@@ -27,8 +27,8 @@ tests:
   - src/py/tests/unit/server/test_asgi.py
   - src/py/tests/unit/server/test_asgi_scope_and_extensions.py
 estimated_loc: 3450
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
