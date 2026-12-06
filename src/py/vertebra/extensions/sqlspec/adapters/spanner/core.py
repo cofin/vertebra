@@ -681,77 +681,39 @@ def resolve_spanner_config(
     broker: Any = None,
 ) -> SpannerConfig:
     """Resolve explicit configuration arguments, mappings, or URIs into a canonical ``SpannerConfig``."""
-    overrides: dict[str, Any] = {}
-    if project_id:
-        overrides["project_id"] = project_id
-    if instance_id:
-        overrides["instance_id"] = instance_id
-    if database_id:
-        overrides["database_id"] = database_id
-    if database_role is not None:
-        overrides["database_role"] = database_role
-    if endpoint is not None:
-        overrides["endpoint"] = endpoint
-    if admin_endpoint is not None:
-        overrides["admin_endpoint"] = admin_endpoint
-    if pool_size != 4:
-        overrides["pool_size"] = max(1, int(pool_size))
-    if not route_to_leader_enabled:
-        overrides["route_to_leader_enabled"] = False
-    if max_commit_delay_ms is not None and int(max_commit_delay_ms) > 0:
-        overrides["max_commit_delay_ms"] = int(max_commit_delay_ms)
-    if not data_boost_enabled:
-        overrides["data_boost_enabled"] = False
-    if max_partitions != 4:
-        overrides["max_partitions"] = max(1, int(max_partitions))
-    if credentials_path is not None:
-        overrides["credentials_path"] = credentials_path
-    if service_account_key is not None:
-        overrides["service_account_key"] = service_account_key
-    if quota_project_id is not None:
-        overrides["quota_project_id"] = quota_project_id
-    if impersonate_service_account is not None:
-        overrides["impersonate_service_account"] = impersonate_service_account
-    if use_gcloud_cli:
-        overrides["use_gcloud_cli"] = True
-    if scopes is not None:
-        overrides["scopes"] = tuple(scopes)
-    if access_token is not None:
-        overrides["access_token"] = access_token
-    if token_cache is not None:
-        overrides["token_cache"] = token_cache
-    if not use_shm_cache:
-        overrides["use_shm_cache"] = False
-    if statement_cache_capacity != 512:
-        overrides["statement_cache_capacity"] = max(16, int(statement_cache_capacity))
-    if ca_pem is not None:
-        overrides["ca_pem"] = ca_pem
-    if broker is not None:
-        overrides["broker"] = broker
-
-    if isinstance(config, SpannerConfig):
-        return msgspec.structs.replace(config, **overrides) if overrides else config
-    if isinstance(config, str):
-        _validate_dsn_scheme(config)
-        return SpannerConfig.from_dsn(config, **overrides)
-    if isinstance(config, Mapping):
-        merged = dict(config)
-        merged_dsn = merged.pop("dsn", None) or merged.pop("url", None) or dsn
-        if "dialect" in merged:
-            merged["dialect"] = normalize_spanner_dialect(merged["dialect"])
-        elif dialect != "googlesql":
-            merged["dialect"] = normalize_spanner_dialect(dialect)
-        merged.update(overrides)
-        if merged_dsn:
-            _validate_dsn_scheme(str(merged_dsn))
-            return SpannerConfig.from_dsn(str(merged_dsn), **merged)
-        return SpannerConfig(**merged)
-    if dsn is not None:
-        _validate_dsn_scheme(dsn)
-        return SpannerConfig.from_dsn(dsn, **overrides)
-    if dialect:
-        overrides["dialect"] = normalize_spanner_dialect(dialect)
-    return SpannerConfig(**overrides)
+    delay = int(max_commit_delay_ms) if max_commit_delay_ms is not None else 0
+    overrides: dict[str, Any] = {
+        key: value
+        for key, value in {
+            "project_id": project_id or None,
+            "instance_id": instance_id or None,
+            "database_id": database_id or None,
+            "database_role": database_role,
+            "endpoint": endpoint,
+            "admin_endpoint": admin_endpoint,
+            "pool_size": max(1, int(pool_size)) if pool_size != 4 else None,
+            "route_to_leader_enabled": None if route_to_leader_enabled else False,
+            "max_commit_delay_ms": delay if delay > 0 else None,
+            "data_boost_enabled": None if data_boost_enabled else False,
+            "max_partitions": max(1, int(max_partitions)) if max_partitions != 4 else None,
+            "credentials_path": credentials_path,
+            "service_account_key": service_account_key,
+            "quota_project_id": quota_project_id,
+            "impersonate_service_account": impersonate_service_account,
+            "use_gcloud_cli": True if use_gcloud_cli else None,
+            "scopes": tuple(scopes) if scopes is not None else None,
+            "access_token": access_token,
+            "token_cache": token_cache,
+            "use_shm_cache": None if use_shm_cache else False,
+            "statement_cache_capacity": max(16, int(statement_cache_capacity))
+            if statement_cache_capacity != 512
+            else None,
+            "ca_pem": ca_pem,
+            "broker": broker,
+        }.items()
+        if value is not None
+    }
+    return _apply_spanner_overrides(config, dsn, dialect, overrides)
 
 
 def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectStoreBackend | None:
@@ -764,3 +726,33 @@ def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectS
         return ObjectStoreBackend(backend)
     msg = f"Unsupported Spanner storage_backend: {backend!r}"
     raise ImproperConfigurationError(msg)
+
+
+def _apply_spanner_overrides(
+    config: SpannerConfig | Mapping[str, Any] | str | None,
+    dsn: str | None,
+    dialect: str,
+    overrides: dict[str, Any],
+) -> SpannerConfig:
+    """Apply resolved keyword overrides onto a Spanner config, DSN string, or mapping."""
+    if isinstance(config, SpannerConfig):
+        return msgspec.structs.replace(config, **overrides) if overrides else config
+    if isinstance(config, Mapping):
+        merged = dict(config)
+        merged_dsn = merged.pop("dsn", None) or merged.pop("url", None) or dsn
+        if "dialect" in merged:
+            merged["dialect"] = normalize_spanner_dialect(merged["dialect"])
+        elif dialect != "googlesql":
+            merged["dialect"] = normalize_spanner_dialect(dialect)
+        merged.update(overrides)
+        if merged_dsn:
+            _validate_dsn_scheme(str(merged_dsn))
+            return SpannerConfig.from_dsn(str(merged_dsn), **merged)
+        return SpannerConfig(**merged)
+    resolved_dsn = config if isinstance(config, str) else dsn
+    if resolved_dsn is not None:
+        _validate_dsn_scheme(resolved_dsn)
+        return SpannerConfig.from_dsn(resolved_dsn, **overrides)
+    if dialect:
+        overrides["dialect"] = normalize_spanner_dialect(dialect)
+    return SpannerConfig(**overrides)

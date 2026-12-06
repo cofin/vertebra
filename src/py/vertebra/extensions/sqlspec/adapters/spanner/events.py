@@ -50,7 +50,7 @@ def _decode_payload_value(raw: Any) -> Any:
         return {}
     try:
         return from_json(stripped)
-    except Exception:
+    except (ValueError, TypeError):
         return text
 
 

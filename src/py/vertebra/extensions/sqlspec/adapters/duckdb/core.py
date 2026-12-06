@@ -116,6 +116,13 @@ _ARROW_SAFE_SCALAR_TYPES: Final[frozenset[str]] = frozenset(
 
 _TIME_TO_ISO = time_iso_convert
 _DECIMAL_TO_STRING = build_decimal_converter(mode="string")
+_IGNORED_DUCKDB_CONFIG_KEYS: Final[tuple[str, ...]] = (
+    "pool_timeout",
+    "pool_recycle_seconds",
+    "health_check_interval",
+    "memory_ceiling_fraction",
+    "reject_tmpfs_temp_directory",
+)
 
 
 def _identity(value: Any) -> Any:
@@ -294,34 +301,7 @@ def build_connection_config(
     if memory_id and database is None:
         database = f":memory:{memory_id}"
 
-    duckdb_settings: dict[str, str] = {}
-    nested_cfg = raw.pop("config", None)
-    if isinstance(nested_cfg, Mapping):
-        for k, v in nested_cfg.items():
-            if v is not None:
-                duckdb_settings[str(k)] = str(v)
-    extra = raw.pop("extra", None)
-    if isinstance(extra, Mapping):
-        for k, v in extra.items():
-            if v is not None:
-                duckdb_settings[str(k)] = str(v)
-
-    memory_limit_mb = raw.pop("memory_limit_mb", None)
-    if memory_limit_mb is None and "memory_limit" in raw:
-        memory_limit_mb = _coerce_memory_limit_mb(raw.pop("memory_limit"))
-    elif "memory_limit" in duckdb_settings and memory_limit_mb is None:
-        memory_limit_mb = _coerce_memory_limit_mb(duckdb_settings.pop("memory_limit"))
-    else:
-        raw.pop("memory_limit", None)
-
-    threads = raw.pop("threads", None)
-    if threads is None and "threads" in duckdb_settings:
-        threads = int(duckdb_settings.pop("threads"))
-
-    temp_directory = raw.pop("temp_directory", None)
-    if temp_directory is None and "temp_directory" in duckdb_settings:
-        temp_directory = duckdb_settings.pop("temp_directory")
-
+    duckdb_settings, resource_kwargs = _extract_duckdb_settings(raw)
     init_stmts = raw.pop("init_statements", ())
     extensions = raw.pop("extensions", ())
     secrets = raw.pop("secrets", ())
@@ -339,20 +319,10 @@ def build_connection_config(
         "init_statements": tuple(str(stmt) for stmt in init_stmts) if init_stmts else (),
         "secrets": tuple(secrets) if secrets else (),
         "broker": raw.pop("broker", broker),
+        **resource_kwargs,
     }
-    if memory_limit_mb is not None:
-        kwargs["memory_limit_mb"] = int(memory_limit_mb)
-    if threads is not None:
-        kwargs["threads"] = int(threads)
-    if temp_directory is not None:
-        kwargs["temp_directory"] = str(temp_directory)
-
-    raw.pop("pool_timeout", None)
-    raw.pop("pool_recycle_seconds", None)
-    raw.pop("health_check_interval", None)
-    raw.pop("memory_ceiling_fraction", None)
-    raw.pop("reject_tmpfs_temp_directory", None)
-
+    for ignored_key in _IGNORED_DUCKDB_CONFIG_KEYS:
+        raw.pop(ignored_key, None)
     for key, val in raw.items():
         if val is not None:
             duckdb_settings[str(key)] = str(val)
@@ -529,3 +499,39 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
     denom = norm_a * norm_b
     return dot / denom if denom > 0.0 else 0.0
+
+
+def _extract_duckdb_settings(raw: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+    """Extract nested DuckDB pragma settings and typed resource overrides from `raw`."""
+    duckdb_settings: dict[str, str] = {}
+    for source_key in ("config", "extra"):
+        nested = raw.pop(source_key, None)
+        if isinstance(nested, Mapping):
+            for key, val in nested.items():
+                if val is not None:
+                    duckdb_settings[str(key)] = str(val)
+
+    memory_limit_mb = raw.pop("memory_limit_mb", None)
+    if memory_limit_mb is None and "memory_limit" in raw:
+        memory_limit_mb = _coerce_memory_limit_mb(raw.pop("memory_limit"))
+    elif "memory_limit" in duckdb_settings and memory_limit_mb is None:
+        memory_limit_mb = _coerce_memory_limit_mb(duckdb_settings.pop("memory_limit"))
+    else:
+        raw.pop("memory_limit", None)
+
+    threads = raw.pop("threads", None)
+    if threads is None and "threads" in duckdb_settings:
+        threads = int(duckdb_settings.pop("threads"))
+
+    temp_directory = raw.pop("temp_directory", None)
+    if temp_directory is None and "temp_directory" in duckdb_settings:
+        temp_directory = duckdb_settings.pop("temp_directory")
+
+    resource_kwargs: dict[str, Any] = {}
+    if memory_limit_mb is not None:
+        resource_kwargs["memory_limit_mb"] = int(memory_limit_mb)
+    if threads is not None:
+        resource_kwargs["threads"] = int(threads)
+    if temp_directory is not None:
+        resource_kwargs["temp_directory"] = str(temp_directory)
+    return duckdb_settings, resource_kwargs

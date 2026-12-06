@@ -15,6 +15,7 @@ from vertebra.db.driver import NotSupportedError
 from vertebra.extensions.sqlspec._driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
+    _arrow_cursor_to_pyarrow,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     compile_bigquery_statement,
@@ -81,28 +82,6 @@ def _extract_arrow_ipc_bytes(driver_instance: Any, source: Any) -> tuple[bytes, 
     table = driver_instance._coerce_arrow_table(source)
     row_count = int(getattr(table, "num_rows", 0) or 0)
     return bytes(BigQueryCore.coerce_arrow_ipc_bytes(table)), row_count
-
-
-def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
-    """Convert a native ``ArrowCursor`` or PyArrow table into the requested SQLSpec Arrow payload."""
-    pa = ensure_pyarrow()
-    table = arrow_cursor.to_arrow_table() if hasattr(arrow_cursor, "to_arrow_table") else arrow_cursor
-    if not isinstance(table, pa.Table):
-        if hasattr(arrow_cursor, "to_arrow_ipc"):
-            ipc_bytes = arrow_cursor.to_arrow_ipc()
-            with pa.ipc.open_stream(ipc_bytes) as reader:
-                table = reader.read_all()
-        else:
-            table = pa.Table.from_pylist(list(arrow_cursor or ()))
-    num_rows = int(table.num_rows)
-    if return_format == "reader":
-        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches()), num_rows
-    if return_format == "batches":
-        return table.to_batches(), num_rows
-    if return_format == "batch":
-        batches = table.to_batches()
-        return batches[0] if batches else table.slice(0, 0), num_rows
-    return table, num_rows
 
 
 def _uses_local_bigquery_endpoint(connection: Any) -> bool:

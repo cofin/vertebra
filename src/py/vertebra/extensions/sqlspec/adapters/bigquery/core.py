@@ -97,7 +97,6 @@ _COMPOUND_BODY_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _HTTP_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:HTTP\s+)?(400|401|403|404|408|409|429|500|502|503|504)\b")
-_IDENT_PART_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$-]*$")
 _BIGQUERY_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"bigquery", "bq"})
 
 
@@ -305,17 +304,7 @@ def quote_bigquery_identifier(identifier: str) -> str:
 
 def quote_bigquery_table(table_name: str) -> str:
     """Validate and backtick-quote a 1-, 2-, or 3-part BigQuery table path."""
-    if hasattr(BigQueryCore, "validate_and_quote_table"):
-        return str(BigQueryCore.validate_and_quote_table(table_name))
-    parts = [part.strip().strip("`") for part in table_name.split(".") if part.strip().strip("`")]
-    if not parts or len(parts) > 3:
-        msg = f"Invalid BigQuery table identifier: {table_name!r}"
-        raise ImproperConfigurationError(msg)
-    for part in parts:
-        if not _IDENT_PART_RE.match(part):
-            msg = f"Invalid BigQuery identifier segment: {part!r}"
-            raise ImproperConfigurationError(msg)
-    return ".".join(f"`{part}`" for part in parts)
+    return BigQueryCore.validate_and_quote_table(table_name)
 
 
 def _extract_from_object_or_mapping(source: Any, attr: str) -> str | None:

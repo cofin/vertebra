@@ -21,6 +21,7 @@ from vertebra.db.driver import NotSupportedError
 from vertebra.extensions.sqlspec._driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
+    _arrow_cursor_to_pyarrow,
 )
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     compile_spanner_statement,
@@ -80,27 +81,6 @@ def _infer_spanner_dialect(
         if item and normalize_spanner_dialect(item) == "spangres":
             return "spangres"
     return "googlesql"
-
-
-def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
-    pa = ensure_pyarrow()
-    table = arrow_cursor.to_arrow_table() if hasattr(arrow_cursor, "to_arrow_table") else arrow_cursor
-    if not isinstance(table, pa.Table):
-        if hasattr(arrow_cursor, "to_arrow_ipc"):
-            ipc_bytes = arrow_cursor.to_arrow_ipc()
-            with pa.ipc.open_stream(ipc_bytes) as reader:
-                table = reader.read_all()
-        else:
-            table = pa.Table.from_pylist(list(arrow_cursor or ()))
-    num_rows = int(table.num_rows)
-    if return_format == "reader":
-        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches()), num_rows
-    if return_format == "batches":
-        return table.to_batches(), num_rows
-    if return_format == "batch":
-        batches = table.to_batches()
-        return batches[0] if batches else table.slice(0, 0), num_rows
-    return table, num_rows
 
 
 def _is_ddl_sql(sql: str) -> bool:

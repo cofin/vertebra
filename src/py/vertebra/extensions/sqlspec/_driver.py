@@ -41,7 +41,7 @@ from vertebra.db.registry import DatabaseRegistry
 from vertebra.db.rls import TenantPredicate
 from vertebra.typing import ImproperConfigurationError as VertebraImproperConfigurationError
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_optional, import_optional_attr
+from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional, import_optional_attr
 from vertebra.utils.serializers import ZeroCopyCodecRegistry
 
 try:
@@ -3544,3 +3544,25 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this asynchronous adapter config with non-mutating field overrides."""
         return cast("Self", self._derive_adapter_pool(self, overrides))
+
+
+def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
+    """Convert a native ``ArrowCursor`` or PyArrow table into the requested SQLSpec Arrow payload."""
+    pa = ensure_pyarrow()
+    table = arrow_cursor.to_arrow_table() if hasattr(arrow_cursor, "to_arrow_table") else arrow_cursor
+    if not isinstance(table, pa.Table):
+        if hasattr(arrow_cursor, "to_arrow_ipc"):
+            ipc_bytes = arrow_cursor.to_arrow_ipc()
+            with pa.ipc.open_stream(ipc_bytes) as reader:
+                table = reader.read_all()
+        else:
+            table = pa.Table.from_pylist(list(arrow_cursor or ()))
+    num_rows = int(table.num_rows)
+    if return_format == "reader":
+        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches()), num_rows
+    if return_format == "batches":
+        return table.to_batches(), num_rows
+    if return_format == "batch":
+        batches = table.to_batches()
+        return batches[0] if batches else table.slice(0, 0), num_rows
+    return table, num_rows
