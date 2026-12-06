@@ -109,7 +109,7 @@ from vertebra.utils.module_loader import ensure_module, import_app, import_optio
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework.queues.base import QueueService
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "Worker",

@@ -15,6 +15,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - Rust runtime crates (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`) recover poisoned `Mutex`, `RwLock`, and `Condvar` locks via `PoisonError::into_inner` instead of panicking on subsequent acquisitions.
 - Attaching to a pre-v2 `ShmCache` shared-memory header in `vertebra-core` now reports `InvalidMagic` instead of `UnsupportedAbi(1)`, and the internal batch-loop callback class in `vertebra-py` is renamed from `_NativeBatchLoopCallback` to `_BatchLoopCallback`.
 - `vertebra.framework.queues._sql.decode_entry_envelope` now raises `msgspec.DecodeError` naming `entry.job_id` and `entry.task_name` (chained from the underlying decode or validation error) when a SQL queue row payload fails to decode instead of returning an empty-args `TaskEnvelope`, and `SESEmailTransport` now propagates native `py_sign_aws_sigv4_headers` signing errors instead of falling back to `_fallback_sigv4`.
+- Moved `QueueService` to `vertebra.framework.queues.service` and `MemoryQueueBackend` to `vertebra.framework.queues.memory` (keeping value objects, exceptions, and `QueueBackend` in `vertebra.framework.queues.base`); package-level exports from `vertebra.framework.queues` remain unchanged.
 
 ### Removed
 

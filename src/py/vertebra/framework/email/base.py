@@ -14,7 +14,8 @@ from vertebra.utils.module_loader import import_string
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from vertebra.framework.queues.base import QueueService, TaskEnvelope
+    from vertebra.framework.queues.base import TaskEnvelope
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "EmailAttachment",

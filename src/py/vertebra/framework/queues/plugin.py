@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.framework.queues.base import QueueConfig, QueueService, TaskDef
+from vertebra.framework.queues.base import QueueConfig, TaskDef
+from vertebra.framework.queues.service import QueueService
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
