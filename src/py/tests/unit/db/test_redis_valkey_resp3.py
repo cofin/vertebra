@@ -91,6 +91,32 @@ def test_crc16_xmodem_and_hash_slot_vectors() -> None:
     assert SyncRedisDriver.hash_slot("{user:1000}.following") == SyncRedisDriver.hash_slot("{user:1000}.followers")
     assert AsyncRedisDriver.hash_slot("user:{}:profile") == hash_slot(b"user:{}:profile")
 
+    expected_user_slot = hash_slot("user")
+    assert hash_slot("{user}1") == expected_user_slot
+    assert redis_core_mod.RedisCore.hash_slot("{user}1") == expected_user_slot
+    assert valkey_core_mod.hash_slot("{user}1") == expected_user_slot
+    assert valkey_core_mod.ValkeyCore.hash_slot("{user}1") == expected_user_slot
+
+
+@pytest.mark.parametrize(
+    ("module_path", "removed_name"),
+    [
+        ("vertebra.db.adapters.redis", "redis_hash_slot"),
+        ("vertebra.db.adapters.redis.core", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey", "valkey_hash_slot"),
+        ("vertebra.db.adapters.valkey.core", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey.core", "valkey_hash_slot"),
+    ],
+)
+def test_removed_hash_slot_aliases_raise_import_error(module_path: str, removed_name: str) -> None:
+    """Removed adapter hash-slot aliases must raise ImportError and stay absent from Core classes."""
+    with pytest.raises(ImportError):
+        exec(f"from {module_path} import {removed_name}", {})
+    assert not hasattr(redis_core_mod.RedisCore, "redis_hash_slot")
+    assert not hasattr(valkey_core_mod.ValkeyCore, "redis_hash_slot")
+    assert not hasattr(valkey_core_mod.ValkeyCore, "valkey_hash_slot")
+
 
 def test_parse_cluster_redirect_moved_and_ask() -> None:
     """parse_cluster_redirect must parse MOVED and ASK error frames into ClusterRedirect structs."""

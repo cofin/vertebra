@@ -17,7 +17,6 @@ if TYPE_CHECKING:
         crc16_xmodem,
         hash_slot,
         parse_cluster_redirect,
-        redis_hash_slot,
     )
     from vertebra.db.adapters.redis.notify import (
         AsyncRedisNotificationSource,
@@ -44,7 +43,6 @@ __all__ = (
     "crc16_xmodem",
     "hash_slot",
     "parse_cluster_redirect",
-    "redis_hash_slot",
 )
 
 __lazy_modules__ = [
@@ -71,7 +69,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "crc16_xmodem": ("vertebra.db.adapters.redis.core", "crc16_xmodem"),
     "hash_slot": ("vertebra.db.adapters.redis.core", "hash_slot"),
     "parse_cluster_redirect": ("vertebra.db.adapters.redis.core", "parse_cluster_redirect"),
-    "redis_hash_slot": ("vertebra.db.adapters.redis.core", "redis_hash_slot"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

@@ -39,8 +39,6 @@ __all__ = (
     "encode_resp_command",
     "hash_slot",
     "parse_cluster_redirect",
-    "redis_hash_slot",
-    "valkey_hash_slot",
 )
 
 
@@ -215,16 +213,6 @@ class ValkeyCore:
         """Compute the Valkey Cluster hash slot (0..16383) for a given key string or bytes."""
         return _shared_hash_slot(key, native_module="vertebra._valkey")
 
-    @classmethod
-    def redis_hash_slot(cls, key: str | bytes) -> int:
-        """Alias for hash_slot matching the C-extension export name."""
-        return cls.hash_slot(key)
-
-    @classmethod
-    def valkey_hash_slot(cls, key: str | bytes) -> int:
-        """Alias for hash_slot matching the Valkey C-extension export name."""
-        return cls.hash_slot(key)
-
     @staticmethod
     def encode_resp_command(*parts: str | bytes | int | float) -> bytes:
         """Encode arbitrary command parts into a RESP3 array of bulk strings."""
@@ -303,8 +291,6 @@ class ValkeyCore:
 
 crc16_xmodem = ValkeyCore.crc16_xmodem
 hash_slot = ValkeyCore.hash_slot
-redis_hash_slot = ValkeyCore.redis_hash_slot
-valkey_hash_slot = ValkeyCore.valkey_hash_slot
 encode_resp_command = ValkeyCore.encode_resp_command
 encode_hello3_handshake = ValkeyCore.encode_hello3_handshake
 parse_cluster_redirect = ValkeyCore.parse_cluster_redirect

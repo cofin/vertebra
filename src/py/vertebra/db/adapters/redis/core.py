@@ -37,7 +37,6 @@ __all__ = (
     "hash_slot",
     "is_redis_auth_rejection",
     "parse_cluster_redirect",
-    "redis_hash_slot",
 )
 
 
@@ -53,11 +52,6 @@ class RedisCore:
     def hash_slot(key: str | bytes) -> int:
         """Compute the Redis Cluster hash slot (0..16383) for a given key string or bytes."""
         return _shared_hash_slot(key, native_module="vertebra._redis")
-
-    @classmethod
-    def redis_hash_slot(cls, key: str | bytes) -> int:
-        """Alias for hash_slot matching the C-extension export name."""
-        return cls.hash_slot(key)
 
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
@@ -112,7 +106,6 @@ def build_redis_client_kwargs(
 
 crc16_xmodem = RedisCore.crc16_xmodem
 hash_slot = RedisCore.hash_slot
-redis_hash_slot = RedisCore.redis_hash_slot
 parse_cluster_redirect = RedisCore.parse_cluster_redirect
 
 
