@@ -6,7 +6,7 @@ import base64
 import re
 import time
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
 from vertebra.utils.serializers import decode_json, encode_json
@@ -705,6 +705,8 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
 
     __slots__ = ()
 
+    _driver: SyncSpannerDriver
+
     def __init__(
         self,
         driver: SyncSpannerDriver,
@@ -738,7 +740,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             tx.execute(ins_sql, ins_params)
             return jid
 
-        return cast("str", self._driver.run_in_transaction(_tx_enqueue))
+        return self._driver.run_in_transaction(_tx_enqueue)
 
     def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Bulk-enqueue job entries inside one interactive ``ReadWrite`` transaction."""
@@ -764,7 +766,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 tx.execute_batch_dml(batch_statements)
             return assigned
 
-        return cast("list[str]", self._driver.run_in_transaction(_tx_enqueue_many))
+        return self._driver.run_in_transaction(_tx_enqueue_many)
 
     def claim(
         self,
@@ -808,7 +810,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                     claimed.append(_row_to_entry(updated_rows[0]))
             return claimed
 
-        return cast("list[QueueEntry]", self._driver.run_in_transaction(_tx_claim))
+        return self._driver.run_in_transaction(_tx_claim)
 
     def claim_job(
         self,
@@ -838,7 +840,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             updated_rows = tx.select(*upd)
             return _row_to_entry(updated_rows[0]) if updated_rows else None
 
-        return cast("QueueEntry | None", self._driver.run_in_transaction(_tx_claim_job))
+        return self._driver.run_in_transaction(_tx_claim_job)
 
     def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim."""
@@ -914,7 +916,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 tx.execute(sql, params)
             return True, dlq_record
 
-        return cast("tuple[bool, dict[str, Any] | None]", self._driver.run_in_transaction(_tx_nack))
+        return self._driver.run_in_transaction(_tx_nack)
 
     def release(
         self,
@@ -1110,7 +1112,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 )
             return None
 
-        return cast("QueueReservation | None", self._driver.run_in_transaction(_tx_reserve_identity))
+        return self._driver.run_in_transaction(_tx_reserve_identity)
 
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for ``key``, or ``None``."""
@@ -1294,7 +1296,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             tx.execute(sql, record)
             return record
 
-        return cast("dict[str, Any] | None", self._driver.run_in_transaction(_tx_lease))
+        return self._driver.run_in_transaction(_tx_lease)
 
     def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease matching ``owner_id``."""
@@ -1309,7 +1311,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
         sql, params = self._render(
             "SELECT * FROM vertebra_queue_dlq ORDER BY failed_at DESC LIMIT @limit", {"limit": limit}
         )
-        return cast("list[dict[str, Any]]", self._driver.select(sql, params))
+        return self._driver.select(sql, params)
 
     def pop_dlq_row(self, dlq_id: str) -> dict[str, Any] | None:
         """Atomically fetch and remove a dead-letter entry by ``dlq_id``."""
@@ -1329,7 +1331,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             )
             return dict(row)
 
-        return cast("dict[str, Any] | None", self._driver.run_in_transaction(_tx_pop))
+        return self._driver.run_in_transaction(_tx_pop)
 
     def close(self) -> None:
         """Close the underlying synchronous Spanner driver."""
@@ -1340,6 +1342,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
     """Asynchronous Cloud Spanner queue store backed by interactive ``ReadWrite`` transactions."""
 
     __slots__ = ()
+
+    _driver: AsyncSpannerDriver
 
     def __init__(
         self,
@@ -1374,7 +1378,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             await tx.execute(ins_sql, ins_params)
             return jid
 
-        return cast("str", await self._driver.run_in_transaction(_tx_enqueue))
+        return await self._driver.run_in_transaction(_tx_enqueue)
 
     async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Bulk-enqueue job entries inside one async interactive ``ReadWrite`` transaction."""
@@ -1400,7 +1404,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 await tx.execute_batch_dml(batch_statements)
             return assigned
 
-        return cast("list[str]", await self._driver.run_in_transaction(_tx_enqueue_many))
+        return await self._driver.run_in_transaction(_tx_enqueue_many)
 
     async def claim(
         self,
@@ -1444,7 +1448,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                     claimed.append(_row_to_entry(updated_rows[0]))
             return claimed
 
-        return cast("list[QueueEntry]", await self._driver.run_in_transaction(_tx_claim))
+        return await self._driver.run_in_transaction(_tx_claim)
 
     async def claim_job(
         self,
@@ -1474,7 +1478,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             updated_rows = await tx.select(*upd)
             return _row_to_entry(updated_rows[0]) if updated_rows else None
 
-        return cast("QueueEntry | None", await self._driver.run_in_transaction(_tx_claim_job))
+        return await self._driver.run_in_transaction(_tx_claim_job)
 
     async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim asynchronously."""
@@ -1553,7 +1557,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 await tx.execute(sql, params)
             return True, dlq_record
 
-        return cast("tuple[bool, dict[str, Any] | None]", await self._driver.run_in_transaction(_tx_nack))
+        return await self._driver.run_in_transaction(_tx_nack)
 
     async def release(
         self,
@@ -1750,7 +1754,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 )
             return None
 
-        return cast("QueueReservation | None", await self._driver.run_in_transaction(_tx_reserve_identity))
+        return await self._driver.run_in_transaction(_tx_reserve_identity)
 
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation asynchronously for ``key``, or ``None``."""
@@ -1944,7 +1948,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             await tx.execute(sql, record)
             return record
 
-        return cast("dict[str, Any] | None", await self._driver.run_in_transaction(_tx_lease))
+        return await self._driver.run_in_transaction(_tx_lease)
 
     async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease asynchronously matching ``owner_id``."""
@@ -1959,7 +1963,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
         sql, params = self._render(
             "SELECT * FROM vertebra_queue_dlq ORDER BY failed_at DESC LIMIT @limit", {"limit": limit}
         )
-        return cast("list[dict[str, Any]]", await self._driver.select(sql, params))
+        return await self._driver.select(sql, params)
 
     async def pop_dlq_row(self, dlq_id: str) -> dict[str, Any] | None:
         """Atomically fetch and remove a dead-letter entry asynchronously by ``dlq_id``."""
@@ -1979,7 +1983,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             )
             return dict(row)
 
-        return cast("dict[str, Any] | None", await self._driver.run_in_transaction(_tx_pop))
+        return await self._driver.run_in_transaction(_tx_pop)
 
     async def aclose(self) -> None:
         """Close the underlying asynchronous Spanner driver."""
@@ -2060,9 +2064,11 @@ def _parse_headers(val: Any) -> dict[str, str]:
     if isinstance(val, dict):
         return {str(k): str(v) for k, v in val.items()}
     if isinstance(val, (bytes, bytearray, memoryview)):
-        return cast("dict[str, str]", decode_json(bytes(val)))
+        parsed = decode_json(bytes(val))
+        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
     if isinstance(val, str):
-        return cast("dict[str, str]", decode_json(val))
+        parsed = decode_json(val)
+        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
     return {}
 
 

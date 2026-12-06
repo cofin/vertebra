@@ -47,6 +47,7 @@ from vertebra.db import DatabaseRegistry, NotSupportedError
 from vertebra.db.adapters.datafusion import DataFusionEngine
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
+    AsyncSpannerTransaction,
     Mutation,
     MutationGroup,
     SpannerConfig,
@@ -56,6 +57,7 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerTransaction,
 )
+from vertebra.db.adapters.spanner._base import _SpannerDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import DatabaseError, DataError, OperationalError
 from vertebra.storage import SyncObjectStore
@@ -3708,3 +3710,36 @@ def test_spanner_config_pool_key_isolates_distinct_token_caches() -> None:
     assert cfg_a1.pool_key() == cfg_a2.pool_key()
     assert cfg_a1.pool_key() != cfg_b.pool_key()
     assert cfg_a1.pool_key() != cfg_none.pool_key()
+
+
+@pytest.mark.anyio
+async def test_spanner_driver_base_and_generic_run_in_transaction() -> None:
+    """Verify _SpannerDriverBase MRO/slots and generic run_in_transaction inference across sync and async callbacks."""
+    assert _SpannerDriverBase.__slots__ == ()
+    assert SyncSpannerDriver.__bases__[0] is _SpannerDriverBase
+    assert AsyncSpannerDriver.__bases__[0] is _SpannerDriverBase
+
+    cfg = SpannerConfig(project_id="test-proj", instance_id="inst", database_id="db")
+    fake_backing = FakeSpannerClient()
+    sync_driver = SyncSpannerDriver(cfg, client=fake_backing)
+
+    def _sync_bool(tx: SyncSpannerTransaction) -> bool:
+        return bool(tx.transaction_id)
+
+    sync_flag: bool = sync_driver.run_in_transaction(_sync_bool)
+    assert sync_flag is True
+    sync_driver.close()
+
+    async_driver = AsyncSpannerDriver(cfg, client=FakeAsyncSpannerClient(FakeSpannerClient()))
+
+    async def _async_bool(tx: AsyncSpannerTransaction) -> bool:
+        return bool(tx.transaction_id)
+
+    def _plain_sync_bool(tx: AsyncSpannerTransaction) -> bool:
+        return bool(tx.transaction_id)
+
+    async_flag: bool = await async_driver.run_in_transaction(_async_bool)
+    plain_flag: bool = await async_driver.run_in_transaction(_plain_sync_bool)
+    assert async_flag is True
+    assert plain_flag is True
+    await async_driver.close()
