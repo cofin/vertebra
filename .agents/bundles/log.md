@@ -1167,3 +1167,7 @@ All 5 chapters and 15 tasks are complete; correctness and fresh quality reviews 
 ## [2026-11-12T21:09:21.836151+00:00] chapter-closeout | PostgreSQL session
 
 - Correctness and fresh quality reviews approve `f58aa695..6e4e6bfc`; chapter 34 is completed at reviewed checkpoint `6e4e6bfc`. All 49 canonical wire tests and focused native checks pass. The next chapter is ch35; 41 tasks across 12 chapters remain.
+
+## [2026-12-05T00:00:00+00:00] plan-approved | release-debt-cleanup
+
+- The owner approved the plan at `83450587`: 12 chapters and 355 task worksheets. 32 register rows are approved, 3 are declined (PA-14, PA-20, PA-37), and the PA-11 renames, PA-16, and PA-27 stay open. Four independent reviews returned 62 findings, all adopted. Execution has not started.
