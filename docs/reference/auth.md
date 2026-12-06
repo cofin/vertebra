@@ -60,11 +60,6 @@ Authentication, authorization guards, CSRF and rate-limiting policies, WebAuthn 
       members: false
       summary: false
 
-::: vertebra.framework.security.RateLimiter
-    options:
-      heading_level: 4
-      members: false
-
 ## Passkeys (WebAuthn)
 
 ::: vertebra.framework.auth.passkeys.PasskeyConfig
