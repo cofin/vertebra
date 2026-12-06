@@ -40,7 +40,9 @@ from vertebra._vertebra import (
 from vertebra.agent import ConfirmationGate, PermissionDeniedError, build_tools
 from vertebra.db import (
     ArrowCursor,
+    AsyncDatabaseDriver,
     DatabaseRegistry,
+    SyncDatabaseDriver,
 )
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver,
@@ -53,6 +55,7 @@ from vertebra.db.adapters.bigquery import (
     ObjectTableConfig,
     SyncBigQueryDriver,
 )
+from vertebra.db.adapters.bigquery._base import _BigQueryDriverBase
 from vertebra.db.adapters.bigquery.object_tables import (
     hydrate_object_refs_async,
     hydrate_object_refs_sync,
@@ -2692,3 +2695,127 @@ def test_bigquery_config_pool_key_isolates_distinct_token_caches() -> None:
     assert cfg_a1.pool_key() == cfg_a2.pool_key()
     assert cfg_a1.pool_key() != cfg_b.pool_key()
     assert cfg_a1.pool_key() != cfg_none.pool_key()
+
+
+def test_bigquery_driver_base_mro_slots_and_shared_members() -> None:
+    """Verify `_BigQueryDriverBase` precedes base drivers in MRO, keeps empty slots, and owns shared no-I/O members."""
+    assert _BigQueryDriverBase.__slots__ == ()
+    assert SyncBigQueryDriver.__mro__.index(_BigQueryDriverBase) < SyncBigQueryDriver.__mro__.index(SyncDatabaseDriver)
+    assert AsyncBigQueryDriver.__mro__.index(_BigQueryDriverBase) < AsyncBigQueryDriver.__mro__.index(
+        AsyncDatabaseDriver
+    )
+
+    for member in (
+        "dialect",
+        "dialect_tag",
+        "__init__",
+        "project_id",
+        "dataset_id",
+        "session_id",
+        "in_transaction",
+        "last_query_metadata",
+        "_prepare_sql_and_params",
+        "_encode_for_cursor",
+        "_after_query",
+    ):
+        assert member in _BigQueryDriverBase.__dict__
+        assert member not in SyncBigQueryDriver.__dict__
+        assert member not in AsyncBigQueryDriver.__dict__
+
+    sync_drv = SyncBigQueryDriver("bigquery://proj-mro/ds_mro?location=EU")
+    async_drv = AsyncBigQueryDriver("bigquery://proj-mro/ds_mro?location=EU")
+    assert not hasattr(sync_drv, "__dict__")
+    assert not hasattr(async_drv, "__dict__")
+    assert sync_drv.project_id == async_drv.project_id == "proj-mro"
+    assert sync_drv.dataset_id == async_drv.dataset_id == "ds_mro"
+    assert sync_drv.session_id is None
+    assert async_drv.session_id is None
+    assert sync_drv.in_transaction is False
+    assert async_drv.in_transaction is False
+    assert sync_drv.last_query_metadata == async_drv.last_query_metadata == {}
+
+
+def test_bigquery_driver_base_query_job_config_and_preparation_parity() -> None:
+    """Verify identical options on sync and async BigQuery drivers produce the same query job config and prepared state."""
+
+    class _CapturingCursorClient:
+        def __init__(self) -> None:
+            self.cursor_calls: list[dict[str, Any]] = []
+
+        def cursor(self, **kwargs: Any) -> Any:
+            self.cursor_calls.append(dict(kwargs))
+            return kwargs
+
+        def query(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def dry_run(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def append_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def close(self) -> None:
+            return None
+
+    cfg = BigQueryConfig(
+        project_id="proj-parity",
+        dataset_id="analytics",
+        location="US",
+        maximum_bytes_billed=4096,
+        job_timeout_ms=15000,
+        priority="BATCH",
+        labels={"Env Name!": "Prod-01"},
+    )
+    sync_client = _CapturingCursorClient()
+    async_client = _CapturingCursorClient()
+    sync_drv = SyncBigQueryDriver(cfg, client=sync_client)
+    async_drv = AsyncBigQueryDriver(cfg, client=async_client)
+
+    assert sync_drv.config == async_drv.config
+
+    sql = "SELECT id FROM analytics.events WHERE id = @id"
+    params = {"id": 42}
+    assert sync_drv._prepare_sql_and_params(sql, params) == async_drv._prepare_sql_and_params(sql, params)
+    assert sync_drv._encode_for_cursor(sql, params) == async_drv._encode_for_cursor(sql, params)
+
+    metadata = {
+        "job_id": "job-99",
+        "session_id": "sess-99",
+        "total_rows": 3,
+        "total_bytes_processed": 1024,
+        "total_bytes_billed": 2048,
+        "slot_ms": 50,
+        "cache_hit": True,
+        "num_dml_affected_rows": None,
+    }
+    sync_drv._after_query(metadata)
+    async_drv._after_query(metadata)
+    assert sync_drv.session_id == async_drv.session_id == "sess-99"
+    assert sync_drv.last_query_metadata == async_drv.last_query_metadata
+
+    sync_drv.cursor(
+        job_labels={"Team": "Data"},
+        destination_table="proj-parity.analytics.out",
+        write_disposition="WRITE_TRUNCATE",
+        maximum_bytes_billed=8192,
+        lazy_begin=True,
+    )
+    async_drv.cursor(
+        job_labels={"Team": "Data"},
+        destination_table="proj-parity.analytics.out",
+        write_disposition="WRITE_TRUNCATE",
+        maximum_bytes_billed=8192,
+        lazy_begin=True,
+    )
+    sync_opts = {k: v for k, v in sync_client.cursor_calls[0].items() if k != "param_encoder"}
+    async_opts = {k: v for k, v in async_client.cursor_calls[0].items() if k != "param_encoder"}
+    assert sync_opts == async_opts
+    assert sync_opts["session_id"] == "sess-99"
+    assert sync_opts["maximum_bytes_billed"] == 8192
+    assert sync_opts["job_timeout_ms"] == 15000
+    assert sync_opts["priority"] == "BATCH"
+    assert sync_opts["lazy_begin"] is True

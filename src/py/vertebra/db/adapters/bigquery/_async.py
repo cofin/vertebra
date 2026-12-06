@@ -5,23 +5,17 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self
-
-import msgspec
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 from vertebra._vertebra import (
     ArrowCursor as _RustArrowCursor,
 )
 from vertebra._vertebra import (
-    LeaseBroker,
     NotFoundError,
 )
-from vertebra._vertebra import (
-    StatementCache as _RustStatementCache,
-)
 from vertebra.db._staging import ObjectStoreStaging
+from vertebra.db.adapters.bigquery._base import _BigQueryDriverBase
 from vertebra.db.adapters.bigquery.config import (
-    BIGQUERY_DIALECT_TAG,
     BigQueryConfig,
     BigQueryDryRunResult,
 )
@@ -33,7 +27,6 @@ from vertebra.db.adapters.bigquery.object_tables import (
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver import DatabaseError
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
@@ -177,11 +170,8 @@ class AsyncBigQueryClientProtocol(Protocol):
         ...
 
 
-class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
+class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], AsyncDatabaseDriver[BigQueryConfig]):
     """Asynchronous pure-Rust Google Cloud BigQuery driver."""
-
-    dialect: ClassVar[str] = "bigquery"
-    dialect_tag: ClassVar[int] = BIGQUERY_DIALECT_TAG
 
     __slots__ = (
         "_client",
@@ -191,65 +181,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         "_session_id",
         "_statement_cache",
     )
-
-    def __init__(
-        self,
-        config: BigQueryConfig | str | None = None,
-        *,
-        broker: LeaseBroker | None = None,
-        statement_cache: _RustStatementCache | None = None,
-        propagator: SqlTracePropagator | None = None,
-        client: AsyncBigQueryClientProtocol | None = None,
-        **overrides: Any,
-    ) -> None:
-        if isinstance(config, str):
-            resolved = BigQueryConfig.from_dsn(config, **overrides)
-        elif isinstance(config, BigQueryConfig):
-            resolved = msgspec.structs.replace(config, **overrides) if overrides else config
-        else:
-            dsn = overrides.pop("dsn", None)
-            if isinstance(dsn, str) and dsn.startswith(("bigquery://", "bq://")):
-                resolved = BigQueryConfig.from_dsn(dsn, **overrides)
-            else:
-                resolved = BigQueryConfig(**overrides)
-
-        resolved_broker = broker or resolved.broker or LeaseBroker(max(1, resolved.pool_size * 4))
-        super().__init__(resolved, broker=resolved_broker)
-        self._statement_cache: _RustStatementCache | None = (
-            statement_cache
-            if statement_cache is not None
-            else (_RustStatementCache(max(16, resolved.statement_cache_capacity)) if resolved.use_shm_cache else None)
-        )
-        self._propagator: SqlTracePropagator = propagator or SqlTracePropagator()
-        self._client: AsyncBigQueryClientProtocol | None = client
-        self._session_id: str | None = None
-        self._in_transaction: bool = False
-        self._last_query_metadata: dict[str, Any] = {}
-
-    @property
-    def project_id(self) -> str:
-        """Return the effective Google Cloud project ID."""
-        return self.config.effective_project_id()
-
-    @property
-    def dataset_id(self) -> str | None:
-        """Return the effective default BigQuery dataset ID."""
-        return self.config.effective_dataset_id()
-
-    @property
-    def session_id(self) -> str | None:
-        """Return the active BigQuery multi-statement session ID, if any."""
-        return self._session_id
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether a session-backed transaction is currently active."""
-        return self._in_transaction
-
-    @property
-    def last_query_metadata(self) -> dict[str, Any]:
-        """Return execution statistics from the most recent query job."""
-        return dict(self._last_query_metadata)
 
     async def connect(self) -> Self:
         """Initialize the underlying Rust `AsyncBigQueryClient` channel pool."""
@@ -313,7 +244,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute a DML, DDL, or query statement and return affected or produced row count."""
-        _ = kwargs
         cur = await self._execute_cursor(
             sql,
             parameters,
@@ -341,7 +271,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
-        _ = kwargs
         cur = await self._execute_cursor(
             sql,
             parameters,
@@ -485,7 +414,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         **kwargs: Any,
     ) -> ArrowCursor:
         """Asynchronously read a table or query into a zero-copy `VTBARROW` `ArrowCursor`."""
-        _ = kwargs
         client = self._ensure_client()
         streams = max_streams if max_streams is not None else self.config.max_read_streams
         table_parts = BigQueryCore.try_parse_table_reference(
@@ -531,7 +459,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         **kwargs: Any,
     ) -> int:
         """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or IPC buffer."""
-        _ = kwargs
         BigQueryCore.validate_and_quote_table(table_name)
         col_list: list[str] | None = None
         if columns is not None:
@@ -733,52 +660,6 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
             self._client = created
             return created
         return self._client
-
-    def _prepare_sql_and_params(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None,
-    ) -> tuple[str, str | None]:
-        rewritten = sql
-        if self._statement_cache is not None:
-            raw_bytes = sql.encode("utf-8")
-            plan = self._statement_cache.lookup(BIGQUERY_DIALECT_TAG, raw_bytes)
-            if plan is not None and plan.compiled_sql:
-                rewritten = plan.compiled_sql.decode("utf-8", errors="replace")
-            else:
-                param_count = len(parameters) if parameters is not None else 0
-                self._statement_cache.insert(
-                    BIGQUERY_DIALECT_TAG,
-                    raw_bytes,
-                    param_count,
-                    raw_bytes,
-                    b"",
-                )
-        params_json = BigQueryCore.encode_parameters_json(parameters)
-        return rewritten, params_json
-
-    def _encode_for_cursor(
-        self,
-        sql: str,
-        parameters: Any,
-    ) -> tuple[str, str | None]:
-        return self._prepare_sql_and_params(sql, parameters)
-
-    def _after_query(self, metadata: Mapping[str, Any]) -> None:
-        session_id = metadata.get("session_id")
-        if session_id:
-            self._session_id = str(session_id)
-        self._last_query_metadata = {
-            "job_id": metadata.get("job_id"),
-            "session_id": self._session_id,
-            "total_rows": metadata.get("total_rows", 0),
-            "total_bytes_processed": metadata.get("total_bytes_processed", 0),
-            "total_bytes_billed": metadata.get("total_bytes_billed", 0),
-            "slot_ms": metadata.get("slot_ms", 0),
-            "cache_hit": metadata.get("cache_hit", False),
-            "num_dml_affected_rows": metadata.get("num_dml_affected_rows"),
-        }
-        BigQueryCore.record_finops_metrics(self.project_id, self.config.location, metadata)
 
     async def _execute_cursor(
         self,
