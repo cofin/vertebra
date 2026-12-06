@@ -1,6 +1,7 @@
 //! Response construction and the top-level request dispatch function.
 //!
-//! `handle` is the `service_fn` target for both plain and TLS connections.
+//! `handle_with_peer_shard` and `handle_tls_with_peer_shard` are the `service_fn` targets for
+//! plain and TLS connections.
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -67,23 +68,6 @@ enum RequestBodySource {
     Buffered(Bytes),
 }
 
-/// Top-level request handler; delegates with an unspecified peer address.
-pub async fn handle(
-    req: Request<Incoming>,
-    state: Arc<ServerState>,
-) -> Result<HttpResponse, Infallible> {
-    handle_with_peer(req, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), state).await
-}
-
-/// Top-level request handler with connected peer address; called for every accepted HTTP connection.
-pub async fn handle_with_peer(
-    req: Request<Incoming>,
-    peer: SocketAddr,
-    state: Arc<ServerState>,
-) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, None, false, state).await
-}
-
 /// Top-level request handler pinned to a per-connection collector shard.
 pub async fn handle_with_peer_shard(
     req: Request<Incoming>,
@@ -91,25 +75,26 @@ pub async fn handle_with_peer_shard(
     collector_shard: usize,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, Some(collector_shard), false, state).await
+    handle_with_peer_inner(req, peer, collector_shard, false, state).await
 }
 
 /// Top-level request handler for a TLS connection pinned to a per-connection collector shard.
 ///
 /// Requests carry [`vertebra_core::protocol::flags::TLS`], so Python sees `https`/`wss`.
-pub async fn handle_tls_with_peer_shard(
+#[cfg(feature = "tls")]
+pub(crate) async fn handle_tls_with_peer_shard(
     req: Request<Incoming>,
     peer: SocketAddr,
     collector_shard: usize,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, Some(collector_shard), true, state).await
+    handle_with_peer_inner(req, peer, collector_shard, true, state).await
 }
 
 async fn handle_with_peer_inner(
     mut req: Request<Incoming>,
     peer: SocketAddr,
-    collector_shard: Option<usize>,
+    collector_shard: usize,
     secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
@@ -132,7 +117,7 @@ async fn handle_with_peer_inner(
         RequestBodySource::Incoming(body),
         on_upgrade,
         peer,
-        collector_shard,
+        Some(collector_shard),
         secure,
         state,
     )
@@ -146,21 +131,12 @@ pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_buffered_with_peer(req, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), state).await
-}
-
-/// Shared ingress request handler for pre-buffered requests with a known peer socket address.
-pub async fn handle_buffered_with_peer(
-    req: Request<Bytes>,
-    peer: SocketAddr,
-    state: Arc<ServerState>,
-) -> Result<HttpResponse, Infallible> {
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Buffered(body),
         None,
-        peer,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         None,
         true,
         state,

@@ -21,10 +21,10 @@ use vertebra_core::sse_control::{AttachRequest, ReplayMode, TopicOp, TopicOpKind
 use crate::body::FrameReceiver;
 
 /// Keepalive comment frame emitted on idle intervals.
-pub const SSE_KEEPALIVE_PING: &[u8] = b": ping\r\n\r\n";
+const SSE_KEEPALIVE_PING: &[u8] = b": ping\r\n\r\n";
 
 /// Default per-topic broadcast channel capacity.
-pub const DEFAULT_TOPIC_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_TOPIC_CHANNEL_CAPACITY: usize = 256;
 
 pub type SseStreamingResponse = Response<FrameReceiver>;
 
@@ -63,13 +63,15 @@ impl SseEvent {
     }
 
     /// Set the `retry:` reconnection interval in milliseconds.
-    pub fn with_retry_ms(mut self, retry_ms: u64) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_retry_ms(mut self, retry_ms: u64) -> Self {
         self.retry_ms = Some(retry_ms);
         self
     }
 
     /// Set an optional `: comment` preamble.
-    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_comment(mut self, comment: impl Into<String>) -> Self {
         self.comment = Some(comment.into());
         self
     }
@@ -125,11 +127,6 @@ impl SseEvent {
     }
 }
 
-/// Encode an `SseEvent` into a wire-ready `Bytes` buffer.
-pub fn encode_sse_event(event: &SseEvent) -> Bytes {
-    event.encode()
-}
-
 /// Strip `\r`, `\n`, and `\0` from single-line SSE header fields (`id`, `event`)
 /// to prevent CRLF frame injection.
 fn sanitize_header_field(raw: &str) -> String {
@@ -142,7 +139,7 @@ fn sanitize_header_field(raw: &str) -> String {
 }
 
 /// Split text across `\r\n`, `\r`, or `\n` per the WHATWG EventSource line grammar.
-pub fn split_whatwg_lines(input: &str) -> Vec<&str> {
+fn split_whatwg_lines(input: &str) -> Vec<&str> {
     if input.is_empty() {
         return vec![""];
     }
@@ -177,14 +174,14 @@ pub fn split_whatwg_lines(input: &str) -> Vec<&str> {
 
 /// Bounded ring buffer storing encoded SSE frames per topic for `Last-Event-ID` catch-up replay.
 #[derive(Debug)]
-pub struct SseTopicBuffer {
+struct SseTopicBuffer {
     capacity: usize,
     entries: VecDeque<(String, Bytes)>,
 }
 
 impl SseTopicBuffer {
     /// Create a new bounded ring buffer holding at most `capacity` events.
-    pub fn new(capacity: usize) -> Self {
+    fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
@@ -193,17 +190,14 @@ impl SseTopicBuffer {
     }
 
     /// Return the number of buffered events currently retained.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Return `true` if no events are buffered.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Push an event into the ring buffer, evicting the oldest entry if at capacity.
-    pub fn push(&mut self, event: SseEvent) -> Bytes {
+    #[cfg(test)]
+    fn push(&mut self, event: SseEvent) -> Bytes {
         let encoded = event.encode();
         if let Some(id) = event.id {
             let clean_id = sanitize_header_field(&id);
@@ -216,7 +210,7 @@ impl SseTopicBuffer {
     }
 
     /// Push a pre-encoded event with an explicit ID into the ring buffer.
-    pub fn push_encoded(&mut self, id: String, encoded: Bytes) {
+    fn push_encoded(&mut self, id: String, encoded: Bytes) {
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
@@ -225,7 +219,7 @@ impl SseTopicBuffer {
     }
 
     /// Return all frames strictly newer than `last_event_id` in publication order.
-    pub fn replay_since(&self, last_event_id: &str) -> Vec<Bytes> {
+    fn replay_since(&self, last_event_id: &str) -> Vec<Bytes> {
         let target = sanitize_header_field(last_event_id);
         if let Some(pos) = self.entries.iter().rposition(|(id, _)| id == &target) {
             self.entries
@@ -344,11 +338,6 @@ impl SseHub {
             .is_some()
     }
 
-    /// Number of topics in the public map.
-    pub fn public_topic_count(&self) -> usize {
-        self.topics.len()
-    }
-
     /// Publish an `SseEvent` to `topic`, assigning a monotonic ID if none is set,
     /// recording it in the topic's replay ring, and broadcasting to active subscribers.
     pub fn publish(&self, topic: &str, mut event: SseEvent) -> Bytes {
@@ -371,14 +360,6 @@ impl SseHub {
         }
         let _ = channel.tx.send(encoded.clone());
         encoded
-    }
-
-    /// Publish raw pre-encoded SSE bytes to `topic`.
-    pub fn publish_raw(&self, topic: &str, frame: Bytes) {
-        let Some(channel) = self.get_or_create_topic(topic) else {
-            return;
-        };
-        let _ = channel.tx.send(frame);
     }
 
     /// Try subscribing to `topic`, returning `None` when the public topic map is full of active topics.
@@ -1459,6 +1440,59 @@ mod tests {
 
     fn configure(hub: &SseHub, topic: &str) {
         hub.apply(TopicOp::new(TopicOpKind::Configure, topic), Bytes::new());
+    }
+
+    #[test]
+    fn sse_event_encodes_multiline_data_and_all_fields() {
+        let event = SseEvent::new("line-1\r\nline-2\rline-3\nline-4")
+            .with_id("42")
+            .with_event("chat.message")
+            .with_retry_ms(3000)
+            .with_comment("trace-1\ntrace-2");
+
+        let encoded = event.encode();
+        let text = std::str::from_utf8(&encoded).expect("valid utf-8");
+
+        assert_eq!(
+            text,
+            ": trace-1\r\n: trace-2\r\nid: 42\r\nevent: chat.message\r\nretry: 3000\r\ndata: line-1\r\ndata: line-2\r\ndata: line-3\r\ndata: line-4\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn sse_topic_buffer_replays_events_after_last_event_id_with_ring_eviction() {
+        let mut buffer = SseTopicBuffer::new(3);
+
+        for seq in 1..=5_u64 {
+            let ev = SseEvent::new(format!("msg-{seq}")).with_id(seq.to_string());
+            buffer.push(ev);
+        }
+
+        assert_eq!(buffer.len(), 3);
+
+        let replayed = buffer.replay_since("3");
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(
+            std::str::from_utf8(&replayed[0]).unwrap(),
+            "id: 4\r\ndata: msg-4\r\n\r\n"
+        );
+        assert_eq!(
+            std::str::from_utf8(&replayed[1]).unwrap(),
+            "id: 5\r\ndata: msg-5\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_idle_public_topic() {
+        let hub = SseHub::with_config(SseHubConfig {
+            heartbeat_interval: Duration::from_secs(60),
+            ..SseHubConfig::default()
+        });
+        drop(hub.subscribe_response("public", None));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(hub.topics.len(), 1);
+        hub.sweep(Instant::now() + Duration::from_secs(7200));
+        assert_eq!(hub.topics.len(), 0);
     }
 
     #[tokio::test]

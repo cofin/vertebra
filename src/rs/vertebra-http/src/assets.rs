@@ -266,7 +266,7 @@ pub type Manifest = HashMap<String, ManifestEntry>;
 /// Manages static-file serving and Vite manifest lookup.
 pub struct AssetManager {
     static_dir: PathBuf,
-    dev_proxy_url: Option<String>,
+    #[cfg(test)]
     manifest: Option<Manifest>,
     policy: CachePolicy,
     index_links: Vec<HeaderValue>,
@@ -838,7 +838,8 @@ fn open_and_read(path: &Path, range: Option<&str>, inline_limit: u64) -> Option<
 
 impl AssetManager {
     /// Create a new `AssetManager` with default static asset serving configuration.
-    pub fn new(static_dir: Option<&str>, dev_proxy_url: Option<String>) -> Self {
+    #[cfg(test)]
+    fn new(static_dir: Option<&str>, dev_proxy_url: Option<String>) -> Self {
         Self::with_config(static_dir, dev_proxy_url, StaticAssetServeConfig::default())
     }
 
@@ -891,7 +892,7 @@ impl AssetManager {
         };
         Self {
             static_dir: static_path,
-            dev_proxy_url,
+            #[cfg(test)]
             manifest,
             policy,
             index_links,
@@ -911,27 +912,14 @@ impl AssetManager {
     }
 
     /// Resolve a source entry to its hashed output file path.
-    pub fn resolve_entry(&self, entry: &str) -> Option<String> {
+    #[cfg(test)]
+    fn resolve_entry(&self, entry: &str) -> Option<String> {
         self.manifest.as_ref()?.get(entry).map(|e| e.file.clone())
     }
 
-    /// Whether the manager is configured for dev-proxy mode.
-    pub fn is_dev_proxy(&self) -> bool {
-        self.dev_proxy_url.is_some()
-    }
-
-    /// The dev-proxy base URL, if configured.
-    pub fn dev_proxy_url(&self) -> Option<&str> {
-        self.dev_proxy_url.as_deref()
-    }
-
-    /// Whether the static directory exists on disk.
-    pub fn has_static_dir(&self) -> bool {
-        self.static_dir.exists()
-    }
-
     /// Whether requests are answered from a startup index instead of the live filesystem.
-    pub fn is_indexed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_indexed(&self) -> bool {
         self.index.is_some()
     }
 
@@ -1694,18 +1682,9 @@ mod tests {
     }
 
     #[test]
-    fn test_dev_proxy_mode() {
-        let mgr = AssetManager::new(None, Some("http://localhost:5173".into()));
-        assert!(mgr.is_dev_proxy());
-        assert_eq!(mgr.dev_proxy_url(), Some("http://localhost:5173"));
-        assert!(mgr.manifest.is_none());
-    }
-
-    #[test]
     fn test_no_manifest_when_dir_missing() {
         let mgr = AssetManager::new(Some("/tmp/nonexistent_vertebra_test"), None);
         assert!(mgr.manifest.is_none());
-        assert!(!mgr.has_static_dir());
     }
 
     #[test]
