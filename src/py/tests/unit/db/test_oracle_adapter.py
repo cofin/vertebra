@@ -926,7 +926,7 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
 
     pool.release(c1)
     assert c1.in_transaction is False
-    assert ("rollback", None) in c1.calls
+    assert ("rollback", None) in cast("_StubSyncOracleClient", c1).calls
     assert pool.borrowed_size == 0
     assert pool.idle_size == 1
 
@@ -1086,7 +1086,7 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
             assert apool.borrowed_size == 1
             assert apool.idle_size == 1
 
-            pinned_client.queued_results.append(ok_res)
+            cast("_StubAsyncOracleClient", pinned_client).queued_results.append(ok_res)
             assert await driver.select_value("SELECT COUNT(*) FROM tx_guard") == 1
 
         assert driver.in_transaction is False
@@ -4315,3 +4315,43 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
     await async_drv.close()
     assert async_drv.closed is True
     assert async_stub.closed is True
+
+
+def test_oracle_config_session_callback_narrowed_catch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wrap ValueError from validate_identifier as ImproperConfigurationError while propagating unexpected errors."""
+    with pytest.raises(ImproperConfigurationError, match="Invalid Oracle session_callback"):
+        OracleConfig(session_callback="bad;proc")
+
+    def _boom(*args: Any, **kwargs: Any) -> str:
+        _ = (args, kwargs)
+        msg = "unexpected identifier validator failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("vertebra.db.adapters.oracle.config.validate_identifier", _boom)
+    with pytest.raises(RuntimeError, match="unexpected identifier validator failure"):
+        OracleConfig(session_callback="pkg.init_session")
+
+
+def test_oracle_core_decode_oson_narrowed_catch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Convert JSON ValueError and TypeError inside OSON frames to DataError while propagating unexpected errors."""
+    bad_json_frame = OracleCore.encode_oson_payload(b"{not-valid-json")
+    with pytest.raises(DataError, match="Invalid JSON payload inside OSON frame"):
+        OracleCore.decode_oson(bad_json_frame)
+
+    def _type_error(data: Any) -> Any:
+        _ = data
+        msg = "bad json buffer type"
+        raise TypeError(msg)
+
+    monkeypatch.setattr(oracle_core_mod, "decode_json", _type_error)
+    with pytest.raises(DataError, match="Invalid JSON payload inside OSON frame"):
+        OracleCore.decode_oson(OracleCore.encode_oson_payload(b"{}"))
+
+    def _boom(data: Any) -> Any:
+        _ = data
+        msg = "unexpected decoder failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(oracle_core_mod, "decode_json", _boom)
+    with pytest.raises(RuntimeError, match="unexpected decoder failure"):
+        OracleCore.decode_oson(OracleCore.encode_oson_payload(b"{}"))

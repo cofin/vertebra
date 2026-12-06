@@ -649,7 +649,7 @@ class OracleCore:
         json_bytes = OracleCore.decode_oson_payload(payload)
         try:
             decoded = decode_json(json_bytes)
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             raise OracleCore._data_error(f"Invalid JSON payload inside OSON frame: {exc}") from exc
         if target_type is Any:
             return decoded

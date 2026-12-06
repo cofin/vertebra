@@ -400,7 +400,7 @@ def _resolve_os_username() -> str:
     """Resolve current OS username via ``getpass.getuser()`` as libpq final fallback."""
     try:
         username = getpass.getuser()
-    except Exception as exc:
+    except (OSError, KeyError, ImportError) as exc:
         raise ImproperConfigurationError(
             "Unable to determine PostgreSQL user from config, DSN, PGUSER, or OS user"
         ) from exc

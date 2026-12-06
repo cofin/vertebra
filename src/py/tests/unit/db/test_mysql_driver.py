@@ -3409,3 +3409,71 @@ async def test_mysql_driver_close_releases_lease_then_closes_directly() -> None:
     await async_drv.close()
     assert async_fake.events == ["release_lease", "close"]
     assert async_drv.closed is True
+
+
+@pytest.mark.anyio
+async def test_mysql_driver_cleanup_surfaces_normal_close_errors_and_preserves_primary_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surface close errors on normal teardown while suppressing secondary close failures inside error cleanup."""
+
+    class _FailingSyncCloseClient(_SyncDirectCallFakeMySQLClient):
+        def close(self) -> None:
+            self.events.append("close")
+            msg = "sync close failed"
+            raise RuntimeError(msg)
+
+    class _FailingAsyncCloseClient(_AsyncDirectCallFakeMySQLClient):
+        async def close(self) -> None:
+            self.events.append("close")
+            msg = "async close failed"
+            raise RuntimeError(msg)
+
+    sync_close_fake = _FailingSyncCloseClient()
+    sync_close_drv = SyncMySQLDriver(client=cast("SyncMySQLClient", sync_close_fake))
+    with pytest.raises(RuntimeError, match="sync close failed"):
+        sync_close_drv.close()
+
+    async_close_fake = _FailingAsyncCloseClient()
+    async_close_drv = AsyncMySQLDriver(client=cast("AsyncMySQLClient", async_close_fake))
+    with pytest.raises(RuntimeError, match="async close failed"):
+        await async_close_drv.close()
+
+    sync_lease_fake = _FailingSyncCloseClient()
+    async_lease_fake = _FailingAsyncCloseClient()
+
+    class _FakeNativeMod:
+        @staticmethod
+        def SyncMySQLClient(**kwargs: Any) -> _FailingSyncCloseClient:
+            _ = kwargs
+            return sync_lease_fake
+
+        @staticmethod
+        def AsyncMySQLClient(**kwargs: Any) -> _FailingAsyncCloseClient:
+            _ = kwargs
+            return async_lease_fake
+
+    monkeypatch.setattr(MySQLCore, "require_native_module", staticmethod(lambda: _FakeNativeMod))
+
+    def _fail_sync_lease(self: Any, client: Any, timeout_ms: int | None = None) -> bool:
+        _ = (self, client, timeout_ms)
+        msg = "sync lease exhausted"
+        raise PoolExhaustedError(msg)
+
+    async def _fail_async_lease(self: Any, client: Any, timeout_ms: int | None = None) -> bool:
+        _ = (self, client, timeout_ms)
+        msg = "async lease exhausted"
+        raise PoolExhaustedError(msg)
+
+    monkeypatch.setattr(SyncMySQLDriver, "_attach_checkout_lease", _fail_sync_lease)
+    monkeypatch.setattr(AsyncMySQLDriver, "_attach_checkout_lease_async", _fail_async_lease)
+
+    sync_lease_drv = SyncMySQLDriver(broker=_RecordingBroker())
+    with pytest.raises(PoolExhaustedError, match="sync lease exhausted"):
+        sync_lease_drv.connect()
+    assert sync_lease_fake.events == ["close"]
+
+    async_lease_drv = AsyncMySQLDriver(broker=_AsyncRecordingBroker())
+    with pytest.raises(PoolExhaustedError, match="async lease exhausted"):
+        await async_lease_drv.connect()
+    assert async_lease_fake.events == ["close"]

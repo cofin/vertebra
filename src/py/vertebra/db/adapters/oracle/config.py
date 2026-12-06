@@ -425,7 +425,7 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
             if isinstance(self.session_callback, str):
                 try:
                     validate_identifier(self.session_callback, "session_callback", allow_dots=True)
-                except Exception as exc:
+                except ValueError as exc:
                     raise ImproperConfigurationError(
                         f"Invalid Oracle session_callback procedure name {self.session_callback!r}: {exc}"
                     ) from exc
