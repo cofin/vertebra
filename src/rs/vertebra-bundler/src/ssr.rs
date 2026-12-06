@@ -119,7 +119,6 @@ impl BoundedRenderCache {
 
 /// Independent QuickJS runtime + context pair owned by a single pool slot.
 struct SlotEngine {
-    #[allow(dead_code)]
     runtime: Runtime,
     ctx: Context,
     generation: u64,

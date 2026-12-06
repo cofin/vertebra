@@ -2,6 +2,7 @@
 //! bounded topic replay buffer, and `DashMap`-backed `SseHub` with non-blocking
 //! Tokio heartbeat tasks.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
@@ -79,11 +80,11 @@ impl SseEvent {
     /// Encode this event into `dst` according to RFC 8895 / WHATWG EventSource.
     pub fn encode_into(&self, dst: &mut BytesMut) {
         if let Some(ref comment) = self.comment {
-            for line in split_whatwg_lines(comment) {
+            for_each_whatwg_line(comment, |line| {
                 dst.extend_from_slice(b": ");
                 dst.extend_from_slice(line.as_bytes());
                 dst.extend_from_slice(b"\r\n");
-            }
+            });
         }
 
         if let Some(ref id) = self.id {
@@ -105,16 +106,17 @@ impl SseEvent {
         }
 
         if let Some(retry_ms) = self.retry_ms {
+            let retry_buf = itoa_buf(retry_ms);
             dst.extend_from_slice(b"retry: ");
-            dst.extend_from_slice(retry_ms.to_string().as_bytes());
+            dst.extend_from_slice(retry_buf.as_str().as_bytes());
             dst.extend_from_slice(b"\r\n");
         }
 
-        for line in split_whatwg_lines(&self.data) {
+        for_each_whatwg_line(&self.data, |line| {
             dst.extend_from_slice(b"data: ");
             dst.extend_from_slice(line.as_bytes());
             dst.extend_from_slice(b"\r\n");
-        }
+        });
 
         dst.extend_from_slice(b"\r\n");
     }
@@ -129,28 +131,26 @@ impl SseEvent {
 
 /// Strip `\r`, `\n`, and `\0` from single-line SSE header fields (`id`, `event`)
 /// to prevent CRLF frame injection.
-fn sanitize_header_field(raw: &str) -> String {
+fn sanitize_header_field(raw: &str) -> Cow<'_, str> {
     if !raw.contains(['\r', '\n', '\0']) {
-        return raw.to_owned();
+        return Cow::Borrowed(raw);
     }
-    raw.chars()
-        .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
-        .collect()
+    Cow::Owned(
+        raw.chars()
+            .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
+            .collect(),
+    )
 }
 
-/// Split text across `\r\n`, `\r`, or `\n` per the WHATWG EventSource line grammar.
-fn split_whatwg_lines(input: &str) -> Vec<&str> {
-    if input.is_empty() {
-        return vec![""];
-    }
+/// Iterate lines split across `\r\n`, `\r`, or `\n` per the WHATWG EventSource line grammar.
+fn for_each_whatwg_line(input: &str, mut f: impl FnMut(&str)) {
     let bytes = input.as_bytes();
-    let mut lines = Vec::new();
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\r' => {
-                lines.push(&input[start..i]);
+                f(&input[start..i]);
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     i += 2;
                 } else {
@@ -159,7 +159,7 @@ fn split_whatwg_lines(input: &str) -> Vec<&str> {
                 start = i;
             }
             b'\n' => {
-                lines.push(&input[start..i]);
+                f(&input[start..i]);
                 i += 1;
                 start = i;
             }
@@ -168,8 +168,7 @@ fn split_whatwg_lines(input: &str) -> Vec<&str> {
             }
         }
     }
-    lines.push(&input[start..]);
-    lines
+    f(&input[start..]);
 }
 
 /// Bounded ring buffer storing encoded SSE frames per topic for `Last-Event-ID` catch-up replay.
@@ -200,7 +199,10 @@ impl SseTopicBuffer {
     fn push(&mut self, event: SseEvent) -> Bytes {
         let encoded = event.encode();
         if let Some(id) = event.id {
-            let clean_id = sanitize_header_field(&id);
+            let clean_id = match sanitize_header_field(&id) {
+                Cow::Borrowed(_) => id,
+                Cow::Owned(sanitized) => sanitized,
+            };
             if self.entries.len() >= self.capacity {
                 self.entries.pop_front();
             }
@@ -214,14 +216,21 @@ impl SseTopicBuffer {
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        self.entries
-            .push_back((sanitize_header_field(&id), encoded));
+        let clean_id = match sanitize_header_field(&id) {
+            Cow::Borrowed(_) => id,
+            Cow::Owned(sanitized) => sanitized,
+        };
+        self.entries.push_back((clean_id, encoded));
     }
 
     /// Return all frames strictly newer than `last_event_id` in publication order.
     fn replay_since(&self, last_event_id: &str) -> Vec<Bytes> {
         let target = sanitize_header_field(last_event_id);
-        if let Some(pos) = self.entries.iter().rposition(|(id, _)| id == &target) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|(id, _)| id.as_str() == target.as_ref())
+        {
             self.entries
                 .iter()
                 .skip(pos + 1)
@@ -345,7 +354,7 @@ impl SseHub {
             return event.encode();
         };
         let assigned_id = match event.id {
-            Some(ref id) => sanitize_header_field(id),
+            Some(ref id) => sanitize_header_field(id).into_owned(),
             None => {
                 let seq = channel.next_seq.fetch_add(1, Ordering::Relaxed);
                 let id_str = seq.to_string();

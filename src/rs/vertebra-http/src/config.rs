@@ -503,22 +503,10 @@ impl ServerConfig {
             config.bind = addr;
         }
 
-        config.dev_mode = matches!(
-            std::env::var("VERTEBRA_DEV").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
-        );
-        config.reuse_port = matches!(
-            std::env::var("VERTEBRA_REUSE_PORT").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
-        );
-        config.enable_h2c_prior_knowledge = matches!(
-            std::env::var("VERTEBRA_H2C").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
-        );
-        config.enable_public_realtime = matches!(
-            std::env::var("VERTEBRA_PUBLIC_REALTIME").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
-        );
+        config.dev_mode = env_flag("VERTEBRA_DEV");
+        config.reuse_port = env_flag("VERTEBRA_REUSE_PORT");
+        config.enable_h2c_prior_knowledge = env_flag("VERTEBRA_H2C");
+        config.enable_public_realtime = env_flag("VERTEBRA_PUBLIC_REALTIME");
         if let Ok(raw_offload) = std::env::var("VERTEBRA_OFFLOAD_CONFIG")
             && !raw_offload.trim().is_empty()
             && let Err(e) = config.apply_offload_json(&raw_offload)
@@ -676,10 +664,7 @@ impl ServerConfig {
         {
             config.max_grpc_message_size = n;
         }
-        config.profile.enabled = matches!(
-            std::env::var("VERTEBRA_PPROF_ENABLED").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
-        );
+        config.profile.enabled = env_flag("VERTEBRA_PPROF_ENABLED");
         if let Ok(token) = std::env::var("VERTEBRA_PPROF_TOKEN")
             && !token.trim().is_empty()
         {
@@ -850,6 +835,13 @@ impl ServerConfig {
             }
         }
     }
+}
+
+fn env_flag(key: &str) -> bool {
+    matches!(
+        std::env::var(key).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
+    )
 }
 
 /// Compute `RequestBatcher` shard count aligned to active Python consumers (`1..=8`).
