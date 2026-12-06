@@ -69,6 +69,618 @@ apilevel: Final[str] = "2.0"
 threadsafety: Final[int] = 2
 paramstyle: Final[str] = "qmark"
 
+Error = _native.DatabaseError
+DatabaseError = _native.DatabaseError
+InterfaceError = _native.InterfaceError
+DataError = _native.DataError
+OperationalError = _native.OperationalError
+IntegrityError = _native.IntegrityError
+InternalError = _native.InternalError
+ProgrammingError = _native.ProgrammingError
+NotSupportedError = _native.NotSupportedError
+
+Binary = bytes
+
+
+class SyncSQLDriverProtocol(Protocol):
+    """Protocol describing synchronous Vertebra SQL drivers consumed by SyncDBAPIConnection."""
+
+    dialect: str
+    closed: bool
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Create a PEP 249 cursor for this driver."""
+        ...
+
+    def execute(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> int:
+        """Execute a statement and return affected row count."""
+        ...
+
+    def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> int:
+        """Execute a statement across parameter sets and return affected row count."""
+        ...
+
+    def begin(self) -> None:
+        """Begin a native transaction."""
+        ...
+
+    def commit(self) -> None:
+        """Commit the active transaction."""
+        ...
+
+    def rollback(self) -> None:
+        """Roll back the active transaction."""
+        ...
+
+    def close(self) -> None:
+        """Close the underlying driver."""
+        ...
+
+
+class Warning(Exception):
+    """PEP 249 DBAPI warning exception."""
+
+
+def Date(year: int, month: int, day: int) -> datetime.date:
+    """Construct a PEP 249 date value."""
+    return datetime.date(year, month, day)
+
+
+def Time(hour: int, minute: int, second: int) -> datetime.time:
+    """Construct a PEP 249 time value."""
+    return datetime.time(hour, minute, second)
+
+
+def Timestamp(
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+) -> datetime.datetime:
+    """Construct a PEP 249 timestamp value."""
+    return datetime.datetime(year, month, day, hour, minute, second)
+
+
+def DateFromTicks(ticks: float) -> datetime.date:
+    """Construct a PEP 249 date value from epoch seconds."""
+    local = time.localtime(ticks)
+    return datetime.date(local.tm_year, local.tm_mon, local.tm_mday)
+
+
+def TimeFromTicks(ticks: float) -> datetime.time:
+    """Construct a PEP 249 time value from epoch seconds."""
+    local = time.localtime(ticks)
+    return datetime.time(local.tm_hour, local.tm_min, local.tm_sec)
+
+
+def TimestampFromTicks(ticks: float) -> datetime.datetime:
+    """Construct a PEP 249 timestamp value from epoch seconds."""
+    local = time.localtime(ticks)
+    return datetime.datetime(
+        local.tm_year,
+        local.tm_mon,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec,
+    )
+
+
+class _DBAPITypeObject:
+    """PEP 249 type singleton comparing equal to matching driver type codes."""
+
+    __slots__ = ("_name", "_values")
+
+    def __init__(self, name: str, *values: Any) -> None:
+        self._name = name
+        self._values = frozenset(values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _DBAPITypeObject):
+            return self._name == other._name
+        return other in self._values
+
+    def __hash__(self) -> int:
+        return hash(self._name)
+
+    def __repr__(self) -> str:
+        return f"<DBAPIType {self._name}>"
+
+
+STRING: Final[_DBAPITypeObject] = _DBAPITypeObject(
+    "STRING",
+    str,
+    "str",
+    "TEXT",
+    "VARCHAR",
+    "CHAR",
+    "STRING",
+    25,
+    1043,
+)
+BINARY: Final[_DBAPITypeObject] = _DBAPITypeObject(
+    "BINARY",
+    bytes,
+    bytearray,
+    memoryview,
+    "BLOB",
+    "BYTEA",
+    "BINARY",
+    "VARBINARY",
+    17,
+)
+NUMBER: Final[_DBAPITypeObject] = _DBAPITypeObject(
+    "NUMBER",
+    int,
+    float,
+    "INTEGER",
+    "INT",
+    "BIGINT",
+    "FLOAT",
+    "DOUBLE",
+    "NUMERIC",
+    "DECIMAL",
+    "NUMBER",
+    20,
+    21,
+    23,
+    700,
+    701,
+    1700,
+)
+DATETIME: Final[_DBAPITypeObject] = _DBAPITypeObject(
+    "DATETIME",
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    "DATE",
+    "TIME",
+    "DATETIME",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    1082,
+    1083,
+    1114,
+    1184,
+)
+ROWID: Final[_DBAPITypeObject] = _DBAPITypeObject("ROWID", "ROWID", "OID", 26)
+BLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("BLOB", bytes, bytearray, memoryview, "BLOB")
+BFILE: Final[_DBAPITypeObject] = _DBAPITypeObject("BFILE", bytes, bytearray, memoryview, "BFILE")
+CLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("CLOB", str, "CLOB")
+NCLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("NCLOB", str, "NCLOB")
+FIXED_CHAR: Final[_DBAPITypeObject] = _DBAPITypeObject("FIXED_CHAR", str, "CHAR", "NCHAR", "FIXED_CHAR")
+
+
+class _BaseDBAPIConnection[TDriver]:
+    """Shared PEP 249 connection state, property accessors, and lazy cursor binding."""
+
+    __slots__ = (
+        "_autocommit",
+        "_broker",
+        "_config",
+        "_driver",
+        "_driver_cursor",
+        "_in_transaction",
+        "_owns_driver",
+        "_share_pool",
+        "_url",
+        "closed",
+    )
+
+    _driver: TDriver | None
+    cursor: Callable[..., Any]
+
+    @property
+    def url(self) -> str:
+        """Return the connection URL."""
+        return self._url
+
+    @property
+    def config(self) -> AnyDatabaseConfig | BaseDatabaseConfig | None:
+        """Return the parsed database configuration."""
+        return self._config
+
+    @property
+    def broker(self) -> Any:
+        """Return the attached shared-memory database broker, if any."""
+        return self._broker
+
+    @property
+    def autocommit(self) -> bool:
+        """Return connection autocommit state."""
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        """Set autocommit, rejecting transactional DBAPI mode for autocommit-only backends."""
+        if not value and getattr(self._config, "requires_statement_autocommit", False):
+            config_name = type(self._config).__name__ if self._config is not None else "Backend"
+            msg = f"{config_name} DBAPI connections require autocommit; use the native driver transaction API"
+            raise NotSupportedError(msg)
+        self._set_autocommit_value(value)
+
+    def _init_connection(
+        self,
+        url: str | BaseDatabaseConfig | None,
+        *,
+        driver: Any,
+        broker: Any,
+        share_pool: bool,
+        lease_managed: bool,
+        autocommit: bool | None,
+        connect_kwargs: dict[str, Any],
+        driver_builder: Callable[..., tuple[Any, bool]],
+    ) -> None:
+        self._share_pool = bool(share_pool)
+        self._broker = (
+            broker
+            if broker is not None
+            else (DatabaseRegistry.default_broker() if self._share_pool and not lease_managed else None)
+        )
+        self._in_transaction = False
+        self.closed = False
+        driver_broker = None if lease_managed else self._broker
+        resolved_url, resolved_config = _resolve_dbapi_config(
+            url,
+            driver=driver,
+            driver_broker=driver_broker,
+            connect_kwargs=connect_kwargs,
+        )
+        self._url: str = resolved_url
+        self._config: AnyDatabaseConfig | BaseDatabaseConfig | None = resolved_config
+        self._autocommit: bool = bool(getattr(self._config, "requires_statement_autocommit", False))
+        self._driver = driver
+        self._owns_driver: bool = driver is not None
+
+        if self._driver is None and self._config is not None:
+            self._driver, self._owns_driver = driver_builder(
+                self._config,
+                broker=broker,
+                share_pool=self._share_pool,
+                lease_managed=lease_managed,
+            )
+
+        self._driver_cursor: Callable[..., Any] | None = None
+        if self._driver is not None:
+            factory = getattr(self._driver, "cursor", None)
+            if not callable(factory):
+                msg = f"{type(self._driver).__name__} does not provide cursor()"
+                raise InterfaceError(msg)
+            self._driver_cursor = factory
+        object.__setattr__(self, "cursor", self._bound_cursor())
+        if autocommit is not None:
+            self.autocommit = bool(autocommit)
+
+    def _set_autocommit_value(self, value: bool) -> None:
+        self._autocommit = value
+        if not self.closed:
+            object.__setattr__(self, "cursor", self._bound_cursor())
+
+    def _bound_cursor(self) -> Callable[..., Any]:
+        """Return the callable stored in `cursor` for the current autocommit state."""
+        factory = self._driver_cursor
+        if factory is None:
+            return self._no_driver_cursor
+        if self._autocommit:
+            return factory
+        if self._engine_key() in _POOL_ROUTED_DIALECTS:
+            return self._session_routed_cursor
+        return partial(factory, lazy_begin=True)
+
+    def _session_routed_cursor(self) -> Any:
+        """Return a lazy-begin cursor on a pinned session, raising if no session is active."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        return factory(lazy_begin=True)
+
+    def _engine_key(self) -> str:
+        """Return the lowercase engine name from the config or driver."""
+        if self._config is not None:
+            return _config_dialect(self._config)
+        return str(getattr(self._driver, "dialect", "")).lower()
+
+    def _no_driver_cursor(self) -> Any:
+        """Raise `InterfaceError` for a connection built without a driver."""
+        raise InterfaceError(f"{type(self).__name__} has no underlying driver cursor factory")
+
+    def _closed_cursor(self) -> Any:
+        """Raise `InterfaceError` for a cursor request on a closed connection."""
+        raise InterfaceError("Cannot operate on a closed connection.")
+
+    def _transaction_open(self) -> bool:
+        """Return whether a transaction is open on the underlying driver."""
+        if self._driver is not None:
+            in_tx = getattr(self._driver, "in_transaction", None)
+            if in_tx is not None:
+                return bool(in_tx)
+        return self._in_transaction
+
+    def _require_open(self) -> None:
+        if self.closed:
+            raise InterfaceError("Cannot operate on a closed connection.")
+
+
+class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
+    """Standalone synchronous PEP 249 connection backed by Vertebra native drivers."""
+
+    __slots__ = ("_aggregates", "_collations", "_functions", "cursor")
+
+    def __init__(
+        self,
+        url: str | BaseDatabaseConfig | None = None,
+        *,
+        driver: Any = None,
+        broker: Any = None,
+        share_pool: bool = True,
+        lease_managed: bool = False,
+        autocommit: bool | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize a synchronous PEP 249 connection.
+
+        Args:
+            url: Non-empty database URL or typed database configuration.
+            driver: Optional pre-built synchronous driver. Ownership transfers to
+                this connection, so ``close()`` closes the supplied driver.
+            broker: Optional shared-memory lease broker.
+            share_pool: When ``True`` and no ``driver`` or custom ``broker`` is
+                supplied, reuse the shared registry driver (which ``close()``
+                leaves open). When ``False``, build a private driver owned and
+                closed by this connection.
+            lease_managed: When ``True``, bypass shared registry reuse and build
+                a private driver for pool-managed leases.
+            autocommit: Explicit autocommit mode override.
+            **kwargs: Engine-specific configuration overrides.
+        """
+        self._functions: dict[str, Any] = {}
+        self._aggregates: dict[str, Any] = {}
+        self._collations: dict[str, Any] = {}
+        self._init_connection(
+            url,
+            driver=driver,
+            broker=broker,
+            share_pool=share_pool,
+            lease_managed=lease_managed,
+            autocommit=autocommit,
+            connect_kwargs=kwargs,
+            driver_builder=self._build_driver,
+        )
+
+    @property
+    def driver(self) -> SyncSQLDriverProtocol | None:
+        """Return the active underlying driver instance."""
+        return self._driver
+
+    def execute(
+        self,
+        operation: str,
+        parameters: Sequence[Any] | dict[str, Any] = (),
+    ) -> Any:
+        """Create a cursor and execute a statement."""
+        cur = self.cursor()
+        cur.execute(operation, parameters)
+        return cur
+
+    def create_function(
+        self,
+        name: str,
+        narg: int,
+        func: Any,
+        *,
+        deterministic: bool = False,
+    ) -> None:
+        """Register a custom scalar function on the connection."""
+        self._functions[name] = (narg, func, deterministic)
+        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        if raw is not None and hasattr(raw, "create_function"):
+            raw.create_function(name, narg, func, deterministic=deterministic)
+
+    def create_aggregate(self, name: str, narg: int, aggregate_class: Any) -> None:
+        """Register a custom aggregate function on the connection."""
+        self._aggregates[name] = (narg, aggregate_class)
+        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        if raw is not None and hasattr(raw, "create_aggregate"):
+            raw.create_aggregate(name, narg, aggregate_class)
+
+    def create_collation(self, name: str, callable: Any) -> None:
+        """Register a custom collation on the connection."""
+        self._collations[name] = callable
+        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        if raw is not None and hasattr(raw, "create_collation"):
+            raw.create_collation(name, callable)
+
+    def begin(self) -> None:
+        """Begin a native transaction when implicit commit is disabled."""
+        self._require_open()
+        if self._autocommit or self._in_transaction:
+            return
+        if self._driver is not None and hasattr(self._driver, "begin"):
+            self._driver.begin()
+            self._in_transaction = True
+
+    def commit(self) -> None:
+        """Commit the active transaction."""
+        self._require_open()
+        try:
+            if self._driver is not None and hasattr(self._driver, "commit"):
+                self._driver.commit()
+        finally:
+            self._in_transaction = False
+
+    def rollback(self) -> None:
+        """Roll back the active transaction."""
+        self._require_open()
+        try:
+            if self._driver is not None and hasattr(self._driver, "rollback"):
+                self._driver.rollback()
+        finally:
+            self._in_transaction = False
+
+    def close(self) -> None:
+        """Close the underlying driver connection."""
+        if not self.closed:
+            try:
+                if self._transaction_open():
+                    if self._autocommit:
+                        self.commit()
+                    else:
+                        self.rollback()
+            finally:
+                self._in_transaction = False
+                if self._owns_driver and self._driver is not None and hasattr(self._driver, "close"):
+                    self._driver.close()
+                self.closed = True
+                self.cursor = self._closed_cursor
+
+    def __enter__(self) -> Self:
+        """Enter connection context."""
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit connection context, committing or rolling back transaction."""
+        if exc_type is not None:
+            self.rollback()
+        else:
+            self.commit()
+
+    def _set_autocommit_value(self, value: bool) -> None:
+        if value and self._transaction_open():
+            self.commit()
+        super()._set_autocommit_value(value)
+
+    def _session_routed_cursor(self) -> Any:
+        """Return a transactional cursor, pinning a pooled session via ``begin()`` when unpinned."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        try:
+            return factory(lazy_begin=True)
+        except InterfaceError:
+            begin_fn = getattr(self._driver, "begin", None)
+            if not callable(begin_fn) or inspect.iscoroutinefunction(begin_fn):
+                raise
+            if self._in_transaction:
+                raise
+            self.begin()
+            try:
+                return factory(lazy_begin=True)
+            except BaseException:
+                self.rollback()
+                raise
+
+    @staticmethod
+    def _build_driver(
+        config: AnyDatabaseConfig | BaseDatabaseConfig,
+        *,
+        broker: Any,
+        share_pool: bool,
+        lease_managed: bool,
+    ) -> tuple[Any, bool]:
+        """Construct or acquire a synchronous driver for config inside PEP 249 error translation."""
+        try:
+            has_shared_key = config.pool_key() is not None
+            has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
+            if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
+                driver = DatabaseRegistry.default().get_shared_sync_driver(config)
+                return driver, False
+            target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
+            build_fn = getattr(config, "build_sync_driver", None)
+            if not callable(build_fn):
+                msg = f"{type(config).__name__} does not support synchronous DBAPI connections"
+                raise InterfaceError(msg)
+            driver = build_fn(target_registry)
+            return driver, True
+        except Exception as exc:
+            mapped = _connect_error(exc)
+            if mapped is None:
+                raise
+            raise mapped from exc
+
+
+class _BaseDBAPIModule:
+    """Shared PEP 249 DBAPI 2.0 module descriptor attributes and URL extraction."""
+
+    apilevel: str = "2.0"
+    threadsafety: int = 2
+    paramstyle: str = "qmark"
+
+    Error = Error
+    Warning = Warning
+    InterfaceError = InterfaceError
+    DatabaseError = DatabaseError
+    DataError = DataError
+    OperationalError = OperationalError
+    IntegrityError = IntegrityError
+    InternalError = InternalError
+    ProgrammingError = ProgrammingError
+    NotSupportedError = NotSupportedError
+
+    Date = staticmethod(Date)
+    Time = staticmethod(Time)
+    Timestamp = staticmethod(Timestamp)
+    DateFromTicks = staticmethod(DateFromTicks)
+    TimeFromTicks = staticmethod(TimeFromTicks)
+    TimestampFromTicks = staticmethod(TimestampFromTicks)
+    Binary = Binary
+    STRING = STRING
+    BINARY = BINARY
+    BLOB = BLOB
+    BFILE = BFILE
+    CLOB = CLOB
+    NCLOB = NCLOB
+    FIXED_CHAR = FIXED_CHAR
+    NUMBER = NUMBER
+    DATETIME = DATETIME
+    ROWID = ROWID
+
+    sqlite_version: str
+    sqlite_version_info: tuple[int, ...]
+
+    def __init__(self, *, paramstyle: str = "qmark", dialect: str | None = None) -> None:
+        """Initialize PEP 249 DBAPI module with target parameter style and optional dialect."""
+        self.paramstyle = paramstyle
+        self.dialect = dialect
+        _apply_dialect_metadata(self, dialect)
+
+    @staticmethod
+    def _extract_connect_url(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | BaseDatabaseConfig | None:
+        url_arg: str | BaseDatabaseConfig | None = None
+        if args and isinstance(args[0], (str, BaseDatabaseConfig)):
+            url_arg = args[0]
+        elif "url" in kwargs:
+            url_arg = kwargs.pop("url")
+        if (
+            not isinstance(url_arg, BaseDatabaseConfig)
+            and (not url_arg or not str(url_arg).strip())
+            and "driver" not in kwargs
+        ):
+            raise InterfaceError("A non-empty database connection URL is required.")
+        return url_arg
+
+
+class SyncDBAPIModule(_BaseDBAPIModule):
+    """Standalone synchronous PEP 249 DBAPI 2.0 module descriptor."""
+
+    def connect(self, *args: Any, **kwargs: Any) -> SyncDBAPIConnection:
+        """Open a synchronous PEP 249 connection with a required URL."""
+        return SyncDBAPIConnection(self._extract_connect_url(args, kwargs), **kwargs)
+
+
+def connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> SyncDBAPIConnection:
+    """Open a standalone synchronous PEP 249 DB-API connection."""
+    if not isinstance(url, BaseDatabaseConfig) and (not url or not str(url).strip()) and "driver" not in kwargs:
+        raise InterfaceError("A non-empty database connection URL is required.")
+    return SyncDBAPIConnection(url, **kwargs)
+
+
 _POSTGRES_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
     {
         "dsn",
@@ -297,196 +909,7 @@ _SCHEME_ALIASES: Final[dict[str, str]] = {
     "spanner+spangres": "spangres",
 }
 
-
-class SyncSQLDriverProtocol(Protocol):
-    """Protocol describing synchronous Vertebra SQL drivers consumed by SyncDBAPIConnection."""
-
-    dialect: str
-    closed: bool
-
-    def cursor(self, *, lazy_begin: bool = False) -> Any:
-        """Create a PEP 249 cursor for this driver."""
-        ...
-
-    def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> int:
-        """Execute a statement and return affected row count."""
-        ...
-
-    def execute_many(
-        self,
-        sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
-    ) -> int:
-        """Execute a statement across parameter sets and return affected row count."""
-        ...
-
-    def begin(self) -> None:
-        """Begin a native transaction."""
-        ...
-
-    def commit(self) -> None:
-        """Commit the active transaction."""
-        ...
-
-    def rollback(self) -> None:
-        """Roll back the active transaction."""
-        ...
-
-    def close(self) -> None:
-        """Close the underlying driver."""
-        ...
-
-
-Error = _native.DatabaseError
-DatabaseError = _native.DatabaseError
-InterfaceError = _native.InterfaceError
-DataError = _native.DataError
-OperationalError = _native.OperationalError
-IntegrityError = _native.IntegrityError
-InternalError = _native.InternalError
-ProgrammingError = _native.ProgrammingError
-NotSupportedError = _native.NotSupportedError
-
-
-class Warning(Exception):
-    """PEP 249 DBAPI warning exception."""
-
-
-class _DBAPITypeObject:
-    """PEP 249 type singleton comparing equal to matching driver type codes."""
-
-    __slots__ = ("_name", "_values")
-
-    def __init__(self, name: str, *values: Any) -> None:
-        self._name = name
-        self._values = frozenset(values)
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, _DBAPITypeObject):
-            return self._name == other._name
-        return other in self._values
-
-    def __hash__(self) -> int:
-        return hash(self._name)
-
-    def __repr__(self) -> str:
-        return f"<DBAPIType {self._name}>"
-
-
-Binary = bytes
-STRING: Final[_DBAPITypeObject] = _DBAPITypeObject(
-    "STRING",
-    str,
-    "str",
-    "TEXT",
-    "VARCHAR",
-    "CHAR",
-    "STRING",
-    25,
-    1043,
-)
-BINARY: Final[_DBAPITypeObject] = _DBAPITypeObject(
-    "BINARY",
-    bytes,
-    bytearray,
-    memoryview,
-    "BLOB",
-    "BYTEA",
-    "BINARY",
-    "VARBINARY",
-    17,
-)
-NUMBER: Final[_DBAPITypeObject] = _DBAPITypeObject(
-    "NUMBER",
-    int,
-    float,
-    "INTEGER",
-    "INT",
-    "BIGINT",
-    "FLOAT",
-    "DOUBLE",
-    "NUMERIC",
-    "DECIMAL",
-    "NUMBER",
-    20,
-    21,
-    23,
-    700,
-    701,
-    1700,
-)
-DATETIME: Final[_DBAPITypeObject] = _DBAPITypeObject(
-    "DATETIME",
-    datetime.datetime,
-    datetime.date,
-    datetime.time,
-    "DATE",
-    "TIME",
-    "DATETIME",
-    "TIMESTAMP",
-    "TIMESTAMPTZ",
-    1082,
-    1083,
-    1114,
-    1184,
-)
-ROWID: Final[_DBAPITypeObject] = _DBAPITypeObject("ROWID", "ROWID", "OID", 26)
-BLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("BLOB", bytes, bytearray, memoryview, "BLOB")
-BFILE: Final[_DBAPITypeObject] = _DBAPITypeObject("BFILE", bytes, bytearray, memoryview, "BFILE")
-CLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("CLOB", str, "CLOB")
-NCLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("NCLOB", str, "NCLOB")
-FIXED_CHAR: Final[_DBAPITypeObject] = _DBAPITypeObject("FIXED_CHAR", str, "CHAR", "NCHAR", "FIXED_CHAR")
-
-
-def Date(year: int, month: int, day: int) -> datetime.date:
-    """Construct a PEP 249 date value."""
-    return datetime.date(year, month, day)
-
-
-def Time(hour: int, minute: int, second: int) -> datetime.time:
-    """Construct a PEP 249 time value."""
-    return datetime.time(hour, minute, second)
-
-
-def Timestamp(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int,
-    second: int,
-) -> datetime.datetime:
-    """Construct a PEP 249 timestamp value."""
-    return datetime.datetime(year, month, day, hour, minute, second)
-
-
-def DateFromTicks(ticks: float) -> datetime.date:
-    """Construct a PEP 249 date value from epoch seconds."""
-    local = time.localtime(ticks)
-    return datetime.date(local.tm_year, local.tm_mon, local.tm_mday)
-
-
-def TimeFromTicks(ticks: float) -> datetime.time:
-    """Construct a PEP 249 time value from epoch seconds."""
-    local = time.localtime(ticks)
-    return datetime.time(local.tm_hour, local.tm_min, local.tm_sec)
-
-
-def TimestampFromTicks(ticks: float) -> datetime.datetime:
-    """Construct a PEP 249 timestamp value from epoch seconds."""
-    local = time.localtime(ticks)
-    return datetime.datetime(
-        local.tm_year,
-        local.tm_mon,
-        local.tm_mday,
-        local.tm_hour,
-        local.tm_min,
-        local.tm_sec,
-    )
+_POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})
 
 
 def _connect_error(exc: Exception) -> Exception | None:
@@ -601,34 +1024,6 @@ def _resolve_dbapi_config(
     return resolved_url, parsed_config
 
 
-def _build_driver(
-    config: AnyDatabaseConfig | BaseDatabaseConfig,
-    *,
-    broker: Any,
-    share_pool: bool,
-    lease_managed: bool,
-) -> tuple[Any, bool]:
-    """Construct or acquire a synchronous driver for config inside PEP 249 error translation."""
-    try:
-        has_shared_key = config.pool_key() is not None
-        has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
-        if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-            driver = DatabaseRegistry.default().get_shared_sync_driver(config)
-            return driver, False
-        target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
-        build_fn = getattr(config, "build_sync_driver", None)
-        if not callable(build_fn):
-            msg = f"{type(config).__name__} does not support synchronous DBAPI connections"
-            raise InterfaceError(msg)
-        driver = build_fn(target_registry)
-        return driver, True
-    except Exception as exc:
-        mapped = _connect_error(exc)
-        if mapped is None:
-            raise
-        raise mapped from exc
-
-
 def _apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
     """Attach engine-specific PEP 249 attributes onto a DBAPI module instance."""
     if dialect is None:
@@ -642,401 +1037,6 @@ def _apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
         out_bind_var = getattr(oracle_mod, "OracleOutBindVar", None) if oracle_mod is not None else None
         if out_bind_var is not None:
             module_obj.Var = out_bind_var
-
-
-_POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})
-
-
-class _BaseDBAPIConnection[TDriver]:
-    """Shared PEP 249 connection state, property accessors, and lazy cursor binding."""
-
-    __slots__ = (
-        "_autocommit",
-        "_broker",
-        "_config",
-        "_driver",
-        "_driver_cursor",
-        "_in_transaction",
-        "_owns_driver",
-        "_share_pool",
-        "_url",
-        "closed",
-    )
-
-    _driver: TDriver | None
-    cursor: Callable[..., Any]
-
-    def _init_connection(
-        self,
-        url: str | BaseDatabaseConfig | None,
-        *,
-        driver: Any,
-        broker: Any,
-        share_pool: bool,
-        lease_managed: bool,
-        autocommit: bool | None,
-        connect_kwargs: dict[str, Any],
-        driver_builder: Callable[..., tuple[Any, bool]],
-    ) -> None:
-        self._share_pool = bool(share_pool)
-        self._broker = (
-            broker
-            if broker is not None
-            else (DatabaseRegistry.default_broker() if self._share_pool and not lease_managed else None)
-        )
-        self._in_transaction = False
-        self.closed = False
-        driver_broker = None if lease_managed else self._broker
-        resolved_url, resolved_config = _resolve_dbapi_config(
-            url,
-            driver=driver,
-            driver_broker=driver_broker,
-            connect_kwargs=connect_kwargs,
-        )
-        self._url: str = resolved_url
-        self._config: AnyDatabaseConfig | BaseDatabaseConfig | None = resolved_config
-        self._autocommit: bool = bool(getattr(self._config, "requires_statement_autocommit", False))
-        self._driver = driver
-        self._owns_driver: bool = driver is not None
-
-        if self._driver is None and self._config is not None:
-            self._driver, self._owns_driver = driver_builder(
-                self._config,
-                broker=broker,
-                share_pool=self._share_pool,
-                lease_managed=lease_managed,
-            )
-
-        self._driver_cursor: Callable[..., Any] | None = None
-        if self._driver is not None:
-            factory = getattr(self._driver, "cursor", None)
-            if not callable(factory):
-                msg = f"{type(self._driver).__name__} does not provide cursor()"
-                raise InterfaceError(msg)
-            self._driver_cursor = factory
-        object.__setattr__(self, "cursor", self._bound_cursor())
-        if autocommit is not None:
-            self.autocommit = bool(autocommit)
-
-    @property
-    def url(self) -> str:
-        """Return the connection URL."""
-        return self._url
-
-    @property
-    def config(self) -> AnyDatabaseConfig | BaseDatabaseConfig | None:
-        """Return the parsed database configuration."""
-        return self._config
-
-    @property
-    def broker(self) -> Any:
-        """Return the attached shared-memory database broker, if any."""
-        return self._broker
-
-    @property
-    def autocommit(self) -> bool:
-        """Return connection autocommit state."""
-        return self._autocommit
-
-    @autocommit.setter
-    def autocommit(self, value: bool) -> None:
-        """Set autocommit, rejecting transactional DBAPI mode for autocommit-only backends."""
-        if not value and getattr(self._config, "requires_statement_autocommit", False):
-            config_name = type(self._config).__name__ if self._config is not None else "Backend"
-            msg = f"{config_name} DBAPI connections require autocommit; use the native driver transaction API"
-            raise NotSupportedError(msg)
-        self._set_autocommit_value(value)
-
-    def _set_autocommit_value(self, value: bool) -> None:
-        self._autocommit = value
-        if not self.closed:
-            object.__setattr__(self, "cursor", self._bound_cursor())
-
-    def _bound_cursor(self) -> Callable[..., Any]:
-        """Return the callable stored in `cursor` for the current autocommit state."""
-        factory = self._driver_cursor
-        if factory is None:
-            return self._no_driver_cursor
-        if self._autocommit:
-            return factory
-        if self._engine_key() in _POOL_ROUTED_DIALECTS:
-            return self._session_routed_cursor
-        return partial(factory, lazy_begin=True)
-
-    def _session_routed_cursor(self) -> Any:
-        """Return a lazy-begin cursor on a pinned session, raising if no session is active."""
-        factory = cast("Callable[..., Any]", self._driver_cursor)
-        return factory(lazy_begin=True)
-
-    def _engine_key(self) -> str:
-        """Return the lowercase engine name from the config or driver."""
-        if self._config is not None:
-            return _config_dialect(self._config)
-        return str(getattr(self._driver, "dialect", "")).lower()
-
-    def _no_driver_cursor(self) -> Any:
-        """Raise `InterfaceError` for a connection built without a driver."""
-        raise InterfaceError(f"{type(self).__name__} has no underlying driver cursor factory")
-
-    def _closed_cursor(self) -> Any:
-        """Raise `InterfaceError` for a cursor request on a closed connection."""
-        raise InterfaceError("Cannot operate on a closed connection.")
-
-    def _transaction_open(self) -> bool:
-        """Return whether a transaction is open on the underlying driver."""
-        if self._driver is not None:
-            in_tx = getattr(self._driver, "in_transaction", None)
-            if in_tx is not None:
-                return bool(in_tx)
-        return self._in_transaction
-
-    def _require_open(self) -> None:
-        if self.closed:
-            raise InterfaceError("Cannot operate on a closed connection.")
-
-
-class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
-    """Standalone synchronous PEP 249 connection backed by Vertebra native drivers."""
-
-    __slots__ = ("_aggregates", "_collations", "_functions", "cursor")
-
-    def __init__(
-        self,
-        url: str | BaseDatabaseConfig | None = None,
-        *,
-        driver: Any = None,
-        broker: Any = None,
-        share_pool: bool = True,
-        lease_managed: bool = False,
-        autocommit: bool | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Initialize a synchronous PEP 249 connection.
-
-        Args:
-            url: Non-empty database URL or typed database configuration.
-            driver: Optional pre-built synchronous driver. Ownership transfers to
-                this connection, so ``close()`` closes the supplied driver.
-            broker: Optional shared-memory lease broker.
-            share_pool: When ``True`` and no ``driver`` or custom ``broker`` is
-                supplied, reuse the shared registry driver (which ``close()``
-                leaves open). When ``False``, build a private driver owned and
-                closed by this connection.
-            lease_managed: When ``True``, bypass shared registry reuse and build
-                a private driver for pool-managed leases.
-            autocommit: Explicit autocommit mode override.
-            **kwargs: Engine-specific configuration overrides.
-        """
-        self._functions: dict[str, Any] = {}
-        self._aggregates: dict[str, Any] = {}
-        self._collations: dict[str, Any] = {}
-        self._init_connection(
-            url,
-            driver=driver,
-            broker=broker,
-            share_pool=share_pool,
-            lease_managed=lease_managed,
-            autocommit=autocommit,
-            connect_kwargs=kwargs,
-            driver_builder=_build_driver,
-        )
-
-    @property
-    def driver(self) -> SyncSQLDriverProtocol | None:
-        """Return the active underlying driver instance."""
-        return self._driver
-
-    def _set_autocommit_value(self, value: bool) -> None:
-        if value and self._transaction_open():
-            self.commit()
-        super()._set_autocommit_value(value)
-
-    def _session_routed_cursor(self) -> Any:
-        """Return a transactional cursor, pinning a pooled session via ``begin()`` when unpinned."""
-        factory = cast("Callable[..., Any]", self._driver_cursor)
-        try:
-            return factory(lazy_begin=True)
-        except InterfaceError:
-            begin_fn = getattr(self._driver, "begin", None)
-            if not callable(begin_fn) or inspect.iscoroutinefunction(begin_fn):
-                raise
-            if self._in_transaction:
-                raise
-            self.begin()
-            try:
-                return factory(lazy_begin=True)
-            except BaseException:
-                self.rollback()
-                raise
-
-    def execute(
-        self,
-        operation: str,
-        parameters: Sequence[Any] | dict[str, Any] = (),
-    ) -> Any:
-        """Create a cursor and execute a statement."""
-        cur = self.cursor()
-        cur.execute(operation, parameters)
-        return cur
-
-    def create_function(
-        self,
-        name: str,
-        narg: int,
-        func: Any,
-        *,
-        deterministic: bool = False,
-    ) -> None:
-        """Register a custom scalar function on the connection."""
-        self._functions[name] = (narg, func, deterministic)
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
-        if raw is not None and hasattr(raw, "create_function"):
-            raw.create_function(name, narg, func, deterministic=deterministic)
-
-    def create_aggregate(self, name: str, narg: int, aggregate_class: Any) -> None:
-        """Register a custom aggregate function on the connection."""
-        self._aggregates[name] = (narg, aggregate_class)
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
-        if raw is not None and hasattr(raw, "create_aggregate"):
-            raw.create_aggregate(name, narg, aggregate_class)
-
-    def create_collation(self, name: str, callable: Any) -> None:
-        """Register a custom collation on the connection."""
-        self._collations[name] = callable
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
-        if raw is not None and hasattr(raw, "create_collation"):
-            raw.create_collation(name, callable)
-
-    def begin(self) -> None:
-        """Begin a native transaction when implicit commit is disabled."""
-        self._require_open()
-        if self._autocommit or self._in_transaction:
-            return
-        if self._driver is not None and hasattr(self._driver, "begin"):
-            self._driver.begin()
-            self._in_transaction = True
-
-    def commit(self) -> None:
-        """Commit the active transaction."""
-        self._require_open()
-        try:
-            if self._driver is not None and hasattr(self._driver, "commit"):
-                self._driver.commit()
-        finally:
-            self._in_transaction = False
-
-    def rollback(self) -> None:
-        """Roll back the active transaction."""
-        self._require_open()
-        try:
-            if self._driver is not None and hasattr(self._driver, "rollback"):
-                self._driver.rollback()
-        finally:
-            self._in_transaction = False
-
-    def close(self) -> None:
-        """Close the underlying driver connection."""
-        if not self.closed:
-            try:
-                if self._transaction_open():
-                    if self._autocommit:
-                        self.commit()
-                    else:
-                        self.rollback()
-            finally:
-                self._in_transaction = False
-                if self._owns_driver and self._driver is not None and hasattr(self._driver, "close"):
-                    self._driver.close()
-                self.closed = True
-                self.cursor = self._closed_cursor
-
-    def __enter__(self) -> Self:
-        """Enter connection context."""
-        self._require_open()
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit connection context, committing or rolling back transaction."""
-        if exc_type is not None:
-            self.rollback()
-        else:
-            self.commit()
-
-
-class _BaseDBAPIModule:
-    """Shared PEP 249 DBAPI 2.0 module descriptor attributes and URL extraction."""
-
-    apilevel: str = "2.0"
-    threadsafety: int = 2
-    paramstyle: str = "qmark"
-
-    Error = Error
-    Warning = Warning
-    InterfaceError = InterfaceError
-    DatabaseError = DatabaseError
-    DataError = DataError
-    OperationalError = OperationalError
-    IntegrityError = IntegrityError
-    InternalError = InternalError
-    ProgrammingError = ProgrammingError
-    NotSupportedError = NotSupportedError
-
-    Date = staticmethod(Date)
-    Time = staticmethod(Time)
-    Timestamp = staticmethod(Timestamp)
-    DateFromTicks = staticmethod(DateFromTicks)
-    TimeFromTicks = staticmethod(TimeFromTicks)
-    TimestampFromTicks = staticmethod(TimestampFromTicks)
-    Binary = Binary
-    STRING = STRING
-    BINARY = BINARY
-    BLOB = BLOB
-    BFILE = BFILE
-    CLOB = CLOB
-    NCLOB = NCLOB
-    FIXED_CHAR = FIXED_CHAR
-    NUMBER = NUMBER
-    DATETIME = DATETIME
-    ROWID = ROWID
-
-    sqlite_version: str
-    sqlite_version_info: tuple[int, ...]
-
-    def __init__(self, *, paramstyle: str = "qmark", dialect: str | None = None) -> None:
-        """Initialize PEP 249 DBAPI module with target parameter style and optional dialect."""
-        self.paramstyle = paramstyle
-        self.dialect = dialect
-        _apply_dialect_metadata(self, dialect)
-
-    @staticmethod
-    def _extract_connect_url(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | BaseDatabaseConfig | None:
-        url_arg: str | BaseDatabaseConfig | None = None
-        if args and isinstance(args[0], (str, BaseDatabaseConfig)):
-            url_arg = args[0]
-        elif "url" in kwargs:
-            url_arg = kwargs.pop("url")
-        if (
-            not isinstance(url_arg, BaseDatabaseConfig)
-            and (not url_arg or not str(url_arg).strip())
-            and "driver" not in kwargs
-        ):
-            raise InterfaceError("A non-empty database connection URL is required.")
-        return url_arg
-
-
-class SyncDBAPIModule(_BaseDBAPIModule):
-    """Standalone synchronous PEP 249 DBAPI 2.0 module descriptor."""
-
-    def connect(self, *args: Any, **kwargs: Any) -> SyncDBAPIConnection:
-        """Open a synchronous PEP 249 connection with a required URL."""
-        return SyncDBAPIConnection(self._extract_connect_url(args, kwargs), **kwargs)
-
-
-def connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> SyncDBAPIConnection:
-    """Open a standalone synchronous PEP 249 DB-API connection."""
-    if not isinstance(url, BaseDatabaseConfig) and (not url or not str(url).strip()) and "driver" not in kwargs:
-        raise InterfaceError("A non-empty database connection URL is required.")
-    return SyncDBAPIConnection(url, **kwargs)
 
 
 def _config_dialect(config: Any) -> str:

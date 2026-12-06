@@ -48,76 +48,6 @@ __all__ = (
 )
 
 
-def _decode_str(raw: Any) -> str:
-    if isinstance(raw, bytes):
-        return raw.decode("utf-8")
-    return str(raw)
-
-
-def _decode_json_value(raw: Any) -> Any:
-    if raw is None:
-        return None
-    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
-    return decode_json(raw_bytes)
-
-
-def _parse_headers_map(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): str(v) for k, v in raw.items()}
-
-
-def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
-    payload_b64 = rec.get("payload_b64")
-    payload = base64.b64decode(payload_b64) if isinstance(payload_b64, str) else b""
-    result_b64 = rec.get("result_b64")
-    result = base64.b64decode(result_b64) if isinstance(result_b64, str) else None
-    sched = rec.get("scheduled_at_ms")
-    exp = rec.get("expires_at_ms")
-    comp = rec.get("completed_at_ms")
-    hb = rec.get("heartbeat_at_ms")
-    return QueueEntry(
-        job_id=str(rec["job_id"]),
-        queue=str(rec["queue"]),
-        task_name=str(rec["task_name"]),
-        payload=payload,
-        attempt=int(rec.get("attempt", 1)),
-        max_attempts=int(rec.get("max_attempts", 3)),
-        lease_until_ms=int(rec.get("lease_until_ms", 0)),
-        scheduled_at_ms=int(sched) if sched is not None else None,
-        headers=_parse_headers_map(rec.get("headers")),
-        priority=int(rec.get("priority", 0)),
-        expires_at_ms=int(exp) if exp is not None else None,
-        completed_at_ms=int(comp) if comp is not None else None,
-        worker_id=str(rec["worker_id"]) if rec.get("worker_id") is not None else None,
-        heartbeat_at_ms=int(hb) if hb is not None else None,
-        result=result,
-        error=str(rec["error"]) if rec.get("error") is not None else None,
-    )
-
-
-def _record_to_reservation(rec: dict[str, Any]) -> QueueReservation:
-    return QueueReservation(
-        key=str(rec["key"]),
-        job_id=str(rec["job_id"]),
-        task_name=str(rec["task_name"]),
-        created_at_ms=int(rec["created_at_ms"]),
-    )
-
-
-def _parse_zrange_withscores(raw: Any) -> list[tuple[str, float]]:
-    if not raw:
-        return []
-    pairs: list[tuple[str, float]] = []
-    if isinstance(raw[0], (list, tuple)) and len(raw[0]) == 2:
-        for item in raw:
-            pairs.append((_decode_str(item[0]), float(item[1])))
-        return pairs
-    for idx in range(0, len(raw) - 1, 2):
-        pairs.append((_decode_str(raw[idx]), float(raw[idx + 1])))
-    return pairs
-
-
 class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNotificationSource]:
     """Shared RESP key-space, Lua script preparation, and record serialization for Redis and Valkey queue stores."""
 
@@ -973,3 +903,73 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
     async def aclose(self) -> None:
         """Close backing store connections and release resources."""
         await self._driver.close()
+
+
+def _decode_str(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8")
+    return str(raw)
+
+
+def _decode_json_value(raw: Any) -> Any:
+    if raw is None:
+        return None
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+    return decode_json(raw_bytes)
+
+
+def _parse_headers_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
+    payload_b64 = rec.get("payload_b64")
+    payload = base64.b64decode(payload_b64) if isinstance(payload_b64, str) else b""
+    result_b64 = rec.get("result_b64")
+    result = base64.b64decode(result_b64) if isinstance(result_b64, str) else None
+    sched = rec.get("scheduled_at_ms")
+    exp = rec.get("expires_at_ms")
+    comp = rec.get("completed_at_ms")
+    hb = rec.get("heartbeat_at_ms")
+    return QueueEntry(
+        job_id=str(rec["job_id"]),
+        queue=str(rec["queue"]),
+        task_name=str(rec["task_name"]),
+        payload=payload,
+        attempt=int(rec.get("attempt", 1)),
+        max_attempts=int(rec.get("max_attempts", 3)),
+        lease_until_ms=int(rec.get("lease_until_ms", 0)),
+        scheduled_at_ms=int(sched) if sched is not None else None,
+        headers=_parse_headers_map(rec.get("headers")),
+        priority=int(rec.get("priority", 0)),
+        expires_at_ms=int(exp) if exp is not None else None,
+        completed_at_ms=int(comp) if comp is not None else None,
+        worker_id=str(rec["worker_id"]) if rec.get("worker_id") is not None else None,
+        heartbeat_at_ms=int(hb) if hb is not None else None,
+        result=result,
+        error=str(rec["error"]) if rec.get("error") is not None else None,
+    )
+
+
+def _record_to_reservation(rec: dict[str, Any]) -> QueueReservation:
+    return QueueReservation(
+        key=str(rec["key"]),
+        job_id=str(rec["job_id"]),
+        task_name=str(rec["task_name"]),
+        created_at_ms=int(rec["created_at_ms"]),
+    )
+
+
+def _parse_zrange_withscores(raw: Any) -> list[tuple[str, float]]:
+    if not raw:
+        return []
+    pairs: list[tuple[str, float]] = []
+    if isinstance(raw[0], (list, tuple)) and len(raw[0]) == 2:
+        for item in raw:
+            pairs.append((_decode_str(item[0]), float(item[1])))
+        return pairs
+    for idx in range(0, len(raw) - 1, 2):
+        pairs.append((_decode_str(raw[idx]), float(raw[idx + 1])))
+    return pairs
