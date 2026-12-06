@@ -609,7 +609,7 @@ def _coerce_stream_chunk(item: Any) -> bytes:
 
 
 def _collect_sync_stream_bytes(body_iter: Iterable[Any]) -> bytes:
-    """Drain a synchronous byte iterable into a single bytes buffer for buffered test callers."""
+    """Drain a synchronous byte iterable into a single bytes buffer for ``_coerce_response`` materialization."""
     iterator = iter(body_iter)
     close_fn = getattr(iterator, "close", None)
     try:
@@ -621,7 +621,7 @@ def _collect_sync_stream_bytes(body_iter: Iterable[Any]) -> bytes:
 
 
 async def _collect_async_stream_bytes(body_iter: AsyncIterable[Any]) -> bytes:
-    """Drain an asynchronous byte iterable into a single bytes buffer for buffered test callers."""
+    """Drain an asynchronous byte iterable into a single bytes buffer for ``_coerce_response`` materialization."""
     aiterator = aiter(body_iter)
     aclose_fn = getattr(aiterator, "aclose", None)
     parts: list[bytes] = []

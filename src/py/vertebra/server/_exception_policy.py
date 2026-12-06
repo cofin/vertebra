@@ -229,7 +229,7 @@ def apply_before_send_sync(
     """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
     if not hooks:
         return response
-    req_id = _extract_request_id(request)
+    req_id = request.request_id
     current = response
     for hook in hooks:
         current_req_id, current_status = _extract_before_send_meta(current, req_id)
@@ -248,7 +248,7 @@ async def apply_before_send_async(
     """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
     if not hooks:
         return response
-    req_id = _extract_request_id(request)
+    req_id = request.request_id
     current = response
     for hook in hooks:
         current_req_id, current_status = _extract_before_send_meta(current, req_id)
@@ -443,7 +443,7 @@ def _prepare_exception_dispatch(
 ) -> _PreparedExceptionDispatch:
     """Collapse, normalize, and match an exception handler without performing any I/O."""
     resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
-    req_id = _extract_request_id(request)
+    req_id = request.request_id
     collapsed = _collapse_exception_group(exc)
     if not isinstance(collapsed, Exception):
         raise collapsed
@@ -565,7 +565,7 @@ def _build_fallback_500(
     """Build a fallback 500 JSON or plain-traceback debug response after secondary handler failure."""
     if debug:
         return create_debug_response(request, exc)
-    req_id = _extract_request_id(request)
+    req_id = request.request_id
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
     return Response(
         status=500,
@@ -653,11 +653,6 @@ def _default_coerce_response(
         headers=[("content-type", "application/json")],
         request_id=request_id,
     )
-
-
-def _extract_request_id(request: Request | _AsyncErrorStub) -> int:
-    """Return the integer request identifier from ``request``."""
-    return request.request_id
 
 
 def _extract_request_context(request: Request | _AsyncErrorStub) -> tuple[str, str, int, str]:

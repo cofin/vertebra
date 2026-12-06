@@ -2382,3 +2382,127 @@ def test_request_state_preserved_when_request_collected_in_external_cycle() -> N
 
     assert ref() is None
     assert state == {"token": "keep-me"}
+
+
+def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_submit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all_sync_native special-return dispatch notifies before_send hooks via on_direct_submit."""
+
+    class _DirectSubmitHook:
+        def __init__(self) -> None:
+            self.before_send_calls: list[int] = []
+            self.direct_events: list[tuple[int, str, int]] = []
+
+        def __call__(self, response: Any, request: Request) -> Any:
+            self.before_send_calls.append(request.request_id)
+            return response
+
+        def on_direct_submit(self, request: Request, status_code: int) -> None:
+            self.direct_events.append((request.request_id, request.path, status_code))
+
+    hook = _DirectSubmitHook()
+
+    @get("/tuple")
+    def tuple_route() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("x-mode", "tuple")], b"created")
+
+    @get("/stream")
+    def stream_route() -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
+        return (202, [("content-type", "text/plain")], iter([b"alpha", b"beta"]))
+
+    app = Vertebra(route_handlers=[tuple_route, stream_route], before_send=[hook])
+    w = Worker(app._handlers, app_obj=app)
+    compiled = compile_handler_table(app._handlers, exception_context=w._exception_context)
+
+    submitted_responses: list[Response] = []
+    submitted_frames: list[tuple[int, int, int, Any, bytes]] = []
+    monkeypatch.setattr(worker, "submit_response", submitted_responses.append)
+    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        _responses,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, chunk: submitted_frames.append((req_id, status, flags, headers, chunk)),
+    )
+
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        w._process_batch(
+            [
+                _make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
+                _make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
+            ],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=True,
+            loop_pool=pool,
+            contexts_premerged=True,
+        )
+    finally:
+        pool.stop()
+
+    assert hook.before_send_calls == []
+    assert hook.direct_events == [(501, "/tuple", 201), (502, "/stream", 202)]
+    assert len(submitted_responses) == 1
+    assert submitted_responses[0].request_id == 501
+    assert submitted_responses[0].status == 201
+    assert submitted_responses[0].body == b"created"
+    assert [
+        chunk for req_id, status, _flags, _headers, chunk in submitted_frames if req_id == 502 and status == 202
+    ] == [
+        b"",
+        b"alpha",
+        b"beta",
+        b"",
+    ]
+
+
+def test_dispatch_batch_raises_without_scheduler_for_async_handlers() -> None:
+    """dispatch_batch fails fast with RuntimeError instead of dropping async coroutines when scheduler is None."""
+    invoked: list[int] = []
+
+    async def hello(request: Request) -> bytes:
+        invoked.append(request.request_id)
+        return b"ok"
+
+    compiled = compile_handler_table({1: hello})
+    plan = partition_batch([_make_request(handler_id=1, request_id=701, path="/hello")], compiled, [])
+    submitted: list[Response] = []
+
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(plan, [], None, submit=submitted.append)
+
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(plan, [], None, exception_context=ExceptionDispatchContext(debug=True))
+
+    assert invoked == []
+    assert submitted == []
+
+
+def test_worker_setup_runtime_stops_loop_pool_on_setup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker._setup_runtime stops newly created EventLoopPool shards if post-creation setup raises."""
+    stopped_pools: list[EventLoopPool] = []
+    orig_stop = EventLoopPool.stop
+
+    def tracked_stop(self: EventLoopPool) -> None:
+        stopped_pools.append(self)
+        orig_stop(self)
+
+    def fail_telemetry(*_args: Any, **_kwargs: Any) -> None:
+        msg = "telemetry attach failed"
+        raise RuntimeError(msg)
+
+    async def async_handler() -> bytes:
+        return b"ok"
+
+    monkeypatch.setattr(EventLoopPool, "stop", tracked_stop)
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(Worker, "_attach_loop_telemetry", fail_telemetry)
+
+    w = Worker({1: async_handler})
+    with pytest.raises(RuntimeError, match="telemetry attach failed"):
+        w._setup_runtime()
+
+    assert len(stopped_pools) == 1
+    assert all(loop.is_closed() for loop in stopped_pools[0].loops)

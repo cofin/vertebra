@@ -441,7 +441,7 @@ class _AsgiMountRunner:
                 elif task.done() and not task.cancelled():
                     with suppress(BaseException):
                         task.exception()
-            if has_unstarted and hasattr(self._pool, "loops"):
+            if has_unstarted:
                 for loop in self._pool.loops:
                     if loop.is_running() and not loop.is_closed():
                         with suppress(RuntimeError):
