@@ -8,7 +8,7 @@ import functools
 import inspect
 import threading
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable, Sequence
-from typing import Annotated, Any, Self, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Self, cast, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
@@ -31,6 +31,7 @@ from vertebra.extensions.litestar.router import (
     extract_routes,
 )
 from vertebra.server._fastpath import (
+    PayloadTooLargeError,
     extract_scope_body_fast,
     resolve_relative_path,
     serialize_fastpath_special_result,
@@ -50,6 +51,9 @@ from vertebra.typing import Empty
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import is_coroutine_callable
+
+if TYPE_CHECKING:
+    from vertebra.extensions.litestar.config import VertebraConfig
 
 __all__ = (
     "CompiledRoute",
@@ -217,11 +221,7 @@ class FastPath:
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:
-            matched = (
-                table.match_with_params(method, path)
-                if hasattr(table, "match_with_params")
-                else _fallback_match_with_params(table, method, path)
-            )
+            matched = table.match_with_params(method, path)
         except (ValueError, TypeError):
             return None
         if matched is None:
@@ -268,8 +268,6 @@ class FastPath:
             method=method,
             max_body_size=compiled.max_body_size,
         )
-        if compiled.max_body_size is not None and len(resolved_body) > compiled.max_body_size:
-            return None
 
         try:
             return await dispatch_handler_direct(
@@ -290,7 +288,7 @@ class FastPath:
 
 def preseed_scope_body(scope: Any, body: bytes) -> Any:
     """Pre-populate Litestar ScopeState.body on scope so await request.body() never calls AsgiReceive."""
-    connection_state = _get_scope_state_cls().from_scope(scope)
+    connection_state = ScopeState.from_scope(scope)
     connection_state.body = body
     return connection_state
 
@@ -464,10 +462,6 @@ def _load_litestar_fastpath_types() -> tuple[Any, Any]:
 
 
 ASGIResponse, ScopeState = _load_litestar_fastpath_types()
-
-
-def _get_scope_state_cls() -> Any:
-    return ScopeState
 
 
 def _has_lifecycle_hook(handler: Any, app: Any, attr_name: str, resolve_name: str) -> bool:
@@ -661,8 +655,12 @@ def _compile_routes_from_table(
 ) -> dict[int, CompiledRoute]:
     rust_offload = is_rust_offload_active()
     app_state = getattr(app, "state", None) if app is not None else None
-    vtb_cfg = app_state.get("vertebra_config") if (app_state is not None and hasattr(app_state, "get")) else None
-    cors_offloaded = rust_offload and (vtb_cfg is None or bool(getattr(vtb_cfg, "offload_cors", True)))
+    vtb_cfg = (
+        cast("VertebraConfig | None", app_state.get("vertebra_config", None))
+        if (app_state is not None and hasattr(app_state, "get"))
+        else None
+    )
+    cors_offloaded = rust_offload and (vtb_cfg is None or vtb_cfg.offload_cors)
     has_before_send = bool(getattr(app, "before_send", None)) if app is not None else False
     app_has_middleware = bool(getattr(app, "middleware", None)) if app is not None else False
     app_has_csrf = not _is_empty_sentinel(getattr(app, "csrf_config", None)) if app is not None else False
@@ -714,8 +712,7 @@ def _compile_routes_from_table(
         handler_owns_get_response = callable(getattr(handler, "_get_response_for_request", None))
         handler_owns_call_handler = callable(getattr(handler, "_call_handler_function", None))
         has_injection_setup = (
-            getattr(entry, "injection_setup", None) is not None
-            or getattr(handler, "_injection_setup", None) is not None
+            entry.injection_setup is not None or getattr(handler, "_injection_setup", None) is not None
         )
         max_body_size = _resolve_max_body_size(handler, app)
         sync_to_thread = _resolve_sync_to_thread(handler)
@@ -1011,20 +1008,6 @@ def _compile_direct_signature_plan(
     )
 
 
-def _fallback_match_with_params(
-    table: Any,
-    method: str,
-    path: str,
-) -> tuple[ExtractedRoute, dict[str, Any]] | None:
-    entry = table.match(method, path)
-    if entry is None:
-        return None
-    matched = entry.regex_pattern.match(path) if entry.regex_pattern is not None else None
-    raw_groups = matched.groupdict() if matched is not None else {}
-    params = table.convert_params(entry, raw_groups) if raw_groups else {}
-    return entry, params
-
-
 async def _resolve_request_body(
     scope: Any,
     receive: Any,
@@ -1034,14 +1017,20 @@ async def _resolve_request_body(
     max_body_size: int | None = None,
 ) -> bytes:
     if body is not None:
+        if max_body_size is not None and len(body) > max_body_size:
+            raise PayloadTooLargeError(max_body_size)
         return body
     state_obj = scope.get("state")
     if state_obj is not None and hasattr(state_obj, "get"):
         conn_state = state_obj.get("_ls_connection_state")
         preseeded: Any = getattr(conn_state, "body", Empty) if conn_state is not None else Empty
         if isinstance(preseeded, bytes):
+            if max_body_size is not None and len(preseeded) > max_body_size:
+                raise PayloadTooLargeError(max_body_size)
             return preseeded
         if isinstance(preseeded, bytearray | memoryview):
+            if max_body_size is not None and len(preseeded) > max_body_size:
+                raise PayloadTooLargeError(max_body_size)
             return bytes(preseeded)
     resolved = await extract_scope_body_fast(scope, receive, body, method=method, max_body_size=max_body_size)
     preseed_scope_body(scope, resolved)
@@ -1094,8 +1083,6 @@ async def _execute_direct_signature_plan(
             method=method,
             max_body_size=plan.max_body_size,
         )
-        if plan.max_body_size is not None and len(raw_body) > plan.max_body_size:
-            return None
         try:
             if plan.body_decoder is not None:
                 kwargs[plan.body_param] = plan.body_decoder.decode(raw_body)

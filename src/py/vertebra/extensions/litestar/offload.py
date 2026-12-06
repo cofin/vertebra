@@ -26,6 +26,8 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from vertebra.extensions.litestar.config import VertebraConfig
+
 __all__ = (
     "CompressionOffloadSpec",
     "CorsOffloadSpec",
@@ -52,7 +54,7 @@ __all__ = (
 def offload_middlewares(
     app: Any,
     *,
-    config: Any = None,
+    config: VertebraConfig | None = None,
     strip_python_middleware: bool = True,
 ) -> OffloadPlan:
     """Extract CompressionConfig, CORSConfig, StaticFiles, and OpenAPI from a Litestar v2 or v3 app."""
@@ -60,12 +62,12 @@ def offload_middlewares(
     if cfg is None:
         state = getattr(app, "state", None)
         if state is not None and hasattr(state, "get"):
-            cfg = state.get("vertebra_config")
+            cfg = cast("VertebraConfig | None", state.get("vertebra_config", None))
 
-    enable_compression = True if cfg is None else bool(getattr(cfg, "offload_compression", True))
-    enable_cors = True if cfg is None else bool(getattr(cfg, "offload_cors", True))
-    enable_static = True if cfg is None else bool(getattr(cfg, "offload_static_files", True))
-    enable_openapi = True if cfg is None else bool(getattr(cfg, "offload_openapi", True))
+    enable_compression = True if cfg is None else cfg.offload_compression
+    enable_cors = True if cfg is None else cfg.offload_cors
+    enable_static = True if cfg is None else cfg.offload_static_files
+    enable_openapi = True if cfg is None else cfg.offload_openapi
 
     compression_spec = _extract_compression_config(app) if enable_compression else None
     should_rebuild = False
