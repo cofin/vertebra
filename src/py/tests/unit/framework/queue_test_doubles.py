@@ -7,7 +7,7 @@ import collections
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 
@@ -30,8 +30,6 @@ from vertebra.framework.queues import (
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
-    "FakeOracleQueueExecutor",
-    "FakePostgreSQLQueueExecutor",
     "FakeRedisStreamClient",
     "InMemoryAsyncNotificationSource",
     "InMemoryAsyncRESPQueueStoreDriver",
@@ -39,316 +37,6 @@ __all__ = (
     "StatefulAsyncQueueStore",
     "create_backend_by_url",
 )
-
-_JOB_COLUMNS = (
-    "task_id",
-    "task_name",
-    "lane",
-    "payload",
-    "attempt",
-    "max_retries",
-    "status",
-    "enqueued_at",
-    "scheduled_at",
-    "locked_until",
-    "consumer_name",
-    "receipt_handle",
-    "idempotency_key",
-    "traceparent",
-)
-_DLQ_COLUMNS = ("dlq_id", "task_id", "task_name", "lane", "payload", "error_type", "error_message", "failed_at")
-
-
-class _BaseFakeSQLQueueExecutor:
-    """Shared transactional SQL simulation for fake Oracle and PostgreSQL queue executors."""
-
-    __slots__ = ("_dlq", "_jobs", "_leases", "_lock")
-
-    def __init__(self) -> None:
-        self._jobs: dict[str, dict[str, Any]] = {}
-        self._dlq: dict[str, dict[str, Any]] = {}
-        self._leases: dict[str, dict[str, Any]] = {}
-        self._lock = asyncio.Lock()
-
-    def _execute_common(self, q: str, params: tuple[Any, ...]) -> int | None:
-        if "WITH DEL AS" in q and "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
-            task_id = params[0]
-            consumer_name = params[1]
-            has_handle = "RECEIPT_HANDLE" in q
-            receipt_handle = params[2] if has_handle else None
-            dlq_offset = 3 if has_handle else 2
-            dlq_id, err_type, err_msg, failed_at = params[dlq_offset : dlq_offset + 4]
-            job = self._jobs.get(task_id)
-            if job is None or job.get("status") != "running" or job.get("consumer_name") != consumer_name:
-                return 0
-            if has_handle and job.get("receipt_handle") != receipt_handle:
-                return 0
-            removed = self._jobs.pop(task_id)
-            self._dlq[dlq_id] = {
-                "dlq_id": dlq_id,
-                "task_id": removed["task_id"],
-                "task_name": removed["task_name"],
-                "lane": removed["lane"],
-                "payload": removed["payload"],
-                "error_type": err_type,
-                "error_message": err_msg,
-                "failed_at": failed_at,
-            }
-            return 1
-        if "INSERT INTO VERTEBRA_QUEUE_JOBS" in q:
-            row = dict(zip(_JOB_COLUMNS, params, strict=True))
-            ikey = row["idempotency_key"]
-            if ikey and any(j.get("idempotency_key") == ikey for j in self._jobs.values()):
-                return 0
-            self._jobs[row["task_id"]] = row
-            return 1
-        if "DELETE FROM VERTEBRA_QUEUE_JOBS" in q:
-            task_id = params[0]
-            if "CONSUMER_NAME" in q:
-                job = self._jobs.get(task_id)
-                if job is None or job.get("status") != "running" or job.get("consumer_name") != params[1]:
-                    return 0
-                if len(params) >= 3 and job.get("receipt_handle") != params[2]:
-                    return 0
-            return 1 if self._jobs.pop(task_id, None) is not None else 0
-        if "DELETE FROM VERTEBRA_QUEUE_DLQ" in q:
-            return 1 if self._dlq.pop(params[0], None) is not None else 0
-        if "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
-            row = dict(zip(_DLQ_COLUMNS, params, strict=True))
-            self._dlq[row["dlq_id"]] = row
-            return 1
-        if "SET SCHEDULED_AT = NULL" in q:
-            promoted = 0
-            for job in self._jobs.values():
-                if (
-                    job.get("status") == "pending"
-                    and job.get("scheduled_at") is not None
-                    and job["scheduled_at"] <= params[0]
-                ):
-                    job["scheduled_at"] = None
-                    promoted += 1
-            return promoted
-        if "UPDATE VERTEBRA_QUEUE_JOBS" in q and "SCHEDULED_AT" in q:
-            status, attempt, sched, locked, handle, task_id = params[:6]
-            job = self._jobs.get(task_id)
-            if job is None:
-                return 0
-            if len(params) >= 7 and (job.get("status") != "running" or job.get("consumer_name") != params[6]):
-                return 0
-            if len(params) >= 8 and job.get("receipt_handle") != params[7]:
-                return 0
-            updates: dict[str, Any] = {
-                "status": status,
-                "attempt": attempt,
-                "scheduled_at": sched,
-                "locked_until": locked,
-                "receipt_handle": handle,
-            }
-            if "CONSUMER_NAME = NULL" in q:
-                updates["consumer_name"] = None
-            job.update(updates)
-            return 1
-        return None
-
-    def _upsert_lease(self, params: tuple[Any, ...]) -> dict[str, Any] | None:
-        lease_key, owner_id, expires_at, last_slot, check_now = params
-        existing = self._leases.get(lease_key)
-        if existing is None or existing["expires_at"] <= check_now or existing["owner_id"] == owner_id:
-            record = {
-                "lease_key": lease_key,
-                "owner_id": owner_id,
-                "expires_at": expires_at,
-                "last_slot": last_slot or (existing.get("last_slot") if existing else None),
-            }
-            self._leases[lease_key] = record
-            return dict(record)
-        return None
-
-    def _select_claimable(self, target_lanes: set[str], now_ts: float, limit: int) -> list[tuple[dict[str, Any], bool]]:
-        sorted_jobs = sorted(
-            self._jobs.values(),
-            key=lambda j: (j.get("scheduled_at") or j.get("enqueued_at") or 0.0, j.get("enqueued_at") or 0.0),
-        )
-        matched: list[tuple[dict[str, Any], bool]] = []
-        for job in sorted_jobs:
-            if len(matched) >= limit:
-                break
-            if job.get("lane") not in target_lanes:
-                continue
-            status, sched, locked = job.get("status"), job.get("scheduled_at"), job.get("locked_until")
-            is_ready = status == "pending" and (sched is None or sched <= now_ts)
-            is_expired = status == "running" and locked is not None and locked <= now_ts
-            if is_ready or is_expired:
-                matched.append((job, is_expired))
-        return matched
-
-    def _fetch_dlq_all(self, q: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-        if "SELECT * FROM VERTEBRA_QUEUE_DLQ" in q:
-            return [dict(e) for e in list(self._dlq.values())[: (params[0] if params else 100)]]
-        return []
-
-    def _fetch_dlq_row(self, q: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
-        if "SELECT * FROM VERTEBRA_QUEUE_DLQ WHERE DLQ_ID" in q:
-            dlq = self._dlq.get(params[0])
-            return dict(dlq) if dlq is not None else None
-        return None
-
-
-class FakeOracleQueueExecutor(_BaseFakeSQLQueueExecutor):
-    """In-memory transactional SQL simulation of Oracle FOR UPDATE SKIP LOCKED semantics."""
-
-    __slots__ = ("commit_count",)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.commit_count = 0
-
-    async def execute(self, query: str, *params: Any) -> int:
-        """Execute mock DML query."""
-        async with self._lock:
-            q = query.strip().upper()
-            common = self._execute_common(q, params)
-            if common is not None:
-                return common
-            if "UPDATE VERTEBRA_QUEUE_JOBS" in q and "CONSUMER_NAME" in q:
-                status, attempt, locked, cname, handle, task_id = params
-                if task_id not in self._jobs:
-                    return 0
-                self._jobs[task_id].update(
-                    {
-                        "status": status,
-                        "attempt": attempt,
-                        "locked_until": locked,
-                        "consumer_name": cname,
-                        "receipt_handle": handle,
-                    }
-                )
-                return 1
-            if "MERGE INTO VERTEBRA_QUEUE_LEASES" in q:
-                return 1 if self._upsert_lease(params) is not None else 0
-            return 0
-
-    async def fetch_all(self, query: str, *params: Any) -> list[dict[str, Any]]:
-        """Fetch all matching rows."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "FOR UPDATE SKIP LOCKED" in q:
-                *lane_binds, now_ts, limit = params
-                assert all(isinstance(item, str) for item in lane_binds)
-                return [dict(job) for job, _ in self._select_claimable(set(lane_binds), now_ts, limit)]
-            return self._fetch_dlq_all(q, params)
-
-    async def fetch_one(self, query: str, *params: Any) -> dict[str, Any] | None:
-        """Fetch single matching row."""
-        async with self._lock:
-            q = query.strip().upper()
-            assert "MERGE INTO" not in q
-            if "FROM VERTEBRA_QUEUE_LEASES WHERE LEASE_KEY" in q:
-                lease = self._leases.get(params[0])
-                return dict(lease) if lease is not None else None
-            return self._fetch_dlq_row(q, params)
-
-    async def commit(self) -> None:
-        """Commit active mock transaction."""
-        self.commit_count += 1
-
-    async def close(self) -> None:
-        """Clear state."""
-        async with self._lock:
-            self._jobs.clear()
-            self._dlq.clear()
-            self._leases.clear()
-
-
-class FakePostgreSQLQueueExecutor(_BaseFakeSQLQueueExecutor):
-    """In-memory PostgreSQL queue executor simulating SKIP LOCKED claims and LISTEN/NOTIFY."""
-
-    __slots__ = ("_waiters", "waiter_ready")
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._waiters: dict[str, list[asyncio.Event]] = collections.defaultdict(list)
-        self.waiter_ready: asyncio.Event | None = None
-
-    async def execute(self, query: str, *params: Any) -> int:
-        """Execute mock query."""
-        async with self._lock:
-            common = self._execute_common(query.strip().upper(), params)
-            return common if common is not None else 0
-
-    async def fetch_all(self, query: str, *params: Any) -> list[dict[str, Any]]:
-        """Fetch all matching rows."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "WITH CLAIMED AS" in q or "FOR UPDATE SKIP LOCKED" in q:
-                lanes, now_ts, limit, locked_until, consumer_name, receipt_handle = params
-                claimed: list[dict[str, Any]] = []
-                for job, is_expired in self._select_claimable(set(lanes), now_ts, limit):
-                    job.update(
-                        {
-                            "status": "running",
-                            "locked_until": locked_until,
-                            "consumer_name": consumer_name,
-                            "receipt_handle": receipt_handle or uuid.uuid4().hex,
-                        }
-                    )
-                    if is_expired:
-                        job["attempt"] = int(job.get("attempt", 1)) + 1
-                    claimed.append(dict(job))
-                return claimed
-            return self._fetch_dlq_all(q, params)
-
-    async def fetch_one(self, query: str, *params: Any) -> dict[str, Any] | None:
-        """Fetch a single matching row."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "SELECT MIN(SCHEDULED_AT)" in q:
-                lanes, now_ts = params
-                target_lanes = set(lanes)
-                scheds = [
-                    j["scheduled_at"]
-                    for j in self._jobs.values()
-                    if j.get("lane") in target_lanes
-                    and j.get("status") == "pending"
-                    and j.get("scheduled_at") is not None
-                    and j["scheduled_at"] > now_ts
-                ]
-                return {"min_scheduled": min(scheds) if scheds else None}
-            if "INSERT INTO VERTEBRA_QUEUE_LEASES" in q:
-                return self._upsert_lease(params)
-            return self._fetch_dlq_row(q, params)
-
-    async def notify(self, channel: str, payload: str) -> None:
-        """Wake up any tasks waiting on channel."""
-        del payload
-        async with self._lock:
-            for evt in self._waiters.get(channel, []):
-                evt.set()
-
-    async def wait_for_notify(self, channel: str, timeout_seconds: float) -> bool:
-        """Wait for notification on channel until timeout."""
-        evt = asyncio.Event()
-        async with self._lock:
-            self._waiters[channel].append(evt)
-            if self.waiter_ready is not None:
-                self.waiter_ready.set()
-        try:
-            await asyncio.wait_for(evt.wait(), timeout=timeout_seconds)
-            return True
-        except TimeoutError:
-            return False
-        finally:
-            async with self._lock:
-                if evt in self._waiters[channel]:
-                    self._waiters[channel].remove(evt)
-
-    async def close(self) -> None:
-        """Clear state."""
-        async with self._lock:
-            self._jobs.clear()
-            self._dlq.clear()
-            self._leases.clear()
-            self._waiters.clear()
 
 
 class FakeRedisStreamClient:
@@ -519,7 +207,7 @@ class FakeRedisStreamClient:
 
 
 def create_backend_by_url(url: str, config: QueueConfig) -> Any:
-    """Instantiate queue backends, injecting the Redis client and Oracle/PostgreSQL executor fakes."""
+    """Instantiate queue backends, injecting the Redis client and SQL store test doubles."""
     cfg = QueueConfig(
         backend_url=url,
         visibility_timeout_seconds=config.visibility_timeout_seconds,
@@ -535,9 +223,9 @@ def create_backend_by_url(url: str, config: QueueConfig) -> Any:
     if url.startswith("valkey"):
         return ValkeyQueueBackend(cfg, client=FakeRedisStreamClient())
     if url.startswith("postgres"):
-        return PostgreSQLQueueBackend(cfg, executor=FakePostgreSQLQueueExecutor())
+        return PostgreSQLQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
     if url.startswith("oracle"):
-        return OracleQueueBackend(cfg, executor=FakeOracleQueueExecutor())
+        return OracleQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
     msg = f"Unknown backend url: {url}"
     raise ValueError(msg)
 
