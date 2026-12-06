@@ -25,8 +25,8 @@ tests:
   - src/py/tests/unit/server/test_litestar_rust_offload.py
   - src/py/tests/unit/server/test_litestar_routing_acceleration.py
 estimated_loc: 900
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -67,7 +67,7 @@ Split `litestar/fastpath.py` (1,293 lines) along the scout seams [^scout]. This 
 
 `fastpath.py` keeps `CompiledRoute`, `FastPath`, `preseed_scope_body`, `compile_fastpath_routes`, `dispatch_handler_direct`, `_compile_routes_from_table`, and the `ASGIResponse`/`ScopeState` binding.
 
-Out of scope: the `_get_handler_*` helpers in `litestar/offload.py`. They stay in `offload.py`; t26 removes them from `offload.__all__`.
+Out of scope: the `_get_handler_*` helpers in `litestar/offload.py`. They stay in `offload.py`; t21 removes them from `offload.__all__`.
 
 ## Bounded Read Manifest
 

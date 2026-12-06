@@ -3,7 +3,7 @@ type: Task
 id: "ch02-mongodb:t12"
 chapter_id: ch02-mongodb
 title: "Implement MongoCursorHandle over raw BSON cursors"
-description: "Create src/rs/vertebra-mongodb/src/cursor.rs wrapping mongodb::Cursor<RawDocumentBuf> with typed, raw, batch, drain, Arrow, and idempotent close operations."
+description: "Create src/rs/vertebra-mongodb/src/cursor.rs wrapping mongodb::Cursor<RawDocumentBuf> with typed, raw, batch, streaming Arrow ShmArrowStreamWriter export, and idempotent close."
 worksheet_format: full
 status: stable
 state: pending
@@ -19,19 +19,22 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/cursor.rs
 estimated_loc: 230
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: db-py-async
     resource: src/rs/vertebra-db/src/py_async.rs
     title: "Shared Tokio runtime exports"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "PA-22 mutex poison recovery policy"
   - id: crate-mongodb
     resource: https://crates.io/crates/mongodb/3.10.2
     title: "mongodb::Cursor advance and current"
@@ -73,7 +76,7 @@ pub struct MongoCursorHandle {
 - `pub async fn next_batch(&self, max_docs: Option<usize>) -> Result<Vec<bson::Document>, MongoError>`
 - `pub async fn drain_all_raw(&self) -> Result<Vec<Vec<u8>>, MongoError>`
 - `pub async fn drain_all_docs(&self) -> Result<Vec<bson::Document>, MongoError>`
-- `pub async fn to_shm_arrow(&self, schema: Option<&[(String, String)]>) -> Result<ShmArrowBatchPart, MongoError>` (drains, then `parse_schema_specs` or `infer_schema_specs` with `projection`).
+- `pub async fn to_shm_arrow(&self, schema: Option<&[(String, String)]>) -> Result<ShmArrowBatchPart, MongoError>` — streams `Cursor<RawDocumentBuf>` directly into `StreamingArrowExporter` (`ShmArrowStreamWriter`) extracting only projected fields via `RawDocument::get` instead of calling `drain_all_docs()`. When `schema` is `Some`, streams every document immediately via `cursor.advance().await?` -> `exporter.push_raw_document(cursor.current())?`. When `schema` is `None`, buffers at most one `DEFAULT_ARROW_BATCH_ROWS` window of `RawDocumentBuf`s to call `infer_schema_specs_from_raw(&first_batch, self.projection())`, flushes those buffered raw docs into `StreamingArrowExporter`, and streams all subsequent cursor documents directly.
 - `pub async fn close(&self)` — marks closed and drops the cursor so the driver issues `killCursors`.
 
 ## Edge Cases & Error Semantics
@@ -82,6 +85,7 @@ pub struct MongoCursorHandle {
 - An exhausted cursor returns `None` or an empty `Vec` on later reads until `close()` is called.
 - `close()` is idempotent.
 - `max_docs == Some(0)` raises `ImproperConfiguration`.
+- Every `std::sync::Mutex` lock (if used alongside `tokio::sync::Mutex` for non-async state) MUST recover via `.unwrap_or_else(std::sync::PoisonError::into_inner)` or `vertebra_db::py_cursor::lock_state` per PA-22; never call `.lock().unwrap()` or `.lock().expect(...)` [^cleanup-spec].
 
 ## Public-Seam Test Blueprint
 
@@ -101,9 +105,9 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] Raw reads use `advance()` plus `current()` without decoding.
+- [ ] Raw reads use `advance()` plus `current()` without decoding, and `to_shm_arrow` streams directly into `StreamingArrowExporter` (`ShmArrowStreamWriter`) without `drain_all_docs()`.
 - [ ] `new_closed` exists as `pub(crate)` for later tests.
-- [ ] Closed reads raise `Interface`; `close()` is idempotent.
+- [ ] Closed reads raise `Interface`; `close()` is idempotent; any `std::sync::Mutex` lock recovers via `PoisonError::into_inner` or `vertebra_db::py_cursor::lock_state`.
 - [ ] `cursor::` tests and `cargo clippy` pass.
 
 ## Notes & Discoveries
@@ -111,5 +115,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 Live cursor iteration is covered by `t34`.
 
 [^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Shared Tokio runtime exports.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery policy.
 [^crate-mongodb]: https://crates.io/crates/mongodb/3.10.2
 [^crate-bson]: https://crates.io/crates/bson/3.1.0

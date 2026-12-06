@@ -10,10 +10,11 @@ state: planned
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
-depends_on_chapters: []
+depends_on_chapters:
+  - ch01-server-runtime
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 current_task: "ch08-rust-runtime:t01"
 last_verified_checkpoint: null
 last_reviewed_commit: null
@@ -57,7 +58,7 @@ sources:
 - `broker.rs`, `gcp_auth.rs`, vertebra-py `db.rs` and `asgi.rs`, and storage `store.rs` become module directories through pure moves [^scout-rust-runtime].
 - SHM layout asserts, `SAFETY` comments, ring orderings, and wire-decode `try_into().unwrap()` after length checks stay untouched [^lock-free-shm].
 - Every Rust edit to a PyO3 crate runs `make dev-ext EXT=<core|storage|bundler>` before Python tests, and the stubtest gate stays green [^ffi-gil] [^makefile].
-- PA-21, PA-22, PA-23, and PA-36 tasks stay `blocked` until the root register marks them approved; they chain `t24` -> `t20` -> `t21` -> `t22` -> `t23`, and a declined row makes its task `deferred`, which satisfies the next dependency [^root-spec].
+- PA-21 (`t20`), PA-22 (`t21`), PA-23 (`t22`), and PA-36 (`t23`) are approved (`state: pending`) and chain `t24` -> `t20` -> `t21` -> `t22` -> `t23`; `t25` follows `t21` to expose `RateLimiter.{remaining,reset_after}` for `ch02:t11` [^root-spec].
 - Parallel workers use `cargo test -p <crate>`; nobody runs `make rs-test` inside this chapter.
 - Typed error enums replacing `Result<_, String>` are out of scope [^root-spec].
 <!-- truth: end -->
@@ -75,7 +76,8 @@ After this chapter, each crate exposes only items with a production caller. Each
 - Native-name cleanup (`t11`) and a decomposed `dispatch_request_inner` (`t09`).
 - Audit-and-cut passes over files the scout did not reach (`t12`, `t13`).
 - Pure-move splits (`t14` to `t19`).
-- Blocked public changes for PA-21, PA-22, PA-23, and PA-36 knowledge-named dead items (`t20` to `t23`).
+- Approved public changes for PA-21, PA-22, PA-23, and PA-36 knowledge-named dead items (`t20` to `t23`).
+- Native `RateLimiter` introspection (`remaining`, `reset_after`) for `ch02:t11` (`t25`).
 - Knowledge and CHANGELOG sync (`t24`).
 
 ## 2. Requirements, Concrete Contracts & Architecture
@@ -107,7 +109,8 @@ Mutex poison handling under PA-22 uses the existing inline form `.lock().unwrap_
 - `is_instance_of` and `hasattr` calls in vertebra-py `asgi.rs`: ASGI app objects are duck-typed user input.
 - `ShmCache::validate_header_layout` magic, version, and capacity checks, except the header-v1 branch that PA-23 removes.
 - The 264 `saturating_*` and `checked_*` operations on SHM offsets and wire lengths.
-- `#[allow(dead_code)]` on Arc and Runtime keep-alive fields (`channel.rs`, `bundler/src/ssr.rs`), `mut_from_ref` in vertebra-py `queue_ring.rs`, and the cfg-gated `unreachable_code`/`unused_mut` allows in `shm.rs` and `ring_pair.rs`.
+- `#[allow(dead_code)]` on Arc and Runtime keep-alive fields (`channel.rs`), `mut_from_ref` in vertebra-py `queue_ring.rs`, and the cfg-gated `unreachable_code`/`unused_mut` allows in `shm.rs` and `ring_pair.rs`.
+- `VECTOR_FLAG_L2_NORMALIZED` (`vertebra-core/src/vector.rs:16`), `SseEvent::with_retry_ms`, and `SseEvent::with_comment` (`vertebra-http/src/sse.rs:66,72`, narrowed to `pub(crate)`).
 - Body-limit, multipart, and gRPC frame checks inside `response.rs::dispatch_request_inner`.
 - The SHM dispatch loop `ShmDispatcher::dispatch_shm_vec_from_shard_with_scratch` body.
 - `#[allow(clippy::too_many_arguments)]` on `#[pymethods]` whose Python keyword signature fixes the parameter count.
@@ -146,7 +149,7 @@ Mutex poison handling under PA-22 uses the existing inline form `.lock().unwrap_
 | Requirement | Tasks |
 | --- | --- |
 | R1 Boundary-only checks | `t12`, `t13` (audit scope) |
-| R3 One implementation | `t07`, `t08`, `t10`, `t21` |
+| R3 One implementation | `t07`, `t08`, `t10`, `t21`, `t25` |
 | R4 Dead code removal | `t01`, `t02`, `t03`, `t04`, `t05`, `t06`, `t12`, `t13`, `t20`, `t22`, `t23` |
 | R5 Readable files | `t03`, `t11`, `t12`, `t13` |
 | R6 File size | `t09`, `t14`, `t15`, `t16`, `t17`, `t18`, `t19` |
@@ -182,10 +185,11 @@ Mutex poison handling under PA-22 uses the existing inline form `.lock().unwrap_
 - [ ] ch08-rust-runtime:t22 — Remove header-v1 branch and rename batch loop callback (PA-23) (tasks/t22-remove-header-v1-and-rename-callback.md)
 - [ ] ch08-rust-runtime:t23 — Delete dead pub items named in knowledge chapters (PA-36) (tasks/t23-delete-knowledge-named-dead-pub.md)
 - [ ] ch08-rust-runtime:t24 — Sync knowledge chapter paths and symbols (tasks/t24-sync-knowledge-and-docs.md)
+- [ ] ch08-rust-runtime:t25 — Expose `remaining` and `reset_after` on native `RateLimiter` (tasks/t25-native-rate-limiter-introspection.md)
 
 ### Execution Order
 
-Independent lanes run in parallel: core (`t01`, `t03`, `t12`, `t14`), http (`t02`, `t04`, `t05`, `t09`, `t13`), storage and crypto (`t06`, `t07`, `t08`, `t10`, `t15`, `t18`, `t19`), and vertebra-py (`t16`, `t17`). `t07` follows `t03` (both edit `realtime.rs`), and `t11` follows `t07` (both edit vertebra-py `gcp_auth.rs` and `gcp_identity.rs`). `t24` runs after every unblocked task. Blocked tasks sit at the end of their same-file chains and run in one chain after approval: `t20`, `t21`, `t22`, `t23`.
+This chapter depends on `ch01-server-runtime` so `ch01:t20` records the benchmark baseline before Rust edits and `ch01:t18` finishes before `ch08:t20` edits `server/_asgi/_runner.py`. Independent lanes run in parallel: core (`t01`, `t03`, `t12`, `t14`), http (`t02`, `t04`, `t05`, `t09`, `t13`), storage and crypto (`t06`, `t07`, `t08`, `t10`, `t15`, `t18`, `t19`), and vertebra-py (`t16`, `t17`). `t07` follows `t03` (both edit `realtime.rs`), and `t11` follows `t07` (both edit vertebra-py `gcp_auth.rs` and `gcp_identity.rs`). `t24` runs after `t01`–`t19`. Approved public-change tasks sit at the end of their same-file chains and run in one chain: `t24` -> `t20` (also after `t12` on `transport/mod.rs`) -> `t21` -> `t22` -> `t23`; `t25` follows `t21` (serializing `telemetry.rs` and `_vertebra.pyi`).
 
 ### Fast Chapter Gate
 
@@ -203,7 +207,7 @@ Run `make dev-ext EXT=core`, `make dev-ext EXT=storage`, or `make dev-ext EXT=bu
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 24 tasks are planned and none has started. Tasks `t20` to `t23` are blocked on owner approval (PA-21, PA-22, PA-23, PA-36). Execution starts with `t01`, `t02`, `t06`, and `t16`, which have no dependencies.
+All 25 tasks are planned (`state: pending`; 0 blocked, 0 deferred; `plan_revision: 2`) and none has started. Execution begins after `ch01-server-runtime` with `t01`, `t02`, `t06`, and `t16`, which have no intra-chapter dependencies.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec: requirements, classification contract, and approval register.
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates.

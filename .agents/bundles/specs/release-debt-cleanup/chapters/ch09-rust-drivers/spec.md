@@ -10,10 +10,11 @@ state: planned
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
-depends_on_chapters: []
+depends_on_chapters:
+  - ch08-rust-runtime
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 current_task: "ch09-rust-drivers:t01"
 last_verified_checkpoint: null
 last_reviewed_commit: null
@@ -63,7 +64,7 @@ sources:
 <!-- truth: start -->
 - Scope is `src/rs/vertebra-{postgres,oracle,mysql,spanner,db,resp,mssql,bigquery,sqlite,duckdb,valkey,redis}/`: 12 crates, about 129K production and 55K test lines [^scout].
 - Every Python-visible name, argument, and pyclass `name=` stays the same unless a register row covers the change [^root-spec].
-- PA-22 (poison recovery), PA-24 (shared Redis and Valkey bodies), and PA-25 (MySQL test server feature) each own one or two `blocked` tasks [^root-spec].
+- PA-22 (`t30`, poison recovery), PA-24 (`t31`–`t32`, shared Redis and Valkey bodies), and PA-25 (`t33`, MySQL test server feature) are approved (`state: pending`) [^root-spec].
 - Shared code hoisted into `vertebra-db` sits behind its existing features: Arrow decode under `arrow-ffi`, Python helpers under `pyo3` [^db-cargo].
 - On `vertebra-db`, Redis enables `pyo3` and `rustls-provider`, Valkey enables `pyo3`, and `vertebra-resp` enables `rustls-provider` plus `pyo3` through its own `pyo3` feature. None of the three enables `arrow-ffi` or `arrow-shm`, so they never compile Arrow [^db-cargo].
 - Shared helpers on the Postgres row path stay generic and monomorphized; no `dyn` dispatch is added per row [^product-guidelines].
@@ -77,15 +78,15 @@ sources:
 
 The driver crates grew one engine at a time. Each crate carries its own copy of Arrow decode, cursor glue, and small utilities, and the Postgres crate repeats one response loop four times [^scout]. This chapter removes dead items and copies, puts shared glue in `vertebra-db` and `vertebra-resp`, and splits files above 2,300 lines.
 
-The chapter has no dependency on other chapters. Chapter `ch08-rust-runtime` shares PA-22 and owns the runtime crates; this chapter applies PA-22 only inside `vertebra-postgres`.
+This chapter depends on `ch08-rust-runtime` (serializing `ch08:t07`'s import fix in `vertebra-postgres/src/cloud/material.rs` before `ch09:t02` and guaranteeing `ch01:t20`'s baseline precedes Rust driver edits). Chapter `ch08-rust-runtime` shares PA-22 and owns the runtime crates; this chapter applies PA-22 only inside `vertebra-postgres`.
 
 ### 1.1 Chapter Scope & Deliverables
 
 - Dead `pub` items and compatibility aliases removed in `vertebra-{postgres,resp,mysql,mssql,oracle,spanner,db}`.
-- One `mark_closed` error helper and one generic response loop in `vertebra-postgres/src/session.rs` [^pg-session].
+- One `mark_closed` error helper, one generic response loop, and cached `codec_ctx: Arc<CodecContext>` in `vertebra-postgres/src/session.rs` [^pg-session].
 - Shared Arrow IPC decode, Python bytes extraction, small utilities, and cursor guard in `vertebra-db`.
-- Shared Redis and Valkey command bodies next to `vertebra-resp/src/client.rs::py_helpers` (blocked on PA-24) [^resp-client].
-- `MySQLWireTestServer` behind a Cargo feature in `vertebra-mysql/src/lib.rs` (blocked on PA-25) [^mysql-lib].
+- Shared Redis and Valkey command bodies next to `vertebra-resp/src/client.rs::py_helpers` (approved PA-24) [^resp-client].
+- `MySQLWireTestServer` behind a Cargo feature in `vertebra-mysql/src/lib.rs` (approved PA-25) [^mysql-lib].
 - Pure-move splits of `vertebra-postgres/src/{session,arrow,portal,copy}.rs`, `vertebra-oracle/src/{cursor,client}.rs`, `vertebra-duckdb/src/lib.rs`, `vertebra-sqlite/src/py_client.rs`, and the Spanner and MSSQL `lib.rs` files.
 
 ### 1.2 Relevant Knowledge
@@ -141,7 +142,7 @@ The chapter has no dependency on other chapters. Chapter `ch08-rust-runtime` sha
 - Adding `validate_set_options` to Valkey; that is a parity feature.
 - Merging `redis_hash_slot` and `valkey_hash_slot` Python signatures.
 - Typed error enums replacing `Result<_, String>`.
-- New `macro_rules!` generators for sync and async twins; twins share a core struct instead.
+- Cross-crate `macro_rules!` generators for sync and async twins; twins share core structs or crate-local helpers.
 - Runtime crates `vertebra-{core,http,py,bundler,storage}`; they belong to `ch08-rust-runtime`.
 
 ### Failure Modes / Invariants
@@ -204,9 +205,9 @@ The chapter has no dependency on other chapters. Chapter `ch08-rust-runtime` sha
 - [ ] ch09-rust-drivers:t16 — Add `SqliteClientError` constructors (tasks/t16-sqlite-error-constructors.md)
 - [ ] ch09-rust-drivers:t17 — Drop the `Py` struct prefix in Spanner, MSSQL, BigQuery (tasks/t17-pyclass-naming-gcp-mssql.md)
 - [ ] ch09-rust-drivers:t18 — Drop the `Py` struct prefix in Postgres (tasks/t18-pyclass-naming-postgres.md)
-- [ ] ch09-rust-drivers:t19 — Audit Postgres sync and async client twins (tasks/t19-audit-postgres-client-twins.md)
-- [ ] ch09-rust-drivers:t20 — Audit `vertebra-db` connection, dialer, and capsule code (tasks/t20-audit-db-internals.md)
-- [ ] ch09-rust-drivers:t21 — Audit clones, argument allows, and stale doc wording (tasks/t21-audit-clone-allow-docs.md)
+- [ ] ch09-rust-drivers:t19 — Deduplicate Postgres sync and async client twin helpers (tasks/t19-audit-postgres-client-twins.md)
+- [ ] ch09-rust-drivers:t20 — Cut `vertebra-db` connection, dialer, capsule, and cursor debt (tasks/t20-audit-db-internals.md)
+- [ ] ch09-rust-drivers:t21 — Cut driver clones, argument allows, and Spanner/BigQuery twin duplication (tasks/t21-audit-clone-allow-docs.md)
 - [ ] ch09-rust-drivers:t22 — Split Postgres `session.rs` into `session/` (tasks/t22-split-postgres-session.md)
 - [ ] ch09-rust-drivers:t23 — Split Postgres `arrow.rs` into `arrow/` (tasks/t23-split-postgres-arrow.md)
 - [ ] ch09-rust-drivers:t24 — Split Postgres `portal.rs` and `copy.rs` (tasks/t24-split-postgres-portal-copy.md)
@@ -225,10 +226,10 @@ The chapter has no dependency on other chapters. Chapter `ch08-rust-runtime` sha
 
 - `t01`, `t02`, `t03` start in parallel.
 - Postgres chain: `t02` -> `t04` -> {`t05`, `t06`}; `t06` -> `t07`; `t02` -> `t08`; `t02` -> `t18` -> `t19`.
-- Shared `vertebra-db` chain: `t03` -> `t09` -> `t10` -> `t11` -> `t12` -> `t13` -> {`t14`, `t15`}; `t12` -> `t16`; {`t10`, `t15`} -> `t17`; `t11` -> `t20`.
+- Shared `vertebra-db` chain: `t03` -> `t09` -> `t10` -> `t11` -> `t12` -> `t13` -> {`t14`, `t15`, `t20`}; `t12` -> `t16`; {`t10`, `t15`} -> `t17`.
 - `t21` runs after every logic cut. Splits `t22`-`t29` run after `t21`.
 - `t34` runs after the splits.
-- Blocked tasks sit at the end of their same-file chains and share `CHANGELOG.md`, so they run in one chain after `t34`: `t30` (also after `t07`, `t22`, `t24`), `t31` (also after `t01`, `t21`), `t32`, `t33` (also after `t03`, `t21`). A declined row makes its task `deferred`, which satisfies the next dependency.
+- Approved public-change tasks sit at the end of their same-file chains and share `CHANGELOG.md`, so they run in one chain after `t34`: `t30` (also after `t07`, `t22`, `t24`), `t31` (also after `t01`, `t21`), `t32`, `t33` (also after `t03`, `t21`).
 
 ### Fast Chapter Gate
 
@@ -248,7 +249,7 @@ Finish-time checks, never per task: `make rs-test`, `make postgres-bench-check`,
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 34 tasks are planned and none has started. Tasks `t30`-`t33` are `blocked` until the owner approves PA-22, PA-24, and PA-25. Execution starts with `t01`, `t02`, and `t03`.
+All 34 tasks are planned (`state: pending`; 0 blocked, 0 deferred; `plan_revision: 2`) and none has started. Execution begins after `ch08-rust-runtime` with `t01`, `t02`, and `t03`.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup specification, requirements R1-R9, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-drivers.md` — Scout audit: Rust Driver Crates.

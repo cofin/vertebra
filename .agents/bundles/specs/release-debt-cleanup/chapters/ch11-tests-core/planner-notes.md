@@ -9,7 +9,6 @@
 - `chapters/ch11-tests-core/tasks/t04-delete-dead-storage-fixtures.md`
 - `chapters/ch11-tests-core/tasks/t05-audit-export-pins-and-weak-asserts.md`
 - `chapters/ch11-tests-core/tasks/t06-parametrize-twins-and-env-hygiene.md`
-- `chapters/ch11-tests-core/tasks/t07-audit-unaudited-test-areas.md`
 - `chapters/ch11-tests-core/tasks/t08-decouple-agent-tests-from-privates.md`
 - `chapters/ch11-tests-core/tasks/t09-decouple-server-tests-from-privates.md`
 - `chapters/ch11-tests-core/tasks/t10-split-agent-core-tests.md`
@@ -33,9 +32,8 @@
 - t02 — Delete framework and utils tombstone, export-pin, and no-assert tests.
 - t03 — Delete runtime existence-only tests, four stubtest-covered native export tests, and the pytest rerun of `check_extras.py`.
 - t04 — Delete `src/py/tests/integration/storage/` (16 unused fixtures) and its two references.
-- t05 — Audit the rest of the scope for export pins and weak asserts, capped at about 300 deleted lines.
+- t05 — Cut 19 enumerated whole low-signal tests and 12 embedded pin/weak-assert blocks across 24 concrete files (including `embeddings/test_google_embedders.py:88-95,415-418,721-722`), with no blind sweep and no edits under `integration/`.
 - t06 — Parametrize sibling tests in six files and replace direct `os.environ` writes with `monkeypatch`.
-- t07 — Audit embeddings, codegen, data-app benchmark tests, `integration/db`, and `pytest.skip` reasons.
 - t08 — Drive `MCPCore` tests through `handle_payload` and the A2A REST test through real requests.
 - t09 — Drive server runner and hot-path tests through public dispatch and z-page entry points.
 - t10 — Split `test_core_and_observability.py` into `unit/agent/core/` and `unit/agent/test_telemetry.py`.
@@ -48,10 +46,10 @@
 - t17 — Split `test_packaging_and_pgo.py` into `unit/build/packaging/` and `unit/tools/` files.
 - t18 — Move DuckDB tests out of `test_gcs_token_refresh.py` into `unit/db/adapters/duckdb/test_gcs_auth.py` and Google embedder tests into `unit/embeddings/`.
 - t19 — Relocate build, codegen, cache, typing, and plugin-registry tests; rename queue doubles; update the `review_setup.py` allowlist.
-- t20 — Relocate top-level `test_utils_*`, bench, and review-setup tests; update the pre-commit filter.
+- t20 — Relocate top-level `test_utils_*` (keeping 38-line `test_utils_misc.py` intact as `utils/test_misc.py`), bench, and review-setup tests; update the pre-commit filter.
 - t21 — Move the three Litestar fast-path test files into `unit/extensions/litestar/`.
-- t22 — Blocked on PA-26: delete Makefile, CI, pyproject, zensical, CSS, and `build.rs` text pins and style scanners with no lint replacement.
-- t23 — Rewrite the polyglot test matrix chapter for the new layout.
+- t22 — PA-26 approved: delete brittle Makefile, `pyproject.toml`, `zensical.toml`, CSS, and style source-scanner pins while keeping the four high-signal release, CI-cache, status-check, and relocatable-server contract tests.
+- t23 — Rewrite the polyglot test matrix chapter for the new layout (runs after `t22`).
 
 ## Root Spec Issues
 

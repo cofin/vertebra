@@ -10,7 +10,7 @@ state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch10-tests-data:t05"
+  - "ch10-tests-data:t02"
   - "ch10-tests-data:t25"
 read_set:
   - src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py
@@ -41,8 +41,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
   - src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py
 estimated_loc: 900
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -54,7 +54,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec

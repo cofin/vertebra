@@ -3,7 +3,7 @@ type: Task
 id: "ch07-agent:t24"
 chapter_id: ch07-agent
 title: "Sync agent docs, knowledge, and changelog"
-description: "Update docs, knowledge chapters, and CHANGELOG.md for every path and behavior the unblocked ch07 tasks changed."
+description: "Update docs, knowledge chapters, and CHANGELOG.md for every path and behavior the internal ch07 tasks change."
 worksheet_format: compact
 status: stable
 state: pending
@@ -20,7 +20,6 @@ depends_on:
   - "ch07-agent:t08"
   - "ch07-agent:t10"
   - "ch07-agent:t11"
-  - "ch07-agent:t12"
   - "ch07-agent:t13"
   - "ch07-agent:t14"
   - "ch07-agent:t15"
@@ -51,8 +50,8 @@ files:
 tests:
   - "src/py/tests/unit/tools/test_docs_tooling.py"
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -82,7 +81,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Bring docs and knowledge in step with the unblocked tasks (R9)[^root-spec][^scout-agent]. Blocked tasks `t09`, `t20`, `t21`, `t22`, and `t23` carry their own doc and `CHANGELOG.md` edits.
+Bring docs and knowledge in step with the internal `ch07` tasks (R9)[^root-spec][^scout-agent]. Approved public-API tasks `t20`, `t21`, and `t23` run after `t24` and carry their own doc and `CHANGELOG.md` edits (`t09` and `t22` are deferred).
 
 ## Bounded Read Manifest
 
@@ -93,7 +92,7 @@ Bring docs and knowledge in step with the unblocked tasks (R9)[^root-spec][^scou
 
 - Knowledge chapters cite `agent/mcp/service.py`, `agent/runtime.py`, and `agent/core/sse.py` paths. Point each citation at the module that now holds the cited code (for example, `agent/mcp/_core/http.py`). Drop line numbers that no longer match.
 - `docs/reference/mcp.md` keeps `::: vertebra.agent.mcp.service.MCPCore`. Confirm the page still renders its public methods with `make docs` once before closing the chapter.
-- `CHANGELOG.md` gets entries only for observable changes from unblocked tasks: narrowed decode errors in the stdio bridge and A2A body parsing (`t05`, `t10`), and the lazy-export `ImportError` message (`t15`) if `t15` recorded a dependency on it.
+- `CHANGELOG.md` gets entries only for observable changes from internal tasks: narrowed decode errors in the stdio bridge and A2A body parsing (`t05`, `t10`), and the lazy-export `ImportError` message (`t15`) if `t15` recorded a dependency on it.
 - Write in present tense with no history notes.
 
 ## Test Matrix

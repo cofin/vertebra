@@ -10,8 +10,9 @@ state: pending
 priority: P2
 verification_strategy: static_validation
 depends_on:
-  - "ch12-tooling-enforcement:t20"
+  - "ch12-tooling-enforcement:t08"
   - "ch12-tooling-enforcement:t12"
+  - "ch12-tooling-enforcement:t20"
 read_set:
   - "pyproject.toml"
   - "tools/docs/scan_public_docstrings.py"
@@ -29,8 +30,8 @@ files:
 tests:
   - "src/py/tests/unit/tools/test_public_docstrings.py"
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -42,7 +43,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout

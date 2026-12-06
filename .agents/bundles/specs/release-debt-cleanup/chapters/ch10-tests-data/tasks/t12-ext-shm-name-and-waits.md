@@ -10,8 +10,7 @@ state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch10-tests-data:t06"
-  - "ch10-tests-data:t07"
+  - "ch10-tests-data:t03"
   - "ch10-tests-data:t09"
 read_set:
   - src/py/tests/unit/extensions/test_gcp_adapters_and_sqlalchemy.py
@@ -36,8 +35,8 @@ tests:
   - src/py/tests/unit/extensions/test_data_storage_integrations.py
   - src/py/tests/unit/extensions/test_worker_lanes.py
 estimated_loc: 150
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -49,7 +48,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec

@@ -11,6 +11,7 @@ priority: P3
 verification_strategy: characterization
 depends_on:
   - "ch05-sqlspec:t14"
+  - "ch05-sqlspec:t22"
 read_set:
   - src/py/vertebra/extensions/sqlspec/_driver.py
   - docs/reference/extensions.md
@@ -27,8 +28,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py
   - src/py/tests/unit/extensions/test_drop_in_names_and_generics.py
 estimated_loc: 3000
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -70,12 +71,12 @@ Apply the `_driver.py` split from scout section 3 [^scout]. Pure move. Class: `e
 
 ## Bounded Read Manifest
 
-- `_driver.py` after t14.
+- `_driver.py` after t14 and t22.
 - `docs/reference/extensions.md` mkdocstrings entries for `vertebra.extensions.sqlspec._driver.SyncAdapterConfig` and `AsyncAdapterConfig` [^ext-docs].
 
 ## Contracts & Edge Cases
 
-- `_driver/base.py`: `BaseSyncDriver`, `BaseAsyncDriver`, row sources, cursor contexts, deferred exception handlers, `InitializedConnections`, `LazyStoreAttr`, `_build_companion_index`.
+- `_driver/base.py`: `BaseSyncDriver`, `BaseAsyncDriver`, row sources, cursor contexts, deferred exception handlers, `InitializedConnections`, `LazyStoreAttr`, `_build_companion_index`, and `_arrow_cursor_to_pyarrow` (hoisted in t22).
 - `_driver/contexts.py`: the four connection and session contexts, `_record_exit_exception`, and the cleanup helpers from t13.
 - `_driver/config.py`: `_AdapterLifecycleMixin`, `SyncAdapterConfig`, `AsyncAdapterConfig`.
 - `_driver/__init__.py` re-exports every name engine modules import, so `vertebra.extensions.sqlspec._driver.SyncAdapterConfig` stays valid for the docs. Point the docs entries at `_driver.config` only if mkdocstrings needs the defining module.

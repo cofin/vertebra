@@ -2,61 +2,32 @@
 type: Task
 id: "ch05-sqlspec:t21"
 chapter_id: ch05-sqlspec
-title: "Audit engine modules: Postgres, Oracle, MySQL, MSSQL"
-description: "Line-by-line R1-R4 audit of driver.py, core.py, events.py, and data_dictionary.py for Postgres, Oracle, MySQL, MSSQL."
+title: "Clean up MSSQL core, Postgres events, and Oracle events"
+description: "Split build_connection_config in adapters/mssql/core.py, extract event decode helpers and direct channel reads in adapters/postgres/events.py, and narrow AQ exception handling and helpers in adapters/oracle/events.py."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P3
 verification_strategy: characterization
 depends_on:
-  - "ch05-sqlspec:t12"
+  - "ch05-sqlspec:t13"
 read_set:
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/driver.py
   - src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/data_dictionary.py
+  - src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py
+  - src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
 files:
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/oracle/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/driver.py
   - src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/events.py
-  - src/py/vertebra/extensions/sqlspec/adapters/mssql/data_dictionary.py
+  - src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py
+  - src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
 tests:
+  - src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py
   - src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py
   - src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
   - src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py
-  - src/py/tests/unit/extensions/test_sqlspec_bigquery.py
-  - src/py/tests/unit/extensions/test_sqlspec_bigquery_adapter.py
-  - src/py/tests/unit/extensions/test_sqlspec_spanner.py
-  - src/py/tests/unit/extensions/test_sqlspec_spanner_adapter.py
   - src/py/tests/unit/db/test_oracle_adapter.py
-estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 220
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -80,6 +51,12 @@ sources:
   - id: mssql-core
     resource: src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py
     title: "MSSQL SQLSpec core helpers"
+  - id: postgres-events
+    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py
+    title: "Postgres SQLSpec event backends"
+  - id: oracle-events
+    resource: src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
+    title: "Oracle SQLSpec AQ event backends"
 tags:
   - sqlspec
   - cleanup
@@ -87,44 +64,42 @@ tags:
   - over-check
 ---
 
-# Audit engine modules: Postgres, Oracle, MySQL, MSSQL
+# Clean up MSSQL core, Postgres events, and Oracle events
 
 ## Objective & Scope Boundary
 
-Cover the scout's evidence limit on per-engine modules for Postgres, Oracle, MySQL, MSSQL [^scout]. Class: `equivalent` for each cut. Requirements: R1-R5.
+Apply the targeted R1-R5 cuts verified across the Postgres, Oracle, MySQL, and MSSQL engine modules [^scout]. The remaining 13 modules in those four engines are clean and stay untouched. Class: `equivalent`. Requirements: R1-R5.
 
 ## Bounded Read Manifest
 
-- The 16 files in `files`, in full.
-- Split the 174-line function in `adapters/mssql/core.py` (scout section 3) into named private steps.
+- `adapters/mssql/core.py:419-592`: 174-line `build_connection_config` [^mssql-core].
+- `adapters/postgres/events.py:294-305,340,412-444,565-576,614,688-720`: channel probe and sync/async `dequeue` row and notify decoding [^postgres-events].
+- `adapters/oracle/events.py:517,523,526,552,664,749,767-778,896,983,1001-1012`: `_encode_aq_frame`, `_decode_aq_event`, unused `queue_store`, channel probe, and row decoding [^oracle-events].
 
 ## Contracts & Edge Cases
 
-- Look for: `isinstance`/`hasattr`/`getattr` with default/`callable`/`inspect.isawaitable` on values our code or stubs type (R1); `except Exception` or `suppress(Exception)` around our own code (R2); copies of helpers that already exist in `_adk.py`, `_driver.py`, `_leases.py`, or `vertebra/db` (R3); symbols with no caller after a repo-wide `git grep -n -F` plus `__all__`, docs, and config checks (R4).
-- Limit: the chapter keep list. Optional third-party imports, user callbacks, and `except BaseException` rollback blocks stay.
-- A symbol that appears in docs or a knowledge chapter is public. Do not cut it; list it under Root Spec Issues for a new register row.
-- Record each cut and each keep decision in `planner-notes.md` under the task id.
-- Driver row paths are per query. Changes there are removals only; run `make bench-micro` before and after.
+- `adapters/mssql/core.py:419-592`: split `build_connection_config` into `_merge_odbc_connection_string`, `_normalize_mssql_aliases_and_timeouts`, and `_apply_mssql_driver_features`, bringing every function under 80 lines.
+- `adapters/postgres/events.py:294-305,340,412-444,565-576,614,688-720`: read `event.channel` directly; extract `_row_to_event_message` and `_decode_pg_notify_event` so both sync and async `dequeue` drop under 80 lines.
+- `adapters/oracle/events.py:517,523,526,552,664,749,767-778,896,983,1001-1012`: narrow `except Exception:` in `_encode_aq_frame` and `_decode_aq_event` to `except (SQLSpecError, TypeError, ValueError):`; delete the unused `queue_store` parameter; read `raw_ev.channel` directly; extract `_row_to_oracle_event_message`.
+- Keep all public signatures, exception types, and driver-level keep-list probes intact.
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
-| Engine behavior | Listed test files | Same pass count as before |
-| Exception mapping | `map_*_exception` on each native error type | Same SQLSpec exception type |
+| MSSQL config building | ODBC connection string, aliases, timeouts, driver features | Identical normalized config dict |
+| Postgres events | Sync and async `dequeue` from table rows and `PG_NOTIFY` | Identical `EventMessage` payloads and channels |
+| Oracle AQ events | `_encode_aq_frame`, `_decode_aq_event`, row decode | Identical frames, messages, and error propagation |
 
 ## Verification
 
 ```bash
 uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec && uv run --no-sync pyright src/py/vertebra/extensions/sqlspec
 uv run --no-sync pytest \
+  src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py \
   src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py \
   src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py \
   src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py \
-  src/py/tests/unit/extensions/test_sqlspec_bigquery.py \
-  src/py/tests/unit/extensions/test_sqlspec_bigquery_adapter.py \
-  src/py/tests/unit/extensions/test_sqlspec_spanner.py \
-  src/py/tests/unit/extensions/test_sqlspec_spanner_adapter.py \
   src/py/tests/unit/db/test_oracle_adapter.py \
   -q --tb=short
 ```
@@ -133,11 +108,15 @@ Run `make bench-micro` before the first edit and after the last; compare with `m
 
 ## Acceptance Criteria
 
-- No function in the 16 files exceeds 80 lines, or `planner-notes.md` records the keep reason.
+- `build_connection_config` and its three helpers in `adapters/mssql/core.py` are each under 80 lines.
+- Sync and async `dequeue` in `adapters/postgres/events.py` are each under 80 lines and read `event.channel` directly.
+- `adapters/oracle/events.py` has narrowed AQ `except` clauses, no unused `queue_store` parameter, direct `raw_ev.channel` reads, and shared `_row_to_oracle_event_message`.
 - The Verification commands pass. Pass counts match the pre-task run, minus tests deleted on purpose.
 
-Provenance: [^root-spec], [^mssql-core].
+Provenance: [^root-spec].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
 [^mssql-core]: `src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py` — MSSQL SQLSpec core helpers.
+[^postgres-events]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/events.py` — Postgres SQLSpec event backends.
+[^oracle-events]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py` — Oracle SQLSpec AQ event backends.

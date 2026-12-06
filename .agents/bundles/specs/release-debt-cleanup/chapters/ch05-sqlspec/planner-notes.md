@@ -14,7 +14,6 @@
 - `chapters/ch05-sqlspec/tasks/t09-share-adk-twin-members-duckdb-oracle.md`
 - `chapters/ch05-sqlspec/tasks/t10-share-adk-twin-members-bigquery-spanner.md`
 - `chapters/ch05-sqlspec/tasks/t11-adk-missing-table-helper.md`
-- `chapters/ch05-sqlspec/tasks/t12-direct-native-transaction-calls.md`
 - `chapters/ch05-sqlspec/tasks/t13-typed-connection-contexts.md`
 - `chapters/ch05-sqlspec/tasks/t14-config-shared-members-sqlite-duckdb-mysql-mssql.md`
 - `chapters/ch05-sqlspec/tasks/t15-config-shared-members-postgres-oracle-bigquery-spanner.md`
@@ -48,21 +47,22 @@
 - t06: Per-kind core bases in `_adk.py` hold no-I/O members of the Adapter and Cloud twins (finding 1).
 - t07-t10: Per-engine ADK twins keep only I/O methods, two engines per task (finding 1).
 - t11: One sync and one async missing-table decorator for ADK stores; `_litestar.py` stays inline (finding 15).
-- t12: Delete the never-set `_prefer_row_arrow_fallback` flag (finding 10). Connection probes stay because documented adapter configs accept custom `connection_type` classes. Hot path.
-- t13: Generic connection contexts; delete pass-through overrides; one MySQL/MSSQL rollback and reset helper pair that keeps today's probes and fallbacks (finding 7).
+- t13: Delete the never-set `_prefer_row_arrow_fallback` flag in `_driver.py` (finding 10), make the four context bases generic, delete pass-through overrides, and merge the MySQL/MSSQL rollback and reset helpers while keeping custom `connection_type` probes and fallbacks (finding 7). Hot path.
 - t14-t15: Per-engine config mixins hold no-I/O members; Spanner long function split (finding 8, section 3).
 - t16: `_leases.py` shared by `provider.py` and `proxy.py`, keeping every probe (finding 11).
 - t17: Provider I/O methods move to `SQLSpecSyncProvider` and `SQLSpecAsyncProvider`; request handlers split per operation (finding 12, equivalent part).
-- t18: `lazy_exports` in ten `__init__.py` files with every name kept (finding 13, PA-14 decline path).
+- t18: `lazy_exports` in ten `__init__.py` files with every name kept (finding 13, PA-14 declined).
 - t19: SQLSpec Spanner core imports `farm_fingerprint64` from `vertebra.db.adapters.spanner._farmhash`; copy deleted; `farmhash_fingerprint64` stays in `core.py::__all__` as that import (finding 14).
-- t20-t22: Line-by-line R1-R4 audits of modules the scout covered only by counts; MSSQL core long function split.
+- t20: Targeted R1/R2/R4 cuts in `plugin.py` and `events.py` (`storage.py` and `_reconcile.py` audited clean).
+- t21: Targeted R1-R5 cuts in `mssql/core.py` (split 174L `build_connection_config`), `postgres/events.py`, and `oracle/events.py` (remaining 13 Postgres/Oracle/MySQL/MSSQL engine modules audited clean).
+- t22: Targeted R1-R5 cuts in `bigquery/{core,driver}.py`, `spanner/{driver,events,core}.py`, `duckdb/{driver,core}.py`, and `_driver.py` (`_arrow_cursor_to_pyarrow` hoisted; remaining 9 SQLite/DuckDB/BigQuery/Spanner modules audited clean).
 - t23-t27: Pure-move package splits of `_adk.py`, engine `adk.py` files, `_driver.py`, and `provider.py`.
-- t28-t29: Layout pass on top-level and adapter modules (finding 16).
+- t28-t29: Layout pass on top-level and adapter modules (finding 16); `t29` runs after `t18` to avoid `adapters/<engine>/__init__.py` overlap.
 - t30: Docs reference paths, knowledge chapter, and CHANGELOG.
-- t31 (blocked, PA-12): Narrow provider `upstream=` to SQLSpec configs and drivers.
-- t32 (blocked, PA-13): Strict cleanup on every engine; `_strict_cleanup` removed (finding 9).
-- t33 (blocked, PA-14): Drop root adapter re-exports. Recommendation is decline, which turns it `deferred`.
-- t34 (blocked, PA-09): Type `_leases.py` with the ch03 lease protocols and delete the broker probes; depends on ch03 `t26`.
+- t31 (pending, PA-12 approved): Narrow provider `upstream=` to SQLSpec configs and drivers.
+- t32 (pending, PA-13 approved): Strict cleanup on every engine; `_strict_cleanup` removed (finding 9).
+- t33 (deferred, PA-14 declined): Drop root adapter re-exports. Deferred by user decision; root adapter re-exports stay.
+- t34 (pending, PA-09 approved): Type `_leases.py` with the ch03 lease protocols and delete the broker probes; depends on ch03 `t26`.
 
 ## Root Spec Issues
 

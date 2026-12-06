@@ -3,14 +3,13 @@ type: Task
 id: "ch02-framework:t17"
 chapter_id: ch02-framework
 title: "Reorder top-level framework modules and trim docstrings"
-description: "Apply module and class layout order to top-level framework modules, move single-class helpers onto their class, move _is_plugin and _run_dynamic_plugin_init below Vertebra, and trim restating property docstrings."
+description: "Apply module and class layout order to top-level framework modules plus security/ and params/, move single-class helpers onto their class, move _is_plugin and _run_dynamic_plugin_init below Vertebra, and trim restating property docstrings."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P2
 verification_strategy: characterization
 depends_on:
-  - "ch02-framework:t02"
   - "ch02-framework:t13"
   - "ch02-framework:t14"
   - "ch02-framework:t15"
@@ -50,8 +49,8 @@ tests:
   - src/py/tests/unit/framework/test_plugins.py
   - src/py/tests/unit/framework/test_typing.py
 estimated_loc: 400
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -62,7 +61,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -81,7 +80,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Class `equivalent`; mechanical. Apply the layout pattern [^layout-pattern] to the files listed in `files`:
+Class `equivalent`; mechanical. Apply the layout pattern [^layout-pattern] to the files listed in `files:` after all logic cuts, PA-04/06/07 removals, and `security/` + `params/` package splits are complete:
 
 - Module order: docstring, imports, `TYPE_CHECKING`, `__all__`, public symbols, then private symbols.
 - Class order: slots, `__init__`, properties, public methods, private methods.
@@ -91,11 +90,9 @@ Class `equivalent`; mechanical. Apply the layout pattern [^layout-pattern] to th
 
 The scout found 24 of 54 files with a public symbol after a private one and 116 restating property docstrings [^scout-framework].
 
-This task runs before the blocked tasks. Request probes, compat names, and the Python rate limiter that PA-04, PA-06, and PA-07 later remove move with their surrounding code and stay unchanged.
-
 ## Bounded Read Manifest
 
-- Files in `files`
+- Files in `files:`
 - `.agents/bundles/knowledge/patterns/python/module-and-class-layout.md`
 
 ## Contracts & Edge Cases
@@ -108,8 +105,7 @@ This task runs before the blocked tasks. Request probes, compat names, and the P
 
 | Case | Test |
 | --- | --- |
-| Behavior unchanged | the test files in `tests` |
-
+| Behavior unchanged | the test files in `tests:` |
 
 ## Verification
 

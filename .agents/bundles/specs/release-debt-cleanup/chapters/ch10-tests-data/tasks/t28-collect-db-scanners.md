@@ -10,13 +10,10 @@ state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch10-tests-data:t03"
+  - "ch10-tests-data:t01"
   - "ch10-tests-data:t13"
   - "ch10-tests-data:t17"
   - "ch10-tests-data:t18"
-  - "ch10-tests-data:t19"
-  - "ch10-tests-data:t20"
-  - "ch10-tests-data:t21"
 read_set:
   - src/py/tests/unit/db/test_import_boundaries.py
   - src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py
@@ -52,8 +49,8 @@ tests:
   - src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py
   - src/py/tests/unit/db/test_pg_dataplane_and_datafusion.py
 estimated_loc: 500
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -65,7 +62,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: root-spec

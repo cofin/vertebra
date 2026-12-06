@@ -32,8 +32,8 @@ files:
   - .agents/bundles/knowledge/gotchas/pyo3-and-python-runtime.md
 tests: []
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -64,7 +64,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Apply R9 for this chapter's unblocked tasks [^root-spec]. Blocked tasks t23 to t25 carry their own `CHANGELOG.md` entries.
+Apply R9 for this chapter's core cleanup tasks [^root-spec]. Approved PA tasks `t23` and `t25` carry their own `CHANGELOG.md` entries (`t24` is deferred).
 
 - `CHANGELOG.md`: one internal entry listing the new private modules (`_web/{host_bind,asgi_headers,wsgi_fastpath,state,offload,vite,docs}.py`, `litestar/{_handlers,_direct_plan,_responses,cli}.py`, `grpc/{status,framing,registry,proto,plugin}.py`) and the removed `_web/asgi_starlette.py`.
 - Knowledge chapters: replace links to `litestar/fastpath.py` symbols that moved, `grpc/__init__.py` implementation links, `_web/asgi_starlette.py`, and `_web/fastpath_base.py` helpers with the new paths.

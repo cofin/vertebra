@@ -20,8 +20,8 @@ tests:
   - src/py/tests/unit/framework/test_queue_plugin.py
   - src/py/tests/unit/framework/test_email_providers.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -65,7 +65,7 @@ Class `equivalent` [^scout-framework].
 - An empty scheme still selects memory.
 - Unknown kinds and schemes still raise `UnsupportedBackendError` with the same message text.
 - Kind matching stays case-insensitive.
-- `EmailService.send` stays unchanged; blocked task `t10` removes it under PA-06. `QueueService` and `MemoryQueueBackend` stay in `queues/base.py`; blocked task `t16` moves them under PA-30.
+- `EmailService.send` stays (preserved public API). `QueueService` and `MemoryQueueBackend` stay in `queues/base.py` here; `t16` moves them under approved PA-30.
 
 ## Test Matrix
 

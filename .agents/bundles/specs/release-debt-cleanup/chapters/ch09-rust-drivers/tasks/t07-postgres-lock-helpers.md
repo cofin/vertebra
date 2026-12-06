@@ -21,8 +21,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/physical_pool.rs"
   - "src/rs/vertebra-postgres/tests/pool_reset.rs"
 estimated_loc: 150
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -50,7 +50,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`session.rs` has 49 and `pool.rs` 18 `.lock().expect("… poisoned")` calls (finding 3) [^scout]. Route each through one private method per owning type. Class `equivalent`: the panic stays until PA-22 is approved (`t30`).
+`session.rs` has 49 and `pool.rs` 18 `.lock().expect("… poisoned")` calls (finding 3) [^scout]. Route each through one private method per owning type. Class `equivalent`: the panic behavior stays here and `t30` switches it to PA-22 poison recovery.
 
 Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 

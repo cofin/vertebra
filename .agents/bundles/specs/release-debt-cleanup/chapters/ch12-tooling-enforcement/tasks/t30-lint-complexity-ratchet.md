@@ -11,7 +11,6 @@ priority: P2
 verification_strategy: characterization
 depends_on:
   - "ch12-tooling-enforcement:t29"
-  - "ch12-tooling-enforcement:t32"
 read_set:
   - "pyproject.toml"
 files:
@@ -21,8 +20,8 @@ files:
   - "CHANGELOG.md"
 tests: []
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -34,7 +33,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -56,7 +55,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-At default thresholds, `C901` reports 442 production hits and `PLR0912` 251 [^scout]. This task implements the complexity part of PA-28 as a ratchet: thresholds start high and only go down.
+At default thresholds, `C901` reports 442 production hits and `PLR0912` 251 [^scout]. This task implements the approved complexity part of PA-28 as a ratchet: thresholds start high and only go down [^root-spec].
 
 ## Bounded Read Manifest
 
@@ -70,7 +69,6 @@ At default thresholds, `C901` reports 442 production hits and `PLR0912` 251 [^sc
 - Per-request and per-query functions keep their inline form when a helper would add a call frame; raise the threshold rather than split them, and record the function.
 - `per-file-ignores`: `"src/py/tests/**" = ["C901", "PLR0911", "PLR0912", "PLR0915"]`.
 - Run `make bench-micro` before and after if any hot-path function changes.
-- If PA-28 is declined, mark `deferred` with `deferred_by: "user"`.
 - Add one `CHANGELOG.md` entry under the unreleased heading for this change, in the same commit.
 
 ## Test Matrix

@@ -25,8 +25,8 @@ files:
 tests:
   - src/py/tests/unit/extensions/test_drop_in_names_and_generics.py
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -66,7 +66,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement register row PA-14 if approved [^root-spec]. The recommendation is decline; t18 already covers the plumbing. A declined row turns this task `deferred` with `deferred_by: "user"`. Class: `behavior_change`, public. Requirement: R3.
+Deferred by user decision: register row PA-14 is declined so root adapter re-exports remain at `vertebra.extensions.sqlspec`, and `t18` covers the `lazy_exports` plumbing [^root-spec]. Class: `behavior_change`, public. Requirement: R3.
 
 ## Bounded Read Manifest
 

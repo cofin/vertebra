@@ -19,8 +19,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 290
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: oracle-dsn
@@ -143,6 +143,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 - `db2://` and `db2s://` parse with IBM `security` mapping, and downgrade combinations fail in `validate()`.
 - Static GSSAPI tokens force a one-connection pool; providers do not.
 - `Debug` output never shows passwords or token bytes.
+
+## Notes & Discoveries
+
+- `Db2ClientConfig::validate` caps `pool_max_size` at `1` for `Db2TokenSource::Static` so `Db2PoolCore` (`t10`) enforces single-connection reuse without duplicating token rules.
 
 [^oracle-dsn]: `src/rs/vertebra-oracle/src/lib.rs` — Reference DSN parser rejecting :memory: and NUL bytes.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Parent spec REQ-30 and REQ-31 contracts.

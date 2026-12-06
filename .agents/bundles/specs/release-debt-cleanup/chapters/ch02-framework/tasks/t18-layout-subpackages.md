@@ -11,10 +11,8 @@ priority: P2
 verification_strategy: characterization
 depends_on:
   - "ch02-framework:t04"
-  - "ch02-framework:t05"
-  - "ch02-framework:t06"
-  - "ch02-framework:t12"
   - "ch02-framework:t13"
+  - "ch02-framework:t16"
 read_set:
   - "src/py/vertebra/framework/queues/"
   - "src/py/vertebra/framework/email/"
@@ -41,8 +39,8 @@ tests:
   - src/py/tests/unit/framework/test_ssr.py
   - src/py/tests/unit/framework/test_inertia_middleware.py
 estimated_loc: 400
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -53,7 +51,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -72,20 +70,18 @@ tags:
 
 ## Objective & Scope Boundary
 
-Class `equivalent`; mechanical. Apply the layout pattern [^layout-pattern] to the files listed in `files`:
+Class `equivalent`; mechanical. Apply the layout pattern [^layout-pattern] to the files listed in `files:` after all subpackage logic cuts (`t04`, `t05`, `t06`, `t08`, `t09`, `t13`) and the `queues/base.py` split (`t16`) are complete:
 
 - Module order: docstring, imports, `TYPE_CHECKING`, `__all__`, public symbols, then private symbols.
 - Class order: slots, `__init__`, properties, public methods, private methods.
 - Move a module-level private helper used by one class onto that class as a private method or `staticmethod`.
 - Trim property docstrings that restate the name ("Return the ...") to a short noun phrase that adds the unit, range, or meaning.
 
-The scout found 24 of 54 files with a public symbol after a private one and 116 restating property docstrings [^scout-framework].
-
-This task runs before the blocked tasks. `queues/base.py` is still one module here, because `t16` waits on PA-30. The queue `_executor` path, `decode_entry_envelope`'s `except Exception`, the SES `try`/`except`, and `EmailService.send` stay unchanged; `t08`, `t09`, and `t10` remove them later.
+The scout found 24 of 54 files with a public symbol after a private one and 116 restating property docstrings [^scout-framework], including `queues/base.py`, `auth/oauth.py`, `auth/passkeys.py`, and `realtime_auth.py`.
 
 ## Bounded Read Manifest
 
-- Files in `files`
+- Files in `files:`
 - `.agents/bundles/knowledge/patterns/python/module-and-class-layout.md`
 
 ## Contracts & Edge Cases
@@ -98,9 +94,7 @@ This task runs before the blocked tasks. `queues/base.py` is still one module he
 
 | Case | Test |
 | --- | --- |
-| Behavior unchanged | the test files in `tests` |
-
-Examples from the scout: `queues/base.py` puts a private symbol before the first public one; `auth/oauth.py` does the same [^scout-framework].
+| Behavior unchanged | the test files in `tests:` |
 
 ## Verification
 

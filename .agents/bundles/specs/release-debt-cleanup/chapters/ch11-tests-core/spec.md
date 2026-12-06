@@ -17,15 +17,15 @@ depends_on_chapters:
   - ch08-rust-runtime
   - ch10-tests-data
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 current_task: ch11-tests-core:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
+updated_at: "2026-12-06T03:50:00Z"
+generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
   - tests
@@ -68,7 +68,7 @@ sources:
 - Organization is the larger problem: eight catch-all files hold 20.3K lines, and about 14 files sit in the wrong directory [^scout-tests-other].
 - Every test file ends at `tests/unit/<pkg>/test_<module>.py`, mirroring `src/py/vertebra/<pkg>/<module>.py` [^test-strength].
 - Source scanners move into `unit/test_import_boundaries.py`. Import-boundary gates there are permanent; only the `schema_components`, function-scoped-import, and `eval` scanners leave, in the chapter 12 tasks that enable `TID251`, `PLC0415`, and `S307` [^root-spec].
-- Config text pins and style scanners with no lint replacement are deleted only under register row PA-26, in a blocked task.
+- PA-26 is approved: `t22` deletes brittle Makefile, `pyproject.toml`, `zensical.toml`, CSS, and style source-scanner pins while keeping the four high-signal release, CI-cache, status-check, and relocatable-server contract tests.
 - Logic cuts run before pure moves. Each move updates every reference to the old path in the same commit, because `review_setup` fails on a broken bundle source [^review-setup].
 - Tests whose names contain `_and_` are not split; the root spec lists that as a non-goal [^root-spec].
 <!-- truth: end -->
@@ -81,12 +81,12 @@ The chapter runs after `ch01-server-runtime`, `ch02-framework`, `ch07-agent`, `c
 
 ### 1.1 Chapter Scope & Deliverables
 
-- Low-signal cuts: tombstones, export pins, existence-only tests, a dead fixture package, and a duplicate `check_extras` run (`t02` to `t05`, `t07`).
+- Low-signal cuts: tombstones, enumerated export pins, weak asserts, embedder pins, existence-only tests, a dead fixture package, and a duplicate `check_extras` run (`t02` to `t05`).
 - One scanner file, `src/py/tests/unit/test_import_boundaries.py`, with permanent gates and the three rule-replaced scanners handed to chapter 12 (`t01`).
 - Parametrized sibling tests and environment hygiene (`t06`).
 - Tests that drive public entry points instead of private `MCPCore`, A2A, and worker helpers (`t08`, `t09`).
 - Split catch-all files and relocated misplaced files (`t10` to `t21`).
-- PA-26 config-pin deletions (`t22`, blocked).
+- Approved PA-26 brittle config-pin deletions with four high-signal release/CI/packaging tests kept (`t22`).
 - Present-tense test matrix chapter (`t23`).
 
 ### 1.2 Code Analysis & Seam Summary
@@ -153,6 +153,7 @@ Path references outside tests that a move must update:
 - `unit/build/test_packaging_and_pgo.py::test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete` and `::test_pyproject_sqlalchemy_dialect_entry_points_resolve`.
 - `test_optional_dependency_literals_name_declared_extras` and its helper chain: `check_extras.py` does not check malformed literals.
 - Wall-clock sleeps in scope: each one simulates work duration or polls a subprocess under a deadline.
+- `unit/tools/test_bench_infrastructure.py::test_release_workflow_guards_sdist_pypi_and_git_pins`, `::test_ci_jobs_behind_build_native_state_their_own_status_check`, `::test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves`, and `unit/build/packaging/` `test_build_rs_and_maturin_wheel_include_for_relocatable_server`: high-signal release, CI, and relocatable-server contract guards carved out of PA-26 in `t22`.
 - `unit/framework/test_app.py::test_welcome_page_assets_shipped_in_package_data`: it reads packaged assets through `importlib.resources`.
 
 ### 2.4 Non-Goals / Out-of-Scope
@@ -176,7 +177,6 @@ Path references outside tests that a move must update:
 | A knowledge chapter `sources:` entry names a moved file | Update it in the same commit; `review_setup validate` fails on broken sources. |
 | A target module was renamed by chapters 1, 2, or 7 | Name the test file after the current module and record the mapping in the commit body. |
 | A test listed for deletion no longer exists | Skip it; an earlier chapter already removed it. |
-| PA-26 is declined | `t22` becomes `deferred` with `deferred_by: "user"`; moved pin tests stay in their new files. |
 | Collected counts differ after a move | Stop and find the lost or duplicated test before committing. |
 
 ## 3. Documentation & OKF Knowledge Plan
@@ -197,7 +197,7 @@ Path references outside tests that a move must update:
 | `.agents/bundles/knowledge/domains/framework/framework-extension-limitations.md` | `t19` | `_queue_doubles.py` name. |
 | `.agents/skills/review-python-framework/references/layout-and-serializers.md` | `t19` | `unit/test_typing.py` path. |
 | `docs/usage/a2a-and-workflows.md` | `t11` | `providers/test_live.py` path. |
-| `CHANGELOG.md` | `t22` | One PA-26 line on approval. |
+| `CHANGELOG.md` | `t22` | One PA-26 line. |
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -205,11 +205,11 @@ Path references outside tests that a move must update:
 | --- | --- |
 | Root R4 dead code | `t04` |
 | Root R6 file size | `t10`, `t11`, `t12`, `t14`, `t15`, `t16`, `t17`, `t18` |
-| Root R7 test signal | `t02`, `t03`, `t05`, `t06`, `t07`, `t22` |
+| Root R7 test signal | `t02`, `t03`, `t05`, `t06`, `t22` |
 | Root R7 mirrored layout | `t10` to `t21` |
 | Root R8 enforcement hand-off | `t01` |
 | Root R9 docs | `t04`, `t10` to `t21`, `t23` |
-| C1 | `t02`, `t03`, `t05`, `t07` |
+| C1 | `t02`, `t03`, `t05` |
 | C2 | `t01`, `t22` |
 | C3, C4, C5 | `t10` to `t21` |
 | C6 | `t08`, `t09` |
@@ -222,9 +222,8 @@ Path references outside tests that a move must update:
 - [ ] t02 — Delete framework and utils tombstone and export-pin tests (tasks/t02-delete-framework-tombstones.md)
 - [ ] t03 — Delete runtime existence, stubtest-covered, and duplicate-lint tests (tasks/t03-delete-runtime-existence-tests.md)
 - [ ] t04 — Delete the unused integration storage fixture package (tasks/t04-delete-dead-storage-fixtures.md)
-- [ ] t05 — Audit and cut remaining export pins and weak asserts (tasks/t05-audit-export-pins-and-weak-asserts.md)
+- [ ] t05 — Cut enumerated export pins, weak asserts, and embedder pins (tasks/t05-audit-export-pins-and-weak-asserts.md)
 - [ ] t06 — Parametrize sibling tests and fix environment hygiene (tasks/t06-parametrize-twins-and-env-hygiene.md)
-- [ ] t07 — Audit and cut unaudited test areas (tasks/t07-audit-unaudited-test-areas.md)
 
 ### Public Entry Points in Tests
 
@@ -254,10 +253,10 @@ Path references outside tests that a move must update:
 ### Task Order
 
 - `t01`, `t02`, `t03`, `t04` are independent and start first.
-- `t05` follows `t01` to `t03`; `t06`, `t07`, `t08`, `t09`, `t14`, `t15`, and `t21` follow `t05`.
+- `t05` follows `t01` to `t03`; `t06`, `t08`, `t09`, `t10`, `t14`, `t15`, `t17`, `t18`, `t19`, and `t21` follow `t05`.
 - Agent moves chain `t10` -> `t11` -> `t12` -> `t13`; `t12` also needs `t08`.
-- `t16` needs `t09` and `t14`; `t17` needs `t03`; `t18` needs `t07`; `t19` needs `t02`, `t06`, `t07`; `t20` needs `t06`, `t15`, `t17`.
-- `t22` runs after the moves of the files it edits (`t14`, `t17`, `t19`, `t20`), so its block never holds up a move.
+- `t16` needs `t09` and `t14`; `t17` needs `t03` and `t05`; `t18` needs `t01` and `t05`; `t19` needs `t02`, `t05`, `t06`, and `t17`; `t20` needs `t06`, `t15`, and `t17`.
+- `t22` runs after the moves of the files it edits (`t01`, `t14`, `t17`, `t19`, `t20`), and `t23` runs last after `t04`, `t10` to `t22`.
 - `t01`, `t18`, `t19`, and `t21` write under `unit/db/` or `unit/extensions/` at the paths chapter 10 leaves; the chapter-level dependency on `ch10-tests-data` orders them.
 
 ### Fast Chapter Gate (`< 60s`)
@@ -273,7 +272,7 @@ Full `make py-test` and `make check` run only at `/flow:finish`. CI also runs My
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 23 tasks are planned and none has started. `t22` is blocked on PA-26. Execution starts with `t01` to `t04` once chapters 1, 2, 7, 8, and 10 are complete. Pytest settings come from `pyproject.toml` [^pyproject].
+All 22 tasks are planned (`0` blocked, `0` deferred) and none has started. PA-26 is approved and `t22` is pending. Execution starts with `t01` to `t04` once chapters 1, 2, 7, 8, and 10 are complete. Pytest settings come from `pyproject.toml` [^pyproject].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R7, and Owner Approval Register.
 [^scout-tests-other]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: Core, Agent, and Integration Tests.

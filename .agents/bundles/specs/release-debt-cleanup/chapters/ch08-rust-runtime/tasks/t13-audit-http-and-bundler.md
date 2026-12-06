@@ -3,7 +3,7 @@ type: Task
 id: "ch08-rust-runtime:t13"
 chapter_id: ch08-rust-runtime
 title: "Audit and cut http assets, SSE, config, and bundler"
-description: "Audit vertebra-http assets.rs, sse.rs, config.rs, and the vertebra-bundler sources for dead items, wrappers, restating comments, and swallowed errors, and remove the crate-wide useless_conversion allow in the bundler."
+description: "Cut dead SSE/asset helpers and per-request allocations in vertebra-http assets.rs, sse.rs, and config.rs, remove unused allows in vertebra-bundler, and share drain_hmr_events."
 worksheet_format: compact
 status: stable
 state: pending
@@ -15,30 +15,28 @@ read_set:
   - src/rs/vertebra-http/src/assets.rs
   - src/rs/vertebra-http/src/sse.rs
   - src/rs/vertebra-http/src/config.rs
+  - src/rs/vertebra-http/tests/it/sse_hub.rs
   - src/rs/vertebra-bundler/src/lib.rs
   - src/rs/vertebra-bundler/src/bundler.rs
+  - src/rs/vertebra-bundler/src/hmr.rs
   - src/rs/vertebra-bundler/src/ssr.rs
   - src/py/vertebra/_bundler.pyi
 files:
   - src/rs/vertebra-http/src/assets.rs
   - src/rs/vertebra-http/src/sse.rs
   - src/rs/vertebra-http/src/config.rs
+  - src/rs/vertebra-http/tests/it/sse_hub.rs
   - src/rs/vertebra-bundler/src/lib.rs
   - src/rs/vertebra-bundler/src/bundler.rs
-  - src/rs/vertebra-bundler/src/config.rs
-  - src/rs/vertebra-bundler/src/css.rs
-  - src/rs/vertebra-bundler/src/declarations.rs
-  - src/rs/vertebra-bundler/src/errors.rs
   - src/rs/vertebra-bundler/src/hmr.rs
-  - src/rs/vertebra-bundler/src/precompress.rs
   - src/rs/vertebra-bundler/src/ssr.rs
 tests:
   - src/rs/vertebra-http/tests/it/assets_and_observability.rs
   - src/rs/vertebra-http/tests/it/sse_hub.rs
   - src/rs/vertebra-http/tests/it/hmr.rs
-estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 220
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -61,23 +59,33 @@ tags:
 
 ## Objective & Scope Boundary
 
-The scout did not review `assets.rs` (2,422 lines), `sse.rs`, `config.rs`, most of vertebra-http beyond `response.rs` and the dispatcher, or the bundler (2,386 lines) [^scout-rust-runtime]. Audit these files and cut what has evidence. Remove `#![allow(clippy::useless_conversion)]` from `vertebra-bundler/src/lib.rs` and fix the sites Clippy then reports. Class: `equivalent` only.
+Apply concrete `equivalent` cuts and allocation removals in `vertebra-http/src/{assets.rs,sse.rs,config.rs}` and `vertebra-bundler/src/{lib.rs,ssr.rs,bundler.rs,hmr.rs}` [^scout-rust-runtime].
 
 ## Bounded Read Manifest
 
-- The listed http and bundler files in full.
-- `_bundler.pyi` to confirm which bundler items reach Python.
-- `tests/it/{assets_and_observability,sse_hub,hmr}.rs`.
+- `src/rs/vertebra-http/src/sse.rs:66,72,105-109,129-176,377-382` and `tests/it/sse_hub.rs:16,31`
+- `src/rs/vertebra-http/src/assets.rs:269,914-942,1524-1528,1580-1598`
+- `src/rs/vertebra-http/src/config.rs:506-521,679-682`
+- `src/rs/vertebra-bundler/src/{lib.rs:6,ssr.rs:122,bundler.rs:152-174,hmr.rs:199-227}` and `_bundler.pyi`
 
 ## Contracts & Edge Cases
 
-- Look for the same patterns as `t12`: zero-reference pub items, forwarding wrappers, restating comments, swallowed `Result`s on our own code, and duplicated helpers.
-- `config.rs` validation of user-supplied server config is boundary validation and stays.
-- Asset path confinement, symlink checks, and ETag handling are security checks and stay.
-- `useless_conversion` fixes usually drop `.into()` on `PyResult` returns. Use a single-site `#[allow(clippy::useless_conversion, reason = "...")]` only where PyO3 macro expansion triggers the lint.
-- `#[allow(dead_code)]` keep-alive field in `ssr.rs` stays.
+- `vertebra-http/src/sse.rs:66,72,105-109,129-176,377-382`:
+  - Delete dead `SseHub::publish_raw` and `encode_sse_event` wrapper (update the 2 test lines in `tests/it/sse_hub.rs:16,31`).
+  - Keep `SseEvent::with_retry_ms` and `SseEvent::with_comment` (`:66,72`) narrowed to `pub(crate)`.
+  - Use `itoa_buf(retry_ms)` instead of `.to_string()`.
+  - Return `Cow<'_, str>` from `sanitize_header_field` to avoid allocating on clean inputs.
+  - Replace `split_whatwg_lines`'s `Vec<&str>` allocation with zero-alloc `for_each_whatwg_line`.
+- `vertebra-http/src/assets.rs:269,914-942,1524-1528,1580-1598`:
+  - Replace `format!("/{p}")` (7 allocs/req) with `strip_suffix(*p).is_some_and(...)`.
+  - Replace `split().collect::<Vec<_>>()` with a 1-element lookahead iterator.
+  - Clean unused `dev_proxy_url` field and getters.
+  - Keep asset path confinement, symlink checks, and ETag handling untouched.
+- `vertebra-http/src/config.rs:506-521,679-682`: extract `env_flag(key: &str) -> bool`. Keep user-supplied server config validation untouched.
+- `vertebra-bundler`:
+  - Remove unused `#[allow(dead_code)]` at `ssr.rs:122` and crate-wide `#![allow(clippy::useless_conversion)]` at `lib.rs:6` (fix any sites Clippy reports; use single-site `#[allow(clippy::useless_conversion, reason = "...")]` only where PyO3 macro expansion requires it).
+  - Extract `drain_hmr_events` shared by `bundler.rs:152-174` and `hmr.rs:199-227`.
 - Bundler is a PyO3 crate: run `make dev-ext EXT=bundler` and the `_bundler` stubtest.
-- Record each cut, or "no cut" with a reason, in the commit message.
 
 ## Test Matrix
 
@@ -99,7 +107,7 @@ make dev-ext EXT=bundler && uv run --no-sync python -m mypy.stubtest vertebra._b
 
 ## Acceptance Criteria
 
-- `vertebra-bundler/src/lib.rs` has no crate-wide `#![allow]`.
-- Each audited file has a recorded cut list or a "no cut" reason.
+- `vertebra-bundler/src/lib.rs` has no crate-wide `#![allow]`, `ssr.rs:122` has no unused `#[allow(dead_code)]`, and `drain_hmr_events` is shared.
+- `SseHub::publish_raw` and `encode_sse_event` are deleted, `with_retry_ms`/`with_comment` stay `pub(crate)`, and the zero-alloc SSE/asset cuts pass tests and Clippy.
 
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates (finding 11, not-audited list).

@@ -27,8 +27,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py
   - src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -40,7 +40,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout

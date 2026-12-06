@@ -19,8 +19,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 240
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-errors
@@ -54,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/errors.rs` and add `pub mod errors;` to `src/lib.rs`. The module normalizes SQLSTATE, SQLCODE, upstream `justybase_db2::Db2Error`, I/O, and broker failures into canonical `vertebra._vertebra` exceptions [^py-errors]. Inline `#[cfg(test)] mod tests` covers every branch.
+Implement `src/rs/vertebra-db2/src/errors.rs` and add `pub mod errors;` to `src/lib.rs`. The module follows the `vertebra-mssql` error enum pattern [^mssql-errors] and normalizes SQLSTATE, SQLCODE, upstream `justybase_db2::Db2Error`, I/O, and broker failures into canonical `vertebra._vertebra` exceptions [^py-errors]. Inline `#[cfg(test)] mod tests` covers every branch.
 
 ## Bounded Read Manifest
 

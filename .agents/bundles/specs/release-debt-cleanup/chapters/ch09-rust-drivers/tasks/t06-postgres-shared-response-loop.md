@@ -3,7 +3,7 @@ type: Task
 id: "ch09-rust-drivers:t06"
 chapter_id: ch09-rust-drivers
 title: "Collapse the four Postgres response loops"
-description: "Extract one generic response loop shared by query, query_with_row_sink, query_with_description, and execute_cached_named_statement."
+description: "Extract one generic response loop shared by query, query_with_row_sink, query_with_description, and execute_cached_named_statement, and cache codec_ctx: Arc<CodecContext> on PostgresConnection."
 worksheet_format: compact
 status: stable
 state: pending
@@ -23,8 +23,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/statement_cache.rs"
   - "src/rs/vertebra-postgres/tests/result_contract.rs"
 estimated_loc: 450
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -52,7 +52,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-The four `PostgresConnection` methods repeat a 150-165 line response loop (finding 1) [^scout]. Move the loop into one private generic method and keep the four public methods as thin wrappers. Class `equivalent`. This is the row-decode hot path.
+The four `PostgresConnection` methods repeat a 150-165 line response loop (finding 1) [^scout], and 26 hot query/pipeline/portal/copy sites rebuild `CodecContext` with 3 `HashMap` lookups and 3 `String` allocations per call. Move the loop into one private generic method, keep the four public methods as thin wrappers, and cache `codec_ctx: Arc<CodecContext>` on `PostgresConnection`. Class `equivalent`. This is the row-decode hot path.
 
 Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
@@ -65,6 +65,7 @@ Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Contracts & Edge Cases
 
+- **P0 optimization (`CodecContext` cache):** store `codec_ctx: Arc<CodecContext>` on `PostgresConnection` and refresh it only when `ParameterStatus` updates `DateStyle`, `IntervalStyle`, or `TimeZone`. Reuse the cached `Arc<CodecContext>` across all 26 hot query, pipeline, portal, and copy call sites instead of running 3 `HashMap` lookups + 3 `String` allocations on every call.
 - Diff the four loops first and list each difference (row sink, description capture, statement-cache update) in the commit message.
 - The shared method takes the varying parts as generic parameters (`F: FnMut(...)` or a private trait with one impl per caller). No `&mut dyn`, no `Box<dyn>`.
 - Public signatures of `query`, `query_with_row_sink`, and `query_with_description` stay byte-identical.
@@ -77,13 +78,15 @@ Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 | --- | --- | --- |
 | Query paths | `--test query_protocol --test result_contract` | Pass unchanged. |
 | Cached statements | `--test statement_cache` | Pass unchanged. |
-| Bench | `cargo bench ... --bench postgres_native` before and after | No regression beyond `make bench-check` threshold. |
+| ParameterStatus refresh | `DateStyle`/`IntervalStyle`/`TimeZone` update | Cached `codec_ctx` updates immediately for subsequent decodes. |
+| Real Criterion bench | `cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native` before and after | No regression (do NOT use test-mode `make postgres-bench-check` as the perf gate). |
 
 ## Verification
 
 ```bash
 cargo check --manifest-path src/rs/Cargo.toml -p vertebra-postgres --all-targets --quiet
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test query_protocol --test statement_cache --test result_contract --quiet
+cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native
 ```
 
 Before any Python test or stubtest, rebuild each touched extension with `make dev-ext EXT=<name>`.
@@ -91,8 +94,9 @@ Before any Python test or stubtest, rebuild each touched extension with `make de
 ## Acceptance Criteria
 
 - One response loop remains, generic over its hooks.
+- `PostgresConnection` caches `codec_ctx: Arc<CodecContext>` refreshed only on `DateStyle`/`IntervalStyle`/`TimeZone` `ParameterStatus` messages.
 - About 450 net lines leave `session.rs`.
-- `make bench-micro` and the `postgres_native` bench show no regression.
+- Real `cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native` (before and after) shows no regression.
 
 Provenance: [^root-spec].
 

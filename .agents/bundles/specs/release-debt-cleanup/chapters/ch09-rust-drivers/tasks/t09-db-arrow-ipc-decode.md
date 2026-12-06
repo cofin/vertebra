@@ -36,8 +36,8 @@ tests:
   - "src/rs/vertebra-db/tests/arrow_ffi_tests.rs"
   - "src/rs/vertebra-sqlite/tests/sqlite_client.rs"
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

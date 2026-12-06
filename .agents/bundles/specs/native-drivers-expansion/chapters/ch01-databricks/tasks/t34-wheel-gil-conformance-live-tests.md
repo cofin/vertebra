@@ -28,8 +28,8 @@ tests:
   - src/py/tests/integration/db/test_driver_conformance.py
   - src/py/tests/integration/db/test_databricks_live.py
 estimated_loc: 160
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -55,26 +55,26 @@ tags:
 
 ## Objective & Scope Boundary
 
-Register Databricks in the shared wheel, free-threading, and conformance tests, and add opt-in live tests (`REQ-01`, `REQ-02`, `REQ-05`, `REQ-15`).
+Register Databricks in the shared wheel [^wheel-tests], free-threading [^gil-tests], and conformance [^conformance-tests] tests, and add opt-in live tests (`REQ-01`, `REQ-02`, `REQ-05`, `REQ-15`).
 
-`src/py/tests/conftest.py` stays unchanged (no Databricks container). `test_packaging_and_pgo.py`, `SIBLING_WHEEL_MANIFESTS`, and `sibling_stubs` change in `t33`.
+`src/py/tests/conftest.py` stays unchanged (no Databricks container). `src/py/tests/unit/build/packaging/test_extension_wheels.py`, `SIBLING_WHEEL_MANIFESTS`, and `sibling_stubs` change in `t33`.
 
 ## Bounded Read Manifest
 
-- `src/py/tests/unit/db/test_optional_driver_wheels.py:212-236` — Runtime surface tests.
-- `src/py/tests/unit/db/test_optional_driver_wheels.py:238-242`, `312-320` — `package` parametrize lists.
-- `src/py/tests/unit/test_freethreaded_gil.py:18-32` — `_GIL_EXEMPT_MODULES`.
+- `src/py/tests/unit/db/test_optional_driver_wheels.py:212-236` — Runtime surface tests [^wheel-tests].
+- `src/py/tests/unit/db/test_optional_driver_wheels.py:238-242`, `312-320` — `package` parametrize lists against `tools/scripts/verify_wheels.py`.
+- `src/py/tests/unit/test_freethreaded_gil.py:18-32` — `_GIL_EXEMPT_MODULES` [^gil-tests].
 - `src/py/tests/unit/test_freethreaded_gil.py:79-115` — `_IMMUTABLE_PYCLASSES`.
-- `src/py/tests/integration/db/test_driver_conformance.py:508-540` — `bigquery` `EngineConformanceSpec`.
+- `src/py/tests/integration/db/test_driver_conformance.py:508-540` — `bigquery` `EngineConformanceSpec` [^conformance-tests].
 - `src/py/tests/integration/db/test_driver_conformance.py:742-747` — Env-DSN skip pattern.
 
 ## Contracts & Edge Cases
 
 - `test_optional_driver_wheels.py`:
-  - Add `"databricks"` to both `package` parametrize lists.
+  - Add `"databricks"` to both `package` parametrize lists exercising `tools/scripts/verify_wheels.py::COMPANION_SPECS["databricks"]`.
   - Add `test_databricks_drivers_raise_missing_dependency_error_when_wheel_absent` (both drivers, `vertebra-core[databricks]`).
   - Add `test_vertebra_databricks_runtime_module_surface` (`GIL_USED is False`, four classes).
-- `test_freethreaded_gil.py`: add `"vertebra._databricks"` to `_GIL_EXEMPT_MODULES`, and `*(("vertebra._databricks", c) for c in ("SyncDatabricksClient", "AsyncDatabricksClient", "SyncDatabricksCursor", "AsyncDatabricksCursor"))` to `_IMMUTABLE_PYCLASSES`.
+- `test_freethreaded_gil.py`: add `"vertebra._databricks"` to `_GIL_EXEMPT_MODULES`, and `*(("vertebra._databricks", c) for c in ("SyncDatabricksClient", "AsyncDatabricksClient", "SyncDatabricksCursor", "AsyncDatabricksCursor"))` to `_IMMUTABLE_PYCLASSES` (matching the `#[pyclass(frozen, immutable_type, module = "vertebra._databricks")]` declarations from `t18`..`t21`).
 - `test_driver_conformance.py`: add `EngineConformanceSpec(engine="databricks", config_cls=DatabricksConfig, sync_driver_cls=SyncDatabricksDriver, async_driver_cls=AsyncDatabricksDriver, sample_url="databricks://example.cloud.databricks.com/main/default?http_path=/sql/1.0/endpoints/abc123", placeholder_style="qmark", items_ddl=_DATABRICKS_ITEMS_DDL, types_ddl=_DATABRICKS_TYPES_DDL, constraint_error_types=(IntegrityError, DatabaseError), invalid_sql_error_types=(ProgrammingError, OperationalError), native_extension_module="vertebra._databricks", env_dsn_vars=("VERTEBRA_CONFORMANCE_DATABRICKS_DSN",))`, skipping with `"Databricks conformance requires VERTEBRA_CONFORMANCE_DATABRICKS_DSN"` when unset.
 - `test_databricks_live.py`: skips unless `VERTEBRA_CONFORMANCE_DATABRICKS_DSN` is set. Covers `SELECT 1`, `select_to_arrow` non-empty and `WHERE 1 = 0`, an async cursor round trip, and `cancel()`. With `VERTEBRA_CONFORMANCE_DATABRICKS_CLUSTER_DSN` set, it also runs a parameterized Thrift query, which checks the `t13`/`t14` field ids against a real cluster.
 - Google-style docstrings and no inline `#` comments.

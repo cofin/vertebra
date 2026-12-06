@@ -3,18 +3,18 @@
 ## Files Written
 
 - `spec.md`
-- `tasks/t01-fix-tls-doc-comment.md` through `tasks/t36-native-stubs-data-doc.md` (36 worksheets)
+- `tasks/t02-crate-manifests.md` through `tasks/t35-review-areas-and-docs.md` (34 worksheets)
 
 ## Task Summaries
 
-- `t01`..`t03`: TLS doc fix, crate manifests (version read from bumpversion), workspace member and crate root.
-- `t04`..`t09`: errors, token source, codec types, REST models, Arrow IPC writer, Arrow rows.
-- `t10`..`t11`: REST submit/poll/cancel with `result_compression` fallback; results and presigned downloads.
-- `t12`..`t16`: Thrift protocol, request encoders, response decoders with `directResults`, session flow, fetch loop.
-- `t17`: unified facade, Thrift parameter forwarding, `ring` audit.
-- `t18`..`t22`: sync cursor, async cursor, sync client, async client and stub, extension tests.
-- `t23`..`t29`: CLI auth, token provider, config, core, sync driver, async driver, exports and registry.
-- `t30`..`t36`: root pyproject, wheel scripts and Makefile, CI and release, sibling excludes with packaging test, shared tests, docs.
+- `t02`..`t03`: crate manifests (`[lints] workspace = true`, `futures-util`, `arrow-ffi` feature, version read from bumpversion), workspace member and crate root.
+- `t04`..`t09`: errors, Rust-cached `TokenSource`, codec types, REST models, zero-reparse streaming Arrow IPC SHM writer, Arrow rows reusing `vertebra_db::arrow_ffi`.
+- `t10`..`t11`: REST submit/poll/cancel with `result_compression` fallback; pooled `PresignedDownloader` with 4-way concurrent prefetch streaming into SHM.
+- `t12`..`t16`: Thrift protocol, request encoders, response decoders with `directResults`, session flow with pooled `PresignedDownloader`, 4-way concurrent Cloud Fetch loop.
+- `t17`: unified facade, hoisted `vertebra_db::LeaseSlot`, Thrift parameter forwarding, `ring` audit.
+- `t18`..`t22`: hoisted `run_sync_with_completion_queue`, `SyncDatabricksCursor`, `AsyncDatabricksCursor`, `SyncDatabricksClient`, `AsyncDatabricksClient` (all `frozen, immutable_type, module = "vertebra._databricks"`, no `Py` struct prefix), type stub, compiled extension tests under `unit/db/adapters/databricks/`.
+- `t23`..`t29`: CLI auth, token provider, typed `DatabricksConfig`, typed `DatabricksCore`, `_DatabricksDriverBase` + `SyncDatabricksDriver`, `AsyncDatabricksDriver` + `mode`-parametrized `test_driver.py`, exports and registry.
+- `t30`..`t35`: root pyproject, consolidated `verify_wheels.py` and variable-driven Makefile, post-cleanup CI and release workflows, sibling excludes with `test_extension_wheels.py`, shared tests, review areas and docs (including `native-stubs/data.md`).
 
 ## Open Questions
 

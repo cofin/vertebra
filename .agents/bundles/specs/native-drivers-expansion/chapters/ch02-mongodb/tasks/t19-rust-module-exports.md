@@ -18,15 +18,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/lib.rs
 estimated_loc: 90
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-lib
     resource: src/rs/vertebra-redis/src/lib.rs

@@ -12,14 +12,16 @@ planning_degraded_reason: null
 depends_on_chapters:
   - ch01-databricks
 replan_trigger: null
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 current_task: ch02-mongodb:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
+generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
+verified: []
 tags:
   - feature
   - database
@@ -54,7 +56,7 @@ sources:
     title: "Canonical Python database exception resolution and instantiation"
   - id: db-arrow-shm
     resource: src/rs/vertebra-db/src/arrow_shm.rs
-    title: "write_shm_arrow_region_unregistered shared-memory Arrow frame writer"
+    title: "ShmArrowStreamWriter and write_shm_arrow_region_unregistered"
   - id: db-dialer
     resource: src/rs/vertebra-db/src/dialer.rs
     title: "Bundled AWS RDS Global Root CA PEM helper"
@@ -91,12 +93,18 @@ sources:
   - id: optional-wheel-tests
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py
     title: "Sibling wheel manifest exclusion assertions"
-  - id: packaging-tests
-    resource: src/py/tests/unit/build/test_packaging_and_pgo.py
-    title: "Exact maturin exclude list and check_extras parity tests"
-  - id: unified-contracts
-    resource: src/py/tests/unit/db/test_db_unified_driver_contracts.py
-    title: "Dialect tag count and uniqueness assertion test"
+  - id: cleanup-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "Post-cleanup R1-R8 standards, PA-09 typed broker, PA-22 poison recovery, and PA-26 test hygiene"
+  - id: packaging-split
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    title: "Post-cleanup test_extension_wheels.py exact exclude list location"
+  - id: contracts-move
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
+    title: "Post-cleanup driver/test_contracts.py and test_registry.py locations"
+  - id: wheel-verifier-plan
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    title: "Consolidated tools/scripts/verify_wheels.py and Makefile %-wheel-check pattern"
   - id: conformance
     resource: src/py/tests/integration/db/test_driver_conformance.py::CacheConformanceSpec
     title: "Non-SQL conformance specification template"
@@ -121,24 +129,24 @@ sources:
 
 <!-- truth: start -->
 - Users install pure-Rust MongoDB support through the `mongodb` extra with zero external C libraries [^root-spec] [^adr-004].
-- `vertebra-mongodb` pins `vertebra-core==<current>`, where `<current>` is `[tool.bumpversion].current_version` (`0.11.0` at `ca4b96e4`) [^root-pyproject].
+- `vertebra-mongodb` inherits `[lints] workspace = true` and pins `vertebra-core==<current>` (`[tool.bumpversion].current_version`) [^cargo-workspace] [^root-pyproject].
 - `vertebra._mongodb` pins `mongodb = "=3.10.2"` (`rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, `bson-3`) and `bson = "=3.1.0"` (`serde`, `serde_json-1`) [^crate-mongodb] [^crate-bson].
 - Default builds enable neither `ring` nor system `krb5`; `aws-auth` (`MONGODB-AWS`) stays an optional Cargo feature [^root-spec].
-- `vertebra-mongodb` omits `vertebra-db/dialer` (it pulls `rcgen` and `ring`) and loads AWS RDS CA roots from `vertebra._vertebra.aws_rds_root_ca_pem()` [^db-cargo] [^db-dialer].
-- `vertebra._mongodb` declares `gil_used = false`, releases the GIL with `py.detach`, and uses drainer attribute `_vertebra_mongodb_completion_drainer` [^adr-004] [^redis-py-client].
-- `MongoDBConfig` uses `MONGODB_DIALECT_TAG = 14`, URL schemes `mongodb` and `mongodb+srv`, and a `5000` ms server selection timeout [^driver-common] [^registry].
+- `vertebra-mongodb` omits `vertebra-db/dialer` (pulls `rcgen` and `ring`), hoists std-only `TempSecretFile` into `vertebra-db`, and loads AWS RDS CA roots from `vertebra._vertebra.aws_rds_root_ca_pem()` [^db-cargo] [^db-lib] [^db-dialer].
+- `vertebra._mongodb` declares `gil_used = false`, marks all eighteen `#[pyclass]` types `frozen, immutable_type`, releases the GIL with `py.detach`, and uses drainer `_vertebra_mongodb_completion_drainer` [^adr-004] [^redis-py-client].
+- `MongoDBConfig` registers `MONGODB_DIALECT_TAG = 14`, schemes `mongodb` and `mongodb+srv`, typed `broker: SyncBrokerLeaseSource | AsyncBrokerLeaseSource | None`, and a `5000` ms timeout [^driver-common] [^registry] [^cleanup-spec].
 - Amazon DocumentDB hosts (`*.docdb.amazonaws.com`, `*.docdb.amazonaws.com.cn`) get the bundled RDS CA and `retry_writes=False` unless set explicitly.
 - Engine `close()` calls `client.shutdown().immediate(true)` so open cursor handles never block shutdown [^crate-mongodb].
-- `SyncMongoDBDriver` and `AsyncMongoDBDriver` expose a document and command API instead of SQL driver base classes [^root-spec] [^conformance].
-- Arrow export hands off producer-owned `vertebra.ShmCapsule` `ArrowCursor` objects and keeps explicit schemas on zero-row results [^db-py-async] [^mssql-arrow].
+- `SyncMongoDBDriver` and `AsyncMongoDBDriver` share non-I/O members in `_MongoDBDriverBase` (`_base.py`) over `CommonDriverMixin[MongoDBConfig]` without SQL base classes [^root-spec] [^cleanup-spec].
+- `bson_size` walks Python objects directly, `decode_bson` borrows `RawDocument::from_bytes`, and Arrow export streams projected `RawDocument` fields directly into `ShmArrowStreamWriter` [^db-py-async] [^db-arrow-shm] [^mssql-arrow].
 - `DocumentConformanceSpec` mirrors `CacheConformanceSpec` and wires `pytest_databases.docker.mongodb` (`vtb_mongodb_config`) [^conformance] [^conftest].
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
 
-Python applications gain a pure-Rust MongoDB companion wheel for MongoDB, MongoDB Atlas, Amazon DocumentDB, Azure Cosmos DB for MongoDB, Percona Server for MongoDB, and Oracle REST Data Services MongoDB endpoints [^research-dossier]. Installing `vertebra-core[mongodb]` adds `vertebra._mongodb`, its fail-loud stub `vertebra/_mongodb.pyi`, and lazy adapter modules under `src/py/vertebra/db/adapters/mongodb/` [^root-spec].
+Python applications gain a pure-Rust MongoDB companion wheel for MongoDB, MongoDB Atlas, Amazon DocumentDB, Azure Cosmos DB for MongoDB, Percona Server for MongoDB, and Oracle REST Data Services MongoDB endpoints [^research-dossier]. Installing `vertebra-core[mongodb]` adds `vertebra._mongodb`, its fail-loud stub `vertebra/_mongodb.pyi`, and lazy adapter modules under `src/py/vertebra/db/adapters/mongodb/`, modeled on `vertebra-redis` [^root-spec] [^redis-crate].
 
-This chapter runs after `ch01-databricks`, which assigns `DATABRICKS_DIALECT_TAG = 13`, adds `vertebra-databricks`, and adds `_databricks.pyi` to every shared exclude list and test [^root-spec]. Line ranges come from workspace inspection at commit `ca4b96e4`; crate facts come from crates.io metadata for `mongodb` `3.10.2` and `bson` `3.1.0` [^crate-mongodb] [^crate-bson].
+This chapter runs after `release-debt-cleanup` and `ch01-databricks`, which assigns `DATABRICKS_DIALECT_TAG = 13`, adds `vertebra-databricks`, and adds `_databricks.pyi` to every shared exclude list and test [^root-spec] [^cleanup-spec]. Line ranges come from workspace inspection; crate facts come from crates.io metadata for `mongodb` `3.10.2` and `bson` `3.1.0` [^crate-mongodb] [^crate-bson].
 
 ### 1.1 Chapter Scope
 
@@ -159,7 +167,7 @@ This chapter runs after `ch01-databricks`, which assigns `DATABRICKS_DIALECT_TAG
 | Shared DB crate | `src/rs/vertebra-db/Cargo.toml:51-97` | `dialer` pulls `rcgen` -> `ring`, so omit `dialer` |
 | Shared async bridge | `src/rs/vertebra-db/src/py_async.rs:15-110` | `block_on_db`, `spawn_rust_db_task_with_attr`, `construct_py_arrow_cursor` |
 | Shared errors | `src/rs/vertebra-db/src/py_errors.rs:217-279` | `resolve_db_exceptions`, `instantiate_db_exc` |
-| Arrow SHM writer | `src/rs/vertebra-db/src/arrow_shm.rs:105-135` | `write_shm_arrow_region_unregistered` (line `111`) |
+| Arrow SHM writer | `src/rs/vertebra-db/src/arrow_shm.rs:105-457` | `ShmArrowStreamWriter` and `write_shm_arrow_region_unregistered` |
 | Arrow SHM precedent | `src/rs/vertebra-mssql/src/arrow_export.rs:15-35` | `next_shm_name("/vtb-ms", '-')` usage |
 | AWS RDS CA roots | `src/rs/vertebra-db/src/dialer.rs:33-37` | `aws_rds_root_ca_pem` exposed via `vertebra._vertebra` |
 | Non-SQL crate model | `src/rs/vertebra-redis/Cargo.toml:1-31` | Companion crate structure |
@@ -168,43 +176,47 @@ This chapter runs after `ch01-databricks`, which assigns `DATABRICKS_DIALECT_TAG
 | Dialect tags | `src/py/vertebra/db/driver/_common.py:25-54` | Sequential tag constants |
 | URL registry | `src/py/vertebra/db/registry.py:67-134` | `REGISTERED_CONFIG_TYPES`, `SCHEME_REGISTRY` |
 | Extras parity | `tools/scripts/check_extras.py:96-170` | Every `extra=` needs a declared extra and vice versa |
+| Wheel verifier | `tools/scripts/verify_wheels.py` | Consolidated `COMPANION_SPECS` and `STANDALONE_SPECS` |
 | Sibling exclusions | `src/py/tests/unit/db/test_optional_driver_wheels.py:47-61` | `SIBLING_WHEEL_MANIFESTS`, `sibling_stubs` |
-| Exclude equality | `src/py/tests/unit/build/test_packaging_and_pgo.py:654-713` | Exact `other_stubs` list per manifest |
+| Exclude equality | `src/py/tests/unit/build/packaging/test_extension_wheels.py` | Exact `other_stubs` list per manifest |
 | Conformance template | `src/py/tests/integration/db/test_driver_conformance.py:364-383` | `CacheConformanceSpec` |
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
 This chapter fulfills parent requirements **REQ-01** through **REQ-06** and **REQ-20** through **REQ-24** [^root-spec]:
 
-- **REQ-01 (Wheel Isolation):** `src/rs/vertebra-mongodb/pyproject.toml` pins `vertebra-core==<current>`, includes only `vertebra/_mongodb.pyi`, and excludes `.py`, `.so`, `py.typed`, and sibling stubs in sorted order [^redis-pyproject]. Every sibling manifest excludes `**/py/vertebra/_mongodb.pyi` between `_duckdb.pyi` and `_mssql.pyi` [^optional-wheel-tests] [^packaging-tests].
-- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)] fn _mongodb` runs on `3.14t` and `3.15t`. Blocking calls use `py.detach`; async completions use `_vertebra_mongodb_completion_drainer` [^redis-py-client].
-- **REQ-03 (Canonical Exceptions & Arrow Capsules):** Errors map to `vertebra._vertebra` classes through `resolve_db_exceptions` [^db-py-errors]. Arrow cursors use `construct_py_arrow_cursor` with producer-owned `vertebra.ShmCapsule` cleanup [^db-py-async].
-- **REQ-04 (Registry & Dialect Tag):** `MONGODB_DIALECT_TAG: Final[int] = 14` lives in `_common.py`, re-exports from `vertebra.db.driver` [^driver-init], and passes uniqueness checks [^unified-contracts]. `MongoDBConfig` registers for `mongodb` and `mongodb+srv` [^registry].
-- **REQ-05 (Stubs & Metadata Parity):** `vertebra._mongodb` passes `mypy.stubtest`, `check_extras.py` [^check-extras], `check_package_metadata.py`, CI wheel checks [^wheel-builder], `make mongodb-test`, and `make mongodb-wheel-check`.
-- **REQ-06 & REQ-20 (TLS Provider & Dependency Isolation):** `mongodb = "=3.10.2"` uses `default-features = false` with `rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, and `bson-3`. `bson = "=3.1.0"` enables `serde` and `serde_json-1` for `into_relaxed_extjson()`. `cargo tree -p vertebra-mongodb -e normal -i ring` prints no `ring v` line.
-- **REQ-21 (Document & Command API):** Drivers inherit `CommonDriverMixin[MongoDBConfig]` and expose `ping`, `run_command`, `run_raw_command`, `run_cursor_command`, `aggregate`, `find`, `list_databases`, `list_collections`, `list_collection_names`, and raw batch cursors.
-- **REQ-22 (Typed BSON & Arrow):** Export `ObjectId`, `Decimal128`, `Int64`, `Int32`, `BsonBinary`, `BsonTimestamp`, `BsonRegex`, `MinKey`, `MaxKey`, `BsonJavaScript`, `BsonSymbol`, and `BsonUndefined`. Export the four BSON functions plus `find_arrow`, `aggregate_arrow`, and cursor `to_arrow(schema=None)`.
-- **REQ-23 (Auth, TLS & Compatible Services):** Support the five built-in mechanisms and OIDC via callback or `DatabaseTokenProvider` [^cloud-auth]. DocumentDB hosts get the bundled RDS CA and `retry_writes=False` unless set explicitly. Reject `tls_profile="strict"` with `ImproperConfigurationError`. Reject `tls_allow_invalid_hostnames=True` and `GSSAPI` with `NotSupportedError`.
+- **REQ-01 (Wheel Isolation):** `src/rs/vertebra-mongodb/pyproject.toml` pins `vertebra-core==<current>`, includes only `vertebra/_mongodb.pyi`, and excludes `.py`, `.so`, `py.typed`, and sibling stubs in sorted order [^redis-pyproject]. Every sibling manifest excludes `**/py/vertebra/_mongodb.pyi` between `_duckdb.pyi` and `_mssql.pyi` [^optional-wheel-tests] [^packaging-split].
+- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)] fn _mongodb` runs on `3.14t` and `3.15t`. All eighteen `#[pyclass]` types declare `frozen, immutable_type` (with no `Py` struct prefix). Blocking calls use `py.detach`; async completions use `_vertebra_mongodb_completion_drainer`; any `std::sync::Mutex` lock recovers via `PoisonError::into_inner` or `vertebra_db::py_cursor::lock_state` [^redis-py-client] [^cleanup-spec].
+- **REQ-03 (Canonical Exceptions & Arrow Capsules):** Errors map to `vertebra._vertebra` classes through `resolve_db_exceptions` [^db-py-errors]. Arrow cursors stream projected `RawDocument` fields through `ShmArrowStreamWriter` and `construct_py_arrow_cursor` with producer-owned `vertebra.ShmCapsule` cleanup [^db-py-async] [^db-arrow-shm].
+- **REQ-04 (Registry & Dialect Tag):** `MONGODB_DIALECT_TAG: Final[int] = 14` lives in `_common.py`, re-exports from `vertebra.db.driver` [^driver-init], and passes uniqueness checks in `driver/test_contracts.py` [^contracts-move]. `MongoDBConfig` registers for `mongodb` and `mongodb+srv` [^registry].
+- **REQ-05 (Stubs & Metadata Parity):** `vertebra._mongodb` passes `mypy.stubtest`, `check_extras.py` [^check-extras], `check_package_metadata.py`, `verify_wheels.py` [^wheel-verifier-plan], `build_ci_wheels.py` [^wheel-builder], `make mongodb-test`, and `make mongodb-wheel-check`.
+- **REQ-06 & REQ-20 (TLS Provider & Dependency Isolation):** `src/rs/vertebra-mongodb/Cargo.toml` sets `[lints] workspace = true` and pins `mongodb = "=3.10.2"` (`default-features = false`, `rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, `bson-3`) and `bson = "=3.1.0"` (`serde`, `serde_json-1`). `cargo tree -p vertebra-mongodb -e normal -i ring` prints no `ring v` line.
+- **REQ-21 (Document & Command API):** `_MongoDBDriverBase(CommonDriverMixin[MongoDBConfig])` in `_base.py` holds shared non-I/O members (`__slots__ = ()`), inherited first by `SyncMongoDBDriver` and `AsyncMongoDBDriver`, exposing `ping`, `run_command`, `run_raw_command`, `run_cursor_command`, `aggregate`, `find`, `list_databases`, `list_collections`, `list_collection_names`, and raw batch cursors.
+- **REQ-22 (Typed BSON & Arrow):** Export `ObjectId`, `Decimal128`, `Int64`, `Int32`, `BsonBinary`, `BsonTimestamp`, `BsonRegex`, `MinKey`, `MaxKey`, `BsonJavaScript`, `BsonSymbol`, and `BsonUndefined`. Export `encode_bson`, zero-copy `decode_bson`, direct tree-walk `bson_size`, `bson_type_name`, plus streaming `find_arrow`, `aggregate_arrow`, and cursor `to_arrow(schema=None)`.
+- **REQ-23 (Auth, TLS & Compatible Services):** Support the five built-in mechanisms and OIDC via callback or `DatabaseTokenProvider` [^cloud-auth]. Hoist std-only `TempSecretFile` (`0600` create-new, zeroize, unlink on `Drop`) into `vertebra-db` for reuse by `ch03-db2:t07`. DocumentDB hosts get the bundled RDS CA and `retry_writes=False` unless set explicitly. Reject `tls_profile="strict"` with `ImproperConfigurationError`. Reject `tls_allow_invalid_hostnames=True` and `GSSAPI` with `NotSupportedError`.
 - **REQ-24 (Document Conformance):** Register `pytest_databases.docker.mongodb`, add `"mongodb"` to `ConformanceGate.SUPPORTED_ENGINES`, add `vtb_mongodb_config` and `vtb_mongodb_driver` [^integration-conftest], and add `DocumentConformanceSpec`.
 
 ### Module Layout
 
 ```text
+src/rs/vertebra-db/src/
+  temp_secret.rs       # Shared std-only TempSecretFile (0600, zeroize, unlink on Drop)
+
 src/rs/vertebra-mongodb/
   Cargo.toml, pyproject.toml, build.rs, README.md
   src/
     lib.rs             # #[pymodule(gil_used = false)] fn _mongodb, __all__
     error.rs           # MongoError -> canonical exceptions
-    bson_types.rs      # ObjectId, Decimal128, Int64, Int32
+    bson_types.rs      # ObjectId, Decimal128, Int64, Int32 (frozen, immutable_type)
     bson_markers.rs    # BsonBinary, BsonTimestamp, BsonRegex, BsonJavaScript, BsonSymbol, MinKey, MaxKey, BsonUndefined
-    bson_encode.rs     # py_to_bson, encode_bson, bson_size, bson_type_name
-    bson_decode.rs     # DecodeOptions, bson_to_py, decode_bson
-    tls_ca.rs          # TempCaFile (0600, unlink on Drop), resolve_bundled_aws_rds_ca_pem
+    bson_encode.rs     # py_to_bson, encode_bson, direct-walk bson_size, bson_type_name
+    bson_decode.rs     # DecodeOptions, zero-copy RawDocument decode_bson, bson_to_py
+    tls_ca.rs          # TempCaFile over vertebra_db::TempSecretFile, resolve_bundled_aws_rds_ca_pem
     oidc.rs            # Callback::machine bridge, py_return_to_idp_response
     config.rs          # MongoClientConfig, validate, build_client_options
-    arrow_schema.rs    # ArrowColumnType, ArrowFieldSpec, schema parsing and inference
-    arrow_export.rs    # Documents -> RecordBatch -> VTBARROW ShmRegion (/vtb-mg-*)
-    cursor.rs          # MongoCursorHandle over Cursor<RawDocumentBuf>
+    arrow_schema.rs    # ArrowColumnType, ArrowFieldSpec, RawDocument dotted lookup & inference
+    arrow_export.rs    # StreamingArrowExporter over ShmArrowStreamWriter (/vtb-mg-*)
+    cursor.rs          # MongoCursorHandle over Cursor<RawDocumentBuf>, streaming to_shm_arrow
     engine.rs          # MongoEngine over mongodb::Client
     py_cursor.rs       # SyncMongoDBCursor, AsyncMongoDBCursor, drainer attribute
     py_raw_cursor.rs   # SyncMongoDBRawCursor, AsyncMongoDBRawCursor
@@ -215,7 +227,10 @@ src/rs/vertebra-mongodb/
 src/py/vertebra/
   _mongodb.pyi
   db/adapters/mongodb/
-    __init__.py, config.py, core.py, _sync.py, _async.py, driver.py
+    __init__.py, config.py, core.py, _base.py, _sync.py, _async.py, driver.py
+
+src/py/tests/unit/db/adapters/mongodb/
+  __init__.py, test_bson.py, test_config.py, test_core.py, test_driver.py
 ```
 
 ### Error Code Mapping Contract
@@ -247,11 +262,11 @@ src/py/vertebra/
 ### Failure Modes / Invariants
 
 - **`ring` via `vertebra-db/dialer`:** `dialer` pulls `rcgen` `0.14.11`, which depends on `ring` [^db-cargo]. `vertebra-mongodb` enables only `pyo3`, `rustls-provider`, and `arrow-shm`.
-- **CA PEM file leak:** `TlsOptions` reads CAs from `ca_file_path`. `TempCaFile` writes mode `0600` via `create_new(true)` and unlinks on `Drop` after the last `MongoEngine` handle releases.
+- **CA PEM file leak:** `TlsOptions` reads CAs from `ca_file_path`. `vertebra_db::TempSecretFile` writes mode `0600` via `create_new(true)` and zeroizes + unlinks on `Drop` after the last `MongoEngine` handle releases.
 - **Shutdown hang:** `mongodb` `3.10.2` `Client::shutdown()` waits for live cursors and sessions. `MongoEngine::close` uses `shutdown().immediate(true)`, so close returns even while a `MongoCursorHandle` lives.
 - **Credential exposure:** `redact_uri` masks URL passwords. `MongoDBConfig.__repr__` masks `password` and `tls_ca_pem`.
 - **OIDC GIL deadlock:** the `Callback::machine` closure runs Python inside `tokio::task::spawn_blocking` plus `Python::attach`, never on a Tokio worker.
-- **Exclude list equality:** `test_optional_extension_pyproject_isolation_and_bundler_extra` compares exclude lists exactly [^packaging-tests]. Sibling excludes and the test's `other_stubs` change in one task (`t30`).
+- **Exclude list equality:** `test_optional_extension_pyproject_isolation_and_bundler_extra` in `test_extension_wheels.py` compares exclude lists exactly [^packaging-split]. Sibling excludes and the test's `other_stubs` change in one task (`t30`).
 - **Extras parity:** `check_extras.py` fails when `extra="mongodb"` exists without a declared extra, or the reverse [^check-extras]. `core.py` and the root `mongodb` extra land together in `t24`.
 - **Zero-row schema loss:** empty results emit an Arrow IPC stream with every declared field from `schema` or `projection`.
 - **SHM cleanup:** dropping an `ArrowCursor` early or failing mid-export fires the `ShmCapsule` destructor and unmaps the `/vtb-mg-*` region [^db-arrow-shm].
@@ -262,7 +277,7 @@ src/py/vertebra/
 
 ## 3. Documentation & OKF Knowledge Plan
 
-- `[0/4 files documented]` `t35` updates `.agents/skills/review-core/references/areas.toml`, `docs/reference/native-stubs/index.md`, and `docs/reference/native-stubs/data.md`; `t36` updates `AGENTS.md`.
+- `[0/4 files documented]` `t35` updates `.agents/skills/review-core/references/areas.toml`, `docs/reference/native-stubs/index.md`, `docs/reference/native-stubs/data.md`, and `AGENTS.md`.
 - `t02` writes `src/rs/vertebra-mongodb/README.md` for `tools/scripts/check_package_metadata.py`.
 - Root spec closeout refreshes `.agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md` and ADR-004 extension counts.
 
@@ -270,33 +285,33 @@ src/py/vertebra/
 
 | Requirement | Owning Tasks | Verification Strategy | Canonical Check |
 | --- | --- | --- | --- |
-| REQ-01 | `t02`, `t30`, `t31` | `static_validation` | `test_optional_driver_wheels.py`, `test_packaging_and_pgo.py`, `make mongodb-wheel-check` |
-| REQ-02 | `t01`, `t14`, `t15`, `t17`, `t18`, `t21` | `behavior_tdd` | `GIL_USED is False`, drainer attribute tests, `test_freethreaded_gil.py` |
+| REQ-01 | `t02`, `t30`, `t31` | `static_validation` | `test_optional_driver_wheels.py`, `test_extension_wheels.py`, `make mongodb-wheel-check` |
+| REQ-02 | `t01`, `t04`, `t05`, `t14`, `t15`, `t17`, `t18`, `t21` | `behavior_tdd` | `GIL_USED is False`, drainer attribute tests, `test_freethreaded_gil.py` |
 | REQ-03 | `t03`, `t11`, `t14` | `behavior_tdd` | `error::tests`, `arrow_export::tests`, `py_cursor::tests` |
-| REQ-04 | `t22`, `t23`, `t29` | `behavior_tdd` | `test_mongodb_config.py`, `test_db_unified_driver_contracts.py` |
+| REQ-04 | `t23`, `t29` | `behavior_tdd` | `adapters/mongodb/test_config.py`, `driver/test_contracts.py`, `test_registry.py` |
 | REQ-05 | `t02`, `t20`, `t24`, `t31`, `t32` | `static_validation` | `mypy.stubtest vertebra._mongodb`, `check_extras.py`, `check_package_metadata.py` |
 | REQ-06, REQ-20 | `t01`, `t09` | `static_validation` | `cargo tree -e normal -i ring` has no `ring v` line, `config::tests` |
-| REQ-21 | `t12`, `t13`, `t15`–`t18`, `t25`–`t28` | `behavior_tdd` | `engine::tests`, `test_mongodb_sync_driver.py`, `test_mongodb_async_driver.py` |
-| REQ-22 | `t04`–`t07`, `t10`, `t11`, `t21` | `behavior_tdd` | `bson_*::tests`, `arrow_*::tests`, `test_mongodb_bson.py` |
-| REQ-23 | `t08`, `t09`, `t16`, `t23`, `t24` | `behavior_tdd` | `tls_ca::tests`, `oidc::tests`, `config::tests`, `test_mongodb_config.py` |
+| REQ-21 | `t12`, `t13`, `t15`–`t18`, `t25`–`t28` | `behavior_tdd` | `engine::tests`, `adapters/mongodb/test_driver.py` |
+| REQ-22 | `t04`–`t07`, `t10`, `t11`, `t21` | `behavior_tdd` | `bson_*::tests`, `arrow_*::tests`, `adapters/mongodb/test_bson.py` |
+| REQ-23 | `t08`, `t09`, `t16`, `t23`, `t24` | `behavior_tdd` | `temp_secret::tests`, `tls_ca::tests`, `oidc::tests`, `config::tests`, `adapters/mongodb/test_config.py` |
 | REQ-24 | `t33`, `t34` | `integration_acceptance` | `test_driver_conformance.py -k document`, `make db-conformance ENGINE=mongodb` |
 
 ## 5. Implementation Plan
 
-Rust modules chain sequentially because each task adds its own `pub mod` line to `src/rs/vertebra-mongodb/src/lib.rs`. Parallel start: `t01` and `t22`. After `t02`, `t30` runs beside the Rust chain. After `t22`, `t23` runs beside the Rust chain. `t25` and `t27` run together, as do `t32`, `t33`, `t35`, and `t36` after `t31`.
+Rust modules chain sequentially because each task adds its own `pub mod` line to `src/rs/vertebra-mongodb/src/lib.rs`. Parallel start: `t01` and `t23`. After `t02`, `t30` runs beside the Rust chain; after `t02` and `t23`, `t24` runs beside the Rust chain. `t25 -> t26 -> t27 -> t28 -> t29` runs sequentially so `_base.py`, `_sync.py`, `_async.py`, and the `mode`-parametrized `test_driver.py` have zero write conflicts. After `t31`, `t32`, `t33`, and `t35` run in parallel.
 
-- [ ] t01 — Register `vertebra-mongodb` crate with TLS-isolated manifest (tasks/t01-crate-workspace-manifest.md)
+- [ ] t01 — Register `vertebra-mongodb` crate with workspace lints and TLS-isolated manifest (tasks/t01-crate-workspace-manifest.md)
 - [ ] t02 — Add maturin wheel manifest, README, and build script (tasks/t02-wheel-manifest-and-build-script.md)
 - [ ] t03 — Map `MongoError` to canonical exceptions (tasks/t03-rust-error-mapping.md)
-- [ ] t04 — Add `ObjectId`, `Decimal128`, `Int64`, `Int32` wrappers (tasks/t04-rust-bson-scalar-types.md)
-- [ ] t05 — Add binary, timestamp, regex, code, symbol, and marker wrappers (tasks/t05-rust-bson-marker-types.md)
-- [ ] t06 — Encode Python values to BSON (tasks/t06-rust-bson-encode.md)
-- [ ] t07 — Decode BSON to Python values (tasks/t07-rust-bson-decode.md)
-- [ ] t08 — Add `TempCaFile`, RDS CA resolver, and OIDC bridge (tasks/t08-rust-tls-ca-and-oidc.md)
+- [ ] t04 — Add `ObjectId`, `Decimal128`, `Int64`, `Int32` immutable wrappers (tasks/t04-rust-bson-scalar-types.md)
+- [ ] t05 — Add binary, timestamp, regex, code, symbol, and marker immutable wrappers (tasks/t05-rust-bson-marker-types.md)
+- [ ] t06 — Encode Python values to BSON with direct-walk `bson_size` (tasks/t06-rust-bson-encode.md)
+- [ ] t07 — Decode BSON zero-copy from `RawDocument` to Python values (tasks/t07-rust-bson-decode.md)
+- [ ] t08 — Hoist shared `TempSecretFile` into `vertebra-db` and add RDS CA resolver and OIDC bridge (tasks/t08-rust-tls-ca-and-oidc.md)
 - [ ] t09 — Build `MongoClientConfig` and client options (tasks/t09-rust-client-config.md)
-- [ ] t10 — Parse and infer Arrow column schemas (tasks/t10-rust-arrow-schema.md)
-- [ ] t11 — Export documents to Arrow IPC `ShmRegion` (tasks/t11-rust-arrow-export.md)
-- [ ] t12 — Implement `MongoCursorHandle` (tasks/t12-rust-cursor-handle.md)
+- [ ] t10 — Parse and infer Arrow column schemas with `RawDocument` lookup (tasks/t10-rust-arrow-schema.md)
+- [ ] t11 — Stream projected `RawDocument` fields to Arrow IPC `ShmRegion` (tasks/t11-rust-arrow-export.md)
+- [ ] t12 — Implement `MongoCursorHandle` with streaming Arrow export (tasks/t12-rust-cursor-handle.md)
 - [ ] t13 — Implement `MongoEngine` (tasks/t13-rust-engine.md)
 - [ ] t14 — Expose typed PyO3 cursors (tasks/t14-rust-py-typed-cursors.md)
 - [ ] t15 — Expose raw PyO3 cursors (tasks/t15-rust-py-raw-cursors.md)
@@ -306,50 +321,49 @@ Rust modules chain sequentially because each task adds its own `pub mod` line to
 - [ ] t19 — Finalize `_mongodb` module exports (tasks/t19-rust-module-exports.md)
 - [ ] t20 — Author fail-loud `_mongodb.pyi` stub (tasks/t20-pyi-stub.md)
 - [ ] t21 — Add Python BSON runtime and free-threading tests (tasks/t21-python-bson-runtime-tests.md)
-- [ ] t22 — Register `MONGODB_DIALECT_TAG = 14` (tasks/t22-dialect-tag-registration.md)
-- [ ] t23 — Implement `MongoDBConfig` (tasks/t23-python-config.md)
+- [ ] t23 — Register `MONGODB_DIALECT_TAG = 14` and implement `MongoDBConfig` (tasks/t23-python-config.md)
 - [ ] t24 — Implement `core.py` and wire the root `mongodb` extra (tasks/t24-python-core-and-root-pyproject.md)
-- [ ] t25 — Implement `SyncMongoDBDriver` commands and lifecycle (tasks/t25-python-sync-driver-commands.md)
+- [ ] t25 — Implement `_MongoDBDriverBase` and `SyncMongoDBDriver` commands and lifecycle (tasks/t25-python-sync-driver-commands.md)
 - [ ] t26 — Implement `SyncMongoDBDriver` find, aggregate, and Arrow (tasks/t26-python-sync-driver-queries.md)
 - [ ] t27 — Implement `AsyncMongoDBDriver` commands and lifecycle (tasks/t27-python-async-driver-commands.md)
 - [ ] t28 — Implement `AsyncMongoDBDriver` find, aggregate, and Arrow (tasks/t28-python-async-driver-queries.md)
 - [ ] t29 — Export the adapter package and register `MongoDBConfig` (tasks/t29-python-package-and-registry.md)
 - [ ] t30 — Exclude `_mongodb.pyi` from sibling wheels with isolation tests (tasks/t30-sibling-excludes-and-isolation-tests.md)
-- [ ] t31 — Wire `build_ci_wheels.py` and `Makefile` targets (tasks/t31-wheel-builder-and-makefile.md)
+- [ ] t31 — Wire `verify_wheels.py`, `build_ci_wheels.py`, and `Makefile` targets (tasks/t31-wheel-builder-and-makefile.md)
 - [ ] t32 — Wire CI and release workflows (tasks/t32-ci-and-release-wiring.md)
 - [ ] t33 — Add MongoDB fixtures and offline `DocumentConformanceSpec` (tasks/t33-conformance-fixtures-and-offline-spec.md)
 - [ ] t34 — Add live document conformance tests (tasks/t34-live-document-conformance-tests.md)
-- [ ] t35 — Update review routing and native stub docs (tasks/t35-review-areas-and-native-stub-docs.md)
-- [ ] t36 — Update `AGENTS.md` inventory (tasks/t36-agents-md-inventory.md)
+- [ ] t35 — Update review routing, native stub docs, and `AGENTS.md` inventory (tasks/t35-review-areas-and-native-stub-docs.md)
 
 ### Fast Chapter Gate (< 60s)
 
 ```bash
 ! cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-mongodb -e normal -i ring 2>/dev/null | grep -q '^ring v'
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db --lib temp_secret:: --quiet
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --quiet
 uv run --no-sync python -m mypy.stubtest vertebra._mongodb
-uv run --no-sync pytest src/py/tests/unit/db/test_mongodb_*.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/build/test_packaging_and_pgo.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/build/packaging/test_extension_wheels.py -q --tb=short
 ```
 
 `make lint-all`, `make mongodb-wheel-check`, and `make db-conformance ENGINE=mongodb` run during `/flow:finish`.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 3`, `plan_commit: ca4b96e4`).
-- **Prerequisite Chapter:** `ch01-databricks` (pending).
-- **Completed Tasks:** `0` of `36`.
+- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 4`, `plan_commit: a75234db`).
+- **Prerequisite Chapter:** `ch01-databricks` (pending), after `release-debt-cleanup`.
+- **Completed Tasks:** `0` of `34`.
 - **Current Task:** `ch02-mongodb:t01`.
 - **Last Reviewed Commit:** none.
 
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility study for pure-Rust companion driver wheels.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Parent specification for `ch01-databricks` through `ch04-sybase`.
 [^root-pyproject]: `pyproject.toml` — Root extras, uv sources, and `[tool.bumpversion].current_version`.
-[^cargo-workspace]: `src/rs/Cargo.toml` — Rust workspace members and pinned dependencies.
+[^cargo-workspace]: `src/rs/Cargo.toml` — Rust workspace members, lints, and pinned dependencies.
 [^db-lib]: `src/rs/vertebra-db/src/lib.rs` — Shared database exports and `install_rustls_provider`.
 [^db-cargo]: `src/rs/vertebra-db/Cargo.toml` — Feature dependencies including `dialer` -> `rcgen` -> `ring`.
 [^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Completion bridge and `construct_py_arrow_cursor`.
 [^db-py-errors]: `src/rs/vertebra-db/src/py_errors.rs` — Canonical exception cache and builders.
-[^db-arrow-shm]: `src/rs/vertebra-db/src/arrow_shm.rs` — `write_shm_arrow_region_unregistered` at line `111`.
+[^db-arrow-shm]: `src/rs/vertebra-db/src/arrow_shm.rs` — `ShmArrowStreamWriter` and `write_shm_arrow_region_unregistered`.
 [^db-dialer]: `src/rs/vertebra-db/src/dialer.rs` — Bundled AWS RDS root CA PEM accessor.
 [^redis-crate]: `src/rs/vertebra-redis/Cargo.toml` — Non-SQL companion crate manifest template.
 [^redis-pyproject]: `src/rs/vertebra-redis/pyproject.toml` — Companion wheel packaging manifest template.
@@ -362,8 +376,10 @@ uv run --no-sync pytest src/py/tests/unit/db/test_mongodb_*.py src/py/tests/unit
 [^check-extras]: `tools/scripts/check_extras.py` — Bidirectional extras parity checker.
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and isolation verifier script.
 [^optional-wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Optional driver wheel manifest tests.
-[^packaging-tests]: `src/py/tests/unit/build/test_packaging_and_pgo.py` — Exact exclude list and extras parity tests.
-[^unified-contracts]: `src/py/tests/unit/db/test_db_unified_driver_contracts.py` — Dialect tag uniqueness test.
+[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Post-cleanup R1-R8 standards, PA-09, PA-22, and PA-26.
+[^packaging-split]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` location.
+[^contracts-move]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Post-cleanup `driver/test_contracts.py` and `test_registry.py` locations.
+[^wheel-verifier-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` and `%-wheel-check` pattern.
 [^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::CacheConformanceSpec` — Non-SQL conformance pattern.
 [^conftest]: `src/py/tests/conftest.py` — Candidate database fixture plugins.
 [^integration-conftest]: `src/py/tests/integration/conftest.py` — Integration fixture factories.

@@ -24,8 +24,8 @@ tests:
   - src/py/tests/unit/test_freethreaded_gil.py
   - src/py/tests/unit/db/test_optional_driver_wheels.py
 estimated_loc: 110
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -37,7 +37,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: conformance
@@ -67,7 +67,7 @@ Wire `vertebra-db2` into cross-engine conformance, the free-threaded GIL suite, 
 ## Contracts & Edge Cases
 
 - `test_driver_conformance.py`: Db2 DDL with `BIGINT NOT NULL PRIMARY KEY`, `VARCHAR(255) NOT NULL`, `DECIMAL`, `DOUBLE`, `TIMESTAMP`, `VARBINARY` (no `TEXT` or `BYTEA`), and `EngineConformanceSpec(engine="db2", config_cls=Db2Config, sync_driver_cls=SyncDb2Driver, async_driver_cls=AsyncDb2Driver, sample_url="db2://db2inst1:secret@127.0.0.1:50000/testdb", placeholder_style="qmark", items_ddl=_DB2_ITEMS_DDL, types_ddl=_DB2_TYPES_DDL, supports_pipeline=False, native_extension_module="vertebra._db2", env_dsn_vars=("VERTEBRA_CONFORMANCE_DB2_DSN",), container_fixture="vtb_db2_config")`.
-- `test_freethreaded_gil.py`: add `"vertebra._db2"` to `_GIL_EXEMPT_MODULES` and the six client, pool, and cursor classes to `_IMMUTABLE_PYCLASSES`.
+- `test_freethreaded_gil.py`: add `"vertebra._db2"` to `_GIL_EXEMPT_MODULES` and all ten immutable pyclasses (`SyncDb2Client`, `AsyncDb2Client`, `SyncDb2Pool`, `AsyncDb2Pool`, `SyncDb2Cursor`, `AsyncDb2Cursor`, `SyncDb2LobReader`, `AsyncDb2LobReader`, `SyncDb2ArrowStream`, `AsyncDb2ArrowStream`) to `_IMMUTABLE_PYCLASSES` (each declares `#[pyclass(module = "vertebra._db2", frozen, immutable_type)]`).
 - `test_optional_driver_wheels.py`: `test_db2_drivers_raise_missing_dependency_error_when_wheel_absent` parametrized over both drivers, matching `vertebra-core\[db2\]` and calling `reset_dependency_cache("vertebra._db2")` in `finally`.
 
 ## Test Matrix

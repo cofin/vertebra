@@ -23,15 +23,15 @@ depends_on_chapters:
   - ch10-tests-data
   - ch11-tests-core
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 current_task: ch12-tooling-enforcement:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
+updated_at: "2026-12-06T03:50:00Z"
+generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
   - lint
@@ -96,10 +96,10 @@ sources:
 - Before a scanner is deleted, its replacement rule is proven to reject one representative violation in a temporary file.
 - Ruff `TID251` replaces the `vertebra._typing`, `importlib.import_module`, and `msgspec.json.schema_components` bans; `D418` replaces `scan_public_docstrings --check-overloads`; `S307` and `PLC0415` replace the `eval` scanner and the two function-scoped import scanners in `src/py/tests/unit/test_import_boundaries.py` [^scout] [^scout-tests].
 - Import-boundary gates are permanent tests, along with the PY-07 naming check and the storage-plane `to_thread` check in `review_setup` [^root-spec] [^review-setup].
-- `BLE001`, `S110`, `S112`, the Pyright "unnecessary" rules, and the complexity ratchet wait for PA-28. The `py-test` and `check` change waits for PA-27 [^root-spec].
-- `TRY004` changes public error types, so `t31` is blocked on PA-37, whose recommendation is Decline; a decline turns `t31` `deferred` with `deferred_by: "user"` [^root-spec].
+- PA-27 and PA-28 are approved: `t17` updates `py-test` and `check`, and `t28`–`t30` enable `BLE001`/`S110`/`S112`, the Pyright "unnecessary" rules (removing the positional path override in `Makefile`), and the complexity ratchet [^root-spec].
+- PA-37 is declined: `t31` (`TRY004`) stays `deferred` with `deferred_by: "user"` and `TRY004` stays off [^root-spec].
 - Clippy gains `[workspace.lints]`; `too_many_arguments` is allowed once at workspace level, and every other `allow` carries a reason [^cargo].
-- The Makefile composes `lint-all` from `lint-ts`, `lint-py`, `stubtest`, and `lint-rs`, and CI calls Makefile targets instead of copying recipes [^makefile] [^ci].
+- The Makefile composes `lint-all` from `lint-ts`, `lint-py`, `stubtest`, and `lint-rs`, fixes `rs-bench`/`bench-baseline`/`bench-check`, and Linux CI jobs call Makefile targets while macOS Rust stays on direct `cargo test` for GNU Make 3.81 safety [^makefile] [^ci].
 - One table-driven `verify_wheels.py` replaces four wheel verifiers; `build_ci_wheels.py verify` keeps its CLI [^verify-storage].
 - `review_setup.py` becomes a package; `python -m tools.scripts.review_setup` keeps working [^review-setup].
 - `@vertebra/client/agent` keeps its export surface after `agent/index.ts` splits into one file per client [^ts-agent].
@@ -115,7 +115,7 @@ This chapter turns the cleanup into checks that `make lint-all` enforces (R8) [^
 
 - TypeScript: strict tsc flags, type-checked tests, Biome complexity, empty-block, and console rules, the `agent/` split, and one test file per adapter.
 - Tools: over-check and swallowed-error cuts, world-driver renames and split, SQL adapter split, one wheel verifier, and a slimmer `review_setup` package.
-- Makefile and CI: composed lint recipes, one stubtest recipe, CI calling Makefile targets, and an audit of the five unread workflows.
+- Makefile and CI: composed lint recipes, one stubtest recipe, fixed benchmark targets (`rs-bench`, `bench-baseline`, `bench-check`), and Linux CI calling Makefile targets while keeping macOS Rust on direct `cargo test`.
 - Lint rules: Ruff, Mypy, Pyright, and Clippy rule families, each as one ratchet task.
 - Docs: the four section 3 rows this chapter owns, plus changelog entries.
 
@@ -148,10 +148,10 @@ This chapter turns the cleanup into checks that `make lint-all` enforces (R8) [^
 | `t25` | `TRY203`, `TRY300`, `TRY301`, `PERF401` | none | none |
 | `t26` | mypy `warn_unreachable`, `redundant-expr`, `truthy-bool`, `redundant-self` | none | none |
 | `t27` | Clippy workspace lints | none | none |
-| `t28` | `BLE001`, `S110`, `S112` | none | PA-28 |
-| `t29` | Pyright `reportUnnecessary*`, `reportUnused{Class,Function}` | `test_pyproject_typing_and_coverage_policy` if still present | PA-28 |
-| `t30` | `C901`, `PLR0911`, `PLR0912`, `PLR0915` | none | PA-28 |
-| `t31` | `TRY004` | none | PA-37 |
+| `t28` | `BLE001`, `S110`, `S112` | none | PA-28 (approved) |
+| `t29` | Pyright `reportUnnecessary*`, `reportUnused{Class,Function}` | `test_pyproject_typing_and_coverage_policy` if still present | PA-28 (approved) |
+| `t30` | `C901`, `PLR0911`, `PLR0912`, `PLR0915` | none | PA-28 (approved) |
+| `t31` | `TRY004` | none | PA-37 (declined; deferred) |
 | `t01`-`t03` | tsc strict flags, test type-check, Biome complexity, empty blocks, console | none | none |
 
 ## 2. Requirements, Concrete Contracts & Architecture
@@ -178,9 +178,9 @@ This chapter turns the cleanup into checks that `make lint-all` enforces (R8) [^
 
 | Row | Task | State |
 | --- | --- | --- |
-| PA-27 | `t17` | blocked |
-| PA-28 | `t28`, `t29`, `t30` | blocked |
-| PA-37 | `t31` (`TRY004` error types; recommendation Decline) | blocked |
+| PA-27 | `t17` | approved (`pending`) |
+| PA-28 | `t28`, `t29`, `t30` | approved (`pending`) |
+| PA-37 | `t31` (`TRY004` error types) | declined (`deferred`, `deferred_by: "user"`) |
 
 A declined row turns its task `deferred` with `deferred_by: "user"`. A later task that depended on a deferred task treats that dependency as met.
 
@@ -189,7 +189,7 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 - Ruff `ANN401` (about 7,800 hits), `TRY003`, `PLR0913`, `PLR2004`, `EM`, `D1xx`, and `SLF001` in tests stay off [^scout].
 - Clippy `unwrap_used`, `expect_used`, and `needless_pass_by_value` stay off: about 2,400 unwraps are mostly in tests, and PyO3 functions take owned arguments.
 - Running `review_setup validate` in CI. It runs in pre-commit and `make review-check` today; adding it is an open question.
-- Splitting `targets.py`, `adapters/storage.py`, `adapters/cache.py`, `render_diagrams.py`, `rust_pgo.py`, and `build_server_binary.py`. `t15` records a decision for each; splits become follow-up work.
+- Splitting `targets.py`, `adapters/storage.py`, `adapters/cache.py`, `render_diagrams.py`, `rust_pgo.py`, and `build_server_binary.py`; splits are follow-up work if ever needed.
 - Renaming `WorldDriver` protocol methods from `*_sync`/`*_async`; the class names change, the tools-internal protocol stays.
 - Deleting Makefile and CI text-pin tests. `ch10` and `ch11` own them under PA-26; `t16` updates any that remain.
 - Per-path banned-api for the storage `to_thread` rule; Ruff has no per-path bans.
@@ -216,16 +216,16 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 | `.agents/bundles/product/product-guidelines.md` | `t32` | Boundary-only validation rule, register approval rule, single PY-07 enforcer [^guidelines]. |
 | `.agents/bundles/knowledge/workflow.md` | `t32` | Enabled rule families and composed `lint-all` [^workflow]. |
 | `.agents/skills/review-core/references/checklist.md` | `t32` | Over-check and swallowed-error items. |
-| `CHANGELOG.md` | `t32`, `t31` | PA-27, PA-28, and PA-37 (`TRY004`) entries if approved; lint rule additions. |
+| `CHANGELOG.md` | `t17`, `t28`, `t29`, `t30`, `t32` | PA-27 and PA-28 entries plus non-register lint rule additions (PA-37 `t31` is deferred). |
 
 ## 4. Requirement-to-Task Traceability Matrix
 
 | Requirement | Tasks |
 | --- | --- |
-| C1 | `t01`, `t02`, `t03`, `t20`-`t31` |
+| C1 | `t01`, `t02`, `t03`, `t20`-`t30` (`t31` deferred) |
 | C2 | `t20`, `t21`, `t22`, `t23` |
-| C3 | `t04`, `t07`, `t08`, `t09`, `t13`, `t15` |
-| C4 | `t12`, `t16`, `t17`, `t18`, `t19` |
+| C3 | `t07`, `t08`, `t09`, `t13` |
+| C4 | `t12`, `t16`, `t17`, `t18` |
 | C5 | `t05`, `t10`, `t11`, `t14` |
 | C6 | `t01`, `t05`, `t06` |
 | C7 | `t32` |
@@ -235,7 +235,6 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 - [ ] ch12-tooling-enforcement:t01 — Enable strict tsc flags and type-check TypeScript tests (tasks/t01-ts-strict-flags-and-test-typecheck.md)
 - [ ] ch12-tooling-enforcement:t02 — Cap TypeScript cognitive complexity at 25 (tasks/t02-ts-cognitive-complexity-refactor.md)
 - [ ] ch12-tooling-enforcement:t03 — Enable Biome empty-block and console rules (tasks/t03-ts-empty-blocks-and-console-rules.md)
-- [ ] ch12-tooling-enforcement:t04 — Audit and cut unaudited TypeScript modules (tasks/t04-ts-audit-unaudited-modules.md)
 - [ ] ch12-tooling-enforcement:t05 — Split agent/index.ts into one file per client (tasks/t05-ts-split-agent-module.md)
 - [ ] ch12-tooling-enforcement:t06 — Split catch-all adapter tests and flatten tests/unit (tasks/t06-ts-split-adapter-tests.md)
 - [ ] ch12-tooling-enforcement:t07 — Remove over-checks in benchmark and docs tools (tasks/t07-tools-benchmark-overchecks.md)
@@ -246,11 +245,9 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 - [ ] ch12-tooling-enforcement:t12 — Collapse four wheel verifiers into one (tasks/t12-tools-wheel-verifier-consolidation.md)
 - [ ] ch12-tooling-enforcement:t13 — Slim review_setup.py parsing and dispatch (tasks/t13-tools-review-setup-slim.md)
 - [ ] ch12-tooling-enforcement:t14 — Split review_setup.py into a package (tasks/t14-tools-review-setup-package.md)
-- [ ] ch12-tooling-enforcement:t15 — Audit and cut unaudited tools modules (tasks/t15-tools-audit-unaudited-modules.md)
 - [ ] ch12-tooling-enforcement:t16 — Compose Makefile lint and build recipes (tasks/t16-makefile-compose-lint-and-build.md)
-- [!] ch12-tooling-enforcement:t17 — Stop py-test rebuilding and run pytest once in check (tasks/t17-makefile-test-composition.md)
+- [ ] ch12-tooling-enforcement:t17 — Stop py-test rebuilding and run pytest once in check (tasks/t17-makefile-test-composition.md)
 - [ ] ch12-tooling-enforcement:t18 — Make CI call Makefile targets (tasks/t18-ci-call-makefile-targets.md)
-- [ ] ch12-tooling-enforcement:t19 — Audit release, benchmark, and security workflows (tasks/t19-ci-audit-unaudited-workflows.md)
 - [ ] ch12-tooling-enforcement:t20 — Replace import-ban scanners with ruff TID251 (tasks/t20-lint-banned-api-tid251.md)
 - [ ] ch12-tooling-enforcement:t21 — Replace the overload docstring scanner with D418 (tasks/t21-lint-d418-overload-docstrings.md)
 - [ ] ch12-tooling-enforcement:t22 — Replace the eval scanner with ruff S307 (tasks/t22-lint-s307-eval.md)
@@ -267,7 +264,7 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 
 ### Execution Order
 
-Four chains run in parallel: TypeScript (`t01`-`t06`), benchmark tools (`t07`-`t11`, `t15`), wheel and Makefile (`t12`, `t16`-`t18`), and review setup (`t20`, `t13`, `t14`). `t19` and `t27` have no dependencies. Ruff rule tasks `t21`-`t26` chain on `pyproject.toml`, and blocked tasks `t28`-`t31` follow them. `t32` runs last.
+Four chains run in parallel at the start: TypeScript (`t01`->`t02`->`t03`->{`t05`,`t06`}), benchmark tools (`t07`->`t08`->`t09`->`t10`->`t11`), wheel verification (`t12`), and `TID251`/review setup (`t20`->`t13`->`t14`, with `t12`->`t14`). `t27` has no dependencies. `t21` follows `t08`, `t12`, and `t20`; `t16` follows `t01`, `t12`, and `t21`; `t17` follows `t16`; `t18` follows `t14`, `t16`, and `t21`. Ruff/mypy rule tasks chain `t21`->`t22`->`t23`->`t24`->`t25`->`t26` (with `t16`->`t24`), followed by PA-28 tasks serialized on `CHANGELOG.md` and `Makefile`: `t17`+`t26`->`t28`, `t18`+`t28`->`t29`, `t29`->`t30` (`t31` is deferred). `t32` depends on `t05`, `t06`, `t17`, `t18`, `t26`, `t27`, `t28`, `t29`, and `t30` and runs last.
 
 ### Fast Chapter Gate
 
@@ -283,7 +280,7 @@ cd src/ts/vertebra-client && bunx biome check . && bun run typecheck && bunx vit
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned with 32 tasks; 27 are pending and 5 are blocked. Work starts after chapters 1-11 complete. `t01`, `t07`, `t12`, `t19`, `t20`, and `t27` can start first. PA-27, PA-28, and PA-37 decide whether the blocked tasks run or are deferred.
+The chapter is planned with 29 tasks: 28 are pending, `0` are blocked, and `1` is deferred (`t31`, PA-37 declined by user). PA-27 and PA-28 are approved. Work starts after chapters 1-11 complete. `t01`, `t07`, `t12`, `t20`, and `t27` can start first, and `t32` runs last.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec, requirements R1-R9, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.

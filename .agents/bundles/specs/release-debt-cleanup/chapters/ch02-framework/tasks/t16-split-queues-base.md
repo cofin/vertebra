@@ -2,15 +2,16 @@
 type: Task
 id: "ch02-framework:t16"
 chapter_id: ch02-framework
-title: "Split queues/base.py into base, memory, and service modules"
-description: "Move MemoryQueueBackend into queues/memory.py and QueueService into queues/service.py, keeping structs and the backend Protocol in queues/base.py, after the owner approves the documented path change."
+title: "Split queues/base.py into base, memory, and service modules (PA-30)"
+description: "Move MemoryQueueBackend into queues/memory.py and QueueService into queues/service.py, keeping structs and the backend Protocol in queues/base.py, under approved PA-30."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch02-framework:t11"
+  - "ch02-framework:t05"
+  - "ch02-framework:t09"
 read_set:
   - "src/py/vertebra/framework/queues/base.py"
   - "src/py/vertebra/framework/queues/__init__.py"
@@ -38,8 +39,8 @@ tests:
   - src/py/tests/unit/framework/test_queue_backends_and_channels.py
   - src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py
 estimated_loc: 1270
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -50,7 +51,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -66,11 +67,11 @@ tags:
   - public-change
 ---
 
-# Split queues/base.py into base, memory, and service modules
+# Split `queues/base.py` into `base`, `memory`, and `service` modules (PA-30)
 
 ## Objective & Scope Boundary
 
-Class `behavior_change`, public: `docs/reference/queues.md` documents `vertebra.framework.queues.base.QueueService` and `MemoryQueueBackend`, and register row PA-30 covers moving them. The task stays blocked until the owner approves PA-30. The code move itself is pure [^scout-framework]. It runs last in the chapter, after `t11`, so `queues/base.py` already carries the `t05` factory table, the `t18` layout order, and the `t08` and `t09` removals.
+Class `behavior_change`, public (approved PA-30): `docs/reference/queues.md` documents `vertebra.framework.queues.base.QueueService` and `MemoryQueueBackend`. The code move itself is pure [^scout-framework] [^layout-pattern]. Runs after `t05` and `t09` (so `queues/base.py` carries the `t05` factory table and `queues/` carries the `t08` and `t09` cuts) and before `t18` reorders the subpackages.
 
 - `queues/base.py` keeps the structs (`QueueConfig`, `QueueBackendSettings`, `TaskRetryPolicy`, `TaskEnvelope`, `DeadLetterEntry`, `CronSchedule`, and the rest) and the `QueueBackend` Protocol.
 - `queues/memory.py` takes `MemoryQueueBackend`.

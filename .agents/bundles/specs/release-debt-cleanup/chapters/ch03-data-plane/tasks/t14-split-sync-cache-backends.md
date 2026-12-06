@@ -23,8 +23,8 @@ tests:
   - src/py/tests/unit/framework/test_cache_store.py
   - src/py/tests/unit/extensions/test_alchemy_cache_backend.py
 estimated_loc: 700
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -36,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -69,11 +69,11 @@ tags:
 ## Contracts & Edge Cases
 
 - `cache/_backends.py` defines `_SyncMemoryBackend`, `_SyncShmBackend`, `_SyncRespBackend`, and `_SyncObjectBackend`. Each implements the same private method set that `SyncCacheStore` needs (`get`, `set`, `delete`, `incr`, `append_capped`, `read_capped`, `clear`, `stats`, and the rest present today).
-- `SyncCacheStore` holds `self._backend` and each public method delegates in one line. Key-prefix handling and argument validation stay in `SyncCacheStore`; they are the public boundary.
+- `SyncCacheStore` holds `self._backend` and binds hot methods (`self._get = backend.get`, `self._set = backend.set`) up front in `SyncCacheStore.__init__` so delegation adds zero extra method call frames on `get`/`set`. Key-prefix handling and argument validation stay in `SyncCacheStore`; they are the public boundary.
 - The narrowing asserts go, because each backend holds a non-optional handle.
 - Keep backend selection function-local imports only where the import is an optional third-party or companion module; move others to module top.
 - Do not merge with the async twin; `t15` builds async backends separately.
-- If `make bench-micro` shows a cache regression beyond threshold, keep the extra frame out of `get`/`set` by binding `self._get = backend.get` in `__init__`.
+- Verify hot-path latency against the `cache_memory_get_set` microbenchmark case added in `ch01-server-runtime:t20` via `make bench-micro` before and after.
 
 ## Test Matrix
 
@@ -97,7 +97,7 @@ make bench-micro
 
 - `grep -c "is not None" src/py/vertebra/cache/_sync.py` drops by at least 30.
 - `grep -c "assert " src/py/vertebra/cache/_sync.py` returns `0`.
-- `make bench-micro` shows no cache regression.
+- `SyncCacheStore.__init__` binds `self._get = backend.get` and `self._set = backend.set` up front, and `make bench-micro` shows no regression on `cache_memory_get_set`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md` — Scout audit: Broker, Drivers, Dialers, Cache, and Storage.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements R1-R9 and Owner Approval Register.

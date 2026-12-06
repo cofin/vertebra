@@ -23,8 +23,8 @@ files:
   - src/rs/vertebra-databricks/src/lib.rs
 tests: []
 estimated_loc: 70
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -50,23 +50,23 @@ tags:
 
 ## Objective & Scope Boundary
 
-Register `"vertebra-databricks"` in `src/rs/Cargo.toml`, add `src/rs/vertebra-databricks/README.md`, and create a minimal compiling `src/rs/vertebra-databricks/src/lib.rs` so subsequent Rust tasks run `cargo test -p vertebra-databricks` directly (`REQ-01`, `REQ-05`, `REQ-06`).
+Register `"vertebra-databricks"` in `src/rs/Cargo.toml` [^cargo-workspace], add `src/rs/vertebra-databricks/README.md` [^bigquery-readme], and create a minimal compiling `src/rs/vertebra-databricks/src/lib.rs` so subsequent Rust tasks run `cargo test -p vertebra-databricks` directly (`REQ-01`, `REQ-05`, `REQ-06`).
 
 Do not add protocol modules or edit root `pyproject.toml` in this task.
 
 ## Bounded Read Manifest
 
-- `src/rs/Cargo.toml:1-25` — Workspace `members` array.
+- `src/rs/Cargo.toml:1-25` — Workspace `members` array [^cargo-workspace].
 - `src/rs/vertebra-db/src/py_broker.rs:8-9` — `FREE_THREADED` constant.
-- `src/rs/vertebra-bigquery/README.md:1-39` — Standard companion wheel README structure.
-- `tools/scripts/check_package_metadata.py:24-56` — Required non-empty README and HTTPS URL rules.
+- `src/rs/vertebra-bigquery/README.md:1-39` — Standard companion wheel README structure [^bigquery-readme].
+- `tools/scripts/check_package_metadata.py:24-56` — Required non-empty README and HTTPS URL rules [^metadata-check].
 
 ## Contracts & Edge Cases
 
 - `src/rs/Cargo.toml`: insert `"vertebra-databricks"` into `[workspace].members` and refresh `src/rs/Cargo.lock` via `cargo update --manifest-path src/rs/Cargo.toml --workspace`. Keep all existing members and dependency pins unchanged.
 - `src/rs/vertebra-databricks/README.md`: document install via `pip install "vertebra-core[databricks]"` and `uv add "vertebra-core[databricks]"`, REST v2.0 + Thrift over HTTP support, shared-memory Arrow output, Python `3.12`–`3.15` (including free-threaded) compatibility, and repository links. Do not advertise SQLSpec configs (out of scope for this spec).
 - `src/rs/vertebra-databricks/src/lib.rs`: minimal crate root exporting `pub(crate) const DATABRICKS_COMPLETION_DRAINER_ATTR: &str = "_vertebra_databricks_completion_drainer";`, `pub use vertebra_db::py_broker::FREE_THREADED;`, and a skeleton `#[pymodule(gil_used = false)] pub fn _databricks` adding `__version__`, `FREE_THREADED`, and `GIL_USED = false`.
-- The crate compiles and `cargo test -p vertebra-databricks` passes on its own after this task; later module tasks each add one `pub mod` line.
+- The crate compiles cleanly under `[lints] workspace = true` and `cargo test -p vertebra-databricks` passes on its own after this task; later module tasks each add one `pub mod` line.
 - `cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-databricks -e normal -i ring` prints no `ring v` line.
 
 ## Test Matrix
@@ -75,7 +75,7 @@ Do not add protocol modules or edit root `pyproject.toml` in this task.
 | --- | --- |
 | `cargo test -p vertebra-databricks` | Compiles with workspace dependency inheritance; zero tests pass |
 | `cargo tree -p vertebra-databricks -e normal -i ring` | No `ring v` line |
-| `check_package_metadata.py` | Exits `0` with zero problems for `vertebra-databricks` |
+| `check_package_metadata.py` | Exits `0` with zero problems for `vertebra-databricks` [^metadata-check] |
 
 ## Verification
 

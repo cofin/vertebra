@@ -2,28 +2,30 @@
 type: Task
 id: "ch09-rust-drivers:t20"
 chapter_id: ch09-rust-drivers
-title: "Audit vertebra-db connection, dialer, and capsule code"
-description: "Audit vertebra-db connection.rs, dialer.rs, and broker_capsule.rs for R1-R4 debt and cut it inside the keep list."
+title: "Cut vertebra-db connection, dialer, capsule, and cursor debt"
+description: "Cut dead verifier fields, repeated mTLS/Azure/SigV4 boilerplate, allocation waste in broker_capsule.rs, and LRU/fetchmany/fetchall overhead in py_cursor.rs."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch09-rust-drivers:t11"
+  - "ch09-rust-drivers:t13"
 read_set:
   - "src/rs/vertebra-db/src/connection.rs"
   - "src/rs/vertebra-db/src/dialer.rs"
   - "src/rs/vertebra-db/src/broker_capsule.rs"
+  - "src/rs/vertebra-db/src/py_cursor.rs"
 files:
   - "src/rs/vertebra-db/src/connection.rs"
   - "src/rs/vertebra-db/src/dialer.rs"
   - "src/rs/vertebra-db/src/broker_capsule.rs"
+  - "src/rs/vertebra-db/src/py_cursor.rs"
 tests:
   - "src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs"
-estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 220
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -46,26 +48,29 @@ tags:
   - audit
 ---
 
-# Audit vertebra-db connection, dialer, and capsule code
+# Cut vertebra-db connection, dialer, capsule, and cursor debt
 
 ## Objective & Scope Boundary
 
-The scout did not audit `vertebra-db` internals [^scout]. Look for R1 internal re-checks, R2 swallowed errors, R3 copies, and R4 dead items, and cut them.
+Apply concrete `equivalent` cuts and allocation removals across `vertebra-db/src/{connection.rs,dialer.rs,broker_capsule.rs,py_cursor.rs}` [^scout]. Ordered after `t13` so `py_cursor.rs` edits serialize cleanly after `t12` and `t13`.
 
 Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-db/src/connection.rs`
-- `src/rs/vertebra-db/src/dialer.rs`
-- `src/rs/vertebra-db/src/broker_capsule.rs`
+- `src/rs/vertebra-db/src/connection.rs:36,509-526,600-617,862-907,943-980`
+- `src/rs/vertebra-db/src/dialer.rs:326,693-706,823-837,961-976,1293-1319`
+- `src/rs/vertebra-db/src/broker_capsule.rs:1107-1119`
+- `src/rs/vertebra-db/src/py_cursor.rs:33-41,174,186`
 
 ## Contracts & Edge Cases
 
-- Keep all `unsafe` blocks and `// SAFETY:` comments in `broker_capsule.rs` unchanged.
-- Keep SHM layout asserts and ring orderings (root invariants).
-- Dead-item proof: one repo-wide `git grep -n -w -F` hit and a clean compile of every dependent crate.
-- Record a short list of findings and actions in the commit message.
+- `connection.rs:36`: fix the stale `` `ring` `` doc comment to `aws-lc-rs`.
+- `connection.rs:509-526,600-617,862-907,874-877,943-980`: drop dead `CaAndOptionalCnVerifier::expected_cn` and rename to `CaOnlyVerifier`; extract `connect_cloud_mtls` and `apply_client_identity`.
+- `dialer.rs:326,693-706,823-837,961-976,1293-1319`: narrow `decode_alloydb_metadata_response_details` to private `fn`; replace `#[allow(clippy::too_many_arguments)]` on `sign_sigv4_presigned_token_rs` with `SigV4SignParams<'a>`; extract `parse_explicit_aws_region`; collapse the 3 Azure suffix loops into one table-driven loop.
+- `broker_capsule.rs:1107-1119`: replace `slot.to_string()` with `std::fmt::Write::write!` directly into `out`.
+- `py_cursor.rs:33-41,174,186`: add MRU fast-path check `if self.order.back().map(AsRef::as_ref) != Some(key)` with `.rposition(...)` in `PlanLruCache::get`; eliminate intermediate `Vec<Bound<'_, PyTuple>>` + `.clone()` in `BufferedCursorState::{fetchmany,fetchall}`.
+- Keep all `unsafe` blocks, `// SAFETY:` comments, SHM layout asserts, and ring orderings unchanged.
 
 ## Test Matrix
 
@@ -85,7 +90,7 @@ Before any Python test or stubtest, rebuild each touched extension with `make de
 
 ## Acceptance Criteria
 
-- Findings are recorded and cut, or recorded as kept with a reason.
+- All listed cuts in `connection.rs`, `dialer.rs`, `broker_capsule.rs`, and `py_cursor.rs` compile and pass tests.
 - No `unsafe` or `SAFETY` text changes.
 
 Provenance: [^root-spec].

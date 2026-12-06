@@ -23,8 +23,8 @@ files:
   - CHANGELOG.md
 tests: []
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -61,7 +61,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Satisfy R9 for this chapter. Register rows PA-12, PA-13, and PA-14 write their own docs inside t31-t33. Class: `equivalent`.
+Satisfy R9 for this chapter. Approved register rows PA-12 and PA-13 write their own docs inside t31 and t32 (`t33` for declined PA-14 is deferred). Class: `equivalent`.
 
 ## Bounded Read Manifest
 

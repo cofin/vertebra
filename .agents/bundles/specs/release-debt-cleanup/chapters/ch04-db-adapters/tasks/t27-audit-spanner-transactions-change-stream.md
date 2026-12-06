@@ -2,8 +2,8 @@
 type: Task
 id: "ch04-db-adapters:t27"
 chapter_id: ch04-db-adapters
-title: "Audit and cut Spanner transactions, change stream, and mutations"
-description: "Audit spanner/transactions.py, change_stream.py, and mutations.py for R1-R5 debt and share identical no-I/O members of the snapshot and transaction twins."
+title: "Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations"
+description: "Extract _SpannerSnapshotBase and _SpannerTransactionBase in transactions.py, narrow except ValueError and deduplicate helpers in change_stream.py, and share private _write classmethod in mutations.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -11,9 +11,9 @@ priority: P2
 verification_strategy: characterization
 depends_on: []
 read_set:
-  - "src/py/vertebra/db/adapters/spanner/transactions.py::SyncSpannerTransaction"
-  - "src/py/vertebra/db/adapters/spanner/change_stream.py::_BaseSpannerChangeStreamSource"
-  - "src/py/vertebra/db/adapters/spanner/mutations.py::Mutation"
+  - "src/py/vertebra/db/adapters/spanner/transactions.py"
+  - "src/py/vertebra/db/adapters/spanner/change_stream.py"
+  - "src/py/vertebra/db/adapters/spanner/mutations.py"
 files:
   - src/py/vertebra/db/adapters/spanner/transactions.py
   - src/py/vertebra/db/adapters/spanner/change_stream.py
@@ -21,9 +21,9 @@ files:
 tests:
   - src/py/tests/unit/db/test_spanner.py
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
-estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 180
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -35,7 +35,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -46,35 +46,39 @@ sources:
     title: "Chapter contracts, keep list, and shared base rules"
 tags:
   - adapters
-  - audit
-  - over-check
+  - spanner
+  - duplication
+  - errors
 ---
 
-# Audit Spanner transactions, change stream, mutations
+# Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations
 
 ## Objective & Scope Boundary
 
-The scout did not audit these files. Read them and cut internal over-checking, swallowed errors, twin copies, and dead private code. Class `equivalent` or internal `behavior_change` only. [^scout-db-adapters] [^chapter-spec]
+Apply concrete R2 and R3 cuts across `spanner/transactions.py`, `spanner/change_stream.py`, and `spanner/mutations.py`. Class `equivalent` or internal `behavior_change`. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/adapters/spanner/transactions.py` in full.
-- `src/py/vertebra/db/adapters/spanner/change_stream.py` in full.
-- `src/py/vertebra/db/adapters/spanner/mutations.py` in full.
+- `src/py/vertebra/db/adapters/spanner/transactions.py`: `SyncSpannerSnapshot`/`AsyncSpannerSnapshot` and `SyncSpannerTransaction`/`AsyncSpannerTransaction`.
+- `src/py/vertebra/db/adapters/spanner/change_stream.py:268-273,338-352,404-419,472-479,545-552`: `except Exception: pass` around JSON decode and duplicated record/poll setup blocks.
+- `src/py/vertebra/db/adapters/spanner/mutations.py:94-152`: `insert`, `update`, `insert_or_update`, `replace` factory classmethods.
 
 ## Contracts & Edge Cases
 
-- Apply R1-R5 from the root spec: `isinstance`/`hasattr`/`getattr`-with-default/`callable` on values our code produces; `except Exception` or `suppress(Exception)` around our own code; identical Sync/Async no-I/O members (move to a private base); dead private helpers proven by `git grep -n -F`; module-level helpers used by one class (move onto the class).
-- The chapter keep list in spec section 2.2 limits every cut. A cut that changes a public name, argument, return value, error, or fallback is not made; record it under the task's `verification_evidence` for a new register row.
-- Share identical no-I/O members of `SyncSpannerSnapshot`/`AsyncSpannerSnapshot` and `SyncSpannerTransaction`/`AsyncSpannerTransaction` through private bases in `transactions.py`.
-- `Mutation` and `StalenessBound` validate user input; keep those checks.
+- `spanner/transactions.py`: extract `_SpannerSnapshotBase[DriverT]` and `_SpannerTransactionBase[DriverT, HandleT, CursorT]` to share identical no-I/O members (~125 LOC dedup). Keep `StalenessBound` user-input checks intact.
+- `spanner/change_stream.py`:
+  - At `:268-273`: narrow `except Exception: pass` to `except ValueError:` around `decode_json(col_val)` only, moving `_parse_mapping` outside the `try` block.
+  - Extract `_build_data_change_record` to deduplicate `:338-352` and `:404-419`.
+  - Extract `_prepare_poll` to deduplicate `:472-479` and `:545-552`.
+- `spanner/mutations.py:94-152`: extract an optional private `_write` classmethod backing `insert`, `update`, `insert_or_update`, and `replace` while preserving all user-input validation on `Mutation`.
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
-| Existing behavior | listed tests | Pass, with tests of deleted guards removed |
-| Grep check | `git grep -nE 'except Exception|suppress\(Exception\)'` on the files | Only keep-list sites remain |
+| Snapshots and transactions | Sync and async Spanner suites | Identical behavior via `_SpannerSnapshotBase` and `_SpannerTransactionBase` |
+| Change stream JSON decode | Valid JSON, non-JSON string, malformed mapping | `ValueError` handled on `decode_json` only; `_parse_mapping` errors propagate |
+| Mutations | `insert`, `update`, `insert_or_update`, `replace` | Identical `Mutation` instances and validation errors |
 
 ## Verification
 
@@ -85,8 +89,9 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/spanner/transactions.py 
 
 ## Acceptance Criteria
 
-- Every remaining guard in the files is on user input, wire data, FFI, optional imports, or a keep-list item.
-- Tests that only exercised deleted guards are deleted in the same commit.
+- `spanner/transactions.py` defines `_SpannerSnapshotBase` and `_SpannerTransactionBase`.
+- `spanner/change_stream.py` narrows `:268-273` to `except ValueError:` around `decode_json(col_val)` only and shares `_build_data_change_record` and `_prepare_poll`.
+- Listed tests pass unchanged.
 
 [^scout-db-adapters]: `.agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md` — Scout audit: Database Adapters.
 [^chapter-spec]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md` — Chapter contracts, keep list, and shared base rules.

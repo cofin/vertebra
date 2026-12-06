@@ -12,6 +12,7 @@ verification_strategy: regression_tdd
 depends_on:
   - "ch06-host-frameworks:t05"
   - "ch06-host-frameworks:t22"
+  - "ch06-host-frameworks:t23"
   - "ch06-host-frameworks:t27"
 read_set:
   - "src/py/vertebra/extensions/_web/wsgi_fastpath.py::WsgiFastPathBase"
@@ -29,8 +30,8 @@ tests:
   - src/py/tests/unit/extensions/test_flask_plugin.py
   - src/py/tests/unit/extensions/test_django_plugin.py
 estimated_loc: 160
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

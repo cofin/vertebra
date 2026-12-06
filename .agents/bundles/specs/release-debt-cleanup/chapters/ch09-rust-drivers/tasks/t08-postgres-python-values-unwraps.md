@@ -3,7 +3,7 @@ type: Task
 id: "ch09-rust-drivers:t08"
 chapter_id: ch09-rust-drivers
 title: "Replace Python attribute unwraps in python_values.rs"
-description: "Map getattr and extract failures on date and time objects in extract_pg_value to PostgresError::Data instead of panicking."
+description: "Map getattr and extract failures on date and time objects in extract_pg_value to PostgresError::Data, fast-path exact PyDate/PyTime/PyDateTime via PyO3 C-API getters, and intern subclass attribute names."
 worksheet_format: compact
 status: stable
 state: pending
@@ -19,8 +19,8 @@ files:
 tests:
   - "src/rs/vertebra-postgres/tests/python_value_contract.rs"
 estimated_loc: 60
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -54,11 +54,12 @@ Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-postgres/src/python_values.rs::extract_pg_value`
+- `src/rs/vertebra-postgres/src/python_values.rs::extract_pg_value` (`:403-405,429-432,793-795`)
 
 ## Contracts & Edge Cases
 
-- Add one private helper `fn attr<T: FromPyObject>(obj: &Bound<'_, PyAny>, name: &str) -> Result<T, PostgresError>` mapping both failures to `PostgresError::Data(e.to_string())`.
+- **P1 optimization (`python_values.rs:403-405,429-432,793-795`):** fast-path exact `PyDate`, `PyTime`, and `PyDateTime` values via PyO3's `PyDateAccess` and `PyTimeAccess` C-API getters (zero Python attribute lookups on exact built-in date/time types).
+- For custom/subclass objects, add one private helper `fn attr<T: FromPyObject>(obj: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> Result<T, PostgresError>` called with `pyo3::intern!(py, ...)` attribute names, mapping both `getattr` and `extract` failures to `PostgresError::Data(e.to_string())`.
 - Replace all 17 `getattr(..).unwrap().extract().unwrap()` reads in `python_values.rs`.
 - Exact-type checks before these reads stay.
 
@@ -81,6 +82,7 @@ Before any Python test or stubtest, rebuild each touched extension with `make de
 ## Acceptance Criteria
 
 - No `.unwrap()` remains on a Python attribute read in `python_values.rs`.
+- Exact `PyDate`/`PyTime`/`PyDateTime` values read via `PyDateAccess`/`PyTimeAccess`, and subclass lookups use `pyo3::intern!(py, ...)`.
 - A new test in `python_value_contract.rs` covers the broken-subclass case and failed before the change.
 
 Provenance: [^root-spec].

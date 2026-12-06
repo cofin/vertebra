@@ -12,6 +12,9 @@ verification_strategy: characterization
 depends_on: []
 read_set:
   - "src/py/vertebra/extensions/litestar/fastpath.py::FastPath.dispatch"
+  - "src/py/vertebra/extensions/starlette/fastpath.py::FastPath.dispatch"
+  - "src/py/vertebra/extensions/starlette/fastpath.py::dispatch_handler_direct"
+  - "src/py/vertebra/server/_fastpath.py::wrap_asgi_fastpath"
   - "src/py/vertebra/extensions/fastapi/plugin.py::FastAPIOffloadMiddleware.__call__"
   - "src/py/vertebra/extensions/starlette/plugin.py::StarletteOffloadMiddleware.__call__"
   - "src/py/vertebra/_vertebra.pyi::AsgiScope"
@@ -30,8 +33,8 @@ tests:
   - src/py/tests/unit/extensions/test_flask_plugin.py
   - src/py/tests/unit/extensions/test_django_plugin.py
 estimated_loc: 90
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -65,7 +68,7 @@ tags:
 
 Delete every `scope.get(...) if hasattr(scope, "get") else scope[...]` ternary in the listed files and keep the `scope.get(...)` arm [^scout]. Both `dict` and native `AsgiScope` define `get`, so the `else` arm never runs (scout finding 1, class `equivalent`).
 
-Collapse the repeated `cors_active and plan is not None and plan.cors is not None` checks in `FastAPIOffloadMiddleware.__call__` into one local `cors_spec` computed once per request. Replace the two `assert start_message is not None` lines in `StarletteOffloadMiddleware.__call__` by narrowing `start_message` once where it is first set (scout finding 12).
+Collapse the repeated `cors_active and plan is not None and plan.cors is not None` checks in `FastAPIOffloadMiddleware.__call__` into one local `cors_spec` computed once per request. Replace the two `assert start_message is not None` lines in `StarletteOffloadMiddleware.__call__` by narrowing `start_message` once where it is first set (scout finding 12). Eliminate the redundant triple `method.upper()` on the Starlette fastpath (`starlette/fastpath.py:163,247-248`, where `server/_fastpath.py:238` already normalizes the wrapper path): normalize once in `FastPath.dispatch` with an `isupper()` fast check and pass `method` into `dispatch_handler_direct` (keeping an optional default for direct callers).
 
 Out of scope: guards on host `app`, `handler`, `route`, and `state` objects. Those stay on the chapter keep list.
 
@@ -76,7 +79,7 @@ Out of scope: guards on host `app`, `handler`, `route`, and `state` objects. Tho
 - `flask/fastpath.py::FastPath.dispatch_async`.
 - `fastapi/fastpath.py::FastPath.dispatch` and `dispatch_handler_direct`.
 - `fastapi/plugin.py::FastAPIOffloadMiddleware.__call__`.
-- `starlette/fastpath.py::FastPath.dispatch` and `dispatch_handler_direct`.
+- `starlette/fastpath.py::FastPath.dispatch` (`:163`) and `dispatch_handler_direct` (`:247-248`) — plus `server/_fastpath.py:238` (read-only context showing the wrapper already normalizes `method`).
 - `starlette/plugin.py::StarletteOffloadMiddleware.__call__`.
 - `src/py/vertebra/_vertebra.pyi::AsgiScope` (confirms `get`).
 - Find every site with `git grep -n 'hasattr(scope, "get")' -- src/py/vertebra/extensions`.
@@ -88,6 +91,7 @@ Out of scope: guards on host `app`, `handler`, `route`, and `state` objects. Tho
 - The `hasattr(scope, "get")` term inside the `fastpath is not None and hasattr(scope, "get")` condition is dropped; the `fastpath is not None` term stays.
 - `litestar/fastpath.py::FastPath.dispatch` checks `self._app is None and hasattr(scope, "get")`. Keep only `self._app is None`.
 - `litestar/security/ingress.py` scope check stays: that scope comes from user code in a security hook.
+- `starlette/fastpath.py:163,247-248`: avoid unconditional `str(...).upper()` in `FastPath.dispatch` (use `raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()`) and pass `method` as an optional keyword into `dispatch_handler_direct` so `dispatch_handler_direct` skips re-reading and re-uppercasing `scope["method"]` on every request.
 - Test doubles that pass a non-mapping scope get rewritten to a `dict` scope. Do not keep a guard for a test.
 - Hot path: Run `make bench-micro` before the first edit and after the last edit, and record the `host_fastpath_dispatch` result (Starlette `FastPath.dispatch`, added by `ch01-server-runtime:t20`) in `verification_evidence`. A regression beyond the `make bench-check` threshold reverts the commit and blocks the task with the measurement.
 
@@ -112,6 +116,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions src/py/tests/unit/extensi
 ## Acceptance Criteria
 
 - No `hasattr(scope, "get")` remains in the seven listed files.
+- `starlette/fastpath.py` normalizes `method` at most once per dispatched request (no redundant `method.upper()` across `dispatch` and `dispatch_handler_direct`).
 - `FastAPIOffloadMiddleware.__call__` evaluates the CORS condition once per request.
 - `StarletteOffloadMiddleware.__call__` has no `assert` statements.
 - `make bench-micro` shows no regression.

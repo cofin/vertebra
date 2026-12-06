@@ -12,21 +12,22 @@ verification_strategy: behavior_tdd
 depends_on:
   - "ch02-mongodb:t27"
 read_set:
-  - "src/py/vertebra/db/adapters/mongodb/_async.py"
+  - "src/py/vertebra/db/adapters/mongodb/_base.py::_MongoDBDriverBase"
+  - "src/py/vertebra/db/adapters/mongodb/_async.py::AsyncMongoDBDriver"
 files:
   - src/py/vertebra/db/adapters/mongodb/_async.py
 tests:
-  - src/py/tests/unit/db/test_mongodb_async_driver.py
-estimated_loc: 230
-plan_revision: 3
-plan_commit: ca4b96e4
+  - src/py/tests/unit/db/adapters/mongodb/test_driver.py
+estimated_loc: 200
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
@@ -42,11 +43,12 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add awaitable query methods to `AsyncMongoDBDriver` in `_async.py` from `t27`, with tests appended to `test_mongodb_async_driver.py` [^root-spec].
+Add awaitable query methods to `AsyncMongoDBDriver` in `_async.py` from `t27`, and expand the query tests in `src/py/tests/unit/db/adapters/mongodb/test_driver.py` to `@pytest.mark.parametrize("mode", ["sync", "async"])` [^root-spec].
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/adapters/mongodb/_async.py` — Driver class from `t27`.
+- `src/py/vertebra/db/adapters/mongodb/_base.py::_MongoDBDriverBase` — Shared non-I/O base class from `t25`.
+- `src/py/vertebra/db/adapters/mongodb/_async.py::AsyncMongoDBDriver` — Driver class from `t27`.
 
 ## Contracts & Edge Cases
 
@@ -54,6 +56,7 @@ Add awaitable query methods to `AsyncMongoDBDriver` in `_async.py` from `t27`, w
 - `find` and `aggregate` overloads return `AsyncMongoDBCursor` for `raw: Literal[False]` and `AsyncMongoDBRawCursor` for `raw: Literal[True]`.
 - `schema` passes through `normalize_arrow_schema`.
 - `await find("")` raises `ImproperConfigurationError`; calls after `await close()` raise `InterfaceError`.
+- Omit docstrings on `@overload` stubs (`D418`) and keep the file clean under R5 ordering and Pyright unnecessary rules.
 
 ## Test Matrix
 
@@ -66,9 +69,10 @@ Add awaitable query methods to `AsyncMongoDBDriver` in `_async.py` from `t27`, w
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/db/test_mongodb_async_driver.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/_async.py src/py/tests/unit/db/test_mongodb_async_driver.py
-uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/_async.py src/py/tests/unit/db/test_mongodb_async_driver.py
+uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/test_driver.py -q --tb=short
+uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/_async.py src/py/tests/unit/db/adapters/mongodb/test_driver.py
+uv run --no-sync mypy src/py/vertebra/db/adapters/mongodb/_async.py src/py/tests/unit/db/adapters/mongodb/test_driver.py
+uv run --no-sync pyright src/py/vertebra/db/adapters/mongodb/_async.py
 ```
 
 ## Acceptance Criteria

@@ -2,8 +2,8 @@
 type: Task
 id: "ch09-rust-drivers:t21"
 chapter_id: ch09-rust-drivers
-title: "Audit clones, argument allows, and stale doc wording"
-description: "Sweep the driver crates for unneeded clone calls, too_many_arguments allows on private functions, and stale history wording in doc comments."
+title: "Cut driver clones, argument allows, and Spanner/BigQuery twin duplication"
+description: "Group Oracle pool arguments into structs, deduplicate Spanner/BigQuery sync/async client wrappers, and eliminate hot-path value clones in SQLite and DuckDB."
 worksheet_format: compact
 status: stable
 state: pending
@@ -24,14 +24,18 @@ read_set:
   - "src/rs/vertebra-oracle/src/pool.rs"
   - "src/rs/vertebra-spanner/src/lib.rs"
   - "src/rs/vertebra-bigquery/src/lib.rs"
+  - "src/rs/vertebra-sqlite/src/value.rs"
+  - "src/rs/vertebra-duckdb/src/lib.rs"
 files:
   - "src/rs/vertebra-oracle/src/pool.rs"
   - "src/rs/vertebra-spanner/src/lib.rs"
   - "src/rs/vertebra-bigquery/src/lib.rs"
+  - "src/rs/vertebra-sqlite/src/value.rs"
+  - "src/rs/vertebra-duckdb/src/lib.rs"
 tests: []
-estimated_loc: 250
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 280
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -55,47 +59,53 @@ tags:
   - readability
 ---
 
-# Audit clones, argument allows, and stale doc wording
+# Cut driver clones, argument allows, and Spanner/BigQuery twin duplication
 
 ## Objective & Scope Boundary
 
-The scout counted 921 `.clone()` calls, 89 `clippy::too_many_arguments` allows, and 6 history-word hits without reading them [^scout]. Cut what is clearly unneeded. The `files:` list names the largest allow sites; add any driver file with a confirmed cut.
+Apply concrete `equivalent` cuts for `clippy::too_many_arguments`, hot-path clones, and Spanner/BigQuery twin wrapper duplication across `vertebra-oracle`, `vertebra-spanner`, `vertebra-bigquery`, `vertebra-sqlite`, and `vertebra-duckdb` [^scout]. The history-words sweep confirmed 0 dead shims.
 
 Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-oracle/src/pool.rs`
+- `src/rs/vertebra-oracle/src/pool.rs:249-271,290-300,372-382,428-494,745-780,1226-1261`
 - `src/rs/vertebra-spanner/src/lib.rs`
 - `src/rs/vertebra-bigquery/src/lib.rs`
+- `src/rs/vertebra-sqlite/src/value.rs:373-382,400`
+- `src/rs/vertebra-duckdb/src/lib.rs:2734-2750`
 
 ## Contracts & Edge Cases
 
-- Clones: remove a `.clone()` only where the value is not used afterwards and the borrow checker accepts the move. Skip `Arc`/`Py` clones needed across `await` or threads.
-- Allows: on private functions with 8 or more arguments that always travel together, group them in a private struct. Keep allows on `#[pyfunction]`, `#[pymethods]`, and `#[new]` methods, whose arguments are the Python signature.
-- Doc wording: rewrite doc comments that describe history (`previously`, `now`, `legacy`, `no longer`) in present tense.
-- Hot paths: skip changes inside the Postgres row-decode loop and Arrow builders.
-- Run `cargo clippy -p <crate> --all-targets -- -D warnings` on each touched crate.
+- `vertebra-oracle/src/pool.rs:249-271,290-300,372-382,428-494,745-780,1226-1261`: introduce `OracleCheckoutRequest` (removing 3 `clippy::too_many_arguments` allows and 5×/6× `Option<String>::clone()`), merge `sweep_and_try_checkout_locked`, and extract `PoolSingleCallArgs` + `prepare_pool_single_call`.
+- `vertebra-spanner/src/lib.rs` and `vertebra-bigquery/src/lib.rs`: deduplicate ~130L / ~140L of `PySync*`/`PyAsync*` (or `Sync*`/`Async*` after `t17`) getters, `new`, `close`, and `cursor` options via shared crate-local macro/helpers, and drop `too_many_arguments` on `build_spanner_config` / `build_bigquery_config`. Keep allows on `#[pyfunction]`, `#[pymethods]`, and `#[new]` where Python signatures fix the parameter count.
+- `vertebra-sqlite/src/value.rs:373-382,400`: take `self` by value in `QueryResult::to_py_dicts` to eliminate cloning every `SqlValue` in every row.
+- `vertebra-duckdb/src/lib.rs:2734-2750`: change `duck_value_to_py(py, val: &DuckValue)` to borrow `&DuckValue`, eliminating 3 hot-path clones on nested `Struct`/`Map` values.
+- Keep all Python signatures, `#[pyclass(name = ...)]` exports, and stubtest parity intact.
+- Run `cargo clippy -p <crate> --all-targets -- -D warnings` on all five touched crates.
 
 ## Test Matrix
 
 | Case | Input | Expected Outcome |
 | --- | --- | --- |
-| Clippy clean | each touched crate | No warnings. |
-| History words | `git grep -n -i -E 'previously|no longer|legacy' -- src/rs/vertebra-{postgres,oracle,mysql,spanner,db,resp,mssql,bigquery,sqlite,duckdb,valkey,redis}/src` | Zero doc-comment hits. |
+| Clippy clean | All five touched crates | Zero warnings. |
+| Driver unit tests | `cargo test` on sqlite, duckdb, oracle, spanner, bigquery | Pass unchanged. |
 
 ## Verification
 
 ```bash
-cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-oracle -p vertebra-spanner -p vertebra-bigquery --all-targets --quiet -- -D warnings
+cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-oracle -p vertebra-spanner -p vertebra-bigquery -p vertebra-sqlite -p vertebra-duckdb --all-targets --quiet -- -D warnings
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sqlite -p vertebra-duckdb --lib --quiet
 ```
 
 Before any Python test or stubtest, rebuild each touched extension with `make dev-ext EXT=<name>`.
 
 ## Acceptance Criteria
 
-- Each removed clone and grouped argument list compiles and passes clippy.
-- No history wording remains in driver doc comments.
+- `OracleCheckoutRequest`, `sweep_and_try_checkout_locked`, `PoolSingleCallArgs`, and `prepare_pool_single_call` land in `oracle/src/pool.rs`.
+- `build_spanner_config` and `build_bigquery_config` drop `too_many_arguments`, and sync/async option boilerplate is deduplicated.
+- `QueryResult::to_py_dicts` takes `self` by value and `duck_value_to_py` borrows `&DuckValue`.
+- All five crates pass Clippy with `-D warnings` and stubtest.
 
 Provenance: [^root-spec].
 

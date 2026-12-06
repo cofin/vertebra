@@ -25,9 +25,9 @@ tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_oracle_adapter.py
   - src/py/tests/unit/db/test_oracle_context_notify_and_queues.py
-estimated_loc: 0
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 180
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -39,7 +39,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -72,9 +72,11 @@ Apply the layout rules to every Postgres and Oracle module, including `oracle/_s
 - Module order: docstring, imports, `TYPE_CHECKING` block, `__all__`, public definitions, private definitions.
 - Class order: `__slots__`, class variables, `__init__`, properties, public methods, private methods.
 - Module-level private helpers used by one class become private static methods of that class.
-- Rename private `*_sync`/`*_async` methods inside `Sync*`/`Async*` classes to the unsuffixed name, for example `_ensure_token_sync` to `_ensure_token`.
+- Apply the naming rule for private methods: on a sync-only or async-only class, drop the `_sync`/`_async` suffix to the regular name; on a mixed class that defines both sync and async variants of the same operation, suffix both `_sync` and `_async` and remove the unsuffixed name.
+- Mixed-class rename (avoiding collision): rename `AsyncPostgreSQLDriver._ensure_pool` (`postgres/_async.py:771`) to `_ensure_pool_sync` and keep `_ensure_pool_async` (do NOT rename `_ensure_pool_async` to `_ensure_pool`).
+- Mixed-class keep: leave `SyncPostgreSQLDriver._publish_notification_sync` and `_open_sync_notification_listener` untouched because `SyncPostgreSQLDriver` also implements `async def _publish_notification`.
+- Sync-only/async-only suffix drops: rename `SyncPostgreSQLDriver._close_events_sync` to `_close_events` and `AsyncPostgreSQLDriver._open_direct_async_client` to `_open_direct_client`.
 - No body changes beyond the moves and private renames.
-- Private renames here include `_close_events_sync`, `_publish_notification_sync`, and `_ensure_pool_async`.
 
 ## Test Matrix
 
@@ -93,7 +95,7 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/postgres src/py/vertebra
 ## Acceptance Criteria
 
 - No public method follows a private method in any class in the listed files.
-- No private method in a split class ends in `_sync` or `_async`.
+- Pure sync-only/async-only private methods use unsuffixed names (`_close_events`, `_open_direct_client`); mixed-class siblings use explicit `_sync`/`_async` pairs (`_ensure_pool_sync`/`_ensure_pool_async`, `_publish_notification_sync`) with zero collisions.
 
 [^scout-db-adapters]: `.agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md` — Scout audit: Database Adapters.
 [^chapter-spec]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md` — Chapter contracts, keep list, and shared base rules.

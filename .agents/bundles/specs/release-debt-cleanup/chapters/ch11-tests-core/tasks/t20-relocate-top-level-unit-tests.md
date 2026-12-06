@@ -27,8 +27,7 @@ files:
   - src/py/tests/unit/test_utils_init.py
   - src/py/tests/unit/test_utils_json.py
   - src/py/tests/unit/utils/test_init.py
-  - src/py/tests/unit/utils/test_config_tools.py
-  - src/py/tests/unit/utils/test_module_loader.py
+  - src/py/tests/unit/utils/test_misc.py
   - src/py/tests/unit/utils/test_serializers.py
   - src/py/tests/unit/wasm/__init__.py
   - src/py/tests/unit/wasm/test_wasm.py
@@ -47,8 +46,8 @@ tests:
   - src/py/tests/unit/tools/test_benchmarks_cli.py
   - src/py/tests/unit/tools/test_review_setup.py
 estimated_loc: 2400
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -60,7 +59,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout-tests-other
@@ -103,7 +102,7 @@ Class: `equivalent` (pure move).
 | Current | Target |
 | --- | --- |
 | `test_utils_init.py` | `utils/test_init.py` |
-| `test_utils_misc.py` | split by module: `utils/test_config_tools.py`, `utils/test_module_loader.py`, and the `type_guards` test appended to the existing utils file that tests `type_guards`, or `utils/test_type_guards.py` |
+| `test_utils_misc.py` | `utils/test_misc.py` (keep the 38-line file intact; do not split its four tests into tiny files) |
 | `test_utils_json.py`, serializer tests | `utils/test_serializers.py` |
 | `test_utils_json.py`, `wasm_*` tests | `wasm/test_wasm.py` |
 | `test_utils_json.py`, `test_zero_copy_grpc_lpm_framing_and_codec_registry` | the test file of the module it imports (`utils/test_serializers.py` when it imports serializer names) |

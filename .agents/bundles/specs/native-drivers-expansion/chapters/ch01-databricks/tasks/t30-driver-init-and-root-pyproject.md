@@ -23,8 +23,8 @@ files:
   - uv.lock
 tests: []
 estimated_loc: 55
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -50,22 +50,22 @@ tags:
 
 ## Objective & Scope Boundary
 
-Export `DATABRICKS_DIALECT_TAG` from `vertebra.db.driver` and register `vertebra-databricks` in root `pyproject.toml` (`REQ-01`, `REQ-04`, `REQ-05`).
+Export `DATABRICKS_DIALECT_TAG` from `vertebra.db.driver` [^driver-init] and register `vertebra-databricks` in root `pyproject.toml` (`REQ-01`, `REQ-04`, `REQ-05`) [^root-pyproject] [^check-extras].
 
 `Makefile`, CI workflows, and sibling manifests are out of scope.
 
 ## Bounded Read Manifest
 
-- `src/py/vertebra/db/driver/__init__.py:39-105` — `TYPE_CHECKING` imports and `__all__`.
+- `src/py/vertebra/db/driver/__init__.py:39-105` — `TYPE_CHECKING` imports and `__all__` [^driver-init].
 - `src/py/vertebra/db/driver/__init__.py:160-185` — `_EXPORT_MAP` tag entries.
-- `pyproject.toml:126-162` — `[project.optional-dependencies]`.
+- `pyproject.toml:126-162` — `[project.optional-dependencies]` [^root-pyproject].
 - `pyproject.toml:279-330` — `[tool.uv.sources]` and `[tool.maturin].exclude`.
 - `pyproject.toml:418-600` — `[tool.bumpversion]` and its `files` entries.
 
 ## Contracts & Edge Cases
 
-- `driver/__init__.py`: add `DATABRICKS_DIALECT_TAG` to `TYPE_CHECKING` imports, `__all__`, and `_EXPORT_MAP`, between `BIGQUERY_DIALECT_TAG` and `DATAFUSION_DIALECT_TAG`.
-- `pyproject.toml`, with `<current>` meaning `[tool.bumpversion].current_version` (`0.11.0`):
+- `driver/__init__.py`: add `DATABRICKS_DIALECT_TAG` to `TYPE_CHECKING` imports, `__all__` (sorted per `RUF022`), and `_EXPORT_MAP`, between `BIGQUERY_DIALECT_TAG` and `DATAFUSION_DIALECT_TAG`.
+- `pyproject.toml`, with `<current>` meaning `[tool.bumpversion].current_version`:
   - `databricks = ["vertebra-databricks==<current>"]` under optional dependencies.
   - `vertebra-databricks = { path = "src/rs/vertebra-databricks", editable = true }` under `[tool.uv.sources]`.
   - `{ path = "src/py/vertebra/_databricks.pyi", format = "wheel" }` under `[tool.maturin].exclude`.
@@ -76,7 +76,7 @@ Export `DATABRICKS_DIALECT_TAG` from `vertebra.db.driver` and register `vertebra
 
 | Check | Expected Result |
 | --- | --- |
-| `check_extras.py` | Exits `0` |
+| `check_extras.py` | Exits `0` [^check-extras] |
 | `check_package_metadata.py` | Exits `0` |
 | `from vertebra.db.driver import DATABRICKS_DIALECT_TAG` | `13` |
 | `databricks` extra pin | Equals `vertebra-databricks==<current>` read from `pyproject.toml` |
@@ -93,7 +93,7 @@ uv run --no-sync python -c "from vertebra.db.driver import DATABRICKS_DIALECT_TA
 
 ## Acceptance Criteria
 
-- `DATABRICKS_DIALECT_TAG` imports from `vertebra.db.driver`.
+- `DATABRICKS_DIALECT_TAG` imports from `vertebra.db.driver` with `__all__` sorted per `RUF022`.
 - Root `pyproject.toml` declares the extra, editable source, wheel exclusion, and three bumpversion entries.
 - `check_extras.py` and `check_package_metadata.py` exit `0`.
 

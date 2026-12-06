@@ -26,8 +26,8 @@ tests:
   - "src/py/tests/unit/db/test_redis_valkey_driver.py"
   - "src/py/tests/unit/db/test_redis_valkey_resp3.py"
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -57,7 +57,7 @@ tags:
 
 Second half of PA-24 [^root-spec]: Valkey uses the `t31` shared layer (finding 12) [^scout].
 
-Stay inside the `files:` list and the chapter keep list [^chapter-spec]. Do not start until the root Owner Approval Register marks PA-24 approved.
+Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 

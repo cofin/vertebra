@@ -30,8 +30,8 @@ tests:
   - "src/py/tests/unit/agent/test_provider_transport.py"
   - "src/py/tests/unit/agent/test_agent_lazy_exports.py"
 estimated_loc: 230
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

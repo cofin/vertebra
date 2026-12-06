@@ -18,6 +18,7 @@ depends_on:
   - "ch07-agent:t17"
   - "ch07-agent:t18"
   - "ch07-agent:t19"
+  - "ch07-agent:t24"
 read_set:
   - "src/py/vertebra/agent/runtime.py::GoogleGenAIProvider"
   - "src/py/vertebra/agent/runtime.py::ConfirmationGate"
@@ -53,8 +54,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_core_and_plugin.py"
   - "src/py/tests/unit/agent/test_provider_transport.py"
 estimated_loc: 1500
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -91,7 +92,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Split `runtime.py` (1,667 lines) and `a2a/service.py` (2,389 lines) along the scout's seams (scout section 3)[^scout-agent]. Module paths in `docs/reference/agent/*.md` change, so this is `behavior_change`, public, under register row PA-18[^root-spec][^runtime-docs][^a2a-docs]. Pure move after approval.
+Split `runtime.py` (1,667 lines) and `a2a/service.py` (2,389 lines) along the scout's seams (scout section 3)[^scout-agent]. Module paths in `docs/reference/agent/*.md` change, so this is `behavior_change`, public, under approved register row PA-18[^root-spec][^runtime-docs][^a2a-docs]. Pure move.
 
 ## Bounded Read Manifest
 

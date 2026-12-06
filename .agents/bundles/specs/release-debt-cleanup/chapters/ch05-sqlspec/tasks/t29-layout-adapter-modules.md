@@ -11,6 +11,7 @@ priority: P3
 verification_strategy: characterization
 depends_on:
   - "ch05-sqlspec:t15"
+  - "ch05-sqlspec:t18"
   - "ch05-sqlspec:t21"
   - "ch05-sqlspec:t22"
   - "ch05-sqlspec:t24"
@@ -36,8 +37,8 @@ tests:
   - src/py/tests/unit/extensions/test_sqlspec_driver_dispatch.py
   - src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
 estimated_loc: 500
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

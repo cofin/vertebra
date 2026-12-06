@@ -36,8 +36,8 @@ tests:
   - "src/py/tests/unit/db/test_optional_driver_wheels.py"
   - "src/py/tests/unit/build/test_packaging_and_pgo.py"
 estimated_loc: 60
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -71,7 +71,7 @@ Every build that stubtest or the Python tests run against enables the feature: `
 
 `Makefile` and `tools/scripts/build_ci_wheels.py` belong to `ch12-tooling-enforcement`; edit only the lines named below (R10). The root ordering table has ch12 keep these flags when it rewrites recipes.
 
-Stay inside the `files:` list and the chapter keep list [^chapter-spec]. Do not start until the root Owner Approval Register marks PA-25 approved.
+Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 

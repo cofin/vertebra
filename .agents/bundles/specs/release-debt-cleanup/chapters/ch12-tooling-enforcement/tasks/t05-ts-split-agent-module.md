@@ -10,7 +10,7 @@ state: pending
 priority: P3
 verification_strategy: characterization
 depends_on:
-  - "ch12-tooling-enforcement:t04"
+  - "ch12-tooling-enforcement:t03"
 read_set:
   - "src/ts/vertebra-client/src/agent/index.ts"
   - "src/ts/vertebra-client/src/index.ts"
@@ -34,8 +34,8 @@ tests:
   - "src/ts/vertebra-client/tests/agent/stream.test.ts"
   - "src/ts/vertebra-client/tests/agent/workflow.test.ts"
 estimated_loc: 1300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -47,7 +47,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout

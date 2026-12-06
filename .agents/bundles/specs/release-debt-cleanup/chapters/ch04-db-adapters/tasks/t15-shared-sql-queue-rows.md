@@ -30,8 +30,8 @@ tests:
   - src/py/tests/unit/db/test_oracle_context_notify_and_queues.py
   - src/py/tests/unit/framework/test_queue_backends_and_channels.py
 estimated_loc: 220
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -43,7 +43,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters

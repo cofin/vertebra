@@ -10,10 +10,9 @@ state: pending
 priority: P2
 verification_strategy: static_validation
 depends_on:
-  - "ch12-tooling-enforcement:t22"
   - "ch12-tooling-enforcement:t11"
   - "ch12-tooling-enforcement:t14"
-  - "ch12-tooling-enforcement:t15"
+  - "ch12-tooling-enforcement:t22"
 read_set:
   - "pyproject.toml"
   - "src/py/tests/unit/test_import_boundaries.py"
@@ -28,8 +27,8 @@ tests:
   - "src/py/tests/unit/test_import_boundaries.py"
   - "src/py/tests/unit/tools/test_bench_runner_hooks.py"
 estimated_loc: 220
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -41,7 +40,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -88,6 +87,7 @@ Two scanners in `src/py/tests/unit/test_import_boundaries.py` check for function
 - `[tool.ruff.lint.per-file-ignores]` for `PLC0415`, both within the root acceptance line [^root-spec]:
   - `"src/py/tests/**"`. Tests import inside functions after patching `sys.modules`.
   - Each module whose lazy `__getattr__` imports are its purpose: `src/py/vertebra/__init__.py`, `src/py/vertebra/_typing.py`, and `src/py/vertebra/typing.py`, plus any module chapters 1-11 leave in the same form. The scanner exempted `__getattr__` too. Fix every non-`__getattr__` hit in these files first (on the planning tree, `_typing.py::show`), because the ignore covers the whole file. Record each ignored file and its reason in `verification_evidence`.
+- Convert lazy optional imports in `src/py/vertebra/cli/plugin_registry.py` (9 sites) and `src/py/vertebra/cache/_{sync,async}.py` (9 sites) to `vertebra.utils.module_loader.import_optional`; do **not** hoist optional host or driver packages to module top.
 - Other production hits move to module top, under `TYPE_CHECKING`, or to `vertebra.utils.module_loader.import_optional` for optional dependencies. Packages that chapters 5 and 7 moved to the shared `lazy_exports` helper need no ignore.
 - `provider_stream.py` imports move to module top. Other `tools` hits are fixed the same way.
 - `TC006` is autofixable: `ruff check --fix --select TC006`.

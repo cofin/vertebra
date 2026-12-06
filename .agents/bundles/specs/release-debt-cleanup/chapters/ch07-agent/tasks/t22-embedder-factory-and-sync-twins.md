@@ -30,13 +30,11 @@ tests:
   - "src/py/tests/unit/embeddings/test_embedding_broker.py"
   - "src/py/tests/unit/embeddings/test_vector_views.py"
 estimated_loc: 120
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
-blocked_reason: null
-unblock_condition: null
 deferred_by: "user"
 deferred_reason: "Owner declined PA-20 for this release"
 next_step: null
@@ -66,7 +64,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`Embedder.__new__` returns a `VertexEmbedder`, which forces an `_initialized` re-entry guard in four `__init__` methods; `embed_query_sync`, `embed_document_sync`, and the batch sync method run through a private portal loop (scout finding 23)[^scout-agent][^embedder-base]. Both are documented public API. The register recommends declining PA-20 for this release[^root-spec]. If the owner declines, this task becomes `deferred` with `deferred_by: "user"`.
+`Embedder.__new__` returns a `VertexEmbedder`, which forces an `_initialized` re-entry guard in four `__init__` methods; `embed_query_sync`, `embed_document_sync`, and the batch sync method run through a private portal loop (scout finding 23)[^scout-agent][^embedder-base]. Both are documented public API, and PA-20 is declined for this release (`state: deferred`, `deferred_by: "user"`)[^root-spec].
 
 ## Bounded Read Manifest
 
@@ -76,7 +74,7 @@ tags:
 
 ## Contracts & Edge Cases
 
-- Applies only if PA-20 is approved.
+- Deferred for this release; applies only if a future release approves PA-20.
 - `Embedder` becomes a plain base class; `Embedder(...)` no longer returns a `VertexEmbedder`. Callers construct `VertexEmbedder(...)` directly.
 - Delete the four `if getattr(self, "_initialized", False): return` guards and the `_initialized` assignments.
 - Delete `embed_query_sync`, `embed_document_sync`, the batch `*_sync` method, and `_run_sync`.

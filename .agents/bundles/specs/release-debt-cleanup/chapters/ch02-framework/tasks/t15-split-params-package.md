@@ -3,14 +3,14 @@ type: Task
 id: "ch02-framework:t15"
 chapter_id: ch02-framework
 title: "Split params.py into package params/"
-description: "Move params.py into a params/ package along markers, layer parameters, declaration, and request extraction seams, with every public name re-exported from params/__init__.py."
+description: "Move the cleaned params.py into a params/ package along markers, layer parameters, declaration, and request extraction seams, with every public name re-exported from params/__init__.py."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P1
 verification_strategy: characterization
 depends_on:
-  - "ch02-framework:t01"
+  - "ch02-framework:t07"
 read_set:
   - "src/py/vertebra/framework/params.py"
   - "src/py/vertebra/framework/__init__.py"
@@ -27,9 +27,9 @@ tests:
   - src/py/tests/unit/framework/test_params.py
   - src/py/tests/unit/framework/test_router_di.py
   - src/py/tests/unit/framework/test_typing.py
-estimated_loc: 1500
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 1400
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -40,7 +40,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-framework
@@ -55,18 +55,18 @@ tags:
   - split
 ---
 
-# Split params.py into package params/
+# Split `params.py` into package `params/`
 
 ## Objective & Scope Boundary
 
-Class `equivalent`; pure move [^scout-framework]. It runs on current code after `t01`. The duck-typed request probes that PA-04 later removes (`getattr(request, ...)`, the `query_params` fallback, the `request.cookies` merge, the `request.read()` branch) move into `params/_request.py` unchanged; blocked task `t07` removes them there.
+Class `equivalent`; pure move [^scout-framework] [^layout-pattern]. Runs after `t01` and `t07` (PA-04), so `params.py` already carries the optimized source-granularity extraction loops and native `Request` typing before splitting into package `params/`.
 
 | New module | Contents |
 | --- | --- |
 | `params/_markers.py` | `_Location`, `_SkipValidation`, `KwargDefinition`, `ParameterKwarg` and subclasses, `BodyKwarg`, `Body`, `From*` and body aliases, `RawBody`, errors |
 | `params/_layers.py` | `LayerParameters`, `coerce_layer_parameters`, `merge_parameter_kwargs`, `apply_layer_parameters` |
 | `params/_declaration.py` | `ParamDeclaration`, `extract_param_declaration`, annotation helpers |
-| `params/_request.py` | `RequestParams`, `compile_request_params`, header, query, cookie, and body readers |
+| `params/_request.py` | `RequestParams`, `compile_request_params`, native `Request` header, query, cookie, and body readers |
 
 `params/__init__.py` re-exports the current `__all__`. Delete `params.py`.
 
@@ -77,7 +77,7 @@ Class `equivalent`; pure move [^scout-framework]. It runs on current code after 
 
 ## Contracts & Edge Cases
 
-- Importers of private names switch to the new submodule path. Today that is `build/codegen/_json_schema.py`, which imports `_Location` and `_SkipValidation` and now reads them from `params/_markers.py`. The server modules import only `__all__` names and keep `vertebra.framework.params`.
+- Importers of private names switch to the new submodule path: `build/codegen/_json_schema.py` reads `_Location` and `_SkipValidation` from `params._markers`, and `procedures.py` reads the shared content-type helper from `params._request` if imported as a private name. Server modules import only `__all__` names and keep `vertebra.framework.params`.
 - Lazy map entries in `src/py/vertebra/framework/__init__.py` keep resolving.
 
 ## Test Matrix

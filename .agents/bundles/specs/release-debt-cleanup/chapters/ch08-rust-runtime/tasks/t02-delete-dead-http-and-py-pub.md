@@ -27,8 +27,8 @@ files:
 tests:
   - src/rs/vertebra-http/tests/it/server.rs
 estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -51,7 +51,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Delete pub items in vertebra-http and vertebra-py that have no caller [^scout-rust-runtime]. Class: `equivalent`. `dispatcher/shm.rs::dispatch_shm` belongs to `t04`; `sse.rs` items belong to `t05`. `server.rs::run_with_collector` is named in `domains/http/server-and-dispatch.md`, so blocked `t23` owns it under PA-36.
+Delete pub items in vertebra-http and vertebra-py that have no caller [^scout-rust-runtime]. Class: `equivalent`. `dispatcher/shm.rs::dispatch_shm` belongs to `t04`; `sse.rs` items belong to `t05`. `server.rs::run_with_collector` is named in `domains/http/server-and-dispatch.md`, so `t23` owns it under PA-36.
 
 ## Bounded Read Manifest
 

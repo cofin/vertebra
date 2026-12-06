@@ -19,15 +19,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/config.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-py-client
     resource: src/rs/vertebra-redis/src/py_client.rs
@@ -108,7 +108,7 @@ pub struct MongoClientConfig {
 - `"MONGODB-AWS"` sets `AuthMechanism::MongoDbAws` with `aws-auth`, else raises `NotSupported` naming the feature.
 - Built-in mechanisms: `SCRAM-SHA-256`, `SCRAM-SHA-1`, `MONGODB-X509`, `PLAIN`, `MONGODB-OIDC` (any case); unknown values raise `ImproperConfiguration`.
 - An `oidc_callback` requires mechanism `None` or `MONGODB-OIDC`, and sets `AuthMechanism::MongoDbOidc` with `crate::oidc::build_machine_callback`.
-- `tls_ca_pem` goes through `TempCaFile::write_pem`; the returned `Arc<TempCaFile>` keeps the file alive.
+- `tls_ca_pem` goes through `TempCaFile::write_pem` (backed by `vertebra_db::TempSecretFile`); the returned `Arc<TempCaFile>` keeps the file alive until the engine drops.
 - `is_documentdb_host` matches hosts ending in `.docdb.amazonaws.com` or `.docdb.amazonaws.com.cn` (any case). Elastic clusters (`.docdb-elastic.amazonaws.com`) do not match; callers pass `tls_ca_file` themselves.
 - On DocumentDB hosts, when both `self.retry_writes` and the parsed URI `retryWrites` are unset, `retry_writes` becomes `Some(false)`.
 - Explicit fields override values from `ClientOptions::parse(&self.uri).await`.

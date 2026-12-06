@@ -11,7 +11,6 @@ priority: P2
 verification_strategy: characterization
 depends_on:
   - "ch07-agent:t04"
-  - "ch07-agent:t12"
   - "ch07-agent:t16"
 read_set:
   - "src/py/vertebra/agent/mcp/service.py"
@@ -74,8 +73,8 @@ tests:
   - "src/py/tests/unit/agent/test_mcp_experimental_bindings.py"
   - "src/py/tests/unit/agent/test_mcp_event_binding.py"
 estimated_loc: 800
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

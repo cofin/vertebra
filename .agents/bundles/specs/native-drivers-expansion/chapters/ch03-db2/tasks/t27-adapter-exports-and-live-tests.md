@@ -22,8 +22,8 @@ files:
 tests:
   - src/py/tests/integration/db/test_db2_native.py
 estimated_loc: 270
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -35,7 +35,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-init
@@ -64,8 +64,8 @@ Create `src/py/vertebra/db/adapters/db2/driver.py` and `__init__.py` following t
 
 ## Contracts & Edge Cases
 
-- `driver.py` exports `AsyncDb2Driver`, `AsyncDb2Pool`, `SyncDb2Driver`, `SyncDb2Pool`.
-- `__init__.py` lazily exports `DB2_DIALECT_TAG`, `ArrowCursor`, `AsyncDb2Driver`, `AsyncDb2Pool`, `Db2Config`, `Db2Core`, `SyncDb2Driver`, `SyncDb2Pool`; importing it does not import `vertebra._db2`.
+- `driver.py` exports `AsyncDb2Driver`, `AsyncDb2Pool`, `SyncDb2Driver`, `SyncDb2Pool` (sorted `__all__` per `RUF022`).
+- `__init__.py` lazily exports `ArrowCursor`, `AsyncDb2Driver`, `AsyncDb2Pool`, `DB2_DIALECT_TAG`, `Db2Config`, `Db2Core`, `SyncDb2Driver`, `SyncDb2Pool` (sorted `__all__` per `RUF022`); importing it does not import `vertebra._db2`. Follow R5 module ordering with zero `PLC0415` or `BLE001`.
 - Tests use `@pytest.mark.driver_engine("db2")` and resolve config from `VERTEBRA_CONFORMANCE_DB2_DSN` or `vtb_db2_config`. Non-`amd64` hosts without the DSN skip with an architecture message.
 - TLS tests need `VERTEBRA_DB2_TLS_DSN` and `VERTEBRA_DB2_TLS_CA_PEM` (path); without them they skip with a message naming both variables.
 - Temporary tables drop in `finally`, ignoring SQLSTATE `42704`.

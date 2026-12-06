@@ -31,8 +31,8 @@ tests:
   - src/py/tests/unit/extensions/test_drop_in_names_and_generics.py
   - src/py/tests/unit/extensions/test_litestar_plugin.py
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null

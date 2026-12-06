@@ -3,7 +3,7 @@ type: Task
 id: "ch01-databricks:t19"
 chapter_id: ch01-databricks
 title: "Implement AsyncDatabricksCursor"
-description: "Add the frozen AsyncDatabricksCursor returning TaskAwaitable or ReadyAwaitable and cancelling server-side when the Python task is cancelled."
+description: "Add the frozen immutable_type AsyncDatabricksCursor returning TaskAwaitable or ReadyAwaitable and cancelling server-side when the Python task is cancelled."
 worksheet_format: compact
 status: stable
 state: pending
@@ -13,7 +13,7 @@ depends_on:
   - "ch01-databricks:t18"
 read_set:
   - "src/rs/vertebra-databricks/src/cursor.rs:1-120"
-  - "src/rs/vertebra-db/src/py_async.rs:15-22"
+  - "src/rs/vertebra-db/src/py_async.rs:15-50"
   - "src/rs/vertebra-bigquery/src/cursor.rs:608-800"
 files:
   - src/rs/vertebra-databricks/src/async_cursor.rs
@@ -21,8 +21,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/async_cursor.rs
 estimated_loc: 260
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -32,6 +32,9 @@ sources:
   - id: bigquery-cursor
     resource: src/rs/vertebra-bigquery/src/cursor.rs
     title: "Reference AsyncBigQueryCursor"
+  - id: cleanup-cursor-guard
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md
+    title: "Shared lock_state and non-attaching guard rules for Tokio worker threads"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "PEP 249 native cursor rules"
@@ -46,24 +49,25 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/async_cursor.rs` with `PyAsyncDatabricksCursor` (`#[pyclass(name = "AsyncDatabricksCursor", frozen)]`) reusing `CursorState` and helpers from `t18` (`REQ-02`, `REQ-14`).
+Add `src/async_cursor.rs` with `AsyncDatabricksCursor` (`#[pyclass(name = "AsyncDatabricksCursor", frozen, immutable_type, module = "vertebra._databricks")]`, no `Py` struct prefix) reusing `CursorState` and helpers from `t18` (`REQ-02`, `REQ-14`) [^bigquery-cursor] [^adr-006].
 
 Add `pub mod async_cursor;` to `src/lib.rs` and `pub(crate) fn register(m)`.
 
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-databricks/src/cursor.rs:1-120` — Helpers and `CursorState`.
-- `src/rs/vertebra-db/src/py_async.rs:15-22` — `ReadyAwaitable`, `TaskAwaitable`, `spawn_rust_db_task_with_attr_and_cancel`.
-- `src/rs/vertebra-bigquery/src/cursor.rs:608-800` — Reference async cursor.
+- `src/rs/vertebra-db/src/py_async.rs:15-50` — `ReadyAwaitable`, `TaskAwaitable`, `spawn_rust_db_task_with_attr_and_cancel`.
+- `src/rs/vertebra-bigquery/src/cursor.rs:608-800` — Reference async cursor [^bigquery-cursor].
 
 ## Contracts & Edge Cases
 
+- `#[pyclass(name = "AsyncDatabricksCursor", frozen, immutable_type, module = "vertebra._databricks")] pub struct AsyncDatabricksCursor`.
 - Same properties as `SyncDatabricksCursor`.
 - `execute`, `executemany`, and `cancel` return `TaskAwaitable` from `spawn_rust_db_task_with_attr_and_cancel` with `DATABRICKS_COMPLETION_DRAINER_ATTR`; the cancel hook calls `client.cancel_active(None)`.
+- **Tokio-safe executing guard & poison recovery:** lock `state` only through `vertebra_db::py_cursor::lock_state` (recovering poison with `PoisonError::into_inner`) and never hold a `MutexGuard` across an await point or Python call. Never move `AttachingExecutingGuard` onto a Tokio worker thread (Tokio worker threads must never call `Python::attach` in `Drop`); either settle on the Python completion callback or guard with a non-attaching `executing: Arc<AtomicBool>` / `BufferedExecutingGuard` discipline so aborted async futures clear `executing` without attaching and release `Py<PyDict>` only on the Python thread [^cleanup-cursor-guard].
 - The completion stores the result with `CursorState::store_query_result` and resolves to the cursor.
 - `fetchone`, `fetchmany`, `fetchall`, `close`, `__aenter__`, and `__aexit__` read buffered state and return `ReadyAwaitable`.
 - `__aiter__` returns self; `__anext__` returns a `ReadyAwaitable` that raises `StopAsyncIteration` when rows run out.
-- The state `Mutex` is never held across an await point or Python call.
 - A failed `execute` clears prior results before the awaitable raises.
 
 ## Test Matrix
@@ -83,9 +87,10 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --lib async_
 
 ## Acceptance Criteria
 
-- `AsyncDatabricksCursor` is `frozen` and shares `DatabricksClient::execute_statement`.
-- Task cancellation calls `cancel_active(None)`.
+- `AsyncDatabricksCursor` drops the `Py` struct prefix, declares `#[pyclass(name = "AsyncDatabricksCursor", frozen, immutable_type, module = "vertebra._databricks")]`, shares `DatabricksClient::execute_statement`, and locks state via `vertebra_db::py_cursor::lock_state`.
+- Task cancellation calls `cancel_active(None)` and never calls `Python::attach` on a Tokio worker thread.
 - `async_cursor::` tests pass; end-to-end async coverage lands in `t22`.
 
 [^bigquery-cursor]: `src/rs/vertebra-bigquery/src/cursor.rs` — Reference async cursor.
+[^cleanup-cursor-guard]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md` — Shared `lock_state` and non-attaching guard rules for Tokio worker threads.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor rules.

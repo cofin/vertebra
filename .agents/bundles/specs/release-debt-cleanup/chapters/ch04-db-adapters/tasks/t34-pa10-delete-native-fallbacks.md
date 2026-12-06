@@ -13,7 +13,6 @@ depends_on:
   - "ch04-db-adapters:t31"
   - "ch04-db-adapters:t32"
   - "ch04-db-adapters:t33"
-  - "ch04-db-adapters:t39"
 read_set:
   - src/py/vertebra/_vertebra.pyi
   - "src/py/vertebra/db/adapters/oracle/core.py::OracleCore"
@@ -40,8 +39,8 @@ tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_mysql_driver.py
 estimated_loc: 420
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -53,7 +52,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout-db-adapters
@@ -94,7 +93,7 @@ Implement PA-10 for the adapters: `vertebra._vertebra` is mandatory, so stub-dec
 - `postgres/config.py` and `mysql/config.py`: use `SyncGcpTokenCache`/`AsyncGcpTokenCache` imported from `vertebra._vertebra`; delete the `access_token`/`bearer_token` fallback branch and the module-level `import_optional` in `mysql/config.py`.
 - `duckdb/config.py::DuckDBConfig.bootstrap_statements`: call `duckdb_bootstrap_statements` directly and delete the Python `SET` list.
 - Delete the `python-fallback` parametrization of `test_mssql_placeholder_rewriter_counts_existing_at_p_placeholders` and any test that monkeypatches `import_optional` to force a fallback.
-- TNS packet encoders were handled in `t11` and stay Python.
+- TNS packet encoders were handled in `t10` and stay Python.
 - Add one `CHANGELOG.md` entry under the unreleased heading for this change, in the same commit.
 
 ## Test Matrix

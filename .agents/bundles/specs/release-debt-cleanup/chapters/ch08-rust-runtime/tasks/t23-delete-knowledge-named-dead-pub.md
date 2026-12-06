@@ -3,7 +3,7 @@ type: Task
 id: "ch08-rust-runtime:t23"
 chapter_id: ch08-rust-runtime
 title: "Delete dead pub items named in knowledge chapters"
-description: "Delete runtime-crate pub items that have no production caller but are named in .agents/bundles/knowledge chapters, and update those chapters; blocked until the root register covers them."
+description: "PA-36: delete runtime-crate pub items that have no production caller but are named in .agents/bundles/knowledge chapters, and update those chapters."
 worksheet_format: compact
 status: stable
 state: pending
@@ -39,8 +39,8 @@ tests:
   - src/rs/vertebra-core/tests/it/ring.rs
   - src/rs/vertebra-core/tests/it/mpmc.rs
 estimated_loc: 120
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

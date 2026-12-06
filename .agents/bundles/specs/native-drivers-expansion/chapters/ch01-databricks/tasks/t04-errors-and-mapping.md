@@ -22,8 +22,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/errors.rs
 estimated_loc: 260
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -46,15 +46,15 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/errors.rs` with `DatabricksError`, secret redaction, and mapping onto canonical `vertebra._vertebra` exception classes (`REQ-03`).
+Add `src/errors.rs` with `DatabricksError`, secret redaction, and mapping onto canonical `vertebra._vertebra` exception classes (`REQ-03`) [^db-py-errors] [^bigquery-errors].
 
 Add `pub mod errors;` to `src/lib.rs`. Do not add token or HTTP code.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-db/src/py_errors.rs:11-32` — `DbPyExceptionTypes` fields, including `not_found`, `not_supported`, and `improper_configuration`.
+- `src/rs/vertebra-db/src/py_errors.rs:11-32` — `DbPyExceptionTypes` fields, including `not_found`, `not_supported`, and `improper_configuration` [^db-py-errors].
 - `src/rs/vertebra-db/src/py_errors.rs:218-280` — `resolve_db_exceptions` (line 218), `instantiate_db_exc` (line 226), and `instantiate_db_exc_str_vendor`.
-- `src/rs/vertebra-bigquery/src/errors.rs:1-75` — Pattern for setting extra attributes on the exception instance.
+- `src/rs/vertebra-bigquery/src/errors.rs:1-75` — Pattern for setting extra attributes on the exception instance [^bigquery-errors].
 - `src/rs/vertebra-databricks/src/lib.rs:1-30` — Module declarations.
 
 ## Symbol & Signature Contracts

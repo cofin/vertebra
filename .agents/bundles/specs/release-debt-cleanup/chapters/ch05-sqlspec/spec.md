@@ -14,8 +14,8 @@ depends_on_chapters:
   - ch03-data-plane
   - ch04-db-adapters
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 current_task: ch05-sqlspec:t01
 last_verified_checkpoint: null
@@ -79,11 +79,11 @@ sources:
 - The five ADK session operations live once in `_adk.py`. Engines supply SQL, DDL, and small hooks [^adk-base].
 - Engine SQL and DDL text stays engine-specific. `adapters/<engine>/litestar.py` and `reconcile.py` are already thin and stay [^scout].
 - `self.connection` in `_driver.py` is the config's `connection_type`, and documented `SyncAdapterConfig`/`AsyncAdapterConfig` subclasses may set a custom one, so the connection probes stay [^driver-base].
-- Broker lease handling lives once in `_leases.py` with today's probes (`t16`). Typing it to the ch03 lease protocols is PA-09 work in blocked `t34` [^broker-transport].
-- All ten SQLSpec `__init__.py` files use `lazy_exports`. Every exported name stays at every level (PA-14 decline path) [^module-loader].
+- Broker lease handling lives once in `_leases.py` with today's probes (`t16`). Typing it to the ch03 lease protocols is PA-09 work in `t34` [^broker-transport].
+- All ten SQLSpec `__init__.py` files use `lazy_exports`. Every exported name stays at every level (PA-14 declined) [^module-loader].
 - The SQLSpec Spanner core imports the one FarmHash implementation from `vertebra/db/adapters/spanner/_farmhash.py` (ch04 `t16`) and keeps `farmhash_fingerprint64` in its `__all__` [^spanner-queue].
 - `_adk.py`, each engine `adk.py`, `_driver.py`, and `provider.py` become packages. Documented import paths keep working [^ext-docs].
-- PA-09, PA-12, PA-13, and PA-14 each own one task in `state: blocked` until the register marks them approved [^root-spec].
+- PA-09 (`t34`), PA-12 (`t31`), and PA-13 (`t32`) are approved and `pending`; PA-14 (`t33`) is declined and `deferred` [^root-spec].
 - Hot paths are `_driver.py` row sources and cache-hit dispatch, and `proxy.py` chunk row sources. Changes there are removals only and run `make bench-micro` before and after.
 <!-- truth: end -->
 
@@ -138,15 +138,15 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 | 7 Context pass-throughs and helper quartets | `equivalent` | t13 |
 | 8 Config twins | `equivalent` | t14, t15 |
 | 9 Two cleanup regimes | `behavior_change`, public (PA-13) | t32 |
-| 10 Dead `_prefer_row_arrow_fallback` | `equivalent` | t12 |
+| 10 Dead `_prefer_row_arrow_fallback` | `equivalent` | t13 |
 | 11 Lease copies | `equivalent` consolidation; probe removal is PA-09 | t16, t34 |
 | 12 Provider class and `upstream: Any` | `equivalent` split; narrowing is PA-12 | t17, t31 |
-| 13 Hand-rolled lazy exports | `equivalent`; dropping root names is PA-14 | t18, t33 |
+| 13 Hand-rolled lazy exports | `equivalent`; dropping root names is PA-14 (deferred) | t18, t33 |
 | 14 FarmHash copy | `equivalent` | t19 |
 | 15 Missing-table handler copies | `equivalent` | t11 |
 | 16 Layout | `equivalent` | t28, t29 |
-| Section 3 splits and long functions | `equivalent` | t15, t17, t21, t23-t27 |
-| Evidence limits (not read line by line) | audit | t20-t22 |
+| Section 3 splits and long functions | `equivalent` | t15, t17, t21, t22, t23-t27 |
+| Evidence limits (concrete R1-R5 cuts) | `equivalent` | t20-t22 |
 
 ### 2.1 Shared Contracts
 
@@ -176,7 +176,7 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 ### 2.3 Non-Goals / Out-of-Scope
 
 - Generating sync code from async code, or offloading sync work to threads.
-- Narrowing `upstream=`, strict cleanup on all engines, dropping root re-exports, and typing `_leases.py` to the lease protocols before their register rows are approved.
+- Dropping root adapter re-exports (PA-14 declined; `t33` deferred).
 - SQL text unification across engines; cross-engine line similarity is under 0.5 for most hooks [^scout].
 - Restructuring test files beyond rewriting tests that cover removed branches; `ch10-tests-data` owns test layout.
 - Changes to `vertebra/db/adapters/**` (ch04) and `extensions/broker/**` (ch03).
@@ -198,7 +198,7 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 | --- | --- | --- |
 | `docs/reference/extensions.md` | t26, t30 | Every SQLSpec `:::` path resolves after the package splits [^ext-docs]. |
 | `.agents/bundles/knowledge/domains/extensions/sqlspec-alchemy-and-dialects.md` | t30 | ADK template, twin rule, `_leases.py`, `lazy_exports`, single FarmHash source [^sqlspec-knowledge]. |
-| `CHANGELOG.md` | t30, t31-t33 | One internal-restructure entry; one entry per approved register row. |
+| `CHANGELOG.md` | t30, t31-t32 | One internal-restructure entry; one entry per approved register row (PA-12, PA-13). |
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -206,15 +206,15 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 | --- | --- |
 | R1 Boundary-only checks | t01, t02, t20-t22, t31, t34 |
 | R2 No swallowed errors | t20-t22, t32 |
-| R3 One implementation | t01, t03-t11, t13-t19, t33 |
-| R4 Dead code removal | t12, t20-t22 |
-| R5 Readable files | t15, t17, t21, t28, t29 |
+| R3 One implementation | t01, t03-t11, t13-t19, t22, t33 |
+| R4 Dead code removal | t13, t20-t22 |
+| R5 Readable files | t15, t17, t21, t22, t28, t29 |
 | R6 File size | t23-t27 |
-| R9 Docs in step | t26, t30, t31-t33 |
+| R9 Docs in step | t26, t30, t31-t32 |
 | PA-09 | t34 |
 | PA-12 | t31 |
 | PA-13 | t32 |
-| PA-14 | t18 (decline path), t33 |
+| PA-14 | t18 (decline path), t33 (deferred) |
 
 ## 5. Implementation Plan
 
@@ -229,17 +229,16 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 - [ ] ch05-sqlspec:t09 — Share ADK twin members for DuckDB and Oracle (tasks/t09-share-adk-twin-members-duckdb-oracle.md)
 - [ ] ch05-sqlspec:t10 — Share ADK twin members for BigQuery and Spanner (tasks/t10-share-adk-twin-members-bigquery-spanner.md)
 - [ ] ch05-sqlspec:t11 — Fold ADK missing-table handlers into one decorator pair (tasks/t11-adk-missing-table-helper.md)
-- [ ] ch05-sqlspec:t12 — Delete the dead `_prefer_row_arrow_fallback` flag (tasks/t12-direct-native-transaction-calls.md)
-- [ ] ch05-sqlspec:t13 — Generic connection contexts and one cleanup helper pair (tasks/t13-typed-connection-contexts.md)
+- [ ] ch05-sqlspec:t13 — Generic connection contexts, one cleanup helper pair, and dead Arrow flag removal (tasks/t13-typed-connection-contexts.md)
 - [ ] ch05-sqlspec:t14 — Share config twin members for SQLite, DuckDB, MySQL, MSSQL (tasks/t14-config-shared-members-sqlite-duckdb-mysql-mssql.md)
 - [ ] ch05-sqlspec:t15 — Share config twin members for Postgres, Oracle, BigQuery, Spanner (tasks/t15-config-shared-members-postgres-oracle-bigquery-spanner.md)
 - [ ] ch05-sqlspec:t16 — One broker lease module for provider and proxy (tasks/t16-shared-broker-lease-helpers.md)
 - [ ] ch05-sqlspec:t17 — Move provider I/O onto the Sync and Async classes (tasks/t17-provider-sync-async-split.md)
 - [ ] ch05-sqlspec:t18 — Switch ten packages to `lazy_exports` (tasks/t18-lazy-exports-plumbing.md)
 - [ ] ch05-sqlspec:t19 — Use the single ch04 FarmHash (tasks/t19-single-farmhash.md)
-- [ ] ch05-sqlspec:t20 — Audit and cut `storage.py`, `events.py`, `plugin.py`, `_reconcile.py` (tasks/t20-audit-top-level-modules.md)
-- [ ] ch05-sqlspec:t21 — Audit engine modules for Postgres, Oracle, MySQL, MSSQL (tasks/t21-audit-engine-modules-postgres-oracle-mysql-mssql.md)
-- [ ] ch05-sqlspec:t22 — Audit engine modules for SQLite, DuckDB, BigQuery, Spanner (tasks/t22-audit-engine-modules-sqlite-duckdb-bigquery-spanner.md)
+- [ ] ch05-sqlspec:t20 — Clean up `plugin.py` and `events.py` (tasks/t20-audit-top-level-modules.md)
+- [ ] ch05-sqlspec:t21 — Clean up MSSQL core, Postgres events, and Oracle events (tasks/t21-audit-engine-modules-postgres-oracle-mysql-mssql.md)
+- [ ] ch05-sqlspec:t22 — Clean up DuckDB, BigQuery, and Spanner engine modules (tasks/t22-audit-engine-modules-sqlite-duckdb-bigquery-spanner.md)
 - [ ] ch05-sqlspec:t23 — Split `_adk.py` into a package (tasks/t23-split-adk-base-package.md)
 - [ ] ch05-sqlspec:t24 — Split engine `adk.py` for Postgres, SQLite, MySQL, MSSQL (tasks/t24-split-engine-adk-postgres-sqlite-mysql-mssql.md)
 - [ ] ch05-sqlspec:t25 — Split engine `adk.py` for DuckDB, Oracle, BigQuery, Spanner (tasks/t25-split-engine-adk-duckdb-oracle-bigquery-spanner.md)
@@ -253,7 +252,7 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. The table m
 - [-] ch05-sqlspec:t33 — Drop duplicate root adapter re-exports, PA-14 (tasks/t33-drop-root-adapter-reexports.md)
 - [ ] ch05-sqlspec:t34 — Type the SQLSpec lease helpers to broker protocols, PA-09 (tasks/t34-pa09-type-lease-helpers.md)
 
-Independent starting points: t01, t12, t16, t18, t20. Same-file tasks chain through `depends_on`. Blocked tasks depend on the last unblocked task for their files.
+Independent starting points: t01, t13, t16, t18, t20. Same-file tasks chain through `depends_on` (`t13 -> t14 -> t22 -> t26` on `_driver.py`, `t18 -> t29` on `adapters/<engine>/__init__.py`, and `t30 -> t31 -> t32 -> t33` on `CHANGELOG.md`). Approved PA tasks (`t31`, `t32`, `t34`) follow the layout and doc tasks for their files.
 
 ### Fast Chapter Gate
 
@@ -280,11 +279,11 @@ uv run --no-sync pytest \
   -q --tb=short
 ```
 
-Hot-path tasks (t12, t13, t21, t22, t26, t28, t29, t32) also run `make bench-micro` before and after, outside the gate.
+Hot-path tasks (t13, t21, t22, t26, t28, t29, t32) also run `make bench-micro` before and after, outside the gate.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned with 34 tasks. Thirty are `pending` and four (t31, t32, t33, t34) are `blocked` on register rows PA-12, PA-13, PA-14, and PA-09. Execution starts after `ch03-data-plane` and `ch04-db-adapters` complete.
+The chapter is planned with 33 tasks (`plan_revision: 2` at `a75234db`): 32 `pending`, 0 `blocked`, and 1 `deferred` (`t33`, PA-14 declined by user). Execution starts after `ch03-data-plane` and `ch04-db-adapters` complete.
 
 Provenance: [^provider], [^proxy], [^layout-pattern].
 

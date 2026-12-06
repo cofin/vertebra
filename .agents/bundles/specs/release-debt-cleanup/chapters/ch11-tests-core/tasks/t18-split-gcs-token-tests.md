@@ -12,7 +12,6 @@ verification_strategy: characterization
 depends_on:
   - "ch11-tests-core:t01"
   - "ch11-tests-core:t05"
-  - "ch11-tests-core:t07"
 read_set:
   - src/py/tests/unit/storage/test_gcs_token_refresh.py
   - src/py/tests/unit/embeddings/test_google_embedders.py
@@ -26,8 +25,8 @@ tests:
   - src/py/tests/unit/embeddings/test_google_embedders.py
   - src/py/tests/unit/db/adapters/duckdb/test_gcs_auth.py
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -39,7 +38,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout-tests-other
@@ -66,7 +65,7 @@ Class: `equivalent` (pure move).
 
 - `src/py/tests/unit/storage/test_gcs_token_refresh.py` (`duckdb` runs, `google_embedder` test, `vertebra_*` embedder tests)
 - `src/py/tests/unit/embeddings/test_google_embedders.py`
-- `src/py/tests/unit/db/adapters/duckdb/` (created by `ch10-tests-data:t37`; `make duckdb-test` runs this directory)
+- `src/py/tests/unit/db/adapters/duckdb/` (created by `ch10-tests-data:t33`; `make duckdb-test` runs this directory)
 
 ## Contracts & Edge Cases
 

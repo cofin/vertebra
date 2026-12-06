@@ -19,8 +19,8 @@ files:
   - src/rs/vertebra-db2/src/lib.rs
 tests: []
 estimated_loc: 270
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-codecs
@@ -51,7 +51,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/codecs.rs` and add `pub mod codecs;` to `src/lib.rs`. Define the local column, cell, and parameter types and the only conversions to and from `justybase-db2` values [^crate-justybase-db2]. Python conversion belongs to `t05`; Arrow building belongs to `t06`.
+Implement `src/rs/vertebra-db2/src/codecs.rs` and add `pub mod codecs;` to `src/lib.rs`. Following the `vertebra-mssql` codec enum layout [^mssql-codecs], define the local column, cell, and parameter types and the only conversions to and from `justybase-db2` values [^crate-justybase-db2]. Python conversion belongs to `t05`; direct Arrow building from borrowed `Db2ValueRef<'_>` belongs to `t06`.
 
 ## Bounded Read Manifest
 
@@ -125,6 +125,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 - Every upstream `Db2Value` and `Db2ValueRef` variant has an explicit arm.
 - Temporal columns decode to `chrono` values and temporal params bind as text.
 - `src/lib.rs` declares `pub mod codecs;`.
+
+## Notes & Discoveries
+
+- Expose temporal text parsing helpers (`parse_db2_date`, `parse_db2_time`, `parse_db2_timestamp`) as `pub(crate)` so `arrow_export.rs` (`t06`) decodes borrowed `Db2ValueRef::Text` directly into Arrow builders without allocating `Db2CellValue`.
 
 [^mssql-codecs]: `src/rs/vertebra-mssql/src/codecs.rs` — Reference cell value enum.
 [^crate-justybase-db2]: https://crates.io/crates/justybase-db2/0.1.0-alpha.3 — Pure-Rust DRDA client crate for IBM Db2 LUW.

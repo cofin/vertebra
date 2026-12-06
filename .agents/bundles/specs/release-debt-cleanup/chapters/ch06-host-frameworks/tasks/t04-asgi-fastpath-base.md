@@ -28,8 +28,8 @@ tests:
   - src/py/tests/unit/extensions/test_fastapi_plugin.py
   - src/py/tests/unit/extensions/test_litestar_plugin.py
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -69,7 +69,7 @@ Out of scope: the body of each `dispatch` method, which differs per host.
 
 ## Bounded Read Manifest
 
-- `starlette/fastpath.py::FastPath` and `_compile_routes_from_table`.
+- `starlette/fastpath.py::FastPath` (`:178-183` router lookup in `dispatch`) and `_compile_routes_from_table`.
 - `fastapi/fastpath.py::FastPath` and `_compile_routes_from_table`.
 - `litestar/fastpath.py::FastPath` and `_compile_routes_from_table`.
 - `_web/fastpath_base.py` (current helpers and `__all__`).
@@ -78,6 +78,7 @@ Out of scope: the body of each `dispatch` method, which differs per host.
 
 - `FastPath` stays the public class name in each host module and each host `__all__`.
 - Shared code must not add a call frame inside `dispatch`. If the `dispatch` preamble can only be shared through an extra call, keep it inline per host and note that in `verification_evidence`.
+- Cache `self._app_router = getattr(app, "router", None)` in `__init__` and `bind_app` (stored in a `__slots__` attribute on Starlette `FastPath`) so `starlette/fastpath.py:180` reads `self._app_router` directly instead of calling `getattr(self._app, "router", None)` on every request.
 - `_web/fastpath_base.py` must not import any host extension module. Hooks are class attributes set by the subclass.
 - `from_app` on Litestar keeps `(app, *, mount_prefix="")`; Starlette and FastAPI keep their `sync_to_thread` keyword and default.
 - Hot path: Run `make bench-micro` before the first edit and after the last edit, and record the `host_fastpath_dispatch` result (Starlette `FastPath.dispatch`, added by `ch01-server-runtime:t20`) in `verification_evidence`. A regression beyond the `make bench-check` threshold reverts the commit and blocks the task with the measurement.
@@ -101,6 +102,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions src/py/tests/unit/extensi
 ## Acceptance Criteria
 
 - `__init__`, `bind_app`, `from_app`, and the two properties exist once, in `AsgiFastPathBase`.
+- `starlette/fastpath.py::FastPath.dispatch` reads cached `self._app_router` instead of per-request `getattr(self._app, "router", None)`.
 - Each host module still exports `FastPath`.
 - `make bench-micro` shows no regression.
 

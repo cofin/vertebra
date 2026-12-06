@@ -20,15 +20,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/py_sync_client.rs
 estimated_loc: 290
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: redis-py-client
     resource: src/rs/vertebra-redis/src/py_client.rs
@@ -56,7 +56,7 @@ Create `src/rs/vertebra-mongodb/src/py_sync_client.rs`, add `pub mod py_sync_cli
 
 ## Symbol & Signature Contracts
 
-`#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)] SyncMongoDBClient` holding `Arc<MongoEngine>`. `#[new]` takes the `t16` keywords and calls `build_engine`.
+`#[pyclass(module = "vertebra._mongodb", frozen, immutable_type, weakref)] SyncMongoDBClient` (no `Py` struct prefix) holding `Arc<MongoEngine>`. `#[new]` takes the `t16` keywords and calls `build_engine` (workspace `[lints]` already allows `clippy::too_many_arguments`; never add bare allows).
 
 - `#[getter] closed -> bool`
 - `ping(database=None) -> bool`

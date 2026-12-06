@@ -10,14 +10,18 @@ state: pending
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
+  - "ch06-host-frameworks:t03"
+  - "ch06-host-frameworks:t07"
   - "ch06-host-frameworks:t21"
   - "ch06-host-frameworks:t22"
   - "ch06-host-frameworks:t27"
 read_set:
+  - "src/py/vertebra/extensions/_web/host_bind.py"
   - "src/py/vertebra/extensions/litestar/fastpath.py::_load_litestar_fastpath_types"
   - "src/py/vertebra/extensions/fastapi/responses.py"
   - "src/py/vertebra/extensions/flask/sessions.py"
   - "src/py/vertebra/extensions/flask/json_provider.py"
+  - "src/py/vertebra/extensions/_web/fastpath_base.py::_build_buffered_response_types"
   - "src/py/vertebra/extensions/_web/fastpath_base.py::FallbackStarletteRequest"
   - "src/py/vertebra/extensions/fastapi/plugin.py::_mount_health_endpoint"
   - "src/py/vertebra/extensions/_web/docs.py::mount_starlette_docs_routes"
@@ -40,8 +44,8 @@ tests:
   - src/py/tests/unit/extensions/test_flask_plugin.py
   - src/py/tests/unit/server/test_litestar_direct_fastpath.py
 estimated_loc: 450
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -75,12 +79,13 @@ tags:
 
 Implements register row PA-15 (scout finding 9, class `behavior_change`, public) [^scout] [^root-spec]. Each extension stops emulating its own host when the host is missing. Module import stays clean without the host; first use raises `MissingDependencyError` through `ensure_module`.
 
-Delete:
+Delete and convert to lazy host binding:
 
 - `litestar/fastpath.py::_FallbackScopeState`, `_FallbackASGIResponse`, and the fallback arm of `_load_litestar_fastpath_types`. Bind `ASGIResponse` and `ScopeState` lazily from Litestar.
-- `fastapi/responses.py::_FallbackJSONResponse` and the stand-in base selection.
-- `flask/sessions.py::_FallbackSessionMixin` and `_FallbackSessionInterface`.
-- `flask/json_provider.py::_FallbackJSONProvider`.
+- `fastapi/responses.py:242-244`: delete `_FallbackJSONResponse` and convert `MsgspecJSONResponse` from eager `_FallbackJSONResponse` subclassing to `_web/host_bind.py` lazy binding so module import stays clean when FastAPI is absent.
+- `flask/json_provider.py:93-95`: delete `_FallbackJSONProvider` and convert from eager `_FallbackJSONProvider` subclassing to `_web/host_bind.py` lazy binding so module import stays clean when Flask is absent.
+- `flask/sessions.py:140-143,383`: delete `_FallbackSessionMixin` and `_FallbackSessionInterface` and convert both classes from eager `_Fallback*` subclassing to `_web/host_bind.py` lazy binding so module import stays clean when Flask is absent.
+- `_web/fastpath_base.py::_build_buffered_response_types`: guard the `vertebra.extensions.fastapi.responses` lookup with `if fastapi_mod is not None:` (matching the existing `if starlette_mod is not None:` guard) so importing `_web/fastpath_base.py` when FastAPI is absent never triggers lazy `MsgspecJSONResponse` binding and never raises `MissingDependencyError` during import/startup.
 - `_web/fastpath_base.py::FallbackStarletteRequest` and its `__all__` entry; `get_starlette_request_cls` returns `starlette.requests.Request` through `ensure_module`.
 - The `SimpleNamespace` route branches in `fastapi/plugin.py::_mount_health_endpoint` and `_web/docs.py::mount_starlette_docs_routes` (path from t20).
 - `litestar/plugin.py::_load_litestar_get` fallback `fallback_get`.
@@ -93,7 +98,8 @@ Delete:
 
 ## Contracts & Edge Cases
 
-- Keep `import_optional` at module import (keep list). Tests that import each extension with the host blocked must still pass.
+- Keep `import_optional` at module import (keep list). Tests that import each extension (and `_web/fastpath_base.py`) with FastAPI, Flask, Starlette, or Litestar blocked must still pass without raising `MissingDependencyError` at import time.
+- Use `_web/host_bind.py` for lazy host-base binding in `fastapi/responses.py`, `flask/json_provider.py`, and `flask/sessions.py` so each public class resolves lazily on first access and raises `MissingDependencyError` only when used without the host.
 - Tests that exercised a stand-in's behavior are deleted or rewritten to assert `MissingDependencyError` on first use.
 - Delete `_RawHeadersView` only if the stand-in was its only user.
 - Add one `CHANGELOG.md` entry under the unreleased section naming PA-15.

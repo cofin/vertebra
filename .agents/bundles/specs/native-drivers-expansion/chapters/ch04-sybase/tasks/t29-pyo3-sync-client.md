@@ -23,8 +23,8 @@ files:
 tests:
   - src/rs/vertebra-sybase/src/py_sync.rs
 estimated_loc: 300
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -36,7 +36,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-lib
@@ -66,11 +66,11 @@ Expose the sync client. Add `mod py_sync;` to `lib.rs`. [^mssql-lib] [^adr-006]
 
 ## Contracts & Edge Cases
 
-- `pub(crate) fn build_client_config(dsn, host, port, database, user, password, application_name, charset, packet_size, tls_mode, tls_profile, password_encryption, ca_pem, client_cert_pem, client_key_pem, server_name, connect_timeout_ms, query_timeout_ms, pool_size, max_overflow, statement_cache_capacity) -> PyResult<SybaseClientConfig>`: keywords override DSN values, then `validate()`.
-- `#[pyclass(name = "SyncSybaseClient", module = "vertebra._sybase", frozen)]` with signature `(dsn="sybase://127.0.0.1:5000/master", *, host=None, port=None, database=None, user=None, password=None, application_name=None, charset=None, packet_size=None, tls_mode=None, tls_profile=None, password_encryption=None, ca_pem=None, client_cert_pem=None, client_key_pem=None, server_name=None, connect_timeout_ms=None, query_timeout_ms=None, pool_size=5, max_overflow=10, statement_cache_capacity=128)`.
+- `pub(crate) fn build_client_config(dsn, host, port, database, user, password, application_name, charset, packet_size, tls_mode, tls_profile, password_encryption, ca_pem, client_cert_pem, client_key_pem, server_name, connect_timeout_ms, query_timeout_ms, statement_cache_capacity) -> PyResult<SybaseClientConfig>`: keywords override DSN values, extract optional PEM bytes through `vertebra_db::py_bytes::copy_bytes_like` / `copy_contiguous_buffer` where accepting Python byte buffers, then call `validate()`. Omit unused `pool_size` and `max_overflow` kwargs because `SyncSybaseClient` is single-session (`SybaseBrokerBackend` owns pool sizing).
+- `#[pyclass(name = "SyncSybaseClient", module = "vertebra._sybase", frozen, immutable_type)] pub struct SyncSybaseClient` (`immutable_type` required for `test_freethreaded_gil.py::_IMMUTABLE_PYCLASSES`) with signature `(dsn="sybase://127.0.0.1:5000/master", *, host=None, port=None, database=None, user=None, password=None, application_name=None, charset=None, packet_size=None, tls_mode=None, tls_profile=None, password_encryption=None, ca_pem=None, client_cert_pem=None, client_key_pem=None, server_name=None, connect_timeout_ms=None, query_timeout_ms=None, statement_cache_capacity=128)`.
 - Read-only properties for every config field except `password`, plus `in_transaction` and `closed`; `__repr__` omits the password.
-- Methods: `connect`, `ping`, `close`, `use_database`, `attach_lease(release)`, `release_lease`, `cursor(*, lazy_begin=False)`, `cancel`, `fetch_rows`, `fetch_dicts`, `fetch_value` (empty result raises `NotFoundError`), `execute_dml -> tuple[int, int | None]`, `execute`, `execute_many`, `begin(isolation_level=None)`, `commit`, `rollback`, `savepoint`, `rollback_to_savepoint`, `select_to_arrow`, `stream_arrow_batches(sql, parameters=None, batch_size=1024)` (through `construct_py_arrow_cursor`), `lease_stats`, `statement_cache_stats`.
-- Every query method calls `SybaseClient::execute_statement` through `run_sync_with_completion_queue`.
+- Methods: `connect`, `ping`, `close`, `use_database`, `attach_lease(release)` / `release_lease` (via hoisted `LeaseSlot` from `vertebra-db`), `cursor(*, lazy_begin=False)`, `cancel`, `fetch_rows`, `fetch_dicts`, `fetch_value` (empty result raises `NotFoundError`), `execute_dml -> tuple[int, int | None]`, `execute`, `execute_many`, `begin(isolation_level=None)`, `commit`, `rollback`, `savepoint`, `rollback_to_savepoint`, `select_to_arrow`, `stream_arrow_batches(sql, parameters=None, batch_size=1024)` (streaming via `ShmArrowStreamWriter` and handed off through `construct_py_arrow_cursor`), `lease_stats`, `statement_cache_stats`.
+- Every query method calls `SybaseClient::execute_statement` (or the streaming Arrow runner) through the hoisted `run_sync_with_completion_queue` from `vertebra-db`.
 
 ## Test Matrix
 
@@ -89,7 +89,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib py_sync:: 
 
 ## Acceptance Criteria
 
-- [ ] Single-call methods delegate to `SybaseClient::execute_statement`.
+- [ ] `SyncSybaseClient` declares `frozen, immutable_type`, omits unused `pool_size`/`max_overflow` kwargs, reuses hoisted `vertebra-db` helpers, and delegates single-call methods to `SybaseClient::execute_statement`.
 - [ ] `cargo test --lib py_sync::` passes with all four matrix rows.
 
 [^mssql-lib]: `src/rs/vertebra-mssql/src/lib.rs` — Reference PyO3 clients, completion queue helper, and pymodule.

@@ -13,15 +13,15 @@ depends_on:
   - "ch04-sybase:t01"
 read_set:
   - "src/rs/vertebra-mssql/pyproject.toml:1-60"
-  - "src/rs/vertebra-mssql/README.md:1-50"
+  - "src/rs/vertebra-mssql/README.md:1-40"
   - "pyproject.toml:420-432"
 files:
   - src/rs/vertebra-sybase/pyproject.toml
   - src/rs/vertebra-sybase/README.md
 tests: []
 estimated_loc: 110
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -33,7 +33,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: mssql-pyproject
@@ -63,7 +63,7 @@ Create the companion wheel manifest and its README in one task so `check_package
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-mssql/pyproject.toml:1-60`
-- `src/rs/vertebra-mssql/README.md:1-50`
+- `src/rs/vertebra-mssql/README.md:1-40`
 - `pyproject.toml:420-432`
 
 ## Contracts & Edge Cases

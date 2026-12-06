@@ -14,8 +14,8 @@ depends_on_chapters:
   - ch01-server-runtime
   - ch02-framework
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 current_task: ch06-host-frameworks:t01
 last_verified_checkpoint: null
@@ -75,10 +75,11 @@ sources:
 - Host objects stay duck-typed: Litestar v2 and v3 handlers, Django settings, Flask config, Starlette routes, and user callables [^scout].
 - Litestar, Starlette, and FastAPI share one ASGI `FastPath` skeleton; Flask and Django share one WSGI skeleton [^web-fastpath-base].
 - One helper in `_web/host_bind.py` binds implementation classes to lazily imported host bases [^scout].
-- Extensions import cleanly without their host installed. Stand-ins that emulate the host are removed only after PA-15 is approved [^root-spec] [^litestar-fastpath].
+- Extensions import cleanly without their host installed. Approved PA-15 (`t23`) removes host-not-installed stand-ins using `_web/host_bind.py` lazy binding and guards `_web/fastpath_base.py` against missing FastAPI [^root-spec] [^litestar-fastpath].
 - Django engine wrappers share `is_usable` and `_set_autocommit` through `DatabaseWrapperMixin`; Oracle keeps `SELECT 1 FROM DUAL` [^django-backends] [^oracle-backend].
 - `grpc/__init__.py`, `litestar/fastpath.py`, `litestar/plugin.py`, and `_web/asgi_starlette.py` are split by concern as pure moves [^scout].
 - Every documented import path and public `__all__` name keeps working unless a register row approves the change; underscore names in `__all__` are private [^root-spec].
+- PA-15 (`t23`) and PA-17 (`t25`) are approved and `pending`; PA-16 (`t24`) is declined and `deferred` [^root-spec].
 - Hot-path tasks compare `make bench-micro` before and after, using the `host_fastpath_dispatch` case from `ch01-server-runtime:t20` where it covers the edited path [^workflow].
 <!-- truth: end -->
 
@@ -86,7 +87,7 @@ sources:
 
 Readers of the host-framework extensions meet the same `FastPath` class three times, five copies of one Django ping, and hand-written lazy binding in fourteen classes [^scout]. This chapter removes that debt and leaves each host package readable top to bottom. Supported behavior stays the same except where an Owner Approval Register row approves a change [^root-spec].
 
-The chapter depends on `ch01-server-runtime`, which settles the server routing helpers these extensions import and adds the micro-benchmark cases. It starts once chapter 1's unblocked tasks are complete; chapter 1's blocked tasks do not hold it.
+The chapter depends on `ch01-server-runtime` (which settles the server routing helpers these extensions import and adds the micro-benchmark cases) and `ch02-framework` (which settles core framework types and services referenced by host extensions).
 
 ### 1.1 Scope Statistics
 
@@ -110,7 +111,7 @@ The chapter depends on `ch01-server-runtime`, which settles the server routing h
 | ASGI `FastPath` skeleton | `starlette/fastpath.py::FastPath`, `fastapi/fastpath.py::FastPath`, `litestar/fastpath.py::FastPath` | Shared base (`t04`) [^litestar-fastpath] |
 | WSGI `FastPath` skeleton | `flask/fastpath.py::FastPath`, `django/fastpath.py::FastPath` | Shared base (`t05`, `t25`) |
 | Plugin finalize | `VertebraPlugin.init_app` and `ensure_finalized` in Starlette and FastAPI | One `_finalize` (`t06`) |
-| Lazy host binding | module `__getattr__` in 16 modules | `_web/host_bind.py` (`t07`, `t08`, `t14`) |
+| Lazy host binding | module `__getattr__` in Starlette, Flask, Litestar, and FastAPI modules | `_web/host_bind.py` (`t07`, `t08`, `t23`) |
 | Django ping | `DatabaseWrapperMixin` and five `base.py` files | Mixin methods (`t10`) [^django-backends] |
 
 ### 1.3 Oracle Ping Check
@@ -130,13 +131,13 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. Every cut c
 | 5 | WSGI `FastPath` twins | `equivalent` skeleton; `behavior_change` public for Flask status and query | `t05`, `t25` |
 | 6 | Repeated `init_app`/`ensure_finalized` block | `equivalent` | `t06` |
 | 7 | Two sets of ASGI header helpers | `equivalent` for helpers | `t06` |
-| 8 | Hand-written lazy host binding | `equivalent` | `t07`, `t08`, `t14` |
+| 8 | Hand-written lazy host binding | `equivalent` | `t07`, `t08`, `t23` |
 | 9 | Host-not-installed stand-ins | `behavior_change` public (PA-15) | `t23` |
 | 10 | Five Django `is_usable`/`_set_autocommit` copies | `equivalent` | `t10` |
-| 11 | Private names in `__all__` | `equivalent` | `t26` |
+| 11 | Private names in `__all__` | `equivalent` | `t21` |
 | 12 | Repeated CORS narrowing and asserts | `equivalent` | `t01` |
 | 13 | AutowirePlugin pre-run twice | `equivalent` | `t09` |
-| 14 | Mixed `get_sync`/`aget` methods | `behavior_change` public (PA-16) | `t24` |
+| 14 | Mixed `get_sync`/`aget` methods | `behavior_change` public (PA-16, declined) | `t24` (deferred) |
 | 15a | `_get_scope_state_cls` pass-through | `equivalent` | `t02` |
 | 15b | Litestar `evaluate_cors_preflight` maps `None` | `behavior_change` public | Non-goal |
 
@@ -186,8 +187,8 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. Every cut c
 
 | Target | Task | Change |
 | --- | --- | --- |
-| `CHANGELOG.md` | `t27`, `t23` to `t25` | Internal module moves; one entry per approved register row |
-| `docs/reference/extensions.md` | `t27`, `t24` | Confirm gRPC and plugin paths; store and cache renames under PA-16 |
+| `CHANGELOG.md` | `t27`, `t23`, `t25` | Internal module moves; one entry per approved register row (PA-15, PA-17) |
+| `docs/reference/extensions.md` | `t27` | Confirm gRPC and plugin paths |
 | `docs/usage/extensions.md` | `t27` | Confirm gRPC imports |
 | `.agents/bundles/knowledge/domains/extensions/litestar.md` | `t27` | New Litestar private module paths [^litestar-knowledge] |
 | `.agents/bundles/knowledge/domains/extensions/grpc.md` | `t27` | gRPC module split |
@@ -199,22 +200,22 @@ This chapter applies root requirements R1 to R6 and R9 [^root-spec]. Every cut c
 
 | Requirement | Tasks | Verification Strategy | Canonical Check |
 | --- | --- | --- | --- |
-| R1 Boundary-only checks | `t01`, `t02`, `t03`, `t11` to `t16` | `characterization` | Host plugin test files |
-| R2 No swallowed errors | `t11` to `t16` | `characterization` | Host plugin test files |
-| R3 One implementation | `t04` to `t10`, `t12`, `t15`, `t25` | `characterization`, `regression_tdd` | Host plugin test files, new Django ping test |
-| R4 Dead code removal | `t02`, `t11` to `t16`, `t23` | `characterization`, `regression_tdd` | `git grep` for removed names |
-| R5 Readable files | `t21`, `t22`, `t26` | `static_validation` | Ordering check loop in each worksheet |
+| R1 Boundary-only checks | `t01`, `t02`, `t03`, `t14` | `characterization` | Host plugin test files |
+| R2 No swallowed errors | `t14` | `characterization` | Host plugin test files |
+| R3 One implementation | `t04` to `t10`, `t12`, `t14`, `t25` | `characterization`, `regression_tdd` | Host plugin test files, new Django ping test |
+| R4 Dead code removal | `t02`, `t14`, `t23` | `characterization`, `regression_tdd` | `git grep` for removed names |
+| R5 Readable files | `t21`, `t22` | `static_validation` | Ordering check loop in each worksheet |
 | R6 File size | `t17` to `t20` | `characterization` | `wc -l` and suite pass |
-| R9 Docs in step | `t27`, `t23` to `t25` | `static_validation` | `git grep` for moved paths |
+| R9 Docs in step | `t27`, `t23`, `t25` | `static_validation` | `git grep` for moved paths |
 | PA-15 | `t23` | `regression_tdd` | Host-blocked use raises `MissingDependencyError` |
-| PA-16 | `t24` | `regression_tdd` | Store and cache method tests |
+| PA-16 | `t24` (deferred) | `regression_tdd` | Declined by user |
 | PA-17 | `t25` | `regression_tdd` | Flask status-line and query tests |
 
 ## 5. Implementation Plan
 
-Ready at start: `t01`, `t07`, `t09`, `t10`, `t11`, `t16`, and `t19`. Tasks on the same file chain through `depends_on`. Splits (`t17` to `t20`) follow the logic cuts for their files, and layout tasks `t21` and `t22` follow all unblocked work in their packages.
+Ready at start: `t01`, `t07`, `t09`, `t10`, and `t19`. Tasks on the same file chain through `depends_on` (including `t05 -> t21` on `_web/wsgi_fastpath.py`, `t07 -> t22` on `flask/cache.py`, and `t27 -> t23 -> t25 -> t24` on `CHANGELOG.md`). Splits (`t17` to `t20`) follow the logic cuts for their files, and layout tasks `t21` and `t22` follow all prior work in their packages.
 
-Blocked tasks `t23` to `t25` run after the splits and edit the new paths, so pending approvals never stall the unblocked work. Each blocked task adds its own `CHANGELOG.md` line, so they run one per batch after `t27`.
+Approved PA tasks `t23` (PA-15) and `t25` (PA-17) run after the splits and `t27` and edit the final module paths. `t24` (PA-16) is deferred by user decision.
 
 | Task | Title | Est. LOC | Depends On |
 | --- | --- | --- | --- |
@@ -228,23 +229,18 @@ Blocked tasks `t23` to `t25` run after the splits and edit the new paths, so pen
 | `t08` | Convert Litestar modules to the host binder | 260 | `t07` |
 | `t09` | Run AutowirePlugin pre-init in one place | 40 | — |
 | `t10` | Move Django wrapper ping into the mixin | 110 | — |
-| `t11` | Audit and cut `fastapi/dependencies.py` | 120 | — |
-| `t12` | Audit and cut Litestar queue backends | 200 | `t08` |
-| `t13` | Audit and cut Litestar security, MCP, email | 180 | `t08` |
-| `t14` | Audit and cut Django service modules | 220 | `t07`, `t10` |
-| `t15` | Audit and cut the Flask cache module | 150 | `t07` |
-| `t16` | Audit and cut the Oracle APEX extension | 120 | — |
+| `t12` | Deduplicate Litestar queue backend helpers and CAS loops | 120 | `t08` |
+| `t14` | Clean up Django tasks, mail, channels, and sqlite3 backend | 140 | `t10` |
 | `t17` | Split `litestar/fastpath.py` into private modules | 900 | `t02`, `t04` |
 | `t18` | Move the Litestar run command to `cli.py` | 280 | `t09` |
 | `t19` | Split `grpc/__init__.py` into modules | 920 | — |
 | `t20` | Split `_web/asgi_starlette.py` by concern | 560 | `t03`, `t06` |
-| `t26` | Drop private names from Litestar `__all__` tuples | 12 | `t02`, `t09`, `t17` |
-| `t21` | Reorder Litestar, Starlette, FastAPI, `_web` modules | 600 | `t04`, `t06`, `t08`, `t11`, `t12`, `t13`, `t17`, `t18`, `t20`, `t26` |
-| `t22` | Reorder Django, Flask, gRPC, APEX modules | 600 | `t05`, `t10`, `t14`, `t15`, `t16`, `t19` |
+| `t21` | Reorder Litestar, Starlette, FastAPI, `_web` modules and trim private `__all__` | 612 | `t04`, `t05`, `t06`, `t08`, `t12`, `t17`, `t18`, `t20` |
+| `t22` | Reorder Django, Flask, gRPC, APEX modules | 600 | `t05`, `t07`, `t10`, `t14`, `t19` |
 | `t27` | Sync docs and knowledge for host extensions | 80 | `t21`, `t22` |
-| `t23` | Remove host-not-installed stand-in classes | 450 | `t21`, `t22`, `t27` |
-| `t24` | Rename mixed sync and async store methods | 300 | `t15`, `t21`, `t22`, `t27` |
-| `t25` | Unify Flask fast-path dispatch with Django | 160 | `t05`, `t22`, `t27` |
+| `t23` | Remove host-not-installed stand-in classes | 450 | `t03`, `t07`, `t21`, `t22`, `t27` |
+| `t25` | Unify Flask fast-path dispatch with Django | 160 | `t05`, `t22`, `t23`, `t27` |
+| `t24` | Rename mixed sync and async store methods (deferred) | 300 | `t21`, `t22`, `t25`, `t27` |
 
 ### Guard and Type Cuts
 
@@ -262,14 +258,10 @@ Blocked tasks `t23` to `t25` run after the splits and edit the new paths, so pen
 - [ ] t09 — Run AutowirePlugin pre-init in one place (tasks/t09-litestar-autowire-once.md)
 - [ ] t10 — Move Django wrapper ping into the mixin (tasks/t10-django-wrapper-dedup.md)
 
-### Audits of Unread Modules
+### Targeted Module Cuts
 
-- [ ] t11 — Audit and cut fastapi/dependencies.py (tasks/t11-audit-fastapi-dependencies.md)
-- [ ] t12 — Audit and cut Litestar queue backends (tasks/t12-audit-litestar-queues.md)
-- [ ] t13 — Audit and cut Litestar security, MCP, email (tasks/t13-audit-litestar-security-mcp-email.md)
-- [ ] t14 — Audit and cut Django service modules (tasks/t14-audit-django-modules.md)
-- [ ] t15 — Audit and cut the Flask cache module (tasks/t15-audit-flask-cache.md)
-- [ ] t16 — Audit and cut the Oracle APEX extension (tasks/t16-audit-apex.md)
+- [ ] t12 — Deduplicate Litestar queue backend helpers and CAS loops (tasks/t12-audit-litestar-queues.md)
+- [ ] t14 — Clean up Django tasks, mail, channels, and sqlite3 backend (tasks/t14-audit-django-modules.md)
 
 ### File Splits and Layout
 
@@ -277,8 +269,7 @@ Blocked tasks `t23` to `t25` run after the splits and edit the new paths, so pen
 - [ ] t18 — Move the Litestar run command to cli.py (tasks/t18-move-litestar-run-command.md)
 - [ ] t19 — Split grpc/__init__.py into modules (tasks/t19-split-grpc-package.md)
 - [ ] t20 — Split _web/asgi_starlette.py by concern (tasks/t20-split-web-asgi-starlette.md)
-- [ ] t26 — Drop private names from Litestar __all__ tuples (tasks/t26-drop-private-names-from-all.md)
-- [ ] t21 — Reorder Litestar, Starlette, FastAPI, and _web modules (tasks/t21-layout-asgi-hosts.md)
+- [ ] t21 — Reorder Litestar, Starlette, FastAPI, and _web modules and trim private __all__ (tasks/t21-layout-asgi-hosts.md)
 - [ ] t22 — Reorder Django, Flask, gRPC, and APEX modules (tasks/t22-layout-wsgi-and-other-hosts.md)
 
 ### Docs
@@ -288,7 +279,7 @@ Blocked tasks `t23` to `t25` run after the splits and edit the new paths, so pen
 ### Owner-Approval Tasks
 
 - [ ] t23 — Remove host-not-installed stand-in classes, PA-15 (tasks/t23-remove-host-missing-stand-ins.md)
-- [!] t24 — Rename mixed sync and async store methods, PA-16 (tasks/t24-split-sync-async-store-methods.md)
+- [-] t24 — Rename mixed sync and async store methods, PA-16 (tasks/t24-split-sync-async-store-methods.md)
 - [ ] t25 — Unify Flask fast-path dispatch with Django, PA-17 (tasks/t25-unify-flask-django-dispatch.md)
 
 ### Fast Chapter Gate (`< 60s`)
@@ -304,9 +295,9 @@ Batches that touch `grpc/`, `apex/`, or Litestar ecosystem modules add the match
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `draft` / `planned` (`planning_status: complete`, `plan_revision: 1`).
-- **Depends On:** `ch01-server-runtime`.
-- **Completed Tasks:** 0 of 27; 3 blocked on owner approval (`t23`, `t24`, `t25`).
+- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
+- **Depends On:** `ch01-server-runtime`, `ch02-framework`.
+- **Completed Tasks:** 0 of 22 (21 `pending`, 0 `blocked`, 1 `deferred`: `t24` on declined PA-16).
 - **Current Task:** `ch06-host-frameworks:t01`.
 - **Last Reviewed Commit:** none.
 

@@ -34,8 +34,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/postgres_copy_wire_tests.rs"
   - "src/rs/vertebra-postgres/tests/postgres_copy_codec_tests.rs"
 estimated_loc: 6400
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

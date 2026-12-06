@@ -32,8 +32,8 @@ tests:
   - src/py/tests/unit/framework/
   - src/py/tests/unit/wasm/
 estimated_loc: 2100
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -45,7 +45,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout-tests-other
@@ -83,7 +83,7 @@ Class: `equivalent` (pure move).
 - Count tests before and after with `uv run --no-sync pytest <old and new paths> --collect-only -q | tail -1`. The totals match.
 - Security, JWT, CSRF, rate-limit, and guard tests (about 30, scout: lines 759-1765) go to `unit/framework/security/test_<submodule>.py`, one file per submodule chapter 2 created. Move the existing `test_security.py` into that package by the same rule.
 - `htmx` tests -> `test_htmx.py`; `stores` and `key` -> `test_stores.py`; `storage` -> `test_storage.py`; `autowire` -> `test_autowire.py`.
-- `channels`, `di`, `queues`/`queue`, and `openapi`/`asyncapi` tests append to the existing `test_channels.py`, `test_di_provider.py`, `test_queue_plugin.py`, and `test_openapi_asyncapi_plugins.py`. `test_channels.py` exists from `ch10-tests-data:t41`, which moved the channel bus tests there; append to it and keep its tests, and include its tests in the before-and-after count.
+- `channels`, `di`, `queues`/`queue`, and `openapi`/`asyncapi` tests append to the existing `test_channels.py`, `test_di_provider.py`, `test_queue_plugin.py`, and `test_openapi_asyncapi_plugins.py`. `test_channels.py` exists from `ch10-tests-data:t34`, which moved the channel bus tests there; append to it and keep its tests, and include its tests in the before-and-after count.
 - `wasm` tests go to a new `unit/wasm/test_wasm.py` with an empty `unit/wasm/__init__.py`; `t20` appends to it.
 - The old file no longer exists at the end.
 

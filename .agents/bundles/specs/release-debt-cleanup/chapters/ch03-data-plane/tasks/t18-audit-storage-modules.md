@@ -2,8 +2,8 @@
 type: Task
 id: "ch03-data-plane:t18"
 chapter_id: ch03-data-plane
-title: "Audit and cut storage helper modules"
-description: "Audit storage/{_files,_arrow,_streaming,_config,_secrets}.py for R1-R5 patterns, keeping BaseException rollback blocks in _files.py."
+title: "Type storage file and arrow native handles"
+description: "Type native _storage handles in storage/_files.py under TYPE_CHECKING and type _BatchReader/_BatchWriter generator closing in storage/_arrow.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -14,22 +14,17 @@ depends_on:
 read_set:
   - "src/py/vertebra/storage/_files.py"
   - "src/py/vertebra/storage/_arrow.py"
-  - "src/py/vertebra/storage/_streaming.py"
-  - "src/py/vertebra/storage/_config.py"
-  - "src/py/vertebra/storage/_secrets.py"
+  - "src/py/vertebra/_storage.pyi"
 files:
   - src/py/vertebra/storage/_files.py
   - src/py/vertebra/storage/_arrow.py
-  - src/py/vertebra/storage/_streaming.py
-  - src/py/vertebra/storage/_config.py
-  - src/py/vertebra/storage/_secrets.py
 tests:
   - src/py/tests/unit/storage/test_storage_arrow_and_streaming.py
   - src/py/tests/unit/storage/test_storage_core_and_ranges.py
   - src/py/tests/unit/storage/test_multicloud_storage.py
-estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 90
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -41,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -55,39 +50,35 @@ sources:
     title: "Storage file handles"
 tags:
   - storage
-  - audit
+  - typing
+  - over-check
 ---
 
-# Audit and cut storage helper modules
+# Type storage file and arrow native handles
 
 ## Objective & Scope Boundary
 
-The scout did not audit these files[^scout]. Read them and cut what R1 to R5 cover.
+Apply concrete R1 and R5 typing cuts to `storage/_files.py` and `storage/_arrow.py`[^scout][^root-spec]. `storage/_config.py`, `storage/_secrets.py`, and `storage/_streaming.py` are clean and out of scope. Class: `equivalent`.
 
 ## Bounded Read Manifest
 
-- `storage/_files.py`[^storage-files], `_arrow.py`, `_streaming.py`, `_config.py`, `_secrets.py`.
+- `storage/_files.py:47,50,54,144,153,504-505,510,605,728,858`: `Any`-typed `_storage` handles and helper signatures[^storage-files].
+- `storage/_arrow.py:483,565,641-643,790`: `_BatchReader.open`, `_read_table`, and `_BatchWriter._batches` typing and closing.
+- `src/py/vertebra/_storage.pyi`: native storage stub classes.
 
 ## Contracts & Edge Cases
 
-Look for these patterns from root R1 to R5[^root-spec]:
-
-- `isinstance`, `hasattr`, 3-argument `getattr`, `callable`, and `inspect.isawaitable` on values our code produces or our stubs declare.
-- `except Exception` or `suppress(Exception)` around our own code that is not cleanup, a user-callback boundary, or a fail-closed auth path.
-- Verbatim or near-verbatim copies, including sync and async twins with identical non-I/O bodies.
-- Symbols with no production caller, proven with `git grep -n -F` plus `__all__`, docs, and dynamic-dispatch checks.
-- `Any` or `cast()` on our own types.
-
-The chapter keep list in `spec.md` section 2 limits every cut. Each cut is `equivalent` or `behavior_change`, internal. A public change found here stops the cut; report it as a new register row.
-
+- `storage/_files.py:47,50,54,144,153,504-505,510,605,728,858`: type `_store`, `_stream_reader`, `_upload`, `_open_stream_reader`, `_detach_buffers`, `_finalize_result`, and `_ensure_upload` against `vertebra._storage` stub classes imported under `TYPE_CHECKING`.
+- `storage/_arrow.py:483,565,641-643,790`: type `source` on `_BatchReader.open` and `_read_table`; type `_BatchWriter._batches: Generator[Any, None, None] | None` and call `self._batches.close()` directly without attribute probing.
+- Keep `getattr(source, "close", None)` at `storage/_arrow.py:646` for caller-supplied user iterators.
 - Keep `except BaseException` rollback-and-reraise blocks in `_files.py` (keep list).
-- `_config.py` validates user configuration; keep checks on config fields.
 
 ## Test Matrix
 
 | Case | Input | Expected outcome |
 | --- | --- | --- |
-| Storage suites | Listed tests | Pass. |
+| Storage file read/write | Sync and async file handles | Identical streaming, upload finalize, and rollback behavior. |
+| Arrow batch reader/writer | Native stream and user iterator | `_batches.close()` called directly; user iterator close probe kept. |
 
 ## Verification
 
@@ -98,7 +89,8 @@ make lint-py
 
 ## Acceptance Criteria
 
-- Every listed file is read and either changed or recorded as clean in the commit message.
+- `_files.py` types `_store`, `_stream_reader`, `_upload`, `_open_stream_reader`, `_detach_buffers`, `_finalize_result`, and `_ensure_upload` against `vertebra._storage` stub classes under `TYPE_CHECKING`.
+- `_arrow.py` types `source` and `_BatchWriter._batches: Generator[Any, None, None] | None`, calls `self._batches.close()` directly, and keeps `getattr(source, "close", None)` at `:646`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md` — Scout audit: Broker, Drivers, Dialers, Cache, and Storage.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements R1-R9 and Owner Approval Register.

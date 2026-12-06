@@ -12,14 +12,16 @@ planning_degraded_reason: null
 depends_on_chapters:
   - ch03-db2
 replan_trigger: null
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 current_task: ch04-sybase:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
+generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
+verified: []
 tags:
   - feature
   - database
@@ -68,8 +70,8 @@ sources:
     resource: tools/scripts/build_ci_wheels.py
     title: "CI wheel build and standalone archive isolation verifier"
   - id: packaging-test
-    resource: src/py/tests/unit/build/test_packaging_and_pgo.py::test_optional_extension_pyproject_isolation_and_bundler_extra
-    title: "Exact companion exclude-list assertion"
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    title: "Post-cleanup packaging test split establishing unit/build/packaging/test_extension_wheels.py"
   - id: conformance
     resource: src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec
     title: "Cross-driver SQL conformance specification registry"
@@ -77,7 +79,7 @@ sources:
     resource: src/py/tests/conftest.py
     title: "Pytest database container fixture plugin list"
   - id: pytest-databases-sybase
-    resource: pytest_databases.docker.sybase::provide_sybase_service
+    resource: https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py
     title: "Sybase container service (datagrip/sybase:16.0, port 5000)"
   - id: go-dblib-login
     resource: https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go
@@ -121,16 +123,16 @@ The chapter delivers:
 
 ### 1.2 Code Analysis & Seam Summary
 
-Seams are verified at commit `ca4b96e4`. Protocol constants come from Apache-2.0 `SAP/go-dblib` source; the golden capture confirms them against a live server.
+Seams are verified at commit `a75234db` against the post-`release-debt-cleanup` target layout. Protocol constants come from Apache-2.0 `SAP/go-dblib` source; the golden capture confirms them against a live server.
 
 | Area | Files Examined | Seam |
 | --- | --- | --- |
-| Companion layout | `src/rs/vertebra-mssql/Cargo.toml`, `src/rs/vertebra-mssql/pyproject.toml` | Crate layout and maturin isolation [^mssql-crate] [^mssql-pyproject] |
+| Companion layout | `src/rs/vertebra-mssql/Cargo.toml`, `src/rs/vertebra-mssql/pyproject.toml` | Crate layout, `[lints] workspace = true`, and maturin isolation [^mssql-crate] [^mssql-pyproject] |
 | TLS without `transport` | `src/rs/vertebra-db/src/lib.rs`, `src/rs/vertebra-core/src/tls.rs` | `connection.rs` compiles only with `transport`; `install_rustls_provider` needs only `rustls-provider` [^db-lib] [^core-tls] |
-| PyO3 cursor and async | `src/rs/vertebra-db/src/py_cursor.rs`, `src/rs/vertebra-db/src/py_async.rs` | Cursor buffer, plan cache, completion queue [^db-py-cursor] |
+| PyO3 cursor and async | `src/rs/vertebra-db/src/py_cursor.rs`, `src/rs/vertebra-db/src/py_async.rs` | Hoisted `BufferedCursorState`, `lock_state`, `BufferedExecutingGuard`, `py_bytes`, `run_sync_with_completion_queue`, and `LeaseSlot` [^db-py-cursor] |
 | RSA | `src/rs/vertebra-mysql/Cargo.toml` | `rsa` `0.9` and `sha1` `0.10` already in the lockfile [^mysql-crate] |
 | Registry | `_common.py`, `registry.py` | Dialect tag table and scheme map [^driver-common] [^registry] |
-| Packaging | `build_ci_wheels.py`, `test_packaging_and_pgo.py` | Archive verifier and exact exclude-list equality [^wheel-builder] [^packaging-test] |
+| Packaging | `build_ci_wheels.py`, `verify_wheels.py`, `test_extension_wheels.py` | Table-driven archive verifier and exact exclude-list equality [^wheel-builder] [^packaging-test] |
 | Container | `pytest_databases.docker.sybase` | `datagrip/sybase:16.0`, port `5000`, startup timeout `300` [^pytest-databases-sybase] |
 
 ## 2. Requirements, Concrete Contracts & Architecture
@@ -138,7 +140,7 @@ Seams are verified at commit `ca4b96e4`. Protocol constants come from Apache-2.0
 ### 2.1 Requirements
 
 - **REQ-01 (Wheel Isolation):** `src/rs/vertebra-sybase/pyproject.toml` pins `vertebra-core==<current>`, ships only `vertebra/_sybase.pyi`, and excludes `.py`, `.so`, `py.typed`, `_vertebra.pyi`, and the 15 sibling stubs. All 15 sibling manifests exclude `**/py/vertebra/_sybase.pyi` [^adr-004] [^packaging-test].
-- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)]` releases the GIL around network and codec work and uses `_vertebra_sybase_completion_drainer` [^adr-004].
+- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)]` releases the GIL around network and codec work, declares every `#[pyclass]` with `frozen, immutable_type`, and uses `_vertebra_sybase_completion_drainer` [^adr-004].
 - **REQ-03 (Canonical Exceptions and Capsules):** `_sybase` resolves exceptions and `ArrowCursor` from `vertebra._vertebra` and hands Arrow buffers to `vertebra.ShmCapsule` [^adr-004].
 - **REQ-04 (Registry):** `SybaseConfig` uses `SYBASE_DIALECT_TAG = 16`, schemes `sybase` and `sybases`, port `5000`, `from_url()`, and `pool_key()`, and joins `REGISTERED_CONFIG_TYPES` [^driver-common] [^registry].
 - **REQ-05 (Stubs and Metadata):** `_sybase.pyi` and the crate README pass `mypy.stubtest`, `check_extras.py`, `check_package_metadata.py`, and `make sybase-wheel-check` [^wheel-builder].
@@ -168,14 +170,14 @@ Rust modules under `src/rs/vertebra-sybase/src/`:
 | `codecs/{mod,numeric,text,temporal}.rs` | `SybaseTypeId`, `SybaseColumnMeta`, `SybaseDecimal`, `SybaseCellValue`, `SybaseQueryResult`, `decode_column_value`, `cell_to_py` |
 | `params.rs`, `py_params.rs` | `SybaseParam`, `rewrite_sybase_sql`, `rewrite_sybase_placeholders`, `prepare_sql_and_params` |
 | `transport.rs` | `SybaseStream`, `dial`, `SybaseCancelState`, `SybaseCancelHandle` |
-| `session.rs`, `exec.rs` | `SybaseSession`, `SESSION_BOOTSTRAP_SQL`, execution, transactions, `ATTENTION` |
-| `arrow_export.rs` | `next_sybase_shm_name`, `build_arrow_schema`, `rows_to_record_batch`, `chunk_rows_to_shm` |
-| `stmt_cache.rs`, `client.rs` | `PreparedStmtCache`, `SybaseClient::execute_statement` |
+| `session.rs`, `exec.rs` | `SybaseSession`, `SESSION_BOOTSTRAP_SQL`, language/dynamic execution and streaming (`execute_language_streaming`, `execute_dynamic_streaming`), transactions, `ATTENTION` |
+| `arrow_export.rs` | `SYBASE_SHM_PREFIX`, `build_arrow_schema`, `rows_to_record_batch`, `open_sybase_shm_writer`, `SybaseArrowStreamExporter` (`ShmArrowStreamWriter`) |
+| `stmt_cache.rs`, `client.rs` | `PreparedStmtCache`, `SybaseClient::execute_statement`, `SybaseClient::execute_dynamic_streaming` |
 | `broker.rs` | `DIALECT_TAG_SYBASE`, `SybaseBrokerBackend` |
-| `runtime.rs`, `cursor_common.rs`, `cursor_sync.rs`, `cursor_async.rs` | Drainer constant, `run_sync_with_completion_queue`, `SyncSybaseCursor`, `AsyncSybaseCursor` |
+| `runtime.rs`, `cursor_common.rs`, `cursor_sync.rs`, `cursor_async.rs` | Drainer constant, re-exported `vertebra-db` completion/lease/cursor helpers, `SybaseCursorCore`, `SyncSybaseCursor`, `AsyncSybaseCursor` |
 | `py_sync.rs`, `py_async.rs`, `lib.rs` | `SyncSybaseClient`, `AsyncSybaseClient`, `#[pymodule(gil_used = false)] _sybase` |
 
-Python modules under `src/py/vertebra/db/adapters/sybase/`: `config.py` (`SybaseConfig`), `core.py` (`SybaseCore`), `_sync.py` (`SyncSybaseDriver`), `_async.py` (`AsyncSybaseDriver`), `driver.py`, and `__init__.py`.
+Python modules under `src/py/vertebra/db/adapters/sybase/`: `config.py` (`SybaseConfig`), `core.py` (`SybaseCore`), `_base.py` (`_SybaseDriverBase`), `_sync.py` (`SyncSybaseDriver`), `_async.py` (`AsyncSybaseDriver`), `driver.py`, and `__init__.py`.
 
 ENCRYPT4 exchange [^go-dblib-auth] [^go-dblib-crypto]:
 
@@ -223,17 +225,17 @@ go-dblib sends the `REMPWD3` entry on every ENCRYPT4 login as the current-server
 
 | Requirement | Owning Tasks | Strategy | Canonical Check |
 | --- | --- | --- | --- |
-| REQ-01 | `t01`, `t02`, `t03`, `t33`, `t41` | `static_validation` | `test_packaging_and_pgo.py`, `test_optional_driver_wheels.py`, `make sybase-wheel-check` |
+| REQ-01 | `t01`, `t02`, `t03`, `t33`, `t41` | `static_validation` | `test_extension_wheels.py`, `test_optional_driver_wheels.py`, `make sybase-wheel-check` |
 | REQ-02 | `t26`–`t31`, `t45` | `behavior_tdd` | `GIL_USED is False`, `test_freethreaded_gil.py` |
 | REQ-03 | `t05`, `t22`, `t29`, `t30` | `behavior_tdd` | Exception identity and `ShmCapsule` tests |
-| REQ-04 | `t06`, `t37`, `t43` | `behavior_tdd` | `test_sybase_config.py`, `DatabaseRegistry.parse_url` |
-| REQ-05 | `t02`, `t03`, `t32`, `t38`, `t41`, `t42`, `t46` | `static_validation` | `mypy.stubtest vertebra._sybase`, `check_extras.py`, `check_package_metadata.py` |
+| REQ-04 | `t06`, `t37`, `t43` | `behavior_tdd` | `adapters/sybase/test_config.py`, `DatabaseRegistry.parse_url` |
+| REQ-05 | `t02`, `t03`, `t32`, `t38`, `t41`, `t46` | `static_validation` | `mypy.stubtest vertebra._sybase`, `check_extras.py`, `check_package_metadata.py` |
 | REQ-06 | `t01`, `t07`, `t19` | `static_validation` | `cargo tree -e normal -i ring` has no `ring v` line |
 | REQ-40 | `t04`, `t08`, `t14`, `t18`, `t19`, `t20`, `t35` | `behavior_tdd` | `tds::login::`, `tds::auth::`, `session::`, `loopback_wire` |
 | REQ-41 | `t20`, `t21`, `t36`, `t39`, `t40` | `behavior_tdd` | Bootstrap and 2762 loopback tests |
 | REQ-42 | `t12`, `t13`, `t15`, `t16`, `t17`, `t21`, `t24` | `behavior_tdd` | `tds::rowfmt::`, `tds::tokens::`, `tds::requests::` |
 | REQ-43 | `t09`, `t10`, `t11`, `t15`, `t22`, `t36` | `behavior_tdd` | `codecs::`, golden SELECT decode, zero-row Arrow test |
-| REQ-44 | `t19`, `t21`, `t23`–`t30`, `t38`–`t40` | `behavior_tdd` | `client::`, `broker::`, cursor tests, `test_sybase_{sync,async}_driver.py` |
+| REQ-44 | `t19`, `t21`, `t23`–`t30`, `t38`–`t40` | `behavior_tdd` | `client::`, `broker::`, cursor tests, `adapters/sybase/test_driver.py` |
 | REQ-45 | `t04`, `t34`–`t36`, `t44`, `t45` | `integration_acceptance` | Golden fixtures, `loopback_wire`, `test_sybase_native.py`, amd64 `make db-conformance ENGINE=sybase` |
 
 ## 5. Implementation Plan
@@ -299,14 +301,13 @@ Ready in parallel after `t01`: `t02`, `t04`, `t05`. Rust chain: the `src/lib.rs`
 ### Python Adapter
 
 - [ ] `t37` — Register SYBASE_DIALECT_TAG and implement SybaseConfig (`tasks/t37-python-dialect-tag-and-config.md`)
-- [ ] `t38` — Implement SybaseCore and its unit tests (`tasks/t38-python-core.md`)
+- [ ] `t38` — Implement SybaseCore, _SybaseDriverBase, and core unit tests (`tasks/t38-python-core.md`)
 - [ ] `t39` — Implement SyncSybaseDriver and sync unit tests (`tasks/t39-python-sync-driver.md`)
 - [ ] `t40` — Implement AsyncSybaseDriver, package exports, and async unit tests (`tasks/t40-python-async-driver-and-exports.md`)
 
 ### Shared-File Wiring
 
-- [ ] `t41` — Wire build_ci_wheels.py and Makefile sybase targets (`tasks/t41-wire-wheel-builder-and-makefile.md`)
-- [ ] `t42` — Wire GitHub Actions ci.yml and release.yaml rows (`tasks/t42-wire-ci-and-release-workflows.md`)
+- [ ] `t41` — Wire verify_wheels.py, Makefile, CI, and release workflows (`tasks/t41-wire-wheel-builder-and-makefile.md`)
 - [ ] `t43` — Wire SybaseConfig into registry.py and the dialect tag contract test (`tasks/t43-wire-registry-and-dialect-contract.md`)
 - [ ] `t44` — Wire the Sybase container fixture, ConformanceGate, and native tests (`tasks/t44-wire-container-fixture-and-native-tests.md`)
 - [ ] `t45` — Wire free-threaded GIL checks and the Sybase conformance spec (`tasks/t45-wire-gil-and-conformance-specs.md`)
@@ -314,22 +315,22 @@ Ready in parallel after `t01`: `t02`, `t04`, `t05`. Rust chain: the `src/lib.rs`
 
 ### Fast Chapter Gate (< 60s)
 
-Run once per `/flow:implement` batch. Each command applies once its target exists: `--test loopback_wire` after `t34`, stubtest after `t32`, and the pytest glob after `t37`.
+Run once per `/flow:implement` batch. Each command applies once its target exists: `--test loopback_wire` after `t34`, stubtest after `t32`, and the pytest directory after `t37`.
 
 ```bash
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib --test loopback_wire --quiet
 ! cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-sybase -e normal -i ring 2>/dev/null | grep -q '^ring v'
 uv run --no-sync python -m mypy.stubtest vertebra._sybase
-uv run --no-sync pytest src/py/tests/unit/db/test_sybase_*.py -q
+uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/ -q
 ```
 
 The `cargo tree` gate passes when no `ring v` line appears (`cargo tree -i` exits non-zero when `ring` is absent, so the gate inverts `grep`). `make lint-all`, `make sybase-wheel-check`, and one `make db-conformance ENGINE=sybase` run on amd64 belong to `/flow:finish`.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter state:** `planned` (`status: stable`, `planning_status: complete`, `plan_revision: 3`, `plan_commit: ca4b96e4`).
-- **Completed tasks:** `0` of `46`.
-- **Current task:** `ch04-sybase:t01`, blocked until `ch03-db2` closes.
+- **Chapter state:** `planned` (`status: stable`, `planning_status: complete`, `plan_revision: 4`, `plan_commit: a75234db`).
+- **Completed tasks:** `0` of `45`.
+- **Current task:** `ch04-sybase:t01`, waiting on `ch03-db2`.
 - **Last reviewed commit:** none for this revision.
 
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility dossier for pure-Rust companion driver wheels.
@@ -345,10 +346,10 @@ The `cargo tree` gate passes when no `ring v` line appears (`cargo tree -i` exit
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tags and base config contract.
 [^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — Configuration tuple feeding URL scheme dispatch.
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel packaging and standalone archive verifier.
-[^packaging-test]: `src/py/tests/unit/build/test_packaging_and_pgo.py::test_optional_extension_pyproject_isolation_and_bundler_extra` — Exact exclude-list equality per companion manifest.
+[^packaging-test]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup packaging test split establishing `unit/build/packaging/test_extension_wheels.py`.
 [^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec` — Cross-driver SQL conformance registry.
 [^conftest]: `src/py/tests/conftest.py` — Pytest database container plugin list.
-[^pytest-databases-sybase]: `pytest_databases.docker.sybase::provide_sybase_service` — Sybase container service on port `5000` with a `300` s startup timeout.
+[^pytest-databases-sybase]: `https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py` — Sybase container service on port `5000` with a `300` s startup timeout.
 [^go-dblib-login]: https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go — Apache-2.0 login record `pack()` field order and widths.
 [^go-dblib-auth]: https://github.com/SAP/go-dblib/blob/main/tds/login.go — Apache-2.0 ENCRYPT4 negotiation and reply messages.
 [^go-dblib-crypto]: https://github.com/SAP/go-dblib/blob/main/tds/crypto.go — Apache-2.0 RSA-OAEP-SHA1 encryption and session key generation.

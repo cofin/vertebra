@@ -26,8 +26,8 @@ files:
 tests:
   - src/py/tests/unit/server
 estimated_loc: 600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -39,7 +39,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -65,8 +65,8 @@ tags:
 
 ## Contracts & Edge Cases
 
-- `Worker.run` splits into setup (handler compilation, loop pool, mounts, executor), the native batch loop, and shutdown. Each extracted method is a `Worker` private method placed after public methods.
-- `Worker._process_batch` keeps reserved-id routing and mount dispatch; the merged sync and async native loop moves to `Worker._process_native_batch`. The extra method call is per batch, not per request.
+- `Worker.run` splits into setup (handler compilation, per-route exception context pre-merge, loop pool, mounts, executor), the native batch loop, and shutdown. Each extracted method is a `Worker` private method placed after public methods.
+- `Worker._process_batch` keeps reserved-id routing and mount dispatch; the merged sync and async native loop moves to `Worker._process_native_batch` (the call is per batch, not per request, and keeps the sync-native result ladder inline inside the loop).
 - Move `_AsgiMountRunner`, `_instantiate_mount_runners`, and `_build_mount_adapters` to `server/_mounts.py`. Drop them from `worker.py::__all__`; `__all__` keeps `Worker`, `WorkerStartupError`, and `run_worker`.
 - If `_mounts.py` importing `_resolve_asgi_batch_timeout` from `_dispatch.py` creates a cycle, move the timeout resolver and `_DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS` to `_mounts.py` too.
 - Update test imports.
@@ -87,7 +87,7 @@ uv run --no-sync pytest src/py/tests/unit/server -q --tb=short
 make bench-micro
 ```
 
-Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` result in `verification_evidence`. No micro case drives `Worker._process_batch`; the chapter-end `make bench-check` covers the worker loop.
+Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` and `dispatch_compiled_async_batch` results in `verification_evidence`.
 
 ## Acceptance Criteria
 

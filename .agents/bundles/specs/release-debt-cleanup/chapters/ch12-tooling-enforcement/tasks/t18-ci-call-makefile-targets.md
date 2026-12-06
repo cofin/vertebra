@@ -3,7 +3,7 @@ type: Task
 id: "ch12-tooling-enforcement:t18"
 chapter_id: ch12-tooling-enforcement
 title: "Make CI call Makefile targets"
-description: "Replace inline CI copies of lint-python, lint-ts, the docs gate, and macOS Rust env setup with Makefile targets, and align pre-commit with the lint toolchain."
+description: "Replace inline CI copies of lint-python, lint-ts, and the docs gate with Makefile targets (keeping macOS Rust on direct cargo test for GNU Make 3.81 safety), and align pre-commit."
 worksheet_format: compact
 status: stable
 state: pending
@@ -24,8 +24,8 @@ files:
   - ".pre-commit-config.yaml"
 tests: []
 estimated_loc: 60
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -37,7 +37,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -65,7 +65,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-CI re-implements `lint-python`, `lint-ts`, the docs gate, and the macOS Rust test environment inline, and both CI docs copies skip `render_diagrams --check` [^scout] [^ci] [^docs-yml]. This task makes CI call the Makefile.
+CI re-implements `lint-python`, `lint-ts`, and the docs gate inline, and both CI docs copies skip `render_diagrams --check` [^scout] [^ci] [^docs-yml]. This task makes Linux CI jobs call the Makefile while keeping the macOS Rust job off BSD/GNU Make 3.81.
 
 ## Bounded Read Manifest
 
@@ -75,10 +75,10 @@ CI re-implements `lint-python`, `lint-ts`, the docs gate, and the macOS Rust tes
 
 ## Contracts & Edge Cases
 
-- `lint-ts`: `bun install --frozen-lockfile` then `make lint-ts` from the repo root.
-- `lint-python`: `make lint-py`. The job keeps its `uv sync --no-install-local` install step; `lint-py` needs no built extension.
-- Docs job and `docs.yml`: `make docs`. CI gains `render_diagrams --check`; class `behavior_change`, internal. If `make docs` needs `CARGO_TARGET_DIR` for rustdoc, set it in the step `env`.
-- macOS Rust job: `PYO3_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" make rs-test`. `rs-test` derives `PYTHONHOME`, site paths, and library paths itself.
+- `lint-ts`: verify `ubuntu-slim` runners have `make` installed (or install/run `ubuntu-latest` if absent) before delegating; run `bun install --frozen-lockfile` then `make lint-ts` from the repo root.
+- `lint-python`: verify `ubuntu-slim` runners have `make` installed, then run `make lint-py`. The job keeps its `uv sync --no-install-local` install step; `lint-py` needs no built extension.
+- Docs job (`ci.yml` `build-docs`) and `docs.yml`: verify `--only-group doc` installs every dependency needed by `render_diagrams --check` (and that the runner has `make`), then run `make docs`. CI gains `render_diagrams --check`; class `behavior_change`, internal. If `make docs` needs `CARGO_TARGET_DIR` for rustdoc, set it in the step `env`.
+- macOS Rust job: do **not** switch `macos-latest` to `make rs-test`. macOS ships GNU Make 3.81, which fails on the Makefile's `.ONESHELL:` directive. Keep the macOS Rust job running direct `cargo test` (or `gmake` if explicitly installed).
 - Pre-commit: `review-setup` entry uses `uv run --no-sync`. Ruff hook `rev` equals the `uv.lock` ruff version; record the check command in evidence.
 - Keep job names, `needs`, and path filters unchanged.
 
@@ -87,19 +87,21 @@ CI re-implements `lint-python`, `lint-ts`, the docs gate, and the macOS Rust tes
 | Case | Input | Expected |
 | --- | --- | --- |
 | Workflow syntax | `actionlint` or `uv run --no-sync python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"` | Parses |
-| Targets exist | `make -n lint-py lint-ts docs rs-test` | Exit 0 |
+| Targets exist | `make -n lint-py lint-ts docs` | Exit 0 |
+| macOS GNU Make safety | `ci.yml` macOS Rust job | Keeps direct `cargo test` (no `make rs-test`) |
+| Runner & doc group checks | `ubuntu-slim` `make` check and `--only-group doc` `render_diagrams --check` dry run | Verified before switching CI commands |
 | Ruff parity | `.pre-commit-config.yaml` rev vs `uv.lock` | Equal |
 
 ## Verification
 
 ```bash
-uv run --no-sync python -c "import yaml; [yaml.safe_load(open(p)) for p in ('.github/workflows/ci.yml', '.github/workflows/docs.yml', '.pre-commit-config.yaml')]" && make -n lint-py lint-ts docs rs-test >/dev/null
+uv run --no-sync python -c "import yaml; [yaml.safe_load(open(p)) for p in ('.github/workflows/ci.yml', '.github/workflows/docs.yml', '.pre-commit-config.yaml')]" && make -n lint-py lint-ts docs >/dev/null
 ```
 
 ## Acceptance Criteria
 
 - `ci.yml` contains no inline `ruff check`, `bunx tsc`, or `scan_public_docstrings` command.
-- Both docs workflows run `make docs`.
+- Both docs workflows run `make docs`, and the `macos-latest` Rust job stays on direct `cargo test` (not `make rs-test`).
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.
 [^ci]: `.github/workflows/ci.yml` — CI workflow lint, docs, and macOS Rust jobs.

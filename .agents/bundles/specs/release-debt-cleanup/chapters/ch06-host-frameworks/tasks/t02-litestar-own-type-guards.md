@@ -27,8 +27,8 @@ tests:
   - src/py/tests/unit/server/test_litestar_rust_offload.py
   - src/py/tests/unit/server/test_litestar_routing_acceleration.py
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -66,6 +66,7 @@ Remove probes on types this package owns (scout findings 2, 3, and 15a, class `e
 - `litestar/fastpath.py::FastPath.dispatch` calls `table.match_with_params` only when `hasattr(table, "match_with_params")`. `RouterTable` always has it, so call it directly and delete `_fallback_match_with_params`.
 - `litestar/fastpath.py::_compile_routes_from_table` reads `getattr(vtb_cfg, "offload_cors", True)` and `getattr(entry, "injection_setup", None)`. Read the declared attributes directly.
 - `litestar/fastpath.py::_get_scope_state_cls` only returns the module global `ScopeState`. Delete it and use `ScopeState` at its call sites.
+- `litestar/fastpath.py:271`: delete the duplicate `if compiled.max_body_size is not None and len(resolved_body) > compiled.max_body_size: return None` check immediately after `_resolve_request_body` (`:264-270`), enforcing `max_body_size` in a single pass inside `_resolve_request_body`.
 
 Out of scope: the `ScopeState` and `ASGIResponse` stand-ins (task t23, PA-15) and every probe on Litestar handlers, apps, and layers.
 
@@ -73,7 +74,7 @@ Out of scope: the `ScopeState` and `ASGIResponse` stand-ins (task t23, PA-15) an
 
 - `litestar/offload.py::offload_middlewares` (config read block).
 - `litestar/config.py::VertebraConfig` (four `offload_*` fields).
-- `litestar/fastpath.py::FastPath.dispatch`, `_compile_routes_from_table`, `_fallback_match_with_params`, `_get_scope_state_cls`.
+- `litestar/fastpath.py::FastPath.dispatch` (`:264-272`), `_resolve_request_body`, `_compile_routes_from_table`, `_fallback_match_with_params`, `_get_scope_state_cls`.
 - `litestar/router.py::ExtractedRoute` (`injection_setup` field).
 - `src/py/vertebra/server/_routing.py::RouterTable.match_with_params`.
 
@@ -103,6 +104,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions src/py/tests/unit/extensi
 ## Acceptance Criteria
 
 - `_fallback_match_with_params` and `_get_scope_state_cls` no longer exist.
+- `litestar/fastpath.py:271` no longer duplicates the `max_body_size` length check after `_resolve_request_body`.
 - `offload_middlewares` has a typed `config` parameter and no `getattr(cfg, "offload_*"` calls.
 - `make bench-micro` shows no regression.
 

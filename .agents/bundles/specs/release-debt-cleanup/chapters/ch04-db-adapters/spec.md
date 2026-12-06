@@ -13,13 +13,13 @@ planning_degraded_reason: null
 depends_on_chapters:
   - ch03-data-plane
 replan_trigger: null
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 current_task: ch04-db-adapters:t01
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -72,7 +72,7 @@ sources:
 - `spanner/_farmhash.py::farm_fingerprint64` is the single FarmHash implementation. `spanner/queue.py` keeps exporting the name, and ch05 replaces its sqlspec copy with an import [^spanner-queue] [^sqlspec-spanner-core].
 - Native clients are typed with their stub classes. Each typed-client task lists its delete sites by symbol; probes on `token_provider`, injected pools, user callbacks, and user data stay. Postgres `in_transaction` keeps its probe because the stub lacks it.
 - DuckDB binds secret-aware call wrappers once in `_bind_client`, so the plain path keeps direct native method calls with no added frame.
-- Public changes wait on the register: PA-10 (native codec, DuckDB bootstrap, and GCP token-cache fallbacks), PA-11 (aliases, renames), PA-31 (hydration errors raise), and PA-32 (hash-slot aliases).
+- PA-10 (`t34`), PA-11 (`t35`, `t36`), PA-31 (`t37`), and PA-32 (`t38`) are approved in the root register; all `34` tasks are `pending` (`0` blocked, `0` deferred) [^root-spec].
 - Every task ends with a check under 60 seconds. DuckDB, SQLite, and Postgres driver tasks also run `make bench-micro` before and after.
 <!-- truth: end -->
 
@@ -87,8 +87,8 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 - Seven new private modules: `db/adapters/{_config,_queue_rows,_gcp,_resp_driver,_resp_notify}.py` and `db/adapters/spanner/{_farmhash,_queue_schema,_queue_sql}.py`.
 - One `_base.py` per engine for mysql, mssql, postgres, oracle, bigquery, spanner, duckdb, and sqlite.
 - `postgres/_dsn.py`, holding the DSN parsers moved out of `postgres/options.py`.
-- Audit-and-cut passes over the modules the scout did not reach.
-- Public-surface tasks blocked on the Owner Approval Register.
+- Concrete `file:line` cuts across Postgres, Spanner, Oracle, and DataFusion modules (`t25`–`t28`), followed by concrete R2 narrowings (`t29`–`t30`).
+- Approved public-surface tasks (`t34`–`t38`) serialized on `CHANGELOG.md` ahead of final docs sync (`t39`).
 
 ### 1.2 Code Analysis & Seam Summary
 
@@ -104,18 +104,17 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 
 ### 1.3 Open Decisions
 
-- PA-11 rename targets for public mixed-suffix methods. `t36` lists the proposed mapping; the owner's register entry decides. PA-11 keeps the `PostgreSQL*` spelling.
-- A Rust FarmHash. It is out of scope here; see Non-Goals and planner notes.
+- A Rust FarmHash. It is out of scope here; see Non-Goals and planner notes. PA-11 rename targets are settled in `t36` (`MySQLConfig.parse_dsn_params` -> `parse_dsn_params_sync`, `AsyncOracleDriver.exec_returning_async` -> `exec_returning`; already-compliant mixed methods and `PostgreSQL*` spelling stay).
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
 | Req | Chapter rule |
 | --- | --- |
 | R1 | Delete probes on native clients and stub-declared functions; type `client`, `_client`, and pool fields with stub classes. |
-| R2 | Remove swallowed errors around our own code unless the keep list covers them; public-visible ones go to blocked tasks. |
+| R2 | Remove or narrow swallowed errors around our own code unless the keep list covers them; public hydration cuts live in `t37` (PA-31). |
 | R3 | One copy for twins, Redis and Valkey, queue rows, TLS, dialer build, GCP helpers, and FarmHash. |
 | R4 | Delete `_ = kwargs` silencers (no `ARG` rule is enabled) and dead private helpers found by audits. |
-| R5 | Public-then-private order in every module and class; private `*_sync`/`*_async` names lose the suffix inside split classes [^product-guidelines]. |
+| R5 | Public-then-private order in every module and class; pure sync-only/async-only classes use regular unsuffixed names, while mixed classes use `_sync`/`_async` on both variants and remove the unsuffixed name [^product-guidelines]. |
 | R6 | Split `spanner/queue.py` and `postgres/options.py`; break up functions over 80 lines the scout lists. |
 | R9 | CHANGELOG, `docs/**`, and knowledge chapters follow every moved path and approved removal. |
 
@@ -148,7 +147,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 - Sharing members that differ only by `await` (about 3,500 lines). The root spec rejects code generation and thread offload.
 - Dropping `**kwargs` from driver methods. `SyncDatabaseDriver.execute` and peers declare it, so removal breaks the interface.
 - Merging the identical `release` methods of `postgres/queue.py::SyncPostgresQueueStore` and `oracle/queue.py::SyncOracleQueueStore`. It needs a new base across two store hierarchies.
-- `valkey/core.py::Resp3Parser` and its 125-line `_parse_view`. The class is exported with no production caller; removal needs a register row (planner notes).
+- `valkey/core.py::Resp3Parser` and its 125-line `_parse_view` stay as a public utility.
 - `valkey/config.py::is_valkey_auth_rejection`. It is a public one-line name; keeping it costs nothing.
 - A Rust FarmHash. It adds `.pyi` surface in ch09's crates and counts as performance work.
 - Editing `db/driver/**` (ch03), `framework/**` (ch02), or `extensions/sqlspec/**` (ch05).
@@ -169,7 +168,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 
 | Target | Task | Change |
 | --- | --- | --- |
-| `CHANGELOG.md` | `t39` | Entries for PA-10, PA-11, PA-31, and PA-32 once approved. |
+| `CHANGELOG.md` | `t34`–`t39` | Serialized PA-10, PA-11, PA-31, and PA-32 entries in `t34`–`t38`; final reconciliation in `t39`. |
 | `docs/reference/db.md` | `t39` | Update mkdocstrings paths for renamed or removed names. |
 | `docs/usage/databases.md`, `docs/usage/cloud-dialers.md` | `t39` | Follow PA-11 outcomes. |
 | `.agents/bundles/knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md` | `t39` | Point at `_gcp.py`, `_farmhash.py`, and the split queue modules. |
@@ -180,75 +179,67 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 
 | Requirement | Tasks |
 | --- | --- |
-| R1 | `t03`, `t05`, `t07`, `t11`, `t18`, `t20`, `t25`-`t30`, `t34` |
+| R1 | `t02`, `t05`, `t06`, `t10`, `t18`, `t20`, `t25`–`t30`, `t34` |
 | R2 | `t29`, `t30`, `t37` |
-| R3 | `t01`, `t02`, `t05`, `t06`, `t10`, `t12`-`t16`, `t19`-`t24` |
-| R4 | `t02`-`t30`, `t35`, `t38` |
+| R3 | `t01`, `t02`, `t05`, `t06`, `t10`, `t12`–`t16`, `t18`, `t20`, `t21`, `t23`–`t25`, `t27`, `t28` |
+| R4 | `t02`, `t04`–`t06`, `t08`–`t10`, `t12`–`t18`, `t20`, `t21`, `t23`–`t30`, `t35`, `t38` |
 | R5 | `t31`, `t32`, `t33`, `t36` |
 | R6 | `t04`, `t08`, `t09`, `t16`, `t17` |
-| R9 | `t39` |
+| R9 | `t34`–`t39` |
 
 ## 5. Implementation Plan
 
-Logic cuts come first, grouped by engine. Pure moves (`t09`, `t16`, `t17`) follow the logic cuts on the same file. The two error audits (`t29`, `t30`) run after every logic task on their files, then three layout tasks reorder modules. Blocked public tasks run after layout so the unblocked chain can finish.
+Logic cuts come first, grouped by engine (merging same-engine base and typed-client pairs into single worksheets). Pure moves (`t09`, `t16`, `t17`) follow the logic cuts on the same file. The two R2 error passes (`t29`, `t30`) run after every logic task on their files, then three layout tasks reorder modules and apply private method naming rules (`t31`–`t33`). Approved public-surface tasks (`t34`–`t38`) serialize `CHANGELOG.md` edits into `t39`.
 
-Ready at start: `t01`, `t02`, `t05`, `t06`, `t10`, `t12`, `t13`, `t14`, `t18`, `t20`, `t21`, `t23`, `t24`, `t25`, `t26`, `t27`, `t28`.
+Ready at start: `t01`, `t02`, `t05`, `t06`, `t12`, `t13`, `t14`, `t18`, `t20`, `t21`, `t23`, `t24`, `t25`, `t26`, `t27`.
 
 | Task | Title | Est. LOC | Depends On |
 | --- | --- | --- | --- |
 | `t01` | Shared TLS profile and dialer driver builder | 160 | — |
-| `t02` | MySQL driver base | 260 | — |
-| `t03` | MySQL typed native client | 180 | `t02` |
+| `t02` | MySQL driver base and typed native client | 420 | — |
 | `t04` | MySQL config post-init steps | 200 | `t01` |
 | `t05` | MSSQL driver base and typed client | 260 | — |
-| `t06` | Postgres driver base | 280 | — |
-| `t07` | Postgres typed native client | 160 | `t06` |
+| `t06` | Postgres driver base and typed native client | 440 | — |
 | `t08` | Postgres client options steps | 300 | `t01` |
 | `t09` | Move Postgres DSN parsers | 420 | `t08` |
-| `t10` | Oracle driver and pool base | 300 | — |
-| `t11` | Oracle typed native client | 220 | `t01`, `t10` |
+| `t10` | Oracle driver and pool base and typed native client | 480 | `t01` |
 | `t12` | Shared GCP hydration, embeddings, tools | 200 | — |
 | `t13` | BigQuery driver base | 240 | — |
 | `t14` | Spanner driver base and typed transactions | 260 | — |
 | `t15` | Shared SQL queue row helpers | 220 | `t14` |
 | `t16` | Move FarmHash to one module | 200 | `t15` |
 | `t17` | Split Spanner queue module | 900 | `t16` |
-| `t18` | DuckDB secret-aware bound calls | 260 | — |
-| `t19` | DuckDB driver base | 200 | `t18` |
+| `t18` | DuckDB secret-aware bound calls and driver base | 420 | — |
 | `t20` | SQLite driver base | 220 | — |
-| `t21` | Shared RESP sync driver base | 300 | — |
-| `t22` | Shared RESP async driver base | 300 | `t21` |
+| `t21` | Shared RESP sync and async driver bases | 560 | — |
 | `t23` | Shared RESP notify base | 320 | — |
 | `t24` | Pipeline twin members | 200 | — |
-| `t25` | Audit Postgres pipeline, events, notify | 200 | — |
-| `t26` | Audit Postgres arrow, change stream, types | 200 | — |
-| `t27` | Audit Spanner transactions, change stream, mutations | 200 | — |
-| `t28` | Audit Oracle notify, embeddings, BigQuery object tables, DataFusion | 200 | — |
-| `t29` | Swallowed-error audit for SQL engines | 250 | `t01`, `t03`, `t04`, `t05`, `t07`, `t09`, `t11`, `t15`, `t24`, `t25`, `t26`, `t28` |
-| `t30` | Swallowed-error audit for other engines | 250 | `t12`, `t13`, `t17`, `t19`, `t20`, `t22`, `t23`, `t24`, `t27`, `t28` |
-| `t31` | Layout pass: Postgres, Oracle, shared SQL modules | 0 net | `t29` |
-| `t32` | Layout pass: MySQL, MSSQL, Redis, Valkey | 0 net | `t29`, `t30` |
-| `t33` | Layout pass: BigQuery, Spanner, DuckDB, SQLite, DataFusion | 0 net | `t30` |
+| `t25` | Cut duplication and probes in Postgres pipeline, events, and notify | 220 | — |
+| `t26` | Cut probes, dead helpers, and typing gaps in Postgres arrow, change stream, and types | 140 | — |
+| `t27` | Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations | 180 | — |
+| `t28` | Cut probes, swallows, and dead helpers in Oracle notify/embeddings and DataFusion | 160 | `t10` |
+| `t29` | Narrow exception catches and verify R2 across SQL engines | 90 | `t01`, `t02`, `t04`, `t05`, `t06`, `t09`, `t10`, `t15`, `t24`, `t25`, `t26`, `t28` |
+| `t30` | Narrow exception catches and verify R2 across cloud, embedded, and RESP engines | 70 | `t12`, `t13`, `t17`, `t18`, `t20`, `t21`, `t23`, `t24`, `t27`, `t28` |
+| `t31` | Layout pass: Postgres, Oracle, shared SQL modules | 180 | `t29` |
+| `t32` | Layout pass: MySQL, MSSQL, Redis, Valkey | 200 | `t29`, `t30` |
+| `t33` | Layout pass: BigQuery, Spanner, DuckDB, SQLite, DataFusion | 150 | `t30` |
 | `t34` | Delete native codec fallbacks (PA-10) | 420 | `t31`, `t32`, `t33` |
-| `t35` | Remove `pgbouncer_mode` and `to_redis_config` (PA-11) | 60 | `t31`, `t32`, `t34` |
-| `t36` | Rename mixed-suffix methods (PA-11) | 250 | `t33`, `t34`, `t35` |
-| `t37` | Hydration errors raise (PA-31) | 80 | `t32`, `t33` |
-| `t38` | Remove hash-slot aliases (PA-32) | 40 | `t32` |
-| `t39` | Docs, knowledge, and CHANGELOG | 120 | `t31`-`t38` |
+| `t35` | Remove `pgbouncer_mode` and `to_redis_config` (PA-11) | 60 | `t34` |
+| `t36` | Rename public mixed-suffix methods (PA-11) | 90 | `t35` |
+| `t37` | Hydration errors raise (PA-31) | 80 | `t36` |
+| `t38` | Remove hash-slot aliases (PA-32) | 40 | `t37` |
+| `t39` | Docs, knowledge, and CHANGELOG | 120 | `t31`, `t32`, `t33`, `t38` |
 
 ### Shared Helpers and SQL Engines
 
 - [ ] t01 — Shared TLS profile check and dialer-aware driver builder (tasks/t01-shared-tls-and-dialer-builder.md)
-- [ ] t02 — MySQL driver base for members with no I/O (tasks/t02-mysql-driver-base.md)
-- [ ] t03 — Type the MySQL native client and drop probes (tasks/t03-mysql-typed-native-client.md)
+- [ ] t02 — MySQL driver base and typed native client (tasks/t02-mysql-driver-base.md)
 - [ ] t04 — Split `MySQLConfig.__post_init__` into named steps (tasks/t04-mysql-config-post-init-steps.md)
 - [ ] t05 — MSSQL driver base and typed native client (tasks/t05-mssql-driver-base-and-typed-client.md)
-- [ ] t06 — Postgres driver base for members with no I/O (tasks/t06-postgres-driver-base.md)
-- [ ] t07 — Type the Postgres native client and drop probes (tasks/t07-postgres-typed-native-client.md)
+- [ ] t06 — Postgres driver base and typed native client (tasks/t06-postgres-driver-base.md)
 - [ ] t08 — Break `build_native_client_options` into per-concern steps (tasks/t08-postgres-options-steps.md)
 - [ ] t09 — Move Postgres DSN parsers to `postgres/_dsn.py` (tasks/t09-postgres-dsn-move.md)
-- [ ] t10 — Oracle driver and pool base for members with no I/O (tasks/t10-oracle-driver-and-pool-base.md)
-- [ ] t11 — Type the Oracle native client and drop probes (tasks/t11-oracle-typed-native-client.md)
+- [ ] t10 — Oracle driver and pool base and typed native client (tasks/t10-oracle-driver-and-pool-base.md)
 
 ### Cloud Engines and Queues
 
@@ -261,28 +252,26 @@ Ready at start: `t01`, `t02`, `t05`, `t06`, `t10`, `t12`, `t13`, `t14`, `t18`, `
 
 ### Embedded Engines and RESP
 
-- [ ] t18 — DuckDB secret-aware bound calls (tasks/t18-duckdb-secret-bound-calls.md)
-- [ ] t19 — DuckDB driver base for members with no I/O (tasks/t19-duckdb-driver-base.md)
+- [ ] t18 — DuckDB secret-aware bound calls and driver base (tasks/t18-duckdb-secret-bound-calls.md)
 - [ ] t20 — SQLite driver base (tasks/t20-sqlite-driver-base.md)
-- [ ] t21 — Shared RESP base and sync driver bodies (tasks/t21-resp-sync-driver-base.md)
-- [ ] t22 — Shared RESP async driver bodies (tasks/t22-resp-async-driver-base.md)
+- [ ] t21 — Shared RESP sync and async driver bases (tasks/t21-resp-sync-driver-base.md)
 - [ ] t23 — Shared RESP notify base (tasks/t23-resp-shared-notify.md)
 - [ ] t24 — Share members with no I/O in pipeline twins (tasks/t24-pipeline-twin-members.md)
 
-### Audits, Layout, and Public Changes
+### Concrete Cuts, Layout, and Public Changes
 
-- [ ] t25 — Audit and cut Postgres pipeline, events, and notify (tasks/t25-audit-postgres-pipeline-events-notify.md)
-- [ ] t26 — Audit and cut Postgres arrow, change stream, and types (tasks/t26-audit-postgres-arrow-change-stream-types.md)
-- [ ] t27 — Audit and cut Spanner transactions, change stream, and mutations (tasks/t27-audit-spanner-transactions-change-stream.md)
-- [ ] t28 — Audit and cut Oracle notify and embeddings, BigQuery object tables, DataFusion (tasks/t28-audit-oracle-bigquery-datafusion.md)
-- [ ] t29 — Swallowed-error and re-validation audit for SQL engines (tasks/t29-error-audit-sql-engines.md)
-- [ ] t30 — Swallowed-error and re-validation audit for other engines (tasks/t30-error-audit-other-engines.md)
+- [ ] t25 — Cut duplication and probes in Postgres pipeline, events, and notify (tasks/t25-audit-postgres-pipeline-events-notify.md)
+- [ ] t26 — Cut probes, dead helpers, and typing gaps in Postgres arrow, change stream, and types (tasks/t26-audit-postgres-arrow-change-stream-types.md)
+- [ ] t27 — Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations (tasks/t27-audit-spanner-transactions-change-stream.md)
+- [ ] t28 — Cut probes, swallows, and dead helpers in Oracle notify/embeddings and DataFusion (tasks/t28-audit-oracle-bigquery-datafusion.md)
+- [ ] t29 — Narrow exception catches and verify R2 across SQL engines (tasks/t29-error-audit-sql-engines.md)
+- [ ] t30 — Narrow exception catches and verify R2 across cloud, embedded, and RESP engines (tasks/t30-error-audit-other-engines.md)
 - [ ] t31 — Layout pass for Postgres, Oracle, and shared SQL modules (tasks/t31-layout-postgres-oracle.md)
 - [ ] t32 — Layout pass for MySQL, MSSQL, Redis, and Valkey (tasks/t32-layout-mysql-mssql-resp.md)
 - [ ] t33 — Layout pass for BigQuery, Spanner, DuckDB, SQLite, and DataFusion (tasks/t33-layout-cloud-embedded.md)
 - [ ] t34 — Delete native codec fallbacks behind `_vertebra` probes (tasks/t34-pa10-delete-native-fallbacks.md)
 - [ ] t35 — Remove `pgbouncer_mode` and `to_redis_config` aliases (tasks/t35-pa11-remove-aliases.md)
-- [!] t36 — Rename public mixed-suffix methods (tasks/t36-pa11-rename-mixed-suffix.md)
+- [ ] t36 — Rename public mixed-suffix methods (tasks/t36-pa11-rename-mixed-suffix.md)
 - [ ] t37 — Let row and notification hydration errors raise (tasks/t37-hydration-errors-raise.md)
 - [ ] t38 — Remove `redis_hash_slot` and `valkey_hash_slot` aliases (tasks/t38-remove-hash-slot-aliases.md)
 - [ ] t39 — Update docs, knowledge chapters, and CHANGELOG (tasks/t39-docs-and-changelog.md)
@@ -298,9 +287,9 @@ Each worksheet names its own narrower check. Full suites run at `/flow:finish` [
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `draft` / `planned` (`planning_status: complete`, `plan_revision: 1`).
+- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
 - **Depends On:** `ch03-data-plane`.
-- **Completed Tasks:** `0` of `39`; `5` blocked on owner approval.
+- **Completed Tasks:** `0` of `34` (`0` blocked, `0` deferred).
 - **Current Task:** `ch04-db-adapters:t01`.
 - **Last Reviewed Commit:** none.
 

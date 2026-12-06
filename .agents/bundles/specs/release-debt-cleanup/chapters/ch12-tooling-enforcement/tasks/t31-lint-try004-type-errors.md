@@ -19,8 +19,8 @@ files:
   - "tools/**/*.py"
 tests: []
 estimated_loc: 120
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -34,7 +34,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -56,7 +56,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-`TRY004` flags type checks that raise something other than `TypeError`; the probe found 33 production and 7 tools hits [^scout]. Fixing a production hit changes the exception type callers see, so the task is blocked on register row PA-37. The row's recommendation is Decline: leave `TRY004` off [^root-spec].
+`TRY004` flags type checks that raise something other than `TypeError`; the probe found 33 production and 7 tools hits [^scout]. Fixing a production hit changes the exception type callers see, and the owner declined register row PA-37, so this task is `deferred` (`deferred_by: "user"`) and `TRY004` stays off [^root-spec].
 
 ## Bounded Read Manifest
 
@@ -67,10 +67,7 @@ tags:
 
 - Add `"TRY004"` to `select`.
 - Change each flagged raise to `TypeError`. Where callers catch the old `ValueError`, raise a subclass of both only if the owner approves that in PA-37.
-- Tools hits are internal and change with the production hits once PA-37 is approved.
-- Tests asserting `ValueError` for these sites change to `TypeError`.
-- Add a `CHANGELOG.md` entry listing affected public functions.
-- If PA-37 is declined, as its recommendation proposes, this task becomes `deferred` with `deferred_by: "user"`, and `TRY004` stays off. `t32` then lists no `TRY004` entry.
+- Owner declined PA-37: this task stays `deferred` with `deferred_by: "user"`, `TRY004` stays off, and `t32` records no `TRY004` entry. If reopened in a future spec, update both production and internal `tools/` sites together.
 
 ## Test Matrix
 

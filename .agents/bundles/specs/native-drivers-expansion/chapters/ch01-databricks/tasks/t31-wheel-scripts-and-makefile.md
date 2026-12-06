@@ -3,7 +3,7 @@ type: Task
 id: "ch01-databricks:t31"
 chapter_id: ch01-databricks
 title: "Wire wheel scripts and Makefile targets"
-description: "Register databricks in build_ci_wheels.py and verify_storage_wheel.py and add databricks-test, databricks-wheel-check, dev, build, and stubtest Makefile wiring."
+description: "Register databricks in build_ci_wheels.py and consolidated verify_wheels.py, and add databricks to Makefile EXTENSIONS, WHEEL_PACKAGES, and databricks-test."
 worksheet_format: compact
 status: stable
 state: pending
@@ -11,24 +11,21 @@ priority: P1
 verification_strategy: static_validation
 depends_on:
   - "ch01-databricks:t30"
+  - "ch01-databricks:t33"
 read_set:
   - "tools/scripts/build_ci_wheels.py:50-80"
-  - "tools/scripts/verify_storage_wheel.py:22-98"
-  - "Makefile:163-203"
-  - "Makefile:244-265"
-  - "Makefile:415-425"
-  - "Makefile:449-510"
-  - "src/py/tests/unit/test_bench_infrastructure.py::test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest"
+  - "tools/scripts/verify_wheels.py"
+  - "Makefile"
+  - "src/py/tests/unit/db/test_optional_driver_wheels.py:212-260"
 files:
   - tools/scripts/build_ci_wheels.py
-  - tools/scripts/verify_storage_wheel.py
+  - tools/scripts/verify_wheels.py
   - Makefile
-  - src/py/tests/unit/test_bench_infrastructure.py
 tests:
-  - "src/py/tests/unit/test_bench_infrastructure.py::test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest"
-estimated_loc: 95
-plan_revision: 3
-plan_commit: ca4b96e4
+  - src/py/tests/unit/db/test_optional_driver_wheels.py
+estimated_loc: 65
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -38,15 +35,18 @@ sources:
   - id: wheel-builder
     resource: tools/scripts/build_ci_wheels.py
     title: "CI wheel and sdist build list"
-  - id: storage-verify
-    resource: tools/scripts/verify_storage_wheel.py
-    title: "Companion wheel, sdist, and isolated venv verifier"
+  - id: cleanup-wheels
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    title: "Consolidated table-driven verify_wheels.py and WHEEL_PACKAGES contract"
+  - id: cleanup-makefile
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    title: "Variable-driven EXTENSIONS and STUBTEST_MODULES Makefile recipes"
   - id: makefile
     resource: Makefile
     title: "Build, stubtest, and wheel-check targets"
-  - id: bench-infra-tests
-    resource: src/py/tests/unit/test_bench_infrastructure.py
-    title: "Makefile lint expected_exts and db-conformance usage assertions"
+  - id: wheel-tests
+    resource: src/py/tests/unit/db/test_optional_driver_wheels.py
+    title: "Optional wheel verifier unit test suite"
 tags:
   - databricks
   - packaging
@@ -57,60 +57,55 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `databricks` to `tools/scripts/build_ci_wheels.py`, `tools/scripts/verify_storage_wheel.py`, and `Makefile` (`REQ-01`, `REQ-05`).
+Add `databricks` to `tools/scripts/build_ci_wheels.py` [^wheel-builder], `tools/scripts/verify_wheels.py` [^cleanup-wheels], and the variable-driven `Makefile` targets (`REQ-01`, `REQ-05`) [^cleanup-makefile] [^makefile].
 
-Workflows and other test files are out of scope.
+Workflows and `test_optional_driver_wheels.py` additions belong to `t32` and `t34`. Do not touch `test_bench_infrastructure.py` (its Makefile config-pin assertions are removed in `release-debt-cleanup`).
 
 ## Bounded Read Manifest
 
-- `tools/scripts/build_ci_wheels.py:50-80` — `COMPANION_PACKAGES`, `SDIST_VERIFIED_PACKAGES`.
-- `tools/scripts/verify_storage_wheel.py:22-98` — `CompanionPackage` and the `bigquery` spec.
-- `Makefile:163-203` — `dev` and `build`.
-- `Makefile:244-265` — `py-test`, `stubtest`, `dev-ext`.
-- `Makefile:415-425` — `bigquery-wheel-check`.
-- `Makefile:449-510` — `lint` and `lint-all` stubtest lists.
-- `src/py/tests/unit/test_bench_infrastructure.py::test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest` — `expected_exts` [^bench-infra-tests].
+- `tools/scripts/build_ci_wheels.py:50-80` — `COMPANION_PACKAGES`, `SDIST_VERIFIED_PACKAGES` [^wheel-builder].
+- `tools/scripts/verify_wheels.py` — `CompanionPackage`, `CompanionWheelSpec`, `COMPANION_SPECS`, `STANDALONE_SPECS` [^cleanup-wheels].
+- `Makefile` — `EXTENSIONS`, `STUBTEST_MODULES`, `WHEEL_PACKAGES`, `%-wheel-check`, `dev-ext`, and engine `*-test` targets [^cleanup-makefile] [^makefile].
+- `src/py/tests/unit/db/test_optional_driver_wheels.py:212-260` — Wheel verifier contract tests [^wheel-tests].
 
 ## Contracts & Edge Cases
 
 - `build_ci_wheels.py`: add `"databricks"` to `COMPANION_PACKAGES` and `SDIST_VERIFIED_PACKAGES`.
-- `verify_storage_wheel.py`:
-  - `CompanionPackage = Literal["storage", "bigquery", "databricks", "spanner", "bundler"]`.
-  - `COMPANION_SPECS["databricks"]`: `crate_dir="src/rs/vertebra-databricks"`, `module_name="vertebra._databricks"`, `stub_entry="vertebra/_databricks.pyi"`, `binary_prefix="vertebra/_databricks"`, `core_sentinel="vertebra/db/adapters/databricks/driver.py"`, `install_target="vertebra-core[databricks]"`, `exports=("SyncDatabricksClient", "AsyncDatabricksClient", "SyncDatabricksCursor", "AsyncDatabricksCursor", "FREE_THREADED", "GIL_USED")`, `leaked_core_attr="SyncDatabricksClient"`.
+- `tools/scripts/verify_wheels.py`:
+  - Add `"databricks"` to `CompanionPackage` and `COMPANION_SPECS` (alphabetical beside `bigquery` and `spanner`): `crate_dir="src/rs/vertebra-databricks"`, `module_name="vertebra._databricks"`, `stub_entry="vertebra/_databricks.pyi"`, `binary_prefix="vertebra/_databricks"`, `core_sentinel="vertebra/db/adapters/databricks/driver.py"`, `install_target="vertebra-core[databricks]"`, `exports=("SyncDatabricksClient", "AsyncDatabricksClient", "SyncDatabricksCursor", "AsyncDatabricksCursor", "FREE_THREADED", "GIL_USED")`, `leaked_core_attr="SyncDatabricksClient"`.
   - `preinstall_probe` asserts `MissingDependencyError` with `install_package == "vertebra-core[databricks]"`; `postinstall_probe` asserts both clients exist and `GIL_USED is False`.
 - `Makefile`:
-  - `--exclude vertebra-databricks` on the `dev` and `build` workspace `cargo build` lines, plus `maturin develop` lines for the crate.
-  - `vertebra._databricks` in every `mypy.stubtest` and `find_spec` list (`py-test`, `stubtest`, `lint`, `lint-all`).
-  - `databricks` in `dev-ext` help and error text.
-  - `databricks-test`: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --quiet`, `mypy.stubtest vertebra._databricks`, and `uv run --no-sync pytest src/py/tests/unit/db/test_databricks*.py -q --tb=short`.
-  - `databricks-wheel-check`: `PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_storage_wheel.py --package databricks`.
+  - Add `databricks` to `EXTENSIONS` (automatically wiring `dev`, `build`, `dev-ext`, and `STUBTEST_MODULES` for `stubtest`, `lint`, and `lint-all`) [^cleanup-makefile].
+  - Add `databricks` to `WHEEL_PACKAGES` (automatically wiring `databricks-wheel-check` to `tools/scripts/verify_wheels.py --package databricks`) [^cleanup-wheels].
+  - Add `databricks-test` (listed in `.PHONY` with a `##` help comment): runs `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --quiet`, `uv run --no-sync python -m mypy.stubtest vertebra._databricks`, and `uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/ -q --tb=short`.
   - No `db-conformance` engine (Databricks has no container).
-- `test_bench_infrastructure.py`: add `"vertebra._databricks"` to `expected_exts` in `test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest`.
 
 ## Test Matrix
 
 | Check | Expected Result |
 | --- | --- |
-| `make -n databricks-test` and `make -n databricks-wheel-check` | Exit `0` |
+| `make -n databricks-test` and `make -n databricks-wheel-check` | Exit `0`; `databricks-wheel-check` invokes `verify_wheels.py --package databricks` |
+| `make -n stubtest` | Includes `vertebra._databricks` via `STUBTEST_MODULES` |
 | `ruff check` and `mypy` on edited scripts | Exit `0` |
-| `test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest` | Passes for `lint` and `lint-all` with `vertebra._databricks` |
+| `src/py/tests/unit/db/test_optional_driver_wheels.py` | Existing verifier suite passes with `databricks` registered [^wheel-tests] |
 
 ## Verification
 
 ```bash
-make -n databricks-test >/dev/null && make -n databricks-wheel-check >/dev/null
-uv run --no-sync ruff check tools/scripts/build_ci_wheels.py tools/scripts/verify_storage_wheel.py
-uv run --no-sync mypy tools/scripts/build_ci_wheels.py tools/scripts/verify_storage_wheel.py
-uv run --no-sync pytest src/py/tests/unit/test_bench_infrastructure.py -k makefile -q --tb=short
+make -n databricks-test >/dev/null && make -n databricks-wheel-check >/dev/null && make -n stubtest | grep -q "vertebra._databricks"
+uv run --no-sync ruff check tools/scripts/build_ci_wheels.py tools/scripts/verify_wheels.py
+uv run --no-sync mypy tools/scripts/build_ci_wheels.py tools/scripts/verify_wheels.py
+uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -q --tb=short
 ```
 
 ## Acceptance Criteria
 
-- Both scripts list `databricks` beside `bigquery` and `spanner`.
-- Every `Makefile` build and stubtest list includes the crate or module.
-- Both dry runs exit `0`.
+- Both `build_ci_wheels.py` and `verify_wheels.py` register `databricks` beside `bigquery` and `spanner`.
+- `Makefile` includes `databricks` in `EXTENSIONS`, `WHEEL_PACKAGES`, and `databricks-test` pointing at `src/py/tests/unit/db/adapters/databricks/`.
+- Dry runs, lint, mypy, and `test_optional_driver_wheels.py` exit `0`.
 
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build driver.
-[^storage-verify]: `tools/scripts/verify_storage_wheel.py` — Companion wheel isolation verifier.
+[^cleanup-wheels]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` and `WHEEL_PACKAGES` contract.
+[^cleanup-makefile]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES` Makefile recipes.
 [^makefile]: `Makefile` — Repository build and check targets.
-[^bench-infra-tests]: `src/py/tests/unit/test_bench_infrastructure.py` — Makefile lint `expected_exts` and `db-conformance` usage assertions.
+[^wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Optional wheel verifier unit test suite.

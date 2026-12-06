@@ -19,8 +19,8 @@ files: []
 tests:
   - src/rs/vertebra-db2/tests/drda_replay.rs
 estimated_loc: 140
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -32,7 +32,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T23:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: crate-justybase-db2
@@ -52,7 +52,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/rs/vertebra-db2/tests/drda_replay.rs`. Use the upstream loopback helpers `justybase_db2::replay::spawn_replay_server` and `connect_replay` (`src/replay.rs:303` and `:337`) [^crate-justybase-db2]. They serve the handshake plus `INTEGER` result blocks only, so these tests cover streaming and pre-I/O auth failure. TLS custom CA, LOB streaming, and interrupt coverage live in the live suite (`t27`).
+Add `src/rs/vertebra-db2/tests/drda_replay.rs` to satisfy the offline replay contract in REQ-34 [^root-spec]. Use the upstream loopback helpers `justybase_db2::replay::spawn_replay_server` and `connect_replay` (`src/replay.rs:303` and `:337`) [^crate-justybase-db2]. They serve the handshake plus `INTEGER` result blocks only, so these tests cover streaming and pre-I/O auth failure. TLS custom CA, LOB streaming, and interrupt coverage live in the live suite (`t27`).
 
 ## Bounded Read Manifest
 
@@ -62,7 +62,7 @@ Add `src/rs/vertebra-db2/tests/drda_replay.rs`. Use the upstream loopback helper
 ## Contracts & Edge Cases
 
 - `justybase_db2::replay` is `#[doc(hidden)]` with no compatibility promise. The file's `//!` module doc states that the tests depend on the exact `=0.1.0-alpha.3` pin and must be revisited on any upgrade.
-- Streaming test: `spawn_replay_server(ReplayFixture::Wide, rows, 32 * 1024)` with enough 10-column `INTEGER` rows to exceed `32 MiB` of Arrow payload (`40` bytes per row, about `950_000` rows). Wrap `session.query_stream(sql)` in `UpstreamRowStream`, run `stream_to_shm_batches(&mut stream, 65_536)`, and assert the summed row count, total Arrow bytes above `32 * 1024 * 1024`, and that each part holds at most `65_536` rows.
+- Streaming test: `spawn_replay_server(ReplayFixture::Wide, rows, 32 * 1024)` with enough 10-column `INTEGER` rows to exceed `32 MiB` of Arrow payload (`40` bytes per row, about `950_000` rows). Wrap `session.query_stream(sql)` in `UpstreamRowStream`, loop `next_shm_batch(&mut stream, &schema, &mut builders, 65_536, &mut emitted)` dropping each `ShmArrowBatchPart` after reading its byte/row count (and also verify `stream_to_shm_region` on a multi-chunk stream), asserting the summed row count, total Arrow bytes above `32 * 1024 * 1024`, at most `65_536` rows per chunk, and that `ACTIVE_ARROW_SHM_REGIONS` stays bounded to at most one active segment at a time.
 - GSSAPI test: bind a `127.0.0.1:0` listener, build a `Db2ClientConfig` pointing at it with a `Db2TokenSource::Provider` that returns empty bytes, call `open_drda_connection`, and assert `Db2Error` kind `Interface` with SQLSTATE `28000` and zero accepted sockets after a short wait.
 - All listeners bind `127.0.0.1:0`.
 

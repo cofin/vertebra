@@ -2,8 +2,8 @@
 type: Task
 id: "ch03-data-plane:t19"
 chapter_id: ch03-data-plane
-title: "Audit and cut dialers and driver base modules"
-description: "Audit db/dialer/{aws,azure,cloudsql}.py and db/driver/{capabilities,_sync,_async}.py for R1-R5 patterns."
+title: "Cut duplicate dialer methods and Arrow cursor probe"
+description: "Delete four duplicate methods and unused ssl import in db/dialer/aws.py and remove hasattr(table, 'to_batches') probes in db/driver/_sync.py and _async.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -12,25 +12,19 @@ verification_strategy: characterization
 depends_on: []
 read_set:
   - "src/py/vertebra/db/dialer/aws.py"
-  - "src/py/vertebra/db/dialer/azure.py"
-  - "src/py/vertebra/db/dialer/cloudsql.py"
-  - "src/py/vertebra/db/driver/capabilities.py"
   - "src/py/vertebra/db/driver/_sync.py"
   - "src/py/vertebra/db/driver/_async.py"
 files:
   - src/py/vertebra/db/dialer/aws.py
-  - src/py/vertebra/db/dialer/azure.py
-  - src/py/vertebra/db/dialer/cloudsql.py
-  - src/py/vertebra/db/driver/capabilities.py
   - src/py/vertebra/db/driver/_sync.py
   - src/py/vertebra/db/driver/_async.py
 tests:
   - src/py/tests/unit/db/test_cloud_dialers.py
   - src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py
   - src/py/tests/unit/db/test_db_unified_driver_contracts.py
-estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+estimated_loc: 45
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -42,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -57,50 +51,48 @@ sources:
 tags:
   - dialers
   - drivers
-  - audit
+  - duplication
+  - over-check
 ---
 
-# Audit and cut dialers and driver base modules
+# Cut duplicate dialer methods and Arrow cursor probe
 
 ## Objective & Scope Boundary
 
-The scout did not audit these files[^scout]. Read them and cut what R1 to R5 cover. `db/dialer/_base.py` and `alloydb.py` belong to `t27`.
+Apply concrete R1, R3, and R4 cuts to `db/dialer/aws.py`, `db/driver/_sync.py`, and `db/driver/_async.py`[^scout][^root-spec]. `db/dialer/azure.py`, `db/dialer/cloudsql.py`, and `db/driver/capabilities.py` are clean and out of scope. `db/dialer/_base.py` and `alloydb.py` belong to `t27`. Class: `equivalent`.
 
 ## Bounded Read Manifest
 
-- `db/dialer/aws.py`[^dialer-aws], `azure.py`, `cloudsql.py`, `db/driver/capabilities.py`, `db/driver/_sync.py`, `db/driver/_async.py`.
+- `db/dialer/aws.py:6,454-457,464-467,474-480`: unused `import ssl` and four verbatim-duplicate methods on `_BaseAwsAuroraDsqlDialer` (`database`, `ssl_context`, `build_tls_context`, `invalidate_token`) already inherited from `_BaseTokenDialerMixin`[^dialer-aws].
+- `db/driver/_sync.py:223` and `db/driver/_async.py:231`: `if hasattr(table, "to_batches"):` guard on `cursor.to_arrow_table()`.
 
 ## Contracts & Edge Cases
 
-Look for these patterns from root R1 to R5[^root-spec]:
-
-- `isinstance`, `hasattr`, 3-argument `getattr`, `callable`, and `inspect.isawaitable` on values our code produces or our stubs declare.
-- `except Exception` or `suppress(Exception)` around our own code that is not cleanup, a user-callback boundary, or a fail-closed auth path.
-- Verbatim or near-verbatim copies, including sync and async twins with identical non-I/O bodies.
-- Symbols with no production caller, proven with `git grep -n -F` plus `__all__`, docs, and dynamic-dispatch checks.
-- `Any` or `cast()` on our own types.
-
-The chapter keep list in `spec.md` section 2 limits every cut. Each cut is `equivalent` or `behavior_change`, internal. A public change found here stops the cut; report it as a new register row.
-
+- `db/dialer/aws.py:6,454-457,464-467,474-480`: delete the four verbatim-duplicate methods on `_BaseAwsAuroraDsqlDialer` (`database`, `ssl_context`, `build_tls_context`, `invalidate_token`) so they inherit directly from `_BaseTokenDialerMixin`, and remove unused `import ssl`.
+- `db/driver/_sync.py:223` and `db/driver/_async.py:231`: remove `if hasattr(table, "to_batches"):` on `cursor.to_arrow_table()` and call `table.to_batches()` directly. Keep `getattr(self, "dialect", "ansi")`.
 - Keep `except BaseException` cleanup in dialers (keep list).
-- `db/driver/_sync.py` and `_async.py` sit on the query path. Do not add call frames there; run `make bench-micro` before and after if either changes.
+- `db/driver/_sync.py` and `_async.py` sit on the query path; do not add call frames and run `make bench-micro` before and after.
 
 ## Test Matrix
 
 | Case | Input | Expected outcome |
 | --- | --- | --- |
-| Dialer and driver suites | Listed tests | Pass. |
+| AWS Aurora DSQL dialer | `database`, `ssl_context`, `build_tls_context`, `invalidate_token` | Inherited from `_BaseTokenDialerMixin` with identical behavior. |
+| Arrow table batches | `cursor.to_arrow_table()` in sync and async drivers | Calls `to_batches()` directly without `hasattr`. |
 
 ## Verification
 
 ```bash
+make bench-micro
 uv run --no-sync pytest src/py/tests/unit/db/test_cloud_dialers.py src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py src/py/tests/unit/db/test_db_unified_driver_contracts.py -q --tb=short
 make lint-py
+make bench-micro
 ```
 
 ## Acceptance Criteria
 
-- Every listed file is read and either changed or recorded as clean in the commit message.
+- `_BaseAwsAuroraDsqlDialer` in `db/dialer/aws.py` does not redefine `database`, `ssl_context`, `build_tls_context`, or `invalidate_token`, and `aws.py` does not import `ssl`.
+- `db/driver/_sync.py` and `db/driver/_async.py` contain no `hasattr(table, "to_batches")`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md` — Scout audit: Broker, Drivers, Dialers, Cache, and Storage.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements R1-R9 and Owner Approval Register.

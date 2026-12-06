@@ -29,8 +29,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/query_protocol.rs"
   - "src/rs/vertebra-postgres/tests/transaction_state.rs"
 estimated_loc: 7300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null

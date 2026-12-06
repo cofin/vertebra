@@ -3,14 +3,14 @@ type: Task
 id: "ch01-server-runtime:t06"
 chapter_id: ch01-server-runtime
 title: "Delete buffered dispatch and test-only helpers (PA-01)"
-description: "Remove dispatch_batch(async_mode=False) and its helpers, and delete _handler_meta, _resolve_handler_args, _call_handler, and build_error_response from the post-split server/_dispatch.py."
+description: "Remove dispatch_batch(async_mode=False) and its helpers, and delete _handler_meta, _resolve_handler_args, _call_handler, and build_error_response from server/_dispatch.py before splitting the module."
 worksheet_format: compact
 status: stable
 state: pending
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch01-server-runtime:t19"
+  - "ch01-server-runtime:t02"
 read_set:
   - "src/py/vertebra/server/_dispatch.py::dispatch_batch"
   - "src/py/vertebra/server/_dispatch.py::_invoke_sync_handler"
@@ -53,8 +53,8 @@ tests:
   - src/py/tests/unit/ffi/test_ffi.py
   - src/py/tests/unit/test_benchmarks_cli.py
 estimated_loc: 900
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -66,7 +66,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -86,9 +86,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-The only production caller passes `async_mode=True` (`Worker._process_batch`) [^scout]. Delete the buffered branch and everything only it or tests reach. This task implements the first half of PA-01 [^root-spec]; `t07` implements the `vr_cls` half. Class: `behavior_change`, public. About 300 source lines go; most of the size is test rewrites.
-
-This task runs after every unblocked task in the chapter, on the module layout from `t12` and `t17`. The buffered helpers and the four test-only helpers stay in `server/_dispatch.py` after `t12`. `t12` and `t18` already removed private names from `__all__`.
+The only production caller passes `async_mode=True` (`Worker._process_batch`) [^scout]. Delete the buffered branch and everything only it or tests reach. This task implements the first half of approved PA-01 [^root-spec]; `t07` implements the `vr_cls` half. Class: `behavior_change`, public. About 300 source lines go before `t11` and `t12` split `server/_dispatch.py`.
 
 R10 note: `tools/benchmarks/micro.py` belongs to `ch12-tooling-enforcement`. This task updates its `dispatch_batch` call because the signature changes.
 
@@ -96,18 +94,18 @@ R10 note: `tools/benchmarks/micro.py` belongs to `ch12-tooling-enforcement`. Thi
 
 - `src/py/vertebra/server/_dispatch.py`: `__all__`, `_UNSET_BATCH_TIMEOUT`, `dispatch_batch`, `_invoke_sync_handler`, `_invoke_async_handler`, `_coerce_async_result`, `_dispatch_wsgi_concurrent`, `_handle_unmatched_buffered`, `_handler_meta`, `_resolve_handler_args`, `_call_handler`, `build_error_response`.
 - `src/py/vertebra/server/worker.py::Worker._process_batch` call site.
-- `tools/benchmarks/micro.py` `dispatch_compiled_batch` case.
+- `tools/benchmarks/micro.py` `dispatch_compiled_batch` and `dispatch_compiled_async_batch` cases.
 - Each test file in `files:` at the lines that call these names (`git grep -n "dispatch_batch(\|_call_handler\|_handler_meta\|_resolve_handler_args\|build_error_response\|_invoke_sync_handler" src/py/tests`).
 
 ## Contracts & Edge Cases
 
 - New signature: `dispatch_batch(partitioned: BatchDispatchPlan, mount_runners: Sequence[tuple[str, Any, str]], scheduler: EventLoopPool, *, mount_lookup=None, submit=None, submit_raw=None, error_handler=None, executor=None, exception_context=None) -> None`. Drop `handlers`, `async_mode`, and `batch_timeout`. `vr_cls` stays until `t07`.
-- Delete `_UNSET_BATCH_TIMEOUT`. Keep `_DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS` and `_resolve_asgi_batch_timeout` wherever `t17` left them, because `_AsgiMountRunner` uses them.
+- Delete `_UNSET_BATCH_TIMEOUT`. Keep `_DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS` and `_resolve_asgi_batch_timeout`, because `_AsgiMountRunner` uses them.
 - After deletion, run `git grep -n` for each removed helper's callees (`_coerce_async_result`, `_has_custom_not_found`, the `concurrent.futures` import) across `server/` and delete any that lose their last caller.
-- Delete `_handler_meta`, `_resolve_handler_args`, `_call_handler`, and `build_error_response`. Rewrite `test_examples.py` to call `handle_exception_sync` or the compiled `HandlerSpec.invoker`, whichever the docs example exercises.
+- Delete `_handler_meta`, `_resolve_handler_args`, `_call_handler`, and `build_error_response`, and drop them from `server/_dispatch.py::__all__`. Rewrite `test_examples.py` to call `handle_exception_sync` or the compiled `HandlerSpec.invoker`, whichever the docs example exercises.
 - Test rewrite rule: a buffered test that asserts a returned response list becomes an async-mode test that captures responses through `submit=` and `submit_raw=` callbacks and an `EventLoopPool(size=1)`. Add one shared fixture in the test module that needs it most. Import it elsewhere only if a `conftest.py` already exists in that directory.
 - Delete buffered tests that only re-cover what an async-mode test in the same file already covers.
-- Update `worker.py::Worker._process_batch` and the `micro.py` case to the new call.
+- Update `worker.py::Worker._process_batch` and the `micro.py` cases to the new call.
 - Add one entry to `docs/changelog/index.md` for the removed `async_mode` and `batch_timeout` arguments, and mirror it in `CHANGELOG.md` if that file carries release notes.
 - Knowledge: drop `async_mode=True` from the `before_send` limitation in `dispatch-and-runtime-logging-limitations.md`, and remove the buffered-batch wording from `platform-and-lifecycle.md`, in present tense.
 
@@ -131,13 +129,13 @@ uv run --no-sync pytest src/py/tests/unit/server/test_runner.py src/py/tests/uni
 make bench-micro
 ```
 
-Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` results in `verification_evidence`.
+Run `make bench-micro` before the edit and after it, and record the `dispatch_compiled_batch` and `dispatch_compiled_async_batch` results in `verification_evidence`.
 
 ## Acceptance Criteria
 
 - `git grep -n "async_mode=\|_call_handler\|_handler_meta\|_resolve_handler_args\|build_error_response\|_invoke_sync_handler" src docs tools .agents/bundles/knowledge ':!docs/changelog'` returns no hits outside `test_db_unified_driver_contracts.py`, whose `async_mode` belongs to a database double.
 - The changelog carries one PA-01 entry for the buffered path.
-- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch`.
+- The listed tests pass and `make bench-micro` shows no regression in `dispatch_compiled_batch` or `dispatch_compiled_async_batch`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md` — Scout findings 1 and 2.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Owner Approval Register row PA-01.

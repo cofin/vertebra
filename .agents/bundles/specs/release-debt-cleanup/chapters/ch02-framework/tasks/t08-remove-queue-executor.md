@@ -10,7 +10,8 @@ state: pending
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
-  - "ch02-framework:t07"
+  - "ch02-framework:t06"
+  - "ch02-framework:t11"
 read_set:
   - "src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend"
   - "src/py/vertebra/framework/queues/oracle.py::OracleQueueBackend"
@@ -28,7 +29,6 @@ files:
   - src/py/tests/unit/framework/queue_test_doubles.py
   - src/py/tests/unit/framework/test_queue_backends_and_channels.py
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
-  - docs/usage/queues-and-realtime.md
   - CHANGELOG.md
   - .agents/bundles/knowledge/domains/data/postgres-limitations.md
   - .agents/bundles/knowledge/domains/framework/distributed-queues-and-email.md
@@ -37,8 +37,8 @@ tests:
   - src/py/tests/unit/framework/test_queue_backends_and_channels.py
   - src/py/tests/unit/db/test_spanner_queue_and_cdc.py
 estimated_loc: 1600
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -49,7 +49,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: root-spec
@@ -69,7 +69,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Class `behavior_change`, public (PA-05). The raw-SQL executor path has no production caller; `git grep 'executor='` over `src/py/vertebra` and `docs` finds no queue hit [^scout-framework]. This task runs after `t07`, once the unblocked work through `t19` is complete, so the queue modules already carry the `t05`, `t06`, and `t18` changes. `queues/base.py` is still one module here; `t16` splits it later.
+Class `behavior_change`, public (approved PA-05) [^root-spec]. The raw-SQL executor path has no production caller; `git grep 'executor='` over `src/py/vertebra` and `docs` finds zero queue hits [^scout-framework]. Runs after `t06` and `t11` (keeping `test_queue_backends_and_channels.py` and `CHANGELOG.md` serialized) and before `t09`, `t16`, and `t18`.
 
 - Delete `PostgreSQLQueueExecutor`, `OracleQueueExecutor`, and `SpannerQueueExecutor` and their entries in each module `__all__`, `queues/__init__.py`, and `queues/backends.py`.
 - Delete the `executor=` parameter and the `_executor` slot from `PostgreSQLQueueBackend`, `OracleQueueBackend`, and `SpannerQueueBackend`. Every method keeps only its native `_store` or `_sync_store` branch.
@@ -77,7 +77,6 @@ Class `behavior_change`, public (PA-05). The raw-SQL executor path has no produc
 - Delete `rows_to_envelopes` and `rows_to_dlq_entries` from `queues/_sql.py` once no caller remains.
 - Remove the executor doubles from `queue_test_doubles.py`, and the tests that only drive them, from `test_queue_backends_and_channels.py` and `db/test_spanner_queue_and_cdc.py`. Keep tests that drive native stores.
 - Update the "over native stores or an executor" class docstrings and the backend-not-configured error messages.
-- Remove any `executor=` or `*QueueExecutor` mention from `docs/usage/queues-and-realtime.md`.
 - `CHANGELOG.md`: add one entry naming the removed `executor=` argument and the three `*QueueExecutor` protocols, and stating that the backends build their native stores from a DSN or driver config.
 - Knowledge: in `postgres-limitations.md`, drop the `executor=` option and `PostgreSQLQueueExecutor` from the queue bullet, its source title, and its footnote. In `distributed-queues-and-email.md`, drop `executor=` from the `PostgreSQLQueueBackend` and `OracleQueueBackend` rows. Present tense only.
 - R10 note: `src/py/tests/unit/db/test_spanner_queue_and_cdc.py` belongs to `ch10-tests-data`. This task deletes only its executor-driven tests, because their target is removed here.

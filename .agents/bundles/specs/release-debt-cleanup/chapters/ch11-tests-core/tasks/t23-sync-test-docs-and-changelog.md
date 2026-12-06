@@ -23,6 +23,7 @@ depends_on:
   - "ch11-tests-core:t19"
   - "ch11-tests-core:t20"
   - "ch11-tests-core:t21"
+  - "ch11-tests-core:t22"
 read_set:
   - .agents/bundles/knowledge/testing/polyglot-test-matrix.md
   - CHANGELOG.md
@@ -32,8 +33,8 @@ files:
   - CHANGELOG.md
 tests: []
 estimated_loc: 80
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -45,7 +46,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: test-matrix
@@ -67,7 +68,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Rewrite `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` in present tense so it describes the mirrored Python test layout: `tests/unit/<pkg>/test_<module>.py`, the `unit/agent/{core,mcp,a2a,providers}` packages, `unit/test_import_boundaries.py`, and the helper naming `_<topic>_doubles.py` [^test-matrix]. Confirm `CHANGELOG.md` needs no further chapter 11 entry [^root-spec].
+Rewrite `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` in present tense so it describes the mirrored Python test layout: `tests/unit/<pkg>/test_<module>.py`, the `unit/agent/{core,mcp,a2a,providers}` packages, `unit/test_import_boundaries.py`, and the helper naming `_<topic>_doubles.py` [^test-matrix]. Confirm `CHANGELOG.md` needs no further chapter 11 entry [^root-spec] [^changelog].
 
 ## Bounded Read Manifest
 
@@ -79,7 +80,7 @@ Rewrite `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` in present t
 
 - Move tasks already fixed individual paths. This task rewrites the layout description, the directory table, and any prose that still names a catch-all file.
 - Add one sentence stating that `unit/test_import_boundaries.py` holds permanent import-boundary gates, and that chapter 12 replaces its `schema_components`, function-scoped-import, and `eval` scanners with `TID251`, `PLC0415`, and `S307`.
-- `CHANGELOG.md`: the PA-26 line belongs to `t22`, which adds it on approval. Confirm that no other chapter 11 change is user-facing; test layout and test deletions need no changelog line. Edit `CHANGELOG.md` only to fix a test path it names.
+- `CHANGELOG.md`: `t22` already adds the approved PA-26 line. Confirm that no other chapter 11 change is user-facing; test layout and test deletions need no changelog line. Edit `CHANGELOG.md` only to fix a test path it names.
 - Update root spec section 3 counter for this chapter's rows only if the root spec owner asks; do not edit the root spec otherwise.
 
 ## Test Matrix

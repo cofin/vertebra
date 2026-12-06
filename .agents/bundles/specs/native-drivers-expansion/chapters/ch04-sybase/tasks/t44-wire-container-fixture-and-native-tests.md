@@ -24,8 +24,8 @@ tests:
   - src/py/tests/integration/db/test_sybase_native.py
   - src/py/tests/unit/db/test_conformance_gate.py
 estimated_loc: 150
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -37,7 +37,7 @@ last_verified_at: null
 last_verified_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T22:30:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: conftest
@@ -50,7 +50,7 @@ sources:
     resource: src/py/tests/integration/conformance_gate.py::ConformanceGate
     title: "Supported conformance engine registry"
   - id: pytest-databases-sybase
-    resource: pytest_databases.docker.sybase::provide_sybase_service
+    resource: https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py
     title: "Sybase container service (datagrip/sybase:16.0, port 5000)"
 tags:
   - sybase
@@ -103,4 +103,4 @@ uv run --no-sync pytest src/py/tests/integration/db/test_sybase_native.py -q --t
 [^conftest]: `src/py/tests/conftest.py` — Pytest database container plugin list.
 [^integration-conftest]: `src/py/tests/integration/conftest.py::vtb_mssql_config` — Reference container config fixture.
 [^conformance-gate]: `src/py/tests/integration/conformance_gate.py::ConformanceGate` — Supported conformance engine registry.
-[^pytest-databases-sybase]: `pytest_databases.docker.sybase::provide_sybase_service` — Sybase container service (datagrip/sybase:16.0, port 5000).
+[^pytest-databases-sybase]: `https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py` — Sybase container service (datagrip/sybase:16.0, port 5000).

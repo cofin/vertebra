@@ -19,15 +19,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/arrow_schema.rs
 estimated_loc: 210
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: mssql-arrow
     resource: src/rs/vertebra-mssql/src/arrow_export.rs
@@ -69,7 +69,9 @@ pub struct ArrowFieldSpec {
 - `pub fn parse_arrow_column_type(raw: &str) -> Result<ArrowColumnType, MongoError>` accepting `utf8`/`string`, `int32`, `int64`, `float64`, `bool`/`boolean`, `binary`/`bytes`, `timestamp_us_utc`/`timestamp`/`datetime`, `json` (any case).
 - `pub fn parse_schema_specs(specs: &[(String, String)]) -> Result<Vec<ArrowFieldSpec>, MongoError>`
 - `pub fn infer_schema_specs(docs: &[bson::Document], projection: Option<&bson::Document>) -> Result<Vec<ArrowFieldSpec>, MongoError>`
+- `pub fn infer_schema_specs_from_raw(raw_docs: &[bson::RawDocumentBuf], projection: Option<&bson::Document>) -> Result<Vec<ArrowFieldSpec>, MongoError>` — infers column types by scanning `RawDocument` elements directly without decoding owned `bson::Document`s (used by `t12` streaming export when `schema` is omitted).
 - `pub fn lookup_dotted_field<'a>(doc: &'a bson::Document, path: &str) -> Option<&'a bson::Bson>`
+- `pub fn lookup_dotted_raw_field<'a>(doc: &'a bson::RawDocument, path: &str) -> Result<Option<bson::RawBsonRef<'a>>, MongoError>` — walks dotted path segments via `RawDocument::get(segment)` extracting only the requested field without decoding sibling fields.
 - `pub fn arrow_schema_for(specs: &[ArrowFieldSpec]) -> arrow_schema::Schema` (`TimestampUsUtc` maps to `Timestamp(Microsecond, Some("UTC"))`).
 
 ## Edge Cases & Error Semantics
@@ -88,7 +90,8 @@ Inline `#[cfg(test)] mod tests` in `arrow_schema.rs`:
 2. `test_parse_schema_specs_rejects_duplicates` — duplicate column names fail.
 3. `test_infer_schema_from_projection_and_mixed_types` — `_id: 0` exclusion, mixed `Int32` and `String` widen to `Utf8`.
 4. `test_infer_schema_empty_without_projection_errors` — empty input without projection fails.
-5. `test_dotted_nested_field_lookup` — `"meta.owner.id"` resolves; missing intermediates return `None`.
+5. `test_dotted_nested_field_lookup` — `"meta.owner.id"` resolves via both `lookup_dotted_field` and `lookup_dotted_raw_field`; missing intermediates return `None`.
+6. `test_infer_schema_from_raw_matches_owned` — `infer_schema_specs_from_raw` produces identical `ArrowFieldSpec`s to `infer_schema_specs` across mixed types and zero-row projections.
 
 ## Verification
 
@@ -99,7 +102,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Acceptance Criteria
 
-- [ ] Explicit schemas parse all eight column types.
+- [ ] Explicit schemas parse all eight column types, and `lookup_dotted_raw_field` / `infer_schema_specs_from_raw` operate directly on `RawDocument` without decoding full documents.
 - [ ] Projection inference works with zero documents.
 - [ ] `arrow_schema::` tests and `cargo clippy` pass.
 

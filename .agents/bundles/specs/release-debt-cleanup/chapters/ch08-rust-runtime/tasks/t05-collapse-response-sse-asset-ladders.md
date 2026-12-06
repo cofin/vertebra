@@ -36,8 +36,8 @@ tests:
   - src/rs/vertebra-http/tests/it/assets_and_observability.rs
   - src/rs/vertebra-http/tests/it/backpressure_streams.rs
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -72,7 +72,8 @@ Remove the peer-address wrapper ladders in `response.rs` and narrow pub items th
 
 - Delete `handle` and `handle_buffered` when their callers are tests; tests call the `_with_peer` form with an explicit unspecified address through one test helper in `tests/it/main.rs`.
 - If a production caller uses the short form, rename nothing: delete the long form's duplicate path instead so one function remains.
-- For each test-only pub item, choose: `pub(crate)` with an in-file test, or delete it with the test when the test only exercises the method itself.
+- **Keep `SseEvent::with_retry_ms` and `SseEvent::with_comment`** (`vertebra-http/src/sse.rs:66,72`) narrowed to `pub(crate)`; do NOT delete them or their tests, which cover live `encode_into` branches.
+- For each other test-only pub item, choose `pub(crate)` with an in-file test, or delete it with the test when the test only exercises the method itself.
 - Keep `backpressure.rs` methods that a production path calls through a trait or closure; confirm with `git grep -n -w`.
 - No change to request handling order, status codes, or headers.
 
@@ -96,6 +97,6 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --q
 ## Acceptance Criteria
 
 - One handler entry point exists per request kind (incoming, buffered).
-- Each listed test-only item is private or deleted with its test.
+- `SseEvent::with_retry_ms` and `SseEvent::with_comment` stay intact as `pub(crate)` with their tests covering `encode_into`; each remaining test-only item is private or deleted with its test.
 
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates (findings 3, 4).

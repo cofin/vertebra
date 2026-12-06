@@ -23,15 +23,15 @@ files:
 tests:
   - src/rs/vertebra-mongodb/src/lib.rs
 estimated_loc: 80
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: cargo-workspace
     resource: src/rs/Cargo.toml
@@ -71,6 +71,7 @@ Add `vertebra-mongodb` to `src/rs/Cargo.toml` so workspace inheritance works for
 ## Contracts & Edge Cases
 
 - Add `"vertebra-mongodb"` to `[workspace].members`, keeping `"vertebra-databricks"` from `ch01-databricks`. Refresh `src/rs/Cargo.lock` with `cargo update --manifest-path src/rs/Cargo.toml -p vertebra-mongodb`.
+- Inherit workspace lints in `src/rs/vertebra-mongodb/Cargo.toml` with `[lints]` and `workspace = true` (matching `release-debt-cleanup` R8 workspace lints: `unsafe_op_in_unsafe_fn = "deny"`, `too_many_arguments = "allow"`, `allow_attributes_without_reason = "warn"`, `redundant_clone = "warn"`, `dbg_macro = "warn"`, `todo = "warn"`). Never add bare `#[allow(clippy::too_many_arguments)]` or reasonless `#[allow(...)]` attributes.
 - `[lib]`: `name = "_mongodb"`, `crate-type = ["cdylib", "rlib"]` [^redis-crate].
 - `[features]`: `default = []`, `extension-module = ["pyo3/extension-module"]`, `aws-auth = ["mongodb/aws-auth"]`.
 - Pin `mongodb = { version = "=3.10.2", default-features = false, features = ["rustls-tls-aws-lc", "dns-resolver", "compat-3-3-0", "bson-3"] }`.
@@ -102,7 +103,7 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --features aws
 ## Acceptance Criteria
 
 - [ ] `src/rs/Cargo.toml` lists `"vertebra-mongodb"`.
-- [ ] The crate manifest pins `mongodb = "=3.10.2"` and `bson = "=3.1.0"` with `serde` and `serde_json-1`, and keeps `aws-auth` optional.
+- [ ] `src/rs/vertebra-mongodb/Cargo.toml` sets `[lints] workspace = true`, pins `mongodb = "=3.10.2"` and `bson = "=3.1.0"` with `serde` and `serde_json-1`, and keeps `aws-auth` optional.
 - [ ] `cargo tree -e normal -i ring` prints no `ring v` line.
 - [ ] `src/lib.rs` declares `#[pymodule(gil_used = false)] fn _mongodb` and `cargo test` passes.
 

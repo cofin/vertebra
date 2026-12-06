@@ -12,9 +12,9 @@
 - `t03` — Delete 13 scan-confirmed dead `pub` items in mysql, mssql, oracle, spanner, and db; keep `CAP_*` and the `OracleOutBindVar` setters.
 - `t04` — Add `PostgresConnection::close_on_err` and replace the mark-then-return blocks in `session.rs`.
 - `t05` — Apply `close_on_err` in `portal.rs`, `copy.rs`, and `pipeline.rs`.
-- `t06` — Collapse the four Postgres response loops into one generic method.
-- `t07` — Route `session.rs` and `pool.rs` lock calls through one helper per type; the panic stays.
-- `t08` — Map Python attribute read failures in `extract_pg_value` to `PostgresError::Data`.
+- `t06` — Collapse the four Postgres response loops into one generic method and cache `codec_ctx: Arc<CodecContext>` on `PostgresConnection`, gated with real `cargo bench -p vertebra-postgres --bench postgres_native`.
+- `t07` — Route `session.rs` and `pool.rs` lock calls through one helper per type; the panic stays until `t30`.
+- `t08` — Map Python attribute read failures in `extract_pg_value` to `PostgresError::Data`, fast-path exact `PyDate`/`PyTime`/`PyDateTime` via `PyDateAccess`/`PyTimeAccess`, and intern subclass attribute names.
 - `t09` — Hoist Arrow IPC and `VTBARROW` decode into `vertebra-db` under `arrow-ffi`; `arrow-ipc` becomes an optional dependency.
 - `t10` — Add `vertebra_db::py_bytes` (`copy_bytes_like`, `copy_contiguous_buffer`) and use it in six extractors.
 - `t11` — Dedupe `civil_from_days`, the shm-name wrappers, and byte-identical `strip_leading_sql_comments` bodies.
@@ -25,9 +25,9 @@
 - `t16` — Add `SqliteClientError::data` constructors.
 - `t17` — Drop the `Py` struct prefix in spanner, mssql, and bigquery.
 - `t18` — Drop the `Py` struct prefix in postgres.
-- `t19` — Audit Postgres `sync_client.rs` against `async_client.rs` (not audited by the scout).
-- `t20` — Audit `vertebra-db` `connection.rs`, `dialer.rs`, and `broker_capsule.rs` (not audited by the scout).
-- `t21` — Audit clones, `too_many_arguments` allows, and history wording (not audited by the scout).
+- `t19` — Extract 7 measured non-I/O duplicated blocks (~170 LOC) shared by Postgres `sync_client.rs` and `async_client.rs`.
+- `t20` — Cut concrete debt in `vertebra-db` `connection.rs`, `dialer.rs`, `broker_capsule.rs`, and `py_cursor.rs` (ordered after `t13`).
+- `t21` — Cut concrete `too_many_arguments`, clone, and twin-wrapper debt in `oracle/pool.rs`, `spanner/lib.rs`, `bigquery/lib.rs`, `sqlite/value.rs`, and `duckdb/lib.rs` (history-words sweep confirmed 0 dead shims).
 - `t22` — Split Postgres `session.rs` into `session/`.
 - `t23` — Split Postgres `arrow.rs` into `arrow/`.
 - `t24` — Split Postgres `portal.rs` and `copy.rs`.
@@ -36,10 +36,10 @@
 - `t27` — Split DuckDB `lib.rs` into modules.
 - `t28` — Split SQLite `py_client.rs` into modules.
 - `t29` — Move Spanner and MSSQL pyclasses out of `lib.rs` into `py_client.rs`.
-- `t30` — Blocked on PA-22: Postgres poison recovery everywhere, including replication `.lock().unwrap()`.
-- `t31` — Blocked on PA-24: shared RESP command bodies in `vertebra-resp/src/py_commands.rs`; Redis moves onto them.
-- `t32` — Blocked on PA-24: Valkey moves onto the shared bodies.
-- `t33` — Blocked on PA-25: `test-server` Cargo feature gates `MySQLWireTestServer`; every develop and CI dev-profile build enables it, release wheels omit it, and `_mysql.pyi` stays unchanged.
+- `t30` — Approved (PA-22): Postgres poison recovery everywhere, including replication `.lock().unwrap()`.
+- `t31` — Approved (PA-24): shared RESP command bodies in `vertebra-resp/src/py_commands.rs`; Redis moves onto them.
+- `t32` — Approved (PA-24): Valkey moves onto the shared bodies.
+- `t33` — Approved (PA-25): `test-server` Cargo feature gates `MySQLWireTestServer`; every develop and CI dev-profile build enables it, release wheels omit it, and `_mysql.pyi` stays unchanged.
 - `t34` — Sync six knowledge chapters and add the internal `CHANGELOG.md` entry.
 
 ## Root Spec Issues

@@ -35,8 +35,8 @@ tests:
   - "src/rs/vertebra-postgres/tests/physical_pool.rs"
   - "src/rs/vertebra-postgres/tests/postgres_replication_wire_tests.rs"
 estimated_loc: 200
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -66,7 +66,7 @@ tags:
 
 PA-22 sets one poison policy: recover everywhere [^root-spec]. Postgres panics on poison in 73 places and calls bare `.lock().unwrap()` 45 times in replication (findings 3 and 4) [^scout]. Class `behavior_change`, public.
 
-Stay inside the `files:` list and the chapter keep list [^chapter-spec]. Do not start until the root Owner Approval Register marks PA-22 approved.
+Stay inside the `files:` list and the chapter keep list [^chapter-spec].
 
 ## Bounded Read Manifest
 

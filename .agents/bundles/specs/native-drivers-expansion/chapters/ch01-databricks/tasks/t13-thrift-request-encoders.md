@@ -20,8 +20,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/thrift_types.rs
 estimated_loc: 290
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -45,11 +45,11 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/thrift_types.rs` with `TCLIService` handle and status types and every request encoder the client sends (`REQ-12`).
+Add `src/thrift_types.rs` with `TCLIService` handle and status types and every request encoder the client sends (`REQ-12`) [^tcliservice-idl] [^chapter-spec].
 
 Add `pub mod thrift_types;` to `src/lib.rs`. Response decoders belong to `t14`.
 
-Field ids come from `TCLIService.thrift` as shipped in `databricks-sql-python`. Loopback tests in `t14`..`t16` check encoder and decoder symmetry; the opt-in live cluster test in `t34` checks them against a server.
+Field ids come from `TCLIService.thrift` as shipped in `databricks-sql-python` [^tcliservice-idl]. Loopback tests in `t14`..`t16` check encoder and decoder symmetry; the opt-in live cluster test in `t34` checks them against a server.
 
 ## Bounded Read Manifest
 
@@ -58,7 +58,7 @@ Field ids come from `TCLIService.thrift` as shipped in `databricks-sql-python`. 
 
 ## Symbol & Signature Contracts
 
-- `pub const SPARK_CLI_SERVICE_PROTOCOL_V7: i64 = 42_247;` (`0xA507`).
+- `pub const SPARK_CLI_SERVICE_PROTOCOL_V7: i64 = 42_247;` (`0xA507`) [^chapter-spec].
 - `THandleIdentifier { guid: Vec<u8> /* 1 */, secret: Vec<u8> /* 2 */ }`; `TSessionHandle { session_id /* 1 */ }`; `TOperationHandle { operation_id /* 1 */, operation_type: i32 /* 2 */, has_result_set: bool /* 3 */, modified_row_count: Option<f64> /* 4 */ }`. Each has `write` and `read`.
 - `TStatus { status_code: i32 /* 1 */, info_messages /* 2 */, sql_state /* 3 */, error_code: Option<i32> /* 4 */, error_message /* 5 */ }` with `read` and `check()`.
 - `TSparkGetDirectResults { max_rows: i64 /* 1 */, max_bytes: Option<i64> /* 2 */ }`.

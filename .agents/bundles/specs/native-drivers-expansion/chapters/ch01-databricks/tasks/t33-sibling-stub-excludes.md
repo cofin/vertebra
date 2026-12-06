@@ -3,7 +3,7 @@ type: Task
 id: "ch01-databricks:t33"
 chapter_id: ch01-databricks
 title: "Exclude _databricks.pyi from sibling wheels"
-description: "Add **/py/vertebra/_databricks.pyi to all 12 sibling companion manifests and update both packaging tests (exact-equality excludes and sibling-manifest isolation) in the same task."
+description: "Add **/py/vertebra/_databricks.pyi to all 12 sibling companion manifests and update both post-cleanup packaging tests in the same task."
 worksheet_format: compact
 status: stable
 state: pending
@@ -13,7 +13,7 @@ depends_on:
   - "ch01-databricks:t21"
 read_set:
   - "src/rs/vertebra-bigquery/pyproject.toml:44-60"
-  - "src/py/tests/unit/build/test_packaging_and_pgo.py:655-712"
+  - "src/py/tests/unit/build/packaging/test_extension_wheels.py"
   - "src/py/tests/unit/db/test_optional_driver_wheels.py::SIBLING_WHEEL_MANIFESTS"
   - "src/py/tests/unit/db/test_optional_driver_wheels.py::test_optional_wheel_pyproject_isolation_and_exclusions"
 files:
@@ -30,11 +30,11 @@ files:
   - src/rs/vertebra-storage/pyproject.toml
   - src/rs/vertebra-valkey/pyproject.toml
 tests:
-  - src/py/tests/unit/build/test_packaging_and_pgo.py
+  - src/py/tests/unit/build/packaging/test_extension_wheels.py
   - src/py/tests/unit/db/test_optional_driver_wheels.py
 estimated_loc: 30
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -44,9 +44,9 @@ sources:
   - id: bigquery-pyproject
     resource: src/rs/vertebra-bigquery/pyproject.toml
     title: "Sibling wheel manifest exclude list"
-  - id: packaging-test
-    resource: src/py/tests/unit/build/test_packaging_and_pgo.py::test_optional_extension_pyproject_isolation_and_bundler_extra
-    title: "Exact-equality other_stubs assertion"
+  - id: cleanup-packaging
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    title: "Post-cleanup packaging test location unit/build/packaging/test_extension_wheels.py"
   - id: wheel-tests
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py::test_optional_wheel_pyproject_isolation_and_exclusions
     title: "Sibling manifest list and sibling_stubs exclusion check"
@@ -59,22 +59,21 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `"**/py/vertebra/_databricks.pyi"` to `[tool.maturin].exclude` in all 12 sibling manifests, and update `test_optional_extension_pyproject_isolation_and_bundler_extra` [^packaging-test] and `test_optional_wheel_pyproject_isolation_and_exclusions` [^wheel-tests] in the same task (`REQ-01`).
+Add `"**/py/vertebra/_databricks.pyi"` to `[tool.maturin].exclude` in all 12 sibling manifests [^bigquery-pyproject], and update `test_optional_extension_pyproject_isolation_and_bundler_extra` in `src/py/tests/unit/build/packaging/test_extension_wheels.py` [^cleanup-packaging] and `test_optional_wheel_pyproject_isolation_and_exclusions` in `src/py/tests/unit/db/test_optional_driver_wheels.py` [^wheel-tests] in the same task (`REQ-01`).
 
-The test asserts `maturin_cfg["exclude"] == [*expected_prefix, *other_stubs]` exactly, and the isolation test requires every `sibling_stubs` entry in every listed manifest, so the manifests and both tests change together to keep the tree green. Each manifest gets a one-line edit.
+`test_extension_wheels.py` asserts `maturin_cfg["exclude"] == [*expected_prefix, *other_stubs]` exactly, and the isolation test requires every `sibling_stubs` entry in every listed manifest, so the manifests and both tests change together to keep the tree green. Each manifest gets a one-line edit.
 
 ## Bounded Read Manifest
 
-- `src/rs/vertebra-bigquery/pyproject.toml:44-60` — Alphabetical exclude list (same layout in every sibling).
-- `src/py/tests/unit/build/test_packaging_and_pgo.py:655-712` — Parametrize list (`655-670`) and `other_stubs` (`688-702`).
-- `src/py/tests/unit/db/test_optional_driver_wheels.py::SIBLING_WHEEL_MANIFESTS` and `::test_optional_wheel_pyproject_isolation_and_exclusions` — Manifest tuple list and the `sibling_stubs` set.
+- `src/rs/vertebra-bigquery/pyproject.toml:44-60` — Alphabetical exclude list (same layout in every sibling) [^bigquery-pyproject].
+- `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Parametrize list and `other_stubs` inside `test_optional_extension_pyproject_isolation_and_bundler_extra` [^cleanup-packaging].
+- `src/py/tests/unit/db/test_optional_driver_wheels.py::SIBLING_WHEEL_MANIFESTS` and `::test_optional_wheel_pyproject_isolation_and_exclusions` — Manifest tuple list and the `sibling_stubs` set [^wheel-tests].
 
 ## Contracts & Edge Cases
 
 - In each sibling manifest, insert `"**/py/vertebra/_databricks.pyi",` after `_bundler.pyi`, or after `_bigquery.pyi` in `vertebra-bundler`. Keep trailing commas.
-- In the test, add `"databricks"` to `other_stubs` between `"bundler"` and `"duckdb"`.
-- In the test, add `("databricks", "vertebra._databricks")` to the parametrize list between `bundler` and `duckdb`. The `t02` manifest already lists its 13 sibling stubs in this order.
-- In `test_optional_driver_wheels.py`, add `("vertebra-databricks", "src/rs/vertebra-databricks/pyproject.toml", "_databricks.pyi")` to `SIBLING_WHEEL_MANIFESTS` and `"_databricks.pyi"` to `sibling_stubs`.
+- In `src/py/tests/unit/build/packaging/test_extension_wheels.py`, add `"databricks"` to `other_stubs` between `"bundler"` and `"duckdb"`, and add `("databricks", "vertebra._databricks")` to the parametrize list between `bundler` and `duckdb`. The `t02` manifest already lists its 13 sibling stubs in this order.
+- In `src/py/tests/unit/db/test_optional_driver_wheels.py`, add `("vertebra-databricks", "src/rs/vertebra-databricks/pyproject.toml", "_databricks.pyi")` to `SIBLING_WHEEL_MANIFESTS` and `"_databricks.pyi"` to `sibling_stubs`.
 
 ## Test Matrix
 
@@ -88,7 +87,7 @@ The test asserts `maturin_cfg["exclude"] == [*expected_prefix, *other_stubs]` ex
 
 ```bash
 uv run --no-sync python -c "import tomllib, pathlib; bad = [p for p in sorted(pathlib.Path('src/rs').glob('vertebra-*/pyproject.toml')) if p.parent.name != 'vertebra-databricks' and '**/py/vertebra/_databricks.pyi' not in tomllib.loads(p.read_text())['tool']['maturin']['exclude']]; assert not bad, bad"
-uv run --no-sync pytest src/py/tests/unit/build/test_packaging_and_pgo.py -k optional_extension_pyproject_isolation -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/build/packaging/test_extension_wheels.py -k optional_extension_pyproject_isolation -q --tb=short
 uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -k optional_wheel_pyproject_isolation -q --tb=short
 ```
 
@@ -98,5 +97,5 @@ uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -k o
 - Both packaging tests pass for all 13 companions.
 
 [^bigquery-pyproject]: `src/rs/vertebra-bigquery/pyproject.toml` — Sibling manifest exclusion list.
-[^packaging-test]: `src/py/tests/unit/build/test_packaging_and_pgo.py` — Exact `other_stubs` assertion.
-[^wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Sibling manifest list and `sibling_stubs` exclusion check.
+[^cleanup-packaging]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` packaging test location.
+[^wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py::test_optional_wheel_pyproject_isolation_and_exclusions` — Sibling manifest list and `sibling_stubs` exclusion check.

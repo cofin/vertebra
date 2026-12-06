@@ -20,8 +20,8 @@ files:
 tests:
   - src/rs/vertebra-databricks/src/rest_models.rs
 estimated_loc: 270
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
@@ -45,7 +45,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add `src/rest_models.rs` with Statement Execution REST v2.0 serde structs, `wait_timeout` validation, and inline `JSON_ARRAY` decoding (`REQ-10`, `REQ-11`).
+Add `src/rest_models.rs` with Statement Execution REST v2.0 serde structs, `wait_timeout` validation, and inline `JSON_ARRAY` decoding (`REQ-10`, `REQ-11`) [^statement-api] [^chapter-spec].
 
 Add `pub mod rest_models;` to `src/lib.rs`. No network I/O.
 
@@ -57,7 +57,7 @@ Add `pub mod rest_models;` to `src/lib.rs`. No network I/O.
 ## Symbol & Signature Contracts
 
 - Constants: `MAX_INLINE_BYTES: u64 = 26_214_400` (`25 MiB`), `DEFAULT_WAIT_TIMEOUT_SECS: u64 = 30`, `MIN_NONZERO_WAIT_TIMEOUT_SECS: u64 = 5`, `MAX_WAIT_TIMEOUT_SECS: u64 = 50`.
-- The API default `wait_timeout` is `10s`; `DEFAULT_WAIT_TIMEOUT_SECS = 30` is a client choice.
+- The API default `wait_timeout` is `10s` [^statement-api]; `DEFAULT_WAIT_TIMEOUT_SECS = 30` is a client choice [^chapter-spec].
 - `StatementRequest { statement, warehouse_id, catalog, schema, parameters, disposition, format, wait_timeout, on_wait_timeout, byte_limit, row_limit, result_compression: Option<String> }`; `None` fields are skipped.
 - `result_compression` is undocumented in the public API reference and comes from the `databricks-sql-python` SEA backend.
 - `StatementResponse { statement_id, status, manifest: Option<StatementManifest>, result: Option<StatementResultData> }`.

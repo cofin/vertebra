@@ -3,7 +3,7 @@ type: Task
 id: "ch03-data-plane:t27"
 chapter_id: ch03-data-plane
 title: "Require vertebra._vertebra in db and dialers"
-description: "Import vertebra._vertebra directly in db/arrow.py, db/dialer/_base.py, and alloydb.py, call RESP companion natives without Python CRC16 or redirect fallbacks, and delete the RSA and protobuf fallbacks."
+description: "Import vertebra._vertebra directly in db/arrow.py, db/dialer/_base.py, and alloydb.py, call RESP companion natives without Python CRC16 or redirect fallbacks while preserving optional native_module, and delete the ECDSA/cryptography and protobuf fallbacks."
 worksheet_format: compact
 status: stable
 state: pending
@@ -11,6 +11,7 @@ priority: P1
 verification_strategy: regression_tdd
 depends_on:
   - "ch03-data-plane:t24"
+  - "ch03-data-plane:t26"
 read_set:
   - "src/py/vertebra/db/arrow.py::_new_native_ipc_cursor"
   - "src/py/vertebra/db/arrow.py::ArrowCursor"
@@ -29,14 +30,15 @@ files:
   - src/py/vertebra/db/driver/_resp.py
   - src/py/vertebra/db/dialer/_base.py
   - src/py/vertebra/db/dialer/alloydb.py
+  - CHANGELOG.md
 tests:
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
   - src/py/tests/unit/db/test_cloud_dialers.py
   - src/py/tests/unit/db/test_enterprise_olap_drivers.py
   - src/py/tests/unit/db/test_postgres_native_arrow_streams.py
 estimated_loc: 260
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -48,7 +50,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: scout
@@ -77,7 +79,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implements PA-10 for chapter 3[^root-spec]. `vertebra._vertebra` becomes mandatory for `vertebra.db`, and the pure-Python CRC16, redirect parser, RSA, and protobuf fallbacks go (scout finding 3)[^scout]. Class: `behavior_change`, public. This task stays `blocked` until the register row reads `approved`. Adapter-side codec fallbacks belong to chapter 4.
+Implements PA-10 for chapter 3 (approved in the root register)[^root-spec]. `vertebra._vertebra` becomes mandatory for `vertebra.db`, and the pure-Python CRC16, redirect parser, `cryptography` keypair, and protobuf fallbacks go (scout finding 3)[^scout]. Class: `behavior_change`, public. Adapter-side codec fallbacks belong to chapter 4.
 
 ## Bounded Read Manifest
 
@@ -90,8 +92,8 @@ Implements PA-10 for chapter 3[^root-spec]. `vertebra._vertebra` becomes mandato
 ## Contracts & Edge Cases
 
 - `db/arrow.py`: `from vertebra._vertebra import ArrowCursor as NativeArrowCursor, write_arrow_shm as _native_write_arrow_shm` at module top. Delete the `MissingDependencyError` branches for `vertebra._vertebra`. Keep `pyarrow` optional handling.
-- `db/driver/_resp.py`: make `native_module` a required keyword typed `Literal["vertebra._redis", "vertebra._valkey"]`. Resolve the hash function by module (`hash_slot` for Redis, `valkey_hash_slot` for Valkey). Delete the Python CRC16 loop, the Python redirect parser, and the `suppress(TypeError)` wrappers.
-- `generate_ephemeral_keypair`: call `CloudSQLDialer("p:r:i").generate_ephemeral_keypair()` directly. Delete the `cryptography` fallback. The native call only makes 2048-bit keys and no caller passes `bits`, so remove the `bits` parameter from both the function and the static method.
+- `db/driver/_resp.py`: preserve the public `vertebra.db.driver::{crc16_xmodem, hash_slot, parse_cluster_redirect}` signatures by keeping `native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None` optional. When `native_module is None`, resolve whichever of `vertebra._valkey` or `vertebra._redis` is installed and raise `MissingDependencyError` if neither companion module is installed. Resolve the hash function by module (`hash_slot` for Redis, `valkey_hash_slot` for Valkey). Delete the Python CRC16 loop, the Python redirect parser, and the `suppress(TypeError)` wrappers so zero Python fallback remains and callers like `hash_slot("k")` keep working.
+- `generate_ephemeral_keypair`: call native `generate_ephemeral_keypair_pem()` (which generates ECDSA P-384 keys since #224) via `CloudSQLDialer("p:r:i").generate_ephemeral_keypair()` directly. Delete the `cryptography` fallback. No caller passes `bits`, so remove the unused `bits` parameter from both the function and the static method.
 - `_BaseGCPDialer.__init__`: read the default cache class from `vertebra._vertebra` directly.
 - Transient-error classifier: import the native error classes directly instead of reading `sys.modules`.
 - `encode_metadata_exchange`: `AlloyDBAuthType` has only `BUILT_IN` and `IAM`, both handled natively. Call `encode_alloydb_metadata_exchange` directly and delete the Python protobuf encoder and `_encode_varint` if nothing else calls it.
@@ -103,9 +105,9 @@ Implements PA-10 for chapter 3[^root-spec]. `vertebra._vertebra` becomes mandato
 | Case | Input | Expected outcome |
 | --- | --- | --- |
 | Redis hash slot | `hash_slot("{user}1", native_module="vertebra._redis")` | Same slot as before. |
+| Default hash slot | `hash_slot("{user}1")` with `native_module=None` | Auto-resolves `vertebra._valkey` or `vertebra._redis`; raises `MissingDependencyError` if neither is installed. |
 | Valkey redirect | `MOVED 3999 127.0.0.1:6381` | Same `ClusterRedirect`. |
-| Missing `native_module` | Call without it | `TypeError` at call time. |
-| Ephemeral keypair | `generate_ephemeral_keypair()` | PEM pair from native code. |
+| Ephemeral keypair | `generate_ephemeral_keypair()` | ECDSA P-384 PEM pair from native code. |
 | AlloyDB IAM frame | `encode_metadata_exchange(ua, IAM, token)` | Bytes equal to the previous output. |
 
 ## Verification
@@ -118,7 +120,7 @@ make lint-py
 ## Acceptance Criteria
 
 - `git grep -n 'import_optional("vertebra._vertebra")' -- src/py/vertebra/db` returns nothing.
-- `db/driver/_resp.py` contains no `0x1021` polynomial loop.
+- `db/driver/_resp.py` contains no `0x1021` polynomial loop and keeps `native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None` optional.
 - `CHANGELOG.md` records PA-10 for chapter 3.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md` — Scout audit: Broker, Drivers, Dialers, Cache, and Storage.

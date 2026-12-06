@@ -2,8 +2,8 @@
 type: Task
 id: "ch02-mongodb:t31"
 chapter_id: ch02-mongodb
-title: "Wire vertebra-mongodb into build_ci_wheels.py and Makefile targets"
-description: "Add mongodb to COMPANION_PACKAGES and STANDALONE_CHECKS, add Makefile dev, build, stubtest, lint, mongodb-test, and mongodb-wheel-check wiring, and extend the Makefile lint test."
+title: "Wire vertebra-mongodb into verify_wheels.py, build_ci_wheels.py, and Makefile targets"
+description: "Register mongodb in verify_wheels.py and build_ci_wheels.py, update variable-driven Makefile EXTENSIONS, WHEEL_PACKAGES, db-conformance, and mongodb-test, and extend test_optional_driver_wheels.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -13,92 +13,101 @@ depends_on:
   - "ch02-mongodb:t29"
   - "ch02-mongodb:t30"
 read_set:
+  - "tools/scripts/verify_wheels.py::STANDALONE_SPECS"
   - "tools/scripts/build_ci_wheels.py:50-82"
-  - "Makefile:163-205"
-  - "Makefile:244-277"
-  - "Makefile:383-398"
-  - "Makefile:449-530"
-  - "src/py/tests/unit/test_bench_infrastructure.py:325-353"
+  - "Makefile"
+  - "src/py/tests/unit/db/test_optional_driver_wheels.py"
+  - "src/py/tests/unit/tools/test_bench_infrastructure.py::test_db_conformance_missing_engine_exits_two"
 files:
+  - tools/scripts/verify_wheels.py
   - tools/scripts/build_ci_wheels.py
   - Makefile
 tests:
-  - src/py/tests/unit/test_bench_infrastructure.py
-estimated_loc: 90
-plan_revision: 3
-plan_commit: ca4b96e4
+  - src/py/tests/unit/db/test_optional_driver_wheels.py
+  - src/py/tests/unit/tools/test_bench_infrastructure.py
+estimated_loc: 75
+plan_revision: 4
+plan_commit: a75234db
 last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T22:00:00Z"
+updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: wheel-builder
     resource: tools/scripts/build_ci_wheels.py
-    title: "COMPANION_PACKAGES and STANDALONE_CHECKS tuples"
+    title: "COMPANION_PACKAGES and verify_prebuilt_wheels dispatch"
+  - id: wheel-verifier-plan
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    title: "Consolidated verify_wheels.py tables and Makefile %-wheel-check pattern"
+  - id: makefile-plan
+    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    title: "Variable-driven Makefile EXTENSIONS and STUBTEST_MODULES"
   - id: makefile
     resource: Makefile
-    title: "Build, stubtest, engine test, and wheel verification targets"
-  - id: bench-infra-tests
-    resource: src/py/tests/unit/test_bench_infrastructure.py
-    title: "Makefile lint target extension list assertion"
+    title: "Developer build, stubtest, engine test, and wheel verification targets"
+  - id: optional-wheel-tests
+    resource: src/py/tests/unit/db/test_optional_driver_wheels.py
+    title: "Wheel verifier unit tests"
 tags:
   - packaging
   - makefile
   - mongodb
 ---
 
-# t31 — Wire `vertebra-mongodb` into `build_ci_wheels.py` and `Makefile` targets
+# t31 — Wire `vertebra-mongodb` into `verify_wheels.py`, `build_ci_wheels.py`, and `Makefile` targets
 
 ## Objective & Scope Boundary
 
-Wire `vertebra-mongodb` into `tools/scripts/build_ci_wheels.py` and `Makefile` so developers run `make dev-ext EXT=mongodb`, `make mongodb-test`, and `make mongodb-wheel-check` [^wheel-builder] [^makefile]. Root `pyproject.toml` already carries the extra from `t24`. GitHub workflows live in `t32`.
+Register `mongodb` in `tools/scripts/verify_wheels.py` and `tools/scripts/build_ci_wheels.py`, extend the unit tests in `src/py/tests/unit/db/test_optional_driver_wheels.py`, and wire `mongodb` into the variable-driven `Makefile` so developers run `make dev-ext EXT=mongodb`, `make mongodb-test`, and `make mongodb-wheel-check` [^wheel-builder] [^wheel-verifier-plan] [^makefile-plan] [^makefile] [^optional-wheel-tests]. Root `pyproject.toml` already carries the extra from `t24`. GitHub workflows live in `t32`.
 
 ## Bounded Read Manifest
 
-- `tools/scripts/build_ci_wheels.py:50-82` — `COMPANION_PACKAGES` and `STANDALONE_CHECKS`.
-- `Makefile:163-205` — `dev` and `build` cargo excludes and `maturin develop` lines.
-- `Makefile:244-277` — `py-test`, `stubtest`, `dev-ext`, `db-conformance`.
-- `Makefile:383-398` — `valkey-test` and `valkey-wheel-check` templates.
-- `Makefile:449-530` — `lint` and `lint-all` extension checks and `mypy.stubtest`.
-- `src/py/tests/unit/test_bench_infrastructure.py:325-353` — `expected_exts` for lint targets [^bench-infra-tests].
+- `tools/scripts/verify_wheels.py::STANDALONE_SPECS` — Table-driven `COMPANION_SPECS` / `STANDALONE_SPECS` wheel verifier.
+- `tools/scripts/build_ci_wheels.py:50-82` — `COMPANION_PACKAGES` and `verify_prebuilt_wheels`.
+- `Makefile` — Variable-driven `EXTENSIONS`, `WHEEL_PACKAGES`, `STUBTEST_MODULES`, `dev-ext`, `db-conformance`, and engine `*-test` targets.
+- `src/py/tests/unit/db/test_optional_driver_wheels.py` — Wheel verifier table and archive isolation tests.
+- `src/py/tests/unit/tools/test_bench_infrastructure.py::test_db_conformance_missing_engine_exits_two` — Asserts the `db-conformance` missing-engine usage prefix.
 
 ## Contracts & Edge Cases
 
-- `build_ci_wheels.py`: add `"mongodb"` to `COMPANION_PACKAGES` and `StandaloneWheelCheck(package="mongodb", forbid_python_files=True)` to `STANDALONE_CHECKS`.
-- `Makefile`:
-  - Add `--exclude vertebra-mongodb` to the non-extension `cargo build` lines in `dev` and `build`, plus `maturin develop` lines for `src/rs/vertebra-mongodb/Cargo.toml`.
-  - Append `vertebra._mongodb` to every `mypy.stubtest` and `find_spec` list (`py-test`, `stubtest`, `lint`, `lint-all`).
-  - Add `mongodb` to the `dev-ext` usage line and to the `db-conformance` `ENGINE is required:` usage list; append it at the end of the list, because `test_db_conformance_missing_engine_exits_two` asserts the literal prefix `duckdb, mysql, mariadb, mssql, oracle`.
-  - Add `mongodb-test`: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --locked`, `mypy.stubtest vertebra._mongodb`, and pytest over `test_mongodb_*.py`, `test_optional_driver_wheels.py`, and `test_driver_conformance.py -k document` (live tests skip without a DSN or Docker).
-  - Add `mongodb-wheel-check`: build into `/tmp/vtb-wheels-mongodb` and run `tools/scripts/_wheel_verify.py --wheel-glob "vertebra_mongodb-*.whl" --extension-prefix "vertebra/_mongodb" --forbid-python-files`.
-- `test_bench_infrastructure.py`: add `"vertebra._mongodb"` to `expected_exts`.
+- `tools/scripts/verify_wheels.py`: register `"mongodb"` in `STANDALONE_SPECS` (or `COMPANION_SPECS`, matching sibling pure-Rust extensions like `redis` and `valkey`) with `wheel_glob="vertebra_mongodb-*.whl"`, `extension_prefix="vertebra/_mongodb"`, and `forbid_python_files=True`, and add corresponding unit coverage in `src/py/tests/unit/db/test_optional_driver_wheels.py` [^wheel-verifier-plan].
+- `tools/scripts/build_ci_wheels.py`: add `"mongodb"` to `COMPANION_PACKAGES` so `build_ci_wheels.py build` and `verify` include `vertebra-mongodb` [^wheel-builder].
+- `Makefile` (post-`ch12:t16` variable-driven composition [^makefile-plan]):
+  - Add `mongodb` to `EXTENSIONS` (automatically covers `dev`, `build`, cargo `--exclude`, and `STUBTEST_MODULES`).
+  - Add `mongodb` to `WHEEL_PACKAGES` (automatically provides `mongodb-wheel-check` via the `%-wheel-check:` pattern recipe calling `verify_wheels.py --package mongodb`).
+  - Add `mongodb` to the `dev-ext` usage line and append `mongodb` at the end of the `db-conformance` `ENGINE is required:` usage list so `test_db_conformance_missing_engine_exits_two` keeps its asserted literal prefix `duckdb, mysql, mariadb, mssql, oracle`.
+  - Add `mongodb-test` target running `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --locked`, `uv run --no-sync python -m mypy.stubtest vertebra._mongodb`, and `uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k "not integration or document" -q --tb=short` (or the directory-scoped MongoDB unit + document conformance command matching sibling engine `*-test` targets; live tests skip without a DSN or Docker).
+- Do NOT touch deleted Makefile config-pin tests (removed by `release-debt-cleanup` PA-26); only run `test_db_conformance_missing_engine_exits_two` in `src/py/tests/unit/tools/test_bench_infrastructure.py` to confirm exit code and usage prefix.
 
 ## Test Matrix
 
 | Case | Input / Setup | Expected Outcome |
 | --- | --- | --- |
-| Makefile lint lists | `test_makefile_lint_targets_enforce_no_sync_type_gates_and_fail_loud_stubtest` | Passes with `vertebra._mongodb` |
-| Target resolution | `make -n mongodb-test mongodb-wheel-check` | Exit `0` |
-| Wheel builder | `ruff check` and `mypy` on `build_ci_wheels.py` | Exit `0` |
+| Wheel verifier spec | `test_optional_driver_wheels.py` | Verifies `mongodb` entry in `verify_wheels.py` |
+| `db-conformance` usage | `test_bench_infrastructure.py -k db_conformance_missing_engine` | Passes with exit code `2` and expected prefix |
+| Target resolution | `make -n mongodb-test mongodb-wheel-check dev-ext EXT=mongodb stubtest` | Exit `0`; `vertebra._mongodb` included in `stubtest` |
+| Tooling lint | `ruff check` and `mypy` on `verify_wheels.py` and `build_ci_wheels.py` | Exit `0` |
 
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/test_bench_infrastructure.py -k "makefile or db_conformance_missing_engine" -q --tb=short
-make -n mongodb-test mongodb-wheel-check dev-ext EXT=mongodb
-uv run --no-sync ruff check tools/scripts/build_ci_wheels.py src/py/tests/unit/test_bench_infrastructure.py
-uv run --no-sync mypy tools/scripts/build_ci_wheels.py
+uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/tools/test_bench_infrastructure.py -k "optional_driver or db_conformance_missing_engine" -q --tb=short
+make -n mongodb-test mongodb-wheel-check dev-ext EXT=mongodb stubtest >/dev/null
+uv run --no-sync ruff check tools/scripts/verify_wheels.py tools/scripts/build_ci_wheels.py src/py/tests/unit/db/test_optional_driver_wheels.py
+uv run --no-sync mypy tools/scripts/verify_wheels.py tools/scripts/build_ci_wheels.py
 ```
 
 ## Acceptance Criteria
 
-- [ ] `COMPANION_PACKAGES` and `STANDALONE_CHECKS` include `mongodb`.
-- [ ] `Makefile` has `mongodb-test`, `mongodb-wheel-check`, and `vertebra._mongodb` in every stubtest and lint list.
-- [ ] The Makefile lint test passes with the new module.
+- [ ] `verify_wheels.py` and `build_ci_wheels.py` include `mongodb` and pass `test_optional_driver_wheels.py`.
+- [ ] `Makefile` includes `mongodb` in `EXTENSIONS`, `WHEEL_PACKAGES`, `dev-ext`, `db-conformance`, and defines `mongodb-test` targeting `src/py/tests/unit/db/adapters/mongodb/`.
+- [ ] `make -n` dry-runs and `test_db_conformance_missing_engine_exits_two` pass.
 
-[^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and verification matrix.
+[^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and verification CLI.
+[^wheel-verifier-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` tables and `%-wheel-check` pattern.
+[^makefile-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES`.
 [^makefile]: `Makefile` — Developer build and check targets.
-[^bench-infra-tests]: `src/py/tests/unit/test_bench_infrastructure.py` — Makefile lint target assertions.
+[^optional-wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Wheel verifier unit tests.

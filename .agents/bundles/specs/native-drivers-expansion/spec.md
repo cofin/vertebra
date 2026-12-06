@@ -12,14 +12,18 @@ chapters:
   - ch03-db2
   - ch04-sybase
 current_chapter: ch01-databricks
-current_task: ch01-databricks:t01
+current_task: "ch01-databricks:t02"
 planning_quality: standard
 planning_degraded_reason: null
-plan_revision: 3
-plan_commit: ca4b96e4
+plan_revision: 4
+plan_commit: a75234db
 state_revision: 1
+last_verified_checkpoint: null
+last_reviewed_chapter: null
 last_reviewed_commit: null
 created_at: "2026-12-05T19:36:39Z"
+generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
+verified: []
 tags:
   - feature
   - database
@@ -111,13 +115,13 @@ sources:
 
 <!-- truth: start -->
 - Users gain four optional pure-Rust driver wheels installed via `databricks`, `mongodb`, `db2`, and `sybase` extras without external C libraries [^research-dossier] [^adr-004].
-- Companion PyO3 modules `vertebra._databricks`, `vertebra._mongodb`, `vertebra._db2`, and `vertebra._sybase` declare `gil_used = false` for free-threaded Python `3.14t` and `3.15t` [^adr-004].
-- Each wheel pins `vertebra-core` to the current `[tool.bumpversion].current_version` (`0.11.0` at `ca4b96e4`), ships only its own `vertebra/_<engine>.pyi` stub, and excludes `.py` and sibling stub files [^adr-004] [^wheel-builder].
+- Companion PyO3 modules `vertebra._databricks`, `vertebra._mongodb`, `vertebra._db2`, and `vertebra._sybase` declare `gil_used = false` and mark every `#[pyclass]` `frozen, immutable_type` for free-threaded Python `3.14t` and `3.15t` [^adr-004].
+- Each wheel pins `vertebra-core` to the current `[tool.bumpversion].current_version` (`0.11.0` at `a75234db`), ships only its own `vertebra/_<engine>.pyi` stub, excludes `.py` and sibling stub files, and verifies isolation via `tools/scripts/verify_wheels.py` [^adr-004] [^wheel-builder].
 - Dialect tags advance sequentially: Databricks `13`, MongoDB `14`, Db2 `15`, and Sybase `16` [^driver-common].
-- Chapters run sequentially (`ch01-databricks` -> `ch02-mongodb` -> `ch03-db2` -> `ch04-sybase`) because each wheel updates the same shared repository files.
+- This spec executes after `release-debt-cleanup`, and its chapters run sequentially (`ch01-databricks` -> `ch02-mongodb` -> `ch03-db2` -> `ch04-sybase`) against the post-cleanup `vertebra-db` helpers, shared `_base.py` adapters, `[lints] workspace = true`, mirrored `tests/unit/db/adapters/<engine>/` layout, and variable-driven `Makefile`.
 - Every new wheel uses `rustls` with the `aws_lc_rs` provider. `vertebra-db2` also links `ring` because `justybase-db2` uses `ring::rand`, and it installs the `aws_lc_rs` provider before connecting. Pre-existing `ring` edges (`rcgen` in `vertebra-db/dialer`, `tiberius` in `vertebra-mssql`) stay untouched [^db-lib] [^crate-justybase-db2].
 - SQL engines (`databricks`, `db2`, `sybase`) expose native PEP 249-shaped cursors; MongoDB exposes a document and command driver API [^adr-006] [^conformance].
-- `ch01-databricks` also fixes the stale doc comment in `src/rs/vertebra-db/src/connection.rs` referencing `ring` instead of `aws-lc-rs` [^db-connection].
+- Stale TLS doc comment cleanup in `src/rs/vertebra-db/src/connection.rs` is owned by `release-debt-cleanup` (`ch09-rust-drivers:t20`) [^db-connection].
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
@@ -153,9 +157,9 @@ All provenance comes from repository inspection at commit `ca4b96e4`, the upstre
 
 ### Shared Cross-Chapter Requirements
 
-- **REQ-01 (Companion Wheel Isolation):** Each companion `pyproject.toml` pins `vertebra-core==<current_version>` (root `[tool.bumpversion].current_version`, `0.11.0` at `ca4b96e4`), includes only `vertebra/_<engine>.pyi`, and excludes `.py`, `py.typed`, and sibling `.pyi` files [^adr-004].
-- **REQ-02 (Free-Threaded Safety):** Every `#[pymodule]` sets `gil_used = false`, releases the GIL around network and decoding work, and uses a distinct event-loop drainer attribute [^adr-004].
-- **REQ-03 (Canonical Exceptions & Arrow Capsules):** Extensions import exception classes and `ArrowCursor` from `vertebra._vertebra` at runtime. Arrow handoff uses producer-owned `vertebra.ShmCapsule` cleanup callbacks [^adr-004].
+- **REQ-01 (Companion Wheel Isolation):** Each companion `pyproject.toml` pins `vertebra-core==<current_version>` (`0.11.0` at `a75234db`), includes only `vertebra/_<engine>.pyi`, excludes `.py`, `py.typed`, and sibling `.pyi` files, and registers in `tools/scripts/verify_wheels.py` [^adr-004].
+- **REQ-02 (Free-Threaded Safety & Post-Cleanup Hygiene):** Every `#[pymodule]` sets `gil_used = false`, marks every `#[pyclass]` `frozen, immutable_type`, drops `Py` struct prefixes, uses `[lints] workspace = true`, recovers mutex poison via `unwrap_or_else(PoisonError::into_inner)` / `vertebra_db::py_cursor::lock_state`, releases the GIL around network and decoding work, and uses a distinct event-loop drainer attribute [^adr-004].
+- **REQ-03 (Canonical Exceptions, Shared Bases & Streaming Arrow Capsules):** Extensions import exception classes and `ArrowCursor` from `vertebra._vertebra` at runtime, reuse hoisted `vertebra-db` helpers (`py_cursor`, `py_bytes`, `arrow_ffi`, `TempSecretFile`, `LeaseSlot`, `run_sync_with_completion_queue`), and stream Arrow batches into `ShmArrowStreamWriter` (or a lazy native streaming iterator) without pre-allocating simultaneous `/dev/shm` regions [^adr-004]. Python adapters inherit a shared `_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])`, type `broker` against `SyncBrokerLeaseSource | AsyncBrokerLeaseSource | None`, and follow R1–R8 lint rules.
 - **REQ-04 (Registry & Dialect Tags):** `BaseDatabaseConfig` subclasses live in `config.py`, export `from_url()` and `pool_key()`, and register in `REGISTERED_CONFIG_TYPES` with unique tags `13` through `16` [^driver-common] [^registry].
 - **REQ-05 (Fail-Loud Stubs & Metadata Parity):** Every extension passes `mypy.stubtest`, `tools/scripts/check_extras.py`, `tools/scripts/check_package_metadata.py`, and its `<engine>-wheel-check` target [^wheel-builder].
 - **REQ-06 (TLS Provider & Strict Profile Policy):** Default builds of `vertebra-databricks`, `vertebra-mongodb`, and `vertebra-sybase` use `rustls` with `aws_lc_rs` and carry zero normal-dependency `ring` edges [^db-lib]. `vertebra-db2` links `ring` only for `justybase-db2`'s `ring::rand` and calls `vertebra_db::install_rustls_provider()` before every connect and interrupt, because upstream builds `ClientConfig` without naming a provider [^crate-justybase-db2]. Per repository `TlsProfile` rules (`vertebra_core::tls::TlsProfile`), `vertebra-sybase` supports `tls_profile="strict"` (TLS `1.3`, `X25519MLKEM768` then `SECP384R1`), `vertebra-mongodb` and `vertebra-db2` reject `tls_profile="strict"` with `ImproperConfigurationError` because their upstream crates expose no TLS protocol or key-exchange hooks, and `vertebra-databricks` (`reqwest` HTTPS) keeps library defaults.
@@ -169,8 +173,7 @@ Modeled on `vertebra-bigquery` [^bigquery-crate]. Reuses workspace `reqwest` `0.
 - **REQ-12 (HiveServer2 Thrift over HTTP):** Support cluster-style HTTP paths (`/sql/protocolv1/o/...`) via clean-room `TBinaryProtocol` over HTTP (`SPARK_CLI_SERVICE_PROTOCOL_V7 = 42247` / `0xA507` on `client_protocol_i64` field `1282`, `TSparkArrowBatch`, `TSparkArrowResultLink`, columnar `TColumn`, and bound `TSparkParameter` values) alongside SQL warehouse paths (`/sql/1.0/endpoints/<id>`).
 - **REQ-13 (Python Token Provider):** Accept a Python bearer-token callback with refresh support covering explicit personal access tokens, OAuth client-credentials at `/oidc/v1/token`, environment or config-file tokens, and CLI token commands with subprocess timeouts.
 - **REQ-14 (SQL Cursor & Adapter Surface):** Expose `DatabricksConfig` (`DATABRICKS_DIALECT_TAG = 13`, scheme `databricks`), `SyncDatabricksDriver`, `AsyncDatabricksDriver`, `SyncDatabricksCursor`, and `AsyncDatabricksCursor`. Cursors and single-call methods (`fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml`) share one statement runner [^adr-006].
-- **REQ-15 (Loopback & Live Tests):** Provide a `hyper` loopback REST and Thrift test harness plus opt-in live warehouse tests.
-- **REQ-16 (Stale TLS Doc Comment Fix):** Update line 36 of `src/rs/vertebra-db/src/connection.rs` from `ring` to `aws-lc-rs` so it matches `src/rs/vertebra-db/src/lib.rs` [^db-connection] [^db-lib].
+- **REQ-15 (Loopback & Live Tests):** Provide a `hyper` loopback REST and Thrift test harness plus opt-in live warehouse tests, caching `(token, expires_at)` in Rust and streaming bounded concurrent presigned/Thrift Arrow chunks directly into `ShmArrowStreamWriter`.
 
 ### Chapter 2: `ch02-mongodb` — MongoDB (`vertebra._mongodb`)
 
@@ -209,17 +212,17 @@ Every chapter updates these shared repository files, mostly in sequential final 
 
 1. `src/rs/Cargo.toml` and `src/rs/Cargo.lock`
 2. `pyproject.toml` (optional extras, editable `uv` sources, wheel excludes, `[tool.bumpversion]` pins) and `uv.lock`
-3. `tools/scripts/build_ci_wheels.py` (and wheel isolation verifier)
-4. `Makefile` (`dev-ext`, `<engine>-test`, `<engine>-wheel-check`, `stubtest`)
+3. `tools/scripts/build_ci_wheels.py` and `tools/scripts/verify_wheels.py`
+4. `Makefile` (`EXTENSIONS`, `WHEEL_PACKAGES`, `<engine>-test`, `db-conformance`)
 5. `.github/workflows/ci.yml` (`db_code` path filter, `stubtest`, conformance matrix where containerized)
 6. `.github/workflows/release.yaml` (matrix row with explicit `exports`, sdist loop, smoke check, `upload_pypi`)
 7. `src/py/vertebra/db/driver/_common.py` and `src/py/vertebra/db/driver/__init__.py`
 8. `src/py/vertebra/db/registry.py`
-9. `src/py/tests/unit/db/test_db_unified_driver_contracts.py` (dialect tag count assertion)
-10. `src/py/tests/unit/build/test_packaging_and_pgo.py` (alphabetical `other_stubs` list assertion)
+9. `src/py/tests/unit/db/driver/test_contracts.py` and `src/py/tests/unit/db/test_registry.py`
+10. `src/py/tests/unit/build/packaging/test_extension_wheels.py` (alphabetical `other_stubs` list assertion)
 11. `src/py/tests/unit/test_freethreaded_gil.py` (`_GIL_EXEMPT_MODULES` and `_IMMUTABLE_PYCLASSES`)
 12. `src/py/tests/unit/db/test_optional_driver_wheels.py`
-13. `src/py/tests/unit/test_bench_infrastructure.py` (exact CI `db_matrix` rows, Makefile `expected_exts`, and `db-conformance` engine usage string)
+13. `src/py/tests/unit/db/adapters/<engine>/` (`__init__.py` and `mode`-parametrized driver tests)
 14. `src/py/tests/conftest.py`, `src/py/tests/integration/conftest.py`, `src/py/tests/integration/conformance_gate.py`, and `src/py/tests/unit/db/test_conformance_gate.py` (containerized engines: `mongodb`, `db2`, `sybase`)
 15. `src/py/tests/integration/db/test_driver_conformance.py`
 16. `.agents/skills/review-core/references/areas.toml`
@@ -281,8 +284,7 @@ Task-level traceability matrices live inside each chapter's `spec.md` under `cha
 | REQ-12 | `ch01-databricks` | HiveServer2 Thrift over HTTP client | Loopback Thrift framing and path routing tests |
 | REQ-13 | `ch01-databricks` | Python token provider module and callback | Unit tests for PAT, OAuth, env/file, CLI timeout |
 | REQ-14 | `ch01-databricks` | `SyncDatabricksCursor`, `AsyncDatabricksCursor`, adapter | Shared runner and PEP 249 cursor unit tests |
-| REQ-15 | `ch01-databricks` | `vertebra-databricks` tests and opt-in live test | `cargo test` and opt-in live pytest suite |
-| REQ-16 | `ch01-databricks` | `src/rs/vertebra-db/src/connection.rs` line 36 | Doc comment check and `cargo test -p vertebra-db` |
+| REQ-15 | `ch01-databricks` | `vertebra-databricks` tests, Rust token cache, streaming Arrow | `cargo test` and opt-in live pytest suite |
 | REQ-20 | `ch02-mongodb` | `src/rs/vertebra-mongodb/Cargo.toml` | `cargo tree` check for absent `ring` and `krb5` |
 | REQ-21 | `ch02-mongodb` | `SyncMongoDBDriver`, `AsyncMongoDBDriver`, `_mongodb` | Command, aggregate, find, and cursor tests |
 | REQ-22 | `ch02-mongodb` | BSON codec, `encode_bson`, `bson_size`, `ArrowCursor` | Round-trip BSON type, size, and Arrow tests |
@@ -327,7 +329,7 @@ Each chapter checkpoint is the `< 60s` Fast Chapter Gate. Heavier checks run onc
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-<engine> --quiet
 ! cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-<engine> -e normal -i ring 2>/dev/null | grep -q '^ring v'   # databricks, mongodb, sybase
 uv run --no-sync python -m mypy.stubtest vertebra._<engine>
-uv run --no-sync pytest src/py/tests/unit/db/test_<engine>*.py -q --tb=short
+uv run --no-sync pytest src/py/tests/unit/db/adapters/<engine>/ -q --tb=short
 
 # /flow:finish only
 make lint-all
@@ -337,10 +339,11 @@ make db-conformance ENGINE=<engine>   # mongodb, db2 (amd64), sybase (amd64, req
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `planned` at commit `ca4b96e4` (`plan_revision: 3`, `state_revision: 1`, `last_reviewed_commit: null`).
-- **Completed Chapters:** `0` of `4` (`152` planned tasks).
-- **Chapter Task Totals:** `ch01-databricks` (`36` tasks), `ch02-mongodb` (`36` tasks), `ch03-db2` (`34` tasks), and `ch04-sybase` (`46` tasks).
-- **Active Chapter:** `ch01-databricks` (`t01`, `t02`, and `t23` ready in parallel).
+- **Status / State:** `stable` / `planned` at commit `a75234db` (`plan_revision: 4`, `state_revision: 1`, `last_reviewed_commit: null`).
+- **Sequencing:** Executes after `release-debt-cleanup` completes so all new crates, adapters, wheel checks, and mirrored test suites build directly on the post-cleanup foundations.
+- **Completed Chapters:** `0` of `4` (`146` planned tasks, `0` blocked, `0` deferred).
+- **Chapter Task Totals:** `ch01-databricks` (`34` tasks), `ch02-mongodb` (`34` tasks), `ch03-db2` (`33` tasks), and `ch04-sybase` (`45` tasks).
+- **Active Chapter:** `ch01-databricks` (`t02` and `t23` ready in parallel).
 - **Remaining Chapters:** `ch01-databricks`, `ch02-mongodb`, `ch03-db2`, `ch04-sybase`.
 
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility study for Databricks SQL, MongoDB, IBM Db2 LUW, and Sybase.

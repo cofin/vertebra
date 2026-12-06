@@ -10,8 +10,8 @@ state: pending
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
+  - "ch12-tooling-enforcement:t17"
   - "ch12-tooling-enforcement:t26"
-  - "ch12-tooling-enforcement:t32"
 read_set:
   - "pyproject.toml"
   - ".agents/bundles/product/product-guidelines.md"
@@ -23,8 +23,8 @@ files:
   - "CHANGELOG.md"
 tests: []
 estimated_loc: 300
-plan_revision: 1
-plan_commit: 83450587
+plan_revision: 2
+plan_commit: a75234db
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -36,7 +36,7 @@ last_verified_commit: null
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T03:50:00Z"
 commit: null
 sources:
   - id: scout
@@ -61,7 +61,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Probes found `BLE001` 241/30/9 and `S110` 21/0/2 hits before cleanup [^scout]. Chapters 1-11 remove most of them under R2 [^root-spec]. This task implements the `BLE001` part of PA-28: it enables the rules and fixes what remains.
+Probes found `BLE001` 241/30/9 and `S110` 21/0/2 hits before cleanup [^scout]. Chapters 1-11 remove most of them under R2 [^root-spec] [^guidelines]. This task implements the approved `BLE001` part of PA-28: it enables the rules and fixes what remains.
 
 ## Bounded Read Manifest
 
@@ -75,7 +75,6 @@ Probes found `BLE001` 241/30/9 and `S110` 21/0/2 hits before cleanup [^scout]. C
 - Every other hit narrows the exception type or deletes the handler. Removing a handler from a public path is a public behavior change: stop and report it as a new register row instead of applying it.
 - Tests that assert a swallowed error now assert the raised error.
 - Proof: write a temp file with `try: f()\nexcept Exception: pass`, confirm `BLE001` and `S110` fire, delete it.
-- If PA-28 is declined, mark this task `deferred` with `deferred_by: "user"`; `t29` then depends on `t26`.
 - Add one `CHANGELOG.md` entry under the unreleased heading for this change, in the same commit.
 
 ## Test Matrix
