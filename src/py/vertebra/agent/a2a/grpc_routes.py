@@ -6,7 +6,7 @@ through :class:`~vertebra._vertebra.GrpcResponseStream`. Metadata, identity, and
 rules match :func:`vertebra.agent.a2a.grpc.register_a2a_grpc`.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -58,7 +58,7 @@ _STATUS_CODES: dict[type[A2AError], GrpcStatus] = {
 }
 
 type _UnaryInvoke = Callable[[Any, ServerCallContext], Awaitable[ProtobufMessage]]
-type _StreamInvoke = Callable[[Any, ServerCallContext], AsyncIterator[WireEvent]]
+type _StreamInvoke = Callable[[Any, ServerCallContext], AsyncGenerator[WireEvent]]
 
 
 class CallMetadata(msgspec.Struct, frozen=True, gc=False):
@@ -219,9 +219,7 @@ def _stream(
         except A2AError as error:
             raise _status_error(error) from None
         finally:
-            aclose = getattr(events, "aclose", None)
-            if aclose is not None:
-                await aclose()
+            await events.aclose()
 
     return grpc_stream_route(path, request_type, call, close_poll_seconds=_STREAM_CLOSE_POLL_SECONDS)
 
@@ -235,18 +233,6 @@ def _routes(
             return proto.SendMessageResponse(task=result)
         return proto.SendMessageResponse(message=result)
 
-    async def get_task(message: proto.GetTaskRequest, context: ServerCallContext) -> ProtobufMessage:
-        task = await handler.on_get_task(message, context)
-        if not task:
-            raise errors.TaskNotFoundError
-        return task
-
-    async def cancel_task(message: proto.CancelTaskRequest, context: ServerCallContext) -> ProtobufMessage:
-        task = await handler.on_cancel_task(message, context)
-        if not task:
-            raise errors.TaskNotFoundError
-        return task
-
     async def delete_push_config(
         message: proto.DeleteTaskPushNotificationConfigRequest, context: ServerCallContext
     ) -> ProtobufMessage:
@@ -256,9 +242,9 @@ def _routes(
     return (
         ("SendMessage", proto.SendMessageRequest, send_message, None),
         ("SendStreamingMessage", proto.SendMessageRequest, None, handler.on_message_send_stream),
-        ("GetTask", proto.GetTaskRequest, get_task, None),
+        ("GetTask", proto.GetTaskRequest, handler.on_get_task, None),
         ("ListTasks", proto.ListTasksRequest, handler.on_list_tasks, None),
-        ("CancelTask", proto.CancelTaskRequest, cancel_task, None),
+        ("CancelTask", proto.CancelTaskRequest, handler.on_cancel_task, None),
         ("SubscribeToTask", proto.SubscribeToTaskRequest, None, handler.on_subscribe_to_task),
         (
             "CreateTaskPushNotificationConfig",

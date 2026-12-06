@@ -7,7 +7,7 @@ import contextvars
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 from a2a.server.context import ServerCallContext
@@ -221,32 +221,39 @@ def _status_to_wire(status: models.TaskStatus) -> proto.TaskStatus:
     return result
 
 
+def _task_to_wire(task: models.Task) -> proto.Task:
+    result = proto.Task(
+        id=task.task_id,
+        context_id=task.context_id or "",
+        status=_status_to_wire(task.status),
+        artifacts=[_artifact_to_wire(artifact) for artifact in task.artifacts],
+        history=[message_to_wire(message) for message in task.history],
+    )
+    if task.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(task.metadata, Struct()))
+    return result
+
+
 def event_to_wire(event: TaskEvent) -> WireEvent:
     """Convert a Vertebra A2A task or task update event into its protobuf wire form."""
+    if isinstance(event, models.Task):
+        return _task_to_wire(event)
     context_id = event.context_id or ""
-    match event:
-        case models.Task():
-            result: WireEvent = proto.Task(
-                id=event.task_id,
-                context_id=context_id,
-                status=_status_to_wire(event.status),
-                artifacts=[_artifact_to_wire(artifact) for artifact in event.artifacts],
-                history=[message_to_wire(message) for message in event.history],
-            )
-        case models.TaskStatusUpdateEvent():
-            result = proto.TaskStatusUpdateEvent(
-                task_id=event.task_id,
-                context_id=context_id,
-                status=_status_to_wire(event.status),
-            )
-        case _:
-            result = proto.TaskArtifactUpdateEvent(
-                task_id=event.task_id,
-                context_id=context_id,
-                artifact=_artifact_to_wire(event.artifact),
-                append=event.append,
-                last_chunk=event.last_chunk,
-            )
+    result: WireEvent
+    if isinstance(event, models.TaskStatusUpdateEvent):
+        result = proto.TaskStatusUpdateEvent(
+            task_id=event.task_id,
+            context_id=context_id,
+            status=_status_to_wire(event.status),
+        )
+    else:
+        result = proto.TaskArtifactUpdateEvent(
+            task_id=event.task_id,
+            context_id=context_id,
+            artifact=_artifact_to_wire(event.artifact),
+            append=event.append,
+            last_chunk=event.last_chunk,
+        )
     if event.metadata is not None:
         result.metadata.CopyFrom(ParseDict(event.metadata, Struct()))
     return result
@@ -774,9 +781,7 @@ class A2ARequestHandler(RequestHandler):
         result = await self.send(_call_from_server_context(context), message, options, field_tenant=params.tenant)
         if isinstance(result, models.Message):
             return message_to_wire(result)
-        wire_task = event_to_wire(result)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+        return _task_to_wire(result)
 
     async def on_message_send_stream(
         self,
@@ -804,9 +809,7 @@ class A2ARequestHandler(RequestHandler):
             history_length=params.history_length if params.HasField("history_length") else None,
             field_tenant=params.tenant,
         )
-        wire_task = event_to_wire(task)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+        return _task_to_wire(task)
 
     async def on_list_tasks(
         self, params: proto.ListTasksRequest, context: ServerCallContext
@@ -830,7 +833,7 @@ class A2ARequestHandler(RequestHandler):
             field_tenant=params.tenant,
         )
         return proto.ListTasksResponse(
-            tasks=[cast("proto.Task", event_to_wire(task)) for task in page.tasks],
+            tasks=[_task_to_wire(task) for task in page.tasks],
             page_size=page.page_size,
             next_page_token=page.next_page_token or "",
             total_size=page.total_size,
@@ -840,9 +843,7 @@ class A2ARequestHandler(RequestHandler):
         """Cancel a caller-owned task and return its persisted terminal state."""
         validate_proto_required_fields(params)
         task = await self.cancel(_call_from_server_context(context), params.id, field_tenant=params.tenant)
-        wire_task = event_to_wire(task)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+        return _task_to_wire(task)
 
     async def on_subscribe_to_task(
         self,
