@@ -20,7 +20,7 @@ sources:
   resource: src/py/vertebra/db/dbapi/_sync.py
   title: DB-API exception classes, module globals, and connection
 - id: sqlspec-base
-  resource: src/py/vertebra/extensions/sqlspec/_driver.py::BaseSyncDriver
+  resource: src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver
   title: SQLSpec adapter base yielding the native cursor
 - id: driver-common
   resource: src/py/vertebra/db/driver/_common.py::CommonDriverMixin
@@ -84,5 +84,5 @@ Vertebra keeps a single exception hierarchy rooted in the `DatabaseError` tree f
 
 [^sqlite-cursor]: `src/rs/vertebra-sqlite/src/py_client.rs::SyncSQLiteCursor` — Reference native cursor implementation.
 [^dbapi-module]: `src/py/vertebra/db/dbapi/_sync.py` — DB-API exception classes, module globals, and connection.
-[^sqlspec-base]: `src/py/vertebra/extensions/sqlspec/_driver.py::BaseSyncDriver` — SQLSpec adapter base yielding the native cursor.
+[^sqlspec-base]: `src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver` — SQLSpec adapter base yielding the native cursor.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Lease acquisition at connection checkout.

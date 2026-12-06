@@ -6,7 +6,7 @@ title: "Clean up DuckDB, BigQuery, and Spanner engine modules"
 description: "Remove BigQueryCore fallback probe and dead regex, hoist duplicate _arrow_cursor_to_pyarrow to _driver.py, type DuckDB native_driver and drop inherited savepoint overrides, narrow Spanner events JSON catch, and shorten DuckDB/Spanner config helpers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -42,19 +42,19 @@ tests:
 estimated_loc: 220
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T22:36:00Z"
+last_verified_commit: b656d182
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate at b656d182: ruff/mypy/pyright 0 errors across 136 sqlspec files; 1,955 passed in 39.64s; baseline check PASSED vs pre-cleanup"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T22:36:00Z"
+commit: 2956b3c4
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
@@ -63,7 +63,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md
     title: "Scout audit: SQLSpec Extension"
   - id: driver-base
-    resource: src/py/vertebra/extensions/sqlspec/_driver.py
+    resource: src/py/vertebra/extensions/sqlspec/_driver/__init__.py
     title: "Driver bases, connection contexts, and adapter configs"
   - id: spanner-core
     resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py
@@ -138,6 +138,6 @@ Provenance: [^root-spec].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
-[^driver-base]: `src/py/vertebra/extensions/sqlspec/_driver.py` — Driver bases, connection contexts, and adapter configs.
+[^driver-base]: `src/py/vertebra/extensions/sqlspec/_driver/__init__.py` — Driver bases, connection contexts, and adapter configs.
 [^spanner-core]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py` — SQLSpec Spanner core helpers.
 [^duckdb-driver]: `src/py/vertebra/extensions/sqlspec/adapters/duckdb/driver.py` — SQLSpec DuckDB drivers.

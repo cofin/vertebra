@@ -6,7 +6,7 @@ title: "Hoist ADK session orchestration: base, Postgres, SQLite"
 description: "Add template session methods to the _adk.py session store bases and delete the hand-written Postgres and SQLite copies."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -28,19 +28,19 @@ tests:
 estimated_loc: 450
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T22:36:00Z"
+last_verified_commit: b656d182
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate at b656d182: ruff/mypy/pyright 0 errors across 136 sqlspec files; 1,955 passed in 39.64s; baseline check PASSED vs pre-cleanup"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T22:36:00Z"
+commit: 9a2c894e
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
@@ -49,10 +49,10 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md
     title: "Scout audit: SQLSpec Extension"
   - id: adk-base
-    resource: src/py/vertebra/extensions/sqlspec/_adk.py
+    resource: src/py/vertebra/extensions/sqlspec/_adk/__init__.py
     title: "Shared ADK store bases and helpers"
   - id: postgres-adk
-    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/adk.py
+    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py
     title: "Postgres ADK stores"
 tags:
   - sqlspec
@@ -110,5 +110,5 @@ Provenance: [^root-spec], [^adk-base], [^postgres-adk].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
-[^adk-base]: `src/py/vertebra/extensions/sqlspec/_adk.py` — Shared ADK store bases and helpers.
-[^postgres-adk]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/adk.py` — Postgres ADK stores.
+[^adk-base]: `src/py/vertebra/extensions/sqlspec/_adk/__init__.py` — Shared ADK store bases and helpers.
+[^postgres-adk]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py` — Postgres ADK stores.

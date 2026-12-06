@@ -6,7 +6,7 @@ title: "Sync SQLSpec docs, knowledge, and changelog"
 description: "Update docs/reference/extensions.md, the SQLSpec knowledge chapter, and CHANGELOG.md for the chapter's moved modules and shared helpers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: static_validation
 depends_on:
@@ -25,19 +25,19 @@ tests: []
 estimated_loc: 80
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T22:36:00Z"
+last_verified_commit: b656d182
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate at b656d182: ruff/mypy/pyright 0 errors across 136 sqlspec files; 1,955 passed in 39.64s; baseline check PASSED vs pre-cleanup"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T22:36:00Z"
+commit: 70f559e2
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
