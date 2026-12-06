@@ -44,7 +44,7 @@ class BaseKeyValueStore(_StoreBase):
     def __init__(
         self,
         *,
-        driver: Any = None,
+        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
@@ -58,11 +58,11 @@ class BaseKeyValueStore(_StoreBase):
         self._l1_cache: OrderedDict[str, tuple[bytes, float | None]] = OrderedDict()
         self._lock = threading.Lock()
         self._driver = driver
-        if self._client_tracking and driver is not None and hasattr(driver, "add_invalidation_listener"):
+        if self._client_tracking and driver is not None:
             driver.add_invalidation_listener(self._on_driver_invalidate)
 
     @property
-    def driver(self) -> Any:
+    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
         """Return the underlying Valkey or Redis driver when configured."""
         return self._driver
 
@@ -159,12 +159,11 @@ class BaseKeyValueStore(_StoreBase):
                 await self._driver.set(full_key, val_bytes, px=ttl_ms)
                 return val_bytes
             new_expires = None
-            if hasattr(self._driver, "pttl"):
-                pttl_ms = await self._driver.pttl(full_key)
-                if pttl_ms == -2:
-                    return None
-                if pttl_ms >= 0:
-                    new_expires = time.monotonic() + pttl_ms / 1000.0
+            pttl_ms = await self._driver.pttl(full_key)
+            if pttl_ms == -2:
+                return None
+            if pttl_ms >= 0:
+                new_expires = time.monotonic() + pttl_ms / 1000.0
             self._l1_put(full_key, val_bytes, new_expires)
             return val_bytes
         value, _expires_at = entry
@@ -232,7 +231,7 @@ class BaseKeyValueStore(_StoreBase):
                     self._l1_cache.pop(full_key, None)
                     return None
                 return int(remaining)
-        if self._driver is not None and hasattr(self._driver, "pttl"):
+        if self._driver is not None:
             pttl_ms = await self._driver.pttl(full_key)
             if pttl_ms in (-2, -1):
                 return None
@@ -261,7 +260,7 @@ class BaseKeyValueStore(_StoreBase):
 
     async def close(self) -> None:
         """Close the underlying driver when configured."""
-        if self._driver is not None and hasattr(self._driver, "close"):
+        if self._driver is not None:
             await self._driver.close()
 
     def _make_key(self, key: str) -> str:
@@ -396,7 +395,7 @@ class MemoryStore(BaseKeyValueStore):
     def __init__(
         self,
         *,
-        driver: Any = None,
+        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = False,
         max_l1_entries: int = 4096,

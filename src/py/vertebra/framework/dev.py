@@ -211,18 +211,18 @@ class DevMiddleware:
             for candidate in candidates:
                 try:
                     js_data = pkgutil.get_data("vertebra", candidate)
-                    if js_data:
-                        content_type = "application/javascript"
-                        if candidate.endswith(".json"):
-                            content_type = "application/json"
-                        elif candidate.endswith(".wasm"):
-                            content_type = "application/wasm"
-                        elif candidate.endswith(".d.ts"):
-                            content_type = "application/typescript"
-                        await self.send_response(send, js_data, content_type)
-                        return
-                except Exception:
-                    pass
+                except OSError:
+                    continue
+                if js_data:
+                    content_type = "application/javascript"
+                    if candidate.endswith(".json"):
+                        content_type = "application/json"
+                    elif candidate.endswith(".wasm"):
+                        content_type = "application/wasm"
+                    elif candidate.endswith(".d.ts"):
+                        content_type = "application/typescript"
+                    await self.send_response(send, js_data, content_type)
+                    return
 
             ts_src_dir = Path(__file__).resolve().parents[3] / "ts" / "vertebra-client" / "src"
             if ts_src_dir.is_dir():
@@ -305,15 +305,16 @@ class DevMiddleware:
                     if text:
                         try:
                             data = decode_json(text)
-                            if isinstance(data, dict) and data.get("type") == "ping":
-                                await send(
-                                    {
-                                        "type": "websocket.send",
-                                        "text": encode_json({"type": "pong", "timestamp": time.time()}),
-                                    }
-                                )
-                        except Exception:
+                        except (msgspec.DecodeError, ValueError):
                             logger.debug("Failed parsing WebSocket ping message", exc_info=True)
+                            continue
+                        if isinstance(data, dict) and data.get("type") == "ping":
+                            await send(
+                                {
+                                    "type": "websocket.send",
+                                    "text": encode_json({"type": "pong", "timestamp": time.time()}),
+                                }
+                            )
         finally:
             writer_task.cancel()
             _ws_clients.discard(queue)
