@@ -254,8 +254,6 @@ def apply_before_send_sync(
     response: Any,
     request: Any,
     hooks: Sequence[BeforeSendHookHandler],
-    *,
-    vr_cls: Any = Response,
 ) -> Any:
     """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
     if not hooks:
@@ -272,7 +270,6 @@ def apply_before_send_sync(
             current = _default_coerce_response(
                 updated,
                 current_req_id,
-                vr_cls,
                 status_code=current_status,
                 type_encoders=None,
             )
@@ -283,8 +280,6 @@ async def apply_before_send_async(
     response: Any,
     request: Any,
     hooks: Sequence[BeforeSendHookHandler],
-    *,
-    vr_cls: Any = Response,
 ) -> Any:
     """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
     if not hooks:
@@ -301,7 +296,6 @@ async def apply_before_send_async(
             current = _default_coerce_response(
                 updated,
                 current_req_id,
-                vr_cls,
                 status_code=current_status,
                 type_encoders=None,
             )
@@ -313,7 +307,6 @@ def handle_exception_sync(
     request: Any,
     ctx: ExceptionDispatchContext | None = None,
     *,
-    vr_cls: Any = Response,
     coerce_response: Callable[..., Any] | None = None,
     logger: logging.Logger = log,
     run_before_send: bool = True,
@@ -341,18 +334,18 @@ def handle_exception_sync(
                 effective_matched = matched_handler
         except Exception as secondary_exc:
             _log_secondary_handler_failure(secondary_exc, request, logger=logger)
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
     elif resolved_ctx.error_handler is not None:
         try:
             raw_response = resolved_ctx.error_handler(request, effective_exc)
             if inspect.isawaitable(raw_response):
-                raw_response = _resolve_sync_awaitable(raw_response, "legacy error_handler")
+                raw_response = _resolve_sync_awaitable(raw_response, "error_handler")
             if raw_response is not None:
                 effective_matched = resolved_ctx.error_handler
         except Exception as secondary_exc:
             _log_secondary_handler_failure(secondary_exc, request, logger=logger)
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
 
     if raw_response is None:
@@ -361,13 +354,11 @@ def handle_exception_sync(
             effective_exc,
             debug=resolved_ctx.debug,
             type_encoders=resolved_ctx.type_encoders,
-            vr_cls=vr_cls,
         )
 
     response = _coerce_with_callback(
         raw_response,
         req_id,
-        vr_cls,
         coerce_response=coerce_response,
         status_code=default_status,
         type_encoders=resolved_ctx.type_encoders,
@@ -394,7 +385,7 @@ def handle_exception_sync(
     if run_before_send and resolved_ctx.before_send:
         for before_hook in resolved_ctx.before_send:
             try:
-                response = apply_before_send_sync(response, request, (before_hook,), vr_cls=vr_cls)
+                response = apply_before_send_sync(response, request, (before_hook,))
             except Exception:
                 logger.exception("before_send hook failed while handling exception for request %s", req_id)
 
@@ -406,7 +397,6 @@ async def handle_exception_async(
     request: Any,
     ctx: ExceptionDispatchContext | None = None,
     *,
-    vr_cls: Any = Response,
     coerce_response: Callable[..., Any] | None = None,
     logger: logging.Logger = log,
     run_before_send: bool = True,
@@ -434,7 +424,7 @@ async def handle_exception_async(
                 effective_matched = matched_handler
         except Exception as secondary_exc:
             _log_secondary_handler_failure(secondary_exc, request, logger=logger)
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
     elif resolved_ctx.error_handler is not None:
         try:
@@ -445,7 +435,7 @@ async def handle_exception_async(
                 effective_matched = resolved_ctx.error_handler
         except Exception as secondary_exc:
             _log_secondary_handler_failure(secondary_exc, request, logger=logger)
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
 
     if raw_response is None:
@@ -454,13 +444,11 @@ async def handle_exception_async(
             effective_exc,
             debug=resolved_ctx.debug,
             type_encoders=resolved_ctx.type_encoders,
-            vr_cls=vr_cls,
         )
 
     response = _coerce_with_callback(
         raw_response,
         req_id,
-        vr_cls,
         coerce_response=coerce_response,
         status_code=default_status,
         type_encoders=resolved_ctx.type_encoders,
@@ -487,7 +475,7 @@ async def handle_exception_async(
     if run_before_send and resolved_ctx.before_send:
         for before_hook in resolved_ctx.before_send:
             try:
-                response = await apply_before_send_async(response, request, (before_hook,), vr_cls=vr_cls)
+                response = await apply_before_send_async(response, request, (before_hook,))
             except Exception:
                 logger.exception("before_send hook failed while handling exception for request %s", req_id)
 
@@ -547,14 +535,13 @@ def _build_fallback_500(
     exc: Exception,
     *,
     debug: bool,
-    vr_cls: Any,
-) -> Any:
+) -> Response:
     """Build a fallback 500 JSON or plain-traceback debug response after secondary handler failure."""
     if debug:
-        return create_debug_response(request, exc, vr_cls=vr_cls)
+        return create_debug_response(request, exc)
     req_id = _extract_request_id(request)
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
-    return vr_cls(
+    return Response(
         status=500,
         body=body,
         headers=[("content-type", "application/json")],
@@ -583,30 +570,28 @@ def _log_secondary_handler_failure(
 def _coerce_with_callback(
     raw: Any,
     request_id: int,
-    vr_cls: Any,
     *,
     coerce_response: Callable[..., Any] | None,
     status_code: int,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None,
 ) -> Any:
     """Coerce raw handler output into a Response using coerce_response when supplied."""
-    if isinstance(raw, vr_cls):
-        if getattr(raw, "request_id", 0) == 0 and request_id:
+    if isinstance(raw, Response):
+        if raw.request_id == 0 and request_id:
             raw.request_id = request_id
         return raw
     if coerce_response is not None:
         params = inspect.signature(coerce_response).parameters
         if "status_code" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            coerced = coerce_response(raw, request_id, vr_cls, status_code=status_code)
+            coerced = coerce_response(raw, request_id, status_code=status_code)
         else:
-            coerced = coerce_response(raw, request_id, vr_cls)
-        if isinstance(coerced, vr_cls) and getattr(coerced, "request_id", 0) == 0 and request_id:
+            coerced = coerce_response(raw, request_id)
+        if isinstance(coerced, Response) and coerced.request_id == 0 and request_id:
             coerced.request_id = request_id
         return coerced
     return _default_coerce_response(
         raw,
         request_id,
-        vr_cls,
         status_code=status_code,
         type_encoders=type_encoders,
     )
@@ -615,29 +600,28 @@ def _coerce_with_callback(
 def _default_coerce_response(
     raw: Any,
     request_id: int,
-    vr_cls: Any,
     *,
     status_code: int,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None,
-) -> Any:
-    """Convert a Response, bytes, str, or JSON-serializable payload into vr_cls with request_id preserved."""
-    if isinstance(raw, vr_cls):
-        if getattr(raw, "request_id", 0) == 0 and request_id:
+) -> Response:
+    """Convert a Response, bytes, str, or JSON-serializable payload into a Response with request_id preserved."""
+    if isinstance(raw, Response):
+        if raw.request_id == 0 and request_id:
             raw.request_id = request_id
         return raw
     if isinstance(raw, bytes):
-        return vr_cls(status=status_code, body=raw, request_id=request_id)
+        return Response(status=status_code, body=raw, request_id=request_id)
     if isinstance(raw, bytearray | memoryview):
-        return vr_cls(status=status_code, body=bytes(raw), request_id=request_id)
+        return Response(status=status_code, body=bytes(raw), request_id=request_id)
     if isinstance(raw, str):
-        return vr_cls(
+        return Response(
             status=status_code,
             body=raw.encode("utf-8"),
             headers=[("content-type", "text/plain; charset=utf-8")],
             request_id=request_id,
         )
     body = encode_json_bytes_with_encoders(raw, type_encoders)
-    return vr_cls(
+    return Response(
         status=status_code,
         body=body,
         headers=[("content-type", "application/json")],

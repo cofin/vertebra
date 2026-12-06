@@ -137,7 +137,7 @@ _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchC
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
 _GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
 _CONTEXT_CACHE_LIMIT: Final[int] = 512
-_CONTEXT_CACHE: dict[tuple[int, int, int], tuple[Any, Any, Any, ExceptionDispatchContext]] = {}
+_CONTEXT_CACHE: dict[tuple[int, int], tuple[Any, Any, ExceptionDispatchContext]] = {}
 
 type _GuardArgKind = Literal[
     "request",
@@ -1133,24 +1133,19 @@ def compile_handler_table(handlers: Mapping[int, Callable[..., Any]]) -> dict[in
 
 def _resolve_exception_context(
     base: ExceptionDispatchContext | None,
-    error_handler: Callable[..., Any] | None,
     route_ctx: ExceptionDispatchContext | None,
 ) -> ExceptionDispatchContext:
-    """Merge dispatch context, legacy error handler, and route context, memoized on object identity."""
-    if error_handler is None and route_ctx is None:
+    """Merge base dispatch context and route context, memoized on object identity."""
+    if route_ctx is None:
         return base if base is not None else _DEFAULT_EXCEPTION_CONTEXT
-    cache_key = (id(base), id(error_handler), id(route_ctx))
+    cache_key = (id(base), id(route_ctx))
     cached = _CONTEXT_CACHE.get(cache_key)
-    if cached is not None and cached[0] is base and cached[1] is error_handler and cached[2] is route_ctx:
-        return cached[3]
-    resolved = (
-        (base if base is not None else _DEFAULT_EXCEPTION_CONTEXT)
-        .with_overrides(error_handler=error_handler)
-        .merge_route(route_ctx)
-    )
+    if cached is not None and cached[0] is base and cached[1] is route_ctx:
+        return cached[2]
+    resolved = (base if base is not None else _DEFAULT_EXCEPTION_CONTEXT).merge_route(route_ctx)
     if len(_CONTEXT_CACHE) >= _CONTEXT_CACHE_LIMIT:
         _CONTEXT_CACHE.clear()
-    _CONTEXT_CACHE[cache_key] = (base, error_handler, route_ctx, resolved)
+    _CONTEXT_CACHE[cache_key] = (base, route_ctx, resolved)
     return resolved
 
 
@@ -1163,11 +1158,11 @@ def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     )
 
 
-def _materialize_response(raw: Any, request_id: int, vr_cls: Any, status_code: int) -> Any:
+def _materialize_response(raw: Any, request_id: int, status_code: int) -> Response:
     """Turn a handler return value into a Response carrying the headers the raw fast path would send."""
-    if isinstance(raw, (*_RAW_BUFFER_TYPES, str, vr_cls)) or _is_potential_special_return(raw):
-        return _coerce_response(raw, request_id, vr_cls, status_code=status_code)
-    return vr_cls(
+    if isinstance(raw, (*_RAW_BUFFER_TYPES, str, Response)) or _is_potential_special_return(raw):
+        return _coerce_response(raw, request_id, status_code=status_code)
+    return Response(
         status=status_code,
         body=encode_json_bytes(raw),
         headers=[("content-type", "application/json")],
@@ -1175,31 +1170,29 @@ def _materialize_response(raw: Any, request_id: int, vr_cls: Any, status_code: i
     )
 
 
-def _run_before_send_sync(response: Any, request: Any, ctx: ExceptionDispatchContext, vr_cls: Any) -> Any:
+def _run_before_send_sync(response: Any, request: Any, ctx: ExceptionDispatchContext) -> Any:
     """Run before_send hooks on a successful response, routing hook failures through the exception policy."""
     try:
-        return apply_before_send_sync(response, request, ctx.before_send, vr_cls=vr_cls)
+        return apply_before_send_sync(response, request, ctx.before_send)
     except Exception as exc:
         return handle_exception_sync(
             exc,
             request,
             ctx,
-            vr_cls=vr_cls,
             coerce_response=_coerce_response,
             run_before_send=False,
         )
 
 
-async def _run_before_send_async(response: Any, request: Any, ctx: ExceptionDispatchContext, vr_cls: Any) -> Any:
+async def _run_before_send_async(response: Any, request: Any, ctx: ExceptionDispatchContext) -> Any:
     """Await before_send hooks on a successful response, routing hook failures through the exception policy."""
     try:
-        return await apply_before_send_async(response, request, ctx.before_send, vr_cls=vr_cls)
+        return await apply_before_send_async(response, request, ctx.before_send)
     except Exception as exc:
         return await handle_exception_async(
             exc,
             request,
             ctx,
-            vr_cls=vr_cls,
             coerce_response=_coerce_response,
             run_before_send=False,
         )
@@ -1209,11 +1202,10 @@ async def _submit_before_send_async(
     response: Any,
     request: Any,
     ctx: ExceptionDispatchContext,
-    vr_cls: Any,
     submit: Callable[[Any], None],
 ) -> None:
     """Await before_send hooks and submit the resulting response."""
-    submit(await _run_before_send_async(response, request, ctx, vr_cls))
+    submit(await _run_before_send_async(response, request, ctx))
 
 
 def _submit_with_before_send(
@@ -1222,76 +1214,70 @@ def _submit_with_before_send(
     request_id: int,
     status_code: int,
     ctx: ExceptionDispatchContext,
-    vr_cls: Any,
     submit: Callable[[Any], None],
     scheduler: EventLoopPool | None,
 ) -> None:
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
-    response = _materialize_response(raw, request_id, vr_cls, status_code)
+    response = _materialize_response(raw, request_id, status_code)
     if ctx.has_async_before_send and scheduler is not None:
-        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, vr_cls, submit)])
+        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit)])
         return
-    submit(_run_before_send_sync(response, request, ctx, vr_cls))
+    submit(_run_before_send_sync(response, request, ctx))
 
 
 async def _submit_exception_async(
     exc: Exception,
     request: Any,
     ctx: ExceptionDispatchContext,
-    vr_cls: Any,
     submit: Callable[[Any], None],
 ) -> None:
     """Resolve an exception through the async exception policy and submit the resulting response."""
-    submit(await handle_exception_async(exc, request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response))
+    submit(await handle_exception_async(exc, request, ctx, coerce_response=_coerce_response))
 
 
 def _submit_exception(
     exc: Exception,
     request: Any,
     ctx: ExceptionDispatchContext,
-    vr_cls: Any,
     submit: Callable[[Any], None],
     scheduler: EventLoopPool | None,
 ) -> None:
     """Submit the policy response for an exception, scheduling async handlers and hooks when configured."""
     if ctx.has_async_exception_hooks and scheduler is not None:
-        _schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, vr_cls, submit)])
+        _schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, submit)])
         return
-    submit(handle_exception_sync(exc, request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response))
+    submit(handle_exception_sync(exc, request, ctx, coerce_response=_coerce_response))
 
 
 async def _guard_native_coro(
     coro: Any,
     stub: _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
-    vr_cls: Any = Response,
 ) -> Any:
     """Await a native-batch handler coroutine, converting exceptions into policy responses."""
     try:
         return await coro
     except Exception as exc:
-        return await handle_exception_async(exc, stub, ctx, vr_cls=vr_cls)
+        return await handle_exception_async(exc, stub, ctx)
 
 
-def _coerce_response(raw: Any, request_id: int, vr_cls: Any, *, status_code: int = 200) -> Any:
+def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Response:
     """Turn a handler return value into a Response object."""
-    if isinstance(raw, vr_cls):
-        if getattr(raw, "request_id", 0) == 0:
+    if isinstance(raw, Response):
+        if raw.request_id == 0:
             raw.request_id = request_id
         return raw
     if isinstance(raw, bytes):
         body = raw
     elif isinstance(raw, bytearray | memoryview):
-        if vr_cls is Response:
-            return Response.from_buffer(status_code, raw, None, request_id)
-        body = bytes(raw)
+        return Response.from_buffer(status_code, raw, None, request_id)
     elif isinstance(raw, str):
         body = raw.encode("utf-8")
     else:
         unary_tuple = _extract_unary_tuple_response(raw)
         if unary_tuple is not None:
             tup_status, tup_headers, tup_body = unary_tuple
-            return vr_cls(
+            return Response(
                 status=tup_status,
                 body=tup_body,
                 headers=tup_headers or None,
@@ -1305,7 +1291,7 @@ def _coerce_response(raw: Any, request_id: int, vr_cls: Any, *, status_code: int
                 collected = asyncio.run(_collect_async_stream_bytes(st_body))
             else:
                 collected = _collect_sync_stream_bytes(st_body)
-            return vr_cls(
+            return Response(
                 status=st_status,
                 body=collected,
                 headers=str_headers or None,
@@ -1316,12 +1302,10 @@ def _coerce_response(raw: Any, request_id: int, vr_cls: Any, *, status_code: int
             sp_status, sp_headers, sp_body = special
             sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
             if isinstance(sp_body, memoryview):
-                if vr_cls is Response:
-                    return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
-                return vr_cls(status=sp_status, body=bytes(sp_body), headers=sp_str_headers, request_id=request_id)
-            return vr_cls(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+                return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+            return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
         body = encode_json_bytes(raw)
-    return vr_cls(status=status_code, body=body, request_id=request_id)
+    return Response(status=status_code, body=body, request_id=request_id)
 
 
 def _direct_submit_status(raw: Any, default_status: int) -> int:
@@ -1355,7 +1339,6 @@ async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Ca
 def _submit_coerced(
     raw: Any,
     request_id: int,
-    vr_cls: Any,
     submit: Callable[[Any], None],
     submit_raw: Callable[..., None] | None = None,
     *,
@@ -1376,8 +1359,8 @@ def _submit_coerced(
             if on_complete is not None:
                 on_complete()
             return
-    if isinstance(raw, vr_cls):
-        if getattr(raw, "request_id", 0) == 0:
+    if isinstance(raw, Response):
+        if raw.request_id == 0:
             raw.request_id = request_id
         submit(raw)
         if on_complete is not None:
@@ -1387,7 +1370,6 @@ def _submit_coerced(
     special_outcome = _dispatch_special_return(
         raw,
         request_id,
-        vr_cls,
         submit,
         status_code=status_code,
         stream_submitter=stream_submitter,
@@ -1417,7 +1399,7 @@ def _submit_coerced(
             on_complete()
         return
 
-    submit(_coerce_response(raw, request_id, vr_cls, status_code=status_code))
+    submit(_coerce_response(raw, request_id, status_code=status_code))
     if on_complete is not None:
         on_complete()
 
@@ -1426,8 +1408,6 @@ async def _await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
     err_target: Any,
-    error_handler: Callable[..., Any] | None,
-    vr_cls: Any,
     active_submit: Callable[[Any], None],
     active_submit_raw: Callable[..., None] | None,
     status_code: int = 200,
@@ -1435,12 +1415,12 @@ async def _await_async_item(
     exception_context: ExceptionDispatchContext | None = None,
 ) -> None:
     """Await a pre-invoked handler coroutine and submit its response or policy error response."""
-    ctx = _resolve_exception_context(exception_context, error_handler, None)
+    ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
     try:
         raw = await coro
-        if ctx.before_send and _runs_before_send(raw, vr_cls):
-            response = _materialize_response(raw, request_id, vr_cls, status_code)
-            active_submit(await _run_before_send_async(response, err_target, ctx, vr_cls))
+        if ctx.before_send and _runs_before_send(raw):
+            response = _materialize_response(raw, request_id, status_code)
+            active_submit(await _run_before_send_async(response, err_target, ctx))
             return
         if active_submit_raw is not None:
             if isinstance(raw, _RAW_BUFFER_TYPES):
@@ -1449,15 +1429,14 @@ async def _await_async_item(
             if isinstance(raw, str):
                 active_submit_raw(request_id, status_code, raw.encode("utf-8"))
                 return
-        if isinstance(raw, vr_cls):
-            if getattr(raw, "request_id", 0) == 0:
+        if isinstance(raw, Response):
+            if raw.request_id == 0:
                 raw.request_id = request_id
             active_submit(raw)
             return
         special_outcome = _dispatch_special_return(
             raw,
             request_id,
-            vr_cls,
             active_submit,
             status_code=status_code,
             stream_submitter=stream_submitter,
@@ -1478,13 +1457,11 @@ async def _await_async_item(
             if ctx.before_send:
                 _notify_direct_submit(ctx, err_target, status_code)
             return
-        active_submit(_coerce_response(raw, request_id, vr_cls, status_code=status_code))
+        active_submit(_coerce_response(raw, request_id, status_code=status_code))
         if ctx.before_send:
             _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
     except Exception as exc:
-        active_submit(
-            await handle_exception_async(exc, err_target, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-        )
+        active_submit(await handle_exception_async(exc, err_target, ctx, coerce_response=_coerce_response))
 
 
 class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
@@ -1589,16 +1566,14 @@ def dispatch_batch(
     mount_runners: Sequence[tuple[str, Any, str]],
     scheduler: EventLoopPool | None = None,
     *,
-    vr_cls: Any = Response,
     mount_lookup: dict[str, tuple[Any, str]] | None = None,
     submit: Callable[[Any], None] | None = None,
     submit_raw: Callable[..., None] | None = None,
-    error_handler: Callable[..., Any] | None = None,
     executor: ThreadPoolExecutor | None = None,
     exception_context: ExceptionDispatchContext | None = None,
 ) -> None:
     """Dispatch a partitioned batch to native handlers and mounts."""
-    dispatch_ctx = _resolve_exception_context(exception_context, error_handler, None)
+    dispatch_ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
 
     active_submit = submit or submit_response
     active_submit_raw = submit_raw if submit_raw is not None else (submit_response_raw if submit is None else None)
@@ -1615,22 +1590,18 @@ def dispatch_batch(
                 status = spec.status_code
                 route_ctx = spec.exception_context
                 effective_ctx = (
-                    dispatch_ctx
-                    if route_ctx is None
-                    else _resolve_exception_context(exception_context, error_handler, route_ctx)
+                    dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
                 )
                 try:
                     raw = spec.invoker(request)
-                    if effective_ctx.before_send and _runs_before_send(raw, vr_cls):
-                        _submit_with_before_send(
-                            raw, request, req_id, status, effective_ctx, vr_cls, active_submit, scheduler
-                        )
+                    if effective_ctx.before_send and _runs_before_send(raw):
+                        _submit_with_before_send(raw, request, req_id, status, effective_ctx, active_submit, scheduler)
                     elif isinstance(raw, _RAW_BUFFER_TYPES):
                         append_raw((req_id, status, raw))
                     elif isinstance(raw, str):
                         append_raw((req_id, status, raw.encode("utf-8")))
-                    elif isinstance(raw, vr_cls):
-                        if getattr(raw, "request_id", 0) == 0:
+                    elif isinstance(raw, Response):
+                        if raw.request_id == 0:
                             raw.request_id = req_id
                         active_submit(raw)
                     elif _is_potential_special_return(raw):
@@ -1650,7 +1621,6 @@ def dispatch_batch(
                         _submit_coerced(
                             raw,
                             req_id,
-                            vr_cls,
                             active_submit,
                             active_submit_raw,
                             status_code=status,
@@ -1660,26 +1630,23 @@ def dispatch_batch(
                     else:
                         append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
                 except Exception as exc:
-                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
+                    _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
         else:
             for _idx, request, spec in partitioned.sync_native:
                 req_id = getattr(request, "request_id", 0)
                 route_ctx = spec.exception_context
                 effective_ctx = (
-                    dispatch_ctx
-                    if route_ctx is None
-                    else _resolve_exception_context(exception_context, error_handler, route_ctx)
+                    dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
                 )
                 try:
                     raw = spec.invoker(request)
-                    if effective_ctx.before_send and _runs_before_send(raw, vr_cls):
+                    if effective_ctx.before_send and _runs_before_send(raw):
                         _submit_with_before_send(
                             raw,
                             request,
                             req_id,
                             spec.status_code,
                             effective_ctx,
-                            vr_cls,
                             active_submit,
                             scheduler,
                         )
@@ -1697,7 +1664,6 @@ def dispatch_batch(
                         _submit_coerced(
                             raw,
                             req_id,
-                            vr_cls,
                             active_submit,
                             active_submit_raw,
                             status_code=spec.status_code,
@@ -1705,17 +1671,13 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
-                    _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
+                    _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
 
     if partitioned.sync_thread:
         active_exec = executor or get_worker_executor()
         for _idx, request, spec in partitioned.sync_thread:
             route_ctx = spec.exception_context
-            thread_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else _resolve_exception_context(exception_context, error_handler, route_ctx)
-            )
+            thread_ctx = dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
 
             def _dispatch_sync_item(
                 req: Any = request,
@@ -1725,10 +1687,8 @@ def dispatch_batch(
                 req_id = getattr(req, "request_id", 0)
                 try:
                     raw = s.invoker(req)
-                    if ctx.before_send and _runs_before_send(raw, vr_cls):
-                        _submit_with_before_send(
-                            raw, req, req_id, s.status_code, ctx, vr_cls, active_submit, scheduler
-                        )
+                    if ctx.before_send and _runs_before_send(raw):
+                        _submit_with_before_send(raw, req, req_id, s.status_code, ctx, active_submit, scheduler)
                     else:
                         direct_complete = (
                             functools.partial(
@@ -1743,7 +1703,6 @@ def dispatch_batch(
                         _submit_coerced(
                             raw,
                             req_id,
-                            vr_cls,
                             active_submit,
                             active_submit_raw,
                             status_code=s.status_code,
@@ -1751,31 +1710,31 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
-                    _submit_exception(exc, req, ctx, vr_cls, active_submit, scheduler)
+                    _submit_exception(exc, req, ctx, active_submit, scheduler)
 
             active_exec.submit(_dispatch_sync_item)
 
     if partitioned.async_native:
-        native_eligible = use_native_batch_submit and error_handler is None and (scheduler is None or scheduler.size == 1)
+        native_eligible = (
+            use_native_batch_submit
+            and not dispatch_ctx.has_custom_pipeline
+            and (scheduler is None or scheduler.size == 1)
+        )
         native_items: list[tuple[int, Any, int]] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
             req_id = getattr(request, "request_id", 0)
             route_ctx = spec.exception_context
-            effective_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else _resolve_exception_context(exception_context, error_handler, route_ctx)
-            )
+            effective_ctx = dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
             try:
                 coro = spec.invoker(request)
             except Exception as exc:
-                _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, scheduler)
+                _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
                 continue
             has_custom_pipeline = effective_ctx.has_custom_pipeline
             if native_eligible and not has_custom_pipeline:
                 stub = _AsyncErrorStub(req_id, getattr(request, "method", "-"), getattr(request, "path", "-"))
-                native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx, vr_cls), spec.status_code))
+                native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code))
                 continue
             err_target = (
                 request
@@ -1787,8 +1746,6 @@ def dispatch_batch(
                     coro,
                     req_id,
                     err_target,
-                    None,
-                    vr_cls,
                     active_submit,
                     active_submit_raw,
                     spec.status_code,
@@ -1828,13 +1785,11 @@ def dispatch_batch(
                         ) -> None:
                             try:
                                 raw = await a.run_single(req)
-                                _submit_coerced(
-                                    raw, getattr(req, "request_id", 0), vr_cls, active_submit, active_submit_raw
-                                )
+                                _submit_coerced(raw, getattr(req, "request_id", 0), active_submit, active_submit_raw)
                             except Exception as exc:
                                 active_submit(
                                     await handle_exception_async(
-                                        exc, req, dispatch_ctx, vr_cls=vr_cls, coerce_response=_coerce_response
+                                        exc, req, dispatch_ctx, coerce_response=_coerce_response
                                     )
                                 )
 
@@ -1854,9 +1809,7 @@ def dispatch_batch(
                                 active_submit(resp)
                             except Exception as exc:
                                 active_submit(
-                                    handle_exception_sync(
-                                        exc, req, dispatch_ctx, vr_cls=vr_cls, coerce_response=_coerce_response
-                                    )
+                                    handle_exception_sync(exc, req, dispatch_ctx, coerce_response=_coerce_response)
                                 )
 
                         executor.submit(_dispatch_wsgi_item)
@@ -1867,15 +1820,13 @@ def dispatch_batch(
                             active_submit(resp)
                         except Exception as exc:
                             active_submit(
-                                handle_exception_sync(
-                                    exc, request, dispatch_ctx, vr_cls=vr_cls, coerce_response=_coerce_response
-                                )
+                                handle_exception_sync(exc, request, dispatch_ctx, coerce_response=_coerce_response)
                             )
 
     if partitioned.unmatched:
         if _has_custom_not_found(dispatch_ctx):
             for _idx, request in partitioned.unmatched:
-                _submit_exception(NotFoundException(), request, dispatch_ctx, vr_cls, active_submit, scheduler)
+                _submit_exception(NotFoundException(), request, dispatch_ctx, active_submit, scheduler)
         elif use_native_batch_submit:
             for _idx, request in partitioned.unmatched:
                 raw_batch.append((getattr(request, "request_id", 0), 404, b"not found"))
@@ -1884,13 +1835,8 @@ def dispatch_batch(
                 req_id = getattr(request, "request_id", 0)
                 if active_submit_raw is not None:
                     active_submit_raw(req_id, 404, b"not found")
-                elif hasattr(vr_cls, "error"):
-                    try:
-                        active_submit(vr_cls.error(404, req_id))
-                    except Exception:
-                        active_submit(vr_cls(status=404, body=b"not found", request_id=req_id))
                 else:
-                    active_submit(vr_cls(status=404, body=b"not found", request_id=req_id))
+                    active_submit(Response.error(404, req_id))
 
     if raw_batch:
         submit_batch_raw(raw_batch)
@@ -2895,14 +2841,14 @@ def _is_potential_special_return(raw: Any) -> bool:
     return isinstance(raw, tuple | AsyncIterable) or hasattr(raw, "status_code") or hasattr(raw, "status")
 
 
-def _runs_before_send(raw: Any, vr_cls: Any) -> bool:
+def _runs_before_send(raw: Any) -> bool:
     """Return True when before_send hooks apply to a successful handler result.
 
     Hooks run on every fully buffered result: a native response, a JSON or byte payload, and a buffered
     response struct such as an HTMX fragment or Inertia page. Streaming, Arrow, storage, and tuple results
     keep their direct submission path.
     """
-    if isinstance(raw, vr_cls) or not _is_potential_special_return(raw):
+    if isinstance(raw, Response) or not _is_potential_special_return(raw):
         return True
     return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
 
@@ -3204,18 +3150,17 @@ def _submit_fastpath_tuple(
     sp_headers: Sequence[tuple[bytes, bytes]],
     sp_body: bytes | memoryview,
     request_id: int,
-    vr_cls: Any,
     submit: Callable[[Any], None],
 ) -> None:
     """Submit a pre-serialized (status, byte_headers, body_or_view) tuple."""
     sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
-    if isinstance(sp_body, memoryview) and vr_cls is Response:
+    if isinstance(sp_body, memoryview):
         submit(Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id))
         return
     submit(
-        vr_cls(
+        Response(
             status=sp_status,
-            body=bytes(sp_body) if isinstance(sp_body, memoryview) else sp_body,
+            body=sp_body,
             headers=sp_str_headers,
             request_id=request_id,
         )
@@ -3225,18 +3170,16 @@ def _submit_fastpath_tuple(
 async def _submit_async_storage_response(
     resp: StreamingStorageResponse,
     request_id: int,
-    vr_cls: Any = Response,
     submit: Callable[[Any], None] = submit_response,
 ) -> None:
     """Resolve an AsyncObjectStore-backed StreamingStorageResponse and submit its payload."""
     sp_status, sp_headers, sp_body = await resp.to_async_fastpath_tuple()
-    _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, vr_cls, submit)
+    _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
 
 
 def _dispatch_special_return(
     raw: Any,
     request_id: int,
-    vr_cls: Any,
     submit: Callable[[Any], None],
     *,
     status_code: int = 200,
@@ -3262,18 +3205,18 @@ def _dispatch_special_return(
             submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
             return True
     if _is_async_storage_response(raw):
-        return _submit_async_storage_response(raw, request_id, vr_cls, submit)
+        return _submit_async_storage_response(raw, request_id, submit)
 
     special = serialize_fastpath_special_result(raw, default_status=status_code)
     if special is not None:
         sp_status, sp_headers, sp_body = special
-        _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, vr_cls, submit)
+        _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
         return True
 
     unary_tuple = _extract_unary_tuple_response(raw)
     if unary_tuple is not None:
         tup_status, tup_headers, tup_body = unary_tuple
-        submit(vr_cls(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id))
+        submit(Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id))
         return True
 
     stream_match = _extract_streaming_response(raw, default_status=status_code)
@@ -3306,10 +3249,10 @@ def _try_submit_native_special_return(
 ) -> bool | Coroutine[Any, Any, None]:
     """Handle streaming, Arrow, storage, buffered struct, or tuple native handler returns from drive_native_batch."""
     if isinstance(raw, _DIRECT_SUBMIT_TYPES):
-        return _dispatch_special_return(raw, request_id, Response, submit_response, status_code=default_status)
+        return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, msgspec.Struct):
         if getattr(type(raw), "to_fastpath_tuple", None) is None:
             return False
     elif dataclasses.is_dataclass(raw):
         return False
-    return _dispatch_special_return(raw, request_id, Response, submit_response, status_code=default_status)
+    return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)

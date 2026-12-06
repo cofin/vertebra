@@ -467,7 +467,6 @@ class Worker:
         "_batch_timeout_ms",
         "_before_extensions",
         "_cgroup_quota",
-        "_error_handler",
         "_exception_context",
         "_gil_report",
         "_handlers",
@@ -525,7 +524,6 @@ class Worker:
 
         self._mounts: list[tuple[str, Any, str]] = list(mounts) if mounts else []
         self._batch_timeout_ms = batch_timeout_ms
-        self._error_handler = error_handler
         self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
         self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
         self._worker_count = worker_count
@@ -749,10 +747,7 @@ class Worker:
             all_sync_native = not has_mounts and not has_async_handlers and not has_sync_thread
             native_only = not has_mounts and not has_sync_thread
             can_use_drive_native = (
-                not all_sync_native
-                and self._error_handler is None
-                and not self._exception_context.has_custom_pipeline
-                and loop_pool.size == 1
+                not all_sync_native and not self._exception_context.has_custom_pipeline and loop_pool.size == 1
             )
 
             single_root_asgi: AsgiRunner | None = None
@@ -1107,12 +1102,7 @@ class Worker:
                 drive_native_enabled = (
                     can_use_drive_native
                     if can_use_drive_native is not None
-                    else (
-                        not all_sync_native
-                        and self._error_handler is None
-                        and not base_ctx.has_custom_pipeline
-                        and loop_pool.size == 1
-                    )
+                    else (not all_sync_native and not base_ctx.has_custom_pipeline and loop_pool.size == 1)
                 )
                 async_native_items: list[tuple[int, Any, int]] | None = None
                 async_coros: list[Coroutine[Any, Any, None]] | None = None
@@ -1128,14 +1118,12 @@ class Worker:
                             if raw_items:
                                 submit_batch_raw(raw_items)
                                 raw_items.clear()
-                            _submit_exception(NotFoundException(), req, base_ctx, Response, submit_response, loop_pool)
+                            _submit_exception(NotFoundException(), req, base_ctx, submit_response, loop_pool)
                         else:
                             append_raw((req_id, 404, b"not found"))
                         continue
                     route_ctx = spec.exception_context
-                    effective_ctx = (
-                        base_ctx if route_ctx is None else _resolve_exception_context(base_ctx, None, route_ctx)
-                    )
+                    effective_ctx = base_ctx if route_ctx is None else _resolve_exception_context(base_ctx, route_ctx)
                     if not all_sync_native and spec.is_async:
                         try:
                             coro = spec.invoker(req)
@@ -1143,7 +1131,7 @@ class Worker:
                             if raw_items:
                                 submit_batch_raw(raw_items)
                                 raw_items.clear()
-                            _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
+                            _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
                             continue
                         has_custom_pipeline = effective_ctx.has_custom_pipeline
                         if drive_native_enabled and not has_custom_pipeline:
@@ -1166,8 +1154,6 @@ class Worker:
                                     coro,
                                     req_id,
                                     err_target,
-                                    None,
-                                    Response,
                                     submit_response,
                                     submit_response_raw,
                                     status_code=spec.status_code,
@@ -1178,9 +1164,9 @@ class Worker:
                     try:
                         raw = spec.invoker(req)
                         status = spec.status_code
-                        if effective_ctx.before_send and _runs_before_send(raw, Response):
+                        if effective_ctx.before_send and _runs_before_send(raw):
                             _submit_with_before_send(
-                                raw, req, req_id, status, effective_ctx, Response, submit_response, loop_pool
+                                raw, req, req_id, status, effective_ctx, submit_response, loop_pool
                             )
                         elif isinstance(raw, _RAW_BUFFER_TYPES):
                             append_raw((req_id, status, raw))
@@ -1197,7 +1183,6 @@ class Worker:
                             _submit_coerced(
                                 raw,
                                 req_id,
-                                Response,
                                 submit_response,
                                 submit_response_raw,
                                 status_code=status,
@@ -1209,7 +1194,7 @@ class Worker:
                         if raw_items:
                             submit_batch_raw(raw_items)
                             raw_items.clear()
-                        _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
+                        _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
                 if raw_items:
                     submit_batch_raw(raw_items)
                 if async_native_items:
@@ -1260,7 +1245,6 @@ class Worker:
                 mount_lookup=mount_lookup,
                 submit=submit_response,
                 submit_raw=submit_response_raw,
-                error_handler=self._error_handler,
                 executor=executor,
                 exception_context=self._exception_context,
             )

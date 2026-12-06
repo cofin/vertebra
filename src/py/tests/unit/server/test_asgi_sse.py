@@ -189,7 +189,6 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
             _submit_coerced(
                 (200, headers_in, sync_stream()),
                 777,
-                Response,
                 unary_calls.append,
             )
         else:
@@ -201,8 +200,6 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
                 async_handler(),
                 777,
                 None,
-                None,
-                Response,
                 unary_calls.append,
                 None,
             )
@@ -340,7 +337,6 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
         _submit_coerced(
             sync_returning_async_stream(),
             992,
-            Response,
             lambda _r: None,
             scheduler=pool,
         )
@@ -385,7 +381,7 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
         total_size=len(b"storage-payload"),
         content_type="text/plain",
     )
-    _submit_coerced(sync_desc, 995, Response, submitted_responses.append, submit_raw=lambda *_: None)
+    _submit_coerced(sync_desc, 995, submitted_responses.append, submit_raw=lambda *_: None)
     assert len(submitted_responses) == 1
     assert bytes(submitted_responses[0].body) == b"storage-payload"
 
@@ -404,8 +400,6 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
         async_storage_handler(),
         996,
         None,
-        None,
-        Response,
         submitted_responses.append,
         lambda *_: None,
     )
@@ -423,7 +417,6 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
     _submit_coerced(
         BodyIteratorResponse(),
         997,
-        Response,
         submitted_responses.append,
         stream_submitter=lambda rid, st, fl, hd, bd: stream_frames.append((rid, st, fl, hd, bd)),
     )

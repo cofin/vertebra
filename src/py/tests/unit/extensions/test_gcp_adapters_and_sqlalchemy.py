@@ -35,7 +35,7 @@ import vertebra.extensions.litestar as litestar_ext
 import vertebra.extensions.starlette as starlette_ext
 from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
-from vertebra._vertebra import Request, Response, SyncGcpTokenCache
+from vertebra._vertebra import Request, SyncGcpTokenCache
 from vertebra.agent.core import PermissionDeniedError, Tool
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.runtime import ConfirmationGate
@@ -192,7 +192,7 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
     assert rust_serialized is not None
     assert rust_serialized[2] == ipc_payload
 
-    coerced = _coerce_response(cursor, 1, Response)
+    coerced = _coerce_response(cursor, 1)
     assert coerced.status == 200
     assert bytes(coerced.body) == ipc_payload
 

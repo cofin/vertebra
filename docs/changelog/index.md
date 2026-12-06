@@ -4,9 +4,14 @@ All notable changes to Vertebra are documented on this page.
 
 ## Unreleased
 
+### Changed
+
+- `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, `_resolve_exception_context`, and internal dispatch helpers, and deleted the redundant `Worker._error_handler` slot.
+
 ### Removed
 
 - Removed buffered batch dispatch (`async_mode`, `batch_timeout`, and the unused `handlers` parameter) from `vertebra.server._dispatch.dispatch_batch`, along with the internal test-only helpers `_call_handler`, `_handler_meta`, `_resolve_handler_args`, and `build_error_response`. `dispatch_batch` now always submits responses asynchronously through `submit`, `submit_raw`, or native batch submission.
+- Removed the `vr_cls` parameter from `create_exception_response`, `create_debug_response`, `create_problem_details_response`, `dispatch_batch`, `handle_exception_sync`, `handle_exception_async`, `apply_before_send_sync`, `apply_before_send_async`, and internal response-coercion and dispatch helpers; these paths now construct native `Response` instances directly, and custom `coerce_response` callbacks take `(raw, request_id, *, status_code=...)`.
 
 ## 0.11.0
 

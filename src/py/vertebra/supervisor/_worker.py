@@ -23,7 +23,6 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from vertebra._vertebra import Response
 from vertebra.cli._logging import configure_logging_from_env
 from vertebra.cli.errors import EXIT_STARTUP_FAILURE
 from vertebra.cli.plugin_registry import ensure_vertebra_integration
@@ -176,7 +175,7 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
         result = handler(body_bytes) if "body" in sig.parameters else handler()
         if inspect.isawaitable(result):
             result = await result
-        coerced = _coerce_response(result, 0, Response)
+        coerced = _coerce_response(result, 0)
         raw_headers = [
             (
                 k if isinstance(k, bytes) else k.encode("latin-1"),

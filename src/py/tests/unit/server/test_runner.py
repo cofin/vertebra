@@ -14,7 +14,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra._vertebra import Request, init_transport
+from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Controller, Router, get, handler_id, post
 from vertebra.framework.di import (
@@ -51,6 +51,7 @@ from vertebra.server._dispatch import (
     partition_batch,
     shutdown_worker_executor,
 )
+from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._gil_audit import is_free_threaded
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
 from vertebra.server.platform import ZPagesRegistry
@@ -82,35 +83,19 @@ class MockRequest:
         self.query = query
 
 
-class MockResponse:
-    """Minimal mock mimicking vertebra._vertebra.Response."""
-
-    def __init__(
-        self,
-        status: int = 200,
-        body: bytes | None = None,
-        headers: dict[str, str] | list[tuple[str, str]] | None = None,
-        request_id: int = 0,
-    ) -> None:
-        self.status = status
-        self.body = body or b""
-        self.headers = headers
-        self.request_id = request_id
-
-
 class _SubmitCollector:
     """Thread-safe submission collector using a condition variable instead of polling."""
 
     def __init__(self) -> None:
-        self.items: list[MockResponse] = []
+        self.items: list[Response] = []
         self._cond = threading.Condition()
 
-    def append(self, response: MockResponse) -> None:
+    def append(self, response: Response) -> None:
         with self._cond:
             self.items.append(response)
             self._cond.notify_all()
 
-    def wait_for(self, count: int, timeout: float = 2.0) -> list[MockResponse]:
+    def wait_for(self, count: int, timeout: float = 2.0) -> list[Response]:
         with self._cond:
             if not self._cond.wait_for(lambda: len(self.items) >= count, timeout=timeout):
                 msg = f"Timed out waiting for {count} submissions; got {len(self.items)}"
@@ -122,11 +107,10 @@ def _dispatch_collect(
     plan: BatchDispatchPlan,
     mounts: list[tuple[str, Any, str]] | None = None,
     *,
-    vr_cls: Any = MockResponse,
     pool: EventLoopPool | None = None,
     executor: ThreadPoolExecutor | None = None,
-    error_handler: Callable[..., Any] | None = None,
-) -> list[MockResponse]:
+    exception_context: ExceptionDispatchContext | None = None,
+) -> list[Response]:
     """Dispatch a plan asynchronously and wait for every expected response via _SubmitCollector."""
     expected = (
         len(plan.sync_native)
@@ -146,10 +130,9 @@ def _dispatch_collect(
             plan,
             mounts or [],
             active_pool,
-            vr_cls=vr_cls,
             submit=collector.append,
-            error_handler=error_handler,
             executor=executor,
+            exception_context=exception_context,
         )
         return collector.wait_for(expected) if expected else []
     finally:
@@ -342,7 +325,7 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
         raw_items.append((req_id, status, bytes(body), headers))
 
     plan = partition_batch(batch, handlers, [])
-    dispatch_batch(plan, [], None, vr_cls=MockResponse, submit=lambda _r: None, submit_raw=capture_raw)
+    dispatch_batch(plan, [], None, submit=lambda _r: None, submit_raw=capture_raw)
     assert raw_items == [
         (100, 200, b'{"n":1}', _JSON_CONTENT_TYPE_COMPACT),
         (200, 200, b"hello", None),
@@ -469,7 +452,7 @@ def test_dispatch_batch_asgi_mount_receives_batch() -> None:
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, mounts)
-        dispatch_batch(plan, mounts, pool, vr_cls=MockResponse, submit=lambda _r: None)
+        dispatch_batch(plan, mounts, pool, submit=lambda _r: None)
         assert batches_seen == [[1, 2]]
     finally:
         pool.stop()
@@ -480,9 +463,9 @@ def test_dispatch_batch_wsgi_mount_runs_concurrently() -> None:
     caller_tid = threading.get_ident()
     threads_seen: set[int] = set()
 
-    def mock_wsgi_adapter(req: Any) -> MockResponse:
+    def mock_wsgi_adapter(req: Any) -> Response:
         threads_seen.add(threading.get_ident())
-        return MockResponse(status=200, body=b"wsgi-ok", request_id=req.request_id)
+        return Response(status=200, body=b"wsgi-ok", request_id=req.request_id)
 
     mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_adapter, "wsgi")]
     batch = [
@@ -501,7 +484,7 @@ def test_dispatch_batch_wsgi_mount_runs_concurrently() -> None:
 def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
     """A crashing WSGI mount returns 500 for that request."""
 
-    def crashing_wsgi(req: Any) -> MockResponse:
+    def crashing_wsgi(req: Any) -> Response:
         raise RuntimeError("wsgi crash")
 
     mounts: list[tuple[str, Any, str]] = [("/legacy", crashing_wsgi, "wsgi")]
@@ -536,7 +519,6 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=collector.append,
         )
 
@@ -552,7 +534,7 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
 
 def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
     """Sync handlers submit via the submit callback immediately."""
-    submitted: list[MockResponse] = []
+    submitted: list[Response] = []
 
     def sync_h() -> dict[str, bool]:
         return {"ok": True}
@@ -566,7 +548,6 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=submitted.append,
         )
         assert len(submitted) == 1
@@ -578,7 +559,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
 
 def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
     """Unmatched requests submit 404 immediately."""
-    submitted: list[MockResponse] = []
+    submitted: list[Response] = []
     batch = [MockRequest(handler_id=999, request_id=77, path="/missing")]
     pool = EventLoopPool(size=1)
     try:
@@ -587,7 +568,6 @@ def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=submitted.append,
         )
         assert len(submitted) == 1
@@ -598,14 +578,14 @@ def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
 
 
 def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
-    """Custom error_handler is called when an async handler raises."""
+    """Custom error_handler in ExceptionDispatchContext is called when an async handler raises."""
     collector = _SubmitCollector()
 
     async def failing() -> str:
         raise ValueError("bad input")
 
-    def custom_err(request: Any, exc: Exception) -> MockResponse:
-        return MockResponse(status=422, body=str(exc).encode(), request_id=request.request_id)
+    def custom_err(request: Any, exc: Exception) -> Response:
+        return Response(status=422, body=str(exc).encode(), request_id=request.request_id)
 
     handlers = compile_handler_table({1: failing})
     batch = [MockRequest(handler_id=1, request_id=55)]
@@ -616,9 +596,8 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=collector.append,
-            error_handler=custom_err,
+            exception_context=ExceptionDispatchContext(error_handler=custom_err),
         )
         submitted = collector.wait_for(1)
         assert len(submitted) == 1
@@ -678,8 +657,8 @@ def test_run_worker_accepts_mounts_parameter() -> None:
 def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:
     """When a handler returns a Response instance directly, it is passed through with request_id set."""
 
-    def custom_resp() -> MockResponse:
-        return MockResponse(status=201, body=b"created")
+    def custom_resp() -> Response:
+        return Response(status=201, body=b"created")
 
     handlers = compile_handler_table({1: custom_resp})
     batch = [MockRequest(handler_id=1, request_id=88)]
@@ -819,7 +798,6 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=collector.append,
             executor=exec_spy,
         )
@@ -860,7 +838,6 @@ def test_memoryview_and_bytearray_responses_serialize_zero_copy() -> None:
         plan,
         [],
         None,
-        vr_cls=MockResponse,
         submit_raw=capture_raw,
     )
     assert raw_calls == [
@@ -894,7 +871,6 @@ def test_async_dispatch_unpins_request_before_await() -> None:
             plan,
             [],
             pool,
-            vr_cls=MockResponse,
             submit=collector.append,
         )
         del req
@@ -1853,7 +1829,6 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
                     plan,
                     [],
                     pool,
-                    vr_cls=MockResponse,
                     submit=collector.append,
                 )
 
@@ -1879,7 +1854,6 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
                     plan,
                     [],
                     pool,
-                    vr_cls=MockResponse,
                     submit=sync_collector.append,
                 )
 
