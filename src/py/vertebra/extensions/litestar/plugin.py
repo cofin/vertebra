@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.agent.plugin import AgentPlugin
@@ -27,7 +26,7 @@ from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -299,22 +298,6 @@ def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> 
 
 
 def _load_litestar_get() -> Callable[..., Callable[[Callable[..., Any]], Any]]:
-    mod = import_optional("litestar")
-    if mod is not None:
-        get_fn: Callable[..., Callable[[Callable[..., Any]], Any]] = mod.get
-        return get_fn
-
-    def fallback_get(path: str, **_kwargs: Any) -> Callable[[Callable[..., Any]], Any]:
-        def wrap(fn: Callable[..., Any]) -> Any:
-            return SimpleNamespace(
-                paths={path},
-                http_methods={"GET"},
-                fn=fn,
-                guards=(),
-                middleware=(),
-                opt={},
-            )
-
-        return wrap
-
-    return fallback_get
+    mod = ensure_module("litestar", package="litestar")
+    get_fn: Callable[..., Callable[[Callable[..., Any]], Any]] = mod.get
+    return get_fn

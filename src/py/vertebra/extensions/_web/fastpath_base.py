@@ -1,14 +1,12 @@
-"""Shared ASGI FastPath base class, Starlette/FastAPI request fallback, body preseeding, and response buffering."""
+"""Shared ASGI FastPath base class, Starlette request resolution, body preseeding, and response buffering."""
 
 from __future__ import annotations
 
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Self
-from urllib.parse import parse_qsl
 
 from vertebra.server._fastpath import wrap_asgi_fastpath
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -18,7 +16,6 @@ if TYPE_CHECKING:
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
     "AsgiFastPathBase",
-    "FallbackStarletteRequest",
     "get_starlette_request_cls",
     "preseed_request_body",
     "serialize_buffered_response",
@@ -128,44 +125,6 @@ class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
         raise NotImplementedError(msg)
 
 
-class FallbackStarletteRequest:
-    """Lightweight Starlette ``Request`` fallback used when ``starlette`` is not installed."""
-
-    __slots__ = ("_body", "_json", "_receive", "_send", "scope")
-
-    def __init__(self, scope: Any, receive: Any = None, send: Any = None) -> None:
-        self.scope = scope
-        self._receive = receive
-        self._send = send
-        self._body: bytes = b""
-        self._json: Any = None
-
-    @property
-    def method(self) -> str:
-        return str(self.scope.get("method", "GET"))
-
-    @property
-    def path_params(self) -> dict[str, Any]:
-        params: dict[str, Any] = self.scope.get("path_params") or {}
-        return params
-
-    @property
-    def query_params(self) -> dict[str, str]:
-        raw = self.scope.get("query_string", b"")
-        text = raw.decode("latin-1") if isinstance(raw, bytes) else str(raw)
-        if not text:
-            return {}
-        return dict(parse_qsl(text, keep_blank_values=True))
-
-    async def body(self) -> bytes:
-        return self._body
-
-    async def json(self) -> Any:
-        if self._json is None:
-            self._json = decode_json(self._body)
-        return self._json
-
-
 def serialize_buffered_response(
     response: Any,
     *,
@@ -185,7 +144,7 @@ def serialize_buffered_response(
 
 
 def get_starlette_request_cls() -> Any:
-    """Resolve and cache ``starlette.requests.Request`` when installed, or return a lightweight fallback."""
+    """Resolve and cache ``starlette.requests.Request`` via ``ensure_module``."""
     global _CACHED_STARLETTE_REQUEST_CLS
     cached = _CACHED_STARLETTE_REQUEST_CLS
     if cached is not None:
@@ -194,10 +153,8 @@ def get_starlette_request_cls() -> Any:
         cached = _CACHED_STARLETTE_REQUEST_CLS
         if cached is not None:
             return cached
-        req_mod = import_optional("starlette.requests")
-        resolved = (
-            req_mod.Request if (req_mod is not None and hasattr(req_mod, "Request")) else FallbackStarletteRequest
-        )
+        req_mod = ensure_module("starlette.requests", package="starlette")
+        resolved = req_mod.Request
         _CACHED_STARLETTE_REQUEST_CLS = resolved
         return resolved
 
@@ -227,9 +184,9 @@ def _build_buffered_response_types() -> frozenset[type]:
             cls = getattr(fastapi_mod, name, None)
             if isinstance(cls, type):
                 candidates.append(cls)
-    vertebra_fastapi_mod = import_optional("vertebra.extensions.fastapi.responses")
-    if vertebra_fastapi_mod is not None:
-        candidates.append(vertebra_fastapi_mod.MsgspecJSONResponse)
+        vertebra_fastapi_mod = import_optional("vertebra.extensions.fastapi.responses")
+        if vertebra_fastapi_mod is not None:
+            candidates.append(vertebra_fastapi_mod.MsgspecJSONResponse)
     if starlette_mod is not None:
         vertebra_starlette_mod = import_optional("vertebra.extensions.starlette.responses")
         if vertebra_starlette_mod is not None:

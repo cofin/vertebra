@@ -1858,13 +1858,45 @@ def test_advanced_alchemy_1130b3_cursor_filter_encryption_and_validation() -> No
             "AuthenticationBackend",
         ),
         (
+            "vertebra.extensions.fastapi.responses",
+            "MsgspecJSONResponse",
+            "fastapi.responses",
+            "JSONResponse",
+        ),
+        (
             "vertebra.extensions.flask.cache",
             "FlaskCachingBackend",
             "flask_caching.backends.base",
             "BaseCache",
         ),
+        (
+            "vertebra.extensions.flask.json_provider",
+            "MsgspecJSONProvider",
+            "flask.json.provider",
+            "JSONProvider",
+        ),
+        (
+            "vertebra.extensions.flask.sessions",
+            "CacheSession",
+            "flask.sessions",
+            "SessionMixin",
+        ),
+        (
+            "vertebra.extensions.flask.sessions",
+            "CacheSessionInterface",
+            "flask.sessions",
+            "SessionInterface",
+        ),
     ],
-    ids=["starlette-responses", "starlette-security", "flask-cache"],
+    ids=[
+        "starlette-responses",
+        "starlette-security",
+        "fastapi-responses",
+        "flask-cache",
+        "flask-json-provider",
+        "flask-cache-session",
+        "flask-cache-session-interface",
+    ],
 )
 def test_lazy_host_bound_classes_preserve_identity_and_metadata(
     module_path: str,

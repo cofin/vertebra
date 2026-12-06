@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import threading
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.extensions._web.fastpath_base import AsgiFastPathBase
 from vertebra.extensions.litestar._direct_plan import (
@@ -44,10 +45,12 @@ from vertebra.server._fastpath_core import (
     serialize_litestar_http_exception,
 )
 from vertebra.server._offload import is_rust_offload_active
-from vertebra.typing import Empty
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from litestar.response.base import ASGIResponse as ASGIResponse
+    from litestar.utils.scope.state import ScopeState as ScopeState
+
     from vertebra.extensions.litestar.config import VertebraConfig
 
 __all__ = (
@@ -57,6 +60,10 @@ __all__ = (
     "dispatch_handler_direct",
     "preseed_scope_body",
 )
+
+_LITESTAR_TYPES_LOCK = threading.Lock()
+_CACHED_ASGI_RESPONSE: type[Any] | None = None
+_CACHED_SCOPE_STATE: type[Any] | None = None
 
 
 class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
@@ -234,7 +241,7 @@ class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
 
 def preseed_scope_body(scope: Any, body: bytes) -> Any:
     """Pre-populate Litestar ScopeState.body on scope so await request.body() never calls AsgiReceive."""
-    connection_state = ScopeState.from_scope(scope)
+    connection_state = _get_scope_state_cls().from_scope(scope)
     connection_state.body = body
     return connection_state
 
@@ -295,7 +302,7 @@ async def dispatch_handler_direct(
             result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
             resp_cls_name = type(asgi_response).__name__
 
-            if type(asgi_response) is ASGIResponse or resp_cls_name == "ASGIResponse":
+            if type(asgi_response) is _get_asgi_response_cls() or resp_cls_name == "ASGIResponse":
                 encoded_headers = list(asgi_response.encode_headers())
                 raw_body = asgi_response.body if isinstance(asgi_response.body, bytes) else bytes(asgi_response.body)
                 if method == "HEAD":
@@ -350,53 +357,36 @@ async def dispatch_handler_direct(
         await close_scope_upload_files(scope)
 
 
-class _FallbackScopeState:
-    """Fallback ScopeState representation when the optional litestar extra is not installed."""
-
-    __slots__ = ("_form", "body", "form")
-
-    def __init__(self) -> None:
-        self.body: Any = Empty
-        self._form: Any = Empty
-        self.form: Any = Empty
-
-    @classmethod
-    def from_scope(cls, scope: Any) -> Self:
-        state = scope.setdefault("state", {})
-        existing = state.get("_ls_connection_state") if hasattr(state, "get") else None
-        if isinstance(existing, cls):
-            return existing
-        created = cls()
-        state["_ls_connection_state"] = created
-        return created
+def _get_asgi_response_cls() -> type[Any]:
+    global _CACHED_ASGI_RESPONSE
+    cached = _CACHED_ASGI_RESPONSE
+    if cached is not None:
+        return cached
+    with _LITESTAR_TYPES_LOCK:
+        cached = _CACHED_ASGI_RESPONSE
+        if cached is not None:
+            return cached
+        resp_mod = ensure_module("litestar.response.base", package="litestar")
+        resolved: type[Any] = resp_mod.ASGIResponse
+        _CACHED_ASGI_RESPONSE = resolved
+        globals()["ASGIResponse"] = resolved
+        return resolved
 
 
-class _FallbackASGIResponse:
-    """Fallback ASGIResponse representation when the optional litestar extra is not installed."""
-
-    __slots__ = ("body", "headers", "status_code")
-
-    def __init__(
-        self,
-        *,
-        body: bytes = b"",
-        status_code: int = 200,
-        headers: list[tuple[bytes, bytes]] | None = None,
-    ) -> None:
-        self.body = body
-        self.status_code = status_code
-        self.headers = headers or []
-
-    def encode_headers(self) -> list[tuple[bytes, bytes]]:
-        return list(self.headers)
-
-
-def _load_litestar_fastpath_types() -> tuple[Any, Any]:
-    resp_mod = import_optional("litestar.response.base")
-    state_mod = import_optional("litestar.utils.scope.state")
-    if resp_mod is not None and state_mod is not None:
-        return resp_mod.ASGIResponse, state_mod.ScopeState
-    return _FallbackASGIResponse, _FallbackScopeState
+def _get_scope_state_cls() -> type[Any]:
+    global _CACHED_SCOPE_STATE
+    cached = _CACHED_SCOPE_STATE
+    if cached is not None:
+        return cached
+    with _LITESTAR_TYPES_LOCK:
+        cached = _CACHED_SCOPE_STATE
+        if cached is not None:
+            return cached
+        state_mod = ensure_module("litestar.utils.scope.state", package="litestar")
+        resolved: type[Any] = state_mod.ScopeState
+        _CACHED_SCOPE_STATE = resolved
+        globals()["ScopeState"] = resolved
+        return resolved
 
 
 def _compile_routes_from_table(
@@ -489,4 +479,11 @@ def _compile_routes_from_table(
     return compiled
 
 
-ASGIResponse, ScopeState = _load_litestar_fastpath_types()
+def __getattr__(name: str) -> Any:
+    """Lazily resolve Litestar ``ASGIResponse`` and ``ScopeState`` on first access."""
+    if name == "ASGIResponse":
+        return _get_asgi_response_cls()
+    if name == "ScopeState":
+        return _get_scope_state_cls()
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
