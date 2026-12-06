@@ -6,7 +6,7 @@ import contextlib
 import os
 import types
 from collections.abc import Mapping, Sequence
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import msgspec
 
@@ -16,6 +16,12 @@ from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.django.orm import rows_to_structs
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
+
+if TYPE_CHECKING:
+    from django.db.utils import DatabaseErrorWrapper
+    from django.utils.functional import cached_property
+
+    from vertebra.db.dbapi import SyncDBAPIConnection
 
 __all__ = (
     "BackendPoolerConfig",
@@ -57,6 +63,13 @@ class DatabaseWrapperMixin:
     vendor: str = "generic"
     display_name: str = "Generic (Vertebra)"
     driver_scheme: str = "generic"
+    ping_sql: str = "SELECT 1"
+
+    if TYPE_CHECKING:
+        connection: SyncDBAPIConnection | None
+
+        @cached_property
+        def wrap_database_errors(self) -> DatabaseErrorWrapper: ...
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         normalized = dict(settings_dict)
@@ -328,6 +341,24 @@ class DatabaseWrapperMixin:
             "duckdb": 0,
         }
         return ports.get(self.vendor, 0)
+
+    def _set_autocommit(self, autocommit: bool) -> None:
+        """Set autocommit on the underlying connection."""
+        if self.connection is None:
+            return
+        with self.wrap_database_errors:
+            self.connection.autocommit = autocommit
+
+    def is_usable(self) -> bool:
+        """Verify connection liveness with a ping."""
+        if self.connection is None or self.connection.closed:
+            return False
+        try:
+            with self.connection.cursor() as cur:
+                cur.execute(self.ping_sql)
+            return True
+        except Exception:
+            return False
 
 
 _DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}

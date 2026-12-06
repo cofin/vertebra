@@ -130,20 +130,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DBAPI cursor translating ``%s`` placeholders to ``@p0`` binds."""
         _ = name
+        if self.connection is None:
+            msg = "Database connection is not open"
+            raise self.Database.InterfaceError(msg)
         return SpannerCursorWrapper(self.connection.cursor())
-
-    def _set_autocommit(self, autocommit: bool) -> None:
-        """Set autocommit on the underlying connection."""
-        with self.wrap_database_errors:
-            self.connection.autocommit = autocommit
-
-    def is_usable(self) -> bool:
-        """Verify connection liveness with a ping."""
-        if self.connection is None or getattr(self.connection, "closed", True):
-            return False
-        try:
-            with self.connection.cursor() as cur:
-                cur.execute("SELECT 1")
-            return True
-        except Exception:
-            return False
