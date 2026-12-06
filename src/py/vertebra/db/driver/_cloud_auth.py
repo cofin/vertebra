@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 import weakref
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from http.client import HTTPMessage
 from pathlib import Path
@@ -211,12 +211,7 @@ class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
     def _acquire_sync(self, now_ts: float) -> TokenSnapshot:
         if self.signer is not None:
             raw = _invoke_custom_signer(self.signer, self._signer_context(now_ts))
-            if inspect.isawaitable(raw):
-                close_coro = getattr(raw, "close", None)
-                if callable(close_coro):
-                    close_coro()
-                msg = "Async token signer cannot be used with resolve_sync(); use resolve_async()"
-                raise ImproperConfigurationError(msg)
+            _reject_awaitable(raw, "Async token signer cannot be used with resolve_sync(); use resolve_async()")
             return TokenSnapshot(token=_normalize_signed_token(raw), expires_at=now_ts + self.token_ttl_seconds)
         return self._mint_sigv4_snapshot(now_ts)
 
@@ -706,12 +701,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         scope = self._require_scope()
         if self.fetcher is not None:
             raw = self._invoke_fetcher(scope)
-            if inspect.isawaitable(raw):
-                close_coro = getattr(raw, "close", None)
-                if callable(close_coro):
-                    close_coro()
-                msg = "Async token fetcher cannot be used with resolve_sync(); use resolve_async()"
-                raise ImproperConfigurationError(msg)
+            _reject_awaitable(raw, "Async token fetcher cannot be used with resolve_sync(); use resolve_async()")
             return _normalize_entra_snapshot(raw, now_ts=now_ts)
         return self._acquire_ambient_sync(now_ts, scope)
 
@@ -1565,11 +1555,21 @@ def _normalize_signed_token(raw_token: Any) -> str:
     return cleaned
 
 
+def _reject_awaitable(raw: object, msg: str) -> None:
+    """Close a rejected coroutine and raise `ImproperConfigurationError` when `raw` is awaitable."""
+    if not inspect.isawaitable(raw):
+        return
+    close_coro = getattr(raw, "close", None)
+    if callable(close_coro):
+        close_coro()
+    raise ImproperConfigurationError(msg)
+
+
 def _resolve_snapshot_sync(
     slot: _TokenCacheSlot,
     clock: Callable[[], float] | None,
     refresh_margin_seconds: float,
-    fetch_fn: Callable[[float], Any],
+    fetch_fn: Callable[[float], TokenSnapshot],
     *,
     force_refresh: bool,
 ) -> str:
@@ -1587,25 +1587,16 @@ def _resolve_snapshot_sync(
             cached = slot.fresh_token(now, refresh_margin_seconds)
             if cached is not None:
                 return cached
-        raw = fetch_fn(now)
-        if inspect.isawaitable(raw):
-            close_coro = getattr(raw, "close", None)
-            if callable(close_coro):
-                close_coro()
-            msg = "Async token fetcher cannot be used with resolve_sync(); use resolve_async()"
-            raise ImproperConfigurationError(msg)
-        if not isinstance(raw, TokenSnapshot):
-            msg = f"Expected TokenSnapshot from token fetcher, got {type(raw).__name__}"
-            raise ImproperConfigurationError(msg)
-        slot.store(raw)
-        return raw.token
+        snapshot = fetch_fn(now)
+        slot.store(snapshot)
+        return snapshot.token
 
 
 async def _resolve_snapshot_async(
     slot: _TokenCacheSlot,
     clock: Callable[[], float] | None,
     refresh_margin_seconds: float,
-    fetch_fn: Callable[[float], Any],
+    fetch_fn: Callable[[float], Awaitable[TokenSnapshot]],
     *,
     force_refresh: bool,
 ) -> str:
@@ -1623,14 +1614,9 @@ async def _resolve_snapshot_async(
             cached = slot.fresh_token(now, refresh_margin_seconds)
             if cached is not None:
                 return cached
-        raw = fetch_fn(now)
-        if inspect.isawaitable(raw):
-            raw = await raw
-        if not isinstance(raw, TokenSnapshot):
-            msg = f"Expected TokenSnapshot from token fetcher, got {type(raw).__name__}"
-            raise ImproperConfigurationError(msg)
-        slot.store(raw)
-        return raw.token
+        snapshot = await fetch_fn(now)
+        slot.store(snapshot)
+        return snapshot.token
 
 
 def _parse_numeric_field(raw: Any, *, field_name: str) -> float:
