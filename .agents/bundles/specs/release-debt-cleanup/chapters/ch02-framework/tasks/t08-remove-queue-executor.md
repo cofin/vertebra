@@ -6,7 +6,7 @@ title: "Remove the SQL queue executor path (PA-05)"
 description: "Delete the executor= constructor argument, the PostgreSQL, Oracle, and Spanner QueueExecutor protocols, every _executor branch, the executor-only row helpers, and the test doubles that drive them."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -44,13 +44,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 5f2b1ed8
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-05 SQL queue executor removed (-1972 net LOC), 201 queue tests passed, 0 QueueExecutor hits"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 5f2b1ed8
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
