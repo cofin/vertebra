@@ -522,18 +522,21 @@ class MCPCore:
         Returns:
             The HTTP response.
         """
-        context = request.context
-        if not isinstance(context, AgentContext):
+        raw_context = request.context
+        context: AgentContext
+        if raw_context is None:
             context = AgentContext()
         elif not adopt_context:
             context = AgentContext(
-                identity=context.identity,
-                turn_id=context.turn_id,
-                progress_reporter=context.progress_reporter,
-                cancellation_token=context.cancellation_token,
-                trace_context=context.trace_context,
-                metadata=dict(context.metadata),
+                identity=raw_context.identity,
+                turn_id=raw_context.turn_id,
+                progress_reporter=raw_context.progress_reporter,
+                cancellation_token=raw_context.cancellation_token,
+                trace_context=raw_context.trace_context,
+                metadata=dict(raw_context.metadata),
             )
+        else:
+            context = raw_context
         context.metadata["mcp_http_transport"] = True
         token = bind_agent_context(context)
         try:
@@ -625,7 +628,7 @@ class MCPCore:
 
     async def handle_payload(self, raw_bytes: bytes, context: AgentContext | None = None) -> bytes | None:
         """Dispatch JSON-RPC under its caller context and restore the prior binding."""
-        context = context if isinstance(context, AgentContext) else AgentContext()
+        context = context if context is not None else AgentContext()
         token = bind_agent_context(context)
         try:
             if not raw_bytes or not raw_bytes.strip():
@@ -1017,7 +1020,7 @@ class MCPCore:
         router = self._extension_router if binding is not None else self.router
         req_params = req.params
         params_mapping = type(req_params) is dict or isinstance(req_params, Mapping)
-        if binding is not None and not params_mapping:
+        if not params_mapping:
             req = msgspec.structs.replace(req, params={})
         req_meta = req_params.get("_meta") if params_mapping else None
         req_progress_token = (
@@ -1986,20 +1989,19 @@ class MCPCore:
             return subpath in skill.files or any(file_path.startswith(f"{subpath}/") for file_path in skill.files)
         return False
 
-    async def _authorize_subscription(self, uri: str, context: Any) -> None:
+    async def _authorize_subscription(self, uri: str, context: AgentContext) -> None:
         if not isinstance(uri, str) or not uri:
             raise JSONRPCException(
                 JSONRPCError(code=PERMISSION_DENIED, message="Subscription denied for invalid resource URI")
             )
         if uri.startswith("skill://"):
-            caller = context if isinstance(context, AgentContext) else AgentContext()
             binding = self._skills_binding
-            stateless = caller.metadata.get("mcp_stateless_mode") is True
+            stateless = context.metadata.get("mcp_stateless_mode") is True
             if stateless or (binding is not None and binding.has_authorization):
                 allowed = binding is not None and (
-                    await binding.can_read_resource(uri, caller)
+                    await binding.can_read_resource(uri, context)
                     if stateless
-                    else await binding.can_read_slug_resource(uri, caller)
+                    else await binding.can_read_slug_resource(uri, context)
                 )
                 if not allowed:
                     raise JSONRPCException(
@@ -2445,12 +2447,10 @@ class MCPCore:
         self.router.register("tasks/list", self._handle_tasks_list)
         self.router.register("completion/complete", self._handle_completion)
 
-    async def _handle_initialize(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_initialize(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Negotiate a session MCP protocol revision and issue an owner-scoped session."""
-        requested = params.get("protocolVersion") if isinstance(params, Mapping) else None
-        explicit_header = (
-            context.metadata.get("mcp_explicit_protocol_version") if isinstance(context, AgentContext) else None
-        )
+        requested = params.get("protocolVersion") if params is not None else None
+        explicit_header = context.metadata.get("mcp_explicit_protocol_version")
         if isinstance(requested, str) and requested in SESSION_PROTOCOL_VERSIONS:
             negotiated_version = requested
         elif isinstance(explicit_header, str) and explicit_header in SESSION_PROTOCOL_VERSIONS:
@@ -2458,9 +2458,9 @@ class MCPCore:
         else:
             negotiated_version = MCP_SESSION_PROTOCOL_VERSION
 
-        raw_caps = params.get("capabilities") if isinstance(params, Mapping) else None
+        raw_caps = params.get("capabilities") if params is not None else None
         client_caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else {}
-        raw_info = params.get("clientInfo") if isinstance(params, Mapping) else None
+        raw_info = params.get("clientInfo") if params is not None else None
         client_info = dict(raw_info) if isinstance(raw_info, Mapping) else {}
 
         try:
@@ -2472,18 +2472,16 @@ class MCPCore:
                 log_level=self.config.default_log_level,
             )
         except SessionLimitExceededError as exc:
-            if isinstance(context, AgentContext):
-                context.metadata["mcp_http_status"] = 503
+            context.metadata["mcp_http_status"] = 503
             raise JSONRPCException(JSONRPCError(code=SESSION_CAPACITY_EXHAUSTED, message=str(exc))) from exc
 
         self.stream_broker.open_topic(session.session_id, owner_id=session.owner_id)
-        if isinstance(context, AgentContext):
-            context.session_id = session.session_id
-            context.metadata["mcp_created_session_id"] = session.session_id
-            context.metadata["mcp_negotiated_protocol_version"] = session.protocol_version
-            context.metadata["mcp_client_capabilities"] = dict(session.client_capabilities)
-            context.metadata["mcp_client_info"] = dict(session.client_info)
-            context.metadata["mcp_log_level"] = session.log_level
+        context.session_id = session.session_id
+        context.metadata["mcp_created_session_id"] = session.session_id
+        context.metadata["mcp_negotiated_protocol_version"] = session.protocol_version
+        context.metadata["mcp_client_capabilities"] = dict(session.client_capabilities)
+        context.metadata["mcp_client_info"] = dict(session.client_info)
+        context.metadata["mcp_log_level"] = session.log_level
 
         result: dict[str, Any] = {
             "protocolVersion": negotiated_version,
@@ -2494,15 +2492,14 @@ class MCPCore:
             result["instructions"] = self.config.instructions
         return result
 
-    async def _handle_ping(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_ping(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Respond to session MCP ping liveness probes."""
-        _ = (params, context)
         return {}
 
-    async def _handle_logging_set_level(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_logging_set_level(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Validate and persist a session minimum log severity level."""
         level_map: dict[str, MCPLogLevel] = {lvl: lvl for lvl in MCP_LOG_LEVELS}
-        raw_level = params.get("level") if isinstance(params, Mapping) else None
+        raw_level = params.get("level") if params is not None else None
         typed_level = level_map.get(raw_level) if isinstance(raw_level, str) else None
         if typed_level is None:
             raise JSONRPCException(
@@ -2511,18 +2508,17 @@ class MCPCore:
                     message=f"Invalid log level {raw_level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}",
                 )
             )
-        if isinstance(context, AgentContext):
-            context.metadata["mcp_log_level"] = typed_level
-            session_id = context.metadata.get("mcp_session_id") or context.session_id
-            if isinstance(session_id, str) and session_id:
-                await self.session_store.update(
-                    session_id,
-                    self.caller_owner(context),
-                    log_level=typed_level,
-                )
+        context.metadata["mcp_log_level"] = typed_level
+        session_id = context.metadata.get("mcp_session_id") or context.session_id
+        if isinstance(session_id, str) and session_id:
+            await self.session_store.update(
+                session_id,
+                self.caller_owner(context),
+                log_level=typed_level,
+            )
         return {}
 
-    async def _handle_initialized_notif(self, params: Any = None, context: Any = None) -> None:
+    async def _handle_initialized_notif(self, params: dict[str, Any] | None, context: AgentContext) -> None:
         """Process notifications/initialized confirmation."""
         return None
 
@@ -2574,16 +2570,15 @@ class MCPCore:
     def _has_protected_skills(self) -> bool:
         return self._skills_binding is not None and self._skills_binding.has_authorization
 
-    async def _combined_resources(self, context: AgentContext | None) -> list[ResourceEntry]:
+    async def _combined_resources(self, context: AgentContext) -> list[ResourceEntry]:
         merged: dict[str, ResourceEntry] = {}
         binding = self._skills_binding
         if self.config.skills_enabled and self.skill_catalog is not None:
-            caller = context or AgentContext()
             for entry in self.skill_catalog.resource_entries():
                 if (
                     binding is None
                     or not binding.has_authorization
-                    or await binding.can_read_slug_resource(entry.uri, caller)
+                    or await binding.can_read_slug_resource(entry.uri, context)
                 ):
                     merged[entry.uri] = entry
         for entry in self.registry.list_resources():
@@ -2680,26 +2675,21 @@ class MCPCore:
             return True
         return normalized in {"application/octet-stream", "application/pdf", "application/zip", "application/wasm"}
 
-    async def _handle_discover(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_discover(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Return server capability manifest and registered count summaries."""
-        resolved_ctx = context if isinstance(context, AgentContext) else current_agent_context()
-        proto_version = (
-            str(resolved_ctx.metadata.get("mcp_protocol_version", MCP_PROTOCOL_VERSION))
-            if resolved_ctx is not None
-            else MCP_PROTOCOL_VERSION
-        )
-        if resolved_ctx is not None and resolved_ctx.metadata.get("mcp_stateless_mode"):
+        proto_version = str(context.metadata.get("mcp_protocol_version", MCP_PROTOCOL_VERSION))
+        if context.metadata.get("mcp_stateless_mode"):
             payload: dict[str, Any] = {
                 "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
                 "capabilities": self._server_capabilities(protocol_version=proto_version),
             }
             if self.config.instructions:
                 payload["instructions"] = self.config.instructions
-            return self._with_meta("server/discover", payload, cacheable=True, context=resolved_ctx)
+            return self._with_meta("server/discover", payload, cacheable=True, context=context)
         tools_list = self.registry.list_specs(exposure="mcp")
-        resources_list = await self._combined_resources(resolved_ctx)
+        resources_list = await self._combined_resources(context)
         prompts_list = self._combined_prompts_map()
-        skills_list = await self._slug_skills(resolved_ctx)
+        skills_list = await self._slug_skills(context)
         return self._with_meta(
             "server/discover",
             {
@@ -2715,23 +2705,22 @@ class MCPCore:
                 },
             },
             cacheable=True,
-            context=resolved_ctx,
+            context=context,
         )
 
-    async def _handle_tools_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List registered tools with JSON-RPC cursor pagination and visibility filtering."""
-        resolved_ctx = context if isinstance(context, AgentContext) else current_agent_context()
-        cursor = params.get("cursor") if isinstance(params, Mapping) else None
+        cursor = params.get("cursor") if params is not None else None
         specs = self.registry.list_specs(exposure="mcp")
-        scopes = self._catalog_scopes(params, resolved_ctx)
+        scopes = self._catalog_scopes(params, context)
         specs = [
             spec
             for spec in specs
-            if self._mcp_tool_visible(spec, resolved_ctx) and all(spec.name in scope.tools for scope in scopes)
+            if self._mcp_tool_visible(spec, context) and all(spec.name in scope.tools for scope in scopes)
         ]
         page = paginate_sequence(specs, cursor=cursor, page_size=50)
-        supported_ui = self._client_supports_ui(resolved_ctx)
-        bindings = self._active_tool_bindings(resolved_ctx)
+        supported_ui = self._client_supports_ui(context)
+        bindings = self._active_tool_bindings(context)
         tool_dicts: list[dict[str, Any]] = []
         for spec in page.items:
             item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
@@ -2740,18 +2729,17 @@ class MCPCore:
             for scoped in scopes:
                 if (description := scoped.tools.get(spec.name)) is not None:
                     item["description"] = description
-            if resolved_ctx is not None:
-                for binding in bindings:
-                    if binding.project_tool is not None:
-                        item = binding.project_tool(item, resolved_ctx)
+            for binding in bindings:
+                if binding.project_tool is not None:
+                    item = binding.project_tool(item, context)
             tool_dicts.append(item)
 
         res: dict[str, Any] = {"tools": tool_dicts}
         if page.next_cursor is not None:
             res["nextCursor"] = page.next_cursor
-        return self._with_meta("tools/list", res, cacheable=True, context=resolved_ctx)
+        return self._with_meta("tools/list", res, cacheable=True, context=context)
 
-    async def _route_tools_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _route_tools_call(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Run ``tools/call`` for the router, whose caller stamps stateless results once."""
         return await self._handle_tools_call(params, context=context, defer_stateless_meta=True)
 
@@ -3464,22 +3452,21 @@ class MCPCore:
             payload["structuredContent"] = structured
         return payload
 
-    async def _handle_resources_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List registered static resources and projected skill entries with cursor pagination."""
-        cursor = params.get("cursor") if isinstance(params, Mapping) else None
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
-        if caller is not None and caller.metadata.get("mcp_stateless_mode"):
+        cursor = params.get("cursor") if params is not None else None
+        if context.metadata.get("mcp_stateless_mode"):
             combined = {
                 entry.uri: entry
                 for entry in (
-                    await self._skills_binding.resource_entries(caller) if self._skills_binding is not None else []
+                    await self._skills_binding.resource_entries(context) if self._skills_binding is not None else []
                 )
             }
             combined.update({entry.uri: entry for entry in self.registry.list_resources()})
             resources = [combined[uri] for uri in sorted(combined)]
         else:
-            resources = await self._combined_resources(caller)
-        scopes = self._catalog_scopes(params, caller)
+            resources = await self._combined_resources(context)
+        scopes = self._catalog_scopes(params, context)
         if scopes:
             resources = [entry for entry in resources if all(entry.uri in scope.resources for scope in scopes)]
         page = paginate_sequence(resources, cursor=cursor, page_size=50)
@@ -3491,27 +3478,26 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("resources/list", res, cacheable=True, context=context)
 
-    async def _handle_resources_read(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Read content of a static resource or matched template or skill."""
-        if not isinstance(params, Mapping) or "uri" not in params:
+        if params is None or "uri" not in params:
             msg = "Missing required 'uri' in resources/read parameters"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
         uri = str(params["uri"])
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
-        if any(uri not in scope.resources for scope in self._catalog_scopes(params, caller)):
+        if any(uri not in scope.resources for scope in self._catalog_scopes(params, context)):
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Resource is unavailable"))
-        if uri.startswith("skill://") and caller is not None and caller.metadata.get("mcp_stateless_mode"):
+        if uri.startswith("skill://") and context.metadata.get("mcp_stateless_mode"):
             if self._skills_binding is None:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resources are not available"))
-            return await self._skills_binding.read_resource(params, caller)
+            return await self._skills_binding.read_resource(params, context)
 
         if uri.startswith("skill://") and self.config.skills_enabled and self.skill_catalog is not None:
             binding = self._skills_binding
             if (
                 binding is not None
                 and binding.has_authorization
-                and not await binding.can_read_slug_resource(uri, caller or AgentContext())
+                and not await binding.can_read_slug_resource(uri, context)
             ):
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resource is unavailable"))
             try:
@@ -3551,21 +3537,21 @@ class MCPCore:
                 ) from exc
 
         with self.telemetry.span_resource(uri):
-            stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
+            stateless = bool(context.metadata.get("mcp_stateless_mode"))
             res_entry = self.registry.get_resource(uri)
             if res_entry is not None:
-                resumed = self._consume_continuation("resources/read", params, caller)
+                resumed = self._consume_continuation("resources/read", params, context)
                 if isinstance(resumed, dict):
                     return resumed
                 exec_ctx = self._context_with_continuation(
-                    caller, resumed if isinstance(resumed, MCPStepContinuation) else None
+                    context, resumed if isinstance(resumed, MCPStepContinuation) else None
                 )
                 res_val: Any = ""
                 if res_entry.reader is not None:
-                    res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, caller)
+                    res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, context)
                     rounds = 0
                     while isinstance(res_val, MCPInputRequired):
-                        if not stateless and self._has_stateful_request_channel(caller) and res_val.input_requests:
+                        if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
                             if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
@@ -3575,12 +3561,12 @@ class MCPCore:
                                     )
                                 )
                             fulfilled = await self._fulfill_stateful_input_requests(
-                                caller, res_val, timeout_s=self.config.confirmation_timeout_seconds
+                                context, res_val, timeout_s=self.config.confirmation_timeout_seconds
                             )
-                            exec_ctx = self._context_with_continuation(caller, fulfilled)
-                            res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, caller)
+                            exec_ctx = self._context_with_continuation(context, fulfilled)
+                            res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, context)
                             continue
-                        return self._issue_continuation("resources/read", params, caller, res_val)
+                        return self._issue_continuation("resources/read", params, context, res_val)
                 item: dict[str, Any] = {
                     "uri": res_entry.uri,
                     "mimeType": res_entry.mimeType,
@@ -3592,19 +3578,19 @@ class MCPCore:
 
             matched = self.registry.match_resource_template(uri)
             if matched is not None:
-                resumed_tmpl = self._consume_continuation("resources/read", params, caller)
+                resumed_tmpl = self._consume_continuation("resources/read", params, context)
                 if isinstance(resumed_tmpl, dict):
                     return resumed_tmpl
                 exec_ctx = self._context_with_continuation(
-                    caller, resumed_tmpl if isinstance(resumed_tmpl, MCPStepContinuation) else None
+                    context, resumed_tmpl if isinstance(resumed_tmpl, MCPStepContinuation) else None
                 )
                 tmpl, variables = matched
                 res_val = ""
                 if tmpl.reader is not None:
-                    res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, caller, **variables)
+                    res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, context, **variables)
                     rounds = 0
                     while isinstance(res_val, MCPInputRequired):
-                        if not stateless and self._has_stateful_request_channel(caller) and res_val.input_requests:
+                        if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
                             if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
@@ -3614,12 +3600,12 @@ class MCPCore:
                                     )
                                 )
                             fulfilled = await self._fulfill_stateful_input_requests(
-                                caller, res_val, timeout_s=self.config.confirmation_timeout_seconds
+                                context, res_val, timeout_s=self.config.confirmation_timeout_seconds
                             )
-                            exec_ctx = self._context_with_continuation(caller, fulfilled)
-                            res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, caller, **variables)
+                            exec_ctx = self._context_with_continuation(context, fulfilled)
+                            res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, context, **variables)
                             continue
-                        return self._issue_continuation("resources/read", params, caller, res_val)
+                        return self._issue_continuation("resources/read", params, context, res_val)
                 tmpl_item: dict[str, Any] = {
                     "uri": uri,
                     "mimeType": tmpl.mimeType,
@@ -3643,13 +3629,10 @@ class MCPCore:
             return {"blob": base64.b64encode(content).decode("ascii")}
         return {"text": value if isinstance(value, str) else str(value)}
 
-    async def _require_initialized_session(self, context: Any) -> tuple[MCPSession, str | None]:
+    async def _require_initialized_session(self, context: AgentContext) -> tuple[MCPSession, str | None]:
         owner_id = self.caller_owner(context)
-        session_id = None
-        if isinstance(context, AgentContext):
-            raw_sid = context.metadata.get("mcp_session_id") or context.session_id
-            if isinstance(raw_sid, str) and raw_sid:
-                session_id = raw_sid
+        raw_sid = context.metadata.get("mcp_session_id") or context.session_id
+        session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
         if not session_id:
             raise JSONRPCException(
                 JSONRPCError(
@@ -3667,10 +3650,10 @@ class MCPCore:
             )
         return session, owner_id
 
-    async def _handle_resources_subscribe(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_subscribe(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Subscribe an initialized session to updates for a resolvable, authorized resource URI."""
         session, owner_id = await self._require_initialized_session(context)
-        if not isinstance(params, Mapping) or not isinstance(params.get("uri"), str) or not params["uri"]:
+        if params is None or not isinstance(params.get("uri"), str) or not params["uri"]:
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="Missing required 'uri' in resources/subscribe parameters")
             )
@@ -3693,11 +3676,7 @@ class MCPCore:
                 owner_id,
                 subscriptions=session.subscriptions | {uri},
             )
-        if (
-            uri.startswith("skill://")
-            and isinstance(context, AgentContext)
-            and (self._skills_binding is not None and self._skills_binding.has_authorization)
-        ):
+        if uri.startswith("skill://") and self._skills_binding is not None and self._skills_binding.has_authorization:
             now = time.time_ns() // 1_000_000
             if now >= self._session_skill_cleanup_at:
                 self._session_skill_subscribers = {
@@ -3707,10 +3686,12 @@ class MCPCore:
             self._session_skill_subscribers[(session.session_id, uri)] = (session.expires_at_unix_ms, context)
         return {}
 
-    async def _handle_resources_unsubscribe(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_unsubscribe(
+        self, params: dict[str, Any] | None, context: AgentContext
+    ) -> dict[str, Any]:
         """Unsubscribe a session from resource updates idempotently."""
         session, owner_id = await self._require_initialized_session(context)
-        if not isinstance(params, Mapping) or not isinstance(params.get("uri"), str) or not params["uri"]:
+        if params is None or not isinstance(params.get("uri"), str) or not params["uri"]:
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="Missing required 'uri' in resources/unsubscribe parameters")
             )
@@ -3724,12 +3705,13 @@ class MCPCore:
             )
         return {}
 
-    async def _handle_resources_templates_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_templates_list(
+        self, params: dict[str, Any] | None, context: AgentContext
+    ) -> dict[str, Any]:
         """List registered resource URI templates and skill templates with cursor pagination."""
-        cursor = params.get("cursor") if isinstance(params, Mapping) else None
+        cursor = params.get("cursor") if params is not None else None
         templates = self._combined_resource_templates()
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
-        scopes = self._catalog_scopes(params, caller)
+        scopes = self._catalog_scopes(params, context)
         if scopes:
             templates = [entry for entry in templates if all(entry.uriTemplate in scope.resources for scope in scopes)]
         page = paginate_sequence(templates, cursor=cursor, page_size=50)
@@ -3741,9 +3723,9 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("resources/templates/list", res, cacheable=True, context=context)
 
-    async def _handle_prompts_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List registered prompt templates and opt-in skill prompts with cursor pagination."""
-        cursor = params.get("cursor") if isinstance(params, Mapping) else None
+        cursor = params.get("cursor") if params is not None else None
         prompts_map = self._combined_prompts_map()
         prompts = [prompts_map[k] for k in sorted(prompts_map.keys())]
         page = paginate_sequence(prompts, cursor=cursor, page_size=50)
@@ -3765,9 +3747,9 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("prompts/list", res, cacheable=True, context=context)
 
-    async def _handle_prompts_get(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Retrieve and instantiate an MCP prompt template."""
-        if not isinstance(params, Mapping) or "name" not in params:
+        if params is None or "name" not in params:
             msg = "Missing required 'name' in prompts/get parameters"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
@@ -3782,21 +3764,24 @@ class MCPCore:
                 msg = f"Prompt not found: {prompt_name}"
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
-            caller = context if isinstance(context, AgentContext) else current_agent_context()
-            stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
-            resumed_prompt = self._consume_continuation("prompts/get", params, caller)
+            stateless = bool(context.metadata.get("mcp_stateless_mode"))
+            resumed_prompt = self._consume_continuation("prompts/get", params, context)
             if isinstance(resumed_prompt, dict):
                 return resumed_prompt
             exec_ctx = self._context_with_continuation(
-                caller, resumed_prompt if isinstance(resumed_prompt, MCPStepContinuation) else None
+                context, resumed_prompt if isinstance(resumed_prompt, MCPStepContinuation) else None
             )
             messages: list[dict[str, Any]] = []
             if prompt_entry.getter is not None:
                 try:
-                    raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, caller, **arguments)
+                    raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, context, **arguments)
                     rounds = 0
                     while isinstance(raw_messages, MCPInputRequired):
-                        if not stateless and self._has_stateful_request_channel(caller) and raw_messages.input_requests:
+                        if (
+                            not stateless
+                            and self._has_stateful_request_channel(context)
+                            and raw_messages.input_requests
+                        ):
                             rounds += 1
                             if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
@@ -3806,14 +3791,14 @@ class MCPCore:
                                     )
                                 )
                             fulfilled = await self._fulfill_stateful_input_requests(
-                                caller, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
+                                context, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
                             )
-                            exec_ctx = self._context_with_continuation(caller, fulfilled)
+                            exec_ctx = self._context_with_continuation(context, fulfilled)
                             raw_messages = await self._invoke_with_context(
-                                prompt_entry.getter, exec_ctx, caller, **arguments
+                                prompt_entry.getter, exec_ctx, context, **arguments
                             )
                             continue
-                        return self._issue_continuation("prompts/get", params, caller, raw_messages)
+                        return self._issue_continuation("prompts/get", params, context, raw_messages)
                 except JSONRPCException:
                     raise
                 except ToolArgumentError as exc:
@@ -3845,7 +3830,7 @@ class MCPCore:
 
     async def _slug_skills(
         self,
-        context: AgentContext | None,
+        context: AgentContext,
         *,
         tags: Sequence[str] | None = None,
         query: str | None = None,
@@ -3856,10 +3841,9 @@ class MCPCore:
         binding = self._skills_binding
         if binding is None or not binding.has_authorization:
             return skills
-        caller = context or AgentContext()
-        return [skill for skill in skills if await binding.can_view_slug_skill(skill, caller)]
+        return [skill for skill in skills if await binding.can_view_slug_skill(skill, context)]
 
-    async def _handle_skills_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_skills_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List discovered skills from the configured skill catalog with filtering and pagination."""
         if self.skill_catalog is None:
             return self._with_meta("skills/list", {"skills": []}, cacheable=True, context=context)
@@ -3867,7 +3851,7 @@ class MCPCore:
         cursor: str | None = None
         parsed_tags: list[str] | None = None
         parsed_query: str | None = None
-        if isinstance(params, Mapping):
+        if params is not None:
             raw_cursor = params.get("cursor")
             cursor = str(raw_cursor) if raw_cursor is not None else None
             raw_tags = params.get("tags")
@@ -3888,8 +3872,7 @@ class MCPCore:
                     )
                 parsed_query = raw_query
 
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
-        skills = await self._slug_skills(caller, tags=parsed_tags, query=parsed_query)
+        skills = await self._slug_skills(context, tags=parsed_tags, query=parsed_query)
         page = paginate_sequence(skills, cursor=cursor, page_size=50)
         skill_items: list[dict[str, Any]] = []
         for s in page.items:
@@ -3914,9 +3897,9 @@ class MCPCore:
             payload["nextCursor"] = page.next_cursor
         return self._with_meta("skills/list", payload, cacheable=True, context=context)
 
-    async def _handle_skills_get(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_skills_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Retrieve complete skill package details by name or uri."""
-        if not isinstance(params, Mapping):
+        if params is None:
             msg = "Missing required parameters in skills/get"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
         skill_name = params.get("name") or params.get("uri")
@@ -3927,12 +3910,9 @@ class MCPCore:
             msg = "Skill catalog not configured"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
         skill = self.skill_catalog.get_skill(str(skill_name))
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
         binding = self._skills_binding
         if skill is None or (
-            binding is not None
-            and binding.has_authorization
-            and not await binding.can_view_slug_skill(skill, caller or AgentContext())
+            binding is not None and binding.has_authorization and not await binding.can_view_slug_skill(skill, context)
         ):
             msg = "Skill is unavailable"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
@@ -3956,9 +3936,9 @@ class MCPCore:
             skill_payload["_meta"] = dict(skill.meta)
         return self._with_meta("skills/get", {"skill": skill_payload}, context=context)
 
-    async def _handle_skills_read_file(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_skills_read_file(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Read a verified file inside a configured skill package (SEP-2640 ``skills/read_file``)."""
-        if not isinstance(params, Mapping):
+        if params is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing parameters in skills/read_file"))
         if self.skill_catalog is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill catalog not configured"))
@@ -4000,24 +3980,21 @@ class MCPCore:
                 )
             uri = f"{SKILL_URI_PREFIX}{raw_name}/{raw_path}"
 
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
         binding = self._skills_binding
         if binding is not None and binding.has_authorization:
-            effective_caller = caller or AgentContext()
-            allowed = await binding.can_read_slug_resource(uri, effective_caller) or await binding.can_read_resource(
-                uri, effective_caller
+            allowed = await binding.can_read_slug_resource(uri, context) or await binding.can_read_resource(
+                uri, context
             )
             if not allowed:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill file is unavailable"))
 
         if (
-            caller is not None
-            and caller.metadata.get("mcp_stateless_mode")
+            context.metadata.get("mcp_stateless_mode")
             and binding is not None
             and raw_uri
-            and await binding.can_read_resource(uri, caller)
+            and await binding.can_read_resource(uri, context)
         ):
-            return await binding.read_resource({"uri": uri}, caller)
+            return await binding.read_resource({"uri": uri}, context)
 
         try:
             descriptor = self.skill_catalog.get_file_descriptor(uri)
@@ -4056,21 +4033,18 @@ class MCPCore:
             content_item["_meta"] = content_meta
         return self._with_meta("skills/read_file", {"contents": [content_item]}, context=context)
 
-    async def _handle_resources_directory_read(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_resources_directory_read(
+        self, params: dict[str, Any] | None, context: AgentContext
+    ) -> dict[str, Any]:
         """Read directory listing for a skill package URI."""
-        if not isinstance(params, Mapping) or "uri" not in params:
+        if params is None or "uri" not in params:
             msg = "Missing required 'uri' in resources/directory/read parameters"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
         if self.skill_catalog is None:
             return self._with_meta("resources/directory/read", {"files": []}, context=context)
         uri = str(params["uri"])
-        caller = context if isinstance(context, AgentContext) else current_agent_context()
         binding = self._skills_binding
-        if (
-            binding is not None
-            and binding.has_authorization
-            and not await binding.can_read_slug_resource(uri, caller or AgentContext())
-        ):
+        if binding is not None and binding.has_authorization and not await binding.can_read_slug_resource(uri, context):
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill directory is unavailable"))
         try:
             files = self.skill_catalog.read_directory(uri)
@@ -4129,45 +4103,40 @@ class MCPCore:
             )
         )
 
-    async def _handle_tasks_get(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Retrieve task execution record by task ID."""
-        if not isinstance(params, Mapping):
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid params"))
-        task_id = params.get("taskId") or params.get("task_id")
+    @staticmethod
+    def _require_task_id(params: dict[str, Any] | None) -> str:
+        task_id = (params.get("taskId") or params.get("task_id")) if params is not None else None
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
+        return str(task_id)
+
+    async def _handle_tasks_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Retrieve task execution record by task ID."""
+        task_id = self._require_task_id(params)
         try:
-            task = await self.task_store.get(str(task_id), self.caller_owner(context))
+            task = await self.task_store.get(task_id, self.caller_owner(context))
             return self._with_meta("tasks/get", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
 
-    async def _handle_tasks_update(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_tasks_update(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Submit required inputs to resume a waiting task."""
-        if not isinstance(params, Mapping):
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid params"))
-        task_id = params.get("taskId") or params.get("task_id")
-        inputs = params.get("inputs") or {}
-        if not task_id:
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
+        task_id = self._require_task_id(params)
+        inputs = (params.get("inputs") if params is not None else None) or {}
         try:
-            task = await self.task_store.submit_input(str(task_id), self.caller_owner(context), inputs)
+            task = await self.task_store.submit_input(task_id, self.caller_owner(context), inputs)
             return self._with_meta("tasks/update", {"task": self._task_to_dict(task)})
         except (TaskLookupError, TaskStateError) as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
 
-    async def _handle_tasks_cancel(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_tasks_cancel(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Cancel an in-flight task."""
-        if not isinstance(params, Mapping):
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid params"))
-        task_id = params.get("taskId") or params.get("task_id")
-        reason = params.get("reason")
-        if not task_id:
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
+        task_id = self._require_task_id(params)
+        reason = params.get("reason") if params is not None else None
         try:
-            task, changed = await self.task_store.cancel_if_active(str(task_id), self.caller_owner(context), reason)
+            task, changed = await self.task_store.cancel_if_active(task_id, self.caller_owner(context), reason)
             if changed:
-                self.cancel_task_execution(str(task_id), reason)
+                self.cancel_task_execution(task_id, reason)
             return self._with_meta("tasks/cancel", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -4201,10 +4170,10 @@ class MCPCore:
         finally:
             self._task_contexts.pop(task_id, None)
 
-    async def _handle_tasks_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_tasks_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List tasks owned by caller."""
-        cursor = params.get("cursor") if isinstance(params, Mapping) else None
-        limit = int(params.get("limit", 50)) if isinstance(params, Mapping) else 50
+        cursor = params.get("cursor") if params is not None else None
+        limit = int(params.get("limit", 50)) if params is not None else 50
         tasks, next_cursor = await self.task_store.list_for_owner(
             self.caller_owner(context), cursor=cursor, limit=limit
         )
@@ -4213,9 +4182,9 @@ class MCPCore:
             res["nextCursor"] = next_cursor
         return self._with_meta("tasks/list", res)
 
-    async def _handle_completion(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Handle argument completion request."""
-        if not isinstance(params, Mapping):
+        if params is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid completion params"))
         ref = params.get("ref")
         argument = params.get("argument")
@@ -4272,7 +4241,7 @@ class MCPCore:
         ref_name: str,
         arg_name: str,
         arg_value: str,
-        context: Any,
+        context: AgentContext,
     ) -> Any:
         """Call a completion callback in the form its stored call shape accepts."""
         if shape is UNKNOWN_CALL_SHAPE:
