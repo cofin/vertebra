@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from typing import Any, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import anyio.to_thread
 import msgspec
 
 from vertebra.extensions._web.fastpath_base import (
     BUFFERED_RESPONSE_TYPES,
+    AsgiFastPathBase,
     get_starlette_request_cls,
     preseed_request_body,
     serialize_buffered_response,
@@ -23,7 +23,6 @@ from vertebra.server._fastpath import (
     extract_scope_body_fast,
     resolve_relative_path,
     serialize_fastpath_special_result,
-    wrap_asgi_fastpath,
 )
 from vertebra.server._fastpath_core import (
     CompiledRouteBase,
@@ -32,6 +31,9 @@ from vertebra.server._fastpath_core import (
 )
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import is_coroutine_callable
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
 
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
@@ -63,10 +65,14 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         return not self.has_middleware and not self.has_custom_exception_handlers
 
 
-class FastPath:
+class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled Starlette routes."""
 
-    __slots__ = ("_app", "_compiled_routes", "_mount_prefix", "_router_table", "_sync_to_thread")
+    __slots__ = ("_app_router", "_sync_to_thread")
+
+    _app_router: Any
+    _sync_to_thread: bool
+    _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
     def __init__(
         self,
@@ -77,71 +83,21 @@ class FastPath:
         mount_prefix: str = "",
         sync_to_thread: bool = False,
     ) -> None:
-        resolved_app = app
-        resolved_table = router_table
-        if (
-            resolved_app is None
-            and resolved_table is not None
-            and not isinstance(resolved_table, RouterTable)
-            and not hasattr(resolved_table, "match_with_params")
-            and hasattr(resolved_table, "routes")
-        ):
-            resolved_app = resolved_table
-            resolved_table = extract_routes(resolved_app)
-
-        self._app = resolved_app
-        self._mount_prefix = mount_prefix
         self._sync_to_thread = sync_to_thread
-        self._router_table: RouterTable | None = None
-        self._compiled_routes: dict[int, CompiledRoute] = {}
-        self.bind_app(resolved_app, router_table=resolved_table, compiled_routes=compiled_routes)
-
-    @property
-    def router_table(self) -> RouterTable | None:
-        """Return the extracted RouterTable."""
-        return self._router_table
-
-    @property
-    def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return the compiled route lookup table."""
-        return self._compiled_routes
+        self._app_router = None
+        super().__init__(
+            router_table,
+            app=app,
+            compiled_routes=compiled_routes,
+            mount_prefix=mount_prefix,
+        )
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = False) -> Self:
         """Construct a bound FastPath directly from a Starlette application."""
-        table = extract_routes(app)
-        compiled = compile_fastpath_routes(app, router_table=table)
-        return cls(
-            table,
-            app=app,
-            compiled_routes=compiled,
-            mount_prefix=mount_prefix,
-            sync_to_thread=sync_to_thread,
-        )
-
-    def bind_app(
-        self,
-        app: Any,
-        *,
-        router_table: Any = None,
-        compiled_routes: dict[int, CompiledRoute] | None = None,
-    ) -> None:
-        """Bind or refresh the target Starlette application, router table, and compiled routes."""
-        if app is not None:
-            self._app = app
-        if router_table is not None:
-            self._router_table = router_table
-        elif self._router_table is None and self._app is not None:
-            self._router_table = extract_routes(self._app)
-
-        if compiled_routes is not None:
-            self._compiled_routes = dict(compiled_routes)
-        elif self._router_table is not None:
-            self._compiled_routes = _compile_routes_from_table(self._router_table, self._app)
-
-    def wrap_asgi(self, fallback_app: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap an ASGI 3.0 callable so eligible HTTP requests execute via direct fastpath dispatch."""
-        return wrap_asgi_fastpath(self, fallback_app)
+        instance = super().from_app(app, mount_prefix=mount_prefix)
+        instance._sync_to_thread = sync_to_thread
+        return instance
 
     async def dispatch(
         self,
@@ -178,7 +134,7 @@ class FastPath:
 
         if self._app is not None:
             scope["app"] = self._app
-            router_obj = getattr(self._app, "router", None)
+            router_obj = self._app_router
             if router_obj is not None:
                 scope["router"] = router_obj
         scope["path_params"] = path_params
@@ -204,6 +160,17 @@ class FastPath:
                 return http_exc_resp
             raise
 
+    def _after_bind_app(self) -> None:
+        self._app_router = getattr(self._app, "router", None) if self._app is not None else None
+
+    @staticmethod
+    def _extract_routes(app: Any) -> RouterTable:
+        return extract_routes(app)
+
+    @staticmethod
+    def _compile_routes(router_table: RouterTable, app: Any) -> dict[int, CompiledRoute]:
+        return _compile_routes_from_table(router_table, app)
+
 
 def compile_fastpath_routes(
     app: Any,
@@ -213,23 +180,6 @@ def compile_fastpath_routes(
     """Compile all Starlette routes into CompiledRoute descriptors keyed by handler_id."""
     table = router_table if router_table is not None else extract_routes(app)
     return _compile_routes_from_table(table, app)
-
-
-def _strip_head_body(
-    result: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview],
-    method: str,
-) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
-    if method != "HEAD":
-        return result
-    status_code, headers, payload = result
-    out_headers = list(headers)
-    encoded_len = str(len(payload)).encode("ascii")
-    for idx, (key, _) in enumerate(out_headers):
-        if key.lower() == b"content-length":
-            out_headers[idx] = (b"content-length", encoded_len)
-            return status_code, out_headers, b""
-    out_headers.append((b"content-length", encoded_len))
-    return status_code, out_headers, b""
 
 
 async def dispatch_handler_direct(
@@ -302,6 +252,23 @@ async def dispatch_handler_direct(
         ),
         method,
     )
+
+
+def _strip_head_body(
+    result: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview],
+    method: str,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
+    if method != "HEAD":
+        return result
+    status_code, headers, payload = result
+    out_headers = list(headers)
+    encoded_len = str(len(payload)).encode("ascii")
+    for idx, (key, _) in enumerate(out_headers):
+        if key.lower() == b"content-length":
+            out_headers[idx] = (b"content-length", encoded_len)
+            return status_code, out_headers, b""
+    out_headers.append((b"content-length", encoded_len))
+    return status_code, out_headers, b""
 
 
 def _compile_routes_from_table(

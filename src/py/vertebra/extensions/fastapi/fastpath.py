@@ -6,13 +6,16 @@ import contextlib
 import inspect
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import Any, Self, cast, get_type_hints
+from typing import Any, ClassVar, Self, cast, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
 import msgspec
 
-from vertebra.extensions._web.fastpath_base import BUFFERED_RESPONSE_TYPES
+from vertebra.extensions._web.fastpath_base import (
+    BUFFERED_RESPONSE_TYPES,
+    AsgiFastPathBase,
+)
 from vertebra.extensions._web.fastpath_base import (
     get_starlette_request_cls as _get_starlette_request_cls,
 )
@@ -41,7 +44,6 @@ from vertebra.server._fastpath import (
     extract_scope_body_fast,
     resolve_relative_path,
     serialize_fastpath_special_result,
-    wrap_asgi_fastpath,
 )
 from vertebra.server._fastpath_core import (
     UNSET_DEFAULT,
@@ -154,10 +156,13 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         )
 
 
-class FastPath:
+class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled FastAPI APIRoutes."""
 
-    __slots__ = ("_app", "_compiled_routes", "_mount_prefix", "_router_table", "_sync_to_thread")
+    __slots__ = ("_sync_to_thread",)
+
+    _sync_to_thread: bool
+    _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
     def __init__(
         self,
@@ -168,67 +173,20 @@ class FastPath:
         mount_prefix: str = "",
         sync_to_thread: bool = True,
     ) -> None:
-        resolved_app = app
-        resolved_table = router_table
-        if (
-            resolved_app is None
-            and resolved_table is not None
-            and not isinstance(resolved_table, RouterTable)
-            and not hasattr(resolved_table, "match_with_params")
-            and hasattr(resolved_table, "routes")
-        ):
-            resolved_app = resolved_table
-            resolved_table = extract_routes(resolved_app)
-
-        self._app = resolved_app
-        self._mount_prefix = mount_prefix
         self._sync_to_thread = sync_to_thread
-        self._router_table: RouterTable | None = None
-        self._compiled_routes: dict[int, CompiledRoute] = {}
-        self.bind_app(resolved_app, router_table=resolved_table, compiled_routes=compiled_routes)
-
-    @property
-    def router_table(self) -> RouterTable | None:
-        """Return the extracted RouterTable."""
-        return self._router_table
-
-    @property
-    def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return the compiled route lookup table."""
-        return self._compiled_routes
+        super().__init__(
+            router_table,
+            app=app,
+            compiled_routes=compiled_routes,
+            mount_prefix=mount_prefix,
+        )
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = True) -> Self:
         """Construct a bound FastPath directly from a FastAPI application."""
-        table = extract_routes(app)
-        compiled = compile_fastpath_routes(app, router_table=table)
-        return cls(
-            table,
-            app=app,
-            compiled_routes=compiled,
-            mount_prefix=mount_prefix,
-            sync_to_thread=sync_to_thread,
-        )
-
-    def bind_app(
-        self,
-        app: Any,
-        *,
-        router_table: Any = None,
-        compiled_routes: dict[int, CompiledRoute] | None = None,
-    ) -> None:
-        """Bind or refresh the target FastAPI application, router table, and compiled routes."""
-        if app is not None:
-            self._app = app
-        if router_table is not None:
-            self._router_table = router_table
-        elif self._router_table is None and self._app is not None:
-            self._router_table = extract_routes(self._app)
-
-        if compiled_routes is not None:
-            self._compiled_routes = dict(compiled_routes)
-        elif self._router_table is not None:
-            self._compiled_routes = _compile_routes_from_table(self._router_table, self._app)
+        instance = super().from_app(app, mount_prefix=mount_prefix)
+        instance._sync_to_thread = sync_to_thread
+        return instance
 
     def wrap_asgi(self, fallback_app: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap an ASGI 3.0 callable so eligible HTTP requests execute via direct FastAPI fastpath."""
@@ -240,7 +198,7 @@ class FastPath:
                     scope[_FASTPATH_ATTEMPTED_KEY] = self_id
             await fallback_app(scope, receive, send)
 
-        return wrap_asgi_fastpath(self, _marked_fallback)
+        return super().wrap_asgi(_marked_fallback)
 
     async def dispatch(
         self,
@@ -303,6 +261,14 @@ class FastPath:
             if http_exc_resp is not None:
                 return http_exc_resp
             raise
+
+    @staticmethod
+    def _extract_routes(app: Any) -> RouterTable:
+        return extract_routes(app)
+
+    @staticmethod
+    def _compile_routes(router_table: RouterTable, app: Any) -> dict[int, CompiledRoute]:
+        return _compile_routes_from_table(router_table, app)
 
 
 def compile_fastpath_routes(

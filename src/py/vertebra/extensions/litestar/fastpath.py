@@ -8,12 +8,13 @@ import functools
 import inspect
 import threading
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Self, cast, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
 import msgspec
 
+from vertebra.extensions._web.fastpath_base import AsgiFastPathBase
 from vertebra.extensions.litestar.offload import (
     _get_handler_after_response,
     _get_handler_exception_handlers,
@@ -35,7 +36,6 @@ from vertebra.server._fastpath import (
     extract_scope_body_fast,
     resolve_relative_path,
     serialize_fastpath_special_result,
-    wrap_asgi_fastpath,
 )
 from vertebra.server._fastpath_core import (
     UNSET_DEFAULT,
@@ -106,84 +106,13 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         )
 
 
-class FastPath:
+class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled Litestar routes."""
 
-    __slots__ = ("_app", "_compiled_routes", "_direct_plans", "_mount_prefix", "_router_table")
+    __slots__ = ("_direct_plans",)
 
-    def __init__(
-        self,
-        router_table: Any = None,
-        *,
-        app: Any = None,
-        compiled_routes: dict[int, CompiledRoute] | None = None,
-        mount_prefix: str = "",
-    ) -> None:
-        resolved_app = app
-        resolved_table = router_table
-        if (
-            resolved_app is None
-            and resolved_table is not None
-            and not isinstance(resolved_table, RouterTable)
-            and not hasattr(resolved_table, "match")
-            and hasattr(resolved_table, "routes")
-        ):
-            resolved_app = resolved_table
-            resolved_table = extract_routes(resolved_app)
-
-        self._app = resolved_app
-        self._mount_prefix = mount_prefix
-        self._router_table: RouterTable | None = None
-        self._compiled_routes: dict[int, CompiledRoute] = {}
-        self._direct_plans: dict[int, DirectPlan] = {}
-        self.bind_app(resolved_app, router_table=resolved_table, compiled_routes=compiled_routes)
-
-    @property
-    def router_table(self) -> Any:
-        """Return the wrapped router table."""
-        return self._router_table
-
-    @classmethod
-    def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self:
-        """Construct a bound FastPath directly from an initialized Litestar application."""
-        table = extract_routes(app)
-        compiled = compile_fastpath_routes(app, router_table=table)
-        return cls(table, app=app, compiled_routes=compiled, mount_prefix=mount_prefix)
-
-    def bind_app(
-        self,
-        app: Any,
-        *,
-        router_table: Any = None,
-        compiled_routes: dict[int, CompiledRoute] | None = None,
-    ) -> None:
-        """Bind or refresh the target Litestar application, router table, and compiled route plans."""
-        if app is not None:
-            self._app = app
-        if router_table is not None:
-            self._router_table = router_table
-        elif self._router_table is None and self._app is not None:
-            self._router_table = extract_routes(self._app)
-
-        if compiled_routes is not None:
-            self._compiled_routes = dict(compiled_routes)
-        elif self._router_table is not None:
-            self._compiled_routes = _compile_routes_from_table(self._router_table, self._app)
-
-        plans: dict[int, DirectPlan] = {}
-        if self._router_table is not None:
-            for handler_id, entry in self._router_table.routes.items():
-                compiled = self._compiled_routes.get(handler_id)
-                if compiled is None or not compiled.is_bypass_eligible:
-                    continue
-                plan = _compile_direct_signature_plan(entry, compiled)
-                if plan is not None:
-                    plans[handler_id] = plan
-        self._direct_plans = plans
-
-    def wrap_asgi(self, fallback_app: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap an ASGI 3.0 callable so eligible HTTP requests execute via direct fastpath dispatch."""
-        return wrap_asgi_fastpath(self, fallback_app)
+    _direct_plans: dict[int, DirectPlan]
+    _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
     async def dispatch(
         self,
@@ -284,6 +213,26 @@ class FastPath:
             if http_exc_resp is not None:
                 return http_exc_resp
             raise
+
+    def _after_bind_app(self) -> None:
+        plans: dict[int, DirectPlan] = {}
+        if self._router_table is not None:
+            for handler_id, entry in self._router_table.routes.items():
+                compiled = self._compiled_routes.get(handler_id)
+                if compiled is None or not compiled.is_bypass_eligible:
+                    continue
+                plan = _compile_direct_signature_plan(entry, compiled)
+                if plan is not None:
+                    plans[handler_id] = plan
+        self._direct_plans = plans
+
+    @staticmethod
+    def _extract_routes(app: Any) -> RouterTable:
+        return extract_routes(app)
+
+    @staticmethod
+    def _compile_routes(router_table: RouterTable, app: Any) -> dict[int, CompiledRoute]:
+        return _compile_routes_from_table(router_table, app)
 
 
 def preseed_scope_body(scope: Any, body: bytes) -> Any:
