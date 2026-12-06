@@ -28,6 +28,7 @@ from vertebra.framework.problem_details import (
     ProblemDetailsPlugin,
 )
 from vertebra.framework.security import PermissionDeniedError
+from vertebra.server._dispatch import _AsyncErrorStub
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     ExceptionLogMode,
@@ -807,3 +808,28 @@ async def test_single_base_exception_group_reraises_non_exception(use_async: boo
             await handle_exception_async(fatal, req, ExceptionDispatchContext())
         else:
             handle_exception_sync(fatal, req, ExceptionDispatchContext())
+
+
+@pytest.mark.anyio
+async def test_async_error_stub_logs_method_path_and_request_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_AsyncErrorStub carries method, path, and request_id directly on the async error path."""
+    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.async_stub")
+    stub = _AsyncErrorStub(request_id=303, method="PATCH", path="/orders/303")
+    exc = _raised_error(RuntimeError("stub boom"))
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        resp = await handle_exception_async(exc, stub, ExceptionDispatchContext(), logger=logger)
+
+    assert resp.status == 500
+    assert resp.request_id == 303
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+    assert record.exc_info[0] is RuntimeError
+    msg = record.getMessage()
+    assert "PATCH" in msg
+    assert "/orders/303" in msg
+    assert "request_id=303" in msg

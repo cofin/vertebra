@@ -311,7 +311,7 @@ class _AsgiMountRunner:
                     cancel_fut.result(timeout=0.5)
         results: list[AsgiResponse] = []
         for req, fut in zip(requests, futures, strict=True):
-            req_id = getattr(req, "request_id", 0)
+            req_id = req.request_id
             if fut in not_done:
                 results.append(
                     AsgiResponse(
@@ -372,7 +372,7 @@ class _AsgiMountRunner:
             self._pool.spawn_batch(coros)
 
     async def _execute_and_submit(self, request: Any) -> None:
-        req_id = int(getattr(request, "request_id", 0))
+        req_id = request.request_id
         await self._runner._execute_and_submit(
             request,
             req_id,
@@ -1137,18 +1137,14 @@ class Worker:
                         if drive_native_enabled and not has_custom_pipeline:
                             if async_native_items is None:
                                 async_native_items = []
-                            stub = _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
+                            stub = _AsyncErrorStub(req_id, req.method, req.path)
                             async_native_items.append(
                                 (req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code)
                             )
                         else:
                             if async_coros is None:
                                 async_coros = []
-                            err_target = (
-                                req
-                                if has_custom_pipeline
-                                else _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
-                            )
+                            err_target = req if has_custom_pipeline else _AsyncErrorStub(req_id, req.method, req.path)
                             async_coros.append(
                                 _await_async_item(
                                     coro,
@@ -1251,7 +1247,7 @@ class Worker:
         finally:
             self._lame_duck.release_request(batch_len)
 
-    def _handle_reserved_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Route a reserved-handler request to WebSocket, realtime, or z-page handlers."""
         handler_id = req.handler_id
         if handler_id == _WEBSOCKET_HANDLER_ID:
@@ -1301,32 +1297,23 @@ class Worker:
             submit_stream=submit_stream_frame,
         )
 
-    def _handle_websocket_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Schedule an ASGI WebSocket bridge operation on the worker's primary event loop."""
-        req_id = int(req.request_id)
+        req_id = req.request_id
         bridge = self._ws_bridge
         if bridge is None:
             submit_response_raw(req_id, 404, b"Not Found")
             return
-        headers_obj = req.headers
-        asgi_headers = (
-            headers_obj.asgi_items()
-            if hasattr(headers_obj, "asgi_items")
-            else [(str(k).lower().encode("latin-1"), str(v).encode("latin-1")) for k, v in headers_obj.items()]
-        )
-        raw_path = bytes(getattr(req, "raw_path", b"") or b"")
-        raw_query = bytes(getattr(req, "raw_query", b"") or b"")
-        flags = int(getattr(req, "flags", 0) or 0)
-        client_val = getattr(req, "client", None)
+        client_val = req.client
         client: tuple[str, int] | None = (str(client_val[0]), int(client_val[1])) if client_val is not None else None
         ws_req = AsgiWebSocketRequest(
             request_id=req_id,
-            path=str(req.path or "/"),
-            raw_path=raw_path,
-            raw_query=raw_query,
-            headers=asgi_headers,
-            http_version=str(getattr(req, "http_version", "1.1") or "1.1"),
-            tls=bool(flags & (1 << 11)),
+            path=req.path or "/",
+            raw_path=req.raw_path,
+            raw_query=req.raw_query,
+            headers=req.headers.asgi_items(),
+            http_version=req.http_version or "1.1",
+            tls=bool(req.flags & (1 << 11)),
             client=client,
             body=bytes(req.body or b""),
         )
@@ -1340,9 +1327,9 @@ class Worker:
         fut = asyncio.run_coroutine_threadsafe(coro, loop_pool.primary_loop)
         fut.add_done_callback(_log_ws_future_error)
 
-    def _handle_realtime_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_realtime_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Schedule a realtime operation from the ingress and reply with its status and records."""
-        req_id = int(req.request_id)
+        req_id = req.request_id
         realtime = self._realtime
         if realtime is None:
             submit_response_raw(req_id, 404, b"")
@@ -1364,10 +1351,10 @@ class Worker:
         status, body = await realtime.handle(operation)
         submit_response_raw(request_id, status, body)
 
-    def _handle_zpage_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+    def _handle_zpage_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Render a diagnostic z-page request without blocking background or remote event loops."""
-        req_id = int(getattr(req, "request_id", 0))
-        path = str(getattr(req, "path", "") or "").split("?", 1)[0]
+        req_id = req.request_id
+        path = req.path.split("?", 1)[0]
         try:
             if path in ("/taskz", "/debug/zpages/tasks"):
                 running_loop = ZPagesRegistry._running_loop_or_none()

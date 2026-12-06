@@ -10,11 +10,11 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
 
-from vertebra._vertebra import Response, parse_traceparent
+from vertebra._vertebra import Request, Response, parse_traceparent
 from vertebra.framework._exceptions import (
     AfterExceptionHookHandler,
     BeforeSendHookHandler,
@@ -28,6 +28,9 @@ from vertebra.framework._exceptions import (
 )
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
+
+if TYPE_CHECKING:
+    from vertebra.server._dispatch import _AsyncErrorStub
 
 __all__ = (
     "ExceptionDispatchContext",
@@ -217,7 +220,7 @@ def classify_exception_logging(
 
 def log_exception_event(
     exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     *,
     status_code: int,
     mode: ExceptionLogMode,
@@ -252,7 +255,7 @@ def log_exception_event(
 
 def apply_before_send_sync(
     response: Any,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
@@ -278,7 +281,7 @@ def apply_before_send_sync(
 
 async def apply_before_send_async(
     response: Any,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
@@ -304,7 +307,7 @@ async def apply_before_send_async(
 
 def handle_exception_sync(
     exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -394,7 +397,7 @@ def handle_exception_sync(
 
 async def handle_exception_async(
     exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -531,7 +534,7 @@ def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
 
 
 def _build_fallback_500(
-    request: Any,
+    request: Request | _AsyncErrorStub,
     exc: Exception,
     *,
     debug: bool,
@@ -551,7 +554,7 @@ def _build_fallback_500(
 
 def _log_secondary_handler_failure(
     secondary_exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     *,
     logger: logging.Logger,
 ) -> None:
@@ -629,23 +632,22 @@ def _default_coerce_response(
     )
 
 
-def _extract_request_id(request: Any) -> int:
-    """Extract an integer request identifier from request, defaulting to 0."""
-    raw_id = getattr(request, "request_id", 0)
-    return int(raw_id) if raw_id is not None else 0
+def _extract_request_id(request: Request | _AsyncErrorStub) -> int:
+    """Return the integer request identifier from ``request``."""
+    return request.request_id
 
 
-def _extract_request_context(request: Any) -> tuple[str, str, int, str]:
+def _extract_request_context(request: Request | _AsyncErrorStub) -> tuple[str, str, int, str]:
     """Extract (method, path, request_id, trace_suffix) for structured exception logging."""
-    method = str(getattr(request, "method", "-") or "-")
-    path = str(getattr(request, "path", "-") or "-")
-    request_id = _extract_request_id(request)
+    method = request.method or "-"
+    path = request.path or "-"
+    request_id = request.request_id
     trace_id = _extract_trace_id(request)
     trace_suffix = f" trace_id={trace_id}" if trace_id else ""
     return method, path, request_id, trace_suffix
 
 
-def _extract_trace_id(request: Any) -> str | None:
+def _extract_trace_id(request: Request | _AsyncErrorStub) -> str | None:
     """Extract an active trace identifier from Vertebra TraceContext, OpenTelemetry, or request headers."""
     active_ctx = TraceContext.current()
     if active_ctx is not None and active_ctx.trace_id:

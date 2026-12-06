@@ -6,6 +6,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Changed
 
+- Server dispatch (`vertebra.server._dispatch`, `vertebra.server.worker`, and `vertebra.server._exception_policy`) now accepts only the native `Request` (and `_AsyncErrorStub` on async error paths), reading `request_id`, `method`, and `path` directly and removing per-request `principal`, `security_context`, and upload-hook attribute probes (PA-04).
 - `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, `_resolve_exception_context`, and internal dispatch helpers, and deleted the redundant `Worker._error_handler` slot.
 
 ### Removed

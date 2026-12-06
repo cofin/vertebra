@@ -273,14 +273,12 @@ def test_non_blocking_dispatch() -> None:
         await asyncio.sleep(0.1)
         return b"slow"
 
-    class Req:
-        def __init__(self, rid: int) -> None:
-            self.request_id = rid
-            self.handler_id = 1
-
     spec = compile_handler_spec(slow_handler)
     assert isinstance(hash(spec), int)
-    batch = [Req(1), Req(2)]
+    batch = [
+        Request.from_parts("GET", "/slow/1", request_id=1, handler_id=1),
+        Request.from_parts("GET", "/slow/2", request_id=2, handler_id=1),
+    ]
     partitioned = BatchDispatchPlan(async_native=[(0, batch[0], spec), (1, batch[1], spec)])
     untyped_plan: Any = partitioned
     with pytest.raises(AttributeError):
