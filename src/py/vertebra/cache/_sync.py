@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from vertebra._vertebra import ShmCache
 from vertebra.cache import _keys
 from vertebra.cache._backends import (
-    _incr_shm_handle,
     _SyncCacheBackend,
     _SyncMemoryBackend,
     _SyncObjectBackend,
@@ -17,12 +16,12 @@ from vertebra.cache._backends import (
     _SyncShmBackend,
 )
 from vertebra.cache._memory import _MemoryState
-from vertebra.cache._types import CacheStats
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from vertebra.cache._types import CacheStats
     from vertebra.db.adapters.redis._sync import SyncRedisDriver
     from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
     from vertebra.storage._store import SyncObjectStore
@@ -31,21 +30,17 @@ __all__ = ("SyncCacheStore",)
 
 
 class _BaseCacheStore:
-    """Shared cache metadata, stats snapshot, SHM counter, and initialization logic."""
+    """Shared cache metadata and initialization logic."""
 
     __slots__ = (
         "_arena_bytes",
         "_capacity",
         "_clock",
         "_default_ttl",
-        "_driver",
-        "_expirations",
-        "_hits",
         "_key_prefix",
         "_l1",
         "_l1_url",
         "_max_value_bytes",
-        "_misses",
         "_ns_dir",
         "_raw_clock",
         "_scheme",
@@ -55,12 +50,9 @@ class _BaseCacheStore:
         "_shm_name",
         "_shm_ns_prefix",
         "_state",
-        "_store",
         "_url",
     )
 
-    _driver: Any
-    _store: Any
     _l1: Any
 
     @property
@@ -122,17 +114,12 @@ class _BaseCacheStore:
         self._raw_clock = clock
         default_clock = time.time if scheme in _keys._OBJECT_SCHEMES else time.monotonic
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
-        self._hits = 0
-        self._misses = 0
-        self._expirations = 0
         self._state: _MemoryState | None = None
         self._shm: ShmCache | None = None
         self._shm_name: str | None = None
         self._shm_max_value_bytes = _keys._SHM_DEFAULT_MAX_VALUE_BYTES
         self._shm_arena_bytes = 0
         self._shm_ns_prefix = _keys._shm_namespace_prefix(validated_prefix)
-        self._driver = None
-        self._store = None
         self._ns_dir = _keys._object_store_ns_dir(validated_prefix)
         self._l1 = l1_store
         if scheme == "memory":
@@ -173,52 +160,11 @@ class _BaseCacheStore:
                 )
         return scheme, validated_prefix
 
-    def _stats_snapshot(self) -> CacheStats:
-        if self._state is not None:
-            return self._state.stats()
-        if self._shm is not None:
-            raw = self._shm.stats()
-            return CacheStats(
-                hits=raw.hits,
-                misses=raw.misses,
-                evictions=raw.evictions,
-                expirations=raw.expirations,
-                size=0,
-                capacity=self._capacity,
-            )
-        return CacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=0,
-            expirations=self._expirations,
-            size=0,
-            capacity=self._capacity,
-        )
-
     def _effective_ttl(self, ttl: float | None) -> float | None:
         return self._default_ttl if ttl is None else ttl
 
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
-
-    def _check_capped(self, maxlen: int | None = None) -> None:
-        if maxlen is not None and maxlen < 1:
-            raise ValueError("maxlen must be at least 1")
-        if self._shm is not None:
-            raise ValueError(_keys._CAPPED_SCHEME_ERROR)
-
-    def _record_hit(self) -> None:
-        if self._state is not None:
-            self._state.record_hit()
-        else:
-            self._hits += 1
-
-    def _incr_shm(self, key: str, delta: int) -> int:
-        shm = self._shm
-        if shm is None:
-            msg = "SHM cache handle is not initialized"
-            raise RuntimeError(msg)
-        return _incr_shm_handle(shm, self._key_prefix, self._default_ttl, key, delta)
 
 
 class SyncCacheStore(_BaseCacheStore):

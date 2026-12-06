@@ -32,70 +32,6 @@ __all__ = (
 )
 
 
-type _VectorType = Vector | PgVector | HalfVector | SparseVector | OracleVector | SpannerVector
-
-_NAMED_VECTOR_TYPES = (
-    PgVector,
-    HalfVector,
-    SparseVector,
-    OracleVector,
-    SpannerVector,
-)
-_VECTOR_TYPES = (Vector, *_NAMED_VECTOR_TYPES)
-
-
-def _compare_vector_types(
-    autogen_context: AutogenContext,
-    alter_column_op: AlterColumnOp,
-    conn_type: Any,
-    metadata_type: _VectorType,
-) -> PriorityDispatchResult:
-    if isinstance(conn_type, _VECTOR_TYPES):
-        meta_dim = metadata_type.dimensions
-        insp_dim = conn_type.dimensions
-        meta_prec = getattr(metadata_type, "precision", None)
-        insp_prec = getattr(conn_type, "precision", None)
-        if insp_dim != meta_dim or insp_prec != meta_prec:
-            alter_column_op.modify_type = metadata_type
-        return PriorityDispatchResult.STOP
-    inspected_str = str(conn_type).upper()
-    dialect_name = getattr(getattr(autogen_context, "dialect", None), "name", "").lower()
-    if "VECTOR" in inspected_str:
-        meta_dim = metadata_type.dimensions
-        if meta_dim is not None and str(meta_dim) not in inspected_str:
-            alter_column_op.modify_type = metadata_type
-        return PriorityDispatchResult.STOP
-    if inspected_str == "BLOB" and dialect_name == "sqlite":
-        return PriorityDispatchResult.STOP
-    if inspected_str.startswith("ARRAY") and dialect_name in ("spanner", "bigquery"):
-        return PriorityDispatchResult.STOP
-    alter_column_op.modify_type = metadata_type
-    return PriorityDispatchResult.STOP
-
-
-def _compare_json_types(
-    autogen_context: AutogenContext,
-    alter_column_op: AlterColumnOp,
-    conn_type: Any,
-    metadata_type: Any,
-) -> PriorityDispatchResult:
-    if isinstance(conn_type, MsgspecJSON):
-        return PriorityDispatchResult.STOP
-    inspected_str = str(conn_type).upper()
-    dialect = getattr(autogen_context, "dialect", None)
-    dialect_name = getattr(dialect, "name", "").lower()
-    if inspected_str in ("JSON", "JSONB", "OSON") or "JSON" in inspected_str:
-        return PriorityDispatchResult.STOP
-    if dialect_name == "mssql" and inspected_str in ("NVARCHAR", "NVARCHAR(MAX)", "TEXT"):
-        return PriorityDispatchResult.STOP
-    if dialect_name == "oracle" and isinstance(conn_type, sqltypes.BLOB):
-        sv = getattr(dialect, "server_version_info", None)
-        if sv is not None and sv[0] < 21:
-            return PriorityDispatchResult.STOP
-    alter_column_op.modify_type = metadata_type
-    return PriorityDispatchResult.STOP
-
-
 def compare_column_types(
     autogen_context: AutogenContext,
     alter_column_op: AlterColumnOp,
@@ -173,6 +109,70 @@ def register_alembic_hooks() -> None:
     """Register Alembic 1.18+ column and table comparator hooks."""
     comparators.dispatch_for("column", subgroup="types", priority=DispatchPriority.FIRST)(compare_column_types)
     comparators.dispatch_for("table")(compare_table_options)
+
+
+type _VectorType = Vector | PgVector | HalfVector | SparseVector | OracleVector | SpannerVector
+
+_NAMED_VECTOR_TYPES = (
+    PgVector,
+    HalfVector,
+    SparseVector,
+    OracleVector,
+    SpannerVector,
+)
+_VECTOR_TYPES = (Vector, *_NAMED_VECTOR_TYPES)
+
+
+def _compare_vector_types(
+    autogen_context: AutogenContext,
+    alter_column_op: AlterColumnOp,
+    conn_type: Any,
+    metadata_type: _VectorType,
+) -> PriorityDispatchResult:
+    if isinstance(conn_type, _VECTOR_TYPES):
+        meta_dim = metadata_type.dimensions
+        insp_dim = conn_type.dimensions
+        meta_prec = getattr(metadata_type, "precision", None)
+        insp_prec = getattr(conn_type, "precision", None)
+        if insp_dim != meta_dim or insp_prec != meta_prec:
+            alter_column_op.modify_type = metadata_type
+        return PriorityDispatchResult.STOP
+    inspected_str = str(conn_type).upper()
+    dialect_name = getattr(getattr(autogen_context, "dialect", None), "name", "").lower()
+    if "VECTOR" in inspected_str:
+        meta_dim = metadata_type.dimensions
+        if meta_dim is not None and str(meta_dim) not in inspected_str:
+            alter_column_op.modify_type = metadata_type
+        return PriorityDispatchResult.STOP
+    if inspected_str == "BLOB" and dialect_name == "sqlite":
+        return PriorityDispatchResult.STOP
+    if inspected_str.startswith("ARRAY") and dialect_name in ("spanner", "bigquery"):
+        return PriorityDispatchResult.STOP
+    alter_column_op.modify_type = metadata_type
+    return PriorityDispatchResult.STOP
+
+
+def _compare_json_types(
+    autogen_context: AutogenContext,
+    alter_column_op: AlterColumnOp,
+    conn_type: Any,
+    metadata_type: Any,
+) -> PriorityDispatchResult:
+    if isinstance(conn_type, MsgspecJSON):
+        return PriorityDispatchResult.STOP
+    inspected_str = str(conn_type).upper()
+    dialect = getattr(autogen_context, "dialect", None)
+    dialect_name = getattr(dialect, "name", "").lower()
+    if inspected_str in ("JSON", "JSONB", "OSON") or "JSON" in inspected_str:
+        return PriorityDispatchResult.STOP
+    if dialect_name == "mssql" and inspected_str in ("NVARCHAR", "NVARCHAR(MAX)", "TEXT"):
+        return PriorityDispatchResult.STOP
+    if dialect_name == "oracle" and isinstance(conn_type, sqltypes.BLOB):
+        sv = getattr(dialect, "server_version_info", None)
+        if sv is not None and sv[0] < 21:
+            return PriorityDispatchResult.STOP
+    alter_column_op.modify_type = metadata_type
+    return PriorityDispatchResult.STOP
 
 
 register_alembic_hooks()

@@ -55,9 +55,8 @@ from vertebra.storage._files import (
     SyncReadableFile,
     SyncWritableFile,
 )
-from vertebra.storage._signing import _derive_signing_from_config, _ObjectStoreSigner
-from vertebra.typing import ImproperConfigurationError, IntegrityError, MissingDependencyError, PreconditionError
-from vertebra.utils.module_loader import import_optional
+from vertebra.storage._signing import _derive_signing_from_config, _ensure_native_module, _ObjectStoreSigner
+from vertebra.typing import ImproperConfigurationError, IntegrityError, PreconditionError
 
 if TYPE_CHECKING:
     from vertebra._storage import AsyncObjectStore as NativeAsyncObjectStore
@@ -680,14 +679,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     @classmethod
     def _ensure_native_module(cls) -> Any:
-        native_mod = import_optional("vertebra._storage")
-        if native_mod is None:
-            raise MissingDependencyError(
-                "vertebra._storage",
-                install_package="vertebra-core[storage]",
-                extra="storage",
-            )
-        return native_mod
+        return _ensure_native_module()
 
     @staticmethod
     def _normalize_key(path: str) -> str:

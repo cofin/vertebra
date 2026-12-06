@@ -47,12 +47,6 @@ __all__ = (
 )
 
 _MAX_RDS_IAM_TTL_SECONDS: Final[int] = 900
-_MAX_DSQL_IAM_TTL_SECONDS: Final[int] = 604_800
-_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS: Final[float] = 5.0
-_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS: Final[float] = 1.0
-_DEFAULT_AWS_ECS_ENDPOINT: Final[str] = "http://169.254.170.2"
-_DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
-_DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
 
 
 class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
@@ -69,6 +63,33 @@ class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
     token_ttl_seconds: int = _MAX_RDS_IAM_TTL_SECONDS
     clock: Callable[[], float] | None = None
     signer: Callable[..., Any] | None = None
+
+    def resolve_sync(self, *, force_refresh: bool = False) -> str:
+        """Synchronously return a cached or freshly signed AWS IAM database token."""
+        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        return _resolve_snapshot_sync(
+            slot,
+            self.clock,
+            self.refresh_margin_seconds,
+            self._acquire_sync,
+            force_refresh=force_refresh,
+        )
+
+    async def resolve_async(self, *, force_refresh: bool = False) -> str:
+        """Asynchronously return a cached or freshly signed AWS IAM database token without blocking the loop."""
+        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        return await _resolve_snapshot_async(
+            slot,
+            self.clock,
+            self.refresh_margin_seconds,
+            self._acquire_async,
+            force_refresh=force_refresh,
+        )
+
+    def invalidate(self) -> None:
+        """Invalidate the cached AWS IAM token snapshot."""
+        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        slot.clear()
 
     def _init_aws_provider(self, *, max_ttl_seconds: int) -> None:
         normalized_region = _validate_timing_bounds(
@@ -102,33 +123,6 @@ class _BaseAwsSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             f"refresh_margin_seconds={self.refresh_margin_seconds!r}, "
             f"token_ttl_seconds={self.token_ttl_seconds!r})"
         )
-
-    def resolve_sync(self, *, force_refresh: bool = False) -> str:
-        """Synchronously return a cached or freshly signed AWS IAM database token."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
-        return _resolve_snapshot_sync(
-            slot,
-            self.clock,
-            self.refresh_margin_seconds,
-            self._acquire_sync,
-            force_refresh=force_refresh,
-        )
-
-    async def resolve_async(self, *, force_refresh: bool = False) -> str:
-        """Asynchronously return a cached or freshly signed AWS IAM database token without blocking the loop."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
-        return await _resolve_snapshot_async(
-            slot,
-            self.clock,
-            self.refresh_margin_seconds,
-            self._acquire_async,
-            force_refresh=force_refresh,
-        )
-
-    def invalidate(self) -> None:
-        """Invalidate the cached AWS IAM token snapshot."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
-        slot.clear()
 
     def _signer_context(self, now_ts: float) -> dict[str, Any]:
         raise NotImplementedError
@@ -266,6 +260,14 @@ class AwsAuroraDsqlIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_
 
     def _sigv4_params(self) -> tuple[str, str, str, str | None]:
         return self.hostname, "dsql", "DbConnectAdmin" if self.admin else "DbConnect", None
+
+
+_MAX_DSQL_IAM_TTL_SECONDS: Final[int] = 604_800
+_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS: Final[float] = 5.0
+_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS: Final[float] = 1.0
+_DEFAULT_AWS_ECS_ENDPOINT: Final[str] = "http://169.254.170.2"
+_DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
+_DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
 
 
 class _ResolvedAwsCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):

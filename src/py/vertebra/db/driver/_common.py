@@ -21,17 +21,9 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
-    from vertebra.extensions.broker._lease import (
-        AsyncBrokerLeaseSource,
-        SyncBrokerLeaseSource,
-    )
-    from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, SyncSHMBrokerTransport
-
-type DriverBroker = (
-    LeaseBroker | SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
-)
+type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
 
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
@@ -63,85 +55,6 @@ SPANGRES_DIALECT_TAG: Final[int] = 9
 REDIS_DIALECT_TAG: Final[int] = 10
 VALKEY_DIALECT_TAG: Final[int] = 11
 DATAFUSION_DIALECT_TAG: Final[int] = 12
-
-_DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
-"""Seconds a checkout waits for a shared connection lease when the config sets no ``acquire_timeout``."""
-
-_BROKER_NONE: Final[int] = 0
-_BROKER_NATIVE: Final[int] = 1
-_BROKER_SYNC_TRANSPORT: Final[int] = 2
-_BROKER_ASYNC_TRANSPORT: Final[int] = 3
-_BROKER_SYNC_SOURCE: Final[int] = 4
-_BROKER_ASYNC_SOURCE: Final[int] = 5
-
-_CACHED_PID: int = os.getpid()
-
-
-def _refresh_cached_pid() -> None:
-    """Refresh the cached worker PID in child processes after ``os.fork()``."""
-    global _CACHED_PID
-    _CACHED_PID = os.getpid()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_refresh_cached_pid)
-
-
-@runtime_checkable
-class _SyncTeardownLease(Protocol):
-    """Lease handle exposing synchronous teardown via ``release_sync()``."""
-
-    def release_sync(self) -> Any:
-        """Release the lease synchronously."""
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    """Lease handle exposing a ``release()`` method."""
-
-    def release(self) -> Any:
-        """Release the lease."""
-
-
-@runtime_checkable
-class _BrokerLeaseSourceShape(Protocol):
-    """Structural shape shared by ``SyncBrokerLeaseSource`` and ``AsyncBrokerLeaseSource``."""
-
-    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> Any:
-        """Acquire a lease from the source."""
-
-    def quarantine(self, lease: Any, /) -> Any:
-        """Quarantine a broken lease."""
-
-
-def _classify_driver_broker(broker: object) -> int:
-    """Validate and classify a driver broker once when bound to a driver."""
-    if broker is None:
-        return _BROKER_NONE
-    if isinstance(broker, LeaseBroker):
-        return _BROKER_NATIVE
-    transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
-    if transport_mod is not None:
-        sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
-        if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
-            return _BROKER_SYNC_TRANSPORT
-        async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
-        if async_transport_cls is not None and isinstance(broker, async_transport_cls):
-            return _BROKER_ASYNC_TRANSPORT
-    if (
-        isinstance(broker, _BrokerLeaseSourceShape)
-        and callable(broker.acquire)
-        and callable(broker.quarantine)
-    ):
-        if is_coroutine_callable(broker.acquire):
-            return _BROKER_ASYNC_SOURCE
-        return _BROKER_SYNC_SOURCE
-    msg = (
-        f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-        "or AsyncBrokerLeaseSource"
-    )
-    raise TypeError(msg)
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
@@ -183,13 +96,6 @@ class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
         mod = ensure_module(self.driver_module)
         return getattr(mod, self.sync_driver_name), getattr(mod, self.async_driver_name)
 
-    def _resolve_registry_broker(self, registry: Any) -> DriverBroker | None:
-        """Return the broker configured on this config or inherited from ``registry``."""
-        broker = getattr(self, "broker", None)
-        if broker is None and registry is not None:
-            broker = getattr(registry, "_broker", None)
-        return cast("DriverBroker | None", broker)
-
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate the synchronous driver for this configuration."""
         sync_cls, _ = self.resolve_driver_classes()
@@ -199,6 +105,13 @@ class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
         """Instantiate the asynchronous driver for this configuration."""
         _, async_cls = self.resolve_driver_classes()
         return async_cls(self, broker=self._resolve_registry_broker(registry))
+
+    def _resolve_registry_broker(self, registry: Any) -> DriverBroker | None:
+        """Return the broker configured on this config or inherited from ``registry``."""
+        broker = getattr(self, "broker", None)
+        if broker is None and registry is not None:
+            broker = getattr(registry, "_broker", None)
+        return cast("DriverBroker | None", broker)
 
 
 class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
@@ -266,9 +179,9 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
                 raise self._lease_timeout_error(wait_ms)
             return lease
         if kind == _BROKER_SYNC_TRANSPORT:
-            return cast("SyncSHMBrokerTransport", broker).acquire(_CACHED_PID, wait_ms)
+            return cast("_SyncTransportShape", broker).acquire(_CACHED_PID, wait_ms)
         if kind == _BROKER_SYNC_SOURCE:
-            lease = cast("SyncBrokerLeaseSource", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
+            lease = cast("_BrokerLeaseSourceShape", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
@@ -313,9 +226,9 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
                     raise self._lease_timeout_error(wait_ms)
                 await native.wait_for_wake_async(seq, remaining_ms)
         if kind == _BROKER_ASYNC_TRANSPORT:
-            return await cast("AsyncSHMBrokerTransport", broker).acquire(_CACHED_PID, wait_ms)
+            return await cast("_AsyncTransportShape", broker).acquire(_CACHED_PID, wait_ms)
         if kind == _BROKER_ASYNC_SOURCE:
-            lease = await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
+            lease = await cast("_BrokerLeaseSourceShape", broker).acquire(bind_key="default", worker_id=_CACHED_PID)
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
@@ -392,6 +305,109 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         if ctx is not None:
             return f"{sql} /*traceparent='{ctx.format()}'*/"
         return sql
+
+
+_DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
+"""Seconds a checkout waits for a shared connection lease when the config sets no ``acquire_timeout``."""
+
+_BROKER_NONE: Final[int] = 0
+_BROKER_NATIVE: Final[int] = 1
+_BROKER_SYNC_TRANSPORT: Final[int] = 2
+_BROKER_ASYNC_TRANSPORT: Final[int] = 3
+_BROKER_SYNC_SOURCE: Final[int] = 4
+_BROKER_ASYNC_SOURCE: Final[int] = 5
+
+_CACHED_PID: int = os.getpid()
+
+
+def _cached_pid() -> int:
+    """Return the process PID cached across calls and refreshed after ``os.fork()``."""
+    return _CACHED_PID
+
+
+def _refresh_cached_pid() -> None:
+    """Refresh the cached worker PID in child processes after ``os.fork()``."""
+    global _CACHED_PID
+    _CACHED_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_refresh_cached_pid)
+
+
+@runtime_checkable
+class _SyncTeardownLease(Protocol):
+    """Lease handle exposing synchronous teardown via ``release_sync()``."""
+
+    def release_sync(self) -> Any:
+        """Release the lease synchronously."""
+
+
+@runtime_checkable
+class _ReleasableLease(Protocol):
+    """Lease handle exposing a ``release()`` method."""
+
+    def release(self) -> Any:
+        """Release the lease."""
+
+
+class _SyncTransportShape(Protocol):
+    """Structural shape of ``SyncSHMBrokerTransport``."""
+
+    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Any:
+        """Acquire a lease synchronously."""
+
+    def quarantine(self, target: Any, /) -> Any:
+        """Quarantine a broken lease."""
+
+
+class _AsyncTransportShape(Protocol):
+    """Structural shape of ``AsyncSHMBrokerTransport``."""
+
+    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Awaitable[Any]:
+        """Acquire a lease asynchronously."""
+        ...
+
+    def quarantine(self, target: Any, /) -> Awaitable[Any]:
+        """Quarantine a broken lease."""
+        ...
+
+
+@runtime_checkable
+class _BrokerLeaseSourceShape(Protocol):
+    """Structural shape shared by ``SyncBrokerLeaseSource`` and ``AsyncBrokerLeaseSource``."""
+
+    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> Any:
+        """Acquire a lease from the source."""
+
+    def quarantine(self, lease: Any, /) -> Any:
+        """Quarantine a broken lease."""
+
+
+def _classify_driver_broker(broker: object) -> int:
+    """Validate and classify a driver broker once when bound to a driver."""
+    if broker is None:
+        return _BROKER_NONE
+    if isinstance(broker, LeaseBroker):
+        return _BROKER_NATIVE
+    transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
+    if transport_mod is not None:
+        sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
+        if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
+            return _BROKER_SYNC_TRANSPORT
+        async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
+        if async_transport_cls is not None and isinstance(broker, async_transport_cls):
+            return _BROKER_ASYNC_TRANSPORT
+    if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
+        if is_coroutine_callable(broker.acquire):
+            return _BROKER_ASYNC_SOURCE
+        return _BROKER_SYNC_SOURCE
+    msg = (
+        f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "or AsyncBrokerLeaseSource"
+    )
+    raise TypeError(msg)
 
 
 def _release_lease(broker: DriverBroker | None, lease: Any) -> None:

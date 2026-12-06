@@ -23,123 +23,17 @@ import anyio
 
 import vertebra._vertebra as _native_vertebra
 from vertebra._vertebra import (
-    CloudSQLDialer as _NativeCloudSQLDialer,
-)
-from vertebra._vertebra import (
-    DataError as _NativeDataError,
-)
-from vertebra._vertebra import (
-    GoogleCloudAuthError as _NativeGoogleCloudAuthError,
-)
-from vertebra._vertebra import (
-    IntegrityError as _NativeIntegrityError,
-)
-from vertebra._vertebra import (
-    InterfaceError as _NativeInterfaceError,
-)
-from vertebra._vertebra import (
-    InternalError as _NativeInternalError,
-)
-from vertebra._vertebra import (
-    NotFoundError as _NativeNotFoundError,
-)
-from vertebra._vertebra import (
-    NotSupportedError as _NativeNotSupportedError,
-)
-from vertebra._vertebra import (
-    ProgrammingError as _NativeProgrammingError,
+    CloudSQLDialer,
+    DataError,
+    GoogleCloudAuthError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotFoundError,
+    NotSupportedError,
+    ProgrammingError,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
-
-logger = logging.getLogger("vertebra.db.dialer")
-
-VALID_GCP_IP_TYPES: Final[frozenset[str]] = frozenset({"PUBLIC", "PRIVATE", "PSC"})
-DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
-DEFAULT_CONNECTOR_RETRY_DELAY: Final[float] = 0.5
-DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
-
-_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
-_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
-_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
-_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
-    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
-)
-_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ABORTED",
-        "DEADLINE_EXCEEDED",
-        "RESOURCE_EXHAUSTED",
-        "UNAVAILABLE",
-    }
-)
-_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ALREADY_EXISTS",
-        "CANCELLED",
-        "DATA_LOSS",
-        "FAILED_PRECONDITION",
-        "INVALID_ARGUMENT",
-        "NOT_FOUND",
-        "OUT_OF_RANGE",
-        "PERMISSION_DENIED",
-        "UNAUTHENTICATED",
-        "UNIMPLEMENTED",
-    }
-)
-_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AlreadyExists",
-    "BadRequest",
-    "Cancelled",
-    "Conflict",
-    "DataLoss",
-    "DuplicateCredentialArgs",
-    "FailedPrecondition",
-    "Forbidden",
-    "InvalidArgument",
-    "MethodNotAllowed",
-    "MethodNotImplemented",
-    "NotFound",
-    "OutOfRange",
-    "PermissionDenied",
-    "PreconditionFailed",
-    "Unauthenticated",
-    "Unauthorized",
-)
-_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "Aborted",
-    "BadGateway",
-    "DeadlineExceeded",
-    "GatewayTimeout",
-    "InternalServerError",
-    "ResourceExhausted",
-    "ServiceUnavailable",
-    "TooManyRequests",
-)
-_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AutoIAMAuthNotSupported",
-    "CacheClosedError",
-    "ClosedConnectorError",
-    "CloudSQLIPTypeError",
-    "ConnectorLoopError",
-    "DnsLoopError",
-    "IncompatibleDriverError",
-    "PlatformNotSupportedError",
-    "TLSVersionError",
-)
-_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "ClosedConnectorError",
-    "IPTypeNotFoundError",
-)
-_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
-    _NativeDataError,
-    _NativeGoogleCloudAuthError,
-    _NativeIntegrityError,
-    _NativeInterfaceError,
-    _NativeInternalError,
-    _NativeNotFoundError,
-    _NativeNotSupportedError,
-    _NativeProgrammingError,
-)
 
 __all__ = (
     "DEFAULT_CONNECTOR_RETRY_COUNT",
@@ -158,6 +52,11 @@ __all__ = (
     "validate_dialer_non_empty",
     "validate_dialer_port",
 )
+
+VALID_GCP_IP_TYPES: Final[frozenset[str]] = frozenset({"PUBLIC", "PRIVATE", "PSC"})
+DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
+DEFAULT_CONNECTOR_RETRY_DELAY: Final[float] = 0.5
+DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
 
 
 def validate_connector_retry_config(
@@ -356,7 +255,93 @@ class EphemeralCertBundle(FrozenBaseStruct, frozen=True, gc=False, kw_only=True)
 
 def generate_ephemeral_keypair() -> tuple[str, str]:
     """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
-    return _NativeCloudSQLDialer("p:r:i").generate_ephemeral_keypair()
+    return CloudSQLDialer("p:r:i").generate_ephemeral_keypair()
+
+
+logger = logging.getLogger("vertebra.db.dialer")
+
+_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
+_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
+_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
+    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
+)
+_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ABORTED",
+        "DEADLINE_EXCEEDED",
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+    }
+)
+_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ALREADY_EXISTS",
+        "CANCELLED",
+        "DATA_LOSS",
+        "FAILED_PRECONDITION",
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "OUT_OF_RANGE",
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "UNIMPLEMENTED",
+    }
+)
+_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AlreadyExists",
+    "BadRequest",
+    "Cancelled",
+    "Conflict",
+    "DataLoss",
+    "DuplicateCredentialArgs",
+    "FailedPrecondition",
+    "Forbidden",
+    "InvalidArgument",
+    "MethodNotAllowed",
+    "MethodNotImplemented",
+    "NotFound",
+    "OutOfRange",
+    "PermissionDenied",
+    "PreconditionFailed",
+    "Unauthenticated",
+    "Unauthorized",
+)
+_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "Aborted",
+    "BadGateway",
+    "DeadlineExceeded",
+    "GatewayTimeout",
+    "InternalServerError",
+    "ResourceExhausted",
+    "ServiceUnavailable",
+    "TooManyRequests",
+)
+_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AutoIAMAuthNotSupported",
+    "CacheClosedError",
+    "ClosedConnectorError",
+    "CloudSQLIPTypeError",
+    "ConnectorLoopError",
+    "DnsLoopError",
+    "IncompatibleDriverError",
+    "PlatformNotSupportedError",
+    "TLSVersionError",
+)
+_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "ClosedConnectorError",
+    "IPTypeNotFoundError",
+)
+_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
+    DataError,
+    GoogleCloudAuthError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotFoundError,
+    NotSupportedError,
+    ProgrammingError,
+)
 
 
 class _BaseGCPDialer:

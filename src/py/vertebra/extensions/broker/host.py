@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 
 __all__ = ("BrokerHost", "ShutdownReport")
 
-logger = logging.getLogger(__name__)
-
 
 class ShutdownReport(msgspec.Struct, frozen=True, gc=False):
     """Structured summary produced by bounded ``BrokerHost.stop`` shutdown."""
@@ -45,110 +43,6 @@ class ShutdownReport(msgspec.Struct, frozen=True, gc=False):
     last_pool_close_error: str | None = None
     pending_leases: int = 0
     elapsed_ms: float = 0.0
-
-
-class _SessionRegistration(msgspec.Struct, frozen=True):
-    """Registered rollback and disposal metadata for a leased slot."""
-
-    dialect_tag: int = 0
-    engine_pool_id: int | None = None
-    session_id: int = 0
-    on_rollback: Callable[[ReclaimedLease], None] | None = None
-    on_dispose: Callable[[ReclaimedLease], None] | None = None
-    on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None
-
-
-class _HostExecutor:
-    """Dedicated single-thread executor preserving C-driver thread affinity."""
-
-    def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None] = (
-            queue.Queue()
-        )
-        self._thread: threading.Thread | None = None
-        self._thread_id: int | None = None
-        self._ready = threading.Event()
-        self._lock = threading.Lock()
-
-    @property
-    def owning_thread_id(self) -> int | None:
-        """Return OS thread identifier of the dedicated broker host thread."""
-        return self._thread_id
-
-    def start(self) -> None:
-        """Start the dedicated single-thread executor if not already active."""
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._queue = queue.Queue()
-            self._ready.clear()
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                name="vtb-broker-host",
-                daemon=True,
-            )
-            self._thread.start()
-        self._ready.wait(timeout=5.0)
-
-    def submit(self, fn: Callable[[], Any], *, timeout: float | None = 10.0) -> Any:
-        """Execute ``fn`` synchronously on the owning executor thread."""
-        self.start()
-        done = threading.Event()
-        result_box: list[Any] = []
-        error_box: list[BaseException] = []
-        self._queue.put((fn, done, result_box, error_box))
-        if not done.wait(timeout=timeout):
-            raise TimeoutError("broker host executor task timed out")
-        if error_box:
-            raise error_box[0]
-        return result_box[0] if result_box else None
-
-    def stop(self, timeout: float = 10.0) -> tuple[bool, int]:
-        """Drain queued work and terminate the owning thread within ``timeout``."""
-        with self._lock:
-            thread = self._thread
-        if thread is None or not thread.is_alive():
-            pending = self._drain_pending_count()
-            self._thread = None
-            self._thread_id = None
-            return True, pending
-        self._queue.put(None)
-        thread.join(timeout=max(0.0, timeout))
-        if thread.is_alive():
-            pending = 1 + self._drain_pending_count()
-            return False, pending
-        with self._lock:
-            self._thread = None
-            self._thread_id = None
-        return True, 0
-
-    def _run_loop(self) -> None:
-        self._thread_id = threading.get_ident()
-        self._ready.set()
-        while True:
-            item = self._queue.get()
-            if item is None:
-                self._queue.task_done()
-                break
-            fn, done, result_box, error_box = item
-            try:
-                result_box.append(fn())
-            except BaseException as exc:
-                error_box.append(exc)
-            finally:
-                done.set()
-                self._queue.task_done()
-
-    def _drain_pending_count(self) -> int:
-        count = 0
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                count += 1
-        return count
 
 
 class BrokerHost:
@@ -567,3 +461,110 @@ class BrokerHost:
             else:
                 with self._lock:
                     self._closed_pools += 1
+
+
+logger = logging.getLogger(__name__)
+
+
+class _SessionRegistration(msgspec.Struct, frozen=True):
+    """Registered rollback and disposal metadata for a leased slot."""
+
+    dialect_tag: int = 0
+    engine_pool_id: int | None = None
+    session_id: int = 0
+    on_rollback: Callable[[ReclaimedLease], None] | None = None
+    on_dispose: Callable[[ReclaimedLease], None] | None = None
+    on_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = None
+
+
+class _HostExecutor:
+    """Dedicated single-thread executor preserving C-driver thread affinity."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None] = (
+            queue.Queue()
+        )
+        self._thread: threading.Thread | None = None
+        self._thread_id: int | None = None
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+
+    @property
+    def owning_thread_id(self) -> int | None:
+        """Return OS thread identifier of the dedicated broker host thread."""
+        return self._thread_id
+
+    def start(self) -> None:
+        """Start the dedicated single-thread executor if not already active."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._queue = queue.Queue()
+            self._ready.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="vtb-broker-host",
+                daemon=True,
+            )
+            self._thread.start()
+        self._ready.wait(timeout=5.0)
+
+    def submit(self, fn: Callable[[], Any], *, timeout: float | None = 10.0) -> Any:
+        """Execute ``fn`` synchronously on the owning executor thread."""
+        self.start()
+        done = threading.Event()
+        result_box: list[Any] = []
+        error_box: list[BaseException] = []
+        self._queue.put((fn, done, result_box, error_box))
+        if not done.wait(timeout=timeout):
+            raise TimeoutError("broker host executor task timed out")
+        if error_box:
+            raise error_box[0]
+        return result_box[0] if result_box else None
+
+    def stop(self, timeout: float = 10.0) -> tuple[bool, int]:
+        """Drain queued work and terminate the owning thread within ``timeout``."""
+        with self._lock:
+            thread = self._thread
+        if thread is None or not thread.is_alive():
+            pending = self._drain_pending_count()
+            self._thread = None
+            self._thread_id = None
+            return True, pending
+        self._queue.put(None)
+        thread.join(timeout=max(0.0, timeout))
+        if thread.is_alive():
+            pending = 1 + self._drain_pending_count()
+            return False, pending
+        with self._lock:
+            self._thread = None
+            self._thread_id = None
+        return True, 0
+
+    def _run_loop(self) -> None:
+        self._thread_id = threading.get_ident()
+        self._ready.set()
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            fn, done, result_box, error_box = item
+            try:
+                result_box.append(fn())
+            except BaseException as exc:
+                error_box.append(exc)
+            finally:
+                done.set()
+                self._queue.task_done()
+
+    def _drain_pending_count(self) -> int:
+        count = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                count += 1
+        return count
