@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "SQLSpec Extension"
 description: "Remove ADK and config twin duplication, per-engine session copies, native-driver probing, hand-rolled lazy exports, and a duplicate FarmHash from src/py/vertebra/extensions/sqlspec/, then split and reorder its largest files."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,14 +16,17 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 2
+state_revision: 3
 current_task: null
-last_verified_checkpoint: b656d182
-last_reviewed_commit: null
+last_verified_checkpoint: 234bd468
+last_reviewed_commit: 234bd468
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T22:36:00Z"
+updated_at: "2026-12-06T23:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
-verified: []
+verified:
+  - by: agent:flow-completion
+    at: "2026-12-06T23:05:00Z"
+    commit: 234bd468
 tags:
   - sqlspec
   - adk
@@ -54,7 +57,7 @@ sources:
     resource: src/py/vertebra/utils/module_loader.py
     title: "lazy_exports helper"
   - id: spanner-queue
-    resource: src/py/vertebra/db/adapters/spanner/queue.py
+    resource: src/py/vertebra/db/adapters/spanner/_farmhash.py
     title: "Spanner queue store holding the FarmHash implementation ch04 keeps"
   - id: broker-transport
     resource: src/py/vertebra/extensions/broker/transport.py
@@ -73,18 +76,16 @@ sources:
 # SQLSpec Extension (`ch05-sqlspec`)
 
 <!-- truth: start -->
-- Scope is `src/py/vertebra/extensions/sqlspec/`: 91 files and 54,958 lines at `83450587` [^scout].
-- About 10,300 lines (19%) are Sync/Async twins. ADK stores alone hold 28 twin class pairs [^scout].
-- Twins collapse by the root rule: members that perform no I/O move to a shared base; Sync and Async classes keep only I/O. No code generation, no thread offload [^root-spec].
-- The five ADK session operations live once in `_adk.py`. Engines supply SQL, DDL, and small hooks [^adk-base].
-- Engine SQL and DDL text stays engine-specific. `adapters/<engine>/litestar.py` and `reconcile.py` are already thin and stay [^scout].
-- `self.connection` in `_driver.py` is the config's `connection_type`, and documented `SyncAdapterConfig`/`AsyncAdapterConfig` subclasses may set a custom one, so the connection probes stay [^driver-base].
-- Broker lease handling lives once in `_leases.py` with today's probes (`t16`). Typing it to the ch03 lease protocols is PA-09 work in `t34` [^broker-transport].
-- All ten SQLSpec `__init__.py` files use `lazy_exports`. Every exported name stays at every level (PA-14 declined) [^module-loader].
-- The SQLSpec Spanner core imports the one FarmHash implementation from `vertebra/db/adapters/spanner/_farmhash.py` (ch04 `t16`) and keeps `farmhash_fingerprint64` in its `__all__` [^spanner-queue].
-- `_adk.py`, each engine `adk.py`, `_driver.py`, and `provider.py` become packages. Documented import paths keep working [^ext-docs].
-- PA-09 (`t34`), PA-12 (`t31`), and PA-13 (`t32`) are approved and `pending`; PA-14 (`t33`) is declined and `deferred` [^root-spec].
-- Hot paths are `_driver.py` row sources and cache-hit dispatch, and `proxy.py` chunk row sources. Changes there are removals only and run `make bench-micro` before and after.
+- Scope is `src/py/vertebra/extensions/sqlspec/` across eight engines (BigQuery, DuckDB, MSSQL, MySQL, Oracle, Postgres, Spanner, SQLite) [^scout].
+- Sync/Async ADK and config twins share no-I/O cores (`_ADK*Core`, per-engine SQL and config mixins); Sync and Async classes hold only I/O methods [^root-spec].
+- The five ADK session operations live once in `_adk/session.py` (`AdapterSyncADKStore`/`AdapterAsyncADKStore`), with engine SQL hooks and missing-table decorators in `_adk/_exec.py`; Spanner keeps `get_session` and `append_event_and_update_state` explicit for ReadWrite/ReadOnly split and select-before-write mutation semantics [^adk-base].
+- Engine SQL and DDL text stays engine-specific; `adapters/<engine>/litestar.py` and `reconcile.py` stay thin [^scout].
+- `self.connection` in `_driver/` keeps probes guarding custom `connection_type` classes on documented adapter configs, while strict rollback/reset/release cleanup propagates across all eight engines [^driver-base].
+- Broker lease handling lives once in `_leases.py` typed to `SyncBrokerLeaseSource`/`AsyncBrokerLeaseSource`, validated at `Proxy*Config` and `SQLSpec*Provider` construction (PA-09), and `provider/` accepts only SQLSpec configs and drivers (PA-12) [^broker-transport].
+- All ten SQLSpec `__init__.py` packages use `lazy_exports` with literal `__all__`; root adapter re-exports remain intact (`t33`, PA-14 deferred) [^module-loader].
+- SQLSpec Spanner core imports `farm_fingerprint64` from `vertebra.db.adapters.spanner._farmhash` and keeps `farmhash_fingerprint64` in `__all__` [^spanner-queue].
+- `_adk/`, engine `adapters/*/adk/`, `_driver/`, and `provider/` (`_base.py`, `_sync.py`, `_async.py`, `arrow.py`, `rpc.py`) are split packages with all documented `docs/reference/extensions.md` paths preserved [^ext-docs].
+- All 32 active tasks (including PA-09, PA-12, PA-13) are `completed` and reviewed at `234bd468`; `t33` (PA-14) is `deferred` by user decision [^root-spec].
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
@@ -283,7 +284,7 @@ Hot-path tasks (t13, t21, t22, t26, t28, t29, t32) also run `make bench-micro` b
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 32 active tasks are implemented and verified at `b656d182` (`1,955 passed`, `ruff`/`mypy`/`pyright` clean, `baseline check` passed); `t33` (PA-14) remains `deferred` by user decision. Pending dual independent review.
+Completed and dual-reviewed at `234bd468` (`32` completed, `1` deferred `t33`; `1,965 passed`, `ruff`/`mypy`/`pyright` 0 errors across 136 files).
 
 Provenance: [^provider], [^proxy], [^layout-pattern].
 
@@ -294,7 +295,7 @@ Provenance: [^provider], [^proxy], [^layout-pattern].
 [^provider]: `src/py/vertebra/extensions/sqlspec/provider/__init__.py` — Broker-side SQLSpec provider.
 [^proxy]: `src/py/vertebra/extensions/sqlspec/proxy.py` — Worker-side proxy drivers and chunk row sources.
 [^module-loader]: `src/py/vertebra/utils/module_loader.py` — lazy_exports helper.
-[^spanner-queue]: `src/py/vertebra/db/adapters/spanner/queue.py` — Spanner queue store holding the FarmHash implementation ch04 keeps.
+[^spanner-queue]: `src/py/vertebra/db/adapters/spanner/_farmhash.py` — Spanner queue store holding the FarmHash implementation ch04 keeps.
 [^broker-transport]: `src/py/vertebra/extensions/broker/transport.py` — Broker lease source protocols typed by ch03.
 [^layout-pattern]: `.agents/bundles/knowledge/patterns/python/module-and-class-layout.md` — Python module and class layout rules.
 [^ext-docs]: `docs/reference/extensions.md` — Extensions API reference.

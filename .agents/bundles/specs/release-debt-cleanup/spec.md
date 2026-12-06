@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch05-sqlspec
-current_task: "ch05-sqlspec:t01"
+current_chapter: ch07-agent
+current_task: "ch07-agent:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
-last_verified_checkpoint: 5f5ca22b
-last_reviewed_chapter: ch03-data-plane
-last_reviewed_commit: c889d0b1
+state_revision: 2
+last_verified_checkpoint: 234bd468
+last_reviewed_chapter: ch05-sqlspec
+last_reviewed_commit: 234bd468
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -331,7 +331,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [x] [ac968dab] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
 - [x] [c889d0b1] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [x] [5f5ca22b] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
-- [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
+- [x] [234bd468] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
 - [x] [923a5c62] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
 - [ ] ch07-agent — Agent and Embeddings ([chapters/ch07-agent/spec.md](chapters/ch07-agent/spec.md))
 - [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), and `ch04-db-adapters` (`5f5ca22b`) are `completed` and reviewed (`144` completed tasks, `2` deferred `ch01:t14`, `ch06:t24`). `6` chapters remain (`ch05-sqlspec` next, followed by `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
+`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), `ch04-db-adapters` (`5f5ca22b`), and `ch05-sqlspec` (`234bd468`) are `completed` and reviewed (`176` completed tasks, `3` deferred `ch01:t14`, `ch05:t33`, `ch06:t24`). `5` chapters remain (`ch07-agent` next, followed by `ch09`, `ch10`, `ch11`, `ch12`).
 
 Provenance: [^pyproject], [^makefile].
 

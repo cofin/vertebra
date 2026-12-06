@@ -25,18 +25,18 @@ tests:
 estimated_loc: 600
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 2
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: "2026-12-06T22:36:00Z"
-last_verified_commit: b656d182
-last_reviewed_commit: null
-verification_evidence: "Fast Chapter Gate at b656d182: ruff/mypy/pyright 0 errors across 136 sqlspec files; 1,955 passed in 39.64s; baseline check PASSED vs pre-cleanup"
+last_verified_at: "2026-12-06T23:05:00Z"
+last_verified_commit: 234bd468
+last_reviewed_commit: 234bd468
+verification_evidence: "Dual review remediated at 234bd468: ruff/mypy/pyright 0 errors across 136 files; 1,965 passed in 43.95s; provider/_sync.py and provider/_async.py aligned; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T22:36:00Z"
+updated_at: "2026-12-06T23:05:00Z"
 commit: e9c9db95
 sources:
   - id: root-spec
