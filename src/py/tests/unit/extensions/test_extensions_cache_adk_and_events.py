@@ -536,6 +536,13 @@ class _InMemoryPostgresADKState:
             existing["state"] = state_json
             existing["update_time"] = now
             return dict(existing)
+        if query.startswith('UPDATE "adk_session" SET update_time ='):
+            app_name, user_id, session_id = str(args[0]), str(args[1]), str(args[2])
+            existing = self.sessions.get((app_name, user_id, session_id))
+            if existing is None:
+                return None
+            existing["update_time"] = now
+            return dict(existing)
         if 'FROM "adk_session"' in query:
             app_name, user_id, session_id = str(args[0]), str(args[1]), str(args[2])
             found_row = self.sessions.get((app_name, user_id, session_id))
@@ -676,6 +683,16 @@ def test_postgres_adk_stores_subclass_upstream_and_require_google_adk() -> None:
     ):
         assert "__slots__" in store_cls.__dict__
 
+    for store_cls in (PostgresSyncADKStore, PostgresAsyncADKStore):
+        for hoisted_method in (
+            "create_session",
+            "get_session",
+            "append_event_and_update_state",
+            "get_app_state",
+            "get_user_state",
+        ):
+            assert hoisted_method not in store_cls.__dict__
+
     expected_keys = {
         "enable_event_generated_columns",
         "enable_covering_indexes",
@@ -736,6 +753,15 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
             user_state_delta={"user:lang": "en"},
         )
         assert created["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
+        fetched = sync_store.get_session("app-1", "user-1", "sess-1")
+        assert fetched is not None
+        assert fetched["id"] == created["id"]
+        assert fetched["state"] == {"local": 1}
+        assert sync_store.get_app_state("app-1") == {"app:theme": "dark"}
+        assert sync_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
+        renewed = sync_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+        assert renewed is not None
+        assert renewed["id"] == "sess-1"
 
         updated = sync_store.append_event_and_update_state(
             event_record,
@@ -753,8 +779,13 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
             "user:lang": "en",
             "user:tier": "pro",
         }
-        with pytest.raises(ValueError, match="event_record scope"):
+        with pytest.raises(ValueError, match="event_record scope") as scope_exc:
             sync_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
+        assert str(scope_exc.value) == "event_record scope does not match target session arguments."
+        missing_event_record: Any = {**event_record, "session_id": "missing-sess"}
+        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_exc:
+            sync_store.append_event_and_update_state(missing_event_record, "app-1", "user-1", "missing-sess", {})
+        assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
         missing_store = PostgresSyncADKStore(
             cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(_InMemoryPostgresADKState(missing_table=True)))
@@ -778,6 +809,15 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
         user_state_delta={"user:lang": "en"},
     )
     assert created_async["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
+    fetched_async = await async_store.get_session("app-1", "user-1", "sess-1")
+    assert fetched_async is not None
+    assert fetched_async["id"] == created_async["id"]
+    assert fetched_async["state"] == {"local": 1}
+    assert await async_store.get_app_state("app-1") == {"app:theme": "dark"}
+    assert await async_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
+    renewed_async = await async_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+    assert renewed_async is not None
+    assert renewed_async["id"] == "sess-1"
 
     updated_async = await async_store.append_event_and_update_state(
         event_record,
@@ -795,8 +835,13 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
         "user:lang": "en",
         "user:tier": "pro",
     }
-    with pytest.raises(ValueError, match="event_record scope"):
+    with pytest.raises(ValueError, match="event_record scope") as async_scope_exc:
         await async_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
+    assert str(async_scope_exc.value) == "event_record scope does not match target session arguments."
+    missing_async_event: Any = {**event_record, "session_id": "missing-sess"}
+    with pytest.raises(ValueError, match="not found during append_event_and_update_state") as async_missing_exc:
+        await async_store.append_event_and_update_state(missing_async_event, "app-1", "user-1", "missing-sess", {})
+    assert str(async_missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
     missing_async = PostgresAsyncADKStore(
         cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(_InMemoryPostgresADKState(missing_table=True)))

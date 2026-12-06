@@ -1126,6 +1126,16 @@ def test_sqlite_adk_upstream_bases_config_slots_and_missing_dependency(monkeypat
     ):
         assert "__slots__" in store_cls.__dict__
 
+    for store_cls in (SQLiteSyncADKStore, SQLiteAsyncADKStore):
+        for hoisted_method in (
+            "create_session",
+            "get_session",
+            "append_event_and_update_state",
+            "get_app_state",
+            "get_user_state",
+        ):
+            assert hoisted_method not in store_cls.__dict__
+
     expected_keys = {
         "memory_table",
         "enable_memory",
@@ -1247,8 +1257,15 @@ async def test_sqlite_adk_session_deltas_events_and_missing_tables(
         assert [e["id"] for e in store.get_events("app-1", "user-1", "sess-1", limit=1)] == ["ev-2"]
         assert store.get_events("app-1", "user-1", "sess-1", limit=0) == []
 
-        with pytest.raises(ValueError, match="event_record scope"):
+        with pytest.raises(ValueError, match="event_record scope") as scope_exc:
             store.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
+        assert (
+            str(scope_exc.value)
+            == "event_record scope ('app-1', 'other-user', 'sess-1') does not match ('app-1', 'user-1', 'sess-1')"
+        )
+        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_sess_exc:
+            store.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
+        assert str(missing_sess_exc.value) == "Session missing-sess not found during append_event_and_update_state."
         with pytest.raises(ValueError, match="not found"):
             store.append_event(missing_ev)
 
@@ -1307,8 +1324,15 @@ async def test_sqlite_adk_session_deltas_events_and_missing_tables(
     assert [e["id"] for e in await astore.get_events("app-1", "user-1", "sess-1", limit=1)] == ["ev-2"]
     assert await astore.get_events("app-1", "user-1", "sess-1", limit=0) == []
 
-    with pytest.raises(ValueError, match="event_record scope"):
+    with pytest.raises(ValueError, match="event_record scope") as async_scope_exc:
         await astore.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
+    assert (
+        str(async_scope_exc.value)
+        == "event_record scope ('app-1', 'other-user', 'sess-1') does not match ('app-1', 'user-1', 'sess-1')"
+    )
+    with pytest.raises(ValueError, match="not found during append_event_and_update_state") as async_missing_sess_exc:
+        await astore.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
+    assert str(async_missing_sess_exc.value) == "Session missing-sess not found during append_event_and_update_state."
     with pytest.raises(ValueError, match="not found"):
         await astore.append_event(missing_ev)
 

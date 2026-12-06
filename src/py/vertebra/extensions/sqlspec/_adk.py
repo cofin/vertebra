@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore, StoredEvent, StoredSession
 from sqlspec.utils.serializers import from_json
@@ -14,6 +15,8 @@ from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from sqlspec.config import DatabaseConfigProtocol
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
@@ -37,16 +40,22 @@ else:
     StoredMemory = _memory_types_mod.StoredMemory
 
 __all__ = (
-    "StoredArtifact",
-    "StoredMemory",
+    "ADKCreateSessionPlan",
+    "ADKParams",
+    "ADKRowWritePlan",
     "AdapterAsyncADKArtifactStore",
     "AdapterAsyncADKMemoryStore",
     "AdapterAsyncADKStore",
-    "CloudAsyncADKArtifactStore",
-    "CloudSyncADKArtifactStore",
     "AdapterSyncADKArtifactStore",
     "AdapterSyncADKMemoryStore",
     "AdapterSyncADKStore",
+    "CloudAsyncADKArtifactStore",
+    "CloudSyncADKArtifactStore",
+    "ReturningStatement",
+    "StoredArtifact",
+    "StoredMemory",
+    "WriteStatement",
+    "WriteThenSelectStatements",
     "_BaseAsyncADKArtifactStore",
     "_BaseAsyncADKMemoryStore",
     "_BaseSyncADKArtifactStore",
@@ -55,6 +64,10 @@ __all__ = (
     "adk_settings",
     "decode_json_dict",
     "ensure_utc",
+    "explicit_write_tx_async",
+    "explicit_write_tx_sync",
+    "implicit_write_tx_async",
+    "implicit_write_tx_sync",
     "is_renewal_requested",
     "item_embedding",
     "merge_scoped_state",
@@ -62,6 +75,38 @@ __all__ = (
     "rows_affected",
     "validate_event_scope",
 )
+
+type ADKParams = Sequence[Any] | Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ReturningStatement:
+    """Single SQL write statement returning the affected row via ``RETURNING``."""
+
+    sql: str
+    params: ADKParams
+
+
+@dataclass(frozen=True, slots=True)
+class WriteThenSelectStatements:
+    """Two-step SQL plan executing a write statement followed by a row re-select."""
+
+    write_sql: str
+    write_params: ADKParams
+    select_sql: str
+    select_params: ADKParams
+
+
+@dataclass(frozen=True, slots=True)
+class WriteStatement:
+    """Single SQL write statement without an inline ``RETURNING`` or re-select row."""
+
+    sql: str
+    params: ADKParams
+
+
+type ADKRowWritePlan = ReturningStatement | WriteThenSelectStatements
+type ADKCreateSessionPlan = ReturningStatement | WriteThenSelectStatements | WriteStatement
 
 
 def adk_settings(config: DatabaseConfigProtocol[Any, Any, Any]) -> dict[str, Any]:
@@ -156,6 +201,46 @@ def validate_event_scope(event_record: StoredEvent, app_name: str, user_id: str,
 def rows_affected(result: Any) -> int:
     """Extract normalized non-negative integer row count from a driver execution result."""
     return int(getattr(result, "rows_affected", 0) or 0)
+
+
+@contextlib.contextmanager
+def implicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Generator[None, None, None]:
+    """Commit a synchronous driver transaction after the block succeeds without explicit ``begin``."""
+    yield
+    commit(driver)
+
+
+@contextlib.asynccontextmanager
+async def implicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable[None]]) -> AsyncGenerator[None, None]:
+    """Commit an asynchronous driver transaction after the block succeeds without explicit ``begin``."""
+    yield
+    await commit(driver)
+
+
+@contextlib.contextmanager
+def explicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Generator[None, None, None]:
+    """Run synchronous statements inside an explicit ``begin`` / ``commit`` / ``rollback`` boundary."""
+    driver.begin()
+    try:
+        yield
+        commit(driver)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            driver.rollback()
+        raise
+
+
+@contextlib.asynccontextmanager
+async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable[None]]) -> AsyncGenerator[None, None]:
+    """Run asynchronous statements inside an explicit ``begin`` / ``commit`` / ``rollback`` boundary."""
+    await driver.begin()
+    try:
+        yield
+        await commit(driver)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await driver.rollback()
+        raise
 
 
 class _ADKAdapterHooksMixin:
@@ -1020,6 +1105,8 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
 
     _reverse_limited_events: ClassVar[bool] = True
     _ignore_missing_on_delete_session: ClassVar[bool] = False
+    _session_not_found_template: ClassVar[str] = "Session {session_id} not found during append_event_and_update_state."
+    _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created ADK session {session_id!r}"
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the synchronous ADK session store and resolve JSON codecs."""
@@ -1039,6 +1126,107 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
             driver.execute_script(self._user_states_table_ddl())
             driver.execute_script(self._metadata_table_ddl())
             self._commit_sync(driver)
+
+    def create_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: dict[str, Any],
+        owner_id: Any | None = None,
+        *,
+        app_state_delta: dict[str, Any] | None = None,
+        user_state_delta: dict[str, Any] | None = None,
+    ) -> StoredSession:
+        """Create a new ADK session and atomically apply optional scoped state deltas."""
+        now = datetime.now(UTC)
+        encoded_now = self._encode_session_timestamp(now)
+        stored_time = self._roundtrip_session_timestamp(encoded_now, now)
+        plan = self._create_session_plan(session_id, app_name, user_id, state, owner_id, encoded_now)
+        row: Any | None = None
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            with self._begin_session_write_sync(driver):
+                if isinstance(plan, ReturningStatement):
+                    row = driver.select_one_or_none(plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params))
+                elif isinstance(plan, WriteThenSelectStatements):
+                    driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    row = driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+                    if row is None:
+                        msg = self._session_reload_failed_template.format(session_id=session_id)
+                        raise RuntimeError(msg)
+                else:
+                    driver.execute(plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params))
+                resolved_app = (
+                    self._merge_app_state_delta_sync(driver, app_name, app_state_delta, encoded_now)
+                    if app_state_delta
+                    else self._select_state_with_driver_sync(driver, *self._get_app_state_sql_and_params(app_name))
+                )
+                resolved_user = (
+                    self._merge_user_state_delta_sync(driver, app_name, user_id, user_state_delta, encoded_now)
+                    if user_state_delta
+                    else self._select_state_with_driver_sync(
+                        driver, *self._get_user_state_sql_and_params(app_name, user_id)
+                    )
+                )
+        if row is not None:
+            return self._decode_session_row(
+                row,
+                app_state=resolved_app,
+                user_state=resolved_user,
+                merge_scopes=True,
+            )
+        synthesized = self._synthesize_created_session(
+            session_id, app_name, user_id, state, stored_time, resolved_app, resolved_user
+        )
+        if synthesized is not None:
+            return synthesized
+        created = self._reload_created_session_sync(app_name, user_id, session_id)
+        if created is None:
+            msg = self._session_reload_failed_template.format(session_id=session_id)
+            raise RuntimeError(msg)
+        created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
+        return created
+
+    def get_session(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        *,
+        renew_for: int | timedelta | None = None,
+    ) -> StoredSession | None:
+        """Fetch an ADK session by composite key, optionally renewing ``update_time``."""
+        should_renew = is_renewal_requested(renew_for)
+        encoded_now = self._encode_session_timestamp(datetime.now(UTC)) if should_renew else None
+        try:
+            with self._provide_replica_session(
+                primary=renew_for is not None, **self._read_session_kwargs_map
+            ) as driver:
+                self._prepare_driver_sync(driver)
+                if should_renew:
+                    plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
+                    if isinstance(plan, ReturningStatement):
+                        row = driver.select_one_or_none(
+                            plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
+                        )
+                        self._commit_sync(driver)
+                    else:
+                        driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                        self._commit_sync(driver)
+                        row = driver.select_one_or_none(
+                            plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                        )
+                else:
+                    sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
+                    row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+                return self._decode_session_row(row) if row is not None else None
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
 
     def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Update JSON session state for a single ADK session."""
@@ -1105,6 +1293,52 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
                 raise ValueError(msg)
             self._commit_sync(driver)
 
+    def append_event_and_update_state(
+        self,
+        event_record: StoredEvent,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: dict[str, Any],
+        *,
+        app_state_delta: dict[str, Any] | None = None,
+        user_state_delta: dict[str, Any] | None = None,
+    ) -> StoredSession:
+        """Atomically append an event, update session state, and apply scoped deltas."""
+        self._validate_event_scope(event_record, app_name, user_id, session_id)
+        encoded_now = self._encode_session_timestamp(datetime.now(UTC))
+        plan = self._append_event_update_plan(app_name, user_id, session_id, state, encoded_now)
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            with self._begin_session_write_sync(driver):
+                if isinstance(plan, ReturningStatement):
+                    row = driver.select_one_or_none(plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params))
+                else:
+                    driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    row = driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+                if row is None:
+                    msg = self._session_not_found_template.format(session_id=session_id)
+                    raise ValueError(msg)
+                self._insert_event_with_driver_sync(driver, event_record)
+                merged_app = (
+                    self._merge_app_state_delta_sync(driver, app_name, app_state_delta, encoded_now)
+                    if app_state_delta
+                    else None
+                )
+                merged_user = (
+                    self._merge_user_state_delta_sync(driver, app_name, user_id, user_state_delta, encoded_now)
+                    if user_state_delta
+                    else None
+                )
+        return self._decode_session_row(
+            row,
+            app_state=merged_app,
+            user_state=merged_user,
+            merge_scopes=True,
+        )
+
     def get_events(
         self,
         app_name: str,
@@ -1141,6 +1375,18 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
         """Delete sessions whose ``update_time`` is older than ``updated_before``."""
         return self._delete_before_sync(self._session_table, "update_time", updated_before, app_name)
 
+    def get_app_state(self, app_name: str) -> dict[str, Any] | None:
+        """Fetch app-scoped ADK state for ``app_name``."""
+        sql, params = self._get_app_state_sql_and_params(app_name)
+        try:
+            with self._provide_state_read_session_sync() as driver:
+                self._prepare_driver_sync(driver)
+                return self._select_state_with_driver_sync(driver, sql, params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
+
     def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Upsert app-scoped ADK state."""
         sql, params = self._upsert_app_state_sql_and_params(app_name, state)
@@ -1148,6 +1394,18 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
             self._prepare_driver_sync(driver)
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
+
+    def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
+        """Fetch user-scoped ADK state for ``(app_name, user_id)``."""
+        sql, params = self._get_user_state_sql_and_params(app_name, user_id)
+        try:
+            with self._provide_state_read_session_sync() as driver:
+                self._prepare_driver_sync(driver)
+                return self._select_state_with_driver_sync(driver, sql, params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
 
     def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Upsert user-scoped ADK state."""
@@ -1290,6 +1548,108 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
         raise NotImplementedError
 
+    @staticmethod
+    def _validate_event_scope(event_record: StoredEvent, app_name: str, user_id: str, session_id: str) -> None:
+        validate_event_scope(event_record, app_name, user_id, session_id)
+
+    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+        return implicit_write_tx_sync(driver, self._commit_sync)
+
+    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+        return cast("AbstractContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
+
+    def _encode_session_timestamp(self, dt: datetime) -> Any:
+        return dt
+
+    def _roundtrip_session_timestamp(self, encoded: Any, fallback: datetime) -> datetime:
+        _ = encoded
+        return fallback
+
+    def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
+        return decode_json_dict(raw, deserializer=self._json_deserializer)
+
+    def _select_state_with_driver_sync(
+        self,
+        driver: Any,
+        sql: str,
+        params: ADKParams,
+    ) -> dict[str, Any] | None:
+        try:
+            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
+        if row is None:
+            return None
+        return self._decode_state_value(self._row_field(row, "state", 0))
+
+    def _synthesize_created_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        stored_time: datetime,
+        app_state: dict[str, Any] | None,
+        user_state: dict[str, Any] | None,
+    ) -> StoredSession | None:
+        _ = (session_id, app_name, user_id, state, stored_time, app_state, user_state)
+        return None
+
+    def _reload_created_session_sync(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
+        return self.get_session(app_name, user_id, session_id)
+
+    def _insert_event_with_driver_sync(self, driver: Any, event_record: StoredEvent) -> None:
+        sql, params = self._insert_event_sql_and_params(event_record)
+        driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> ADKCreateSessionPlan:
+        raise NotImplementedError
+
+    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_session_renew_plan(self, app_name: str, user_id: str, session_id: str, now: Any) -> ADKRowWritePlan:
+        raise NotImplementedError
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> ADKRowWritePlan:
+        raise NotImplementedError
+
+    def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _merge_app_state_delta_sync(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _merge_user_state_delta_sync(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
 
 class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
     """Shared asynchronous template-method ADK session and event store."""
@@ -1298,6 +1658,8 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
 
     _reverse_limited_events: ClassVar[bool] = True
     _ignore_missing_on_delete_session: ClassVar[bool] = False
+    _session_not_found_template: ClassVar[str] = "Session {session_id} not found during append_event_and_update_state."
+    _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created ADK session {session_id!r}"
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the asynchronous ADK session store and resolve JSON codecs."""
@@ -1317,6 +1679,113 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
             await driver.execute_script(await self._user_states_table_ddl())
             await driver.execute_script(await self._metadata_table_ddl())
             await self._commit_async(driver)
+
+    async def create_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: dict[str, Any],
+        owner_id: Any | None = None,
+        *,
+        app_state_delta: dict[str, Any] | None = None,
+        user_state_delta: dict[str, Any] | None = None,
+    ) -> StoredSession:
+        """Asynchronously create a new ADK session and atomically apply optional scoped state deltas."""
+        now = datetime.now(UTC)
+        encoded_now = self._encode_session_timestamp(now)
+        stored_time = self._roundtrip_session_timestamp(encoded_now, now)
+        plan = self._create_session_plan(session_id, app_name, user_id, state, owner_id, encoded_now)
+        row: Any | None = None
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            async with self._begin_session_write_async(driver):
+                if isinstance(plan, ReturningStatement):
+                    row = await driver.select_one_or_none(
+                        plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
+                    )
+                elif isinstance(plan, WriteThenSelectStatements):
+                    await driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    row = await driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+                    if row is None:
+                        msg = self._session_reload_failed_template.format(session_id=session_id)
+                        raise RuntimeError(msg)
+                else:
+                    await driver.execute(plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params))
+                resolved_app = (
+                    await self._merge_app_state_delta_async(driver, app_name, app_state_delta, encoded_now)
+                    if app_state_delta
+                    else await self._select_state_with_driver_async(
+                        driver, *self._get_app_state_sql_and_params(app_name)
+                    )
+                )
+                resolved_user = (
+                    await self._merge_user_state_delta_async(driver, app_name, user_id, user_state_delta, encoded_now)
+                    if user_state_delta
+                    else await self._select_state_with_driver_async(
+                        driver, *self._get_user_state_sql_and_params(app_name, user_id)
+                    )
+                )
+        if row is not None:
+            return self._decode_session_row(
+                row,
+                app_state=resolved_app,
+                user_state=resolved_user,
+                merge_scopes=True,
+            )
+        synthesized = self._synthesize_created_session(
+            session_id, app_name, user_id, state, stored_time, resolved_app, resolved_user
+        )
+        if synthesized is not None:
+            return synthesized
+        created = await self._reload_created_session_async(app_name, user_id, session_id)
+        if created is None:
+            msg = self._session_reload_failed_template.format(session_id=session_id)
+            raise RuntimeError(msg)
+        created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
+        return created
+
+    async def get_session(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        *,
+        renew_for: int | timedelta | None = None,
+    ) -> StoredSession | None:
+        """Asynchronously fetch an ADK session by composite key, optionally renewing ``update_time``."""
+        should_renew = is_renewal_requested(renew_for)
+        encoded_now = self._encode_session_timestamp(datetime.now(UTC)) if should_renew else None
+        try:
+            async with self._provide_replica_session(
+                primary=renew_for is not None, **self._read_session_kwargs_map
+            ) as driver:
+                await self._prepare_driver_async(driver)
+                if should_renew:
+                    plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
+                    if isinstance(plan, ReturningStatement):
+                        row = await driver.select_one_or_none(
+                            plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
+                        )
+                        await self._commit_async(driver)
+                    else:
+                        await driver.execute(
+                            plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params)
+                        )
+                        await self._commit_async(driver)
+                        row = await driver.select_one_or_none(
+                            plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                        )
+                else:
+                    sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
+                    row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+                return self._decode_session_row(row) if row is not None else None
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
 
     async def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Asynchronously update JSON session state for a single ADK session."""
@@ -1383,6 +1852,54 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
                 raise ValueError(msg)
             await self._commit_async(driver)
 
+    async def append_event_and_update_state(
+        self,
+        event_record: StoredEvent,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: dict[str, Any],
+        *,
+        app_state_delta: dict[str, Any] | None = None,
+        user_state_delta: dict[str, Any] | None = None,
+    ) -> StoredSession:
+        """Asynchronously append an event, update session state, and apply scoped deltas."""
+        self._validate_event_scope(event_record, app_name, user_id, session_id)
+        encoded_now = self._encode_session_timestamp(datetime.now(UTC))
+        plan = self._append_event_update_plan(app_name, user_id, session_id, state, encoded_now)
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            async with self._begin_session_write_async(driver):
+                if isinstance(plan, ReturningStatement):
+                    row = await driver.select_one_or_none(
+                        plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
+                    )
+                else:
+                    await driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    row = await driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+                if row is None:
+                    msg = self._session_not_found_template.format(session_id=session_id)
+                    raise ValueError(msg)
+                await self._insert_event_with_driver_async(driver, event_record)
+                merged_app = (
+                    await self._merge_app_state_delta_async(driver, app_name, app_state_delta, encoded_now)
+                    if app_state_delta
+                    else None
+                )
+                merged_user = (
+                    await self._merge_user_state_delta_async(driver, app_name, user_id, user_state_delta, encoded_now)
+                    if user_state_delta
+                    else None
+                )
+        return self._decode_session_row(
+            row,
+            app_state=merged_app,
+            user_state=merged_user,
+            merge_scopes=True,
+        )
+
     async def get_events(
         self,
         app_name: str,
@@ -1419,6 +1936,18 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
         """Asynchronously delete sessions whose ``update_time`` is older than ``updated_before``."""
         return await self._delete_before_async(self._session_table, "update_time", updated_before, app_name)
 
+    async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
+        """Asynchronously fetch app-scoped ADK state for ``app_name``."""
+        sql, params = self._get_app_state_sql_and_params(app_name)
+        try:
+            async with self._provide_state_read_session_async() as driver:
+                await self._prepare_driver_async(driver)
+                return await self._select_state_with_driver_async(driver, sql, params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
+
     async def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Asynchronously upsert app-scoped ADK state."""
         sql, params = self._upsert_app_state_sql_and_params(app_name, state)
@@ -1426,6 +1955,18 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
             await self._prepare_driver_async(driver)
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
+
+    async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
+        """Asynchronously fetch user-scoped ADK state for ``(app_name, user_id)``."""
+        sql, params = self._get_user_state_sql_and_params(app_name, user_id)
+        try:
+            async with self._provide_state_read_session_async() as driver:
+                await self._prepare_driver_async(driver)
+                return await self._select_state_with_driver_async(driver, sql, params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
 
     async def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Asynchronously upsert user-scoped ADK state."""
@@ -1568,6 +2109,108 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
         raise NotImplementedError
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    @staticmethod
+    def _validate_event_scope(event_record: StoredEvent, app_name: str, user_id: str, session_id: str) -> None:
+        validate_event_scope(event_record, app_name, user_id, session_id)
+
+    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+        return implicit_write_tx_async(driver, self._commit_async)
+
+    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+        return cast("AbstractAsyncContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
+
+    def _encode_session_timestamp(self, dt: datetime) -> Any:
+        return dt
+
+    def _roundtrip_session_timestamp(self, encoded: Any, fallback: datetime) -> datetime:
+        _ = encoded
+        return fallback
+
+    def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
+        return decode_json_dict(raw, deserializer=self._json_deserializer)
+
+    async def _select_state_with_driver_async(
+        self,
+        driver: Any,
+        sql: str,
+        params: ADKParams,
+    ) -> dict[str, Any] | None:
+        try:
+            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return None
+            raise
+        if row is None:
+            return None
+        return self._decode_state_value(self._row_field(row, "state", 0))
+
+    def _synthesize_created_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        stored_time: datetime,
+        app_state: dict[str, Any] | None,
+        user_state: dict[str, Any] | None,
+    ) -> StoredSession | None:
+        _ = (session_id, app_name, user_id, state, stored_time, app_state, user_state)
+        return None
+
+    async def _reload_created_session_async(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
+        return await self.get_session(app_name, user_id, session_id)
+
+    async def _insert_event_with_driver_async(self, driver: Any, event_record: StoredEvent) -> None:
+        sql, params = self._insert_event_sql_and_params(event_record)
+        await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> ADKCreateSessionPlan:
+        raise NotImplementedError
+
+    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_session_renew_plan(self, app_name: str, user_id: str, session_id: str, now: Any) -> ADKRowWritePlan:
+        raise NotImplementedError
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> ADKRowWritePlan:
+        raise NotImplementedError
+
+    def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, ADKParams]:
+        raise NotImplementedError
+
+    async def _merge_app_state_delta_async(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def _merge_user_state_delta_async(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
         raise NotImplementedError
 
 
