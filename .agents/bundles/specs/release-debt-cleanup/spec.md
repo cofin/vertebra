@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch03-data-plane
-current_task: null
+current_chapter: ch04-db-adapters
+current_task: "ch04-db-adapters:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: 1ec9c838
-last_reviewed_chapter: ch06-host-frameworks
-last_reviewed_commit: 923a5c62
+last_verified_checkpoint: c889d0b1
+last_reviewed_chapter: ch03-data-plane
+last_reviewed_commit: c889d0b1
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[6/12 files documented]`
+`[7/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -329,7 +329,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 
 - [x] [70fdff55] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
 - [x] [ac968dab] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
-- [~] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
+- [x] [c889d0b1] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
 - [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
 - [x] [923a5c62] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), and `ch06-host-frameworks` (`923a5c62`) are `completed` and reviewed (`82` completed tasks, `2` deferred `ch01:t14`, `ch06:t24`). `8` chapters remain (`ch03-data-plane` next, followed by `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
+`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), and `ch03-data-plane` (`c889d0b1`) are `completed` and reviewed (`110` completed tasks, `2` deferred `ch01:t14`, `ch06:t24`). `7` chapters remain (`ch04-db-adapters` next, followed by `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
 
 Provenance: [^pyproject], [^makefile].
 
