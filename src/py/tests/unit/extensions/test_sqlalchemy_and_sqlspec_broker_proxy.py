@@ -816,11 +816,15 @@ def _assert_no_inspect_signature(source_path: Path) -> None:
             raise AssertionError(f"Unexpected inspect.signature in {source_path}")
 
 
-@pytest.mark.parametrize("filename", ["provider.py", "proxy.py"])
-def test_sqlspec_proxy_and_provider_have_no_inspect_signature(filename: str) -> None:
+@pytest.mark.parametrize("target_name", ["provider", "proxy.py"])
+def test_sqlspec_proxy_and_provider_have_no_inspect_signature(target_name: str) -> None:
     """Verify extensions/sqlspec provider and proxy modules avoid runtime inspect.signature calls."""
     sqlspec_dir = Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec"
-    _assert_no_inspect_signature(sqlspec_dir / filename)
+    target = sqlspec_dir / target_name
+    paths = sorted(target.glob("*.py")) if target.is_dir() else [target]
+    assert paths
+    for source_path in paths:
+        _assert_no_inspect_signature(source_path)
 
 
 def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_non_sqlite_url(
