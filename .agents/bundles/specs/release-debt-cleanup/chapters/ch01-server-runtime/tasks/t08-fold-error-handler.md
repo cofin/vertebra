@@ -6,7 +6,7 @@ title: "Fold error_handler into ExceptionDispatchContext (PA-02)"
 description: "Make ExceptionDispatchContext the single carrier of the worker error handler, remove the separate error_handler argument from dispatch helpers, and prepare route contexts for compile-time merging."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -45,13 +45,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 6f299858
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 713 passed, ruff/mypy exit 0, zero error_handler hits in _dispatch.py"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 6f299858
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

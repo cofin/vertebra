@@ -6,7 +6,7 @@ title: "Simplify partition_batch mount decoding"
 description: "Delete the unreachable negative handler id branch, the per-request compile fallback, and the path-prefix scan from partition_batch, and type its handler table as compiled HandlerSpec entries."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 4c83b515
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 341 passed, ruff/mypy/pyright exit 0, zero negative handler_id in tests"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 4c83b515
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

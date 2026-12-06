@@ -6,7 +6,7 @@ title: "Drop request attribute probes in dispatch (PA-04)"
 description: "Read request_id, method, and path directly from the native Request, and delete principal, security_context, and upload-hook attribute probes in server/_dispatch.py, server/worker.py, and server/_exception_policy.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -48,13 +48,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 69cf2691
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 320 passed, ruff/mypy/pyright exit 0, di_guard_invoke +3.8% (101.3k ops/s)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 69cf2691
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

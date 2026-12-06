@@ -6,7 +6,7 @@ title: "Extract worker loop and move mount runners"
 description: "Split Worker.run and Worker._process_batch into named private methods, and move _AsgiMountRunner, _instantiate_mount_runners, and _build_mount_adapters from server/worker.py to server/_mounts.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: c111e2ea
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Worker.run 32 LOC, Worker._process_batch 79 LOC, mount runners moved to _mounts.py, pytest/ruff/mypy/pyright exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: c111e2ea
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

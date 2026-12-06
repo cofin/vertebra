@@ -4,7 +4,7 @@ flow_id: release-debt-cleanup
 title: "Pre-Release Debt Cleanup Across Python, Rust, and TypeScript"
 description: "Remove internal over-checking, duplication, dead paths, and low-signal tests, and reorganize every module for readability before the next release."
 status: stable
-state: planned
+state: active
 has_chapters: true
 chapters:
   - ch01-server-runtime
@@ -20,13 +20,13 @@ chapters:
   - ch11-tests-core
   - ch12-tooling-enforcement
 current_chapter: ch01-server-runtime
-current_task: "ch01-server-runtime:t20"
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: null
+last_verified_checkpoint: d0435909
 last_reviewed_chapter: null
 last_reviewed_commit: null
 created_at: "2026-12-06T02:05:00Z"
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/12 files documented]`
+`[3/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -327,7 +327,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 
 ## 5. Implementation Plan
 
-- [ ] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
+- [~] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
 - [ ] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
 - [ ] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
