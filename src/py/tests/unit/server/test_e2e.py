@@ -20,55 +20,6 @@ from vertebra.server._protocol import detect_interface
 from vertebra.server.worker import _build_mount_adapters
 
 
-class MockHeaders:
-    def __init__(self, headers: dict[str, str] | None = None) -> None:
-        self._headers = {k.lower(): v for k, v in (headers or {}).items()}
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self._headers.get(key.lower(), default)
-
-    def __getitem__(self, key: str) -> str:
-        v = self._headers.get(key.lower())
-        if v is None:
-            raise KeyError(key)
-        return v
-
-    def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and key.lower() in self._headers
-
-    def __iter__(self) -> Any:
-        return iter(self._headers)
-
-    def __len__(self) -> int:
-        return len(self._headers)
-
-    def items(self) -> list[tuple[str, str]]:
-        return list(self._headers.items())
-
-    def keys(self) -> list[str]:
-        return list(self._headers.keys())
-
-
-class MockRequest:
-    def __init__(
-        self,
-        method: str = "GET",
-        path: str = "/",
-        query: str | None = None,
-        body: bytes | None = None,
-        handler_id: int = 1,
-        request_id: int = 1,
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        self.method = method
-        self.path = path
-        self.query = query
-        self.body = body or b""
-        self.handler_id = handler_id
-        self.request_id = request_id
-        self.headers = MockHeaders(headers)
-
-
 def test_asgi_response_request_id_default_request_id_is_zero() -> None:
     resp = AsgiResponse(status=200, headers=[], body=b"ok")
     assert resp.request_id == 0
@@ -86,7 +37,7 @@ async def test_asgi_response_request_id_runner_propagates_request_id() -> None:
         await send({"type": "http.response.body", "body": b"ok"})
 
     runner = AsgiRunner(app)
-    results = await runner.run_batch([MockRequest(request_id=99)])
+    results = await runner.run_batch([Request.from_parts("GET", "/", b"", request_id=99)])
     assert results[0].request_id == 99
 
 
@@ -96,7 +47,7 @@ async def test_asgi_response_request_id_runner_propagates_request_id_on_failure(
         raise ValueError("boom")
 
     runner = AsgiRunner(bad_app)
-    results = await runner.run_batch([MockRequest(request_id=77)])
+    results = await runner.run_batch([Request.from_parts("GET", "/", b"", request_id=77)])
     assert results[0].request_id == 77
     assert results[0].status == 500
 
