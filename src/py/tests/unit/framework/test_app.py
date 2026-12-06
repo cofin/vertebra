@@ -929,10 +929,12 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
 
     limiter = RateLimitGuard(capacity=2, refill_rate=0.0)
     assert limiter.remaining("k1") == 2
+    assert limiter.reset_after("k1") == 0.0
     assert limiter.allow("k1") is True
     assert limiter.remaining("k1") == 1
     assert limiter.allow("k1") is True
     assert limiter.allow("k1") is False
+    assert limiter.remaining("k1") == 0
     assert limiter.reset_after("k1") == float("inf")
 
     secret = b"test-token-placeholder-secret-32-bytes"

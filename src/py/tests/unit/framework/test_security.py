@@ -493,23 +493,65 @@ async def test_mcp_surface_middleware(scope_type: str, path: str, include_oauth:
 
 
 def test_rate_limit_guard_capacity_and_refill_rate() -> None:
-    """RateLimitGuard accepts positional or keyword capacity and refill_rate and enforces burst limits."""
+    """RateLimitGuard accepts positional or keyword capacity and refill_rate and delegates to native Rust."""
     guard = RateLimitGuard(2, 0.5)
     assert guard.capacity == 2
     assert guard.refill_rate == 0.5
+    assert guard.max_keys == 65536
+    assert not hasattr(guard, "_state")
+    assert not hasattr(guard, "_lock")
+    assert guard.remaining("client-1") == 2
+    assert guard.reset_after("client-1") == 0.0
+    assert guard.allow("client-1") is True
+    assert guard.remaining("client-1") == 1
+    assert guard.allow("client-1") is True
+    assert guard.allow("client-1") is False
+    assert guard.remaining("client-1") == 0
+    wait_one = guard.reset_after("client-1")
+    wait_two = guard.reset_after("client-1", tokens=2)
+    assert 0.0 < wait_one <= 2.0
+    assert wait_two > wait_one
+
+
+def test_rate_limit_guard_refills_and_caps_at_capacity() -> None:
+    """RateLimitGuard refills tokens over time in native Rust without exceeding capacity."""
+    guard = RateLimitGuard(capacity=2, refill_rate=50.0)
     assert guard.allow("client-1") is True
     assert guard.allow("client-1") is True
     assert guard.allow("client-1") is False
     assert guard.remaining("client-1") == 0
-    assert guard.reset_after("client-1") > 0.0
+    time.sleep(0.06)
+    assert guard.remaining("client-1") == 2
+    assert guard.reset_after("client-1") == 0.0
+    assert [guard.allow("client-1") for _ in range(3)] == [True, True, False]
 
 
-def test_rate_limit_guard_bounds_state_to_max_keys() -> None:
-    """RateLimitGuard evicts old entries so _state never exceeds max_keys."""
-    guard = RateLimitGuard(capacity=5, refill_rate=0.0, max_keys=4)
-    for idx in range(25):
-        assert guard.allow(f"client-{idx}") is True
-    assert len(guard._state) == 4
+def test_rate_limit_guard_evicts_oldest_key_at_max_keys() -> None:
+    """RateLimitGuard forwards max_keys to native Rust so keys beyond max_keys evict the oldest bucket."""
+    guard = RateLimitGuard(capacity=1, refill_rate=0.0, max_keys=2)
+    assert guard.max_keys == 2
+    assert guard.allow("client-a") is True
+    assert guard.remaining("client-a") == 0
+    assert guard.reset_after("client-a") == float("inf")
+    assert guard.allow("client-b") is True
+    assert guard.remaining("client-b") == 0
+    assert guard.allow("client-c") is True
+    assert guard.remaining("client-c") == 0
+    assert guard.remaining("client-a") == 1
+    assert guard.allow("client-a") is True
+
+
+@pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
+def test_rate_limit_config_rejects_values_below_one(field_name: str) -> None:
+    """RateLimitConfig.__post_init__ rejects non-positive limits, windows, hop counts, and key bounds."""
+    with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
+        RateLimitConfig(**{field_name: 0})
+
+
+def test_rate_limit_guard_rejects_non_positive_max_keys() -> None:
+    """RateLimitGuard rejects max_keys values below one."""
+    with pytest.raises(ValueError, match=r"RateLimitGuard\.max_keys must be at least 1"):
+        RateLimitGuard(capacity=2, refill_rate=1.0, max_keys=0)
 
 
 def test_csrf_middleware_case_insensitive_header_and_binding() -> None:
@@ -740,9 +782,14 @@ def test_security_plugin_precomputes_exclude_patterns_once(monkeypatch: pytest.M
     assert normalized_inputs
 
     assert plugin._rate_limiter is not None
+    assert cfg.rate_limit is not None
     assert plugin._csrf_middleware is not None
     normalized_inputs.clear()
-    rate_guard = plugin._make_rate_limit_guard(plugin._rate_limiter, plugin._rate_limit_exclude_patterns)
+    rate_guard = plugin._make_rate_limit_guard(
+        plugin._rate_limiter,
+        cfg.rate_limit,
+        plugin._rate_limit_exclude_patterns,
+    )
     csrf_guard = plugin._make_csrf_guard(plugin._csrf_middleware, plugin._csrf_exclude_patterns)
     ctx_provider = plugin._make_sync_context_provider()
 

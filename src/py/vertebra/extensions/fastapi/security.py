@@ -1,4 +1,4 @@
-"""Rust JWTGuard, JWKS verifier, and RateLimiter security integration for FastAPI applications."""
+"""Rust JWTGuard, JWKS verifier, and RateLimitGuard security integration for FastAPI applications."""
 
 from __future__ import annotations
 

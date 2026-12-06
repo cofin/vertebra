@@ -7,7 +7,6 @@ import math
 import secrets
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, TypeGuard
 
@@ -54,7 +53,6 @@ __all__ = (
     "Principal",
     "RateLimitConfig",
     "RateLimitGuard",
-    "RateLimiter",
     "RequestPathAudience",
     "SecurityConfig",
     "SecurityContext",
@@ -276,9 +274,9 @@ class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     when the header is absent, or when it holds fewer than
     ``trusted_proxy_hops`` entries.
 
-    ``max_keys`` bounds the number of tracked client keys. Once it is reached,
-    requests from keys that are not yet tracked draw from one shared overflow
-    bucket until idle keys are dropped.
+    ``max_keys`` bounds the number of tracked client keys in the native limiter.
+    Once it is reached, idle full buckets are dropped first and, if the table is
+    still full, the oldest tracked key is evicted.
     """
 
     requests_per_window: int = 100
@@ -287,6 +285,13 @@ class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     trusted_proxy_hops: int = 1
     max_keys: int = 65536
     exclude_paths: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject non-positive limits, windows, trusted proxy hop counts, or key bounds."""
+        for field_name in ("requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"):
+            if getattr(self, field_name) < 1:
+                msg = f"RateLimitConfig.{field_name} must be at least 1"
+                raise ValueError(msg)
 
 
 class RequestPathAudience:
@@ -557,90 +562,10 @@ class CsrfMiddleware:
         return hmac.digest(self._key, message.encode("utf-8", "surrogatepass"), "sha256").hex()
 
 
-class RateLimiter:
-    """Token-bucket rate limiter tracking request quotas per client key.
-
-    A bucket that has been idle for a full window has refilled to capacity, so
-    idle buckets are dropped once per window without changing any decision.
-    The number of tracked keys never exceeds ``RateLimitConfig.max_keys``: a
-    request from an untracked key that arrives while the map is full draws from
-    one shared overflow bucket instead of adding a key.
-    """
-
-    __slots__ = (
-        "_buckets",
-        "_capacity",
-        "_config",
-        "_lock",
-        "_max_keys",
-        "_next_sweep",
-        "_overflow",
-        "_refill_rate",
-        "_window",
-    )
-
-    def __init__(self, config: RateLimitConfig) -> None:
-        """Initialize rate limiter with configuration, rejecting limits below one."""
-        for field_name in ("requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"):
-            if getattr(config, field_name) < 1:
-                msg = f"RateLimitConfig.{field_name} must be at least 1"
-                raise ValueError(msg)
-        self._config = config
-        self._capacity = float(config.requests_per_window)
-        self._window = float(config.window_seconds)
-        self._refill_rate = self._capacity / self._window
-        self._max_keys = config.max_keys
-        self._buckets: dict[str, tuple[float, float]] = {}
-        self._overflow: tuple[float, float] | None = None
-        self._next_sweep = -math.inf
-        self._lock = threading.Lock()
-
-    @property
-    def config(self) -> RateLimitConfig:
-        """Return the rate limit configuration."""
-        return self._config
-
-    def allow(self, key: str, *, now: float | None = None) -> bool:
-        """Check whether a request for client key is allowed under current rate limits."""
-        current_time = time.monotonic() if now is None else now
-
-        with self._lock:
-            buckets = self._buckets
-            if current_time >= self._next_sweep:
-                idle_since = current_time - self._window
-                for idle_key in [name for name, (_, last_time) in buckets.items() if last_time <= idle_since]:
-                    del buckets[idle_key]
-                self._next_sweep = current_time + self._window
-
-            bucket = buckets.get(key)
-            if bucket is None and len(buckets) >= self._max_keys:
-                allowed, self._overflow = self._take(self._overflow, current_time)
-                return allowed
-            allowed, buckets[key] = self._take(bucket, current_time)
-            return allowed
-
-    def reset(self) -> None:
-        """Clear all active client rate limit buckets."""
-        with self._lock:
-            self._buckets.clear()
-            self._overflow = None
-            self._next_sweep = -math.inf
-
-    def _take(self, bucket: tuple[float, float] | None, current_time: float) -> tuple[bool, tuple[float, float]]:
-        """Refill a bucket to ``current_time`` and take one token, returning the decision and the new bucket."""
-        if bucket is None:
-            return True, (self._capacity - 1.0, current_time)
-        tokens, last_time = bucket
-        tokens = min(self._capacity, tokens + max(0.0, current_time - last_time) * self._refill_rate)
-        if tokens >= 1.0:
-            return True, (tokens - 1.0, current_time)
-        return False, (tokens, current_time)
-
-
 class RateLimitGuard:
-    """Framework-neutral token-bucket rate limit guard backed by Rust ``RateLimiter``."""
+    """Framework-neutral token-bucket rate limit guard backed by Rust ``_vertebra.RateLimiter``."""
 
-    __slots__ = ("_capacity", "_limiter", "_lock", "_max_keys", "_refill_rate", "_state")
+    __slots__ = ("_capacity", "_max_keys", "_native", "_refill_rate")
 
     def __init__(
         self,
@@ -656,9 +581,7 @@ class RateLimitGuard:
         self._capacity = max(1, int(capacity))
         self._refill_rate = max(0.0, float(refill_rate))
         self._max_keys = int(max_keys)
-        self._limiter = _vertebra.RateLimiter(self._capacity, self._refill_rate)
-        self._lock = threading.Lock()
-        self._state: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._native = _vertebra.RateLimiter(self._capacity, self._refill_rate, self._max_keys)
 
     @property
     def capacity(self) -> int:
@@ -672,63 +595,21 @@ class RateLimitGuard:
 
     @property
     def max_keys(self) -> int:
-        """Return the maximum number of tracked client keys retained in local estimation state."""
+        """Return the maximum number of tracked client keys retained by the native limiter."""
         return self._max_keys
 
     def allow(self, key: str = "default", tokens: int = 1) -> bool:
         """Return True if ``key`` has at least ``tokens`` available and consume them."""
         requested = max(1, int(tokens))
-        allowed = bool(self._limiter.acquire(key, requested))
-        now = time.monotonic()
-        with self._lock:
-            current = self._current_tokens_locked(key, now)
-            if allowed:
-                updated = max(0.0, current - float(requested))
-            else:
-                updated = min(current, float(requested) - 1e-6) if current >= float(requested) else current
-            if key not in self._state and len(self._state) >= self._max_keys:
-                self._evict_locked(now)
-            self._state[key] = (max(0.0, updated), now)
-            self._state.move_to_end(key)
-        return allowed
+        return bool(self._native.acquire(key, requested))
 
     def remaining(self, key: str = "default") -> int:
-        """Return the estimated integer number of tokens currently available for ``key``."""
-        now = time.monotonic()
-        with self._lock:
-            return int(self._current_tokens_locked(key, now))
+        """Return the integer number of tokens currently available for ``key``."""
+        return int(self._native.remaining(key))
 
     def reset_after(self, key: str = "default", tokens: int = 1) -> float:
         """Return seconds until ``tokens`` are available for ``key``, or ``inf`` when refill is disabled."""
-        requested = float(max(1, int(tokens)))
-        now = time.monotonic()
-        with self._lock:
-            current = self._current_tokens_locked(key, now)
-        deficit = requested - current
-        if deficit <= 0.0:
-            return 0.0
-        if self._refill_rate <= 0.0:
-            return float("inf")
-        return deficit / self._refill_rate
-
-    def _current_tokens_locked(self, key: str, now: float) -> float:
-        entry = self._state.get(key)
-        if entry is None:
-            return float(self._capacity)
-        stored_tokens, last_ts = entry
-        elapsed = max(0.0, now - last_ts)
-        return min(float(self._capacity), stored_tokens + elapsed * self._refill_rate)
-
-    def _evict_locked(self, now: float) -> None:
-        if self._refill_rate > 0.0:
-            cap = float(self._capacity)
-            idle = [
-                k for k, (stored, ts) in self._state.items() if stored + max(0.0, now - ts) * self._refill_rate >= cap
-            ]
-            for k in idle:
-                del self._state[k]
-        while len(self._state) >= self._max_keys:
-            self._state.popitem(last=False)
+        return float(self._native.reset_after(key, max(1, int(tokens))))
 
 
 class JWTAuthGuard:
@@ -1426,7 +1307,15 @@ class SecurityPlugin(InitPlugin):
         self._state_key = state_key
 
         rate_limit = self._config.rate_limit
-        self._rate_limiter = RateLimiter(rate_limit) if rate_limit is not None else None
+        self._rate_limiter: RateLimitGuard | None = (
+            RateLimitGuard(
+                capacity=rate_limit.requests_per_window,
+                refill_rate=rate_limit.requests_per_window / rate_limit.window_seconds,
+                max_keys=rate_limit.max_keys,
+            )
+            if rate_limit is not None
+            else None
+        )
         self._client_hops = rate_limit.trusted_proxy_hops if rate_limit is not None else 1
         self._csrf_middleware = CsrfMiddleware(self._config.csrf) if self._config.csrf is not None else None
         self._exclude_patterns = _normalize_exclude_patterns(self._config.exclude_paths)
@@ -1514,8 +1403,8 @@ class SecurityPlugin(InitPlugin):
         return self._csrf_middleware
 
     @property
-    def rate_limiter(self) -> RateLimiter | None:
-        """Return the constructed RateLimiter when rate limiting is configured."""
+    def rate_limiter(self) -> RateLimitGuard | None:
+        """Return the constructed RateLimitGuard when rate limiting is configured."""
         return self._rate_limiter
 
     @property
@@ -1547,17 +1436,23 @@ class SecurityPlugin(InitPlugin):
             Provider.value(self._config, key=SecurityConfig, scope="app"),
         )
 
-        if self._rate_limiter is not None:
+        if self._rate_limiter is not None and self._config.rate_limit is not None:
             app_config.state["rate_limiter"] = self._rate_limiter
             app_config.dependencies.setdefault(
-                RateLimiter,
-                Provider.value(self._rate_limiter, key=RateLimiter, scope="app"),
+                RateLimitGuard,
+                Provider.value(self._rate_limiter, key=RateLimitGuard, scope="app"),
             )
             app_config.dependencies.setdefault(
                 "rate_limiter",
                 Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
             )
-            app_config.guards.append(self._make_rate_limit_guard(self._rate_limiter, self._rate_limit_exclude_patterns))
+            app_config.guards.append(
+                self._make_rate_limit_guard(
+                    self._rate_limiter,
+                    self._config.rate_limit,
+                    self._rate_limit_exclude_patterns,
+                )
+            )
 
         if self._csrf_middleware is not None:
             app_config.state["csrf_middleware"] = self._csrf_middleware
@@ -1638,7 +1533,8 @@ class SecurityPlugin(InitPlugin):
 
     def _make_rate_limit_guard(
         self,
-        limiter: RateLimiter,
+        limiter: RateLimitGuard,
+        config: RateLimitConfig,
         exclude_patterns: _NormalizedExcludePatterns,
     ) -> Callable[..., bool]:
         """Build a compiled request guard enforcing token-bucket rate limits.
@@ -1646,7 +1542,6 @@ class SecurityPlugin(InitPlugin):
         Requests without a usable client key share the empty key, which no
         forwarded hop can produce because empty hops are dropped.
         """
-        config = limiter.config
         key_header = config.key_header.lower() if config.key_header else None
         trusted_hops = config.trusted_proxy_hops
         retry_after = str(max(1, math.ceil(config.window_seconds / config.requests_per_window)))
