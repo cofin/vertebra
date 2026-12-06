@@ -1400,7 +1400,7 @@ async fn test_handle_with_peer_forwards_client_ip_to_access_logger() {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use vertebra_http::access_log::{AccessLogFormat, AccessLogger};
-    use vertebra_http::response::handle_with_peer;
+    use vertebra_http::response::handle_with_peer_shard;
     use vertebra_http::server::ServerState;
 
     #[derive(Clone)]
@@ -1456,7 +1456,7 @@ async fn test_handle_with_peer_forwards_client_ip_to_access_logger() {
                 TokioIo::new(server_io),
                 service_fn(move |req| {
                     let s = Arc::clone(&srv_state);
-                    async move { handle_with_peer(req, peer, s).await }
+                    async move { handle_with_peer_shard(req, peer, 0, s).await }
                 }),
             )
             .await
