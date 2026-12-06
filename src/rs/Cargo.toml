@@ -30,7 +30,7 @@ repository = "https://github.com/cofin/vertebra"
 [workspace.dependencies]
 arrow-array = { version = "=60.1.0", default-features = false }
 arrow-buffer = { version = "=60.2.0", default-features = false }
-arrow-data = { version = "=60.1.0", default-features = false }
+arrow-data = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.1.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 async-trait = "0.1"
