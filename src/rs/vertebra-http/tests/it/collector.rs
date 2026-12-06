@@ -13,7 +13,7 @@ use vertebra_core::bridge::BatchBridge;
 use vertebra_http::{
     batcher::{BatchLimit, PendingRequest, RequestBatcher},
     body::PendingResponse,
-    dispatcher::Dispatcher,
+    dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher},
 };
 
 /// Ensure the global bridge is initialized (idempotent across tests).
@@ -70,7 +70,7 @@ async fn test_drain_by_size() {
     ensure_bridge();
     drain_stale_batches();
 
-    let dispatcher = Dispatcher::new();
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(dispatcher);
 
     let limit = BatchLimit { max: 4 };
@@ -98,7 +98,7 @@ async fn drains_opportunistically_without_linger() {
     ensure_bridge();
     drain_stale_batches();
 
-    let dispatcher = Dispatcher::new();
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(dispatcher);
 
     let limit = BatchLimit { max: 64 };
@@ -126,7 +126,7 @@ async fn test_no_spurious_drain() {
     ensure_bridge();
     drain_stale_batches();
 
-    let dispatcher = Dispatcher::new();
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(dispatcher);
 
     let limit = BatchLimit { max: 64 };
@@ -149,7 +149,7 @@ async fn test_partial_batch_on_shutdown() {
     ensure_bridge();
     drain_stale_batches();
 
-    let dispatcher = Dispatcher::new();
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(dispatcher);
 
     let limit = BatchLimit { max: 64 };

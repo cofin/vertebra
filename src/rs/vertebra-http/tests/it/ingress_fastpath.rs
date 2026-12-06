@@ -292,10 +292,10 @@ async fn dispatch_requests_preserves_double_buffer_allocation() {
     use tokio::sync::oneshot;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_http::batcher::PendingRequest;
-    use vertebra_http::dispatcher::Dispatcher;
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-    let dispatcher = Dispatcher::new_shm(vec![pair], 64);
+    let dispatcher = Dispatcher::new_shm(vec![pair], 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let mut requests = Vec::with_capacity(64);
     let ptr_before = requests.as_ptr();

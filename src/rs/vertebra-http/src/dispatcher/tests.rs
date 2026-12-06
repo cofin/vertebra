@@ -5,13 +5,16 @@ use std::sync::Arc;
 use http::uri::PathAndQuery;
 use tokio::sync::oneshot;
 
-use super::{BridgeCorrelation, DispatchBackend, Dispatcher, ShmDispatcher, ShmTargetError};
-use crate::batcher::{Batch, PendingRequest};
+use super::{
+    BridgeCorrelation, DEFAULT_STREAM_QUEUE_DEPTH, DispatchBackend, Dispatcher, ShmDispatchScratch,
+    ShmDispatcher, ShmTargetError,
+};
+use crate::batcher::PendingRequest;
 use crate::body::PendingResponse;
 
 #[test]
 fn dispatcher_creates_with_empty_state() {
-    let d = Dispatcher::new();
+    let d = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     match d.backend() {
         DispatchBackend::Bridge(b) => {
             assert!(b.is_empty());
@@ -23,7 +26,7 @@ fn dispatcher_creates_with_empty_state() {
 
 #[test]
 fn complete_with_no_pending_is_noop() {
-    let d = Dispatcher::new();
+    let d = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     d.complete(
         999,
         PendingResponse {
@@ -40,22 +43,20 @@ async fn direct_mode_sends_batch() {
     let (d, mut rx) = Dispatcher::new_direct(16);
     let (reply_tx, _reply_rx) = oneshot::channel();
 
-    let batch = Batch {
-        requests: vec![PendingRequest {
-            handler_id: 1,
-            method_tag: 0,
-            http_version_tag: 1,
-            flags: 0,
-            path_and_query: PathAndQuery::from_static("/test"),
-            headers_mp: bytes::Bytes::new(),
-            body: bytes::Bytes::new(),
-            path_params: bytes::Bytes::new(),
-            peer_addr: None,
-            reply: reply_tx,
-        }],
-    };
+    let mut requests = vec![PendingRequest {
+        handler_id: 1,
+        method_tag: 0,
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/test"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        reply: reply_tx,
+    }];
 
-    d.dispatch(batch);
+    d.dispatch_requests(&mut requests);
 
     let direct_batch = rx.recv().await.expect("should receive direct batch");
     assert_eq!(direct_batch.requests.len(), 1);
@@ -68,22 +69,20 @@ async fn direct_mode_fnf_has_no_reply() {
     let (d, mut rx) = Dispatcher::new_direct(16);
     let (reply_tx, _reply_rx) = oneshot::channel();
 
-    let batch = Batch {
-        requests: vec![PendingRequest {
-            handler_id: 1,
-            method_tag: 0,
-            http_version_tag: 1,
-            flags: vertebra_core::protocol::flags::FIRE_AND_FORGET,
-            path_and_query: PathAndQuery::from_static("/fire"),
-            headers_mp: bytes::Bytes::new(),
-            body: bytes::Bytes::new(),
-            path_params: bytes::Bytes::new(),
-            peer_addr: None,
-            reply: reply_tx,
-        }],
-    };
+    let mut requests = vec![PendingRequest {
+        handler_id: 1,
+        method_tag: 0,
+        http_version_tag: 1,
+        flags: vertebra_core::protocol::flags::FIRE_AND_FORGET,
+        path_and_query: PathAndQuery::from_static("/fire"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        reply: reply_tx,
+    }];
 
-    d.dispatch(batch);
+    d.dispatch_requests(&mut requests);
 
     let direct_batch = rx.recv().await.expect("should receive direct batch");
     assert_eq!(direct_batch.requests.len(), 1);
@@ -102,27 +101,25 @@ async fn shm_dispatcher_round_robin() {
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
 
-    let dispatcher = Dispatcher::new_shm(pairs.clone(), 1024);
+    let dispatcher = Dispatcher::new_shm(pairs.clone(), 1024, DEFAULT_STREAM_QUEUE_DEPTH);
 
     // Dispatch 8 requests — should round-robin across 4 workers
     for i in 0..8u64 {
         let (reply_tx, _reply_rx) = oneshot::channel();
         let path_str = format!("/test/{i}");
-        let batch = Batch {
-            requests: vec![PendingRequest {
-                handler_id: i,
-                method_tag: 0,
-                http_version_tag: 1,
-                flags: 0,
-                path_and_query: path_str.parse().unwrap(),
-                headers_mp: bytes::Bytes::new(),
-                body: bytes::Bytes::new(),
-                path_params: bytes::Bytes::new(),
-                peer_addr: None,
-                reply: reply_tx,
-            }],
-        };
-        dispatcher.dispatch(batch);
+        let mut requests = vec![PendingRequest {
+            handler_id: i,
+            method_tag: 0,
+            http_version_tag: 1,
+            flags: 0,
+            path_and_query: path_str.parse().unwrap(),
+            headers_mp: bytes::Bytes::new(),
+            body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
+            peer_addr: None,
+            reply: reply_tx,
+        }];
+        dispatcher.dispatch_requests(&mut requests);
     }
 
     // Each worker ring should have 2 requests
@@ -148,25 +145,23 @@ async fn shm_dispatcher_complete_through_correlation() {
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-    let dispatcher = Dispatcher::new_shm(vec![pair.clone()], 1024);
+    let dispatcher = Dispatcher::new_shm(vec![pair.clone()], 1024, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    let batch = Batch {
-        requests: vec![PendingRequest {
-            handler_id: 1,
-            method_tag: 0,
-            http_version_tag: 1,
-            flags: 0,
-            path_and_query: PathAndQuery::from_static("/hello"),
-            headers_mp: bytes::Bytes::new(),
-            body: bytes::Bytes::new(),
-            path_params: bytes::Bytes::new(),
-            peer_addr: None,
-            reply: reply_tx,
-        }],
-    };
+    let mut requests = vec![PendingRequest {
+        handler_id: 1,
+        method_tag: 0,
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/hello"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        reply: reply_tx,
+    }];
 
-    dispatcher.dispatch(batch);
+    dispatcher.dispatch_requests(&mut requests);
 
     // Read the request from the ring to get the correlation ID
     let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
@@ -201,7 +196,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
     let pairs: Vec<Arc<RingPair>> = (0..4)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let dispatcher = Dispatcher::new_shm(pairs.clone(), 1024);
+    let dispatcher = Dispatcher::new_shm(pairs.clone(), 1024, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let mut reqs = Vec::new();
     let mut rxs = Vec::new();
@@ -222,7 +217,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
         rxs.push(rx);
     }
 
-    assert_eq!(dispatcher.dispatch(Batch { requests: reqs }), 4);
+    assert_eq!(dispatcher.dispatch_requests(&mut reqs), 4);
 
     assert!(
         !pairs[0].request_notifier.wait(0).unwrap(),
@@ -263,20 +258,19 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
 
     assert!(pairs[0].prepare_request_sleep());
     let (tx, _rx) = oneshot::channel();
-    dispatcher.dispatch(Batch {
-        requests: vec![PendingRequest {
-            handler_id: 99,
-            method_tag: 0,
-            http_version_tag: 1,
-            flags: 0,
-            path_and_query: PathAndQuery::from_static("/warm"),
-            headers_mp: bytes::Bytes::new(),
-            body: bytes::Bytes::new(),
-            path_params: bytes::Bytes::new(),
-            peer_addr: None,
-            reply: tx,
-        }],
-    });
+    let mut warm_requests = vec![PendingRequest {
+        handler_id: 99,
+        method_tag: 0,
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/warm"),
+        headers_mp: bytes::Bytes::new(),
+        body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
+        peer_addr: None,
+        reply: tx,
+    }];
+    dispatcher.dispatch_requests(&mut warm_requests);
     assert!(
         pairs[0].request_notifier.wait(50).unwrap(),
         "sleeping warm worker 0 must receive Dekker wakeup and sticky sequential request"
@@ -315,8 +309,9 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
     let pairs: Vec<Arc<RingPair>> = (0..4)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs.clone(), 1024);
+    let shm = ShmDispatcher::new(pairs.clone(), 1024, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Dispatcher::from_shm(Arc::clone(&shm));
+    let mut scratch = ShmDispatchScratch::default();
 
     let make_req = |id: u64| {
         let (tx, rx) = oneshot::channel();
@@ -341,7 +336,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
     let (r0, _rx0) = make_req(1);
     let mut batch0 = vec![r0];
     assert_eq!(
-        dispatcher.dispatch_requests_from_shard(Some(0), &mut batch0),
+        dispatcher.dispatch_requests_from_shard_with_scratch(Some(0), &mut batch0, &mut scratch),
         1
     );
     assert_eq!(shm.worker_in_flight(0), 1);
@@ -351,7 +346,11 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
         let (req, _rx) = make_req(shard as u64 + 10);
         let mut reqs = vec![req];
         assert_eq!(
-            dispatcher.dispatch_requests_from_shard(Some(shard), &mut reqs),
+            dispatcher.dispatch_requests_from_shard_with_scratch(
+                Some(shard),
+                &mut reqs,
+                &mut scratch
+            ),
             1
         );
         assert_eq!(shm.worker_in_flight(shard), 1);
@@ -362,7 +361,11 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
     let (spill_req, _spill_rx) = make_req(99);
     let mut spill_batch = vec![spill_req];
     assert_eq!(
-        dispatcher.dispatch_requests_from_shard(Some(2), &mut spill_batch),
+        dispatcher.dispatch_requests_from_shard_with_scratch(
+            Some(2),
+            &mut spill_batch,
+            &mut scratch
+        ),
         1
     );
     assert_eq!(shm.worker_in_flight(2), 1);
@@ -425,7 +428,7 @@ fn shm_worker_count_and_healthy_worker_ids() {
     let pairs: Vec<Arc<RingPair>> = (0..3)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs, 64);
+    let shm = ShmDispatcher::new(pairs, 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     assert_eq!(shm.worker_count(), 3);
     assert_eq!(shm.healthy_worker_ids(), vec![0, 1, 2]);
@@ -443,7 +446,7 @@ async fn shm_dispatch_to_worker_delivers_to_exact_ring_and_completes() {
     let pairs: Vec<Arc<RingPair>> = (0..3)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs.clone(), 64);
+    let shm = ShmDispatcher::new(pairs.clone(), 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let (req, rx) = make_pending_request(42, "/taskz?format=json", bytes::Bytes::new());
     let cid = shm
@@ -492,7 +495,7 @@ fn shm_dispatch_to_worker_wakes_sleeping_worker() {
     let pairs: Vec<Arc<RingPair>> = (0..3)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs.clone(), 64);
+    let shm = ShmDispatcher::new(pairs.clone(), 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     assert!(pairs[1].prepare_request_sleep());
 
@@ -519,7 +522,7 @@ fn shm_dispatch_to_worker_error_paths_preserve_state() {
     let pairs: Vec<Arc<RingPair>> = (0..3)
         .map(|_| Arc::new(RingPair::create(config.clone()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs.clone(), 64);
+    let shm = ShmDispatcher::new(pairs.clone(), 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     // Out-of-range worker ID.
     let (req, _rx) = make_pending_request(1, "/taskz", bytes::Bytes::new());
@@ -588,7 +591,7 @@ fn shm_dispatch_to_worker_correlation_full_returns_error() {
     let pairs: Vec<Arc<RingPair>> = vec![Arc::new(
         RingPair::create(RingPairConfig::default()).unwrap(),
     )];
-    let shm = ShmDispatcher::new(pairs, 8);
+    let shm = ShmDispatcher::new(pairs, 8, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let mut cids = Vec::new();
     for i in 0..8 {
@@ -621,7 +624,7 @@ async fn immediate_correlation_cancellation_shm_and_bridge() {
     let pairs: Vec<Arc<RingPair>> = (0..2)
         .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
         .collect();
-    let shm = ShmDispatcher::new(pairs, 64);
+    let shm = ShmDispatcher::new(pairs, 64, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let (req, rx) = make_pending_request(11, "/taskz", bytes::Bytes::new());
     let cid = shm
@@ -664,7 +667,7 @@ impl PubSubReaderHarness {
         use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
         let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-        let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+        let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, DEFAULT_STREAM_QUEUE_DEPTH);
         let received = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_received = Arc::clone(&received);
         shm.set_pubsub_sink(Arc::new(
@@ -815,7 +818,14 @@ async fn pubsub_stream_does_not_reach_stream_pumps() {
 
     let harness = PubSubReaderHarness::start();
     let (request, reply_rx) = make_pending_request(7, "/stream", bytes::Bytes::new());
-    assert_eq!(harness.shm.dispatch_shm_vec(&mut vec![request]), 1);
+    assert_eq!(
+        harness.shm.dispatch_shm_vec_from_shard_with_scratch(
+            None,
+            &mut vec![request],
+            &mut ShmDispatchScratch::default()
+        ),
+        1
+    );
     let mut buf = vec![0u8; harness.pair.request_ring.payload_capacity()];
     let len = harness.pair.request_ring.try_recv(&mut buf).unwrap();
     let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])
@@ -908,7 +918,7 @@ async fn pubsub_stream_without_sink_drops_messages_and_keeps_reading() {
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     assert!(shm.pubsub_sink().is_none());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let reader = super::shm_reader::spawn_response_readers(
@@ -919,7 +929,14 @@ async fn pubsub_stream_without_sink_drops_messages_and_keeps_reading() {
     publish_pubsub_message(&pair, "room", b"dropped", None);
 
     let (request, reply_rx) = make_pending_request(7, "/unary", bytes::Bytes::new());
-    assert_eq!(shm.dispatch_shm_vec(&mut vec![request]), 1);
+    assert_eq!(
+        shm.dispatch_shm_vec_from_shard_with_scratch(
+            None,
+            &mut vec![request],
+            &mut ShmDispatchScratch::default()
+        ),
+        1
+    );
     let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
     let len = pair.request_ring.try_recv(&mut buf).unwrap();
     let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])
@@ -951,7 +968,7 @@ fn shm_dispatch_carries_tls_into_each_transport_node() {
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
     for (secure, path) in [(true, "/secure"), (false, "/plain")] {
         let (mut req, _rx) = make_pending_request(7, path, bytes::Bytes::new());
         req.flags = if secure { TLS } else { 0 };
@@ -965,7 +982,7 @@ fn shm_dispatch_carries_tls_into_each_transport_node() {
         assert_eq!(snap.node(0).is_tls(), secure, "{path}");
     }
 
-    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64);
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
     let (mut secure, _secure_rx) = make_pending_request(8, "/secure", bytes::Bytes::new());
     secure.flags = TLS;
     let (plain, _plain_rx) = make_pending_request(9, "/plain", bytes::Bytes::new());
@@ -992,7 +1009,7 @@ fn shm_dispatch_carries_router_path_params_after_each_body() {
 
     let params = encode_path_params([("tenant", "red"), ("task_id", "t%3A1")]);
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
     let (mut targeted, _targeted_rx) =
         make_pending_request(3, "/rest/red/tasks/t%3A1", bytes::Bytes::from_static(b"{}"));
     targeted.path_params = params.clone();
@@ -1003,7 +1020,7 @@ fn shm_dispatch_carries_router_path_params_after_each_body() {
     assert_eq!(snap.body(0), b"{}");
     assert_eq!(snap.path_params_raw(0), params.as_ref());
 
-    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64);
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
     let (mut first, _rx1) = make_pending_request(
         4,
         "/rest/red/tasks/t%3A1?view=full",
@@ -1251,7 +1268,11 @@ mod sse_hub_routing {
         use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
         let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-        let shm = super::ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+        let shm = super::ShmDispatcher::new(
+            vec![Arc::clone(&pair)],
+            128,
+            super::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         assert!(shm.bind_sse_hub(hub()));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let reader = super::super::shm_reader::spawn_response_readers(
@@ -1260,7 +1281,14 @@ mod sse_hub_routing {
             shutdown.clone(),
         );
         let (request, reply_rx) = super::make_pending_request(7, "/hub", Bytes::new());
-        assert_eq!(shm.dispatch_shm_vec(&mut vec![request]), 1);
+        assert_eq!(
+            shm.dispatch_shm_vec_from_shard_with_scratch(
+                None,
+                &mut vec![request],
+                &mut super::ShmDispatchScratch::default()
+            ),
+            1
+        );
         let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
         let len = pair.request_ring.try_recv(&mut buf).unwrap();
         let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])

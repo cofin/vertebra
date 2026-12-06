@@ -169,7 +169,7 @@ async fn setup_bridge_server(limit: vertebra_http::batcher::BatchLimit) -> Socke
         batcher::RequestBatcher,
         body::PendingResponse,
         config::ServerConfig,
-        dispatcher::Dispatcher,
+        dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher},
         routing::{RouteTable, Router},
         server,
     };
@@ -179,7 +179,7 @@ async fn setup_bridge_server(limit: vertebra_http::batcher::BatchLimit) -> Socke
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
 
     let _ = BatchBridge::init(512, 1_048_576, 4, 1);
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) = RequestBatcher::new(Arc::clone(&dispatcher), limit, 4096);
 
     tokio::spawn(collector.run());

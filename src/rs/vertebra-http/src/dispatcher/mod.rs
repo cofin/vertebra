@@ -21,8 +21,9 @@ pub mod types;
 
 pub use self::bridge::BridgeCorrelation;
 pub use self::correlation::{CorrelationId, InFlightRequests};
-pub use self::shm::{ShmDispatchScratch, ShmDispatcher, ShmTargetError};
-pub use self::streams::ResponseStreamRegistry;
+pub(crate) use self::shm::ShmDispatchScratch;
+pub use self::shm::{ShmDispatcher, ShmTargetError};
+pub use self::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
 
 use std::sync::Arc;
 
@@ -47,20 +48,9 @@ pub struct Dispatcher {
     backpressure: Option<Arc<BackpressureController>>,
 }
 
-impl Default for Dispatcher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Dispatcher {
-    /// Create a new dispatcher in bridge mode (default) and register its direct `ResponseSink`.
-    pub fn new() -> Self {
-        Self::new_with_queue_depth(streams::DEFAULT_STREAM_QUEUE_DEPTH)
-    }
-
     /// Create a new dispatcher in bridge mode with a configured per-stream frame queue depth.
-    pub fn new_with_queue_depth(stream_queue_depth: usize) -> Self {
+    pub fn new(stream_queue_depth: usize) -> Self {
         let corr = Arc::new(BridgeCorrelation::with_capacity_and_queue_depth(
             bridge::DEFAULT_BRIDGE_MAX_INFLIGHT,
             stream_queue_depth,
@@ -84,25 +74,13 @@ impl Dispatcher {
         (dispatcher, rx)
     }
 
-    /// Create a new dispatcher in SharedMemory mode.
-    pub fn new_shm(
-        ring_pairs: Vec<Arc<vertebra_core::transport::ring_pair::RingPair>>,
-        max_inflight: usize,
-    ) -> Self {
-        Self::new_shm_with_queue_depth(
-            ring_pairs,
-            max_inflight,
-            streams::DEFAULT_STREAM_QUEUE_DEPTH,
-        )
-    }
-
     /// Create a new dispatcher in SharedMemory mode with a configured per-stream frame queue depth.
-    pub fn new_shm_with_queue_depth(
+    pub fn new_shm(
         ring_pairs: Vec<Arc<vertebra_core::transport::ring_pair::RingPair>>,
         max_inflight: usize,
         stream_queue_depth: usize,
     ) -> Self {
-        let shm = ShmDispatcher::new_with_queue_depth(ring_pairs, max_inflight, stream_queue_depth);
+        let shm = ShmDispatcher::new(ring_pairs, max_inflight, stream_queue_depth);
         Self {
             backend: DispatchBackend::Shm(shm),
             backpressure: None,
@@ -174,31 +152,20 @@ impl Dispatcher {
         }
     }
 
-    /// Dispatch a batch to workers.
-    pub fn dispatch(&self, mut batch: Batch) -> usize {
-        self.dispatch_requests(&mut batch.requests)
-    }
-
-    /// Dispatch requests in-place, draining `requests` while preserving its heap capacity.
+    /// Dispatch requests in-place without a batcher shard or caller-owned SHM scratch buffer.
+    ///
+    /// Kept as the single thin entry point for one-shot callers (such as `Direct` fallback
+    /// paths in `asgi_ws`, `realtime`, and `response`) that do not own a persistent
+    /// `ShmDispatchScratch` across batches.
     #[inline]
     pub fn dispatch_requests(&self, requests: &mut Vec<PendingRequest>) -> usize {
-        self.dispatch_requests_from_shard(None, requests)
-    }
-
-    /// Dispatch requests from a specific batcher shard (`Some(shard_idx)`), preserving sticky worker affinity.
-    #[inline]
-    pub fn dispatch_requests_from_shard(
-        &self,
-        batcher_shard: Option<usize>,
-        requests: &mut Vec<PendingRequest>,
-    ) -> usize {
         let mut scratch = ShmDispatchScratch::default();
-        self.dispatch_requests_from_shard_with_scratch(batcher_shard, requests, &mut scratch)
+        self.dispatch_requests_from_shard_with_scratch(None, requests, &mut scratch)
     }
 
     /// Dispatch requests from a specific batcher shard using reusable SHM scratch buffers.
     #[inline]
-    pub fn dispatch_requests_from_shard_with_scratch(
+    pub(crate) fn dispatch_requests_from_shard_with_scratch(
         &self,
         batcher_shard: Option<usize>,
         requests: &mut Vec<PendingRequest>,

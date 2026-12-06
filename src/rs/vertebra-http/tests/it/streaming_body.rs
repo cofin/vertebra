@@ -428,9 +428,9 @@ async fn worker_sweep_closes_stream_and_cancels_a_backpressured_sender_clone() {
     use std::sync::Arc;
     use vertebra_core::bridge::StreamDelivery;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
-    use vertebra_http::dispatcher::ShmDispatcher;
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, ShmDispatcher};
     let pair = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
-    let shm = ShmDispatcher::new(vec![pair], 128);
+    let shm = ShmDispatcher::new(vec![pair], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let (id, response) = register_shm_stream(&shm);
     assert_eq!(
         shm.deliver_stream_frame(stream_frame(id, FLAG_HEADERS_SENT, b"a"))
@@ -474,11 +474,11 @@ async fn shm_reader_streams_progressively_then_keeps_serving_unary_responses() {
     use tokio_util::sync::CancellationToken;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
-    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher, ShmDispatcher};
     let mut config = RingPairConfig::compact();
     config.response_tiers.xlarge.slot_count = 8;
     let pair = Arc::new(RingPair::create(config).unwrap());
-    let shm = ShmDispatcher::new(vec![pair.clone()], 128);
+    let shm = ShmDispatcher::new(vec![pair.clone()], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(Dispatcher::from_shm(shm.clone()));
     let shutdown = CancellationToken::new();
     let reader = spawn_response_readers(vec![pair.clone()], dispatcher, shutdown.clone());
@@ -534,12 +534,12 @@ async fn shm_reader_shutdown_cancels_a_full_stream_channel() {
     use tokio_util::sync::CancellationToken;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
-    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher, ShmDispatcher};
     let mut config = RingPairConfig::compact();
     config.response_tiers.xlarge.slot_size = 4096;
     config.response_tiers.xlarge.slot_count = 128;
     let pair = Arc::new(RingPair::create(config).unwrap());
-    let shm = ShmDispatcher::new(vec![pair.clone()], 128);
+    let shm = ShmDispatcher::new(vec![pair.clone()], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let (id, response) = register_shm_stream(&shm);
     pair.send_stream_frame(id, 200, FLAG_STREAMING | FLAG_HEADERS_SENT, b"", b"a")
         .unwrap();
@@ -618,13 +618,13 @@ async fn stalled_slow_stream_does_not_block_concurrent_fast_stream_or_unary() {
     use tokio_util::sync::CancellationToken;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
-    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher, ShmDispatcher};
 
     let mut config = RingPairConfig::compact();
     config.response_tiers.xlarge.slot_size = 4096;
     config.response_tiers.xlarge.slot_count = 256;
     let pair = Arc::new(RingPair::create(config).unwrap());
-    let shm = ShmDispatcher::new(vec![pair.clone()], 128);
+    let shm = ShmDispatcher::new(vec![pair.clone()], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(Dispatcher::from_shm(shm.clone()));
     let shutdown = CancellationToken::new();
     let reader = spawn_response_readers(vec![pair.clone()], dispatcher, shutdown.clone());
@@ -700,13 +700,13 @@ async fn backpressured_slow_stream_drains_after_sibling_fast_stream_completes() 
     use tokio_util::sync::CancellationToken;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
-    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher, ShmDispatcher};
 
     let mut config = RingPairConfig::compact();
     config.response_tiers.xlarge.slot_size = 4096;
     config.response_tiers.xlarge.slot_count = 128;
     let pair = Arc::new(RingPair::create(config).unwrap());
-    let shm = ShmDispatcher::new(vec![pair.clone()], 128);
+    let shm = ShmDispatcher::new(vec![pair.clone()], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(Dispatcher::from_shm(shm.clone()));
     let shutdown = CancellationToken::new();
     let reader = spawn_response_readers(vec![pair.clone()], dispatcher, shutdown.clone());
@@ -775,7 +775,7 @@ async fn dispatcher_new_with_queue_depth_enforces_configured_backpressure() {
     let zero_clamped = BridgeCorrelation::with_capacity_and_queue_depth(128, 0);
     assert_eq!(zero_clamped.stream_registry().capacity(), 1);
 
-    let dispatcher = Dispatcher::new_with_queue_depth(2);
+    let dispatcher = Dispatcher::new(2);
     let DispatchBackend::Bridge(correlation) = dispatcher.backend() else {
         panic!("expected bridge backend");
     };
@@ -836,7 +836,7 @@ async fn shm_dispatcher_new_with_queue_depth_enforces_configured_backpressure() 
     use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
-    let shm = ShmDispatcher::new_with_queue_depth(vec![pair.clone()], 128, 2);
+    let shm = ShmDispatcher::new(vec![pair.clone()], 128, 2);
     let (id, response) = register_shm_stream(&shm);
     assert_eq!(
         shm.deliver_stream_frame(stream_frame(id, FLAG_HEADERS_SENT, b"a"))
@@ -873,7 +873,7 @@ async fn shm_dispatcher_new_with_queue_depth_enforces_configured_backpressure() 
     assert!(receiver.recv().await.is_none());
     assert_eq!(shm.active_streams(), 0);
 
-    let dispatcher = Dispatcher::new_shm_with_queue_depth(vec![pair], 128, 2);
+    let dispatcher = Dispatcher::new_shm(vec![pair], 128, 2);
     let shm_from_disp = dispatcher.shm_dispatcher().unwrap();
     let (id2, response2) = register_shm_stream(shm_from_disp);
     assert_eq!(
@@ -1022,9 +1022,9 @@ async fn shm_dispatcher_reports_closed_stream_to_its_worker_ring() {
     use std::sync::Arc;
     use vertebra_core::bridge::StreamDelivery;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
-    use vertebra_http::dispatcher::ShmDispatcher;
+    use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, ShmDispatcher};
     let pair = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, DEFAULT_STREAM_QUEUE_DEPTH);
     let (id, response) = register_shm_stream(&shm);
     assert_eq!(
         shm.deliver_stream_frame(stream_frame(id, FLAG_HEADERS_SENT, b"a"))
