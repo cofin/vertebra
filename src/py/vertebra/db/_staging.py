@@ -220,7 +220,7 @@ class ObjectStoreStaging:
         if isinstance(store, AsyncObjectStore):
             return store, cls._resolve_store_key(store, uri)
         if isinstance(store, SyncObjectStore):
-            if getattr(store, "scheme", "") == "memory":
+            if store.scheme == "memory":
                 return store, cls._resolve_store_key(store, uri)
             async_store = store.to_async()
             return async_store, cls._resolve_store_key(async_store, uri)
