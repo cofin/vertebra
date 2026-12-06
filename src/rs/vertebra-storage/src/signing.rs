@@ -9,7 +9,6 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
-use hmac::{Hmac, Mac};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
@@ -22,14 +21,12 @@ use vertebra_core::gcp_auth::{
     GcpTokenCache, SharedGcpTokenCacheHandle, extract_adc_service_account_key,
 };
 use vertebra_core::outbound::{SigV4Credentials, sign_headers};
-use vertebra_core::util::{constant_time_eq, sha256_hex};
+use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex, url_is_loopback};
 
 use crate::store::StorageError;
 
 pub const MIN_PRESIGN_EXPIRES_SECS: u64 = 1;
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Typed error returned by multi-cloud URL and header signing operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,18 +160,6 @@ pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningErr
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, SigningError> {
-    if key.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "HMAC signing key must not be empty".to_string(),
-        ));
-    }
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| SigningError::InvalidKey(format!("invalid HMAC key length: {e}")))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
 #[derive(Clone, Debug)]
 pub struct HmacSigner {
     secret: Vec<u8>,
@@ -195,6 +180,11 @@ impl HmacSigner {
         now_unix: i64,
     ) -> Result<String, SigningError> {
         validate_expires_in_secs(expires_in_secs)?;
+        if self.secret.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "HMAC signing key must not be empty".to_string(),
+            ));
+        }
         let mut url = Url::parse(base_url)
             .map_err(|e| SigningError::InvalidInput(format!("invalid URL `{base_url}`: {e}")))?;
         let expires_at = now_unix
@@ -202,7 +192,7 @@ impl HmacSigner {
             .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
         let upper_method = method.trim().to_ascii_uppercase();
         let canonical = format!("{upper_method}\n{}\n{expires_at}", url.path());
-        let sig = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes())?);
+        let sig = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         url.query_pairs_mut()
             .append_pair("X-Vtb-Expires", &expires_at.to_string())
             .append_pair("X-Vtb-Method", &upper_method)
@@ -237,8 +227,13 @@ impl HmacSigner {
         if now_unix > exp || !m.eq_ignore_ascii_case(method.trim()) {
             return Ok(false);
         }
+        if self.secret.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "HMAC signing key must not be empty".to_string(),
+            ));
+        }
         let canonical = format!("{}\n{}\n{}", m.to_ascii_uppercase(), parsed.path(), exp);
-        let expected = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes())?);
+        let expected = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         Ok(constant_time_eq(sig.as_bytes(), expected.as_bytes()))
     }
 }
@@ -386,11 +381,11 @@ impl S3SignConfig {
         let k_date = hmac_sha256(
             format!("AWS4{}", self.secret_access_key).as_bytes(),
             datestamp.as_bytes(),
-        )?;
-        let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-        let k_service = hmac_sha256(&k_region, b"s3")?;
-        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        );
+        let k_region = hmac_sha256(&k_date, region.as_bytes());
+        let k_service = hmac_sha256(&k_region, b"s3");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
         Ok(format!(
             "{full_url}?{canonical_querystring}&X-Amz-Signature={signature}"
@@ -714,15 +709,11 @@ pub struct GcsVerifyConfig {
     pub endpoint: Option<String>,
 }
 
-fn derive_gcs_v4_hmac_key(
-    secret_access_key: &str,
-    datestamp: &str,
-    region: &str,
-) -> Result<Vec<u8>, SigningError> {
+fn derive_gcs_v4_hmac_key(secret_access_key: &str, datestamp: &str, region: &str) -> [u8; 32] {
     let secret = format!("GOOG4{secret_access_key}");
-    let k_date = hmac_sha256(secret.as_bytes(), datestamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"storage")?;
+    let k_date = hmac_sha256(secret.as_bytes(), datestamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"storage");
     hmac_sha256(&k_service, b"goog4_request")
 }
 
@@ -986,8 +977,8 @@ pub fn verify_gcs_v4_url(
             if !constant_time_eq(cred_id.as_bytes(), ak.as_bytes()) {
                 return Ok(false);
             }
-            let k_signing = derive_gcs_v4_hmac_key(sk, datestamp, region)?;
-            let expected_sig = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
+            let k_signing = derive_gcs_v4_hmac_key(sk, datestamp, region);
+            let expected_sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
             Ok(constant_time_eq(&sig_bytes, &expected_sig))
         }
         _ => Ok(false),
@@ -1026,18 +1017,8 @@ static IAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-fn is_loopback_iam_endpoint(iam_base_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(iam_base_url.trim()) else {
-        return false;
-    };
-    matches!(
-        parsed.host_str(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-    )
-}
-
 fn select_iam_http_client(iam_base_url: &str) -> &'static reqwest::Client {
-    if is_loopback_iam_endpoint(iam_base_url) {
+    if url_is_loopback(iam_base_url) {
         &IAM_LOOPBACK_CLIENT
     } else {
         &IAM_HTTP_CLIENT
@@ -1342,7 +1323,7 @@ impl AzureSasConfig {
         let string_to_sign = format!(
             "{sp}\n{st}\n{se}\n{canonicalized_resource}\n\n\nhttps\n{sv}\n{sr}\n\n\n\n\n\n"
         );
-        let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes())?;
+        let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes());
         let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
 
         let base_endpoint = self
@@ -1547,7 +1528,7 @@ pub fn verify_azure_sas_url(
     let Ok(decoded_sig) = BASE64_STANDARD.decode(sig.as_bytes()) else {
         return Ok(false);
     };
-    let expected_sig = hmac_sha256(&raw_key, string_to_sign.as_bytes())?;
+    let expected_sig = hmac_sha256(&raw_key, string_to_sign.as_bytes());
     Ok(constant_time_eq(&decoded_sig, &expected_sig))
 }
 

@@ -10,8 +10,9 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, dangerous::insecure_decode, e
 use serde::{Deserialize, Serialize};
 
 use crate::gcp_auth::{
-    ExternalAccountStsRequest, GcpAuthSource, GcpTokenCache, current_unix_ms, normalize_gcp_options,
+    ExternalAccountStsRequest, GcpAuthSource, GcpTokenCache, normalize_gcp_options,
 };
+use crate::util::unix_now_ms;
 
 pub const DEFAULT_ID_TOKEN_REFRESH_SKEW_MS: u64 = 300_000;
 pub const DEFAULT_MAX_ID_TOKEN_AUDIENCES: usize = 64;
@@ -368,7 +369,7 @@ impl GcpIdTokenCache {
         force_refresh: bool,
     ) -> Result<Arc<GcpIdTokenSnapshot>, String> {
         let aud = validate_id_token_audience(audience)?.to_string();
-        let now = current_unix_ms();
+        let now = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(&aud, now) {
             return Ok(snap);
         }
@@ -389,7 +390,7 @@ impl GcpIdTokenCache {
         };
 
         let _flight = flight_lock.lock().await;
-        let now_after_lock = current_unix_ms();
+        let now_after_lock = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(&aud, now_after_lock) {
             return Ok(snap);
         }

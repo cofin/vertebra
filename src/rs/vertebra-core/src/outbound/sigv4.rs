@@ -3,10 +3,8 @@
 use std::fmt::Write as _;
 
 use chrono::{TimeZone, Utc};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 
-use crate::util::sha256_hex;
+use crate::util::{hmac_sha256, sha256_hex};
 
 /// Credentials and scope for one SigV4 signature.
 #[derive(Clone, PartialEq, Eq)]
@@ -31,13 +29,6 @@ impl std::fmt::Debug for SigV4Credentials {
             )
             .finish()
     }
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).map_err(|e| format!("invalid HMAC key: {e}"))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 fn encode_rfc3986(input: &[u8], out: &mut String) {
@@ -187,11 +178,11 @@ pub fn sign_headers(
     let k_date = hmac_sha256(
         format!("AWS4{}", credentials.secret_access_key).as_bytes(),
         datestamp.as_bytes(),
-    )?;
-    let k_region = hmac_sha256(&k_date, credentials.region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, credentials.service.as_bytes())?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    );
+    let k_region = hmac_sha256(&k_date, credentials.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, credentials.service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     headers.push((
         "authorization".into(),
         format!(

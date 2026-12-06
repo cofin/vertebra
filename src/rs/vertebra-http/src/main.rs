@@ -1000,7 +1000,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 sink_store
                     .upgrade()
                     .map_or(vertebra_core::realtime::GrantPut::Full, |store| {
-                        store.put(record, vertebra_core::realtime::unix_now_ms())
+                        store.put(record, vertebra_core::util::unix_now_ms())
                     })
             }));
         }

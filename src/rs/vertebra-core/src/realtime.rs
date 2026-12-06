@@ -4,8 +4,6 @@
 //! once during the WebSocket upgrade. [`SharedGrantTable`] carries grants across processes in a
 //! named [`ShmCache`] region.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::broker::{BrokerError, SHM_CACHE_MAX_VALUE_BYTES, ShmCache};
 
 /// Length of the SHA-256 ticket digest that keys a grant.
@@ -52,14 +50,6 @@ pub enum GrantError {
     FieldTooLong(&'static str),
     #[error("grant session of {0} bytes exceeds {GRANT_MAX_SESSION_BYTES} bytes")]
     SessionTooLong(usize),
-}
-
-/// Current Unix time in milliseconds.
-pub fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 impl GrantRecord {
@@ -423,6 +413,7 @@ mod tests {
     #[cfg(unix)]
     mod shared {
         use super::*;
+        use crate::util::unix_now_ms;
 
         fn table(max_pending: u32) -> SharedGrantTable {
             let name = crate::shm::unique_test_shm_name("test-rtg");
