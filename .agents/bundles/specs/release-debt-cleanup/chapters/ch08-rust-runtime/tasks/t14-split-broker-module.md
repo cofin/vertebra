@@ -6,7 +6,7 @@ title: "Split broker.rs into a module directory"
 description: "Pure move of vertebra-core broker.rs (6,190 lines) into broker/mod.rs, lease.rs, statement_cache.rs, and cache.rs with unchanged public paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -30,8 +30,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 6b9947e0
+verification_evidence: "broker.rs split into 4 submodules <2000 prod LOC, 34/34 lib + 13/13 IT + workspace check pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 6b9947e0
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

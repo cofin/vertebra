@@ -6,7 +6,7 @@ title: "Expose remaining and reset_after on native RateLimiter"
 description: "Add remaining(key) -> int and reset_after(key, tokens=1) -> float methods to Rust RateLimiter in vertebra-py/src/telemetry.rs and _vertebra.pyi, matching RateLimitGuard refill semantics and PA-22 poison recovery."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -28,8 +28,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T03:45:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: fce9b48d
+verification_evidence: "RateLimiter.remaining/reset_after with PA-22 recovery, 8/8 telemetry tests + _vertebra stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: fce9b48d
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

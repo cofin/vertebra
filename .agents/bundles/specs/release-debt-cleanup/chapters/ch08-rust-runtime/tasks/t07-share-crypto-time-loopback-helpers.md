@@ -6,7 +6,7 @@ title: "Share HMAC, SHA-256, clock, and loopback helpers"
 description: "Replace three hmac_sha256 copies, the second sha256_hex, the two Unix-millisecond clocks, and four loopback-URL checks with helpers in vertebra-core util.rs."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -52,8 +52,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 4a7c7394
+verification_evidence: "cargo test util/sigv4/gcp_auth/storage 64 passed, --no-default-features pass, single util:: helpers"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 4a7c7394
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

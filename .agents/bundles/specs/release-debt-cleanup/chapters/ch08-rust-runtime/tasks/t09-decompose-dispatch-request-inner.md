@@ -6,7 +6,7 @@ title: "Decompose dispatch_request_inner with one route lookup"
 description: "Split response.rs dispatch_request_inner into ordered interceptors (keeping sync interceptors non-async and boxing cold async ones), resolve the route once, strip untrusted proxy headers without allocating ProxyAuthMetadata, and precompute OpenApiCache content_length."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -33,8 +33,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: f388b45b
+verification_evidence: "dispatch_request_inner 101 LOC, single resolve_method call, 22 lib + 58 IT passed, clippy -D warnings pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: f388b45b
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

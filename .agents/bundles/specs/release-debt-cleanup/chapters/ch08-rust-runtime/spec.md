@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Rust Runtime Crates"
 description: "Remove dead pub items, wrapper ladders, duplicated crypto helpers, and the double response encode, and split oversize files in vertebra-core, vertebra-http, vertebra-py, vertebra-bundler, and vertebra-storage."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -15,11 +15,11 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: "ch08-rust-runtime:t01"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: f43d30d2
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T09:25:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -136,7 +136,7 @@ Mutex poison handling under PA-22 uses the existing inline form `.lock().unwrap_
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/3 targets documented]`
+`[3/3 targets documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -161,31 +161,31 @@ Mutex poison handling under PA-22 uses the existing inline form `.lock().unwrap_
 
 ## 5. Implementation Plan
 
-- [ ] ch08-rust-runtime:t01 — Delete dead vertebra-core pub items and the `guards` module (tasks/t01-delete-dead-core-pub-and-guards.md)
-- [ ] ch08-rust-runtime:t02 — Delete dead vertebra-http and vertebra-py pub items (tasks/t02-delete-dead-http-and-py-pub.md)
-- [ ] ch08-rust-runtime:t03 — Collapse broker wrapper ladders and stale comments (tasks/t03-collapse-broker-wrapper-ladders.md)
-- [ ] ch08-rust-runtime:t04 — Collapse SHM dispatcher wrapper ladders (tasks/t04-collapse-shm-dispatcher-ladders.md)
-- [ ] ch08-rust-runtime:t05 — Collapse response, SSE, asset, and backpressure test-only API (tasks/t05-collapse-response-sse-asset-ladders.md)
-- [ ] ch08-rust-runtime:t06 — Collapse storage signing wrapper ladders (tasks/t06-collapse-storage-signing-ladders.md)
-- [ ] ch08-rust-runtime:t07 — Share HMAC, SHA-256, clock, and loopback helpers (tasks/t07-share-crypto-time-loopback-helpers.md)
-- [ ] ch08-rust-runtime:t08 — Share SigV4 primitives across three signers (tasks/t08-share-sigv4-primitives.md)
-- [ ] ch08-rust-runtime:t09 — Decompose `dispatch_request_inner` with one route lookup (tasks/t09-decompose-dispatch-request-inner.md)
-- [ ] ch08-rust-runtime:t10 — Share sync and async object store bodies (tasks/t10-share-storage-store-twin-bodies.md)
-- [ ] ch08-rust-runtime:t11 — Rename internal `Native*` identifiers and drop task banners (tasks/t11-rename-native-identifiers.md)
-- [ ] ch08-rust-runtime:t12 — Audit and cut core channel, SHM, transport, and queue ring (tasks/t12-audit-core-channel-shm-transport.md)
-- [ ] ch08-rust-runtime:t13 — Audit and cut http assets, SSE, config, and bundler (tasks/t13-audit-http-and-bundler.md)
-- [ ] ch08-rust-runtime:t14 — Split `broker.rs` into a module directory (tasks/t14-split-broker-module.md)
-- [ ] ch08-rust-runtime:t15 — Split `gcp_auth.rs` into a module directory (tasks/t15-split-gcp-auth-module.md)
-- [ ] ch08-rust-runtime:t16 — Split vertebra-py `db.rs` into a module directory (tasks/t16-split-py-db-module.md)
-- [ ] ch08-rust-runtime:t17 — Split vertebra-py `asgi.rs` into a module directory (tasks/t17-split-py-asgi-module.md)
-- [ ] ch08-rust-runtime:t18 — Split storage `store.rs` into a module directory (tasks/t18-split-storage-store-module.md)
-- [ ] ch08-rust-runtime:t19 — Split `storage_engine_tests.rs` by subject (tasks/t19-split-storage-engine-tests.md)
-- [ ] ch08-rust-runtime:t20 — Stop returning encoded frames from `submit_raw_response` (PA-21) (tasks/t20-drop-raw-response-double-encode.md)
-- [ ] ch08-rust-runtime:t21 — Recover poisoned mutexes in all runtime crates (PA-22) (tasks/t21-recover-poisoned-mutexes.md)
-- [ ] ch08-rust-runtime:t22 — Remove header-v1 branch and rename batch loop callback (PA-23) (tasks/t22-remove-header-v1-and-rename-callback.md)
-- [ ] ch08-rust-runtime:t23 — Delete dead pub items named in knowledge chapters (PA-36) (tasks/t23-delete-knowledge-named-dead-pub.md)
-- [ ] ch08-rust-runtime:t24 — Sync knowledge chapter paths and symbols (tasks/t24-sync-knowledge-and-docs.md)
-- [ ] ch08-rust-runtime:t25 — Expose `remaining` and `reset_after` on native `RateLimiter` (tasks/t25-native-rate-limiter-introspection.md)
+- [x] [bc75c85e] ch08-rust-runtime:t01 — Delete dead vertebra-core pub items and the `guards` module (tasks/t01-delete-dead-core-pub-and-guards.md)
+- [x] [2f7904ce] ch08-rust-runtime:t02 — Delete dead vertebra-http and vertebra-py pub items (tasks/t02-delete-dead-http-and-py-pub.md)
+- [x] [57448eae] ch08-rust-runtime:t03 — Collapse broker wrapper ladders and stale comments (tasks/t03-collapse-broker-wrapper-ladders.md)
+- [x] [a7a55469] ch08-rust-runtime:t04 — Collapse SHM dispatcher wrapper ladders (tasks/t04-collapse-shm-dispatcher-ladders.md)
+- [x] [cfbb776c] ch08-rust-runtime:t05 — Collapse response, SSE, asset, and backpressure test-only API (tasks/t05-collapse-response-sse-asset-ladders.md)
+- [x] [3226a2c4] ch08-rust-runtime:t06 — Collapse storage signing wrapper ladders (tasks/t06-collapse-storage-signing-ladders.md)
+- [x] [4a7c7394] ch08-rust-runtime:t07 — Share HMAC, SHA-256, clock, and loopback helpers (tasks/t07-share-crypto-time-loopback-helpers.md)
+- [x] [b401077d] ch08-rust-runtime:t08 — Share SigV4 primitives across three signers (tasks/t08-share-sigv4-primitives.md)
+- [x] [f388b45b] ch08-rust-runtime:t09 — Decompose `dispatch_request_inner` with one route lookup (tasks/t09-decompose-dispatch-request-inner.md)
+- [x] [aaa18ff6] ch08-rust-runtime:t10 — Share sync and async object store bodies (tasks/t10-share-storage-store-twin-bodies.md)
+- [x] [69a937b0] ch08-rust-runtime:t11 — Rename internal `Native*` identifiers and drop task banners (tasks/t11-rename-native-identifiers.md)
+- [x] [83edc67b] ch08-rust-runtime:t12 — Audit and cut core channel, SHM, transport, and queue ring (tasks/t12-audit-core-channel-shm-transport.md)
+- [x] [ed78fc5c] ch08-rust-runtime:t13 — Audit and cut http assets, SSE, config, and bundler (tasks/t13-audit-http-and-bundler.md)
+- [x] [6b9947e0] ch08-rust-runtime:t14 — Split `broker.rs` into a module directory (tasks/t14-split-broker-module.md)
+- [x] [ac3d133d] ch08-rust-runtime:t15 — Split `gcp_auth.rs` into a module directory (tasks/t15-split-gcp-auth-module.md)
+- [x] [5c0007fa] ch08-rust-runtime:t16 — Split vertebra-py `db.rs` into a module directory (tasks/t16-split-py-db-module.md)
+- [x] [c03cd7c3] ch08-rust-runtime:t17 — Split vertebra-py `asgi.rs` into a module directory (tasks/t17-split-py-asgi-module.md)
+- [x] [21d481c6] ch08-rust-runtime:t18 — Split storage `store.rs` into a module directory (tasks/t18-split-storage-store-module.md)
+- [x] [e42ded59] ch08-rust-runtime:t19 — Split `storage_engine_tests.rs` by subject (tasks/t19-split-storage-engine-tests.md)
+- [x] [87bb6702] ch08-rust-runtime:t20 — Stop returning encoded frames from `submit_raw_response` (PA-21) (tasks/t20-drop-raw-response-double-encode.md)
+- [x] [253bdea8] ch08-rust-runtime:t21 — Recover poisoned mutexes in all runtime crates (PA-22) (tasks/t21-recover-poisoned-mutexes.md)
+- [x] [31f7ebc5] ch08-rust-runtime:t22 — Remove header-v1 branch and rename batch loop callback (PA-23) (tasks/t22-remove-header-v1-and-rename-callback.md)
+- [x] [f43d30d2] ch08-rust-runtime:t23 — Delete dead pub items named in knowledge chapters (PA-36) (tasks/t23-delete-knowledge-named-dead-pub.md)
+- [x] [e7a6b570] ch08-rust-runtime:t24 — Sync knowledge chapter paths and symbols (tasks/t24-sync-knowledge-and-docs.md)
+- [x] [fce9b48d] ch08-rust-runtime:t25 — Expose `remaining` and `reset_after` on native `RateLimiter` (tasks/t25-native-rate-limiter-introspection.md)
 
 ### Execution Order
 
@@ -207,7 +207,7 @@ Run `make dev-ext EXT=core`, `make dev-ext EXT=storage`, or `make dev-ext EXT=bu
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 25 tasks are planned (`state: pending`; 0 blocked, 0 deferred; `plan_revision: 2`) and none has started. Execution begins after `ch01-server-runtime` with `t01`, `t02`, `t06`, and `t16`, which have no intra-chapter dependencies.
+All 25 tasks in `ch08-rust-runtime` are `completed` (`f43d30d2`). Workspace `cargo check`, Rust unit/integration suites, `_vertebra`/`_storage`/`_bundler` `mypy.stubtest`, and Python storage/ASGI/FFI suites pass; pending independent chapter review stamp.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec: requirements, classification contract, and approval register.
 [^scout-rust-runtime]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md` — Scout audit: Rust Runtime Crates.

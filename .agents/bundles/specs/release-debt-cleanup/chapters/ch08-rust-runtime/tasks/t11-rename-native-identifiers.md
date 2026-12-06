@@ -6,7 +6,7 @@ title: "Rename internal Native identifiers and drop task banners"
 description: "Rename Rust-internal Native* types, constants, and import aliases in vertebra-py and vertebra-core to plain domain names, leaving the _NativeBatchLoopCallback pyclass for PA-23."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -35,8 +35,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 69a937b0
+verification_evidence: "cargo check vertebra-py + ollama 5/5 pass, only BatchLoopCallback remained for t22"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 69a937b0
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

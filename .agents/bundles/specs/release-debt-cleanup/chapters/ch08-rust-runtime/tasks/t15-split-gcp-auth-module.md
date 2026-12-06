@@ -6,7 +6,7 @@ title: "Split gcp_auth.rs into a module directory"
 description: "Pure move of vertebra-core gcp_auth.rs (4,180 lines) into gcp_auth/mod.rs, source.rs, aws_subject_token.rs, cache.rs, http.rs, and capsule.rs with unchanged public paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -32,8 +32,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: ac3d133d
+verification_evidence: "gcp_auth.rs split into 6 submodules <1500 prod LOC, 4/4 lib + 16/16 IT + workspace check pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: ac3d133d
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

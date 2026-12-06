@@ -6,7 +6,7 @@ title: "Delete dead pub items named in knowledge chapters"
 description: "PA-36: delete runtime-crate pub items that have no production caller but are named in .agents/bundles/knowledge chapters, and update those chapters."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -46,8 +46,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: f43d30d2
+verification_evidence: "PA-36 dead knowledge-named pub items removed + 5 OKF chapters synced, 0 stale hits, clippy -D warnings + review_setup validate pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: f43d30d2
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md
