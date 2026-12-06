@@ -75,7 +75,7 @@ sources:
     resource: src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
     title: Native storage bulk transfers, multipart uploads, checksums, and backend tests
   - id: src-storage-native-tests
-    resource: src/rs/vertebra-storage/tests/storage_engine_tests.rs
+    resource: src/rs/vertebra-storage/tests/it/main.rs
     title: Native streaming and normalized S3/B2 multipart tests
   - id: src-storage-shm-tests
     resource: src/rs/vertebra-db/src/arrow_shm.rs
@@ -279,7 +279,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-storage-core-tests]: `src/py/tests/unit/storage/test_storage_core_and_ranges.py` — Native storage core CRUD, ranges, conditions, and atomic rename tests.
 [^src-storage-arrow-tests]: `src/py/tests/unit/storage/test_storage_arrow_and_streaming.py` — Native storage Arrow, Parquet, IPC streaming, and buffered reader/writer tests.
 [^src-storage-bulk-tests]: `src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` — Native storage bulk transfers, multipart uploads, checksums, and backend tests.
-[^src-storage-native-tests]: `src/rs/vertebra-storage/tests/storage_engine_tests.rs` — Native streaming and normalized S3/B2 multipart tests.
+[^src-storage-native-tests]: `src/rs/vertebra-storage/tests/it/main.rs` — Native streaming and normalized S3/B2 multipart tests.
 [^src-storage-shm-tests]: `src/rs/vertebra-db/src/arrow_shm.rs` — Named Arrow allocation rejection tests.
 [^src-storage-cursor-view-tests]: `src/py/tests/unit/db/test_enterprise_olap_drivers.py` — Retained native cursor views and DuckDB driver tests.
 [^src-tests-unit-conftest-py]: `src/py/tests/unit/conftest.py::resp3_server` — Loopback RESP3 server fixture for Redis and Valkey unit tests.

@@ -38,7 +38,7 @@ sources:
   resource: src/rs/vertebra-core/src/shm.rs
   title: C ABI capsule and shared-memory mapping lifetime
 - id: src-py-arrow-cursor
-  resource: src/rs/vertebra-py/src/db.rs
+  resource: src/rs/vertebra-py/src/db/cursor.rs
   title: Core ArrowCursor adoption of a producer-owned mapping
 - id: src-named-arrow-allocation
   resource: src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region
@@ -87,7 +87,7 @@ The [extension architecture](../architecture/worker/pyo3-ffi-and-batch-dispatch.
 [^src-db-manifest]: `src/rs/vertebra-db/Cargo.toml` — Shared Rust primitives and optional GCP and PyO3 features.
 [^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Independent completion queues and producer-owned capsule callbacks.
 [^src-core-shm]: `src/rs/vertebra-core/src/shm.rs` — C ABI capsule and shared-memory mapping lifetime.
-[^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db.rs` — Core ArrowCursor adoption of a producer-owned mapping.
+[^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db/cursor.rs` — Core ArrowCursor adoption of a producer-owned mapping.
 
 [^src-named-arrow-allocation]: `src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region` — Required named Arrow allocation.
 

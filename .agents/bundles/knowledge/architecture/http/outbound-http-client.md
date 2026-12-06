@@ -44,7 +44,7 @@ sources:
 | --- | --- | --- |
 | Client | `vertebra-core/src/outbound/client.rs` | One `reqwest::Client` (HTTP/2, rustls, keep-alive), a `Semaphore` of in-flight permits, timeouts, redirect policy, address policy, `BodyChunks` prefetch reader [^core-client] |
 | Framing | `outbound/lines.rs`, `outbound/eventstream.rs` | Incremental WHATWG line splitter, SSE decoder, AWS event-stream decoder with CRC checks |
-| Signing | `outbound/sigv4.rs` | SigV4 header signer; `vertebra-storage` delegates to it |
+| Signing | `sigv4.rs`, `util.rs`, `outbound/sigv4.rs` | Shared ungated SigV4 primitives (`sigv4.rs`), HMAC/SHA-256/clock helpers (`util.rs`), and the `outbound-http` SigV4 header signer (`outbound/sigv4.rs`); `vertebra-storage` delegates to them |
 | Provider streams | `outbound/provider/` | Driver, queue, and seven dialect state machines [^core-provider] |
 | Bindings | `vertebra-py/src/http_client.rs`, `provider_stream.rs` | Python classes and exception mapping [^py-http] [^py-provider] |
 | Adapters | `src/py/vertebra/agent/providers/`, `agent/runtime.py::GoogleGenAIProvider` | Request building, history, replay keys, auth headers [^py-transport] |

@@ -60,7 +60,7 @@ sources:
   resource: src/py/vertebra/db/driver/_cloud_auth.py::AzureEntraTokenProvider
   title: Azure Entra ID database token provider and PostgreSQL/MySQL default scope wiring
 - id: gcp-wif
-  resource: src/rs/vertebra-core/src/gcp_auth.rs::parse_external_account_json
+  resource: src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
   title: Google Cloud external_account workload identity federation parser and restrictions
 - id: mssql-entra
   resource: src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig
@@ -96,7 +96,7 @@ sources:
   resource: src/rs/Cargo.toml
   title: Rust workspace release profile with panic = "unwind" for PyO3 PanicException safety
 - id: arrow-cursor-ipc
-  resource: src/rs/vertebra-py/src/db.rs::ArrowCursor
+  resource: src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor
   title: Single-pass CompiledIpcLayout validation, overflow guards, cached validation flag, and to_pylist signal checks
 - id: bench-arrow-ipc
   resource: tools/benchmarks/micro.py::benchmark_arrow_ipc_stream
@@ -219,7 +219,7 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^ci-workflow]: `.github/workflows/ci.yml` — Non-blocking `conformance-oracle` job and `test-db-conformance` matrix.
 [^datafusion-core]: `src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore` — DataFusion session builder, source registration, and planner helpers.
 [^entra-auth]: `src/py/vertebra/db/driver/_cloud_auth.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
-[^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
+[^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
 [^mssql-entra]: `src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig` — SQL Server `AZURE_MSSQL_SCOPE` normalization and `set_aad_token` reconnect override behavior.
 [^driver-stubs]: `src/py/vertebra/_bigquery.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
 [^crdb-alloydb]: `src/rs/vertebra-postgres/src/session.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback wire contracts.
@@ -230,6 +230,6 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^py-aws-azure-dialers]: `src/py/vertebra/db/dialer/aws.py::SyncAwsRdsDialer` — Python sync/async AWS RDS, Aurora DSQL, and Azure Entra `verify-full` TLS dialers and `connection_kwargs()`.
 [^pg-mysql-cloud-tls]: `src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options` — PostgreSQL and MySQL Azure Entra default scopes, bundled RDS Root CA attachment, and remote TLS enforcement.
 [^cargo-release-profile]: `src/rs/Cargo.toml` — Rust workspace `[profile.release]` `panic = "unwind"` policy.
-[^arrow-cursor-ipc]: `src/rs/vertebra-py/src/db.rs::ArrowCursor` — Single-pass `CompiledIpcLayout` validation, overflow guards, cached `validated` flag, and `to_pylist` signal and row-ceiling checks.
+[^arrow-cursor-ipc]: `src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor` — Single-pass `CompiledIpcLayout` validation, overflow guards, cached `validated` flag, and `to_pylist` signal and row-ceiling checks.
 [^bench-arrow-ipc]: `tools/benchmarks/micro.py::benchmark_arrow_ipc_stream` — Release Arrow IPC stream open and iteration microbenchmark.
 [^bench-sql-check]: `tools/benchmarks/adapters/sql.py::check_report_against_comparators` — Adapter benchmark comparator check and allow-list enforcement.

@@ -48,8 +48,11 @@ sources:
     resource: src/rs/vertebra-core/src/platform/windows.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs)"
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/broker.rs)"
+    resource: src/rs/vertebra-core/src/broker/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)"
+  - id: src-vertebra-core-src-broker-statement-cache-rs
+    resource: src/rs/vertebra-core/src/broker/statement_cache.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs)"
 ---
 
 # Lock-Free Ring Buffers & Shared Memory
@@ -99,9 +102,9 @@ sources:
 - **Producers** (`try_send`, `try_send_with(flags, f)`): CAS `tail` when `seq - tail == 0`, write the slot, then store `seq = tail + 1` (`Release`). `has_capacity()` checks `(seq as i64 - tail as i64) >= 0`.
 - **Consumers** (`try_recv`, `try_recv_with_flags`, `try_recv_with(reader)`, `try_recv_view`, `recv_timeout_with`): CAS `head` when `seq - (head + 1) == 0`, validate slot length against `payload_capacity()` (`ChannelError::CorruptedSlot`), read or borrow the slot (`MpmcSlotView` releases `seq = head + slots` on `Drop`), and expose zero-copy slices directly to `BatchSnapshot` without heap copying.
 
-## Broker Segment & Seqlock Bounds (`broker.rs`)
+## Broker Segment & Seqlock Bounds (`broker/mod.rs`, `broker/statement_cache.rs`)
 
-[`broker.rs`](../../../../../src/rs/vertebra-core/src/broker.rs)[^src-vertebra-core-src-broker-rs] guards shared lease-table and statement-cache mappings via `checked_aligned_section<T>`, returning `BrokerError::RegionTooSmall` on overflow/short regions and `BrokerError::MisalignedRegion { offset, align }` when either section offset or base-plus-offset fails `align_of::<T>()`. `ShmStatementCache::insert` bounds odd-seqlock recovery spins at `MAX_STUCK_SPINS` (`2048`) before taking over a crashed writer's slot with a CAS to `cur.saturating_add(2)`.
+[`broker/mod.rs`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] guards shared lease-table and statement-cache mappings via `checked_aligned_section<T>`, returning `BrokerError::RegionTooSmall` on overflow/short regions and `BrokerError::MisalignedRegion { offset, align }` when either section offset or base-plus-offset fails `align_of::<T>()`. `ShmStatementCache::insert` in [`broker/statement_cache.rs`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs)[^src-vertebra-core-src-broker-statement-cache-rs] bounds odd-seqlock recovery spins at `MAX_STUCK_SPINS` (`2048`) before taking over a crashed writer's slot with a CAS to `cur.saturating_add(2)`.
 
 ## Blocking Waits (`sync.rs`, `platform/`)
 
@@ -129,4 +132,5 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 [^src-vertebra-core-src-platform-linux-rs]: `src/rs/vertebra-core/src/platform/linux.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/linux.rs).
 [^src-vertebra-core-src-platform-macos-rs]: `src/rs/vertebra-core/src/platform/macos.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/macos.rs).
 [^src-vertebra-core-src-platform-windows-rs]: `src/rs/vertebra-core/src/platform/windows.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs).
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker.rs` — Rust implementation module (src/rs/vertebra-core/src/broker.rs).
+[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
+[^src-vertebra-core-src-broker-statement-cache-rs]: `src/rs/vertebra-core/src/broker/statement_cache.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs).

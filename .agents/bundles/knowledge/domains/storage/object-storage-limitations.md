@@ -34,7 +34,7 @@ sources:
   resource: src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
   title: PyO3 buffer extraction for vertebra._storage
 - id: storage-store-rs
-  resource: src/rs/vertebra-storage/src/store.rs::ObjectStoreEngine
+  resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Rust ObjectStoreEngine file I/O, fsync, copy, rename, and compose
 - id: storage-oci-rs
   resource: src/rs/vertebra-storage/src/oci.rs::OciObjectStore
@@ -97,7 +97,7 @@ Open limitations include non-Unix parent-directory `fsync` omission in `get_file
 
 [^py-store]: `src/py/vertebra/storage/_store.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
 [^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra._storage`.
-[^storage-store-rs]: `src/rs/vertebra-storage/src/store.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
+[^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
 [^storage-oci-rs]: `src/rs/vertebra-storage/src/oci.rs::OciObjectStore` — Native OCI Object Storage REST backend and PAR verification.
 [^storage-signing-rs]: `src/rs/vertebra-storage/src/signing.rs::verify_gcs_v4_url` — Native S3/R2 SigV4, GCS V4, Azure SAS, and HMAC URL verification.
 [^storage-cargo]: `src/rs/vertebra-storage/Cargo.toml` — `object_store = "0.13.2"` dependency with the `aws`, `gcp`, `azure`, and `http` features.
