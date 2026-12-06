@@ -136,17 +136,9 @@ SCHEME_REGISTRY: dict[str, type[AnyDatabaseConfig]] = {
 BROKER_NAME_ENV: Final = "VERTEBRA_BROKER_SHM_NAME"
 """Environment variable naming the shared-memory broker segment a process tree shares."""
 
-_BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
-
-_logger = logging.getLogger(__name__)
-
 
 class DatabaseRegistry:
     """Named registry of configured database, cache, analytics, and cloud dialer instances."""
-
-    _DEFAULT_REGISTRY: ClassVar[DatabaseRegistry | None] = None
-    _DEFAULT_BROKER: ClassVar[Any] = None
-    _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
     __slots__ = (
         "_broker",
@@ -159,6 +151,10 @@ class DatabaseRegistry:
         "_shared_sync_drivers",
         "_sync_drivers",
     )
+
+    _DEFAULT_REGISTRY: ClassVar[DatabaseRegistry | None] = None
+    _DEFAULT_BROKER: ClassVar[Any] = None
+    _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
     def __init__(self, *, broker: Any = None) -> None:
         self._configs: dict[str, AnyDatabaseConfig | BaseDatabaseConfig] = {}
@@ -537,3 +533,8 @@ def provide_driver(
         return reg.get_shared_sync_driver(name_or_config) if sync else reg.get_shared_driver(name_or_config)
     msg = f"Unsupported driver target: {type(name_or_config)!r}"
     raise TypeError(msg)
+
+
+_BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
+
+_logger = logging.getLogger(__name__)
