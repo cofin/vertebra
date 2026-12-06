@@ -22,12 +22,13 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any, Final, NoReturn, cast
+from typing import Any, ClassVar, Final, NoReturn, cast
 
 import anyio
 import msgspec
 
 from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import cors_allow_origin, match_allowed_host, origin_allowed
 from vertebra.agent.core.context import (
     AgentContext,
@@ -137,7 +138,7 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskLookupError, TaskRecord, TaskStateError
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache import AsyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 from vertebra.utils.validation import contains_control_or_whitespace
 
@@ -255,8 +256,15 @@ _EXTENSION_OWNABLE_METHODS = frozenset(
 )
 
 
-class MCPCore:
-    """Transport-agnostic MCP HTTP and JSON-RPC protocol engine."""
+class MCPCore(StreamHostMixin):
+    """Transport-agnostic MCP HTTP and JSON-RPC protocol engine.
+
+    Calling ``mark_native_mount()`` allows streams served through a native Vertebra route to
+    use the ingress hub; calling ``require_python_streams()`` pins ASGI, WSGI, framework, and
+    stdio hosts to a Python broker.
+    """
+
+    _sync_cache_key_prefix: ClassVar[str] = "vtb:mcp:"
 
     def __init__(
         self,
@@ -273,7 +281,7 @@ class MCPCore:
         self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
         self.registry = registry if registry is not None else ToolRegistry(confirmation_gate=self.confirmation_gate)
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
-        self._owned_sync_cache: SyncCacheStore | None = None
+        self._owned_sync_cache = None
         self._owned_async_cache: AsyncCacheStore | None = None
         self._owned_stream_broker: CacheSseStreamBroker | None = None
         self._owns_task_store = False
@@ -389,10 +397,12 @@ class MCPCore:
         if self._configured_broker is not None:
             return self._configured_broker
         if self._native_mount and not self._python_streams and hub_transport_ready():
-            cache = self._ensure_owned_sync_cache() if self.config.cache_url is not None else None
+            cache = self._ensure_owned_sync_cache(self.config.cache_url) if self.config.cache_url is not None else None
             return hub_stream_broker(namespace="mcp", cache_store=cache)
         if self.config.cache_url is not None:
-            broker = CacheSseStreamBroker(store=self._ensure_owned_sync_cache(), key_prefix="vtb:mcp:sse:")
+            broker = CacheSseStreamBroker(
+                store=self._ensure_owned_sync_cache(self.config.cache_url), key_prefix="vtb:mcp:sse:"
+            )
             self._owned_stream_broker = broker
             return broker
         return SseStreamBroker()
@@ -426,12 +436,6 @@ class MCPCore:
             broker = self._resolved_broker
         if isinstance(broker, HubStreamBroker) and self._configured_broker is None:
             raise RuntimeError("MCPCore streams already resolved to the ingress hub; a Python host cannot serve them")
-
-    def _ensure_owned_sync_cache(self) -> SyncCacheStore:
-        if self._owned_sync_cache is None:
-            assert self.config.cache_url is not None
-            self._owned_sync_cache = SyncCacheStore(self.config.cache_url, key_prefix="vtb:mcp:")
-        return self._owned_sync_cache
 
     async def aclose(self) -> None:
         """Release owned cache stores and cancel active background task runs."""
@@ -474,9 +478,7 @@ class MCPCore:
         if self._owned_async_cache is not None:
             await self._owned_async_cache.aclose()
             self._owned_async_cache = None
-        if self._owned_sync_cache is not None:
-            self._owned_sync_cache.close()
-            self._owned_sync_cache = None
+        self._close_owned_sync_cache()
 
     def validate(self) -> None:
         """Validate tool and resource cross-references including SEP-1865 ``ui://`` links."""

@@ -25,7 +25,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import anyio
 import msgspec
@@ -62,6 +62,7 @@ from vertebra.agent.a2a.tasks import (
     TaskReservation,
     task_not_found,
 )
+from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import (
     require_non_negative_finite,
     require_positive_finite,
@@ -869,8 +870,15 @@ type A2AExecutorCallable = Callable[
 type A2AMessageResponder = Callable[[Message, AgentContext], Awaitable[Message | None]]
 
 
-class A2AService:
-    """Coordinates JSON-RPC dispatch, SSE event streaming, and durable execution for A2A 1.0."""
+class A2AService(StreamHostMixin):
+    """Coordinates JSON-RPC dispatch, SSE event streaming, and durable execution for A2A 1.0.
+
+    Calling ``mark_native_mount()`` allows 0.3 SSE streams served through a native Vertebra
+    route to use the ingress hub; calling ``require_python_streams()`` keeps SSE streams in
+    Python when a Python host also serves this service.
+    """
+
+    _sync_cache_key_prefix: ClassVar[str] = "vtb:a2a:"
 
     def __init__(
         self,
@@ -885,7 +893,7 @@ class A2AService:
         tool_registry: ToolRegistry | None = None,
     ) -> None:
         self.config = config if config is not None else A2AConfig()
-        self._owned_sync_cache: SyncCacheStore | None = None
+        self._owned_sync_cache = None
         self._owns_task_store = False
         self._owns_push_dispatcher = False
         self._owns_stream_broker = False
@@ -893,7 +901,7 @@ class A2AService:
         resolved_task_store = task_store if task_store is not None else self.config.task_store
         if resolved_task_store is None:
             if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
+                sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
                 resolved_task_store = CacheA2ATaskStore(
                     store=sync_cache,
                     key_prefix="vtb:a2a:task:",
@@ -911,7 +919,7 @@ class A2AService:
         resolved_push = push_dispatcher if push_dispatcher is not None else self.config.push_dispatcher
         if resolved_push is None:
             if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
+                sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
                 resolved_push = PushNotificationDispatcher(
                     allow_insecure_webhooks=self.config.allow_insecure_webhooks,
                     store=sync_cache,
@@ -929,7 +937,7 @@ class A2AService:
         resolved_broker = stream_broker if stream_broker is not None else self.config.stream_broker
         if resolved_broker is None:
             if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
+                sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
                 resolved_broker = CacheSseStreamBroker(
                     store=sync_cache,
                     key_prefix="vtb:a2a:sse:",
@@ -965,14 +973,6 @@ class A2AService:
         self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
 
-    def mark_native_mount(self) -> None:
-        """Record that a native Vertebra route serves this service, so 0.3 SSE streams may use the ingress hub."""
-        self._native_mount = True
-
-    def require_python_streams(self) -> None:
-        """Record that a Python host also serves this service; its SSE streams stay in Python."""
-        self._python_streams = True
-
     @property
     def hub_broker(self) -> HubStreamBroker | None:
         """Hub broker for wire SSE streams, resolved on first use; ``None`` off a native mount.
@@ -985,7 +985,9 @@ class A2AService:
             if self._native_mount and not self._python_streams and hub_transport_ready():
                 self._hub_broker = hub_stream_broker(
                     namespace="a2a",
-                    cache_store=self._ensure_owned_sync_cache() if self.config.cache_url is not None else None,
+                    cache_store=self._ensure_owned_sync_cache(self.config.cache_url)
+                    if self.config.cache_url is not None
+                    else None,
                     replay_capacity=self.stream_broker.replay_capacity,
                     ttl_seconds=float(self.config.task_ttl_seconds),
                 )
@@ -1105,12 +1107,6 @@ class A2AService:
             async for frame in frames:
                 yield frame.encode()
 
-    def _ensure_owned_sync_cache(self) -> SyncCacheStore:
-        if self._owned_sync_cache is None:
-            assert self.config.cache_url is not None
-            self._owned_sync_cache = SyncCacheStore(self.config.cache_url, key_prefix="vtb:a2a:")
-        return self._owned_sync_cache
-
     def close(self) -> None:
         """Release any cache stores owned by this A2AService instance."""
         if any(not job.done() for job in self._running.values()):
@@ -1140,9 +1136,7 @@ class A2AService:
             close_fn = getattr(self.stream_broker, "close", None)
             if callable(close_fn):
                 close_fn()
-        if self._owned_sync_cache is not None:
-            self._owned_sync_cache.close()
-            self._owned_sync_cache = None
+        self._close_owned_sync_cache()
 
     async def aclose(self) -> None:
         """Stop active execution before releasing resources owned by the service; later calls do nothing."""
