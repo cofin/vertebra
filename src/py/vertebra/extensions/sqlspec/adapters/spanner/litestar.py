@@ -45,29 +45,6 @@ class SpannerLitestarStore(AdapterLitestarStore):
         super().__init__(config)
         self._shard_count = 16
 
-    def _spanner_dialect(self) -> Literal["googlesql", "spangres"]:
-        return normalize_spanner_dialect(
-            getattr(self._config, "spanner_dialect", None) or getattr(self._config, "dialect", "googlesql")
-        )
-
-    def _validated_table(self) -> str:
-        return validate_spanner_identifier(self.table_name, "session_table")
-
-    def _split_table_name(self) -> tuple[str | None, str]:
-        table = self._validated_table()
-        schema_name, dot, bare_table = table.partition(".")
-        return (schema_name, bare_table) if dot else (None, table)
-
-    def _companion_index(self) -> CompanionIndex:
-        schema_name, bare_table = self._split_table_name()
-        table = self._validated_table()
-        idx_name = validate_spanner_identifier(f"idx_{table.replace('.', '_')}_expires_at", "session_index")
-        if self._spanner_dialect() == "spangres":
-            ddl = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at) WHERE expires_at IS NOT NULL"
-        else:
-            ddl = f"CREATE NULL_FILTERED INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at)"
-        return CompanionIndex(name=idx_name, table=bare_table, schema=schema_name, ddl=ddl)
-
     def compute_shard_id(self, key: str) -> int:
         """Compute the deterministic hash shard prefix for session ``key``."""
         return farm_fingerprint_shard(key, self._shard_count)
@@ -97,6 +74,29 @@ class SpannerLitestarStore(AdapterLitestarStore):
     def drop_statements(self) -> list[str]:
         """Return idempotent ``DROP INDEX IF EXISTS`` and ``DROP TABLE IF EXISTS`` DDL statements."""
         return self._drop_table_sql()
+
+    def _spanner_dialect(self) -> Literal["googlesql", "spangres"]:
+        return normalize_spanner_dialect(
+            getattr(self._config, "spanner_dialect", None) or getattr(self._config, "dialect", "googlesql")
+        )
+
+    def _validated_table(self) -> str:
+        return validate_spanner_identifier(self.table_name, "session_table")
+
+    def _split_table_name(self) -> tuple[str | None, str]:
+        table = self._validated_table()
+        schema_name, dot, bare_table = table.partition(".")
+        return (schema_name, bare_table) if dot else (None, table)
+
+    def _companion_index(self) -> CompanionIndex:
+        schema_name, bare_table = self._split_table_name()
+        table = self._validated_table()
+        idx_name = validate_spanner_identifier(f"idx_{table.replace('.', '_')}_expires_at", "session_index")
+        if self._spanner_dialect() == "spangres":
+            ddl = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at) WHERE expires_at IS NOT NULL"
+        else:
+            ddl = f"CREATE NULL_FILTERED INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at)"
+        return CompanionIndex(name=idx_name, table=bare_table, schema=schema_name, ddl=ddl)
 
     def _create_table_statements(self) -> list[str]:
         return self.create_statements()

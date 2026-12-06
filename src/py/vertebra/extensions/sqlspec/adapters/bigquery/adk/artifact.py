@@ -89,13 +89,13 @@ class _BigQueryADKArtifactMixin:
 
     def _build_artifact_table_ddl(self) -> str:
         store = cast("Any", self)
-        return _artifact_ddl(store._config, store._artifact_table)
+        return self._artifact_ddl(store._config, store._artifact_table)
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_bigquery_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
 
     def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -136,7 +136,7 @@ class _BigQueryADKArtifactMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _artifact_scope_where(
+        where, params = self._artifact_scope_where(
             app_name, user_id, filename, session_id, require_partition_filter=require_filter
         )
         if version is not None:
@@ -172,7 +172,7 @@ class _BigQueryADKArtifactMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _artifact_scope_where(
+        where, params = self._artifact_scope_where(
             app_name, user_id, filename, session_id, require_partition_filter=require_filter
         )
         sql = (
@@ -187,7 +187,7 @@ class _BigQueryADKArtifactMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _artifact_scope_where(
+        where, params = self._artifact_scope_where(
             app_name, user_id, filename, session_id, require_partition_filter=require_filter
         )
         return f"DELETE FROM {table_ref} WHERE {where}", params
@@ -198,7 +198,7 @@ class _BigQueryADKArtifactMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _artifact_scope_where(
+        where, params = self._artifact_scope_where(
             app_name, user_id, filename, session_id, require_partition_filter=require_filter
         )
         return f"SELECT COALESCE(MAX(version), -1) AS max_ver FROM {table_ref} WHERE {where}", params
@@ -221,6 +221,69 @@ class _BigQueryADKArtifactMixin:
         )
         delete_sql = f"DELETE FROM {table_ref} WHERE {where}"
         return select_sql, delete_sql, params
+
+    @staticmethod
+    def _artifact_ddl(config: Any, artifact_table: str) -> str:
+        with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
+        part_sql, opt_sql = bigquery_partition_clauses(
+            "created_at",
+            enabled=with_partitioning,
+            expiration_days=expiration_days,
+            require_filter=require_filter,
+            cluster_by=("app_name", "user_id", "filename"),
+        )
+        table_ref = qualify_store_table(config, artifact_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name STRING NOT NULL, "
+            "user_id STRING NOT NULL, "
+            "session_id STRING, "
+            "filename STRING NOT NULL, "
+            "version INT64 NOT NULL, "
+            "mime_type STRING, "
+            "canonical_uri STRING NOT NULL, "
+            "custom_metadata JSON, "
+            "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
+            f"){part_sql}{opt_sql}"
+        )
+
+    @staticmethod
+    def _artifact_scope_where(
+        app_name: str,
+        user_id: str,
+        filename: str,
+        session_id: str | None = None,
+        *,
+        require_partition_filter: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        params: dict[str, Any] = {"app_name": app_name, "user_id": user_id, "filename": filename}
+        if session_id is None:
+            where = "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id IS NULL"
+        else:
+            params["session_id"] = session_id
+            where = "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id = @session_id"
+        where += partition_filter_clause("created_at", require_filter=require_partition_filter)
+        return where, params
+
+    @staticmethod
+    def _row_to_stored_artifact(row: dict[str, Any], *, deserializer: Any = None) -> StoredArtifact:
+        custom_raw = row.get("custom_metadata")
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "session_id": row.get("session_id"),
+                "filename": str(row.get("filename") or ""),
+                "version": int(row.get("version", 0) or 0),
+                "mime_type": row.get("mime_type"),
+                "canonical_uri": str(row.get("canonical_uri") or ""),
+                "custom_metadata": decode_json_dict(custom_raw, deserializer=deserializer)
+                if custom_raw is not None
+                else None,
+                "created_at": parse_utc_timestamp(row.get("created_at")),
+            },
+        )
 
 
 class BigQuerySyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudSyncADKArtifactStore):
@@ -309,66 +372,3 @@ class BigQueryAsyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudAsyncADKArti
                 expires_in_secs=expires_in_secs,
             )
         return [self.to_artifact_reference(ref) for ref in refs]
-
-
-def _artifact_ddl(config: Any, artifact_table: str) -> str:
-    with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
-    part_sql, opt_sql = bigquery_partition_clauses(
-        "created_at",
-        enabled=with_partitioning,
-        expiration_days=expiration_days,
-        require_filter=require_filter,
-        cluster_by=("app_name", "user_id", "filename"),
-    )
-    table_ref = qualify_store_table(config, artifact_table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name STRING NOT NULL, "
-        "user_id STRING NOT NULL, "
-        "session_id STRING, "
-        "filename STRING NOT NULL, "
-        "version INT64 NOT NULL, "
-        "mime_type STRING, "
-        "canonical_uri STRING NOT NULL, "
-        "custom_metadata JSON, "
-        "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
-        f"){part_sql}{opt_sql}"
-    )
-
-
-def _artifact_scope_where(
-    app_name: str,
-    user_id: str,
-    filename: str,
-    session_id: str | None = None,
-    *,
-    require_partition_filter: bool = False,
-) -> tuple[str, dict[str, Any]]:
-    params: dict[str, Any] = {"app_name": app_name, "user_id": user_id, "filename": filename}
-    if session_id is None:
-        where = "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id IS NULL"
-    else:
-        params["session_id"] = session_id
-        where = "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id = @session_id"
-    where += partition_filter_clause("created_at", require_filter=require_partition_filter)
-    return where, params
-
-
-def _row_to_stored_artifact(row: dict[str, Any], *, deserializer: Any = None) -> StoredArtifact:
-    custom_raw = row.get("custom_metadata")
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "session_id": row.get("session_id"),
-            "filename": str(row.get("filename") or ""),
-            "version": int(row.get("version", 0) or 0),
-            "mime_type": row.get("mime_type"),
-            "canonical_uri": str(row.get("canonical_uri") or ""),
-            "custom_metadata": decode_json_dict(custom_raw, deserializer=deserializer)
-            if custom_raw is not None
-            else None,
-            "created_at": parse_utc_timestamp(row.get("created_at")),
-        },
-    )

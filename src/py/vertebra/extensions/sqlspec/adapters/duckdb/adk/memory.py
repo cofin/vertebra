@@ -46,32 +46,6 @@ __all__ = (
 
 logger = get_logger("vertebra.extensions.sqlspec.adapters.duckdb.adk")
 
-_DUCKDB_FTS_ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"stemmer", "stopwords", "ignore", "strip_accents", "lower", "overwrite"}
-)
-_DUCKDB_FTS_CREATE_OPTION_ORDER: Final[tuple[str, ...]] = (
-    "stemmer",
-    "stopwords",
-    "ignore",
-    "strip_accents",
-    "lower",
-    "overwrite",
-)
-_DUCKDB_FTS_REFRESH_OPTION_ORDER: Final[tuple[str, ...]] = (
-    "overwrite",
-    "stemmer",
-    "stopwords",
-    "ignore",
-    "strip_accents",
-    "lower",
-)
-_DUCKDB_FTS_DEFAULT_OPTIONS: Final[dict[str, str | int]] = {
-    "stemmer": "porter",
-    "stopwords": "english",
-    "strip_accents": 1,
-    "lower": 1,
-}
-
 
 class _DuckDBADKMemorySQLMixin:
     """Shared DuckDB DDL and SQL query builders for sync and async ADK memory stores."""
@@ -146,7 +120,7 @@ class _DuckDBADKMemorySQLMixin:
         return f"fts_{schema}_{bare_table}"
 
     def _fts_index_ddl(self, *, overwrite: bool) -> str:
-        opts = _render_fts_options(self._config, overwrite=overwrite)
+        opts = self._render_fts_options(self._config, overwrite=overwrite)
         escaped_table = self._memory_table.replace("'", "''")
         return f"PRAGMA create_fts_index('{escaped_table}', 'id', 'content_text', {opts})"
 
@@ -176,7 +150,7 @@ class _DuckDBADKMemorySQLMixin:
             )
         rows: list[tuple[Any, ...]] = []
         for entry in entries:
-            emb_null, emb_val = _embedding_bind_pair(entry)
+            emb_null, emb_val = self._embedding_bind_pair(entry)
             metadata_json = entry.get("metadata_json")
             meta_str = to_json(metadata_json) if metadata_json is not None else None
             ts_iso = ensure_utc(entry["timestamp"]).isoformat()
@@ -374,6 +348,46 @@ class _DuckDBADKMemorySQLMixin:
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
         return _row_to_memory(row, deserializer=from_json)
+
+    @staticmethod
+    def _format_duckdb_fts_option(value: object) -> str:
+        if isinstance(value, bool):
+            return "1" if value else "0"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str):
+            escaped = value.replace("'", "''")
+            return f"'{escaped}'"
+        msg = f"DuckDB ADK memory_fts_options values must be str, int, or bool; got {type(value).__name__}"
+        raise TypeError(msg)
+
+    @staticmethod
+    def _render_fts_options(config: Any, *, overwrite: bool) -> str:
+        options: dict[str, object] = dict(_DUCKDB_FTS_DEFAULT_OPTIONS)
+        adk_cfg = adk_settings(config)
+        configured = adk_cfg.get("memory_fts_options") or adk_cfg.get("fts_options") or {}
+        if isinstance(configured, Mapping):
+            unknown = sorted(set(configured) - _DUCKDB_FTS_ALLOWED_OPTIONS)
+            if unknown:
+                msg = f"Unsupported DuckDB ADK memory_fts_options: {', '.join(unknown)}"
+                raise ValueError(msg)
+            options.update(configured)
+        if overwrite:
+            options["overwrite"] = 1
+        order = _DUCKDB_FTS_REFRESH_OPTION_ORDER if overwrite else _DUCKDB_FTS_CREATE_OPTION_ORDER
+        return ", ".join(
+            f"{name}={_DuckDBADKMemorySQLMixin._format_duckdb_fts_option(options[name])}"
+            for name in order
+            if name in options
+        )
+
+    @staticmethod
+    def _embedding_bind_pair(entry: StoredMemory) -> tuple[str | None, str]:
+        raw_emb = entry.get("embedding")
+        if raw_emb is None:
+            return None, "[]"
+        encoded = to_json([float(x) for x in raw_emb])
+        return encoded, encoded
 
 
 class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -613,32 +627,31 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
         return bool(await driver.select(sql, *params))
 
 
-def _format_duckdb_fts_option(value: object) -> str:
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        escaped = value.replace("'", "''")
-        return f"'{escaped}'"
-    msg = f"DuckDB ADK memory_fts_options values must be str, int, or bool; got {type(value).__name__}"
-    raise TypeError(msg)
-
-
-def _render_fts_options(config: Any, *, overwrite: bool) -> str:
-    options: dict[str, object] = dict(_DUCKDB_FTS_DEFAULT_OPTIONS)
-    adk_cfg = adk_settings(config)
-    configured = adk_cfg.get("memory_fts_options") or adk_cfg.get("fts_options") or {}
-    if isinstance(configured, Mapping):
-        unknown = sorted(set(configured) - _DUCKDB_FTS_ALLOWED_OPTIONS)
-        if unknown:
-            msg = f"Unsupported DuckDB ADK memory_fts_options: {', '.join(unknown)}"
-            raise ValueError(msg)
-        options.update(configured)
-    if overwrite:
-        options["overwrite"] = 1
-    order = _DUCKDB_FTS_REFRESH_OPTION_ORDER if overwrite else _DUCKDB_FTS_CREATE_OPTION_ORDER
-    return ", ".join(f"{name}={_format_duckdb_fts_option(options[name])}" for name in order if name in options)
+_DUCKDB_FTS_ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
+    {"stemmer", "stopwords", "ignore", "strip_accents", "lower", "overwrite"}
+)
+_DUCKDB_FTS_CREATE_OPTION_ORDER: Final[tuple[str, ...]] = (
+    "stemmer",
+    "stopwords",
+    "ignore",
+    "strip_accents",
+    "lower",
+    "overwrite",
+)
+_DUCKDB_FTS_REFRESH_OPTION_ORDER: Final[tuple[str, ...]] = (
+    "overwrite",
+    "stemmer",
+    "stopwords",
+    "ignore",
+    "strip_accents",
+    "lower",
+)
+_DUCKDB_FTS_DEFAULT_OPTIONS: Final[dict[str, str | int]] = {
+    "stemmer": "porter",
+    "stopwords": "english",
+    "strip_accents": 1,
+    "lower": 1,
+}
 
 
 def _decode_embedding(raw: Any) -> list[float] | None:
@@ -673,11 +686,3 @@ def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = from_json) 
             "embedding": _decode_embedding(emb_raw),
         },
     )
-
-
-def _embedding_bind_pair(entry: StoredMemory) -> tuple[str | None, str]:
-    raw_emb = entry.get("embedding")
-    if raw_emb is None:
-        return None, "[]"
-    encoded = to_json([float(x) for x in raw_emb])
-    return encoded, encoded

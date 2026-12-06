@@ -33,6 +33,23 @@ class OracleLitestarStore(AdapterLitestarStore):
         {"compression", "in_memory", "table_options"}
     )
 
+    def get_schema_targets(self) -> list[SchemaTarget]:
+        """Return ordered `SchemaTarget` definitions for the Oracle session store."""
+        schema_name, bare_table = self._split_table_name()
+        return [SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="oracle")]
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the Oracle session expiration companion index definition."""
+        return [self._companion_index()]
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """Create missing companion index on a synchronous driver without committing."""
+        self._run_companion_reconcile_sync(driver)
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """Create missing companion index on an asynchronous driver without committing."""
+        await self._run_companion_reconcile_async(driver)
+
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
         validate_oracle_table_name(table_name)
@@ -96,23 +113,6 @@ class OracleLitestarStore(AdapterLitestarStore):
             ),
         ]
 
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered `SchemaTarget` definitions for the Oracle session store."""
-        schema_name, bare_table = self._split_table_name()
-        return [SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="oracle")]
-
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the Oracle session expiration companion index definition."""
-        return [self._companion_index()]
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion index on a synchronous driver without committing."""
-        self._run_companion_reconcile_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion index on an asynchronous driver without committing."""
-        await self._run_companion_reconcile_async(driver)
-
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
 
@@ -172,6 +172,5 @@ class OracleLitestarStore(AdapterLitestarStore):
         )
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         table_ref = oracle_table_ref(self._table_name)
         return f"DELETE FROM {table_ref} WHERE expires_at IS NOT NULL AND expires_at <= SYSTIMESTAMP", ()

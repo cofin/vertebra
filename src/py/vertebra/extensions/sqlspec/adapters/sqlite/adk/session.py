@@ -433,13 +433,13 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        rec = _row_to_stored_session(row)
+        rec = self._row_to_stored_session(row)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        return _row_to_stored_event(row)
+        return self._row_to_stored_event(row)
 
     def _delete_session_sqls_and_params(
         self, app_name: str, user_id: str, session_id: str
@@ -469,7 +469,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         return self._select_state_sql(self._user_state_table, ("app_name", "user_id")), (app_name, user_id)
 
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
-        return _decode_state_json(raw) if raw else None
+        return self._decode_state_json(raw) if raw else None
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
@@ -489,6 +489,40 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             merged,
             self._upsert_state_delta_sql(table_name, key_columns),
             (*key_values, to_json(merged), now_julian),
+        )
+
+    @staticmethod
+    def _decode_state_json(raw: Any) -> dict[str, Any]:
+        """Decode a persisted JSON state payload into a dictionary."""
+        if not raw:
+            return {}
+        decoded = from_json(raw)
+        return dict(decoded) if isinstance(decoded, Mapping) else {}
+
+    @staticmethod
+    def _row_to_stored_session(row: Mapping[str, Any]) -> StoredSession:
+        """Convert a SQLite session row mapping into a ``StoredSession`` record."""
+        return StoredSession(
+            id=str(row["id"]),
+            app_name=str(row["app_name"]),
+            user_id=str(row["user_id"]),
+            state=_SQLiteADKSessionSQLMixin._decode_state_json(row.get("state")),
+            create_time=julian_to_datetime(row["create_time"]) or datetime.now(UTC),
+            update_time=julian_to_datetime(row["update_time"]) or datetime.now(UTC),
+        )
+
+    @staticmethod
+    def _row_to_stored_event(row: Mapping[str, Any]) -> StoredEvent:
+        """Convert a SQLite event row mapping into a ``StoredEvent`` record."""
+        raw_event = row.get("event_data")
+        return StoredEvent(
+            id=str(row["id"]),
+            app_name=str(row["app_name"]),
+            user_id=str(row["user_id"]),
+            session_id=str(row["session_id"]),
+            invocation_id=cast("str", row.get("invocation_id")),
+            timestamp=julian_to_datetime(row["timestamp"]) or datetime.now(UTC),
+            event_data=from_json(raw_event) if raw_event else {},
         )
 
 
@@ -582,37 +616,3 @@ class SQLiteAsyncADKStore(_SQLiteADKSessionSQLMixin, AdapterAsyncADKStore):
         )
         await driver.execute(upsert_sql, *upsert_params)
         return merged
-
-
-def _decode_state_json(raw: Any) -> dict[str, Any]:
-    """Decode a persisted JSON state payload into a dictionary."""
-    if not raw:
-        return {}
-    decoded = from_json(raw)
-    return dict(decoded) if isinstance(decoded, Mapping) else {}
-
-
-def _row_to_stored_session(row: Mapping[str, Any]) -> StoredSession:
-    """Convert a SQLite session row mapping into a ``StoredSession`` record."""
-    return StoredSession(
-        id=str(row["id"]),
-        app_name=str(row["app_name"]),
-        user_id=str(row["user_id"]),
-        state=_decode_state_json(row.get("state")),
-        create_time=julian_to_datetime(row["create_time"]) or datetime.now(UTC),
-        update_time=julian_to_datetime(row["update_time"]) or datetime.now(UTC),
-    )
-
-
-def _row_to_stored_event(row: Mapping[str, Any]) -> StoredEvent:
-    """Convert a SQLite event row mapping into a ``StoredEvent`` record."""
-    raw_event = row.get("event_data")
-    return StoredEvent(
-        id=str(row["id"]),
-        app_name=str(row["app_name"]),
-        user_id=str(row["user_id"]),
-        session_id=str(row["session_id"]),
-        invocation_id=cast("str", row.get("invocation_id")),
-        timestamp=julian_to_datetime(row["timestamp"]) or datetime.now(UTC),
-        event_data=from_json(raw_event) if raw_event else {},
-    )

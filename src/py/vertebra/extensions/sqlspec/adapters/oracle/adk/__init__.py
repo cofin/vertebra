@@ -29,9 +29,6 @@ from vertebra.extensions.sqlspec.adapters.oracle.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "OracleADKCompressionConfig",
     "OracleADKConfig",
@@ -43,6 +40,9 @@ __all__ = (
     "OracleSyncADKMemoryStore",
     "OracleSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class OracleADKCompressionConfig(TypedDict):

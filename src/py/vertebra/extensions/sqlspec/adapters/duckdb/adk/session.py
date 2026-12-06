@@ -53,9 +53,6 @@ __all__ = (
     "DuckDBSyncADKStore",
 )
 
-_DUCKDB_AUTHOR_EXTRACT_RE: Final[str] = r'"author"\s*:\s*"([^"]*)"'
-_DUCKDB_NODE_PATH_EXTRACT_RE: Final[str] = r'"node_info"\s*:\s*\{[^}]*"path"\s*:\s*"([^"]*)"'
-
 
 class _DuckDBADKSessionSQLMixin:
     """Shared DuckDB DDL and SQL query builders for sync and async ADK session stores."""
@@ -455,14 +452,14 @@ class _DuckDBADKSessionSQLMixin:
         merge_scopes: bool = False,
     ) -> StoredSession:
         deserializer = getattr(self, "_json_deserializer", None) or from_json
-        rec = _row_to_session(row, deserializer=deserializer)
+        rec = self._row_to_session(row, deserializer=deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
         deserializer = getattr(self, "_json_deserializer", None) or from_json
-        return _row_to_event(row, deserializer=deserializer)
+        return self._row_to_event(row, deserializer=deserializer)
 
     def _delete_session_sqls_and_params(
         self, app_name: str, user_id: str, session_id: str
@@ -579,6 +576,36 @@ class _DuckDBADKSessionSQLMixin:
         merged.update(delta)
         sql = self._upsert_state_sql(table_name, key_columns)
         return merged, sql, (*key_values, to_json(merged), now_iso)
+
+    @staticmethod
+    def _row_to_session(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredSession:
+        return cast(
+            "StoredSession",
+            {
+                "id": str(duckdb_row_value(row, "id", 0)),
+                "app_name": str(duckdb_row_value(row, "app_name", 1)),
+                "user_id": str(duckdb_row_value(row, "user_id", 2)),
+                "state": duckdb_json_dict(duckdb_row_value(row, "state", 3), deserializer=deserializer),
+                "create_time": ensure_utc(duckdb_row_value(row, "create_time", 4)),
+                "update_time": ensure_utc(duckdb_row_value(row, "update_time", 5)),
+            },
+        )
+
+    @staticmethod
+    def _row_to_event(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredEvent:
+        inv = duckdb_row_value(row, "invocation_id", 2)
+        return cast(
+            "StoredEvent",
+            {
+                "id": str(duckdb_row_value(row, "id", 0)),
+                "session_id": str(duckdb_row_value(row, "session_id", 1)),
+                "invocation_id": str(inv) if inv is not None else None,
+                "timestamp": ensure_utc(duckdb_row_value(row, "timestamp", 3)),
+                "event_data": duckdb_json_dict(duckdb_row_value(row, "event_data", 4), deserializer=deserializer),
+                "app_name": str(duckdb_row_value(row, "app_name", 5)),
+                "user_id": str(duckdb_row_value(row, "user_id", 6)),
+            },
+        )
 
 
 class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
@@ -745,31 +772,5 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
         return merged
 
 
-def _row_to_session(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredSession:
-    return cast(
-        "StoredSession",
-        {
-            "id": str(duckdb_row_value(row, "id", 0)),
-            "app_name": str(duckdb_row_value(row, "app_name", 1)),
-            "user_id": str(duckdb_row_value(row, "user_id", 2)),
-            "state": duckdb_json_dict(duckdb_row_value(row, "state", 3), deserializer=deserializer),
-            "create_time": ensure_utc(duckdb_row_value(row, "create_time", 4)),
-            "update_time": ensure_utc(duckdb_row_value(row, "update_time", 5)),
-        },
-    )
-
-
-def _row_to_event(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredEvent:
-    inv = duckdb_row_value(row, "invocation_id", 2)
-    return cast(
-        "StoredEvent",
-        {
-            "id": str(duckdb_row_value(row, "id", 0)),
-            "session_id": str(duckdb_row_value(row, "session_id", 1)),
-            "invocation_id": str(inv) if inv is not None else None,
-            "timestamp": ensure_utc(duckdb_row_value(row, "timestamp", 3)),
-            "event_data": duckdb_json_dict(duckdb_row_value(row, "event_data", 4), deserializer=deserializer),
-            "app_name": str(duckdb_row_value(row, "app_name", 5)),
-            "user_id": str(duckdb_row_value(row, "user_id", 6)),
-        },
-    )
+_DUCKDB_AUTHOR_EXTRACT_RE: Final[str] = r'"author"\s*:\s*"([^"]*)"'
+_DUCKDB_NODE_PATH_EXTRACT_RE: Final[str] = r'"node_info"\s*:\s*\{[^}]*"path"\s*:\s*"([^"]*)"'

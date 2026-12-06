@@ -45,7 +45,7 @@ class _PostgresADKArtifactSQLMixin:
         _json_serializer: Any
 
     def _build_artifact_table_ddl(self) -> str:
-        return _artifact_table_ddl(self._artifact_table)
+        return self._artifact_table_ddl(self._artifact_table)
 
     def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, tuple[Any, ...]]:
         table_ref = pg_table_ref(self._artifact_table)
@@ -223,10 +223,69 @@ class _PostgresADKArtifactSQLMixin:
         return is_pg_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(row, deserializer=self._json_deserializer)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _artifact_table_ddl(artifact_table: str) -> str:
+        """Build PostgreSQL DDL for ADK artifacts and object storage references."""
+        table_ref = pg_table_ref(artifact_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name VARCHAR(128) NOT NULL, "
+            "user_id VARCHAR(128) NOT NULL, "
+            "session_id VARCHAR(128) NOT NULL DEFAULT '', "
+            "filename VARCHAR(512) NOT NULL, "
+            "version INTEGER NOT NULL, "
+            "mime_type VARCHAR(255), "
+            "canonical_uri TEXT NOT NULL, "
+            f"custom_metadata {POSTGRES_JSON_FALLBACK}, "
+            "size BIGINT, "
+            "updated TIMESTAMPTZ, "
+            "signed_url TEXT, "
+            "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (app_name, user_id, session_id, filename, version)"
+            ");"
+        )
+
+    @staticmethod
+    def _row_to_stored_artifact(row: Any, *, deserializer: Any = None) -> StoredArtifact:
+        """Decode a PostgreSQL artifact row into a ``StoredArtifact`` dictionary."""
+        session_raw = pg_row_value(row, "session_id", 2)
+        mime_raw = pg_row_value(row, "mime_type", 5)
+        meta_raw = pg_row_value(row, "custom_metadata", 7)
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(pg_row_value(row, "app_name", 0)),
+                "user_id": str(pg_row_value(row, "user_id", 1)),
+                "session_id": str(session_raw) if session_raw else None,
+                "filename": str(pg_row_value(row, "filename", 3)),
+                "version": int(pg_row_value(row, "version", 4)),
+                "mime_type": str(mime_raw) if mime_raw is not None else None,
+                "canonical_uri": str(pg_row_value(row, "canonical_uri", 6)),
+                "custom_metadata": pg_json_loads(meta_raw, deserializer=deserializer) if meta_raw is not None else None,
+                "created_at": pg_ensure_utc(pg_row_value(row, "created_at", 8)),
+            },
+        )
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Any) -> ArtifactReference:
+        """Decode an artifact row into a ``vertebra.storage.ArtifactReference``."""
+        mime_raw = pg_row_value(row, "mime_type", 5)
+        size_raw = pg_row_value(row, "size", 8)
+        updated_raw = pg_row_value(row, "updated", 9)
+        signed_raw = pg_row_value(row, "signed_url", 10)
+        return ArtifactReference(
+            uri=str(pg_row_value(row, "canonical_uri", 6)),
+            version=int(pg_row_value(row, "version", 4)),
+            content_type=str(mime_raw) if mime_raw is not None else None,
+            size=int(size_raw) if size_raw is not None else None,
+            updated=pg_ensure_utc(updated_raw) if updated_raw is not None else None,
+            signed_url=str(signed_raw) if signed_raw is not None else None,
+        )
 
 
 class PostgresSyncADKArtifactStore(_PostgresADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -247,62 +306,3 @@ class PostgresAsyncADKArtifactStore(_PostgresADKArtifactSQLMixin, AdapterAsyncAD
     def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
         """Initialize the asynchronous PostgreSQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
-
-
-def _artifact_table_ddl(artifact_table: str) -> str:
-    """Build PostgreSQL DDL for ADK artifacts and object storage references."""
-    table_ref = pg_table_ref(artifact_table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name VARCHAR(128) NOT NULL, "
-        "user_id VARCHAR(128) NOT NULL, "
-        "session_id VARCHAR(128) NOT NULL DEFAULT '', "
-        "filename VARCHAR(512) NOT NULL, "
-        "version INTEGER NOT NULL, "
-        "mime_type VARCHAR(255), "
-        "canonical_uri TEXT NOT NULL, "
-        f"custom_metadata {POSTGRES_JSON_FALLBACK}, "
-        "size BIGINT, "
-        "updated TIMESTAMPTZ, "
-        "signed_url TEXT, "
-        "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
-        "PRIMARY KEY (app_name, user_id, session_id, filename, version)"
-        ");"
-    )
-
-
-def _row_to_stored_artifact(row: Any, *, deserializer: Any = None) -> StoredArtifact:
-    """Decode a PostgreSQL artifact row into a ``StoredArtifact`` dictionary."""
-    session_raw = pg_row_value(row, "session_id", 2)
-    mime_raw = pg_row_value(row, "mime_type", 5)
-    meta_raw = pg_row_value(row, "custom_metadata", 7)
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(pg_row_value(row, "app_name", 0)),
-            "user_id": str(pg_row_value(row, "user_id", 1)),
-            "session_id": str(session_raw) if session_raw else None,
-            "filename": str(pg_row_value(row, "filename", 3)),
-            "version": int(pg_row_value(row, "version", 4)),
-            "mime_type": str(mime_raw) if mime_raw is not None else None,
-            "canonical_uri": str(pg_row_value(row, "canonical_uri", 6)),
-            "custom_metadata": pg_json_loads(meta_raw, deserializer=deserializer) if meta_raw is not None else None,
-            "created_at": pg_ensure_utc(pg_row_value(row, "created_at", 8)),
-        },
-    )
-
-
-def _row_to_artifact_reference(row: Any) -> ArtifactReference:
-    """Decode an artifact row into a ``vertebra.storage.ArtifactReference``."""
-    mime_raw = pg_row_value(row, "mime_type", 5)
-    size_raw = pg_row_value(row, "size", 8)
-    updated_raw = pg_row_value(row, "updated", 9)
-    signed_raw = pg_row_value(row, "signed_url", 10)
-    return ArtifactReference(
-        uri=str(pg_row_value(row, "canonical_uri", 6)),
-        version=int(pg_row_value(row, "version", 4)),
-        content_type=str(mime_raw) if mime_raw is not None else None,
-        size=int(size_raw) if size_raw is not None else None,
-        updated=pg_ensure_utc(updated_raw) if updated_raw is not None else None,
-        signed_url=str(signed_raw) if signed_raw is not None else None,
-    )

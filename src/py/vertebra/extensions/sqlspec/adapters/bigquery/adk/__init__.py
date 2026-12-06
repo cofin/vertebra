@@ -20,9 +20,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "BigQueryADKConfig",
     "BigQueryADKRetentionConfig",
@@ -33,6 +30,9 @@ __all__ = (
     "BigQuerySyncADKMemoryStore",
     "BigQuerySyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class BigQueryADKRetentionConfig(TypedDict, total=False):

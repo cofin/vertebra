@@ -42,137 +42,6 @@ __all__ = (
     "BigQuerySyncDriver",
 )
 
-_NATIVE_EXPORT_FORMATS: Final[dict[str, str]] = {
-    "avro": "AVRO",
-    "csv": "CSV",
-    "json": "JSON",
-    "jsonl": "JSON",
-    "ndjson": "JSON",
-    "parquet": "PARQUET",
-}
-_CONNECTION_NAME_PARTS: Final[int] = 3
-
-
-def _reject_tenant_id(tenant_id: Any) -> None:
-    if tenant_id is not None:
-        msg = "Tenant session enforcement is unsupported for BigQuery"
-        raise NotSupportedError(msg)
-
-
-def _record_cursor_metadata(connection: Any, cursor: Any) -> None:
-    """Propagate cursor query metadata to the native BigQuery driver when available."""
-    metadata = getattr(cursor, "query_metadata", None)
-    if metadata is None:
-        return
-    after_query = getattr(connection, "_after_query", None)
-    if callable(after_query):
-        after_query(metadata)
-
-
-def _extract_arrow_ipc_bytes(driver_instance: Any, source: Any) -> tuple[bytes, int]:
-    """Serialize an ``ArrowResult``, ``ArrowCursor``, PyArrow table, or bytes buffer into IPC bytes."""
-    if isinstance(source, ArrowResult):
-        data = source.data
-        row_count = int(source.num_rows)
-        return bytes(BigQueryCore.coerce_arrow_ipc_bytes(data)), row_count
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        raw = bytes(source)
-        return raw, 0
-    _ = ensure_pyarrow()
-    table = driver_instance._coerce_arrow_table(source)
-    row_count = int(getattr(table, "num_rows", 0) or 0)
-    return bytes(BigQueryCore.coerce_arrow_ipc_bytes(table)), row_count
-
-
-def _uses_local_bigquery_endpoint(connection: Any) -> bool:
-    """Return whether `connection` targets a local HTTP or loopback BigQuery emulator endpoint."""
-    cfg = getattr(connection, "config", None)
-    endpoint = getattr(cfg, "rest_endpoint", None)
-    if not isinstance(endpoint, str) or not endpoint:
-        return False
-    lowered = endpoint.lower()
-    return lowered.startswith("http://") or "localhost" in lowered or "127.0.0.1" in lowered
-
-
-def _resolve_native_export_format(format_hint: StorageFormat | None) -> str | None:
-    """Resolve `format_hint` to a BigQuery ``EXPORT DATA`` format string, or `None` if unsupported."""
-    if format_hint is None:
-        return "PARQUET"
-    return _NATIVE_EXPORT_FORMATS.get(str(format_hint).strip().lower())
-
-
-def _build_native_export_sql(
-    sql: str,
-    uri: str,
-    export_format: str,
-    connection_id: str | None,
-) -> str:
-    """Build a GoogleSQL ``EXPORT DATA`` statement without modifying bound query parameters."""
-    if sql.lstrip().upper().startswith("EXPORT DATA"):
-        return sql
-    if not uri.isprintable() or any(ch in uri for ch in ("'", '"', "\\", "?", "#")):
-        msg = "BigQuery export URI contains unsafe characters."
-        raise ImproperConfigurationError(msg)
-    connection_clause = ""
-    if connection_id is not None:
-        parts = str(connection_id).split(".")
-        if len(parts) != _CONNECTION_NAME_PARTS or any(
-            not part or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in part) for part in parts
-        ):
-            msg = "native_export_connection must be a project.location.connection identifier"
-            raise ImproperConfigurationError(msg)
-        connection_clause = f" WITH CONNECTION `{connection_id}`"
-    options = f"uri='{uri}', format='{export_format}', overwrite=true"
-    if export_format == "CSV":
-        options += ", header=true"
-    return f"EXPORT DATA{connection_clause} OPTIONS ({options}) AS {sql}"
-
-
-def _prepare_native_export(
-    driver: Any,
-    statement: Any,
-    destination: StorageDestination,
-    parameters: tuple[Any, ...],
-    *,
-    statement_config: StatementConfig | None,
-    format_hint: StorageFormat | None,
-    kwargs: dict[str, Any],
-) -> tuple[str, str, Any, dict[str, Any]] | None:
-    """Return compiled native ``EXPORT DATA`` tuple when remote BigQuery export applies, else ``None``."""
-    if not driver.driver_features.get("enable_native_storage", True):
-        return None
-    if getattr(driver, "storage_pipeline_factory", None) is not None:
-        return None
-    if _uses_local_bigquery_endpoint(driver.connection):
-        return None
-    export_format = _resolve_native_export_format(format_hint)
-    if export_format is None:
-        return None
-    native_uri = str(destination)
-    if native_uri.startswith("alias://"):
-        native_uri = driver._storage_pipeline().resolve_destination(destination).uri
-    scheme = native_uri.partition("://")[0].lower()
-    export_conn = driver.driver_features.get("native_export_connection")
-    if scheme not in {"gs", "gcs"} and not (scheme in {"s3", "azure"} and export_conn is not None):
-        return None
-    if scheme == "gcs":
-        native_uri = "gs://" + native_uri[len("gcs://") :]
-    cfg = statement_config or driver.statement_config
-    prepared = driver.prepare_statement(statement, parameters, statement_config=cfg, kwargs=kwargs)
-    sql, params = compile_bigquery_statement(prepared)
-    export_sql = _build_native_export_sql(
-        sql,
-        native_uri,
-        export_format,
-        str(export_conn) if export_conn is not None else None,
-    )
-    telemetry_payload: dict[str, Any] = {
-        "destination": native_uri,
-        "format": format_hint or "parquet",
-        "extra": {"native_export": True},
-    }
-    return export_sql, native_uri, params, telemetry_payload
-
 
 class _BigQueryDriverMixin:
     """Shared dialect helpers inherited by synchronous and asynchronous drivers."""
@@ -183,6 +52,10 @@ class _BigQueryDriverMixin:
         native_driver: Any
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
+
+    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
+        """Return `None` so cached `INSERT` paths stay aligned with BigQuery `dispatch_execute`."""
+        return None
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -197,11 +70,6 @@ class _BigQueryDriverMixin:
 
     def _map_exception(self, exc: BaseException) -> Exception | None:
         return map_bigquery_exception(exc)
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` so cached `INSERT` paths stay aligned with BigQuery `dispatch_execute`."""
-        _ = cursor
-        return None
 
 
 class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
@@ -240,33 +108,6 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = BigQuerySyncDataDictionary()
         return self._data_dictionary
-
-    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
-        """Return `BigQuerySyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return BigQuerySyncDriver
-
-    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on one cursor, record its metadata, and return `(rows, names)`."""
-        cursor = self.connection.cursor()
-        try:
-            cursor.execute(sql, params)
-            _record_cursor_metadata(self.connection, cursor)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return cursor.fetchall(), tuple(str(column[0]) for column in description)
-        finally:
-            cursor.close()
-
-    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on one cursor, record its metadata, and return `(rowcount, None)`."""
-        cursor = self.connection.cursor()
-        try:
-            cursor.execute(sql, params)
-            _record_cursor_metadata(self.connection, cursor)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
-        finally:
-            cursor.close()
 
     def prepare_statement(
         self,
@@ -364,7 +205,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a BigQuery query and return an ``ArrowResult`` via Storage Read API when available."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
             stmt_kwargs = dict(kwargs)
@@ -457,18 +298,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         type_casts: Mapping[str, str] | None = None,
     ) -> StorageBridgeJob:
         """Load Arrow records into BigQuery using atomic Storage Write API ``PENDING`` commits."""
-        _ = (
-            partitioner,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         payload, inferred_rows = _extract_arrow_ipc_bytes(self, source)
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
@@ -578,9 +408,35 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
 
     def create_savepoint(self, name: str) -> None:
         """Raise ``NotImplementedError`` because BigQuery sessions do not support savepoints."""
-        _ = name
         msg = "BigQuery does not support SQL savepoints"
         raise NotImplementedError(msg)
+
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `BigQuerySyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return BigQuerySyncDriver
+
+    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on one cursor, record its metadata, and return `(rows, names)`."""
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(sql, params)
+            _record_cursor_metadata(self.connection, cursor)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return cursor.fetchall(), tuple(str(column[0]) for column in description)
+        finally:
+            cursor.close()
+
+    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on one cursor, record its metadata, and return `(rowcount, None)`."""
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(sql, params)
+            _record_cursor_metadata(self.connection, cursor)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
+        finally:
+            cursor.close()
 
 
 class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
@@ -619,33 +475,6 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = BigQueryAsyncDataDictionary()
         return self._data_dictionary
-
-    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
-        """Return `BigQueryAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return BigQueryAsyncDriver
-
-    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on one cursor, record its metadata, and return `(rows, names)`."""
-        cursor = self.connection.cursor()
-        try:
-            await cursor.execute(sql, params)
-            _record_cursor_metadata(self.connection, cursor)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return await cursor.fetchall(), tuple(str(column[0]) for column in description)
-        finally:
-            await cursor.close()
-
-    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on one cursor, record its metadata, and return `(rowcount, None)`."""
-        cursor = self.connection.cursor()
-        try:
-            await cursor.execute(sql, params)
-            _record_cursor_metadata(self.connection, cursor)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
-        finally:
-            await cursor.close()
 
     def prepare_statement(
         self,
@@ -743,7 +572,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a BigQuery query asynchronously and return an ``ArrowResult``."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
             stmt_kwargs = dict(kwargs)
@@ -838,18 +667,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         type_casts: Mapping[str, str] | None = None,
     ) -> StorageBridgeJob:
         """Load Arrow records into BigQuery asynchronously using Storage Write API ``PENDING`` commits."""
-        _ = (
-            partitioner,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         payload, inferred_rows = _extract_arrow_ipc_bytes(self, source)
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
@@ -959,6 +777,164 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
 
     async def create_savepoint(self, name: str) -> None:
         """Raise ``NotImplementedError`` because BigQuery sessions do not support savepoints."""
-        _ = name
         msg = "BigQuery does not support SQL savepoints"
         raise NotImplementedError(msg)
+
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `BigQueryAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return BigQueryAsyncDriver
+
+    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on one cursor, record its metadata, and return `(rows, names)`."""
+        cursor = self.connection.cursor()
+        try:
+            await cursor.execute(sql, params)
+            _record_cursor_metadata(self.connection, cursor)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return await cursor.fetchall(), tuple(str(column[0]) for column in description)
+        finally:
+            await cursor.close()
+
+    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on one cursor, record its metadata, and return `(rowcount, None)`."""
+        cursor = self.connection.cursor()
+        try:
+            await cursor.execute(sql, params)
+            _record_cursor_metadata(self.connection, cursor)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
+        finally:
+            await cursor.close()
+
+
+_NATIVE_EXPORT_FORMATS: Final[dict[str, str]] = {
+    "avro": "AVRO",
+    "csv": "CSV",
+    "json": "JSON",
+    "jsonl": "JSON",
+    "ndjson": "JSON",
+    "parquet": "PARQUET",
+}
+_CONNECTION_NAME_PARTS: Final[int] = 3
+
+
+def _reject_tenant_id(tenant_id: Any) -> None:
+    if tenant_id is not None:
+        msg = "Tenant session enforcement is unsupported for BigQuery"
+        raise NotSupportedError(msg)
+
+
+def _record_cursor_metadata(connection: Any, cursor: Any) -> None:
+    """Propagate cursor query metadata to the native BigQuery driver when available."""
+    metadata = getattr(cursor, "query_metadata", None)
+    if metadata is None:
+        return
+    after_query = getattr(connection, "_after_query", None)
+    if callable(after_query):
+        after_query(metadata)
+
+
+def _extract_arrow_ipc_bytes(driver_instance: Any, source: Any) -> tuple[bytes, int]:
+    """Serialize an ``ArrowResult``, ``ArrowCursor``, PyArrow table, or bytes buffer into IPC bytes."""
+    if isinstance(source, ArrowResult):
+        data = source.data
+        row_count = int(source.num_rows)
+        return bytes(BigQueryCore.coerce_arrow_ipc_bytes(data)), row_count
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+        return raw, 0
+    ensure_pyarrow()
+    table = driver_instance._coerce_arrow_table(source)
+    row_count = int(getattr(table, "num_rows", 0) or 0)
+    return bytes(BigQueryCore.coerce_arrow_ipc_bytes(table)), row_count
+
+
+def _uses_local_bigquery_endpoint(connection: Any) -> bool:
+    """Return whether `connection` targets a local HTTP or loopback BigQuery emulator endpoint."""
+    cfg = getattr(connection, "config", None)
+    endpoint = getattr(cfg, "rest_endpoint", None)
+    if not isinstance(endpoint, str) or not endpoint:
+        return False
+    lowered = endpoint.lower()
+    return lowered.startswith("http://") or "localhost" in lowered or "127.0.0.1" in lowered
+
+
+def _resolve_native_export_format(format_hint: StorageFormat | None) -> str | None:
+    """Resolve `format_hint` to a BigQuery ``EXPORT DATA`` format string, or `None` if unsupported."""
+    if format_hint is None:
+        return "PARQUET"
+    return _NATIVE_EXPORT_FORMATS.get(str(format_hint).strip().lower())
+
+
+def _build_native_export_sql(
+    sql: str,
+    uri: str,
+    export_format: str,
+    connection_id: str | None,
+) -> str:
+    """Build a GoogleSQL ``EXPORT DATA`` statement without modifying bound query parameters."""
+    if sql.lstrip().upper().startswith("EXPORT DATA"):
+        return sql
+    if not uri.isprintable() or any(ch in uri for ch in ("'", '"', "\\", "?", "#")):
+        msg = "BigQuery export URI contains unsafe characters."
+        raise ImproperConfigurationError(msg)
+    connection_clause = ""
+    if connection_id is not None:
+        parts = str(connection_id).split(".")
+        if len(parts) != _CONNECTION_NAME_PARTS or any(
+            not part or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in part) for part in parts
+        ):
+            msg = "native_export_connection must be a project.location.connection identifier"
+            raise ImproperConfigurationError(msg)
+        connection_clause = f" WITH CONNECTION `{connection_id}`"
+    options = f"uri='{uri}', format='{export_format}', overwrite=true"
+    if export_format == "CSV":
+        options += ", header=true"
+    return f"EXPORT DATA{connection_clause} OPTIONS ({options}) AS {sql}"
+
+
+def _prepare_native_export(
+    driver: Any,
+    statement: Any,
+    destination: StorageDestination,
+    parameters: tuple[Any, ...],
+    *,
+    statement_config: StatementConfig | None,
+    format_hint: StorageFormat | None,
+    kwargs: dict[str, Any],
+) -> tuple[str, str, Any, dict[str, Any]] | None:
+    """Return compiled native ``EXPORT DATA`` tuple when remote BigQuery export applies, else ``None``."""
+    if not driver.driver_features.get("enable_native_storage", True):
+        return None
+    if getattr(driver, "storage_pipeline_factory", None) is not None:
+        return None
+    if _uses_local_bigquery_endpoint(driver.connection):
+        return None
+    export_format = _resolve_native_export_format(format_hint)
+    if export_format is None:
+        return None
+    native_uri = str(destination)
+    if native_uri.startswith("alias://"):
+        native_uri = driver._storage_pipeline().resolve_destination(destination).uri
+    scheme = native_uri.partition("://")[0].lower()
+    export_conn = driver.driver_features.get("native_export_connection")
+    if scheme not in {"gs", "gcs"} and not (scheme in {"s3", "azure"} and export_conn is not None):
+        return None
+    if scheme == "gcs":
+        native_uri = "gs://" + native_uri[len("gcs://") :]
+    cfg = statement_config or driver.statement_config
+    prepared = driver.prepare_statement(statement, parameters, statement_config=cfg, kwargs=kwargs)
+    sql, params = compile_bigquery_statement(prepared)
+    export_sql = _build_native_export_sql(
+        sql,
+        native_uri,
+        export_format,
+        str(export_conn) if export_conn is not None else None,
+    )
+    telemetry_payload: dict[str, Any] = {
+        "destination": native_uri,
+        "format": format_hint or "parquet",
+        "extra": {"native_export": True},
+    }
+    return export_sql, native_uri, params, telemetry_payload

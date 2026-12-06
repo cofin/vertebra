@@ -50,105 +50,6 @@ __all__ = (
     "SpannerSyncDriver",
 )
 
-_DDL_PREFIXES: tuple[str, ...] = ("CREATE ", "ALTER ", "DROP ")
-
-
-def _reject_tenant_isolation(
-    tenant_predicate: Any,
-    tenant_id: Any,
-    driver_features: Mapping[str, Any] | None,
-) -> None:
-    if tenant_predicate is not None or tenant_id is not None:
-        msg = "Tenant session enforcement is unsupported for Cloud Spanner"
-        raise NotSupportedError(msg)
-    if driver_features and (
-        driver_features.get("tenant_predicate") is not None or driver_features.get("tenant_id") is not None
-    ):
-        msg = "Tenant session enforcement is unsupported for Cloud Spanner"
-        raise NotSupportedError(msg)
-
-
-def _infer_spanner_dialect(
-    connection: Any, statement_config: StatementConfig | None
-) -> Literal["googlesql", "spangres"]:
-    candidates = (
-        getattr(getattr(connection, "config", None), "dialect", None),
-        getattr(connection, "spanner_dialect", None),
-        getattr(connection, "dialect", None),
-        getattr(statement_config, "dialect", None) if statement_config is not None else None,
-    )
-    for item in candidates:
-        if item and normalize_spanner_dialect(item) == "spangres":
-            return "spangres"
-    return "googlesql"
-
-
-def _is_ddl_sql(sql: str) -> bool:
-    return sql.lstrip().upper().startswith(_DDL_PREFIXES)
-
-
-def _is_read_sql(sql: str) -> bool:
-    text = sql.lstrip()
-    while text:
-        if text.startswith("--"):
-            newline = text.find("\n")
-            text = "" if newline < 0 else text[newline + 1 :].lstrip()
-            continue
-        if text.startswith("/*"):
-            end = text.find("*/")
-            text = "" if end < 0 else text[end + 2 :].lstrip()
-            continue
-        if text.startswith("@{"):
-            depth = 1
-            idx = 2
-            while idx < len(text) and depth > 0:
-                ch = text[idx]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                idx += 1
-            text = text[idx:].lstrip()
-            continue
-        break
-    upper = text.upper()
-    return upper.startswith(("SELECT", "WITH", "GRAPH"))
-
-
-def _decode_compiled_params(params_json: str | None) -> Any:
-    if params_json is None:
-        return None
-    return decode_json(params_json)
-
-
-class _ThreadedAsyncCursor:
-    """Async adapter offloading a synchronous Spanner cursor onto worker threads."""
-
-    __slots__ = ("_cursor",)
-
-    def __init__(self, cursor: Any) -> None:
-        self._cursor = cursor
-
-    @property
-    def description(self) -> Any:
-        return self._cursor.description
-
-    @property
-    def rowcount(self) -> int:
-        return int(self._cursor.rowcount)
-
-    async def execute(self, sql: str, params: Any = None) -> Any:
-        return await asyncio.to_thread(self._cursor.execute, sql, params)
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> Any:
-        return await asyncio.to_thread(self._cursor.executemany, sql, seq_of_params)
-
-    async def fetchall(self) -> list[Any]:
-        return list(await asyncio.to_thread(self._cursor.fetchall))
-
-    async def close(self) -> None:
-        await asyncio.to_thread(self._cursor.close)
-
 
 class _DriverDialectDescriptor:
     """Slot-compatible descriptor exposing class-level default dialect and per-instance overrides."""
@@ -159,7 +60,6 @@ class _DriverDialectDescriptor:
         self._default = default
 
     def __get__(self, instance: Any, owner: type[Any] | None = None) -> str:
-        _ = owner
         if instance is None:
             return self._default
         value = getattr(instance, "_dialect_value", None)
@@ -184,6 +84,30 @@ class _SpannerDriverMixin:
         _spanner_dialect: Literal["googlesql", "spangres"]
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return whether this session is bound to an active ``ReadWrite`` transaction."""
+        return self._in_transaction
+
+    @property
+    def is_read_only(self) -> bool:
+        """Return whether this session is bound to a lock-free ``ReadOnly`` snapshot."""
+        return self._read_only
+
+    @property
+    def spanner_dialect(self) -> Literal["googlesql", "spangres"]:
+        """Return the internal Spanner dialect literal for native Rust client calls."""
+        return self._spanner_dialect
+
+    @property
+    def staleness(self) -> StalenessBound | None:
+        """Return the ``StalenessBound`` configured on this snapshot session, if any."""
+        return self._staleness
+
+    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
+        """Return `None` so cached `INSERT` paths stay aligned with Spanner `dispatch_execute`."""
+        return None
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -219,31 +143,6 @@ class _SpannerDriverMixin:
         if self._read_only:
             msg = f"Cannot execute {action} inside a read-only Spanner snapshot session"
             raise ImproperConfigurationError(msg)
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether this session is bound to an active ``ReadWrite`` transaction."""
-        return self._in_transaction
-
-    @property
-    def is_read_only(self) -> bool:
-        """Return whether this session is bound to a lock-free ``ReadOnly`` snapshot."""
-        return self._read_only
-
-    @property
-    def spanner_dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the internal Spanner dialect literal for native Rust client calls."""
-        return self._spanner_dialect
-
-    @property
-    def staleness(self) -> StalenessBound | None:
-        """Return the ``StalenessBound`` configured on this snapshot session, if any."""
-        return self._staleness
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` so cached `INSERT` paths stay aligned with Spanner `dispatch_execute`."""
-        _ = cursor
-        return None
 
 
 class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
@@ -317,35 +216,6 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
     def data_dictionary(self) -> SpannerSyncDataDictionary:
         """Return the Spanner synchronous data dictionary."""
         return self._data_dictionary
-
-    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
-        """Return `SpannerSyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return SpannerSyncDriver
-
-    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
-        if self._read_only and not _is_read_sql(sql):
-            self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
-        try:
-            cursor.execute(sql, params)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return cursor.fetchall(), tuple(column[0] for column in description)
-        finally:
-            cursor.close()
-
-    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
-        if self._read_only and not _is_read_sql(sql):
-            self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
-        try:
-            cursor.execute(sql, params)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
-        finally:
-            cursor.close()
 
     @contextmanager
     def with_cursor(self, connection: Any) -> Generator[Any]:
@@ -614,7 +484,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a parallel ``PartitionQuery`` scan into a SQLSpec ``ArrowResult``."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
             stmt_kwargs = dict(kwargs)
@@ -670,7 +540,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Stream a Spanner SELECT query directly into object storage via Arrow."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
         sync_pipeline = self._storage_pipeline()
         telemetry_payload = self._write_storage_result(
@@ -700,19 +570,8 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         type_casts: Mapping[str, str] | None = None,
     ) -> StorageBridgeJob:
         """Load Arrow records into Cloud Spanner using chunked atomic mutations."""
-        _ = (
-            partitioner,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         self._require_writable("load_from_arrow")
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
             return super().load_from_arrow(
@@ -761,9 +620,37 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
 
     def create_savepoint(self, name: str) -> None:
         """Raise ``NotSupportedError`` because Cloud Spanner does not support SQL savepoints."""
-        _ = name
         msg = "Cloud Spanner does not support SQL savepoints"
         raise NotSupportedError(msg)
+
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `SpannerSyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return SpannerSyncDriver
+
+    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
+        if self._read_only and not _is_read_sql(sql):
+            self._require_writable("DML/DDL")
+        cursor = self.connection.cursor(**self._cursor_kwargs())
+        try:
+            cursor.execute(sql, params)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return cursor.fetchall(), tuple(column[0] for column in description)
+        finally:
+            cursor.close()
+
+    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
+        if self._read_only and not _is_read_sql(sql):
+            self._require_writable("DML/DDL")
+        cursor = self.connection.cursor(**self._cursor_kwargs())
+        try:
+            cursor.execute(sql, params)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
+        finally:
+            cursor.close()
 
 
 class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
@@ -837,35 +724,6 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
     def data_dictionary(self) -> SpannerAsyncDataDictionary:
         """Return the Spanner asynchronous data dictionary."""
         return self._data_dictionary
-
-    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
-        """Return `SpannerAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return SpannerAsyncDriver
-
-    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
-        if self._read_only and not _is_read_sql(sql):
-            self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
-        try:
-            await cursor.execute(sql, params)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return await cursor.fetchall(), tuple(column[0] for column in description)
-        finally:
-            await cursor.close()
-
-    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
-        if self._read_only and not _is_read_sql(sql):
-            self._require_writable("DML/DDL")
-        cursor = self.connection.cursor(**self._cursor_kwargs())
-        try:
-            await cursor.execute(sql, params)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
-        finally:
-            await cursor.close()
 
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
@@ -1143,7 +1001,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Asynchronously execute a parallel ``PartitionQuery`` scan into a SQLSpec ``ArrowResult``."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
             stmt_kwargs = dict(kwargs)
@@ -1199,7 +1057,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously stream a Spanner SELECT query directly into object storage via Arrow."""
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         arrow_result = await self._select_for_storage(
             statement, *parameters, statement_config=statement_config, **kwargs
         )
@@ -1231,19 +1089,8 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         type_casts: Mapping[str, str] | None = None,
     ) -> StorageBridgeJob:
         """Asynchronously load Arrow records into Cloud Spanner using chunked atomic mutations."""
-        _ = (
-            partitioner,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         self._require_writable("load_from_arrow")
-        _ = ensure_pyarrow()
+        ensure_pyarrow()
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
             return await super().load_from_arrow(
@@ -1292,6 +1139,134 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
 
     async def create_savepoint(self, name: str) -> None:
         """Raise ``NotSupportedError`` because Cloud Spanner does not support SQL savepoints."""
-        _ = name
         msg = "Cloud Spanner does not support SQL savepoints"
         raise NotSupportedError(msg)
+
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `SpannerAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return SpannerAsyncDriver
+
+    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on a session-configured cursor and return `(rows, names)`."""
+        if self._read_only and not _is_read_sql(sql):
+            self._require_writable("DML/DDL")
+        cursor = self.connection.cursor(**self._cursor_kwargs())
+        try:
+            await cursor.execute(sql, params)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return await cursor.fetchall(), tuple(column[0] for column in description)
+        finally:
+            await cursor.close()
+
+    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on a session-configured cursor and return `(rowcount, None)`."""
+        if self._read_only and not _is_read_sql(sql):
+            self._require_writable("DML/DDL")
+        cursor = self.connection.cursor(**self._cursor_kwargs())
+        try:
+            await cursor.execute(sql, params)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), None
+        finally:
+            await cursor.close()
+
+
+_DDL_PREFIXES: tuple[str, ...] = ("CREATE ", "ALTER ", "DROP ")
+
+
+def _reject_tenant_isolation(
+    tenant_predicate: Any,
+    tenant_id: Any,
+    driver_features: Mapping[str, Any] | None,
+) -> None:
+    if tenant_predicate is not None or tenant_id is not None:
+        msg = "Tenant session enforcement is unsupported for Cloud Spanner"
+        raise NotSupportedError(msg)
+    if driver_features and (
+        driver_features.get("tenant_predicate") is not None or driver_features.get("tenant_id") is not None
+    ):
+        msg = "Tenant session enforcement is unsupported for Cloud Spanner"
+        raise NotSupportedError(msg)
+
+
+def _infer_spanner_dialect(
+    connection: Any, statement_config: StatementConfig | None
+) -> Literal["googlesql", "spangres"]:
+    candidates = (
+        getattr(getattr(connection, "config", None), "dialect", None),
+        getattr(connection, "spanner_dialect", None),
+        getattr(connection, "dialect", None),
+        getattr(statement_config, "dialect", None) if statement_config is not None else None,
+    )
+    for item in candidates:
+        if item and normalize_spanner_dialect(item) == "spangres":
+            return "spangres"
+    return "googlesql"
+
+
+def _is_ddl_sql(sql: str) -> bool:
+    return sql.lstrip().upper().startswith(_DDL_PREFIXES)
+
+
+def _is_read_sql(sql: str) -> bool:
+    text = sql.lstrip()
+    while text:
+        if text.startswith("--"):
+            newline = text.find("\n")
+            text = "" if newline < 0 else text[newline + 1 :].lstrip()
+            continue
+        if text.startswith("/*"):
+            end = text.find("*/")
+            text = "" if end < 0 else text[end + 2 :].lstrip()
+            continue
+        if text.startswith("@{"):
+            depth = 1
+            idx = 2
+            while idx < len(text) and depth > 0:
+                ch = text[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                idx += 1
+            text = text[idx:].lstrip()
+            continue
+        break
+    upper = text.upper()
+    return upper.startswith(("SELECT", "WITH", "GRAPH"))
+
+
+def _decode_compiled_params(params_json: str | None) -> Any:
+    if params_json is None:
+        return None
+    return decode_json(params_json)
+
+
+class _ThreadedAsyncCursor:
+    """Async adapter offloading a synchronous Spanner cursor onto worker threads."""
+
+    __slots__ = ("_cursor",)
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    @property
+    def description(self) -> Any:
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cursor.rowcount)
+
+    async def execute(self, sql: str, params: Any = None) -> Any:
+        return await asyncio.to_thread(self._cursor.execute, sql, params)
+
+    async def executemany(self, sql: str, seq_of_params: Any) -> Any:
+        return await asyncio.to_thread(self._cursor.executemany, sql, seq_of_params)
+
+    async def fetchall(self) -> list[Any]:
+        return list(await asyncio.to_thread(self._cursor.fetchall))
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._cursor.close)

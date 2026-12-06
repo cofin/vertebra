@@ -6,15 +6,17 @@ from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_a
 
 __all__ = ("down", "downgrade", "reconcile")
 
-_SPEC = AdapterReconcilerSpec(
-    label="MSSQL",
-    supported_adapters=frozenset({"mssql", "mssql_python", "pymssql", "vertebra_mssql"}),
-    litestar_module="vertebra.extensions.sqlspec.adapters.mssql.litestar",
-    litestar_class="MSSQLLitestarStore",
-    events_module="vertebra.extensions.sqlspec.adapters.mssql.events",
-    events_class="MSSQLEventQueueStore",
-    fallback_extension_name="mssql",
-)
 
-reconcile, downgrade = make_adapter_reconciler(_SPEC, module_name=__name__)
+reconcile, downgrade = make_adapter_reconciler(
+    AdapterReconcilerSpec(
+        label="MSSQL",
+        supported_adapters=frozenset({"mssql", "mssql_python", "pymssql", "vertebra_mssql"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.mssql.litestar",
+        litestar_class="MSSQLLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.mssql.events",
+        events_class="MSSQLEventQueueStore",
+        fallback_extension_name="mssql",
+    ),
+    module_name=__name__,
+)
 down = downgrade

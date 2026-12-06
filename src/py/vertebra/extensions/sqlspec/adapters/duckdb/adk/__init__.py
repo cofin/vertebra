@@ -23,9 +23,6 @@ from vertebra.extensions.sqlspec.adapters.duckdb.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "DuckDBADKConfig",
     "DuckDBADKFTSOptions",
@@ -36,6 +33,9 @@ __all__ = (
     "DuckDBSyncADKMemoryStore",
     "DuckDBSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class DuckDBADKFTSOptions(TypedDict):

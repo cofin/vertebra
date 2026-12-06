@@ -50,6 +50,24 @@ class SQLiteLitestarStore(AdapterLitestarStore):
         self._pragma_statements = extension_pragma_statements(config, "litestar")
         self._configured_driver_ids: set[int] = set()
 
+    def prepare_schema_sync(self, driver: Any) -> None:
+        """Apply configured SQLite PRAGMAs before migration DDL generation."""
+        self._prepare_driver_sync(driver)
+
+    async def prepare_schema_async(self, driver: Any) -> None:
+        """Apply configured SQLite PRAGMAs asynchronously before migration DDL generation."""
+        await self._prepare_driver_async(driver)
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """Apply PRAGMAs and ensure the SQLite partial expiration index exists."""
+        self._prepare_driver_sync(driver)
+        super().reconcile_companion_objects_sync(driver)
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """Apply PRAGMAs and ensure the SQLite partial expiration index exists asynchronously."""
+        await self._prepare_driver_async(driver)
+        await super().reconcile_companion_objects_async(driver)
+
     def _prepare_driver_sync(self, driver: Any) -> None:
         if self._pragma_statements and id(driver) not in self._configured_driver_ids:
             apply_pragmas_sync(driver, self._pragma_statements)
@@ -76,24 +94,6 @@ class SQLiteLitestarStore(AdapterLitestarStore):
             f"DROP INDEX IF EXISTS idx_{self._table_name}_expires_at",
             f"DROP TABLE IF EXISTS {self._table_name}",
         ]
-
-    def prepare_schema_sync(self, driver: Any) -> None:
-        """Apply configured SQLite PRAGMAs before migration DDL generation."""
-        self._prepare_driver_sync(driver)
-
-    async def prepare_schema_async(self, driver: Any) -> None:
-        """Apply configured SQLite PRAGMAs asynchronously before migration DDL generation."""
-        await self._prepare_driver_async(driver)
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Apply PRAGMAs and ensure the SQLite partial expiration index exists."""
-        self._prepare_driver_sync(driver)
-        super().reconcile_companion_objects_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Apply PRAGMAs and ensure the SQLite partial expiration index exists asynchronously."""
-        await self._prepare_driver_async(driver)
-        await super().reconcile_companion_objects_async(driver)
 
     def _encode_expires_at(self, expires_at: datetime | None) -> Any:
         return datetime_to_julian(expires_at)
@@ -135,5 +135,4 @@ class SQLiteLitestarStore(AdapterLitestarStore):
         return f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         return f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= julianday('now')", ()

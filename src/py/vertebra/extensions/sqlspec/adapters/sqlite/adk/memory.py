@@ -338,8 +338,50 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
         embedding: Sequence[float] | None,
         limit: int,
     ) -> list[StoredMemory]:
-        records = [_row_to_stored_memory(row) for row in (rows or ())]
-        return _rank_by_embedding(records, embedding, limit)
+        records = [_SQLiteADKMemorySQLMixin._row_to_stored_memory(row) for row in (rows or ())]
+        return _SQLiteADKMemorySQLMixin._rank_by_embedding(records, embedding, limit)
+
+    @staticmethod
+    def _row_to_stored_memory(row: Mapping[str, Any]) -> StoredMemory:
+        """Convert a SQLite memory row mapping into a ``StoredMemory`` record."""
+        raw_content = row.get("content_json")
+        raw_meta = row.get("metadata_json")
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(row["id"]),
+                "session_id": str(row["session_id"]),
+                "app_name": str(row["app_name"]),
+                "user_id": str(row["user_id"]),
+                "scope": str(row.get("scope") or "user"),
+                "event_id": str(row["event_id"]),
+                "author": row.get("author"),
+                "timestamp": julian_to_datetime(row["timestamp"]),
+                "content_json": from_json(raw_content) if raw_content else {},
+                "content_text": str(row["content_text"]),
+                "metadata_json": from_json(raw_meta) if raw_meta else None,
+                "inserted_at": julian_to_datetime(row["inserted_at"]),
+                "embedding": unpack_embedding(row.get("embedding")),
+            },
+        )
+
+    @staticmethod
+    def _rank_by_embedding(
+        records: list[StoredMemory],
+        embedding: Sequence[float] | None,
+        limit: int,
+    ) -> list[StoredMemory]:
+        """Re-rank retrieved memory records by cosine similarity when an embedding is provided."""
+        if embedding is not None and records:
+            query_vec = [float(x) for x in embedding]
+            records.sort(
+                key=lambda item: (
+                    cosine_similarity(query_vec, vec) if (vec := item_embedding(item)) is not None else -1.0
+                ),
+                reverse=True,
+            )
+            return records[:limit]
+        return records[:limit]
 
 
 class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -544,43 +586,3 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     async def _has_memory_rows(self, driver: Any) -> bool:
         return bool(await driver.select(self._has_memory_rows_sql()))
-
-
-def _row_to_stored_memory(row: Mapping[str, Any]) -> StoredMemory:
-    """Convert a SQLite memory row mapping into a ``StoredMemory`` record."""
-    raw_content = row.get("content_json")
-    raw_meta = row.get("metadata_json")
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(row["id"]),
-            "session_id": str(row["session_id"]),
-            "app_name": str(row["app_name"]),
-            "user_id": str(row["user_id"]),
-            "scope": str(row.get("scope") or "user"),
-            "event_id": str(row["event_id"]),
-            "author": row.get("author"),
-            "timestamp": julian_to_datetime(row["timestamp"]),
-            "content_json": from_json(raw_content) if raw_content else {},
-            "content_text": str(row["content_text"]),
-            "metadata_json": from_json(raw_meta) if raw_meta else None,
-            "inserted_at": julian_to_datetime(row["inserted_at"]),
-            "embedding": unpack_embedding(row.get("embedding")),
-        },
-    )
-
-
-def _rank_by_embedding(
-    records: list[StoredMemory],
-    embedding: Sequence[float] | None,
-    limit: int,
-) -> list[StoredMemory]:
-    """Re-rank retrieved memory records by cosine similarity when an embedding is provided."""
-    if embedding is not None and records:
-        query_vec = [float(x) for x in embedding]
-        records.sort(
-            key=lambda item: cosine_similarity(query_vec, vec) if (vec := item_embedding(item)) is not None else -1.0,
-            reverse=True,
-        )
-        return records[:limit]
-    return records[:limit]

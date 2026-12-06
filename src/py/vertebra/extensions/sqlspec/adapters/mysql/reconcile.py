@@ -6,15 +6,17 @@ from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_a
 
 __all__ = ("down", "downgrade", "reconcile")
 
-_SPEC = AdapterReconcilerSpec(
-    label="MySQL",
-    supported_adapters=frozenset({"aiomysql", "asyncmy", "mysqlconnector", "pymysql", "vertebra_mysql"}),
-    litestar_module="vertebra.extensions.sqlspec.adapters.mysql.litestar",
-    litestar_class="MySQLLitestarStore",
-    events_module="vertebra.extensions.sqlspec.adapters.mysql.events",
-    events_class="MySQLEventQueueStore",
-    fallback_extension_name="mysql",
-)
 
-reconcile, downgrade = make_adapter_reconciler(_SPEC, module_name=__name__)
+reconcile, downgrade = make_adapter_reconciler(
+    AdapterReconcilerSpec(
+        label="MySQL",
+        supported_adapters=frozenset({"aiomysql", "asyncmy", "mysqlconnector", "pymysql", "vertebra_mysql"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.mysql.litestar",
+        litestar_class="MySQLLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.mysql.events",
+        events_class="MySQLEventQueueStore",
+        fallback_extension_name="mysql",
+    ),
+    module_name=__name__,
+)
 down = downgrade

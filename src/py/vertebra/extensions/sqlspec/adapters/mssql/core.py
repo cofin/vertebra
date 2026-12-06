@@ -67,102 +67,6 @@ __all__ = (
 
 MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
 
-_ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
-_MSSQL_CONSTRAINT_547: Final[int] = 547
-_SQLSTATE_LENGTH: Final[int] = 5
-
-_ODBC_SQLSTATE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
-    "08S01": (DatabaseConnectionError, "communication link failure"),
-    "08001": (DatabaseConnectionError, "unable to connect to data source"),
-    "HYT00": (QueryTimeoutError, "query timeout expired"),
-    "HY008": (QueryTimeoutError, "operation canceled"),
-}
-
-_ERROR_CODE_MAP: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
-    220: (DataError, "arithmetic overflow error"),
-    258: (QueryTimeoutError, "timeout waiting for latch"),
-    2601: (UniqueViolationError, "unique constraint violation"),
-    2627: (UniqueViolationError, "unique constraint violation"),
-    3617: (QueryTimeoutError, "query canceled by user or attention event"),
-    3930: (TransactionError, "current transaction cannot be committed"),
-    515: (NotNullViolationError, "not-null constraint violation"),
-    18456: (PermissionDeniedError, "permission denied"),
-    229: (PermissionDeniedError, "permission denied"),
-    230: (PermissionDeniedError, "permission denied"),
-    262: (PermissionDeniedError, "permission denied"),
-    4060: (DatabaseConnectionError, "database connection error"),
-    53: (DatabaseConnectionError, "database connection error"),
-    1205: (DeadlockError, "deadlock detected"),
-    3960: (SerializationConflictError, "snapshot isolation conflict"),
-    -2: (QueryTimeoutError, "query timeout"),
-    1222: (QueryTimeoutError, "lock request time out period exceeded"),
-    102: (SQLParsingError, "SQL syntax error"),
-    105: (SQLParsingError, "unclosed quotation mark"),
-    156: (SQLParsingError, "incorrect syntax near keyword"),
-    207: (SQLParsingError, "invalid column name"),
-    208: (SQLParsingError, "invalid object name"),
-    241: (DataError, "data conversion error"),
-    242: (DataError, "datetime conversion out of range"),
-    245: (DataError, "data conversion error"),
-    2628: (DataError, "string or binary data would be truncated"),
-    8114: (DataError, "data conversion error"),
-    8115: (DataError, "arithmetic overflow error"),
-    8152: (DataError, "string or binary data would be truncated"),
-    1105: (OperationalError, "operational error"),
-    20003: (QueryTimeoutError, "query timeout expired"),
-    20002: (DatabaseConnectionError, "server connection failed"),
-    20009: (DatabaseConnectionError, "unable to connect: host unreachable or server down"),
-    20047: (DatabaseConnectionError, "connection closed or broken"),
-}
-
-_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "access_token",
-        "authentication",
-        "authority_host",
-        "client_id",
-        "client_secret",
-        "fedauth",
-        "federated_token_file",
-        "imds_endpoint",
-        "tenant_id",
-        "token_endpoint",
-    }
-)
-
-_ODBC_KEY_MAP: Final[tuple[tuple[str, str], ...]] = (
-    ("database", "database"),
-    ("db", "database"),
-    ("uid", "user"),
-    ("user", "user"),
-    ("username", "user"),
-    ("pwd", "password"),
-    ("password", "password"),
-    ("hostnameincertificate", "server_name"),
-    ("hostname_in_certificate", "server_name"),
-    ("encrypt", "encryption"),
-    ("encryption", "encryption"),
-    ("app", "application_name"),
-    ("appname", "application_name"),
-    ("applicationname", "application_name"),
-    ("application name", "application_name"),
-)
-
-_MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
-    ("db", "database"),
-    ("uid", "user"),
-    ("username", "user"),
-    ("pwd", "password"),
-    ("encrypt", "encryption"),
-    ("hostname_in_certificate", "server_name"),
-    ("hostnameincertificate", "server_name"),
-    ("appname", "application_name"),
-    ("trust", "trust_server_certificate"),
-    ("trustservercertificate", "trust_server_certificate"),
-    ("min_size", "pool_min_size"),
-    ("max_size", "pool_max_size"),
-)
-
 
 def driver_profile() -> DriverParameterProfile:
     """Build the SQL Server parameter profile targeting `ParameterStyle.QMARK` for `@P1..@Pn` rewrite."""
@@ -473,6 +377,98 @@ def build_connection_config(
     if isinstance(url, str) and url.strip():
         return MSSQLConfig.from_url(url.strip(), **cfg_kwargs)
     return MSSQLConfig(**cfg_kwargs)
+
+
+_ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
+_MSSQL_CONSTRAINT_547: Final[int] = 547
+_SQLSTATE_LENGTH: Final[int] = 5
+_ODBC_SQLSTATE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
+    "08S01": (DatabaseConnectionError, "communication link failure"),
+    "08001": (DatabaseConnectionError, "unable to connect to data source"),
+    "HYT00": (QueryTimeoutError, "query timeout expired"),
+    "HY008": (QueryTimeoutError, "operation canceled"),
+}
+_ERROR_CODE_MAP: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
+    220: (DataError, "arithmetic overflow error"),
+    258: (QueryTimeoutError, "timeout waiting for latch"),
+    2601: (UniqueViolationError, "unique constraint violation"),
+    2627: (UniqueViolationError, "unique constraint violation"),
+    3617: (QueryTimeoutError, "query canceled by user or attention event"),
+    3930: (TransactionError, "current transaction cannot be committed"),
+    515: (NotNullViolationError, "not-null constraint violation"),
+    18456: (PermissionDeniedError, "permission denied"),
+    229: (PermissionDeniedError, "permission denied"),
+    230: (PermissionDeniedError, "permission denied"),
+    262: (PermissionDeniedError, "permission denied"),
+    4060: (DatabaseConnectionError, "database connection error"),
+    53: (DatabaseConnectionError, "database connection error"),
+    1205: (DeadlockError, "deadlock detected"),
+    3960: (SerializationConflictError, "snapshot isolation conflict"),
+    -2: (QueryTimeoutError, "query timeout"),
+    1222: (QueryTimeoutError, "lock request time out period exceeded"),
+    102: (SQLParsingError, "SQL syntax error"),
+    105: (SQLParsingError, "unclosed quotation mark"),
+    156: (SQLParsingError, "incorrect syntax near keyword"),
+    207: (SQLParsingError, "invalid column name"),
+    208: (SQLParsingError, "invalid object name"),
+    241: (DataError, "data conversion error"),
+    242: (DataError, "datetime conversion out of range"),
+    245: (DataError, "data conversion error"),
+    2628: (DataError, "string or binary data would be truncated"),
+    8114: (DataError, "data conversion error"),
+    8115: (DataError, "arithmetic overflow error"),
+    8152: (DataError, "string or binary data would be truncated"),
+    1105: (OperationalError, "operational error"),
+    20003: (QueryTimeoutError, "query timeout expired"),
+    20002: (DatabaseConnectionError, "server connection failed"),
+    20009: (DatabaseConnectionError, "unable to connect: host unreachable or server down"),
+    20047: (DatabaseConnectionError, "connection closed or broken"),
+}
+_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "access_token",
+        "authentication",
+        "authority_host",
+        "client_id",
+        "client_secret",
+        "fedauth",
+        "federated_token_file",
+        "imds_endpoint",
+        "tenant_id",
+        "token_endpoint",
+    }
+)
+_ODBC_KEY_MAP: Final[tuple[tuple[str, str], ...]] = (
+    ("database", "database"),
+    ("db", "database"),
+    ("uid", "user"),
+    ("user", "user"),
+    ("username", "user"),
+    ("pwd", "password"),
+    ("password", "password"),
+    ("hostnameincertificate", "server_name"),
+    ("hostname_in_certificate", "server_name"),
+    ("encrypt", "encryption"),
+    ("encryption", "encryption"),
+    ("app", "application_name"),
+    ("appname", "application_name"),
+    ("applicationname", "application_name"),
+    ("application name", "application_name"),
+)
+_MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
+    ("db", "database"),
+    ("uid", "user"),
+    ("username", "user"),
+    ("pwd", "password"),
+    ("encrypt", "encryption"),
+    ("hostname_in_certificate", "server_name"),
+    ("hostnameincertificate", "server_name"),
+    ("appname", "application_name"),
+    ("trust", "trust_server_certificate"),
+    ("trustservercertificate", "trust_server_certificate"),
+    ("min_size", "pool_min_size"),
+    ("max_size", "pool_max_size"),
+)
 
 
 def _identity(value: Any) -> Any:

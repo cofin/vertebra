@@ -88,7 +88,7 @@ class _OracleADKMemorySQLMixin:
         self._retention_days = int(retention) if retention is not None else None
 
     def _build_memory_table_ddl(self, storage_mode: str) -> str:
-        return _memory_table_ddl(
+        return self._render_memory_table_ddl(
             self._memory_table,
             self._owner_id_column_ddl,
             storage_mode,
@@ -164,7 +164,7 @@ class _OracleADKMemorySQLMixin:
         if effective_limit <= 0:
             return None
         table_ref = oracle_table_ref(self._memory_table)
-        where_scope, scope_params = _build_memory_scope_where(app_name, user_id, scope_filter)
+        where_scope, scope_params = self._build_memory_scope_where(app_name, user_id, scope_filter)
         emb_col = "embedding" if self._vector_dim_override else "NULL AS embedding"
 
         if embedding is not None and self._vector_dim_override:
@@ -265,7 +265,7 @@ class _OracleADKMemorySQLMixin:
         return is_oracle_table_missing(exc)
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
-        return _row_to_stored_memory(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_memory(row, deserializer=self._json_deserializer)
 
     def _decode_search_rows(
         self,
@@ -279,7 +279,7 @@ class _OracleADKMemorySQLMixin:
         if post_sort_cosine and embedding is not None:
             return sorted(
                 records,
-                key=lambda rec: _cosine_similarity(embedding, rec.get("embedding") or ()),
+                key=lambda rec: self._cosine_similarity(embedding, rec.get("embedding") or ()),
                 reverse=True,
             )[:effective_limit]
         return records
@@ -287,6 +287,113 @@ class _OracleADKMemorySQLMixin:
     @staticmethod
     def _inserted_row_count(result: Any) -> int:
         return int(getattr(result, "rows_affected", 1) or 1)
+
+    @staticmethod
+    def _render_memory_table_ddl(
+        memory_table: str,
+        owner_id_ddl: str | None,
+        storage_mode: str,
+        adk_cfg: Mapping[str, Any],
+        *,
+        vector_dimensions: int | None,
+        use_fts: bool,
+    ) -> str:
+        """Build PL/SQL idempotent DDL for Oracle ADK memory entries including optional 23ai ``VECTOR`` column."""
+        table_ref = oracle_table_ref(memory_table)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        emb_col = f"embedding VECTOR({int(vector_dimensions)}, FLOAT32), " if vector_dimensions else ""
+        content_col = oracle_json_column_ddl("content_json", storage_mode, not_null=True)
+        metadata_col = oracle_json_column_ddl("metadata_json", storage_mode, not_null=False)
+        features = oracle_adk_table_features(adk_cfg, "memory")
+        stmts = [
+            plsql_ignore_exists(
+                f"CREATE TABLE {table_ref} ("
+                "id VARCHAR2(128) PRIMARY KEY, "
+                "session_id VARCHAR2(128) NOT NULL, "
+                "app_name VARCHAR2(128) NOT NULL, "
+                "user_id VARCHAR2(128) NOT NULL, "
+                "scope VARCHAR2(16) DEFAULT 'user' NOT NULL, "
+                "event_id VARCHAR2(128) NOT NULL UNIQUE, "
+                "author VARCHAR2(128), "
+                f"{owner_col}"
+                "timestamp TIMESTAMP WITH TIME ZONE NOT NULL, "
+                f"{emb_col}"
+                f"{content_col}, "
+                "content_text CLOB NOT NULL, "
+                f"{metadata_col}, "
+                "inserted_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
+                f"){features}"
+            ),
+            plsql_ignore_exists(
+                f"CREATE INDEX {oracle_index_name('idx', memory_table, 'sess')} ON {table_ref} (session_id)"
+            ),
+            plsql_ignore_exists(
+                f"CREATE INDEX {oracle_index_name('idx', memory_table, 'scope')} ON {table_ref} (app_name, scope, user_id, timestamp DESC)"
+            ),
+        ]
+        if use_fts:
+            stmts.append(
+                plsql_ignore_exists(
+                    f"CREATE INDEX {oracle_index_name('idx', memory_table, 'fts')} "
+                    f"ON {table_ref} (content_text) INDEXTYPE IS CTXSYS.CONTEXT"
+                )
+            )
+        return "\n".join(stmts)
+
+    @staticmethod
+    def _build_memory_scope_where(
+        app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
+    ) -> tuple[str, dict[str, Any]]:
+        """Build named-bind Oracle scope predicates for user/app/combined memory queries."""
+        if scope_filter == "user":
+            return "app_name = :app_name AND scope = 'user' AND user_id = :user_id", {
+                "app_name": app_name,
+                "user_id": user_id,
+            }
+        if scope_filter == "app":
+            return "app_name = :app_name AND scope = 'app'", {"app_name": app_name}
+        return "app_name = :app_name AND ((scope = 'user' AND user_id = :user_id) OR scope = 'app')", {
+            "app_name": app_name,
+            "user_id": user_id,
+        }
+
+    @staticmethod
+    def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+        """Compute cosine similarity between two equal-length dense float sequences."""
+        if not left or len(left) != len(right):
+            return 0.0
+        dot = sum(float(a) * float(b) for a, b in zip(left, right, strict=True))
+        norm_l = math.sqrt(sum(float(a) * float(a) for a in left))
+        norm_r = math.sqrt(sum(float(b) * float(b) for b in right))
+        return 0.0 if norm_l == 0.0 or norm_r == 0.0 else dot / (norm_l * norm_r)
+
+    @staticmethod
+    def _row_to_stored_memory(row: Any, *, deserializer: Any = None) -> StoredMemory:
+        """Decode an Oracle memory row into a ``StoredMemory`` dictionary."""
+        raw_content = oracle_row_value(row, "content_json", 8)
+        raw_meta = oracle_row_value(row, "metadata_json", 10)
+        raw_emb = oracle_row_value(row, "embedding", 12)
+        embedding = [float(x) for x in raw_emb] if raw_emb is not None else None
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(oracle_row_value(row, "id", 0)),
+                "session_id": str(oracle_row_value(row, "session_id", 1)),
+                "app_name": str(oracle_row_value(row, "app_name", 2)),
+                "user_id": str(oracle_row_value(row, "user_id", 3)),
+                "scope": str(oracle_row_value(row, "scope", 4)),
+                "event_id": str(oracle_row_value(row, "event_id", 5)),
+                "author": oracle_row_value(row, "author", 6),
+                "timestamp": oracle_ensure_utc(oracle_row_value(row, "timestamp", 7)),
+                "content_json": oracle_json_loads(raw_content, deserializer=deserializer) or {},
+                "content_text": str(oracle_row_value(row, "content_text", 9) or ""),
+                "metadata_json": oracle_json_loads(raw_meta, deserializer=deserializer)
+                if raw_meta is not None
+                else None,
+                "inserted_at": oracle_ensure_utc(oracle_row_value(row, "inserted_at", 11)),
+                "embedding": embedding,
+            },
+        )
 
 
 class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -411,108 +518,3 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
     async def _memory_table_ddl(self) -> str:
         mode = await detect_storage_mode_async(self._config, self._json_storage_override)
         return self._build_memory_table_ddl(mode)
-
-
-def _memory_table_ddl(
-    memory_table: str,
-    owner_id_ddl: str | None,
-    storage_mode: str,
-    adk_cfg: Mapping[str, Any],
-    *,
-    vector_dimensions: int | None,
-    use_fts: bool,
-) -> str:
-    """Build PL/SQL idempotent DDL for Oracle ADK memory entries including optional 23ai ``VECTOR`` column."""
-    table_ref = oracle_table_ref(memory_table)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    emb_col = f"embedding VECTOR({int(vector_dimensions)}, FLOAT32), " if vector_dimensions else ""
-    content_col = oracle_json_column_ddl("content_json", storage_mode, not_null=True)
-    metadata_col = oracle_json_column_ddl("metadata_json", storage_mode, not_null=False)
-    features = oracle_adk_table_features(adk_cfg, "memory")
-    stmts = [
-        plsql_ignore_exists(
-            f"CREATE TABLE {table_ref} ("
-            "id VARCHAR2(128) PRIMARY KEY, "
-            "session_id VARCHAR2(128) NOT NULL, "
-            "app_name VARCHAR2(128) NOT NULL, "
-            "user_id VARCHAR2(128) NOT NULL, "
-            "scope VARCHAR2(16) DEFAULT 'user' NOT NULL, "
-            "event_id VARCHAR2(128) NOT NULL UNIQUE, "
-            "author VARCHAR2(128), "
-            f"{owner_col}"
-            "timestamp TIMESTAMP WITH TIME ZONE NOT NULL, "
-            f"{emb_col}"
-            f"{content_col}, "
-            "content_text CLOB NOT NULL, "
-            f"{metadata_col}, "
-            "inserted_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
-            f"){features}"
-        ),
-        plsql_ignore_exists(
-            f"CREATE INDEX {oracle_index_name('idx', memory_table, 'sess')} ON {table_ref} (session_id)"
-        ),
-        plsql_ignore_exists(
-            f"CREATE INDEX {oracle_index_name('idx', memory_table, 'scope')} ON {table_ref} (app_name, scope, user_id, timestamp DESC)"
-        ),
-    ]
-    if use_fts:
-        stmts.append(
-            plsql_ignore_exists(
-                f"CREATE INDEX {oracle_index_name('idx', memory_table, 'fts')} "
-                f"ON {table_ref} (content_text) INDEXTYPE IS CTXSYS.CONTEXT"
-            )
-        )
-    return "\n".join(stmts)
-
-
-def _build_memory_scope_where(
-    app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
-) -> tuple[str, dict[str, Any]]:
-    """Build named-bind Oracle scope predicates for user/app/combined memory queries."""
-    if scope_filter == "user":
-        return "app_name = :app_name AND scope = 'user' AND user_id = :user_id", {
-            "app_name": app_name,
-            "user_id": user_id,
-        }
-    if scope_filter == "app":
-        return "app_name = :app_name AND scope = 'app'", {"app_name": app_name}
-    return "app_name = :app_name AND ((scope = 'user' AND user_id = :user_id) OR scope = 'app')", {
-        "app_name": app_name,
-        "user_id": user_id,
-    }
-
-
-def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length dense float sequences."""
-    if not left or len(left) != len(right):
-        return 0.0
-    dot = sum(float(a) * float(b) for a, b in zip(left, right, strict=True))
-    norm_l = math.sqrt(sum(float(a) * float(a) for a in left))
-    norm_r = math.sqrt(sum(float(b) * float(b) for b in right))
-    return 0.0 if norm_l == 0.0 or norm_r == 0.0 else dot / (norm_l * norm_r)
-
-
-def _row_to_stored_memory(row: Any, *, deserializer: Any = None) -> StoredMemory:
-    """Decode an Oracle memory row into a ``StoredMemory`` dictionary."""
-    raw_content = oracle_row_value(row, "content_json", 8)
-    raw_meta = oracle_row_value(row, "metadata_json", 10)
-    raw_emb = oracle_row_value(row, "embedding", 12)
-    embedding = [float(x) for x in raw_emb] if raw_emb is not None else None
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(oracle_row_value(row, "id", 0)),
-            "session_id": str(oracle_row_value(row, "session_id", 1)),
-            "app_name": str(oracle_row_value(row, "app_name", 2)),
-            "user_id": str(oracle_row_value(row, "user_id", 3)),
-            "scope": str(oracle_row_value(row, "scope", 4)),
-            "event_id": str(oracle_row_value(row, "event_id", 5)),
-            "author": oracle_row_value(row, "author", 6),
-            "timestamp": oracle_ensure_utc(oracle_row_value(row, "timestamp", 7)),
-            "content_json": oracle_json_loads(raw_content, deserializer=deserializer) or {},
-            "content_text": str(oracle_row_value(row, "content_text", 9) or ""),
-            "metadata_json": oracle_json_loads(raw_meta, deserializer=deserializer) if raw_meta is not None else None,
-            "inserted_at": oracle_ensure_utc(oracle_row_value(row, "inserted_at", 11)),
-            "embedding": embedding,
-        },
-    )

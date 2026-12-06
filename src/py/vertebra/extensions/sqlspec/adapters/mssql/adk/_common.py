@@ -41,8 +41,6 @@ MSSQL_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
         "use_fts",
     }
 )
-_MSSQL_DEFAULT_SCHEMA: Final[str] = "dbo"
-_JSON_NATIVE_TYPE: Final[str] = "JSON"
 
 
 def resolve_json_init(config: Any) -> tuple[bool | None, str | None]:
@@ -148,6 +146,10 @@ def drop_if_exists_sql(table: str) -> str:
     """Build an idempotent T-SQL ``DROP TABLE`` statement guarded by ``OBJECT_ID``."""
     ref = mssql_table_ref(table)
     return f"IF OBJECT_ID(N'{escape_sql_literal(ref)}', N'U') IS NOT NULL DROP TABLE {ref};"
+
+
+_MSSQL_DEFAULT_SCHEMA: Final[str] = "dbo"
+_JSON_NATIVE_TYPE: Final[str] = "JSON"
 
 
 def _configured_json_type(native_json: bool | None) -> str | None:

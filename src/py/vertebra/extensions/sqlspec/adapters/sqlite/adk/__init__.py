@@ -22,9 +22,6 @@ from vertebra.extensions.sqlspec.adapters.sqlite.adk.session import (
 from vertebra.extensions.sqlspec.adapters.sqlite.core import JULIAN_EPOCH, SECONDS_PER_DAY
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "JULIAN_EPOCH",
     "SECONDS_PER_DAY",
@@ -36,6 +33,9 @@ __all__ = (
     "SQLiteSyncADKMemoryStore",
     "SQLiteSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class SQLiteADKConfig(ADKConfig, total=False):

@@ -66,23 +66,23 @@ class _BigQueryADKSessionMixin:
 
     def _build_sessions_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_session_ddl(store._config, store._session_table, store._owner_id_column_ddl)
+        return self._build_session_ddl(store._config, store._session_table, store._owner_id_column_ddl)
 
     def _build_events_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_events_ddl(store._config, store._events_table)
+        return self._render_events_ddl(store._config, store._events_table)
 
     def _build_app_states_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_app_state_ddl(store._config, store._app_state_table)
+        return self._build_app_state_ddl(store._config, store._app_state_table)
 
     def _build_user_states_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_user_state_ddl(store._config, store._user_state_table)
+        return self._build_user_state_ddl(store._config, store._user_state_table)
 
     def _build_metadata_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_metadata_ddl(store._config, store._metadata_table)
+        return self._render_metadata_ddl(store._config, store._metadata_table)
 
     def _all_table_ddls(self) -> tuple[str, ...]:
         return (
@@ -132,14 +132,14 @@ class _BigQueryADKSessionMixin:
         merge_scopes: bool = False,
     ) -> StoredSession:
         mapping = row if isinstance(row, dict) else dict(row)
-        rec = _row_to_stored_session(mapping, deserializer=self._json_deserializer)
+        rec = self._row_to_stored_session(mapping, deserializer=self._json_deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
         mapping = row if isinstance(row, dict) else dict(row)
-        return _row_to_stored_event(mapping, deserializer=self._json_deserializer)
+        return self._row_to_stored_event(mapping, deserializer=self._json_deserializer)
 
     def _encode_session_timestamp(self, dt: datetime) -> str:
         return dt.isoformat()
@@ -525,6 +525,128 @@ class _BigQueryADKSessionMixin:
             return self._build_delete_idle_user_states_sql_and_params(before, app_name)
         return self._build_delete_idle_sessions_sql_and_params(before, app_name)
 
+    @staticmethod
+    def _build_session_ddl(config: Any, session_table: str, owner_id_ddl: str | None) -> str:
+        with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
+        part_sql, opt_sql = bigquery_partition_clauses(
+            "create_time",
+            enabled=with_partitioning,
+            expiration_days=expiration_days,
+            require_filter=require_filter,
+            cluster_by=("app_name", "user_id", "id"),
+        )
+        table_ref = qualify_store_table(config, session_table)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id STRING NOT NULL, "
+            "app_name STRING NOT NULL, "
+            "user_id STRING NOT NULL, "
+            f"{owner_col}"
+            "state JSON NOT NULL, "
+            "create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+            "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
+            f"){part_sql}{opt_sql}"
+        )
+
+    @staticmethod
+    def _render_events_ddl(config: Any, events_table: str) -> str:
+        with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
+        part_sql, opt_sql = bigquery_partition_clauses(
+            "timestamp",
+            enabled=with_partitioning,
+            expiration_days=expiration_days,
+            require_filter=require_filter,
+            cluster_by=("app_name", "user_id", "session_id"),
+        )
+        table_ref = qualify_store_table(config, events_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id STRING NOT NULL, "
+            "app_name STRING NOT NULL, "
+            "user_id STRING NOT NULL, "
+            "session_id STRING NOT NULL, "
+            "invocation_id STRING NOT NULL, "
+            "timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+            "event_data JSON NOT NULL"
+            f"){part_sql}{opt_sql}"
+        )
+
+    @staticmethod
+    def _build_app_state_ddl(config: Any, table_name: str) -> str:
+        table_ref = qualify_store_table(config, table_name)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name STRING NOT NULL, "
+            "state JSON NOT NULL, "
+            "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
+            ")"
+        )
+
+    @staticmethod
+    def _build_user_state_ddl(config: Any, table_name: str) -> str:
+        table_ref = qualify_store_table(config, table_name)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name STRING NOT NULL, "
+            "user_id STRING NOT NULL, "
+            "state JSON NOT NULL, "
+            "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
+            ")"
+        )
+
+    @staticmethod
+    def _render_metadata_ddl(config: Any, table_name: str) -> str:
+        table_ref = qualify_store_table(config, table_name)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "`key` STRING NOT NULL, "
+            "value STRING NOT NULL, "
+            "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
+            ")"
+        )
+
+    @staticmethod
+    def _row_to_stored_session(
+        row: dict[str, Any],
+        *,
+        deserializer: Any = None,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
+        resolved_state = merge_scoped_state(session_state, app_state, user_state) if merge_scopes else session_state
+        return cast(
+            "StoredSession",
+            {
+                "id": str(row.get("id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "state": resolved_state,
+                "create_time": parse_utc_timestamp(row.get("create_time")),
+                "update_time": parse_utc_timestamp(row.get("update_time")),
+            },
+        )
+
+    @staticmethod
+    def _row_to_stored_event(row: dict[str, Any], *, deserializer: Any = None) -> StoredEvent:
+        event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
+        if not event_data and row.get("event_json") is not None:
+            event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
+        return cast(
+            "StoredEvent",
+            {
+                "id": str(row.get("id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "session_id": str(row.get("session_id") or ""),
+                "invocation_id": str(row.get("invocation_id") or ""),
+                "timestamp": parse_utc_timestamp(row.get("timestamp")),
+                "event_data": event_data,
+            },
+        )
+
 
 class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
     """BigQuery synchronous ADK store using partitioned/clustered tables and GoogleSQL ``MERGE``."""
@@ -641,125 +763,3 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged)
         await driver.execute(sql, params)
         return merged
-
-
-def _build_session_ddl(config: Any, session_table: str, owner_id_ddl: str | None) -> str:
-    with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
-    part_sql, opt_sql = bigquery_partition_clauses(
-        "create_time",
-        enabled=with_partitioning,
-        expiration_days=expiration_days,
-        require_filter=require_filter,
-        cluster_by=("app_name", "user_id", "id"),
-    )
-    table_ref = qualify_store_table(config, session_table)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id STRING NOT NULL, "
-        "app_name STRING NOT NULL, "
-        "user_id STRING NOT NULL, "
-        f"{owner_col}"
-        "state JSON NOT NULL, "
-        "create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
-        "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
-        f"){part_sql}{opt_sql}"
-    )
-
-
-def _build_events_ddl(config: Any, events_table: str) -> str:
-    with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
-    part_sql, opt_sql = bigquery_partition_clauses(
-        "timestamp",
-        enabled=with_partitioning,
-        expiration_days=expiration_days,
-        require_filter=require_filter,
-        cluster_by=("app_name", "user_id", "session_id"),
-    )
-    table_ref = qualify_store_table(config, events_table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id STRING NOT NULL, "
-        "app_name STRING NOT NULL, "
-        "user_id STRING NOT NULL, "
-        "session_id STRING NOT NULL, "
-        "invocation_id STRING NOT NULL, "
-        "timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
-        "event_data JSON NOT NULL"
-        f"){part_sql}{opt_sql}"
-    )
-
-
-def _build_app_state_ddl(config: Any, table_name: str) -> str:
-    table_ref = qualify_store_table(config, table_name)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name STRING NOT NULL, "
-        "state JSON NOT NULL, "
-        "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
-        ")"
-    )
-
-
-def _build_user_state_ddl(config: Any, table_name: str) -> str:
-    table_ref = qualify_store_table(config, table_name)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name STRING NOT NULL, "
-        "user_id STRING NOT NULL, "
-        "state JSON NOT NULL, "
-        "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
-        ")"
-    )
-
-
-def _build_metadata_ddl(config: Any, table_name: str) -> str:
-    table_ref = qualify_store_table(config, table_name)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "`key` STRING NOT NULL, "
-        "value STRING NOT NULL, "
-        "update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP()"
-        ")"
-    )
-
-
-def _row_to_stored_session(
-    row: dict[str, Any],
-    *,
-    deserializer: Any = None,
-    app_state: dict[str, Any] | None = None,
-    user_state: dict[str, Any] | None = None,
-    merge_scopes: bool = False,
-) -> StoredSession:
-    session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
-    resolved_state = merge_scoped_state(session_state, app_state, user_state) if merge_scopes else session_state
-    return cast(
-        "StoredSession",
-        {
-            "id": str(row.get("id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "state": resolved_state,
-            "create_time": parse_utc_timestamp(row.get("create_time")),
-            "update_time": parse_utc_timestamp(row.get("update_time")),
-        },
-    )
-
-
-def _row_to_stored_event(row: dict[str, Any], *, deserializer: Any = None) -> StoredEvent:
-    event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
-    if not event_data and row.get("event_json") is not None:
-        event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
-    return cast(
-        "StoredEvent",
-        {
-            "id": str(row.get("id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "session_id": str(row.get("session_id") or ""),
-            "invocation_id": str(row.get("invocation_id") or ""),
-            "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "event_data": event_data,
-        },
-    )

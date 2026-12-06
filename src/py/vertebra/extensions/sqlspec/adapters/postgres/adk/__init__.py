@@ -23,9 +23,6 @@ from vertebra.extensions.sqlspec.adapters.postgres.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "PostgresADKConfig",
     "PostgresAsyncADKArtifactStore",
@@ -35,6 +32,9 @@ __all__ = (
     "PostgresSyncADKMemoryStore",
     "PostgresSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class PostgresADKConfig(ADKConfig, total=False):

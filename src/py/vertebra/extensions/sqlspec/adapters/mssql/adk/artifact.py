@@ -269,10 +269,47 @@ class _MSSQLADKArtifactSQLMixin:
         return is_mssql_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(row, deserializer=self._json_deserializer)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _row_to_stored_artifact(row: Any, *, deserializer: Any = from_json) -> StoredArtifact:
+        session_raw = mssql_row_value(row, "session_id", 2)
+        custom_raw = mssql_row_value(row, "custom_metadata", 7)
+        mime_raw = mssql_row_value(row, "mime_type", 5)
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(mssql_row_value(row, "app_name", 0)),
+                "user_id": str(mssql_row_value(row, "user_id", 1)),
+                "session_id": str(session_raw) if session_raw else None,
+                "filename": str(mssql_row_value(row, "filename", 3)),
+                "version": int(mssql_row_value(row, "version", 4)),
+                "mime_type": str(mime_raw) if mime_raw is not None else None,
+                "canonical_uri": str(mssql_row_value(row, "canonical_uri", 6)),
+                "custom_metadata": mssql_json_dict(custom_raw, deserializer=deserializer)
+                if custom_raw is not None
+                else None,
+                "created_at": mssql_ensure_utc(mssql_row_value(row, "created_at", 8)),
+            },
+        )
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Any) -> ArtifactReference:
+        mime_raw = mssql_row_value(row, "mime_type")
+        size_raw = mssql_row_value(row, "size")
+        updated_raw = mssql_row_value(row, "updated")
+        signed_raw = mssql_row_value(row, "signed_url")
+        return ArtifactReference(
+            uri=str(mssql_row_value(row, "canonical_uri")),
+            version=int(mssql_row_value(row, "version")),
+            content_type=str(mime_raw) if mime_raw is not None else None,
+            size=int(size_raw) if size_raw is not None else None,
+            updated=mssql_ensure_utc(updated_raw) if updated_raw is not None else None,
+            signed_url=str(signed_raw) if signed_raw is not None else None,
+        )
 
 
 class MSSQLSyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -317,40 +354,3 @@ class MSSQLAsyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterAsyncADKArtif
             await self.prepare_schema_async(driver)
             await driver.execute_script(self._build_artifact_table_ddl())
             await driver.commit()
-
-
-def _row_to_stored_artifact(row: Any, *, deserializer: Any = from_json) -> StoredArtifact:
-    session_raw = mssql_row_value(row, "session_id", 2)
-    custom_raw = mssql_row_value(row, "custom_metadata", 7)
-    mime_raw = mssql_row_value(row, "mime_type", 5)
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(mssql_row_value(row, "app_name", 0)),
-            "user_id": str(mssql_row_value(row, "user_id", 1)),
-            "session_id": str(session_raw) if session_raw else None,
-            "filename": str(mssql_row_value(row, "filename", 3)),
-            "version": int(mssql_row_value(row, "version", 4)),
-            "mime_type": str(mime_raw) if mime_raw is not None else None,
-            "canonical_uri": str(mssql_row_value(row, "canonical_uri", 6)),
-            "custom_metadata": mssql_json_dict(custom_raw, deserializer=deserializer)
-            if custom_raw is not None
-            else None,
-            "created_at": mssql_ensure_utc(mssql_row_value(row, "created_at", 8)),
-        },
-    )
-
-
-def _row_to_artifact_reference(row: Any) -> ArtifactReference:
-    mime_raw = mssql_row_value(row, "mime_type")
-    size_raw = mssql_row_value(row, "size")
-    updated_raw = mssql_row_value(row, "updated")
-    signed_raw = mssql_row_value(row, "signed_url")
-    return ArtifactReference(
-        uri=str(mssql_row_value(row, "canonical_uri")),
-        version=int(mssql_row_value(row, "version")),
-        content_type=str(mime_raw) if mime_raw is not None else None,
-        size=int(size_raw) if size_raw is not None else None,
-        updated=mssql_ensure_utc(updated_raw) if updated_raw is not None else None,
-        signed_url=str(signed_raw) if signed_raw is not None else None,
-    )

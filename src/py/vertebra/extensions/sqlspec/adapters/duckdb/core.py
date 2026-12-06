@@ -67,62 +67,8 @@ __all__ = (
 ARROW_MIN_ROWS: Final[int] = 64
 DUCKDB_COPY_FILENAME_FOLLOWS_QUERY: Final[bool] = True
 DUCKDB_TABLE_NOT_FOUND_ERROR: Final[str] = "does not exist"
-
-_FIXED_ARRAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[\d+\]")
-_MEMORY_SUFFIX_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$")
-_MEMORY_UNIT_DIVISORS_MB: Final[dict[str, float]] = {
-    "": 1.0 / (1024 * 1024),
-    "B": 1.0 / (1024 * 1024),
-    "K": 1.0 / 1024,
-    "KB": 1000.0 / (1024 * 1024),
-    "KIB": 1.0 / 1024,
-    "M": 1.0,
-    "MB": 1000.0 * 1000.0 / (1024 * 1024),
-    "MIB": 1.0,
-    "G": 1024.0,
-    "GB": 1000.0 * 1000.0 * 1000.0 / (1024 * 1024),
-    "GIB": 1024.0,
-    "T": 1024.0 * 1024.0,
-    "TB": 1000.0 * 1000.0 * 1000.0 * 1000.0 / (1024 * 1024),
-    "TIB": 1024.0 * 1024.0,
-}
-
-_ARROW_SAFE_SCALAR_TYPES: Final[frozenset[str]] = frozenset(
-    {
-        "INTEGER",
-        "BIGINT",
-        "VARCHAR",
-        "DOUBLE",
-        "BOOLEAN",
-        "DATE",
-        "TIMESTAMP",
-        "SMALLINT",
-        "TINYINT",
-        "UBIGINT",
-        "UINTEGER",
-        "USMALLINT",
-        "UTINYINT",
-        "FLOAT",
-        "BLOB",
-        "UUID",
-        "TIME",
-        "TIMESTAMP WITH TIME ZONE",
-        "TIMESTAMPTZ",
-        "TIMESTAMP_S",
-        "TIMESTAMP_MS",
-        "JSON",
-    }
-)
-
 _TIME_TO_ISO = time_iso_convert
 _DECIMAL_TO_STRING = build_decimal_converter(mode="string")
-_IGNORED_DUCKDB_CONFIG_KEYS: Final[tuple[str, ...]] = (
-    "pool_timeout",
-    "pool_recycle_seconds",
-    "health_check_interval",
-    "memory_ceiling_fraction",
-    "reject_tmpfs_temp_directory",
-)
 
 
 def _identity(value: Any) -> Any:
@@ -219,26 +165,6 @@ def order_duckdb_copy_parameters(
     return (destination, *query_seq)
 
 
-def _type_str_is_arrow_divergent(type_str: str) -> bool:
-    if (
-        "HUGEINT" in type_str
-        or "UHUGEINT" in type_str
-        or "TIMETZ" in type_str
-        or "TIME WITH TIME ZONE" in type_str
-        or "TIMESTAMP_NS" in type_str
-        or "INTERVAL" in type_str
-        or "MAP(" in type_str
-        or "BIGNUM" in type_str
-        or "VARINT" in type_str
-    ):
-        return True
-    if type_str == "BIT" or "BIT[" in type_str or " BIT" in type_str or type_str.startswith("BIT "):
-        return True
-    if "UUID" in type_str and type_str != "UUID":
-        return True
-    return "[" in type_str and _FIXED_ARRAY_PATTERN.search(type_str) is not None
-
-
 def description_has_arrow_divergent_types(description: Sequence[Any] | None) -> bool:
     """Return whether `description` includes column types where DuckDB Arrow output diverges from `fetchall()`."""
     if not description:
@@ -266,22 +192,6 @@ def collect_rows(fetched_data: list[Any] | None, description: Sequence[Any] | No
     return list(fetched_data), column_names
 
 
-def _coerce_memory_limit_mb(value: Any) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, int) and not isinstance(value, bool):
-        return max(1, value)
-    match = _MEMORY_SUFFIX_PATTERN.match(str(value))
-    if match is None:
-        return None
-    amount = float(match.group(1))
-    unit = match.group(2).upper()
-    divisor = _MEMORY_UNIT_DIVISORS_MB.get(unit)
-    if divisor is None:
-        return None
-    return max(1, int(amount * divisor))
-
-
 def build_connection_config(
     *,
     connection_config: Mapping[str, Any] | None = None,
@@ -290,7 +200,6 @@ def build_connection_config(
     overrides: Mapping[str, Any] | None = None,
 ) -> DuckDBConfig:
     """Translate SQLSpec connection settings into a Vertebra `DuckDBConfig` preserving `:memory:<name>`."""
-    _ = driver_features
     raw: dict[str, Any] = dict(connection_config or {})
     if overrides:
         raw.update({k: v for k, v in overrides.items() if v is not None})
@@ -499,6 +408,95 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
     denom = norm_a * norm_b
     return dot / denom if denom > 0.0 else 0.0
+
+
+_FIXED_ARRAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[\d+\]")
+_MEMORY_SUFFIX_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$")
+_MEMORY_UNIT_DIVISORS_MB: Final[dict[str, float]] = {
+    "": 1.0 / (1024 * 1024),
+    "B": 1.0 / (1024 * 1024),
+    "K": 1.0 / 1024,
+    "KB": 1000.0 / (1024 * 1024),
+    "KIB": 1.0 / 1024,
+    "M": 1.0,
+    "MB": 1000.0 * 1000.0 / (1024 * 1024),
+    "MIB": 1.0,
+    "G": 1024.0,
+    "GB": 1000.0 * 1000.0 * 1000.0 / (1024 * 1024),
+    "GIB": 1024.0,
+    "T": 1024.0 * 1024.0,
+    "TB": 1000.0 * 1000.0 * 1000.0 * 1000.0 / (1024 * 1024),
+    "TIB": 1024.0 * 1024.0,
+}
+_ARROW_SAFE_SCALAR_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "INTEGER",
+        "BIGINT",
+        "VARCHAR",
+        "DOUBLE",
+        "BOOLEAN",
+        "DATE",
+        "TIMESTAMP",
+        "SMALLINT",
+        "TINYINT",
+        "UBIGINT",
+        "UINTEGER",
+        "USMALLINT",
+        "UTINYINT",
+        "FLOAT",
+        "BLOB",
+        "UUID",
+        "TIME",
+        "TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMPTZ",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "JSON",
+    }
+)
+_IGNORED_DUCKDB_CONFIG_KEYS: Final[tuple[str, ...]] = (
+    "pool_timeout",
+    "pool_recycle_seconds",
+    "health_check_interval",
+    "memory_ceiling_fraction",
+    "reject_tmpfs_temp_directory",
+)
+
+
+def _type_str_is_arrow_divergent(type_str: str) -> bool:
+    if (
+        "HUGEINT" in type_str
+        or "UHUGEINT" in type_str
+        or "TIMETZ" in type_str
+        or "TIME WITH TIME ZONE" in type_str
+        or "TIMESTAMP_NS" in type_str
+        or "INTERVAL" in type_str
+        or "MAP(" in type_str
+        or "BIGNUM" in type_str
+        or "VARINT" in type_str
+    ):
+        return True
+    if type_str == "BIT" or "BIT[" in type_str or " BIT" in type_str or type_str.startswith("BIT "):
+        return True
+    if "UUID" in type_str and type_str != "UUID":
+        return True
+    return "[" in type_str and _FIXED_ARRAY_PATTERN.search(type_str) is not None
+
+
+def _coerce_memory_limit_mb(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(1, value)
+    match = _MEMORY_SUFFIX_PATTERN.match(str(value))
+    if match is None:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2).upper()
+    divisor = _MEMORY_UNIT_DIVISORS_MB.get(unit)
+    if divisor is None:
+        return None
+    return max(1, int(amount * divisor))
 
 
 def _extract_duckdb_settings(raw: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:

@@ -20,9 +20,6 @@ from vertebra.extensions.sqlspec.adapters.spanner.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "SpannerADKConfig",
     "SpannerADKRetentionConfig",
@@ -33,6 +30,9 @@ __all__ = (
     "SpannerSyncADKMemoryStore",
     "SpannerSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class SpannerADKRetentionConfig(TypedDict, total=False):

@@ -48,8 +48,6 @@ __all__ = (
     "MySQLSyncADKMemoryStore",
 )
 
-_EXPLICIT_VECTOR_MODES: Final[frozenset[str]] = frozenset({"mysql_vector", "vector", "native"})
-
 
 class _MySQLADKMemorySQLMixin:
     """Shared MySQL/MariaDB DDL, vector/FTS query builders, and pruning SQL for ADK memory stores."""
@@ -84,7 +82,7 @@ class _MySQLADKMemorySQLMixin:
             self._vector_resolved,
             self._native_vector,
             self._is_mariadb,
-        ) = _resolve_memory_init_state(config, self._use_fts)
+        ) = self._resolve_memory_init_state(config, self._use_fts)
 
     def _cached_native_vector(self) -> bool | None:
         if self._vector_resolved:
@@ -96,7 +94,7 @@ class _MySQLADKMemorySQLMixin:
         return None
 
     def _record_probed_vector_support(self, raw_version: Any) -> bool:
-        self._native_vector, self._is_mariadb = _parse_probed_vector_support(raw_version)
+        self._native_vector, self._is_mariadb = self._parse_probed_vector_support(raw_version)
         self._vector_resolved = True
         return self._native_vector
 
@@ -296,7 +294,7 @@ class _MySQLADKMemorySQLMixin:
         embedding: Sequence[float] | None,
         limit_value: int,
     ) -> list[StoredMemory]:
-        records = [_memory_row_to_record(row, deserializer=self._json_deserializer) for row in rows]
+        records = [self._memory_row_to_record(row, deserializer=self._json_deserializer) for row in rows]
         if not self._native_vector and embedding is not None and records:
             query_vec = [float(x) for x in embedding]
             records.sort(
@@ -336,6 +334,59 @@ class _MySQLADKMemorySQLMixin:
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mysql_table_missing(exc)
+
+    @staticmethod
+    def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredMemory:
+        """Decode a MySQL memory row mapping into a ``StoredMemory``."""
+        metadata_val = row.get("metadata_json")
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(row["id"]),
+                "session_id": str(row["session_id"]),
+                "app_name": str(row["app_name"]),
+                "user_id": str(row["user_id"]),
+                "scope": cast("Literal['user', 'app']", str(row.get("scope") or "user")),
+                "event_id": str(row["event_id"]),
+                "author": str(row["author"]) if row.get("author") is not None else None,
+                "timestamp": ensure_utc(row["timestamp"]),
+                "content_json": mysql_json_dict(row.get("content_json"), deserializer=deserializer),
+                "content_text": str(row["content_text"]),
+                "metadata_json": mysql_json_dict(metadata_val, deserializer=deserializer)
+                if metadata_val is not None
+                else None,
+                "inserted_at": ensure_utc(row["inserted_at"]),
+                "embedding": parse_mysql_vector(row.get("embedding")),
+            },
+        )
+
+    @staticmethod
+    def _resolve_memory_init_state(config: Any, default_use_fts: bool) -> tuple[bool, bool, bool, bool, bool]:
+        """Compute initial `(use_fts, vector_requested, vector_resolved, native_vector, is_mariadb)` state."""
+        adk_cfg = adk_settings(config)
+        use_fts = (
+            bool(adk_cfg["use_fts"]) if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg else default_use_fts
+        )
+        use_vector_type = adk_cfg.get("use_vector_type")
+        enable_vector_index = adk_cfg.get("enable_vector_index")
+        explicit_vtype = adk_cfg.get("vector_index_type")
+        explicit_native = isinstance(explicit_vtype, str) and explicit_vtype.strip().lower() in _EXPLICIT_VECTOR_MODES
+        requested = (
+            False if use_vector_type is False else bool(use_vector_type or enable_vector_index or explicit_native)
+        )
+        if not requested:
+            return use_fts, False, True, False, False
+        raw_version = adk_cfg.get("server_version")
+        if raw_version is not None:
+            version_text = str(raw_version)
+            return use_fts, True, True, mysql_supports_native_vector(version_text), "mariadb" in version_text.lower()
+        return use_fts, True, False, False, False
+
+    @staticmethod
+    def _parse_probed_vector_support(raw_version: Any) -> tuple[bool, bool]:
+        """Return `(native_vector, is_mariadb)` from a probed `SELECT VERSION()` scalar."""
+        version_text = str(raw_version) if raw_version is not None else None
+        return mysql_supports_native_vector(version_text), bool(version_text and "mariadb" in version_text.lower())
 
 
 class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -484,50 +535,4 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         return self._record_probed_vector_support(raw_version)
 
 
-def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredMemory:
-    """Decode a MySQL memory row mapping into a ``StoredMemory``."""
-    metadata_val = row.get("metadata_json")
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(row["id"]),
-            "session_id": str(row["session_id"]),
-            "app_name": str(row["app_name"]),
-            "user_id": str(row["user_id"]),
-            "scope": cast("Literal['user', 'app']", str(row.get("scope") or "user")),
-            "event_id": str(row["event_id"]),
-            "author": str(row["author"]) if row.get("author") is not None else None,
-            "timestamp": ensure_utc(row["timestamp"]),
-            "content_json": mysql_json_dict(row.get("content_json"), deserializer=deserializer),
-            "content_text": str(row["content_text"]),
-            "metadata_json": mysql_json_dict(metadata_val, deserializer=deserializer)
-            if metadata_val is not None
-            else None,
-            "inserted_at": ensure_utc(row["inserted_at"]),
-            "embedding": parse_mysql_vector(row.get("embedding")),
-        },
-    )
-
-
-def _resolve_memory_init_state(config: Any, default_use_fts: bool) -> tuple[bool, bool, bool, bool, bool]:
-    """Compute initial `(use_fts, vector_requested, vector_resolved, native_vector, is_mariadb)` state."""
-    adk_cfg = adk_settings(config)
-    use_fts = bool(adk_cfg["use_fts"]) if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg else default_use_fts
-    use_vector_type = adk_cfg.get("use_vector_type")
-    enable_vector_index = adk_cfg.get("enable_vector_index")
-    explicit_vtype = adk_cfg.get("vector_index_type")
-    explicit_native = isinstance(explicit_vtype, str) and explicit_vtype.strip().lower() in _EXPLICIT_VECTOR_MODES
-    requested = False if use_vector_type is False else bool(use_vector_type or enable_vector_index or explicit_native)
-    if not requested:
-        return use_fts, False, True, False, False
-    raw_version = adk_cfg.get("server_version")
-    if raw_version is not None:
-        version_text = str(raw_version)
-        return use_fts, True, True, mysql_supports_native_vector(version_text), "mariadb" in version_text.lower()
-    return use_fts, True, False, False, False
-
-
-def _parse_probed_vector_support(raw_version: Any) -> tuple[bool, bool]:
-    """Return `(native_vector, is_mariadb)` from a probed `SELECT VERSION()` scalar."""
-    version_text = str(raw_version) if raw_version is not None else None
-    return mysql_supports_native_vector(version_text), bool(version_text and "mariadb" in version_text.lower())
+_EXPLICIT_VECTOR_MODES: Final[frozenset[str]] = frozenset({"mysql_vector", "vector", "native"})

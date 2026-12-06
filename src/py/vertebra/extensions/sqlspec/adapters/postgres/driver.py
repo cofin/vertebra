@@ -30,14 +30,6 @@ class _PostgresDriverMixin:
 
     __slots__ = ()
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default PostgreSQL `StatementConfig` targeting `postgres` `$1..$N` binds."""
-        return build_postgres_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_postgres_exception(exc)
-
     def compile_numeric_transport(
         self,
         statement: Any,
@@ -53,6 +45,14 @@ class _PostgresDriverMixin:
             statement_config=statement_config,
             kwargs=kwargs,
         )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default PostgreSQL `StatementConfig` targeting `postgres` `$1..$N` binds."""
+        return build_postgres_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_postgres_exception(exc)
 
 
 class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
@@ -111,18 +111,6 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Bulk-load an Arrow Table, RecordBatch, or IPC stream via PostgreSQL `COPY BINARY`."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
@@ -252,18 +240,6 @@ class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously bulk-load an Arrow payload via PostgreSQL `COPY BINARY`."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         async with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(

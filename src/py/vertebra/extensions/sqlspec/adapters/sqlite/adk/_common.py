@@ -52,7 +52,7 @@ class _SQLiteADKCommonMixin:
 
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._pragma_statements = _adk_pragma_statements(config)
+        self._pragma_statements = self._adk_pragma_statements(config)
         self._configured_driver_ids = set()
 
     def _is_table_missing(self, exc: Exception) -> bool:
@@ -68,6 +68,22 @@ class _SQLiteADKCommonMixin:
             await apply_pragmas_async(driver, self._pragma_statements)
             self._configured_driver_ids.add(id(driver))
 
+    @staticmethod
+    def _adk_pragma_statements(config: Any) -> list[str]:
+        """Build validated SQLite PRAGMA statements for ADK connections."""
+        adk_cfg = adk_settings(config)
+        overrides = adk_cfg.get("pragma_overrides")
+        if overrides is not None and not isinstance(overrides, Mapping):
+            msg = "extension_config['adk']['pragma_overrides'] must be a mapping of PRAGMA names to values"
+            raise ImproperConfigurationError(msg)
+        merged: list[str] = list(_SESSION_BASE_PRAGMAS)
+        if overrides is not None:
+            synthetic_cfg = cast(
+                "Any", type("_TmpCfg", (), {"extension_config": {"adk": {"pragma_overrides": overrides}}})()
+            )
+            merged.extend(extension_pragma_statements(synthetic_cfg, "adk"))
+        return merged
+
 
 _SESSION_BASE_PRAGMAS: Final[tuple[str, ...]] = (
     "PRAGMA foreign_keys = ON",
@@ -75,19 +91,3 @@ _SESSION_BASE_PRAGMAS: Final[tuple[str, ...]] = (
     "PRAGMA mmap_size = 30000000",
     "PRAGMA journal_size_limit = 67108864",
 )
-
-
-def _adk_pragma_statements(config: Any) -> list[str]:
-    """Build validated SQLite PRAGMA statements for ADK connections."""
-    adk_cfg = adk_settings(config)
-    overrides = adk_cfg.get("pragma_overrides")
-    if overrides is not None and not isinstance(overrides, Mapping):
-        msg = "extension_config['adk']['pragma_overrides'] must be a mapping of PRAGMA names to values"
-        raise ImproperConfigurationError(msg)
-    merged: list[str] = list(_SESSION_BASE_PRAGMAS)
-    if overrides is not None:
-        synthetic_cfg = cast(
-            "Any", type("_TmpCfg", (), {"extension_config": {"adk": {"pragma_overrides": overrides}}})()
-        )
-        merged.extend(extension_pragma_statements(synthetic_cfg, "adk"))
-    return merged

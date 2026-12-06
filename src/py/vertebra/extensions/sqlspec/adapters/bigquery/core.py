@@ -81,24 +81,6 @@ __all__ = (
 
 BIGQUERY_DEFAULT_SCOPES: Final[tuple[str, ...]] = ("https://www.googleapis.com/auth/bigquery",)
 
-_LINE_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"--[^\r\n]*")
-_HASH_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"#[^\r\n]*")
-_BLOCK_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SINGLE_QUOTE_RE: Final[re.Pattern[str]] = re.compile(r"'(?:\\.|[^'\\])*'")
-_DOUBLE_QUOTE_RE: Final[re.Pattern[str]] = re.compile(r'"(?:\\.|[^"\\])*"')
-_BACKTICK_RE: Final[re.Pattern[str]] = re.compile(r"`[^`]*`")
-_COMPOUND_START_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*(?:DECLARE\b|BEGIN\b|LOOP\b|WHILE\b|REPEAT\b|FOR\b|IF\b|CASE\b|"
-    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?(?:PROCEDURE|FUNCTION)\b)",
-    re.IGNORECASE,
-)
-_COMPOUND_BODY_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bBEGIN\b.*\bEND\b|\bDECLARE\b|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\b",
-    re.IGNORECASE | re.DOTALL,
-)
-_HTTP_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:HTTP\s+)?(400|401|403|404|408|409|429|500|502|503|504)\b")
-_BIGQUERY_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"bigquery", "bq"})
-
 
 def driver_profile() -> DriverParameterProfile:
     """Return the BigQuery ``@name`` SQLSpec parameter profile."""
@@ -170,70 +152,6 @@ def default_statement_config() -> StatementConfig:
 BIGQUERY_STATEMENT_CONFIG: Final[StatementConfig] = default_statement_config()
 
 
-def _infer_bigquery_type_name(value: Any, semantic_name: str | None = None, original_type: Any = None) -> str:
-    """Infer an explicit GoogleSQL parameter type name from semantic hints or Python values."""
-    if semantic_name:
-        return semantic_name.strip().upper()
-    if original_type is dict or isinstance(value, Mapping):
-        return "JSON"
-    if isinstance(value, bool) or original_type is bool:
-        return "BOOL"
-    if isinstance(value, int) or original_type is int:
-        return "INT64"
-    if isinstance(value, float) or original_type is float:
-        return "FLOAT64"
-    if isinstance(value, Decimal) or original_type is Decimal:
-        return "NUMERIC"
-    if isinstance(value, (bytes, bytearray, memoryview)) or original_type in (bytes, bytearray):
-        return "BYTES"
-    if isinstance(value, datetime) or original_type is datetime:
-        return "TIMESTAMP"
-    if isinstance(value, date) or original_type is date:
-        return "DATE"
-    if isinstance(value, time) or original_type is time:
-        return "TIME"
-    if isinstance(value, (list, tuple)):
-        if not value:
-            return "ARRAY<STRING>"
-        elem_type = _infer_bigquery_type_name(value[0])
-        return f"ARRAY<{elem_type}>"
-    return "STRING"
-
-
-def _encode_single_typed_value(param: TypedParameter) -> dict[str, Any]:
-    """Convert a ``TypedParameter`` into a BigQuery parameter descriptor dict."""
-    bq_type = _infer_bigquery_type_name(param.value, param.semantic_name, param.original_type)
-    raw = param.value
-    if bq_type == "STRUCT" or bq_type.startswith("STRUCT<"):
-        if isinstance(raw, Mapping):
-            fields: dict[str, Any] = {}
-            for key, item in raw.items():
-                if isinstance(item, TypedParameter):
-                    fields[str(key)] = _encode_single_typed_value(item)
-                else:
-                    fields[str(key)] = {"type": _infer_bigquery_type_name(item), "value": item}
-            return {"type": bq_type, "fields": fields}
-        return {"type": bq_type, "value": raw}
-    if bq_type.startswith("ARRAY<"):
-        seq = list(raw) if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) else [raw]
-        values = [_encode_single_typed_value(item) if isinstance(item, TypedParameter) else item for item in seq]
-        return {"type": bq_type, "values": values}
-    if bq_type == "JSON" and not isinstance(raw, str):
-        return {"type": "JSON", "value": to_json(raw)}
-    if isinstance(raw, memoryview):
-        return {"type": bq_type, "value": raw.tobytes()}
-    return {"type": bq_type, "value": raw}
-
-
-def _encode_parameter_item(value: Any) -> Any:
-    """Preserve BigQuery ``TypedParameter`` descriptors while leaving scalars intact."""
-    if isinstance(value, TypedParameter):
-        return _encode_single_typed_value(value)
-    if isinstance(value, memoryview):
-        return value.tobytes()
-    return value
-
-
 def encode_typed_bigquery_parameters(parameters: Any) -> Any:
     """Normalize compiled SQLSpec parameters into BigQuery-compatible ``@name`` binds."""
     if parameters is None:
@@ -262,16 +180,6 @@ def compile_bigquery_statement(statement: SQL) -> tuple[str, Any]:
     if isinstance(prepared, (dict, list, tuple)) and len(prepared) == 0:
         return sql, None
     return sql, encode_typed_bigquery_parameters(prepared)
-
-
-def _strip_sql_noise(sql: str) -> str:
-    """Remove comments and quoted literals so procedural BigQuery block detection stays exact."""
-    cleaned = _BLOCK_COMMENT_RE.sub(" ", sql)
-    cleaned = _LINE_COMMENT_RE.sub(" ", cleaned)
-    cleaned = _HASH_COMMENT_RE.sub(" ", cleaned)
-    cleaned = _SINGLE_QUOTE_RE.sub("''", cleaned)
-    cleaned = _DOUBLE_QUOTE_RE.sub('""', cleaned)
-    return _BACKTICK_RE.sub("``", cleaned)
 
 
 def is_compound_googlesql_script(sql: str) -> bool:
@@ -305,36 +213,6 @@ def quote_bigquery_identifier(identifier: str) -> str:
 def quote_bigquery_table(table_name: str) -> str:
     """Validate and backtick-quote a 1-, 2-, or 3-part BigQuery table path."""
     return BigQueryCore.validate_and_quote_table(table_name)
-
-
-def _extract_from_object_or_mapping(source: Any, attr: str) -> str | None:
-    """Read an optional string attribute from a driver, shim, config, or mapping."""
-    if source is None:
-        return None
-    if isinstance(source, Mapping):
-        val = source.get(attr)
-        return str(val) if isinstance(val, str) and val.strip() else None
-    val = getattr(source, attr, None)
-    if isinstance(val, str) and val.strip():
-        return val.strip()
-    cfg = getattr(source, "config", None)
-    if cfg is not None and cfg is not source:
-        nested = getattr(cfg, attr, None)
-        if isinstance(nested, str) and nested.strip():
-            return nested.strip()
-        if hasattr(cfg, f"effective_{attr}"):
-            effective = getattr(cfg, f"effective_{attr}")
-            if isinstance(effective, str) and effective.strip():
-                return effective.strip()
-    conn_cfg = getattr(source, "connection_config", None)
-    if isinstance(conn_cfg, Mapping):
-        mapped = conn_cfg.get(attr)
-        if isinstance(mapped, str) and mapped.strip():
-            return mapped.strip()
-    conn_inst = getattr(source, "connection_instance", None)
-    if conn_inst is not None and conn_inst is not source:
-        return _extract_from_object_or_mapping(conn_inst, attr)
-    return None
 
 
 def resolve_project_id(driver_or_config: Any) -> str | None:
@@ -409,7 +287,6 @@ def resolve_bigquery_config(
     **extra_kwargs: Any,
 ) -> BigQueryConfig:
     """Resolve keyword, DSN, or mapping parameters into a validated ``BigQueryConfig``."""
-    _ = session_enabled
     if isinstance(connection_config, BigQueryConfig):
         if token_cache is not None:
             return msgspec.structs.replace(connection_config, token_cache=token_cache)
@@ -543,37 +420,6 @@ def object_ref_to_artifact_reference(ref: ObjectRef) -> ArtifactReference:
         updated=updated_dt,
         signed_url=ref.signed_url,
     )
-
-
-def _encode_query_parameter(param: Any) -> tuple[str | None, Any]:
-    """Decode a ``google.cloud.bigquery``-style query parameter or dict into BigQuery descriptor syntax."""
-    if isinstance(param, TypedParameter):
-        return None, _encode_single_typed_value(param)
-    name = getattr(param, "name", None)
-    param_name = str(name) if isinstance(name, str) and name else None
-    if hasattr(param, "sub_parameters") and getattr(param, "sub_parameters", None) is not None:
-        sub_params = param.sub_parameters
-        fields: dict[str, Any] = {}
-        if isinstance(sub_params, Mapping):
-            for k, item in sub_params.items():
-                _, encoded = _encode_query_parameter(item)
-                fields[str(k)] = encoded
-        elif isinstance(sub_params, Sequence):
-            for idx, item in enumerate(sub_params):
-                sub_name, encoded = _encode_query_parameter(item)
-                fields[sub_name or f"field_{idx}"] = encoded
-        return param_name, {"type": "STRUCT", "fields": fields}
-    if hasattr(param, "values") and hasattr(param, "array_type"):
-        array_type = str(param.array_type or "STRING").upper()
-        values = list(param.values or ())
-        return param_name, {"type": f"ARRAY<{array_type}>", "values": values}
-    if hasattr(param, "value") or hasattr(param, "type_"):
-        value = getattr(param, "value", None)
-        type_name = getattr(param, "type_", None)
-        if type_name:
-            return param_name, {"type": str(type_name).upper(), "value": value}
-        return param_name, value
-    return param_name, param
 
 
 def extract_bigquery_job_config(
@@ -788,12 +634,6 @@ class BigQueryConnectionShim:
         """Delegate PEP 249 cursor creation to the underlying driver."""
         return self.driver.cursor(**kwargs)
 
-    def _after_query(self, metadata: Mapping[str, Any]) -> None:
-        """Delegate post-query metadata recording to the underlying driver."""
-        after_query = getattr(self.driver, "_after_query", None)
-        if callable(after_query):
-            after_query(metadata)
-
     def execute(
         self,
         sql: str,
@@ -880,3 +720,163 @@ class BigQueryConnectionShim:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def _after_query(self, metadata: Mapping[str, Any]) -> None:
+        """Delegate post-query metadata recording to the underlying driver."""
+        after_query = getattr(self.driver, "_after_query", None)
+        if callable(after_query):
+            after_query(metadata)
+
+
+_LINE_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"--[^\r\n]*")
+_HASH_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"#[^\r\n]*")
+_BLOCK_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", re.DOTALL)
+_SINGLE_QUOTE_RE: Final[re.Pattern[str]] = re.compile(r"'(?:\\.|[^'\\])*'")
+_DOUBLE_QUOTE_RE: Final[re.Pattern[str]] = re.compile(r'"(?:\\.|[^"\\])*"')
+_BACKTICK_RE: Final[re.Pattern[str]] = re.compile(r"`[^`]*`")
+_COMPOUND_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:DECLARE\b|BEGIN\b|LOOP\b|WHILE\b|REPEAT\b|FOR\b|IF\b|CASE\b|"
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?(?:PROCEDURE|FUNCTION)\b)",
+    re.IGNORECASE,
+)
+_COMPOUND_BODY_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bBEGIN\b.*\bEND\b|\bDECLARE\b|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTTP_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:HTTP\s+)?(400|401|403|404|408|409|429|500|502|503|504)\b")
+_BIGQUERY_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"bigquery", "bq"})
+
+
+def _infer_bigquery_type_name(value: Any, semantic_name: str | None = None, original_type: Any = None) -> str:
+    """Infer an explicit GoogleSQL parameter type name from semantic hints or Python values."""
+    if semantic_name:
+        return semantic_name.strip().upper()
+    if original_type is dict or isinstance(value, Mapping):
+        return "JSON"
+    if isinstance(value, bool) or original_type is bool:
+        return "BOOL"
+    if isinstance(value, int) or original_type is int:
+        return "INT64"
+    if isinstance(value, float) or original_type is float:
+        return "FLOAT64"
+    if isinstance(value, Decimal) or original_type is Decimal:
+        return "NUMERIC"
+    if isinstance(value, (bytes, bytearray, memoryview)) or original_type in (bytes, bytearray):
+        return "BYTES"
+    if isinstance(value, datetime) or original_type is datetime:
+        return "TIMESTAMP"
+    if isinstance(value, date) or original_type is date:
+        return "DATE"
+    if isinstance(value, time) or original_type is time:
+        return "TIME"
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return "ARRAY<STRING>"
+        elem_type = _infer_bigquery_type_name(value[0])
+        return f"ARRAY<{elem_type}>"
+    return "STRING"
+
+
+def _encode_single_typed_value(param: TypedParameter) -> dict[str, Any]:
+    """Convert a ``TypedParameter`` into a BigQuery parameter descriptor dict."""
+    bq_type = _infer_bigquery_type_name(param.value, param.semantic_name, param.original_type)
+    raw = param.value
+    if bq_type == "STRUCT" or bq_type.startswith("STRUCT<"):
+        if isinstance(raw, Mapping):
+            fields: dict[str, Any] = {}
+            for key, item in raw.items():
+                if isinstance(item, TypedParameter):
+                    fields[str(key)] = _encode_single_typed_value(item)
+                else:
+                    fields[str(key)] = {"type": _infer_bigquery_type_name(item), "value": item}
+            return {"type": bq_type, "fields": fields}
+        return {"type": bq_type, "value": raw}
+    if bq_type.startswith("ARRAY<"):
+        seq = list(raw) if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) else [raw]
+        values = [_encode_single_typed_value(item) if isinstance(item, TypedParameter) else item for item in seq]
+        return {"type": bq_type, "values": values}
+    if bq_type == "JSON" and not isinstance(raw, str):
+        return {"type": "JSON", "value": to_json(raw)}
+    if isinstance(raw, memoryview):
+        return {"type": bq_type, "value": raw.tobytes()}
+    return {"type": bq_type, "value": raw}
+
+
+def _encode_parameter_item(value: Any) -> Any:
+    """Preserve BigQuery ``TypedParameter`` descriptors while leaving scalars intact."""
+    if isinstance(value, TypedParameter):
+        return _encode_single_typed_value(value)
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    return value
+
+
+def _strip_sql_noise(sql: str) -> str:
+    """Remove comments and quoted literals so procedural BigQuery block detection stays exact."""
+    cleaned = _BLOCK_COMMENT_RE.sub(" ", sql)
+    cleaned = _LINE_COMMENT_RE.sub(" ", cleaned)
+    cleaned = _HASH_COMMENT_RE.sub(" ", cleaned)
+    cleaned = _SINGLE_QUOTE_RE.sub("''", cleaned)
+    cleaned = _DOUBLE_QUOTE_RE.sub('""', cleaned)
+    return _BACKTICK_RE.sub("``", cleaned)
+
+
+def _extract_from_object_or_mapping(source: Any, attr: str) -> str | None:
+    """Read an optional string attribute from a driver, shim, config, or mapping."""
+    if source is None:
+        return None
+    if isinstance(source, Mapping):
+        val = source.get(attr)
+        return str(val) if isinstance(val, str) and val.strip() else None
+    val = getattr(source, attr, None)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    cfg = getattr(source, "config", None)
+    if cfg is not None and cfg is not source:
+        nested = getattr(cfg, attr, None)
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+        if hasattr(cfg, f"effective_{attr}"):
+            effective = getattr(cfg, f"effective_{attr}")
+            if isinstance(effective, str) and effective.strip():
+                return effective.strip()
+    conn_cfg = getattr(source, "connection_config", None)
+    if isinstance(conn_cfg, Mapping):
+        mapped = conn_cfg.get(attr)
+        if isinstance(mapped, str) and mapped.strip():
+            return mapped.strip()
+    conn_inst = getattr(source, "connection_instance", None)
+    if conn_inst is not None and conn_inst is not source:
+        return _extract_from_object_or_mapping(conn_inst, attr)
+    return None
+
+
+def _encode_query_parameter(param: Any) -> tuple[str | None, Any]:
+    """Decode a ``google.cloud.bigquery``-style query parameter or dict into BigQuery descriptor syntax."""
+    if isinstance(param, TypedParameter):
+        return None, _encode_single_typed_value(param)
+    name = getattr(param, "name", None)
+    param_name = str(name) if isinstance(name, str) and name else None
+    if hasattr(param, "sub_parameters") and getattr(param, "sub_parameters", None) is not None:
+        sub_params = param.sub_parameters
+        fields: dict[str, Any] = {}
+        if isinstance(sub_params, Mapping):
+            for k, item in sub_params.items():
+                _, encoded = _encode_query_parameter(item)
+                fields[str(k)] = encoded
+        elif isinstance(sub_params, Sequence):
+            for idx, item in enumerate(sub_params):
+                sub_name, encoded = _encode_query_parameter(item)
+                fields[sub_name or f"field_{idx}"] = encoded
+        return param_name, {"type": "STRUCT", "fields": fields}
+    if hasattr(param, "values") and hasattr(param, "array_type"):
+        array_type = str(param.array_type or "STRING").upper()
+        values = list(param.values or ())
+        return param_name, {"type": f"ARRAY<{array_type}>", "values": values}
+    if hasattr(param, "value") or hasattr(param, "type_"):
+        value = getattr(param, "value", None)
+        type_name = getattr(param, "type_", None)
+        if type_name:
+            return param_name, {"type": str(type_name).upper(), "value": value}
+        return param_name, value
+    return param_name, param

@@ -55,25 +55,6 @@ __all__ = (
 )
 
 
-_ORACLE_NATIVE_BACKENDS: Final[frozenset[str]] = frozenset({"aq", "txeventq"})
-_ORACLE_JSON_QUEUE_MIN_MAJOR: Final[int] = 21
-_DEFAULT_AQ_QUEUE: Final[str] = "SQLSPEC_EVENTS_QUEUE"
-_PROBE_USER_QUEUE_SQL: Final[str] = (
-    "SELECT name, TRIM(enqueue_enabled), TRIM(dequeue_enabled) FROM user_queues WHERE name = :name"
-)
-_PROBE_USER_QUEUE_TABLE_SQL: Final[str] = "SELECT queue_table FROM user_queue_tables WHERE queue_table = :name"
-_CREATE_QUEUE_TABLE_PLSQL: Final[str] = (
-    "BEGIN DBMS_AQADM.CREATE_QUEUE_TABLE(queue_table => :queue_table, queue_payload_type => 'JSON'); END;"
-)
-_CREATE_QUEUE_PLSQL: Final[str] = (
-    "BEGIN DBMS_AQADM.CREATE_QUEUE(queue_name => :queue_name, queue_table => :queue_table); END;"
-)
-_CREATE_TXEVENTQ_PLSQL: Final[str] = (
-    "BEGIN DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(queue_name => :queue_name, queue_payload_type => 'JSON'); END;"
-)
-_START_QUEUE_PLSQL: Final[str] = "BEGIN DBMS_AQADM.START_QUEUE(queue_name => :queue_name); END;"
-
-
 class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncConfig"]):
     """Oracle durable event queue store supporting 23ai native `JSON` and 19c `BLOB CHECK (... IS JSON)`."""
 
@@ -100,7 +81,7 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
         payload_col = oracle_json_column_ddl("payload_json", mode, not_null=True)
         metadata_col = oracle_json_column_ddl("metadata_json", mode, not_null=False)
         features = oracle_table_feature_clause(self.settings)
-        create_tbl = _plsql_ignore_exists(
+        create_tbl = self._plsql_ignore_exists(
             f"CREATE TABLE {table_ref} ("
             "event_id VARCHAR2(64) PRIMARY KEY, "
             "channel VARCHAR2(128) NOT NULL, "
@@ -121,8 +102,8 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
         table_ref = oracle_table_ref(self.table_name)
         idx_name = self._index_name()
         return [
-            _plsql_ignore_missing(f"DROP INDEX {idx_name}", code=-1418),
-            _plsql_ignore_missing(f"DROP TABLE {table_ref}", code=-942),
+            self._plsql_ignore_missing(f"DROP INDEX {idx_name}", code=-1418),
+            self._plsql_ignore_missing(f"DROP TABLE {table_ref}", code=-942),
         ]
 
     def prepare_schema_sync(self, driver: Any) -> None:
@@ -195,19 +176,19 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
 
     def native_backend_targets(self, backend_name: str) -> tuple[str, ...]:
         """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
-        return _oracle_native_backend_targets(self._config, self.settings, backend_name)
+        return self._oracle_native_backend_targets(self._config, self.settings, backend_name)
 
     def reconcile_native_backend_sync(
         self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
     ) -> None:
         """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
-        _reconcile_oracle_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
+        self._reconcile_oracle_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
 
     async def reconcile_native_backend_async(
         self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
     ) -> None:
         """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
-        await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
+        await self._reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
 
     def _split_table_name(self) -> tuple[str | None, str]:
         parts = validate_oracle_table_name(self.table_name)
@@ -244,8 +225,8 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
 
     def _wrap_create_statement(self, statement: str, object_type: str) -> str:
         if object_type == "index":
-            return _plsql_ignore_exists(statement, allow_existing_column_index=True)
-        return _plsql_ignore_exists(statement)
+            return self._plsql_ignore_exists(statement, allow_existing_column_index=True)
+        return self._plsql_ignore_exists(statement)
 
     def _schema_target(self) -> SchemaTarget:
         schema_name, bare_table = self._split_table_name()
@@ -255,6 +236,281 @@ class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncC
             schema=schema_name,
             dialect="oracle",
         )
+
+    @staticmethod
+    def _plsql_ignore_exists(stmt: str, *, allow_existing_column_index: bool = False) -> str:
+        """Wrap an Oracle DDL statement to suppress `ORA-00955` (and optionally `ORA-01408`)."""
+        escaped = escape_oracle_literal(stmt)
+        cond = "SQLCODE NOT IN (-955, -1408)" if allow_existing_column_index else "SQLCODE != -955"
+        return (
+            f"BEGIN\n    EXECUTE IMMEDIATE '{escaped}';\nEXCEPTION WHEN OTHERS THEN IF {cond} THEN RAISE; END IF;\nEND;"
+        )
+
+    @staticmethod
+    def _plsql_ignore_missing(stmt: str, *, code: int = -942) -> str:
+        """Wrap an Oracle DROP statement to suppress `ORA-00942` or `ORA-01418`."""
+        escaped = escape_oracle_literal(stmt)
+        return (
+            "BEGIN\n"
+            f"    EXECUTE IMMEDIATE '{escaped}';\n"
+            "EXCEPTION WHEN OTHERS THEN IF SQLCODE != "
+            f"{code} THEN RAISE; END IF;\n"
+            "END;"
+        )
+
+    @staticmethod
+    def _validate_bare_oracle_queue_name(queue_name: str) -> str:
+        """Validate that an expanded Oracle queue name is a bare unquoted SQL identifier."""
+        if "." in queue_name:
+            msg = (
+                f"Invalid Oracle aq_queue '{queue_name}': configure a bare unquoted queue name "
+                "without schema qualification."
+            )
+            raise MigrationError(msg)
+        try:
+            return oracle_identifier(queue_name, "aq_queue")
+        except ImproperConfigurationError as exc:
+            msg = (
+                f"Invalid Oracle aq_queue '{queue_name}': configure a bare unquoted queue name "
+                "without schema qualification."
+            )
+            raise MigrationError(msg) from exc
+
+    @staticmethod
+    def _expand_channel_queue_name(template: str, channel: str) -> str:
+        """Expand an Oracle AQ queue-name template containing `{channel}`."""
+        if "{" in template:
+            return template.format(channel=channel.upper())
+        return template
+
+    @staticmethod
+    def _oracle_native_backend_targets(config: Any, settings: Mapping[str, Any], backend_name: str) -> tuple[str, ...]:
+        """Validate and expand Oracle AQ or TxEventQ queue names for reconcile provisioning."""
+        if backend_name not in _ORACLE_NATIVE_BACKENDS:
+            return ()
+
+        cache = getattr(config, "_oracle_version_cache", None)
+        if (
+            cache is not None
+            and cache.resolved
+            and cache.version is not None
+            and cache.version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR
+        ):
+            msg = (
+                f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
+                f"(detected major version {cache.version.major}); upgrade to Oracle 21c+ or use "
+                'migration_mode="versioned".'
+            )
+            raise MigrationError(msg)
+
+        raw_template = settings.get("aq_queue", _DEFAULT_AQ_QUEUE)
+        if raw_template is None:
+            template = _DEFAULT_AQ_QUEUE
+        elif isinstance(raw_template, str):
+            template = raw_template
+        else:
+            msg = f"Invalid Oracle aq_queue {raw_template!r}: configure a bare unquoted queue name."
+            raise MigrationError(msg)
+
+        raw_channels = settings.get("aq_channels")
+        if raw_channels is None:
+            channels: list[Any] = []
+        elif isinstance(raw_channels, str) or not isinstance(raw_channels, Sequence):
+            msg = "Oracle events setting 'aq_channels' must be a sequence of channel names."
+            raise MigrationError(msg)
+        else:
+            channels = list(raw_channels)
+
+        has_channel_placeholder = "{channel}" in template
+        if has_channel_placeholder and not channels:
+            msg = (
+                "Oracle events aq_queue template contains '{channel}', which requires non-empty 'aq_channels' "
+                'during reconcile; configure aq_channels or use migration_mode="versioned".'
+            )
+            raise MigrationError(msg)
+        if channels and not has_channel_placeholder:
+            msg = (
+                "Oracle events 'aq_channels' requires '{channel}' in 'aq_queue'; "
+                "omit aq_channels for a fixed queue name or include '{channel}' in aq_queue."
+            )
+            raise MigrationError(msg)
+
+        if has_channel_placeholder:
+            resolved_names: list[str] = []
+            for raw_channel in channels:
+                if not isinstance(raw_channel, str):
+                    msg = f"Invalid events channel name in 'aq_channels': {raw_channel!r}"
+                    raise MigrationError(msg)
+                try:
+                    normalized_channel = normalize_event_channel_name(raw_channel)
+                except EventChannelError as exc:
+                    raise MigrationError(str(exc)) from exc
+                expanded = OracleEventQueueStore._expand_channel_queue_name(template, normalized_channel).upper()
+                OracleEventQueueStore._validate_bare_oracle_queue_name(expanded)
+                resolved_names.append(expanded)
+            return tuple(dict.fromkeys(resolved_names))
+
+        expanded = OracleEventQueueStore._expand_channel_queue_name(template, "").upper()
+        OracleEventQueueStore._validate_bare_oracle_queue_name(expanded)
+        return (expanded,)
+
+    @staticmethod
+    def _extract_queue_flags(row: Any) -> tuple[str, str]:
+        """Extract upper-cased enqueue and dequeue enabled flags from a `user_queues` row."""
+        if isinstance(row, Mapping):
+            lower_map = {str(key).lower(): val for key, val in row.items()}
+            enq = lower_map.get("enqueue_enabled", lower_map.get("trim(enqueue_enabled)"))
+            deq = lower_map.get("dequeue_enabled", lower_map.get("trim(dequeue_enabled)"))
+            if enq is not None and deq is not None:
+                return str(enq).strip().upper(), str(deq).strip().upper()
+            values = tuple(row.values())
+            return str(values[1]).strip().upper(), str(values[2]).strip().upper()
+        return str(row[1]).strip().upper(), str(row[2]).strip().upper()
+
+    @staticmethod
+    def _is_dbms_aqadm_privilege_error(exc: Exception) -> bool:
+        """Return whether a driver error indicates missing `DBMS_AQADM` privileges."""
+        text = str(exc).upper()
+        if "ORA-01031" in text:
+            return True
+        return "ORA-06550" in text and "PLS-00201" in text and "DBMS_AQADM" in text
+
+    @staticmethod
+    def _wrap_aqadm_privilege_error(queue_name: str) -> MigrationError:
+        """Build a `MigrationError` naming required Oracle queue-administration grants."""
+        msg = (
+            f"Oracle events queue provisioning for '{queue_name}' failed due to missing privileges; "
+            "grant AQ_ADMINISTRATOR_ROLE and GRANT EXECUTE ON DBMS_AQADM to the database user."
+        )
+        return MigrationError(msg)
+
+    @staticmethod
+    def _exec_aqadm_sync(driver: Any, queue_name: str, statement: str, parameters: dict[str, Any]) -> None:
+        """Execute one `DBMS_AQADM` PL/SQL block synchronously, translating privilege refusals."""
+        try:
+            driver.execute(statement, parameters)
+        except Exception as exc:
+            if OracleEventQueueStore._is_dbms_aqadm_privilege_error(exc):
+                raise OracleEventQueueStore._wrap_aqadm_privilege_error(queue_name) from exc
+            raise
+
+    @staticmethod
+    async def _exec_aqadm_async(driver: Any, queue_name: str, statement: str, parameters: dict[str, Any]) -> None:
+        """Execute one `DBMS_AQADM` PL/SQL block asynchronously, translating privilege refusals."""
+        try:
+            await driver.execute(statement, parameters)
+        except Exception as exc:
+            if OracleEventQueueStore._is_dbms_aqadm_privilege_error(exc):
+                raise OracleEventQueueStore._wrap_aqadm_privilege_error(queue_name) from exc
+            raise
+
+    @staticmethod
+    def _reconcile_oracle_native_backend_sync(
+        driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
+    ) -> None:
+        """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
+        if not targets or backend_name not in _ORACLE_NATIVE_BACKENDS:
+            return
+
+        for raw_name in targets:
+            queue_name = raw_name.upper()
+            rows = driver.select(_PROBE_USER_QUEUE_SQL, {"name": queue_name})
+            if rows:
+                enq_enabled, deq_enabled = OracleEventQueueStore._extract_queue_flags(rows[0])
+                if enq_enabled == "YES" and deq_enabled == "YES":
+                    continue
+                if not create_schema:
+                    msg = (
+                        f"Oracle events queue '{queue_name}' is stopped while create_schema=False; "
+                        "start the queue manually or set create_schema=True."
+                    )
+                    raise MigrationError(msg)
+                OracleEventQueueStore._exec_aqadm_sync(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
+                continue
+
+            if not create_schema:
+                msg = (
+                    f"Oracle events queue '{queue_name}' does not exist while create_schema=False; "
+                    "provision the queue manually or set create_schema=True."
+                )
+                raise MigrationError(msg)
+
+            if backend_name == "aq":
+                queue_table = f"{queue_name[:125]}_QT"
+                qt_rows = driver.select(_PROBE_USER_QUEUE_TABLE_SQL, {"name": queue_table})
+                if not qt_rows:
+                    OracleEventQueueStore._exec_aqadm_sync(
+                        driver, queue_name, _CREATE_QUEUE_TABLE_PLSQL, {"queue_table": queue_table}
+                    )
+                OracleEventQueueStore._exec_aqadm_sync(
+                    driver, queue_name, _CREATE_QUEUE_PLSQL, {"queue_name": queue_name, "queue_table": queue_table}
+                )
+                OracleEventQueueStore._exec_aqadm_sync(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
+            else:
+                OracleEventQueueStore._exec_aqadm_sync(
+                    driver, queue_name, _CREATE_TXEVENTQ_PLSQL, {"queue_name": queue_name}
+                )
+                OracleEventQueueStore._exec_aqadm_sync(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
+
+    @staticmethod
+    async def _reconcile_oracle_native_backend_async(
+        driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
+    ) -> None:
+        """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
+        if not targets or backend_name not in _ORACLE_NATIVE_BACKENDS:
+            return
+
+        for raw_name in targets:
+            queue_name = raw_name.upper()
+            rows = await driver.select(_PROBE_USER_QUEUE_SQL, {"name": queue_name})
+            if rows:
+                enq_enabled, deq_enabled = OracleEventQueueStore._extract_queue_flags(rows[0])
+                if enq_enabled == "YES" and deq_enabled == "YES":
+                    continue
+                if not create_schema:
+                    msg = (
+                        f"Oracle events queue '{queue_name}' is stopped while create_schema=False; "
+                        "start the queue manually or set create_schema=True."
+                    )
+                    raise MigrationError(msg)
+                await OracleEventQueueStore._exec_aqadm_async(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
+                continue
+
+            if not create_schema:
+                msg = (
+                    f"Oracle events queue '{queue_name}' does not exist while create_schema=False; "
+                    "provision the queue manually or set create_schema=True."
+                )
+                raise MigrationError(msg)
+
+            if backend_name == "aq":
+                queue_table = f"{queue_name[:125]}_QT"
+                qt_rows = await driver.select(_PROBE_USER_QUEUE_TABLE_SQL, {"name": queue_table})
+                if not qt_rows:
+                    await OracleEventQueueStore._exec_aqadm_async(
+                        driver, queue_name, _CREATE_QUEUE_TABLE_PLSQL, {"queue_table": queue_table}
+                    )
+                await OracleEventQueueStore._exec_aqadm_async(
+                    driver, queue_name, _CREATE_QUEUE_PLSQL, {"queue_name": queue_name, "queue_table": queue_table}
+                )
+                await OracleEventQueueStore._exec_aqadm_async(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
+            else:
+                await OracleEventQueueStore._exec_aqadm_async(
+                    driver, queue_name, _CREATE_TXEVENTQ_PLSQL, {"queue_name": queue_name}
+                )
+                await OracleEventQueueStore._exec_aqadm_async(
+                    driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name}
+                )
 
 
 class OracleSyncEventsBackend(SyncEventBackendProtocol):
@@ -713,257 +969,23 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
             return row, ev_id
 
 
-def _plsql_ignore_exists(stmt: str, *, allow_existing_column_index: bool = False) -> str:
-    """Wrap an Oracle DDL statement to suppress `ORA-00955` (and optionally `ORA-01408`)."""
-    escaped = escape_oracle_literal(stmt)
-    cond = "SQLCODE NOT IN (-955, -1408)" if allow_existing_column_index else "SQLCODE != -955"
-    return f"BEGIN\n    EXECUTE IMMEDIATE '{escaped}';\nEXCEPTION WHEN OTHERS THEN IF {cond} THEN RAISE; END IF;\nEND;"
-
-
-def _plsql_ignore_missing(stmt: str, *, code: int = -942) -> str:
-    """Wrap an Oracle DROP statement to suppress `ORA-00942` or `ORA-01418`."""
-    escaped = escape_oracle_literal(stmt)
-    return (
-        "BEGIN\n"
-        f"    EXECUTE IMMEDIATE '{escaped}';\n"
-        "EXCEPTION WHEN OTHERS THEN IF SQLCODE != "
-        f"{code} THEN RAISE; END IF;\n"
-        "END;"
-    )
-
-
-def _validate_bare_oracle_queue_name(queue_name: str) -> str:
-    """Validate that an expanded Oracle queue name is a bare unquoted SQL identifier."""
-    if "." in queue_name:
-        msg = (
-            f"Invalid Oracle aq_queue '{queue_name}': configure a bare unquoted queue name "
-            "without schema qualification."
-        )
-        raise MigrationError(msg)
-    try:
-        return oracle_identifier(queue_name, "aq_queue")
-    except ImproperConfigurationError as exc:
-        msg = (
-            f"Invalid Oracle aq_queue '{queue_name}': configure a bare unquoted queue name "
-            "without schema qualification."
-        )
-        raise MigrationError(msg) from exc
-
-
-def _expand_channel_queue_name(template: str, channel: str) -> str:
-    """Expand an Oracle AQ queue-name template containing `{channel}`."""
-    if "{" in template:
-        return template.format(channel=channel.upper())
-    return template
-
-
-def _oracle_native_backend_targets(config: Any, settings: Mapping[str, Any], backend_name: str) -> tuple[str, ...]:
-    """Validate and expand Oracle AQ or TxEventQ queue names for reconcile provisioning."""
-    if backend_name not in _ORACLE_NATIVE_BACKENDS:
-        return ()
-
-    cache = getattr(config, "_oracle_version_cache", None)
-    if (
-        cache is not None
-        and cache.resolved
-        and cache.version is not None
-        and cache.version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR
-    ):
-        msg = (
-            f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
-            f"(detected major version {cache.version.major}); upgrade to Oracle 21c+ or use "
-            'migration_mode="versioned".'
-        )
-        raise MigrationError(msg)
-
-    raw_template = settings.get("aq_queue", _DEFAULT_AQ_QUEUE)
-    if raw_template is None:
-        template = _DEFAULT_AQ_QUEUE
-    elif isinstance(raw_template, str):
-        template = raw_template
-    else:
-        msg = f"Invalid Oracle aq_queue {raw_template!r}: configure a bare unquoted queue name."
-        raise MigrationError(msg)
-
-    raw_channels = settings.get("aq_channels")
-    if raw_channels is None:
-        channels: list[Any] = []
-    elif isinstance(raw_channels, str) or not isinstance(raw_channels, Sequence):
-        msg = "Oracle events setting 'aq_channels' must be a sequence of channel names."
-        raise MigrationError(msg)
-    else:
-        channels = list(raw_channels)
-
-    has_channel_placeholder = "{channel}" in template
-    if has_channel_placeholder and not channels:
-        msg = (
-            "Oracle events aq_queue template contains '{channel}', which requires non-empty 'aq_channels' "
-            'during reconcile; configure aq_channels or use migration_mode="versioned".'
-        )
-        raise MigrationError(msg)
-    if channels and not has_channel_placeholder:
-        msg = (
-            "Oracle events 'aq_channels' requires '{channel}' in 'aq_queue'; "
-            "omit aq_channels for a fixed queue name or include '{channel}' in aq_queue."
-        )
-        raise MigrationError(msg)
-
-    if has_channel_placeholder:
-        resolved_names: list[str] = []
-        for raw_channel in channels:
-            if not isinstance(raw_channel, str):
-                msg = f"Invalid events channel name in 'aq_channels': {raw_channel!r}"
-                raise MigrationError(msg)
-            try:
-                normalized_channel = normalize_event_channel_name(raw_channel)
-            except EventChannelError as exc:
-                raise MigrationError(str(exc)) from exc
-            expanded = _expand_channel_queue_name(template, normalized_channel).upper()
-            _validate_bare_oracle_queue_name(expanded)
-            resolved_names.append(expanded)
-        return tuple(dict.fromkeys(resolved_names))
-
-    expanded = _expand_channel_queue_name(template, "").upper()
-    _validate_bare_oracle_queue_name(expanded)
-    return (expanded,)
-
-
-def _extract_queue_flags(row: Any) -> tuple[str, str]:
-    """Extract upper-cased enqueue and dequeue enabled flags from a `user_queues` row."""
-    if isinstance(row, Mapping):
-        lower_map = {str(key).lower(): val for key, val in row.items()}
-        enq = lower_map.get("enqueue_enabled", lower_map.get("trim(enqueue_enabled)"))
-        deq = lower_map.get("dequeue_enabled", lower_map.get("trim(dequeue_enabled)"))
-        if enq is not None and deq is not None:
-            return str(enq).strip().upper(), str(deq).strip().upper()
-        values = tuple(row.values())
-        return str(values[1]).strip().upper(), str(values[2]).strip().upper()
-    return str(row[1]).strip().upper(), str(row[2]).strip().upper()
-
-
-def _is_dbms_aqadm_privilege_error(exc: Exception) -> bool:
-    """Return whether a driver error indicates missing `DBMS_AQADM` privileges."""
-    text = str(exc).upper()
-    if "ORA-01031" in text:
-        return True
-    return "ORA-06550" in text and "PLS-00201" in text and "DBMS_AQADM" in text
-
-
-def _wrap_aqadm_privilege_error(queue_name: str) -> MigrationError:
-    """Build a `MigrationError` naming required Oracle queue-administration grants."""
-    msg = (
-        f"Oracle events queue provisioning for '{queue_name}' failed due to missing privileges; "
-        "grant AQ_ADMINISTRATOR_ROLE and GRANT EXECUTE ON DBMS_AQADM to the database user."
-    )
-    return MigrationError(msg)
-
-
-def _exec_aqadm_sync(driver: Any, queue_name: str, statement: str, parameters: dict[str, Any]) -> None:
-    """Execute one `DBMS_AQADM` PL/SQL block synchronously, translating privilege refusals."""
-    try:
-        driver.execute(statement, parameters)
-    except Exception as exc:
-        if _is_dbms_aqadm_privilege_error(exc):
-            raise _wrap_aqadm_privilege_error(queue_name) from exc
-        raise
-
-
-async def _exec_aqadm_async(driver: Any, queue_name: str, statement: str, parameters: dict[str, Any]) -> None:
-    """Execute one `DBMS_AQADM` PL/SQL block asynchronously, translating privilege refusals."""
-    try:
-        await driver.execute(statement, parameters)
-    except Exception as exc:
-        if _is_dbms_aqadm_privilege_error(exc):
-            raise _wrap_aqadm_privilege_error(queue_name) from exc
-        raise
-
-
-def _reconcile_oracle_native_backend_sync(
-    driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-) -> None:
-    """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
-    if not targets or backend_name not in _ORACLE_NATIVE_BACKENDS:
-        return
-
-    for raw_name in targets:
-        queue_name = raw_name.upper()
-        rows = driver.select(_PROBE_USER_QUEUE_SQL, {"name": queue_name})
-        if rows:
-            enq_enabled, deq_enabled = _extract_queue_flags(rows[0])
-            if enq_enabled == "YES" and deq_enabled == "YES":
-                continue
-            if not create_schema:
-                msg = (
-                    f"Oracle events queue '{queue_name}' is stopped while create_schema=False; "
-                    "start the queue manually or set create_schema=True."
-                )
-                raise MigrationError(msg)
-            _exec_aqadm_sync(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
-            continue
-
-        if not create_schema:
-            msg = (
-                f"Oracle events queue '{queue_name}' does not exist while create_schema=False; "
-                "provision the queue manually or set create_schema=True."
-            )
-            raise MigrationError(msg)
-
-        if backend_name == "aq":
-            queue_table = f"{queue_name[:125]}_QT"
-            qt_rows = driver.select(_PROBE_USER_QUEUE_TABLE_SQL, {"name": queue_table})
-            if not qt_rows:
-                _exec_aqadm_sync(driver, queue_name, _CREATE_QUEUE_TABLE_PLSQL, {"queue_table": queue_table})
-            _exec_aqadm_sync(
-                driver, queue_name, _CREATE_QUEUE_PLSQL, {"queue_name": queue_name, "queue_table": queue_table}
-            )
-            _exec_aqadm_sync(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
-        else:
-            _exec_aqadm_sync(driver, queue_name, _CREATE_TXEVENTQ_PLSQL, {"queue_name": queue_name})
-            _exec_aqadm_sync(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
-
-
-async def _reconcile_oracle_native_backend_async(
-    driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-) -> None:
-    """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
-    if not targets or backend_name not in _ORACLE_NATIVE_BACKENDS:
-        return
-
-    for raw_name in targets:
-        queue_name = raw_name.upper()
-        rows = await driver.select(_PROBE_USER_QUEUE_SQL, {"name": queue_name})
-        if rows:
-            enq_enabled, deq_enabled = _extract_queue_flags(rows[0])
-            if enq_enabled == "YES" and deq_enabled == "YES":
-                continue
-            if not create_schema:
-                msg = (
-                    f"Oracle events queue '{queue_name}' is stopped while create_schema=False; "
-                    "start the queue manually or set create_schema=True."
-                )
-                raise MigrationError(msg)
-            await _exec_aqadm_async(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
-            continue
-
-        if not create_schema:
-            msg = (
-                f"Oracle events queue '{queue_name}' does not exist while create_schema=False; "
-                "provision the queue manually or set create_schema=True."
-            )
-            raise MigrationError(msg)
-
-        if backend_name == "aq":
-            queue_table = f"{queue_name[:125]}_QT"
-            qt_rows = await driver.select(_PROBE_USER_QUEUE_TABLE_SQL, {"name": queue_table})
-            if not qt_rows:
-                await _exec_aqadm_async(driver, queue_name, _CREATE_QUEUE_TABLE_PLSQL, {"queue_table": queue_table})
-            await _exec_aqadm_async(
-                driver, queue_name, _CREATE_QUEUE_PLSQL, {"queue_name": queue_name, "queue_table": queue_table}
-            )
-            await _exec_aqadm_async(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
-        else:
-            await _exec_aqadm_async(driver, queue_name, _CREATE_TXEVENTQ_PLSQL, {"queue_name": queue_name})
-            await _exec_aqadm_async(driver, queue_name, _START_QUEUE_PLSQL, {"queue_name": queue_name})
+_ORACLE_NATIVE_BACKENDS: Final[frozenset[str]] = frozenset({"aq", "txeventq"})
+_ORACLE_JSON_QUEUE_MIN_MAJOR: Final[int] = 21
+_DEFAULT_AQ_QUEUE: Final[str] = "SQLSPEC_EVENTS_QUEUE"
+_PROBE_USER_QUEUE_SQL: Final[str] = (
+    "SELECT name, TRIM(enqueue_enabled), TRIM(dequeue_enabled) FROM user_queues WHERE name = :name"
+)
+_PROBE_USER_QUEUE_TABLE_SQL: Final[str] = "SELECT queue_table FROM user_queue_tables WHERE queue_table = :name"
+_CREATE_QUEUE_TABLE_PLSQL: Final[str] = (
+    "BEGIN DBMS_AQADM.CREATE_QUEUE_TABLE(queue_table => :queue_table, queue_payload_type => 'JSON'); END;"
+)
+_CREATE_QUEUE_PLSQL: Final[str] = (
+    "BEGIN DBMS_AQADM.CREATE_QUEUE(queue_name => :queue_name, queue_table => :queue_table); END;"
+)
+_CREATE_TXEVENTQ_PLSQL: Final[str] = (
+    "BEGIN DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(queue_name => :queue_name, queue_payload_type => 'JSON'); END;"
+)
+_START_QUEUE_PLSQL: Final[str] = "BEGIN DBMS_AQADM.START_QUEUE(queue_name => :queue_name); END;"
 
 
 def _encode_aq_frame(event_id: str, payload: dict[str, Any], metadata: dict[str, Any] | None) -> str:

@@ -50,8 +50,6 @@ __all__ = (
     "PostgresSyncEventsBackend",
 )
 
-_SPILL_KEY = "__vtb_spilled__"
-
 
 class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | PostgresAsyncConfig"]):
     """PostgreSQL durable event queue store using JSONB and TIMESTAMPTZ columns."""
@@ -647,6 +645,9 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
             raise
         except BaseException as exc:
             self._pump_error = exc
+
+
+_SPILL_KEY = "__vtb_spilled__"
 
 
 def _encode_spill_wakeup(event_id: str) -> str:

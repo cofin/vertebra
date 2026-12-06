@@ -74,13 +74,6 @@ __all__ = (
 
 POSTGRES_JSON_FALLBACK: Final[str] = "JSONB"
 
-_PG_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
-_PG_STORAGE_INT_OPTIONS: Final[tuple[tuple[str, str, int, int], ...]] = (("fillfactor", "fillfactor", 10, 100),)
-_PG_STORAGE_FLOAT_OPTIONS: Final[tuple[tuple[str, str, float, float], ...]] = (
-    ("autovacuum_vacuum_scale_factor", "autovacuum_vacuum_scale_factor", 0.0, 1.0),
-    ("autovacuum_analyze_scale_factor", "autovacuum_analyze_scale_factor", 0.0, 1.0),
-)
-
 
 def pg_identifier(name: str, label: str = "identifier") -> str:
     """Validate and double-quote a single PostgreSQL identifier."""
@@ -121,14 +114,6 @@ def pg_index_name(prefix: str, table_name: str, suffix: str) -> str:
 def escape_pg_literal(value: str) -> str:
     """Escape single quotes inside a PostgreSQL string literal."""
     return value.replace("'", "''")
-
-
-def _unwrap_typed_parameter(value: TypedParameter) -> Any:
-    """Unwrap nested `TypedParameter` wrappers during SQLSpec parameter coercion."""
-    unwrapped: Any = value
-    while isinstance(unwrapped, TypedParameter):
-        unwrapped = unwrapped.value
-    return unwrapped
 
 
 def native_statement_config(
@@ -435,3 +420,19 @@ def postgres_storage_params_sql(
     if not clauses:
         return ""
     return " WITH (" + ", ".join(clauses) + ")"
+
+
+_PG_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+_PG_STORAGE_INT_OPTIONS: Final[tuple[tuple[str, str, int, int], ...]] = (("fillfactor", "fillfactor", 10, 100),)
+_PG_STORAGE_FLOAT_OPTIONS: Final[tuple[tuple[str, str, float, float], ...]] = (
+    ("autovacuum_vacuum_scale_factor", "autovacuum_vacuum_scale_factor", 0.0, 1.0),
+    ("autovacuum_analyze_scale_factor", "autovacuum_analyze_scale_factor", 0.0, 1.0),
+)
+
+
+def _unwrap_typed_parameter(value: TypedParameter) -> Any:
+    """Unwrap nested `TypedParameter` wrappers during SQLSpec parameter coercion."""
+    unwrapped: Any = value
+    while isinstance(unwrapped, TypedParameter):
+        unwrapped = unwrapped.value
+    return unwrapped

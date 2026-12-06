@@ -84,12 +84,12 @@ class _SpannerADKSessionMixin:
             store._session_table_options,
             store._events_table_options,
             store._session_ttl_days,
-        ) = _extract_session_store_options(config)
+        ) = self._extract_session_store_options(config)
         store._json_serializer, store._json_deserializer = resolve_spanner_json_codecs(config)
 
     def _build_sessions_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_session_ddl(
+        return self._build_session_ddl(
             store._config,
             store._session_table,
             store._owner_id_column_ddl,
@@ -100,7 +100,7 @@ class _SpannerADKSessionMixin:
 
     def _build_events_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_events_ddl(
+        return self._render_events_ddl(
             store._config,
             store._session_table,
             store._events_table,
@@ -110,15 +110,15 @@ class _SpannerADKSessionMixin:
 
     def _build_app_states_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_app_state_ddl(store._config, store._app_state_table)
+        return self._build_app_state_ddl(store._config, store._app_state_table)
 
     def _build_user_states_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_user_state_ddl(store._config, store._user_state_table)
+        return self._build_user_state_ddl(store._config, store._user_state_table)
 
     def _build_metadata_ddl(self) -> str:
         store = cast("Any", self)
-        return _build_metadata_ddl(store._config, store._metadata_table)
+        return self._render_metadata_ddl(store._config, store._metadata_table)
 
     def _drop_tables_sql(self) -> list[str]:
         store = cast("Any", self)
@@ -151,14 +151,14 @@ class _SpannerADKSessionMixin:
         merge_scopes: bool = False,
     ) -> StoredSession:
         mapping = row if isinstance(row, Mapping) else dict(row)
-        rec = _row_to_stored_session(mapping, deserializer=self._json_deserializer)
+        rec = self._row_to_stored_session(mapping, deserializer=self._json_deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
         mapping = row if isinstance(row, Mapping) else dict(row)
-        return _row_to_stored_event(mapping, deserializer=self._json_deserializer)
+        return self._row_to_stored_event(mapping, deserializer=self._json_deserializer)
 
     def _encode_session_timestamp(self, dt: datetime) -> str:
         return dt.isoformat()
@@ -458,7 +458,7 @@ class _SpannerADKSessionMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._app_state_table, "app_state_table")
         dialect = config_dialect(store._config)
-        return _upsert_app_state_sql(table, dialect), {
+        return self._upsert_app_state_sql(table, dialect), {
             "app_name": app_name,
             "state": encode_json_text(state, serializer=store._json_serializer),
             "update_time": now_iso or datetime.now(UTC).isoformat(),
@@ -482,7 +482,7 @@ class _SpannerADKSessionMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._user_state_table, "user_state_table")
         dialect = config_dialect(store._config)
-        return _upsert_user_state_sql(table, dialect), {
+        return self._upsert_user_state_sql(table, dialect), {
             "app_name": app_name,
             "user_id": user_id,
             "state": encode_json_text(state, serializer=store._json_serializer),
@@ -492,14 +492,14 @@ class _SpannerADKSessionMixin:
     def _get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._metadata_table, "metadata_table")
-        key_col = _metadata_key_col(config_dialect(store._config))
+        key_col = self._metadata_key_col(config_dialect(store._config))
         return f"SELECT value FROM {table} WHERE {key_col} = @key LIMIT 1", {"key": key}
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._metadata_table, "metadata_table")
         dialect = config_dialect(store._config)
-        return _set_metadata_sql(table, dialect), {
+        return self._set_metadata_sql(table, dialect), {
             "key": key,
             "value": value,
             "update_time": datetime.now(UTC).isoformat(),
@@ -552,6 +552,318 @@ class _SpannerADKSessionMixin:
         if table_name == self._user_state_table:
             return self._build_delete_idle_user_states_sql_and_params(before, app_name)
         return self._build_delete_idle_sessions_sql_and_params(before, app_name)
+
+    @staticmethod
+    def _driver_features(config: Any) -> dict[str, Any]:
+        features = getattr(config, "driver_features", None)
+        return dict(features) if isinstance(features, Mapping) else {}
+
+    @staticmethod
+    def _event_ttl_days(config: Any) -> int:
+        retention_days = retention_ttl_days(adk_settings(config), "event_ttl_seconds")
+        if retention_days is not None:
+            return retention_days
+        features = _SpannerADKSessionMixin._driver_features(config)
+        raw = features.get("adk_event_ttl_days", 30)
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError):
+            return 30
+        return parsed if parsed > 0 else 30
+
+    @staticmethod
+    def _metadata_key_col(dialect: Literal["googlesql", "spangres"]) -> str:
+        return '"key"' if dialect == "spangres" else "`key`"
+
+    @staticmethod
+    def _build_session_ddl(
+        config: Any,
+        session_table: str,
+        owner_id_ddl: str | None,
+        *,
+        shard_count: int = 0,
+        table_options: str | None = None,
+        ttl_days: int | None = None,
+    ) -> str:
+        table = validate_spanner_identifier(session_table, "session_table")
+        dialect = config_dialect(config)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        ttl_clause = row_deletion_suffix(dialect, ttl_days, "create_time")
+        if dialect == "spangres":
+            shard_col = (
+                f"shard_id BIGINT GENERATED ALWAYS AS (mod(spanner.farm_fingerprint(id), {shard_count})) STORED, "
+                if shard_count > 1
+                else ""
+            )
+            pk = "PRIMARY KEY (shard_id, id)" if shard_count > 1 else "PRIMARY KEY (id)"
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "id VARCHAR(128) NOT NULL, "
+                "app_name VARCHAR(128) NOT NULL, "
+                "user_id VARCHAR(128) NOT NULL, "
+                f"{owner_col}"
+                "state JSONB NOT NULL, "
+                "create_time TIMESTAMPTZ NOT NULL, "
+                "update_time TIMESTAMPTZ NOT NULL, "
+                f"{shard_col}"
+                f"{pk}"
+                f"){ttl_clause}"
+            )
+        shard_col = f", shard_id INT64 AS (MOD(FARM_FINGERPRINT(id), {shard_count})) STORED" if shard_count > 1 else ""
+        pk = "PRIMARY KEY (shard_id, id)" if shard_count > 1 else "PRIMARY KEY (id)"
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "id STRING(128) NOT NULL, "
+            "app_name STRING(128) NOT NULL, "
+            "user_id STRING(128) NOT NULL, "
+            f"{owner_col}"
+            "state JSON NOT NULL, "
+            "create_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
+            "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
+            f"{shard_col}"
+            f") {pk}{options_clause}{ttl_clause}"
+        )
+
+    @staticmethod
+    def _render_events_ddl(
+        config: Any,
+        session_table: str,
+        events_table: str,
+        *,
+        shard_count: int = 0,
+        table_options: str | None = None,
+    ) -> str:
+        parent = validate_spanner_identifier(session_table, "session_table")
+        table = validate_spanner_identifier(events_table, "events_table")
+        dialect = config_dialect(config)
+        ttl_days = _SpannerADKSessionMixin._event_ttl_days(config)
+        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        if dialect == "spangres":
+            shard_col = (
+                f"shard_id BIGINT GENERATED ALWAYS AS (mod(spanner.farm_fingerprint(session_id), {shard_count})) STORED, "
+                if shard_count > 1
+                else ""
+            )
+            pk = "PRIMARY KEY (shard_id, session_id, id)" if shard_count > 1 else "PRIMARY KEY (session_id, id)"
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "id VARCHAR(128) NOT NULL, "
+                "app_name VARCHAR(128) NOT NULL, "
+                "user_id VARCHAR(128) NOT NULL, "
+                "session_id VARCHAR(128) NOT NULL, "
+                "invocation_id VARCHAR(128) NOT NULL, "
+                "timestamp TIMESTAMPTZ NOT NULL, "
+                "event_data JSONB NOT NULL, "
+                f"{shard_col}"
+                f"{pk}"
+                f") INTERLEAVE IN PARENT {parent} ON DELETE CASCADE "
+                f"TTL INTERVAL '{ttl_days} days' ON timestamp"
+            )
+        shard_col = (
+            f", shard_id INT64 AS (MOD(FARM_FINGERPRINT(session_id), {shard_count})) STORED" if shard_count > 1 else ""
+        )
+        pk = "PRIMARY KEY (shard_id, session_id, id)" if shard_count > 1 else "PRIMARY KEY (session_id, id)"
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "id STRING(128) NOT NULL, "
+            "app_name STRING(128) NOT NULL, "
+            "user_id STRING(128) NOT NULL, "
+            "session_id STRING(128) NOT NULL, "
+            "invocation_id STRING(128) NOT NULL, "
+            "timestamp TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
+            "event_data JSON NOT NULL"
+            f"{shard_col}"
+            f") {pk}, "
+            f"INTERLEAVE IN PARENT {parent} ON DELETE CASCADE, "
+            f"ROW DELETION POLICY (OLDER_THAN(timestamp, INTERVAL {ttl_days} DAY)){options_clause}"
+        )
+
+    @staticmethod
+    def _build_app_state_ddl(config: Any, table_name: str) -> str:
+        table = validate_spanner_identifier(table_name, "app_state_table")
+        dialect = config_dialect(config)
+        if dialect == "spangres":
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "app_name VARCHAR(128) NOT NULL, "
+                "state JSONB NOT NULL, "
+                "update_time TIMESTAMPTZ NOT NULL, "
+                "PRIMARY KEY (app_name)"
+                ")"
+            )
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "app_name STRING(128) NOT NULL, "
+            "state JSON NOT NULL, "
+            "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
+            ") PRIMARY KEY (app_name)"
+        )
+
+    @staticmethod
+    def _build_user_state_ddl(config: Any, table_name: str) -> str:
+        table = validate_spanner_identifier(table_name, "user_state_table")
+        dialect = config_dialect(config)
+        if dialect == "spangres":
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "app_name VARCHAR(128) NOT NULL, "
+                "user_id VARCHAR(128) NOT NULL, "
+                "state JSONB NOT NULL, "
+                "update_time TIMESTAMPTZ NOT NULL, "
+                "PRIMARY KEY (app_name, user_id)"
+                ")"
+            )
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "app_name STRING(128) NOT NULL, "
+            "user_id STRING(128) NOT NULL, "
+            "state JSON NOT NULL, "
+            "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
+            ") PRIMARY KEY (app_name, user_id)"
+        )
+
+    @staticmethod
+    def _render_metadata_ddl(config: Any, table_name: str) -> str:
+        table = validate_spanner_identifier(table_name, "metadata_table")
+        dialect = config_dialect(config)
+        key_col = _SpannerADKSessionMixin._metadata_key_col(dialect)
+        if dialect == "spangres":
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                f"{key_col} VARCHAR(256) NOT NULL, "
+                "value TEXT NOT NULL, "
+                "update_time TIMESTAMPTZ NOT NULL, "
+                f"PRIMARY KEY ({key_col})"
+                ")"
+            )
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            f"{key_col} STRING(256) NOT NULL, "
+            "value STRING(MAX) NOT NULL, "
+            "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
+            f") PRIMARY KEY ({key_col})"
+        )
+
+    @staticmethod
+    def _row_to_stored_session(
+        row: Mapping[str, Any],
+        *,
+        deserializer: Callable[[str], Any] = from_json,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
+        if merge_scopes:
+            session_state = merge_scoped_state(session_state, app_state, user_state)
+        return cast(
+            "StoredSession",
+            {
+                "id": str(row.get("id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "state": session_state,
+                "create_time": parse_utc_timestamp(row.get("create_time")),
+                "update_time": parse_utc_timestamp(row.get("update_time")),
+            },
+        )
+
+    @staticmethod
+    def _row_to_stored_event(
+        row: Mapping[str, Any],
+        *,
+        deserializer: Callable[[str], Any] = from_json,
+    ) -> StoredEvent:
+        event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
+        if not event_data and row.get("event_json") is not None:
+            event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
+        return cast(
+            "StoredEvent",
+            {
+                "id": str(row.get("id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "session_id": str(row.get("session_id") or ""),
+                "invocation_id": str(row.get("invocation_id") or ""),
+                "timestamp": parse_utc_timestamp(row.get("timestamp")),
+                "event_data": event_data,
+            },
+        )
+
+    @staticmethod
+    def _upsert_app_state_sql(
+        table: str,
+        dialect: Literal["googlesql", "spangres"],
+    ) -> str:
+        if dialect == "spangres":
+            return (
+                f"INSERT INTO {table} (app_name, state, update_time) "
+                "VALUES (@app_name, CAST(@state AS JSONB), @update_time) "
+                "ON CONFLICT (app_name) DO UPDATE SET state = EXCLUDED.state, update_time = EXCLUDED.update_time"
+            )
+        return (
+            f"MERGE INTO {table} AS target "
+            "USING (SELECT @app_name AS app_name, PARSE_JSON(@state) AS state, @update_time AS update_time) AS source "
+            "ON target.app_name = source.app_name "
+            "WHEN MATCHED THEN UPDATE SET state = source.state, update_time = source.update_time "
+            "WHEN NOT MATCHED THEN INSERT (app_name, state, update_time) "
+            "VALUES (source.app_name, source.state, source.update_time)"
+        )
+
+    @staticmethod
+    def _upsert_user_state_sql(
+        table: str,
+        dialect: Literal["googlesql", "spangres"],
+    ) -> str:
+        if dialect == "spangres":
+            return (
+                f"INSERT INTO {table} (app_name, user_id, state, update_time) "
+                "VALUES (@app_name, @user_id, CAST(@state AS JSONB), @update_time) "
+                "ON CONFLICT (app_name, user_id) DO UPDATE SET state = EXCLUDED.state, update_time = EXCLUDED.update_time"
+            )
+        return (
+            f"MERGE INTO {table} AS target "
+            "USING (SELECT @app_name AS app_name, @user_id AS user_id, PARSE_JSON(@state) AS state, "
+            "@update_time AS update_time) AS source "
+            "ON target.app_name = source.app_name AND target.user_id = source.user_id "
+            "WHEN MATCHED THEN UPDATE SET state = source.state, update_time = source.update_time "
+            "WHEN NOT MATCHED THEN INSERT (app_name, user_id, state, update_time) "
+            "VALUES (source.app_name, source.user_id, source.state, source.update_time)"
+        )
+
+    @staticmethod
+    def _set_metadata_sql(
+        table: str,
+        dialect: Literal["googlesql", "spangres"],
+    ) -> str:
+        key_col = _SpannerADKSessionMixin._metadata_key_col(dialect)
+        if dialect == "spangres":
+            return (
+                f"INSERT INTO {table} ({key_col}, value, update_time) "
+                "VALUES (@key, @value, @update_time) "
+                f"ON CONFLICT ({key_col}) DO UPDATE SET value = EXCLUDED.value, update_time = EXCLUDED.update_time"
+            )
+        return (
+            f"MERGE INTO {table} AS target "
+            f"USING (SELECT @key AS {key_col}, @value AS value, @update_time AS update_time) AS source "
+            f"ON target.{key_col} = source.{key_col} "
+            "WHEN MATCHED THEN UPDATE SET value = source.value, update_time = source.update_time "
+            f"WHEN NOT MATCHED THEN INSERT ({key_col}, value, update_time) "
+            f"VALUES (source.{key_col}, source.value, source.update_time)"
+        )
+
+    @staticmethod
+    def _extract_session_store_options(config: Any) -> tuple[int, str | None, str | None, int | None]:
+        adk = adk_settings(config)
+        raw_shard = adk.get("shard_count")
+        shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
+        return (
+            shard_count,
+            cast("str | None", adk.get("session_table_options")),
+            cast("str | None", adk.get("events_table_options")),
+            retention_ttl_days(adk, "session_ttl_seconds"),
+        )
 
 
 class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
@@ -831,315 +1143,3 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
         sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged, now_iso=str(now))
         await driver.execute(sql, params)
         return merged
-
-
-def _driver_features(config: Any) -> dict[str, Any]:
-    features = getattr(config, "driver_features", None)
-    return dict(features) if isinstance(features, Mapping) else {}
-
-
-def _event_ttl_days(config: Any) -> int:
-    retention_days = retention_ttl_days(adk_settings(config), "event_ttl_seconds")
-    if retention_days is not None:
-        return retention_days
-    features = _driver_features(config)
-    raw = features.get("adk_event_ttl_days", 30)
-    try:
-        parsed = int(raw)
-    except (TypeError, ValueError):
-        return 30
-    return parsed if parsed > 0 else 30
-
-
-def _metadata_key_col(dialect: Literal["googlesql", "spangres"]) -> str:
-    return '"key"' if dialect == "spangres" else "`key`"
-
-
-def _build_session_ddl(
-    config: Any,
-    session_table: str,
-    owner_id_ddl: str | None,
-    *,
-    shard_count: int = 0,
-    table_options: str | None = None,
-    ttl_days: int | None = None,
-) -> str:
-    table = validate_spanner_identifier(session_table, "session_table")
-    dialect = config_dialect(config)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    options_clause = f" OPTIONS ({table_options})" if table_options else ""
-    ttl_clause = row_deletion_suffix(dialect, ttl_days, "create_time")
-    if dialect == "spangres":
-        shard_col = (
-            f"shard_id BIGINT GENERATED ALWAYS AS (mod(spanner.farm_fingerprint(id), {shard_count})) STORED, "
-            if shard_count > 1
-            else ""
-        )
-        pk = "PRIMARY KEY (shard_id, id)" if shard_count > 1 else "PRIMARY KEY (id)"
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "id VARCHAR(128) NOT NULL, "
-            "app_name VARCHAR(128) NOT NULL, "
-            "user_id VARCHAR(128) NOT NULL, "
-            f"{owner_col}"
-            "state JSONB NOT NULL, "
-            "create_time TIMESTAMPTZ NOT NULL, "
-            "update_time TIMESTAMPTZ NOT NULL, "
-            f"{shard_col}"
-            f"{pk}"
-            f"){ttl_clause}"
-        )
-    shard_col = f", shard_id INT64 AS (MOD(FARM_FINGERPRINT(id), {shard_count})) STORED" if shard_count > 1 else ""
-    pk = "PRIMARY KEY (shard_id, id)" if shard_count > 1 else "PRIMARY KEY (id)"
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "id STRING(128) NOT NULL, "
-        "app_name STRING(128) NOT NULL, "
-        "user_id STRING(128) NOT NULL, "
-        f"{owner_col}"
-        "state JSON NOT NULL, "
-        "create_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
-        "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
-        f"{shard_col}"
-        f") {pk}{options_clause}{ttl_clause}"
-    )
-
-
-def _build_events_ddl(
-    config: Any,
-    session_table: str,
-    events_table: str,
-    *,
-    shard_count: int = 0,
-    table_options: str | None = None,
-) -> str:
-    parent = validate_spanner_identifier(session_table, "session_table")
-    table = validate_spanner_identifier(events_table, "events_table")
-    dialect = config_dialect(config)
-    ttl_days = _event_ttl_days(config)
-    options_clause = f" OPTIONS ({table_options})" if table_options else ""
-    if dialect == "spangres":
-        shard_col = (
-            f"shard_id BIGINT GENERATED ALWAYS AS (mod(spanner.farm_fingerprint(session_id), {shard_count})) STORED, "
-            if shard_count > 1
-            else ""
-        )
-        pk = "PRIMARY KEY (shard_id, session_id, id)" if shard_count > 1 else "PRIMARY KEY (session_id, id)"
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "id VARCHAR(128) NOT NULL, "
-            "app_name VARCHAR(128) NOT NULL, "
-            "user_id VARCHAR(128) NOT NULL, "
-            "session_id VARCHAR(128) NOT NULL, "
-            "invocation_id VARCHAR(128) NOT NULL, "
-            "timestamp TIMESTAMPTZ NOT NULL, "
-            "event_data JSONB NOT NULL, "
-            f"{shard_col}"
-            f"{pk}"
-            f") INTERLEAVE IN PARENT {parent} ON DELETE CASCADE "
-            f"TTL INTERVAL '{ttl_days} days' ON timestamp"
-        )
-    shard_col = (
-        f", shard_id INT64 AS (MOD(FARM_FINGERPRINT(session_id), {shard_count})) STORED" if shard_count > 1 else ""
-    )
-    pk = "PRIMARY KEY (shard_id, session_id, id)" if shard_count > 1 else "PRIMARY KEY (session_id, id)"
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "id STRING(128) NOT NULL, "
-        "app_name STRING(128) NOT NULL, "
-        "user_id STRING(128) NOT NULL, "
-        "session_id STRING(128) NOT NULL, "
-        "invocation_id STRING(128) NOT NULL, "
-        "timestamp TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
-        "event_data JSON NOT NULL"
-        f"{shard_col}"
-        f") {pk}, "
-        f"INTERLEAVE IN PARENT {parent} ON DELETE CASCADE, "
-        f"ROW DELETION POLICY (OLDER_THAN(timestamp, INTERVAL {ttl_days} DAY)){options_clause}"
-    )
-
-
-def _build_app_state_ddl(config: Any, table_name: str) -> str:
-    table = validate_spanner_identifier(table_name, "app_state_table")
-    dialect = config_dialect(config)
-    if dialect == "spangres":
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "app_name VARCHAR(128) NOT NULL, "
-            "state JSONB NOT NULL, "
-            "update_time TIMESTAMPTZ NOT NULL, "
-            "PRIMARY KEY (app_name)"
-            ")"
-        )
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "app_name STRING(128) NOT NULL, "
-        "state JSON NOT NULL, "
-        "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
-        ") PRIMARY KEY (app_name)"
-    )
-
-
-def _build_user_state_ddl(config: Any, table_name: str) -> str:
-    table = validate_spanner_identifier(table_name, "user_state_table")
-    dialect = config_dialect(config)
-    if dialect == "spangres":
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "app_name VARCHAR(128) NOT NULL, "
-            "user_id VARCHAR(128) NOT NULL, "
-            "state JSONB NOT NULL, "
-            "update_time TIMESTAMPTZ NOT NULL, "
-            "PRIMARY KEY (app_name, user_id)"
-            ")"
-        )
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "app_name STRING(128) NOT NULL, "
-        "user_id STRING(128) NOT NULL, "
-        "state JSON NOT NULL, "
-        "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
-        ") PRIMARY KEY (app_name, user_id)"
-    )
-
-
-def _build_metadata_ddl(config: Any, table_name: str) -> str:
-    table = validate_spanner_identifier(table_name, "metadata_table")
-    dialect = config_dialect(config)
-    key_col = _metadata_key_col(dialect)
-    if dialect == "spangres":
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            f"{key_col} VARCHAR(256) NOT NULL, "
-            "value TEXT NOT NULL, "
-            "update_time TIMESTAMPTZ NOT NULL, "
-            f"PRIMARY KEY ({key_col})"
-            ")"
-        )
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        f"{key_col} STRING(256) NOT NULL, "
-        "value STRING(MAX) NOT NULL, "
-        "update_time TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
-        f") PRIMARY KEY ({key_col})"
-    )
-
-
-def _row_to_stored_session(
-    row: Mapping[str, Any],
-    *,
-    deserializer: Callable[[str], Any] = from_json,
-    app_state: dict[str, Any] | None = None,
-    user_state: dict[str, Any] | None = None,
-    merge_scopes: bool = False,
-) -> StoredSession:
-    session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
-    if merge_scopes:
-        session_state = merge_scoped_state(session_state, app_state, user_state)
-    return cast(
-        "StoredSession",
-        {
-            "id": str(row.get("id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "state": session_state,
-            "create_time": parse_utc_timestamp(row.get("create_time")),
-            "update_time": parse_utc_timestamp(row.get("update_time")),
-        },
-    )
-
-
-def _row_to_stored_event(
-    row: Mapping[str, Any],
-    *,
-    deserializer: Callable[[str], Any] = from_json,
-) -> StoredEvent:
-    event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
-    if not event_data and row.get("event_json") is not None:
-        event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
-    return cast(
-        "StoredEvent",
-        {
-            "id": str(row.get("id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "session_id": str(row.get("session_id") or ""),
-            "invocation_id": str(row.get("invocation_id") or ""),
-            "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "event_data": event_data,
-        },
-    )
-
-
-def _upsert_app_state_sql(
-    table: str,
-    dialect: Literal["googlesql", "spangres"],
-) -> str:
-    if dialect == "spangres":
-        return (
-            f"INSERT INTO {table} (app_name, state, update_time) "
-            "VALUES (@app_name, CAST(@state AS JSONB), @update_time) "
-            "ON CONFLICT (app_name) DO UPDATE SET state = EXCLUDED.state, update_time = EXCLUDED.update_time"
-        )
-    return (
-        f"MERGE INTO {table} AS target "
-        "USING (SELECT @app_name AS app_name, PARSE_JSON(@state) AS state, @update_time AS update_time) AS source "
-        "ON target.app_name = source.app_name "
-        "WHEN MATCHED THEN UPDATE SET state = source.state, update_time = source.update_time "
-        "WHEN NOT MATCHED THEN INSERT (app_name, state, update_time) "
-        "VALUES (source.app_name, source.state, source.update_time)"
-    )
-
-
-def _upsert_user_state_sql(
-    table: str,
-    dialect: Literal["googlesql", "spangres"],
-) -> str:
-    if dialect == "spangres":
-        return (
-            f"INSERT INTO {table} (app_name, user_id, state, update_time) "
-            "VALUES (@app_name, @user_id, CAST(@state AS JSONB), @update_time) "
-            "ON CONFLICT (app_name, user_id) DO UPDATE SET state = EXCLUDED.state, update_time = EXCLUDED.update_time"
-        )
-    return (
-        f"MERGE INTO {table} AS target "
-        "USING (SELECT @app_name AS app_name, @user_id AS user_id, PARSE_JSON(@state) AS state, "
-        "@update_time AS update_time) AS source "
-        "ON target.app_name = source.app_name AND target.user_id = source.user_id "
-        "WHEN MATCHED THEN UPDATE SET state = source.state, update_time = source.update_time "
-        "WHEN NOT MATCHED THEN INSERT (app_name, user_id, state, update_time) "
-        "VALUES (source.app_name, source.user_id, source.state, source.update_time)"
-    )
-
-
-def _set_metadata_sql(
-    table: str,
-    dialect: Literal["googlesql", "spangres"],
-) -> str:
-    key_col = _metadata_key_col(dialect)
-    if dialect == "spangres":
-        return (
-            f"INSERT INTO {table} ({key_col}, value, update_time) "
-            "VALUES (@key, @value, @update_time) "
-            f"ON CONFLICT ({key_col}) DO UPDATE SET value = EXCLUDED.value, update_time = EXCLUDED.update_time"
-        )
-    return (
-        f"MERGE INTO {table} AS target "
-        f"USING (SELECT @key AS {key_col}, @value AS value, @update_time AS update_time) AS source "
-        f"ON target.{key_col} = source.{key_col} "
-        "WHEN MATCHED THEN UPDATE SET value = source.value, update_time = source.update_time "
-        f"WHEN NOT MATCHED THEN INSERT ({key_col}, value, update_time) "
-        f"VALUES (source.{key_col}, source.value, source.update_time)"
-    )
-
-
-def _extract_session_store_options(config: Any) -> tuple[int, str | None, str | None, int | None]:
-    adk = adk_settings(config)
-    raw_shard = adk.get("shard_count")
-    shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
-    return (
-        shard_count,
-        cast("str | None", adk.get("session_table_options")),
-        cast("str | None", adk.get("events_table_options")),
-        retention_ttl_days(adk, "session_ttl_seconds"),
-    )

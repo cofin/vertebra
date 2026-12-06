@@ -72,7 +72,6 @@ class _ConfigDialectDescriptor:
         self._default = default
 
     def __get__(self, instance: Any, owner: type[Any] | None = None) -> str:
-        _ = owner
         if instance is None:
             return self._default
         value = getattr(instance, "_dialect_value", None)
@@ -251,7 +250,6 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         statement_cache: Any = None,
     ) -> DriverT:
         """Return a configured Spanner SQLSpec driver instance."""
-        _ = broker, statement_cache
         return self.create_driver()
 
     def derive_pool(self, **overrides: Any) -> Self:

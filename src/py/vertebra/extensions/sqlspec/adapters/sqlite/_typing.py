@@ -46,8 +46,6 @@ __all__ = (
     "SQLiteSyncSessionContext",
 )
 
-_TEMP_OBJECT_DROP_ORDER: tuple[str, ...] = ("view", "trigger", "index", "table")
-
 
 class SQLiteConnectionParams(TypedDict, total=False):
     """Typed connection parameters accepted by `SQLiteSyncConfig` and `SQLiteAsyncConfig`."""
@@ -136,6 +134,150 @@ class SQLiteDriverFeatures(TypedDict, total=False):
     """Default SQLite ``BEGIN`` transaction mode."""
 
 
+class SQLiteSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "SQLite"
+
+    def _on_first_acquire(self, conn: Any) -> None:
+        statements = _build_connection_pragmas(self._config)
+        if statements and callable(getattr(conn, "execute", None)):
+            apply_pragmas_sync(conn, statements)
+
+    def _reset_conn(self, conn: Any) -> None:
+        self._reset_sqlite_connection_sync(conn, self._config)
+
+    @staticmethod
+    def _reset_sqlite_connection_sync(conn: Any, config: Any) -> None:
+        """Roll back open transactions, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
+        if getattr(conn, "in_transaction", False):
+            rollback_fn = getattr(conn, "rollback", None)
+            if callable(rollback_fn):
+                with contextlib.suppress(Exception):
+                    rollback_fn()
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+        if not callable(getattr(conn, "execute", None)):
+            return
+        if callable(getattr(conn, "select", None)):
+            with contextlib.suppress(Exception):
+                for row in conn.select("PRAGMA database_list"):
+                    db_name = row.get("name") if isinstance(row, Mapping) else None
+                    if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+                        escaped = db_name.replace('"', '""')
+                        conn.execute(f'DETACH DATABASE "{escaped}"')
+            with contextlib.suppress(Exception):
+                temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+                for obj_type in _TEMP_OBJECT_DROP_ORDER:
+                    for row in temp_rows:
+                        if not isinstance(row, Mapping):
+                            continue
+                        if str(row.get("type", "")).lower() != obj_type:
+                            continue
+                        obj_name = row.get("name")
+                        if isinstance(obj_name, str) and obj_name:
+                            escaped = obj_name.replace('"', '""')
+                            conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+        with contextlib.suppress(Exception):
+            conn.execute("PRAGMA optimize")
+        for stmt in _build_baseline_reset_pragmas(config):
+            with contextlib.suppress(Exception):
+                conn.execute(stmt)
+
+
+class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "SQLite"
+
+    async def _on_first_acquire(self, conn: Any) -> None:
+        statements = _build_connection_pragmas(self._config)
+        if statements and callable(getattr(conn, "execute", None)):
+            await apply_pragmas_async(conn, statements)
+
+    async def _reset_conn(self, conn: Any) -> None:
+        await self._reset_sqlite_connection_async(conn, self._config)
+
+    @staticmethod
+    async def _reset_sqlite_connection_async(conn: Any, config: Any) -> None:
+        """Asynchronously roll back, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
+        if getattr(conn, "in_transaction", False):
+            rollback_fn = getattr(conn, "rollback", None)
+            if callable(rollback_fn):
+                with CancelScope(shield=True), contextlib.suppress(Exception):
+                    res = rollback_fn()
+                    if inspect.isawaitable(res):
+                        await res
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+        if not callable(getattr(conn, "execute", None)):
+            return
+        if callable(getattr(conn, "select", None)):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                db_rows = conn.select("PRAGMA database_list")
+                if inspect.isawaitable(db_rows):
+                    db_rows = await db_rows
+                for row in db_rows:
+                    db_name = row.get("name") if isinstance(row, Mapping) else None
+                    if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+                        escaped = db_name.replace('"', '""')
+                        exec_res = conn.execute(f'DETACH DATABASE "{escaped}"')
+                        if inspect.isawaitable(exec_res):
+                            await exec_res
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+                if inspect.isawaitable(temp_rows):
+                    temp_rows = await temp_rows
+                for obj_type in _TEMP_OBJECT_DROP_ORDER:
+                    for row in temp_rows:
+                        if not isinstance(row, Mapping):
+                            continue
+                        if str(row.get("type", "")).lower() != obj_type:
+                            continue
+                        obj_name = row.get("name")
+                        if isinstance(obj_name, str) and obj_name:
+                            escaped = obj_name.replace('"', '""')
+                            exec_res = conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+                            if inspect.isawaitable(exec_res):
+                                await exec_res
+        with CancelScope(shield=True), contextlib.suppress(Exception):
+            opt_res = conn.execute("PRAGMA optimize")
+            if inspect.isawaitable(opt_res):
+                await opt_res
+        for stmt in _build_baseline_reset_pragmas(config):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                stmt_res = conn.execute(stmt)
+                if inspect.isawaitable(stmt_res):
+                    await stmt_res
+
+
+class SQLiteSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `SQLiteSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
+    _engine_label: ClassVar[str] = "SQLite"
+
+
+class SQLiteAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `SQLiteAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
+    _engine_label: ClassVar[str] = "SQLite"
+
+
+_TEMP_OBJECT_DROP_ORDER: tuple[str, ...] = ("view", "trigger", "index", "table")
+
+
 def _build_connection_pragmas(config: Any) -> list[str]:
     """Build ordered SQLite connection PRAGMA statements from config state and `driver_features`."""
     statements: list[str] = []
@@ -164,144 +306,3 @@ def _build_baseline_reset_pragmas(config: Any) -> list[str]:
         for name, val in render_pragmas(pragmas):
             statements.append(f"PRAGMA {name} = {val}")
     return statements
-
-
-def _reset_sqlite_connection_sync(conn: Any, config: Any) -> None:
-    """Roll back open transactions, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
-    if getattr(conn, "in_transaction", False):
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with contextlib.suppress(Exception):
-                rollback_fn()
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-    if not callable(getattr(conn, "execute", None)):
-        return
-    if callable(getattr(conn, "select", None)):
-        with contextlib.suppress(Exception):
-            for row in conn.select("PRAGMA database_list"):
-                db_name = row.get("name") if isinstance(row, Mapping) else None
-                if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                    escaped = db_name.replace('"', '""')
-                    conn.execute(f'DETACH DATABASE "{escaped}"')
-        with contextlib.suppress(Exception):
-            temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-            for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                for row in temp_rows:
-                    if not isinstance(row, Mapping):
-                        continue
-                    if str(row.get("type", "")).lower() != obj_type:
-                        continue
-                    obj_name = row.get("name")
-                    if isinstance(obj_name, str) and obj_name:
-                        escaped = obj_name.replace('"', '""')
-                        conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
-    with contextlib.suppress(Exception):
-        conn.execute("PRAGMA optimize")
-    for stmt in _build_baseline_reset_pragmas(config):
-        with contextlib.suppress(Exception):
-            conn.execute(stmt)
-
-
-async def _reset_sqlite_connection_async(conn: Any, config: Any) -> None:
-    """Asynchronously roll back, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
-    if getattr(conn, "in_transaction", False):
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-    if not callable(getattr(conn, "execute", None)):
-        return
-    if callable(getattr(conn, "select", None)):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            db_rows = conn.select("PRAGMA database_list")
-            if inspect.isawaitable(db_rows):
-                db_rows = await db_rows
-            for row in db_rows:
-                db_name = row.get("name") if isinstance(row, Mapping) else None
-                if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                    escaped = db_name.replace('"', '""')
-                    exec_res = conn.execute(f'DETACH DATABASE "{escaped}"')
-                    if inspect.isawaitable(exec_res):
-                        await exec_res
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-            if inspect.isawaitable(temp_rows):
-                temp_rows = await temp_rows
-            for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                for row in temp_rows:
-                    if not isinstance(row, Mapping):
-                        continue
-                    if str(row.get("type", "")).lower() != obj_type:
-                        continue
-                    obj_name = row.get("name")
-                    if isinstance(obj_name, str) and obj_name:
-                        escaped = obj_name.replace('"', '""')
-                        exec_res = conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
-                        if inspect.isawaitable(exec_res):
-                            await exec_res
-    with CancelScope(shield=True), contextlib.suppress(Exception):
-        opt_res = conn.execute("PRAGMA optimize")
-        if inspect.isawaitable(opt_res):
-            await opt_res
-    for stmt in _build_baseline_reset_pragmas(config):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            stmt_res = conn.execute(stmt)
-            if inspect.isawaitable(stmt_res):
-                await stmt_res
-
-
-class SQLiteSyncConnectionContext(_SyncConnectionBase):
-    """Synchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
-
-    __slots__ = ()
-    _engine_label: ClassVar[str] = "SQLite"
-
-    def _on_first_acquire(self, conn: Any) -> None:
-        statements = _build_connection_pragmas(self._config)
-        if statements and callable(getattr(conn, "execute", None)):
-            apply_pragmas_sync(conn, statements)
-
-    def _reset_conn(self, conn: Any) -> None:
-        _reset_sqlite_connection_sync(conn, self._config)
-
-
-class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
-    """Asynchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
-
-    __slots__ = ()
-    _engine_label: ClassVar[str] = "SQLite"
-
-    async def _on_first_acquire(self, conn: Any) -> None:
-        statements = _build_connection_pragmas(self._config)
-        if statements and callable(getattr(conn, "execute", None)):
-            await apply_pragmas_async(conn, statements)
-
-    async def _reset_conn(self, conn: Any) -> None:
-        await _reset_sqlite_connection_async(conn, self._config)
-
-
-class SQLiteSyncSessionContext(_SyncSessionBase):
-    """Synchronous session context manager building a fresh `SQLiteSyncDriver` per session entry."""
-
-    __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
-    _engine_label: ClassVar[str] = "SQLite"
-
-
-class SQLiteAsyncSessionContext(_AsyncSessionBase):
-    """Asynchronous session context manager building a fresh `SQLiteAsyncDriver` per session entry."""
-
-    __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
-    _engine_label: ClassVar[str] = "SQLite"

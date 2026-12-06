@@ -225,10 +225,47 @@ class _DuckDBADKArtifactSQLMixin:
         return is_duckdb_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_artifact_record(row)
+        return self._row_to_artifact_record(row)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _ensure_optional_utc(value: Any) -> datetime | None:
+        if value is None:
+            return None
+        return ensure_utc(value)
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
+        size_val = row.get("size")
+        updated_val = row.get("updated") or row.get("created_at")
+        return ArtifactReference(
+            uri=str(row["canonical_uri"]),
+            version=int(row["version"]),
+            content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
+            size=int(size_val) if size_val is not None else None,
+            updated=_DuckDBADKArtifactSQLMixin._ensure_optional_utc(updated_val),
+            signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_artifact_record(row: Mapping[str, Any]) -> StoredArtifact:
+        meta_raw = row.get("custom_metadata")
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(row["app_name"]),
+                "user_id": str(row["user_id"]),
+                "session_id": str(row["session_id"]) if row.get("session_id") else None,
+                "filename": str(row["filename"]),
+                "version": int(row["version"]),
+                "mime_type": str(row["mime_type"]) if row.get("mime_type") is not None else None,
+                "canonical_uri": str(row["canonical_uri"]),
+                "custom_metadata": duckdb_json_dict(meta_raw) if meta_raw is not None else None,
+                "created_at": ensure_utc(row.get("created_at")),
+            },
+        )
 
 
 class DuckDBSyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -249,40 +286,3 @@ class DuckDBAsyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterAsyncADKArt
     def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
         """Initialize the asynchronous DuckDB ADK artifact store."""
         super().__init__(config, read_config=read_config)
-
-
-def _ensure_optional_utc(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    return ensure_utc(value)
-
-
-def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
-    size_val = row.get("size")
-    updated_val = row.get("updated") or row.get("created_at")
-    return ArtifactReference(
-        uri=str(row["canonical_uri"]),
-        version=int(row["version"]),
-        content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
-        size=int(size_val) if size_val is not None else None,
-        updated=_ensure_optional_utc(updated_val),
-        signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
-    )
-
-
-def _row_to_artifact_record(row: Mapping[str, Any]) -> StoredArtifact:
-    meta_raw = row.get("custom_metadata")
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(row["app_name"]),
-            "user_id": str(row["user_id"]),
-            "session_id": str(row["session_id"]) if row.get("session_id") else None,
-            "filename": str(row["filename"]),
-            "version": int(row["version"]),
-            "mime_type": str(row["mime_type"]) if row.get("mime_type") is not None else None,
-            "canonical_uri": str(row["canonical_uri"]),
-            "custom_metadata": duckdb_json_dict(meta_raw) if meta_raw is not None else None,
-            "created_at": ensure_utc(row.get("created_at")),
-        },
-    )

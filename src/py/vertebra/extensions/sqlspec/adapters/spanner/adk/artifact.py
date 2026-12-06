@@ -111,13 +111,13 @@ class _SpannerADKArtifactMixin:
 
     def _build_artifact_table_ddl(self) -> str:
         store = cast("Any", self)
-        return _artifact_ddl(store._config, store._artifact_table)
+        return self._artifact_ddl(store._config, store._artifact_table)
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_spanner_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
 
     def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -159,7 +159,7 @@ class _SpannerADKArtifactMixin:
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._artifact_table, "artifact_table")
-        where, params = _artifact_scope_where(app_name, user_id, filename, session_id)
+        where, params = self._artifact_scope_where(app_name, user_id, filename, session_id)
         if version is not None:
             where += " AND version = @version"
             params["version"] = int(version)
@@ -194,7 +194,7 @@ class _SpannerADKArtifactMixin:
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._artifact_table, "artifact_table")
-        where, params = _artifact_scope_where(app_name, user_id, filename, session_id)
+        where, params = self._artifact_scope_where(app_name, user_id, filename, session_id)
         sql = (
             "SELECT app_name, user_id, session_id, filename, version, mime_type, canonical_uri, "
             f"custom_metadata, created_at FROM {table} WHERE {where} ORDER BY version ASC"
@@ -210,7 +210,7 @@ class _SpannerADKArtifactMixin:
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._artifact_table, "artifact_table")
-        where, params = _artifact_scope_where(app_name, user_id, filename, session_id)
+        where, params = self._artifact_scope_where(app_name, user_id, filename, session_id)
         return f"DELETE FROM {table} WHERE {where}", params
 
     def _get_next_version_sql_and_params(
@@ -222,7 +222,7 @@ class _SpannerADKArtifactMixin:
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._artifact_table, "artifact_table")
-        where, params = _artifact_scope_where(app_name, user_id, filename, session_id)
+        where, params = self._artifact_scope_where(app_name, user_id, filename, session_id)
         return f"SELECT COALESCE(MAX(version), -1) AS max_ver FROM {table} WHERE {where}", params
 
     def _delete_older_than_sqls_and_params(
@@ -242,6 +242,81 @@ class _SpannerADKArtifactMixin:
             f"custom_metadata, created_at FROM {table} WHERE {where} ORDER BY created_at ASC, version ASC"
         )
         return select_sql, f"DELETE FROM {table} WHERE {where}", params
+
+    @staticmethod
+    def _row_to_stored_artifact(
+        row: Mapping[str, Any],
+        *,
+        deserializer: Callable[[str], Any] = from_json,
+    ) -> StoredArtifact:
+        custom_raw = row.get("custom_metadata")
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "session_id": row.get("session_id"),
+                "filename": str(row.get("filename") or ""),
+                "version": int(row.get("version", 0) or 0),
+                "mime_type": row.get("mime_type"),
+                "canonical_uri": str(row.get("canonical_uri") or ""),
+                "custom_metadata": (
+                    decode_json_dict(custom_raw, deserializer=deserializer) if custom_raw is not None else None
+                ),
+                "created_at": parse_utc_timestamp(row.get("created_at")),
+            },
+        )
+
+    @staticmethod
+    def _artifact_ddl(config: Any, artifact_table: str) -> str:
+        table = validate_spanner_identifier(artifact_table, "artifact_table")
+        dialect = config_dialect(config)
+        ttl_days = retention_ttl_days(adk_settings(config), "artifact_ttl_seconds")
+        ttl_clause = row_deletion_suffix(dialect, ttl_days, "created_at")
+        if dialect == "spangres":
+            return (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "app_name VARCHAR(128) NOT NULL, "
+                "user_id VARCHAR(128) NOT NULL, "
+                "session_id VARCHAR(128), "
+                "filename VARCHAR(512) NOT NULL, "
+                "version BIGINT NOT NULL, "
+                "mime_type VARCHAR(256), "
+                "canonical_uri VARCHAR(1024) NOT NULL, "
+                "custom_metadata JSONB, "
+                "created_at TIMESTAMPTZ NOT NULL, "
+                "PRIMARY KEY (app_name, user_id, filename, version)"
+                f"){ttl_clause}"
+            )
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "app_name STRING(128) NOT NULL, "
+            "user_id STRING(128) NOT NULL, "
+            "session_id STRING(128), "
+            "filename STRING(512) NOT NULL, "
+            "version INT64 NOT NULL, "
+            "mime_type STRING(256), "
+            "canonical_uri STRING(1024) NOT NULL, "
+            "custom_metadata JSON, "
+            "created_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
+            f") PRIMARY KEY (app_name, user_id, filename, version){ttl_clause}"
+        )
+
+    @staticmethod
+    def _artifact_scope_where(
+        app_name: str,
+        user_id: str,
+        filename: str,
+        session_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        params: dict[str, Any] = {"app_name": app_name, "user_id": user_id, "filename": filename}
+        if session_id is None:
+            return "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id IS NULL", params
+        params["session_id"] = session_id
+        return (
+            "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id = @session_id",
+            params,
+        )
 
 
 class SpannerSyncADKArtifactStore(_SpannerADKArtifactMixin, CloudSyncADKArtifactStore):
@@ -286,75 +361,3 @@ class SpannerAsyncADKArtifactStore(_SpannerADKArtifactMixin, CloudAsyncADKArtifa
         ddl = self._build_artifact_table_ddl()
         async with self._config.provide_session(transaction=False) as driver:
             await driver.execute(ddl)
-
-
-def _row_to_stored_artifact(
-    row: Mapping[str, Any],
-    *,
-    deserializer: Callable[[str], Any] = from_json,
-) -> StoredArtifact:
-    custom_raw = row.get("custom_metadata")
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "session_id": row.get("session_id"),
-            "filename": str(row.get("filename") or ""),
-            "version": int(row.get("version", 0) or 0),
-            "mime_type": row.get("mime_type"),
-            "canonical_uri": str(row.get("canonical_uri") or ""),
-            "custom_metadata": (
-                decode_json_dict(custom_raw, deserializer=deserializer) if custom_raw is not None else None
-            ),
-            "created_at": parse_utc_timestamp(row.get("created_at")),
-        },
-    )
-
-
-def _artifact_ddl(config: Any, artifact_table: str) -> str:
-    table = validate_spanner_identifier(artifact_table, "artifact_table")
-    dialect = config_dialect(config)
-    ttl_days = retention_ttl_days(adk_settings(config), "artifact_ttl_seconds")
-    ttl_clause = row_deletion_suffix(dialect, ttl_days, "created_at")
-    if dialect == "spangres":
-        return (
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "app_name VARCHAR(128) NOT NULL, "
-            "user_id VARCHAR(128) NOT NULL, "
-            "session_id VARCHAR(128), "
-            "filename VARCHAR(512) NOT NULL, "
-            "version BIGINT NOT NULL, "
-            "mime_type VARCHAR(256), "
-            "canonical_uri VARCHAR(1024) NOT NULL, "
-            "custom_metadata JSONB, "
-            "created_at TIMESTAMPTZ NOT NULL, "
-            "PRIMARY KEY (app_name, user_id, filename, version)"
-            f"){ttl_clause}"
-        )
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "app_name STRING(128) NOT NULL, "
-        "user_id STRING(128) NOT NULL, "
-        "session_id STRING(128), "
-        "filename STRING(512) NOT NULL, "
-        "version INT64 NOT NULL, "
-        "mime_type STRING(256), "
-        "canonical_uri STRING(1024) NOT NULL, "
-        "custom_metadata JSON, "
-        "created_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)"
-        f") PRIMARY KEY (app_name, user_id, filename, version){ttl_clause}"
-    )
-
-
-def _artifact_scope_where(
-    app_name: str,
-    user_id: str,
-    filename: str,
-    session_id: str | None = None,
-) -> tuple[str, dict[str, Any]]:
-    params: dict[str, Any] = {"app_name": app_name, "user_id": user_id, "filename": filename}
-    if session_id is None:
-        return "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id IS NULL", params
-    params["session_id"] = session_id
-    return "app_name = @app_name AND user_id = @user_id AND filename = @filename AND session_id = @session_id", params

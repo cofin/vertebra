@@ -242,10 +242,35 @@ class _MSSQLADKMemorySQLMixin:
         return sql, params, limit_value
 
     def _decode_memory_rows(self, rows: Sequence[Any], limit_value: int) -> list[StoredMemory]:
-        return [_row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
+        return [self._row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mssql_table_missing(exc)
+
+    @staticmethod
+    def _row_to_memory(row: Any, *, deserializer: Any = from_json) -> StoredMemory:
+        metadata_raw = mssql_row_value(row, "metadata_json", 10)
+        author_raw = mssql_row_value(row, "author", 6)
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(mssql_row_value(row, "id", 0)),
+                "session_id": str(mssql_row_value(row, "session_id", 1)),
+                "app_name": str(mssql_row_value(row, "app_name", 2)),
+                "user_id": str(mssql_row_value(row, "user_id", 3)),
+                "scope": cast("Literal['user', 'app']", str(mssql_row_value(row, "scope", 4) or "user")),
+                "event_id": str(mssql_row_value(row, "event_id", 5)),
+                "author": str(author_raw) if author_raw is not None else None,
+                "timestamp": mssql_ensure_utc(mssql_row_value(row, "timestamp", 7)),
+                "content_json": mssql_json_dict(mssql_row_value(row, "content_json", 8), deserializer=deserializer),
+                "content_text": str(mssql_row_value(row, "content_text", 9)),
+                "metadata_json": mssql_json_dict(metadata_raw, deserializer=deserializer)
+                if metadata_raw is not None
+                else None,
+                "inserted_at": mssql_ensure_utc(mssql_row_value(row, "inserted_at", 11)),
+                "embedding": None,
+            },
+        )
 
 
 class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore):
@@ -382,28 +407,3 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         async with self._provide_replica_session(primary=False) as driver:
             rows = await driver.select(sql, *params)
         return self._decode_memory_rows(rows, limit_value)
-
-
-def _row_to_memory(row: Any, *, deserializer: Any = from_json) -> StoredMemory:
-    metadata_raw = mssql_row_value(row, "metadata_json", 10)
-    author_raw = mssql_row_value(row, "author", 6)
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(mssql_row_value(row, "id", 0)),
-            "session_id": str(mssql_row_value(row, "session_id", 1)),
-            "app_name": str(mssql_row_value(row, "app_name", 2)),
-            "user_id": str(mssql_row_value(row, "user_id", 3)),
-            "scope": cast("Literal['user', 'app']", str(mssql_row_value(row, "scope", 4) or "user")),
-            "event_id": str(mssql_row_value(row, "event_id", 5)),
-            "author": str(author_raw) if author_raw is not None else None,
-            "timestamp": mssql_ensure_utc(mssql_row_value(row, "timestamp", 7)),
-            "content_json": mssql_json_dict(mssql_row_value(row, "content_json", 8), deserializer=deserializer),
-            "content_text": str(mssql_row_value(row, "content_text", 9)),
-            "metadata_json": mssql_json_dict(metadata_raw, deserializer=deserializer)
-            if metadata_raw is not None
-            else None,
-            "inserted_at": mssql_ensure_utc(mssql_row_value(row, "inserted_at", 11)),
-            "embedding": None,
-        },
-    )

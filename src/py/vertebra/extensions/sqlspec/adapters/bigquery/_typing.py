@@ -130,104 +130,6 @@ class BigQueryDriverFeatures(TypedDict):
     """Pre-constructed driver or pool instance override."""
 
 
-def _needs_connect(conn: Any) -> bool:
-    """Return whether a native BigQuery driver or shim requires connection initialization."""
-    is_connected = getattr(conn, "is_connected", None)
-    if is_connected is not None:
-        return not bool(is_connected)
-    if getattr(conn, "closed", False):
-        return True
-    return hasattr(conn, "_client") and getattr(conn, "_client", None) is None
-
-
-def _ensure_connected_sync(conn: Any) -> None:
-    """Connect a synchronous BigQuery native driver if not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        connect_fn()
-
-
-async def _ensure_connected_async(conn: Any) -> None:
-    """Connect an asynchronous BigQuery native driver if not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        res = connect_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
-def _rollback_connection_sync(conn: Any) -> None:
-    """Roll back any active BigQuery session transaction synchronously."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-
-
-async def _rollback_connection_async(conn: Any) -> None:
-    """Roll back any active BigQuery session transaction asynchronously under cancellation shielding."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-
-
-def _reset_session_sync(conn: Any) -> None:
-    """Reset active BigQuery session state safely; no-op on stateless REST connections without a session."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-        return
-    session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
-    if not session_id:
-        return
-    try:
-        if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-            with contextlib.suppress(Exception):
-                conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
-    finally:
-        if hasattr(conn, "_session_id"):
-            conn._session_id = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
-
-
-async def _reset_session_async(conn: Any) -> None:
-    """Asynchronously reset active BigQuery session state safely; no-op on stateless REST connections."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
-    if not session_id:
-        return
-    try:
-        if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
-                if inspect.isawaitable(res):
-                    await res
-    finally:
-        if hasattr(conn, "_session_id"):
-            conn._session_id = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
-
-
 class BigQuerySyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
 
@@ -235,14 +137,54 @@ class BigQuerySyncConnectionContext(_SyncConnectionBase):
     _engine_label: ClassVar[str] = "BigQuery"
 
     def _on_acquire(self, conn: Any) -> Any:
-        _ensure_connected_sync(conn)
+        self._ensure_connected_sync(conn)
         return super()._on_acquire(conn)
 
     def _rollback_conn(self, conn: Any) -> None:
-        _rollback_connection_sync(conn)
+        self._rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_session_sync(conn)
+        self._reset_session_sync(conn)
+
+    @staticmethod
+    def _ensure_connected_sync(conn: Any) -> None:
+        """Connect a synchronous BigQuery native driver if not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            connect_fn()
+
+    @staticmethod
+    def _rollback_connection_sync(conn: Any) -> None:
+        """Roll back any active BigQuery session transaction synchronously."""
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with contextlib.suppress(Exception):
+                rollback_fn()
+
+    @staticmethod
+    def _reset_session_sync(conn: Any) -> None:
+        """Reset active BigQuery session state safely; no-op on stateless REST connections without a session."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+            return
+        session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
+        if not session_id:
+            return
+        try:
+            if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
+                with contextlib.suppress(Exception):
+                    conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+        finally:
+            if hasattr(conn, "_session_id"):
+                conn._session_id = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
 
 
 class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
@@ -252,14 +194,62 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
     _engine_label: ClassVar[str] = "BigQuery"
 
     async def _on_acquire(self, conn: Any) -> Any:
-        await _ensure_connected_async(conn)
+        await self._ensure_connected_async(conn)
         return await super()._on_acquire(conn)
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_connection_async(conn)
+        await self._rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_session_async(conn)
+        await self._reset_session_async(conn)
+
+    @staticmethod
+    async def _ensure_connected_async(conn: Any) -> None:
+        """Connect an asynchronous BigQuery native driver if not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            res = connect_fn()
+            if inspect.isawaitable(res):
+                await res
+
+    @staticmethod
+    async def _rollback_connection_async(conn: Any) -> None:
+        """Roll back any active BigQuery session transaction asynchronously under cancellation shielding."""
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = rollback_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+    @staticmethod
+    async def _reset_session_async(conn: Any) -> None:
+        """Asynchronously reset active BigQuery session state safely; no-op on stateless REST connections."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+            return
+        session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
+        if not session_id:
+            return
+        try:
+            if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
+                with CancelScope(shield=True), contextlib.suppress(Exception):
+                    res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+                    if inspect.isawaitable(res):
+                        await res
+        finally:
+            if hasattr(conn, "_session_id"):
+                conn._session_id = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
 
 
 class BigQuerySyncSessionContext(_SyncSessionBase):
@@ -276,3 +266,13 @@ class BigQueryAsyncSessionContext(_AsyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
+
+
+def _needs_connect(conn: Any) -> bool:
+    """Return whether a native BigQuery driver or shim requires connection initialization."""
+    is_connected = getattr(conn, "is_connected", None)
+    if is_connected is not None:
+        return not bool(is_connected)
+    if getattr(conn, "closed", False):
+        return True
+    return hasattr(conn, "_client") and getattr(conn, "_client", None) is None

@@ -36,8 +36,6 @@ __all__ = (
     "PostgresSyncADKMemoryStore",
 )
 
-_VALID_SCANN_QUANTIZERS: Final[frozenset[str]] = frozenset({"SQ8", "FP32", "AH"})
-
 
 class _PostgresADKMemorySQLMixin:
     """Shared PostgreSQL DDL and query builders for sync/async ADK memory stores."""
@@ -64,7 +62,7 @@ class _PostgresADKMemorySQLMixin:
         def _ensure_enabled(self) -> None: ...
 
     def _build_memory_table_ddl(self) -> str:
-        return _memory_table_ddl(
+        return self._render_memory_table_ddl(
             self._memory_table,
             self._owner_id_column_ddl,
             vector_dimensions=self._vector_dimensions,
@@ -152,7 +150,7 @@ class _PostgresADKMemorySQLMixin:
         if effective_limit <= 0:
             return None
         table_ref = pg_table_ref(self._memory_table)
-        where_scope, scope_params = _build_memory_scope_where(app_name, user_id, scope_filter)
+        where_scope, scope_params = self._build_memory_scope_where(app_name, user_id, scope_filter)
         scope_count = len(scope_params)
         columns = (
             "id, session_id, app_name, user_id, scope, event_id, author, "
@@ -245,6 +243,116 @@ class _PostgresADKMemorySQLMixin:
     def _decode_memory_row(self, row: Any) -> StoredMemory:
         return _row_to_stored_memory(row, deserializer=self._json_deserializer)
 
+    @staticmethod
+    def _memory_index_statements(
+        memory_table: str,
+        *,
+        use_fts: bool,
+        enable_bm25: bool,
+        vector_index_type: str,
+        scann_num_leaves: int,
+        scann_quantizer: str,
+    ) -> list[str]:
+        """Build companion index DDL statements for the PostgreSQL ADK memory table."""
+        table_ref = pg_table_ref(memory_table)
+        stmts = [
+            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'app_scope_user_time')} "
+            f"ON {table_ref} (app_name, scope, user_id, timestamp DESC);",
+            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'scope')} ON {table_ref} (app_name, scope);",
+            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'session')} ON {table_ref} (session_id);",
+        ]
+        if use_fts:
+            stmts.append(
+                f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'fts')} "
+                f"ON {table_ref} USING GIN (to_tsvector('english', content_text));"
+            )
+        if enable_bm25:
+            stmts.append(
+                f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'bm25')} "
+                f"ON {table_ref} USING bm25 (content_text) WITH (text_config = 'english');"
+            )
+        if vector_index_type == "scann":
+            if not isinstance(scann_num_leaves, int) or isinstance(scann_num_leaves, bool) or scann_num_leaves <= 0:
+                msg = "extension_config['adk']['scann_num_leaves'] must be a positive integer"
+                raise ImproperConfigurationError(msg)
+            if scann_quantizer.upper() not in _VALID_SCANN_QUANTIZERS:
+                msg = f"Invalid SCaNN quantizer '{scann_quantizer}'. Must be one of: SQ8, FP32, AH"
+                raise ImproperConfigurationError(msg)
+            stmts.append(
+                f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'scann')} "
+                f"ON {table_ref} USING scann (embedding) "
+                f"WITH (num_leaves = {scann_num_leaves}, quantizer = '{scann_quantizer}');"
+            )
+        elif vector_index_type == "ivfflat":
+            stmts.append(
+                f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'ivfflat')} "
+                f"ON {table_ref} USING ivfflat (embedding vector_cosine_ops);"
+            )
+        elif vector_index_type == "hnsw":
+            stmts.append(
+                f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'hnsw')} "
+                f"ON {table_ref} USING hnsw (embedding vector_cosine_ops);"
+            )
+        else:
+            msg = f"Invalid vector_index_type '{vector_index_type}'. Must be one of: hnsw, ivfflat, scann"
+            raise ImproperConfigurationError(msg)
+        return stmts
+
+    @staticmethod
+    def _render_memory_table_ddl(
+        memory_table: str,
+        owner_id_ddl: str | None,
+        *,
+        vector_dimensions: int,
+        vector_index_type: str,
+        scann_num_leaves: int,
+        scann_quantizer: str,
+        enable_bm25: bool,
+        use_fts: bool,
+    ) -> str:
+        """Build PostgreSQL DDL for ADK memory entries with pgvector and FTS/BM25 indexes."""
+        table_ref = pg_table_ref(memory_table)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        indexes = _PostgresADKMemorySQLMixin._memory_index_statements(
+            memory_table,
+            use_fts=use_fts,
+            enable_bm25=enable_bm25,
+            vector_index_type=vector_index_type,
+            scann_num_leaves=scann_num_leaves,
+            scann_quantizer=scann_quantizer,
+        )
+        create_stmt = (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id VARCHAR(128) PRIMARY KEY, "
+            "session_id VARCHAR(128) NOT NULL, "
+            "app_name VARCHAR(128) NOT NULL, "
+            "user_id VARCHAR(128) NOT NULL, "
+            "scope VARCHAR(16) NOT NULL DEFAULT 'user', "
+            "event_id VARCHAR(128) NOT NULL, "
+            "author VARCHAR(256), "
+            f"{owner_col}"
+            "timestamp TIMESTAMPTZ NOT NULL, "
+            f"embedding VECTOR({int(vector_dimensions)}), "
+            f"content_json {POSTGRES_JSON_FALLBACK} NOT NULL, "
+            "content_text TEXT NOT NULL, "
+            f"metadata_json {POSTGRES_JSON_FALLBACK}, "
+            "inserted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "UNIQUE (app_name, user_id, event_id)"
+            ");"
+        )
+        return "\n".join((create_stmt, *indexes))
+
+    @staticmethod
+    def _build_memory_scope_where(
+        app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Build ``$N`` PostgreSQL scope predicates matching user, app, or combined memory scopes."""
+        if scope_filter == "user":
+            return "app_name = $1 AND scope = 'user' AND user_id = $2", (app_name, user_id)
+        if scope_filter == "app":
+            return "app_name = $1 AND scope = 'app'", (app_name,)
+        return "app_name = $1 AND ((scope = 'user' AND user_id = $2) OR scope = 'app')", (app_name, user_id)
+
 
 class PostgresSyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterSyncADKMemoryStore):
     """Synchronous PostgreSQL ADK memory store supporting pgvector, BM25, and ``tsvector`` FTS."""
@@ -266,114 +374,7 @@ class PostgresAsyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterAsyncADKMem
         super().__init__(config, read_config=read_config)
 
 
-def _memory_index_statements(
-    memory_table: str,
-    *,
-    use_fts: bool,
-    enable_bm25: bool,
-    vector_index_type: str,
-    scann_num_leaves: int,
-    scann_quantizer: str,
-) -> list[str]:
-    """Build companion index DDL statements for the PostgreSQL ADK memory table."""
-    table_ref = pg_table_ref(memory_table)
-    stmts = [
-        f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'app_scope_user_time')} "
-        f"ON {table_ref} (app_name, scope, user_id, timestamp DESC);",
-        f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'scope')} ON {table_ref} (app_name, scope);",
-        f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'session')} ON {table_ref} (session_id);",
-    ]
-    if use_fts:
-        stmts.append(
-            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'fts')} "
-            f"ON {table_ref} USING GIN (to_tsvector('english', content_text));"
-        )
-    if enable_bm25:
-        stmts.append(
-            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'bm25')} "
-            f"ON {table_ref} USING bm25 (content_text) WITH (text_config = 'english');"
-        )
-    if vector_index_type == "scann":
-        if not isinstance(scann_num_leaves, int) or isinstance(scann_num_leaves, bool) or scann_num_leaves <= 0:
-            msg = "extension_config['adk']['scann_num_leaves'] must be a positive integer"
-            raise ImproperConfigurationError(msg)
-        if scann_quantizer.upper() not in _VALID_SCANN_QUANTIZERS:
-            msg = f"Invalid SCaNN quantizer '{scann_quantizer}'. Must be one of: SQ8, FP32, AH"
-            raise ImproperConfigurationError(msg)
-        stmts.append(
-            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'scann')} "
-            f"ON {table_ref} USING scann (embedding) "
-            f"WITH (num_leaves = {scann_num_leaves}, quantizer = '{scann_quantizer}');"
-        )
-    elif vector_index_type == "ivfflat":
-        stmts.append(
-            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'ivfflat')} "
-            f"ON {table_ref} USING ivfflat (embedding vector_cosine_ops);"
-        )
-    elif vector_index_type == "hnsw":
-        stmts.append(
-            f"CREATE INDEX IF NOT EXISTS {pg_index_name('idx', memory_table, 'hnsw')} "
-            f"ON {table_ref} USING hnsw (embedding vector_cosine_ops);"
-        )
-    else:
-        msg = f"Invalid vector_index_type '{vector_index_type}'. Must be one of: hnsw, ivfflat, scann"
-        raise ImproperConfigurationError(msg)
-    return stmts
-
-
-def _memory_table_ddl(
-    memory_table: str,
-    owner_id_ddl: str | None,
-    *,
-    vector_dimensions: int,
-    vector_index_type: str,
-    scann_num_leaves: int,
-    scann_quantizer: str,
-    enable_bm25: bool,
-    use_fts: bool,
-) -> str:
-    """Build PostgreSQL DDL for ADK memory entries with pgvector and FTS/BM25 indexes."""
-    table_ref = pg_table_ref(memory_table)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    indexes = _memory_index_statements(
-        memory_table,
-        use_fts=use_fts,
-        enable_bm25=enable_bm25,
-        vector_index_type=vector_index_type,
-        scann_num_leaves=scann_num_leaves,
-        scann_quantizer=scann_quantizer,
-    )
-    create_stmt = (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id VARCHAR(128) PRIMARY KEY, "
-        "session_id VARCHAR(128) NOT NULL, "
-        "app_name VARCHAR(128) NOT NULL, "
-        "user_id VARCHAR(128) NOT NULL, "
-        "scope VARCHAR(16) NOT NULL DEFAULT 'user', "
-        "event_id VARCHAR(128) NOT NULL, "
-        "author VARCHAR(256), "
-        f"{owner_col}"
-        "timestamp TIMESTAMPTZ NOT NULL, "
-        f"embedding VECTOR({int(vector_dimensions)}), "
-        f"content_json {POSTGRES_JSON_FALLBACK} NOT NULL, "
-        "content_text TEXT NOT NULL, "
-        f"metadata_json {POSTGRES_JSON_FALLBACK}, "
-        "inserted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
-        "UNIQUE (app_name, user_id, event_id)"
-        ");"
-    )
-    return "\n".join((create_stmt, *indexes))
-
-
-def _build_memory_scope_where(
-    app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
-) -> tuple[str, tuple[Any, ...]]:
-    """Build ``$N`` PostgreSQL scope predicates matching user, app, or combined memory scopes."""
-    if scope_filter == "user":
-        return "app_name = $1 AND scope = 'user' AND user_id = $2", (app_name, user_id)
-    if scope_filter == "app":
-        return "app_name = $1 AND scope = 'app'", (app_name,)
-    return "app_name = $1 AND ((scope = 'user' AND user_id = $2) OR scope = 'app')", (app_name, user_id)
+_VALID_SCANN_QUANTIZERS: Final[frozenset[str]] = frozenset({"SQ8", "FP32", "AH"})
 
 
 def _row_to_stored_memory(row: Any, *, deserializer: Any = None) -> StoredMemory:

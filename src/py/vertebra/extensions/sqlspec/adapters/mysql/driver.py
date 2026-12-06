@@ -57,14 +57,6 @@ class MySQLSyncDriver(BaseSyncDriver):
             self._data_dictionary = MySQLSyncDataDictionary()
         return self._data_dictionary
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mysql_exception(exc)
-
     def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a MySQL statement repeatedly directly on the native cursor."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
@@ -75,6 +67,14 @@ class MySQLSyncDriver(BaseSyncDriver):
         return self.create_execution_result(
             cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
         )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_mysql_exception(exc)
 
 
 class MySQLAsyncDriver(BaseAsyncDriver):
@@ -111,14 +111,6 @@ class MySQLAsyncDriver(BaseAsyncDriver):
             self._data_dictionary = MySQLAsyncDataDictionary()
         return self._data_dictionary
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mysql_exception(exc)
-
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a MySQL statement repeatedly asynchronously directly on the native cursor."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
@@ -129,3 +121,11 @@ class MySQLAsyncDriver(BaseAsyncDriver):
         return self.create_execution_result(
             cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
         )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_mysql_exception(exc)

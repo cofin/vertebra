@@ -142,112 +142,6 @@ class SpannerDriverFeatures(TypedDict):
     """Enable Spanner BatchWrite RPC support for mutation batches."""
 
 
-def _unwrap_sync_connection(conn: Any) -> Any:
-    """Unwrap ``SpannerConnectionShim`` instances to their underlying synchronous driver."""
-    return conn.driver if isinstance(conn, SpannerConnectionShim) else conn
-
-
-def _needs_connect(conn: Any) -> bool:
-    """Return whether a native Spanner driver requires explicit client initialization."""
-    is_connected = getattr(conn, "is_connected", None)
-    if is_connected is not None:
-        return not bool(is_connected)
-    if getattr(conn, "closed", False):
-        return True
-    return hasattr(conn, "_client") and getattr(conn, "_client", None) is None
-
-
-def _ensure_connected_sync(conn: Any) -> None:
-    """Connect a synchronous native Spanner driver when not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        connect_fn()
-
-
-async def _ensure_connected_async(conn: Any) -> None:
-    """Connect an asynchronous native Spanner driver when not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        res = connect_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
-def _has_active_tx(conn: Any) -> bool:
-    """Return whether a native Spanner driver holds an open interactive transaction."""
-    return bool(getattr(conn, "in_transaction", False) or getattr(conn, "active_transaction", None) is not None)
-
-
-def _rollback_connection_sync(conn: Any, *, force: bool = False) -> None:
-    """Roll back an active Spanner write transaction synchronously without raising."""
-    if conn is None:
-        return
-    if not force and not _has_active_tx(conn):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-
-
-async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
-    """Roll back an active Spanner write transaction asynchronously under cancellation shielding."""
-    if conn is None:
-        return
-    if not force and not _has_active_tx(conn):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-
-
-def _clear_driver_tx_state(driver: Any) -> None:
-    """Clear active transaction flags on an exited SQLSpec Spanner driver."""
-    if driver is None:
-        return
-    if hasattr(driver, "_in_transaction"):
-        driver._in_transaction = False
-    if hasattr(driver, "_session_managed_tx"):
-        driver._session_managed_tx = False
-
-
-def _reset_session_sync(conn: Any) -> None:
-    """Reset session state synchronously on pool release."""
-    if conn is None:
-        return
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-    if hasattr(conn, "_active_transaction"):
-        conn._active_transaction = None
-    if hasattr(conn, "_in_transaction"):
-        conn._in_transaction = False
-
-
-async def _reset_session_async(conn: Any) -> None:
-    """Reset session state asynchronously on pool release under cancellation shielding."""
-    if conn is None:
-        return
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-    if hasattr(conn, "_active_transaction"):
-        conn._active_transaction = None
-    if hasattr(conn, "_in_transaction"):
-        conn._in_transaction = False
-
-
 class SpannerSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native Spanner drivers or tenant leases."""
 
@@ -255,17 +149,45 @@ class SpannerSyncConnectionContext(_SyncConnectionBase):
     _engine_label: ClassVar[str] = "Spanner"
 
     def _unwrap_connection(self, raw_conn: Any) -> Any:
-        return _unwrap_sync_connection(raw_conn)
+        return self._unwrap_sync_connection(raw_conn)
 
     def _on_acquire(self, conn: Any) -> Any:
-        _ensure_connected_sync(conn)
+        self._ensure_connected_sync(conn)
         return super()._on_acquire(conn)
 
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_session_sync(conn)
+        self._reset_session_sync(conn)
+
+    @staticmethod
+    def _unwrap_sync_connection(conn: Any) -> Any:
+        """Unwrap ``SpannerConnectionShim`` instances to their underlying synchronous driver."""
+        return conn.driver if isinstance(conn, SpannerConnectionShim) else conn
+
+    @staticmethod
+    def _ensure_connected_sync(conn: Any) -> None:
+        """Connect a synchronous native Spanner driver when not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            connect_fn()
+
+    @staticmethod
+    def _reset_session_sync(conn: Any) -> None:
+        """Reset session state synchronously on pool release."""
+        if conn is None:
+            return
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+        if hasattr(conn, "_active_transaction"):
+            conn._active_transaction = None
+        if hasattr(conn, "_in_transaction"):
+            conn._in_transaction = False
 
 
 class SpannerAsyncConnectionContext(_AsyncConnectionBase):
@@ -279,14 +201,41 @@ class SpannerAsyncConnectionContext(_AsyncConnectionBase):
         return adapt_fn(raw_conn) if callable(adapt_fn) else raw_conn
 
     async def _on_acquire(self, conn: Any) -> Any:
-        await _ensure_connected_async(conn)
+        await self._ensure_connected_async(conn)
         return await super()._on_acquire(conn)
 
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_session_async(conn)
+        await self._reset_session_async(conn)
+
+    @staticmethod
+    async def _ensure_connected_async(conn: Any) -> None:
+        """Connect an asynchronous native Spanner driver when not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            res = connect_fn()
+            if inspect.isawaitable(res):
+                await res
+
+    @staticmethod
+    async def _reset_session_async(conn: Any) -> None:
+        """Reset session state asynchronously on pool release under cancellation shielding."""
+        if conn is None:
+            return
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+        if hasattr(conn, "_active_transaction"):
+            conn._active_transaction = None
+        if hasattr(conn, "_in_transaction"):
+            conn._in_transaction = False
 
 
 class SpannerSyncSessionContext:
@@ -631,3 +580,54 @@ class SpannerAsyncSessionContext:
                             if callable(mark_closed_fn):
                                 mark_closed_fn()
         return None
+
+
+def _needs_connect(conn: Any) -> bool:
+    """Return whether a native Spanner driver requires explicit client initialization."""
+    is_connected = getattr(conn, "is_connected", None)
+    if is_connected is not None:
+        return not bool(is_connected)
+    if getattr(conn, "closed", False):
+        return True
+    return hasattr(conn, "_client") and getattr(conn, "_client", None) is None
+
+
+def _has_active_tx(conn: Any) -> bool:
+    """Return whether a native Spanner driver holds an open interactive transaction."""
+    return bool(getattr(conn, "in_transaction", False) or getattr(conn, "active_transaction", None) is not None)
+
+
+def _rollback_connection_sync(conn: Any, *, force: bool = False) -> None:
+    """Roll back an active Spanner write transaction synchronously without raising."""
+    if conn is None:
+        return
+    if not force and not _has_active_tx(conn):
+        return
+    rollback_fn = getattr(conn, "rollback", None)
+    if callable(rollback_fn):
+        with contextlib.suppress(Exception):
+            rollback_fn()
+
+
+async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
+    """Roll back an active Spanner write transaction asynchronously under cancellation shielding."""
+    if conn is None:
+        return
+    if not force and not _has_active_tx(conn):
+        return
+    rollback_fn = getattr(conn, "rollback", None)
+    if callable(rollback_fn):
+        with CancelScope(shield=True), contextlib.suppress(Exception):
+            res = rollback_fn()
+            if inspect.isawaitable(res):
+                await res
+
+
+def _clear_driver_tx_state(driver: Any) -> None:
+    """Clear active transaction flags on an exited SQLSpec Spanner driver."""
+    if driver is None:
+        return
+    if hasattr(driver, "_in_transaction"):
+        driver._in_transaction = False
+    if hasattr(driver, "_session_managed_tx"):
+        driver._session_managed_tx = False

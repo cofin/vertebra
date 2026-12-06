@@ -14,8 +14,6 @@ if TYPE_CHECKING:
 
 __all__ = ("MySQLEventQueueStore", "MySQLEventsConfig")
 
-_SCHEMA_QUALIFIED_SEGMENTS: Final[int] = 2
-
 
 class MySQLEventsConfig(EventsConfig):
     """MySQL-specific events extension settings inside `extension_config['events']`."""
@@ -71,3 +69,6 @@ class MySQLEventQueueStore(BaseEventQueueStore[Any]):
         if len(segments) == _SCHEMA_QUALIFIED_SEGMENTS:
             return segments[0].strip("`"), segments[1].strip("`")
         return None, segments[0].strip("`")
+
+
+_SCHEMA_QUALIFIED_SEGMENTS: Final[int] = 2

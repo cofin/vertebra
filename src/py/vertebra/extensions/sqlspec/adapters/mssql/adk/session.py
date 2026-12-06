@@ -488,13 +488,13 @@ class _MSSQLADKSessionSQLMixin:
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        rec = _row_to_session(row, deserializer=self._json_deserializer)
+        rec = self._row_to_session(row, deserializer=self._json_deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        return _row_to_event(row, deserializer=self._json_deserializer)
+        return self._row_to_event(row, deserializer=self._json_deserializer)
 
     def _update_session_state_sql_and_params(
         self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
@@ -539,7 +539,6 @@ class _MSSQLADKSessionSQLMixin:
         owner_id: Any | None,
         now: Any,
     ) -> WriteThenSelectStatements:
-        _ = now
         insert_sql, insert_params = self._create_session_sql_and_params(
             session_id, app_name, user_id, dict(state), owner_id
         )
@@ -558,7 +557,6 @@ class _MSSQLADKSessionSQLMixin:
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
-        _ = now
         return WriteThenSelectStatements(
             write_sql=self._get_session_touch_sql(),
             write_params=(app_name, user_id, session_id),
@@ -574,7 +572,6 @@ class _MSSQLADKSessionSQLMixin:
         state: Mapping[str, Any],
         now: Any,
     ) -> WriteThenSelectStatements:
-        _ = now
         return WriteThenSelectStatements(
             write_sql=self._update_session_state_sql(),
             write_params=(self._json_serializer(dict(state)), app_name, user_id, session_id),
@@ -593,6 +590,30 @@ class _MSSQLADKSessionSQLMixin:
 
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
         return mssql_json_dict(raw, deserializer=self._json_deserializer)
+
+    @staticmethod
+    def _row_to_session(row: Any, *, deserializer: Any = from_json) -> StoredSession:
+        return {
+            "id": str(mssql_row_value(row, "id", 0)),
+            "app_name": str(mssql_row_value(row, "app_name", 1)),
+            "user_id": str(mssql_row_value(row, "user_id", 2)),
+            "state": mssql_json_dict(mssql_row_value(row, "state", 3), deserializer=deserializer),
+            "create_time": mssql_ensure_utc(mssql_row_value(row, "create_time", 4)),
+            "update_time": mssql_ensure_utc(mssql_row_value(row, "update_time", 5)),
+        }
+
+    @staticmethod
+    def _row_to_event(row: Any, *, deserializer: Any = from_json) -> StoredEvent:
+        inv = mssql_row_value(row, "invocation_id", 4)
+        return {
+            "id": str(mssql_row_value(row, "id", 0)),
+            "app_name": str(mssql_row_value(row, "app_name", 1)),
+            "user_id": str(mssql_row_value(row, "user_id", 2)),
+            "session_id": str(mssql_row_value(row, "session_id", 3)),
+            "invocation_id": str(inv) if inv is not None else "",
+            "timestamp": mssql_ensure_utc(mssql_row_value(row, "timestamp", 5)),
+            "event_data": mssql_json_dict(mssql_row_value(row, "event_data", 6), deserializer=deserializer),
+        }
 
 
 class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
@@ -654,7 +675,6 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         row = driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
         sql, params, merged = self._merge_state_plan(
             row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
@@ -670,7 +690,6 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        _ = now
         row = driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
         sql, params, merged = self._merge_state_plan(
             row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
@@ -738,7 +757,6 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         row = await driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
         sql, params, merged = self._merge_state_plan(
             row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
@@ -754,34 +772,9 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        _ = now
         row = await driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
         sql, params, merged = self._merge_state_plan(
             row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
         )
         await driver.execute(sql, *params)
         return merged
-
-
-def _row_to_session(row: Any, *, deserializer: Any = from_json) -> StoredSession:
-    return {
-        "id": str(mssql_row_value(row, "id", 0)),
-        "app_name": str(mssql_row_value(row, "app_name", 1)),
-        "user_id": str(mssql_row_value(row, "user_id", 2)),
-        "state": mssql_json_dict(mssql_row_value(row, "state", 3), deserializer=deserializer),
-        "create_time": mssql_ensure_utc(mssql_row_value(row, "create_time", 4)),
-        "update_time": mssql_ensure_utc(mssql_row_value(row, "update_time", 5)),
-    }
-
-
-def _row_to_event(row: Any, *, deserializer: Any = from_json) -> StoredEvent:
-    inv = mssql_row_value(row, "invocation_id", 4)
-    return {
-        "id": str(mssql_row_value(row, "id", 0)),
-        "app_name": str(mssql_row_value(row, "app_name", 1)),
-        "user_id": str(mssql_row_value(row, "user_id", 2)),
-        "session_id": str(mssql_row_value(row, "session_id", 3)),
-        "invocation_id": str(inv) if inv is not None else "",
-        "timestamp": mssql_ensure_utc(mssql_row_value(row, "timestamp", 5)),
-        "event_data": mssql_json_dict(mssql_row_value(row, "event_data", 6), deserializer=deserializer),
-    }

@@ -222,10 +222,44 @@ class _SQLiteADKArtifactSQLMixin(_SQLiteADKCommonMixin):
         return select_sql, delete_sql, (cutoff,)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(row)
+        return self._row_to_stored_artifact(row)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _row_to_stored_artifact(row: Mapping[str, Any]) -> StoredArtifact:
+        """Convert a SQLite artifact row mapping into a ``StoredArtifact`` record."""
+        raw_session = row.get("session_id")
+        raw_meta = row.get("custom_metadata")
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(row["app_name"]),
+                "user_id": str(row["user_id"]),
+                "session_id": str(raw_session) if raw_session else None,
+                "filename": str(row["filename"]),
+                "version": int(row["version"]),
+                "mime_type": row.get("mime_type"),
+                "canonical_uri": str(row["canonical_uri"]),
+                "custom_metadata": from_json(raw_meta) if raw_meta else None,
+                "created_at": julian_to_datetime(row["created_at"]) or datetime.now(UTC),
+            },
+        )
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
+        """Convert a SQLite artifact row mapping into an ``ArtifactReference``."""
+        updated_val = row.get("updated") if row.get("updated") is not None else row.get("created_at")
+        raw_size = row.get("size")
+        return ArtifactReference(
+            uri=str(row["canonical_uri"]),
+            version=int(row["version"]),
+            content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
+            size=int(raw_size) if raw_size is not None else None,
+            updated=julian_to_datetime(updated_val) if updated_val is not None else None,
+            signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
+        )
 
 
 class SQLiteSyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -246,37 +280,3 @@ class SQLiteAsyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterAsyncADKArt
     def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQLite ADK artifact store."""
         super().__init__(config, read_config=read_config)
-
-
-def _row_to_stored_artifact(row: Mapping[str, Any]) -> StoredArtifact:
-    """Convert a SQLite artifact row mapping into a ``StoredArtifact`` record."""
-    raw_session = row.get("session_id")
-    raw_meta = row.get("custom_metadata")
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(row["app_name"]),
-            "user_id": str(row["user_id"]),
-            "session_id": str(raw_session) if raw_session else None,
-            "filename": str(row["filename"]),
-            "version": int(row["version"]),
-            "mime_type": row.get("mime_type"),
-            "canonical_uri": str(row["canonical_uri"]),
-            "custom_metadata": from_json(raw_meta) if raw_meta else None,
-            "created_at": julian_to_datetime(row["created_at"]) or datetime.now(UTC),
-        },
-    )
-
-
-def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
-    """Convert a SQLite artifact row mapping into an ``ArtifactReference``."""
-    updated_val = row.get("updated") if row.get("updated") is not None else row.get("created_at")
-    raw_size = row.get("size")
-    return ArtifactReference(
-        uri=str(row["canonical_uri"]),
-        version=int(row["version"]),
-        content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
-        size=int(raw_size) if raw_size is not None else None,
-        updated=julian_to_datetime(updated_val) if updated_val is not None else None,
-        signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
-    )

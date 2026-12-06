@@ -57,14 +57,6 @@ class MSSQLSyncDriver(BaseSyncDriver):
             self._data_dictionary = MSSQLSyncDataDictionary()
         return self._data_dictionary
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mssql_exception(exc)
-
     def create_savepoint(self, name: str) -> None:
         """Create a T-SQL savepoint via `SAVE TRANSACTION <name>`."""
         valid = validate_savepoint_name(name)
@@ -101,6 +93,14 @@ class MSSQLSyncDriver(BaseSyncDriver):
             cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
         )
 
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_mssql_exception(exc)
+
 
 class MSSQLAsyncDriver(BaseAsyncDriver):
     """Asynchronous SQL Server SQLSpec driver backed by Vertebra `AsyncMSSQLDriver` (`tsql`)."""
@@ -135,14 +135,6 @@ class MSSQLAsyncDriver(BaseAsyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = MSSQLAsyncDataDictionary()
         return self._data_dictionary
-
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mssql_exception(exc)
 
     async def create_savepoint(self, name: str) -> None:
         """Create a T-SQL savepoint asynchronously via `SAVE TRANSACTION <name>`."""
@@ -179,3 +171,11 @@ class MSSQLAsyncDriver(BaseAsyncDriver):
         return self.create_execution_result(
             cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
         )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_mssql_exception(exc)

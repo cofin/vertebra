@@ -249,10 +249,45 @@ class _MySQLADKArtifactSQLMixin:
         return is_mysql_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(row, deserializer=self._json_deserializer)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredArtifact:
+        """Decode a MySQL artifact row mapping into a ``StoredArtifact``."""
+        session_raw = row.get("session_id")
+        custom_raw = row.get("custom_metadata")
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(row["app_name"]),
+                "user_id": str(row["user_id"]),
+                "session_id": str(session_raw) if session_raw else None,
+                "filename": str(row["filename"]),
+                "version": int(row["version"]),
+                "mime_type": str(row["mime_type"]) if row.get("mime_type") is not None else None,
+                "canonical_uri": str(row["canonical_uri"]),
+                "custom_metadata": mysql_json_dict(custom_raw, deserializer=deserializer)
+                if custom_raw is not None
+                else None,
+                "created_at": ensure_utc(row["created_at"]),
+            },
+        )
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
+        """Decode a MySQL artifact row mapping into an ``ArtifactReference``."""
+        raw_updated = row.get("updated")
+        return ArtifactReference(
+            uri=str(row["canonical_uri"]),
+            version=int(row["version"]),
+            content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
+            size=int(row["size"]) if row.get("size") is not None else None,
+            updated=ensure_utc(raw_updated) if raw_updated is not None else None,
+            signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
+        )
 
 
 class MySQLSyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -273,38 +308,3 @@ class MySQLAsyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterAsyncADKArtif
     def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
-
-
-def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredArtifact:
-    """Decode a MySQL artifact row mapping into a ``StoredArtifact``."""
-    session_raw = row.get("session_id")
-    custom_raw = row.get("custom_metadata")
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(row["app_name"]),
-            "user_id": str(row["user_id"]),
-            "session_id": str(session_raw) if session_raw else None,
-            "filename": str(row["filename"]),
-            "version": int(row["version"]),
-            "mime_type": str(row["mime_type"]) if row.get("mime_type") is not None else None,
-            "canonical_uri": str(row["canonical_uri"]),
-            "custom_metadata": mysql_json_dict(custom_raw, deserializer=deserializer)
-            if custom_raw is not None
-            else None,
-            "created_at": ensure_utc(row["created_at"]),
-        },
-    )
-
-
-def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
-    """Decode a MySQL artifact row mapping into an ``ArtifactReference``."""
-    raw_updated = row.get("updated")
-    return ArtifactReference(
-        uri=str(row["canonical_uri"]),
-        version=int(row["version"]),
-        content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
-        size=int(row["size"]) if row.get("size") is not None else None,
-        updated=ensure_utc(raw_updated) if raw_updated is not None else None,
-        signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
-    )

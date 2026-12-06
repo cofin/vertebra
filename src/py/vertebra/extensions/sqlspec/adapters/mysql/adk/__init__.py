@@ -20,9 +20,6 @@ from vertebra.extensions.sqlspec.adapters.mysql.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "MySQLADKConfig",
     "MySQLAsyncADKArtifactStore",
@@ -32,6 +29,9 @@ __all__ = (
     "MySQLSyncADKMemoryStore",
     "MySQLSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class MySQLADKConfig(ADKConfig, total=False):

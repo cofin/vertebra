@@ -257,129 +257,6 @@ class OracleDriverFeatures(TypedDict):
     """Disable native Rust transport optimizations for compatibility fallback."""
 
 
-def _exec_sync(conn: Any, sql: str, params: dict[str, str] | None) -> None:
-    """Execute a synchronous checkout or release SQL block against a native connection."""
-    execute_fn = getattr(conn, "execute", None)
-    if not callable(execute_fn):
-        return
-    if params is not None:
-        execute_fn(sql, params)
-    else:
-        execute_fn(sql)
-
-
-async def _exec_async(conn: Any, sql: str, params: dict[str, str] | None) -> None:
-    """Execute an asynchronous checkout or release SQL block against a native connection."""
-    execute_fn = getattr(conn, "execute", None)
-    if not callable(execute_fn):
-        return
-    res = execute_fn(sql, params) if params is not None else execute_fn(sql)
-    if inspect.isawaitable(res):
-        await res
-
-
-def _rollback_connection_sync(conn: Any) -> None:
-    """Roll back any active synchronous transaction on a native Oracle connection."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-
-
-async def _rollback_connection_async(conn: Any) -> None:
-    """Roll back any active asynchronous transaction on a native Oracle connection."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-
-
-def _apply_checkout_sync(conn: Any, config: OracleSyncConfig, kwargs: Mapping[str, Any]) -> None:
-    """Apply `session_context_hook` and configured transaction priority on synchronous checkout."""
-    priority = kwargs.get("transaction_priority")
-    if priority is None:
-        priority = config.connection_config.get("transaction_priority")
-    if priority is not None:
-        apply_oracle_transaction_priority(conn, priority)
-    hook = config.driver_features.get("session_context_hook")
-    if hook is None:
-        return
-    if callable(hook):
-        hook(conn)
-        return
-    attrs, sql_ops = build_oracle_checkout_operations(hook)
-    apply_oracle_session_attrs(conn, attrs)
-    for sql, params in sql_ops:
-        _exec_sync(conn, sql, params)
-
-
-async def _apply_checkout_async(conn: Any, config: OracleAsyncConfig, kwargs: Mapping[str, Any]) -> None:
-    """Apply `session_context_hook` and configured transaction priority on asynchronous checkout."""
-    priority = kwargs.get("transaction_priority")
-    if priority is None:
-        priority = config.connection_config.get("transaction_priority")
-    if priority is not None:
-        apply_oracle_transaction_priority(conn, priority)
-    hook = config.driver_features.get("session_context_hook")
-    if hook is None:
-        return
-    if callable(hook):
-        res = hook(conn)
-        if inspect.isawaitable(res):
-            await res
-        return
-    attrs, sql_ops = build_oracle_checkout_operations(hook)
-    apply_oracle_session_attrs(conn, attrs)
-    for sql, params in sql_ops:
-        await _exec_async(conn, sql, params)
-
-
-def _apply_release_sync(conn: Any, config: OracleSyncConfig) -> None:
-    """Clear Oracle session context and run `DBMS_SESSION.RESET_PACKAGE` on synchronous release."""
-    hook = config.driver_features.get("session_context_hook")
-    reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
-    if not reset_on_release and hook is None:
-        return
-    clear_attr, sql_ops = build_oracle_release_operations(hook, reset_session_on_release=reset_on_release)
-    if clear_attr:
-        with contextlib.suppress(AttributeError):
-            conn.client_identifier = None
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if reset_on_release and callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-    for sql, params in sql_ops:
-        with contextlib.suppress(Exception):
-            _exec_sync(conn, sql, params)
-
-
-async def _apply_release_async(conn: Any, config: OracleAsyncConfig) -> None:
-    """Clear Oracle session context and run `DBMS_SESSION.RESET_PACKAGE` on asynchronous release."""
-    hook = config.driver_features.get("session_context_hook")
-    reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
-    if not reset_on_release and hook is None:
-        return
-    clear_attr, sql_ops = build_oracle_release_operations(hook, reset_session_on_release=reset_on_release)
-    if clear_attr:
-        with contextlib.suppress(AttributeError):
-            conn.client_identifier = None
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if reset_on_release and callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-    for sql, params in sql_ops:
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            await _exec_async(conn, sql, params)
-
-
 class OracleSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
 
@@ -407,7 +284,7 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
             current_tag = getattr(conn, "connection_tag", None)
             if requested_tag is not None and current_tag != requested_tag:
                 SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
-        _apply_checkout_sync(conn, self._config, self._kwargs)
+        self._apply_checkout_sync(conn, self._config, self._kwargs)
         return conn
 
     def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
@@ -421,10 +298,69 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
         return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
 
     def _rollback_conn(self, conn: Any) -> None:
-        _rollback_connection_sync(conn)
+        self._rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _apply_release_sync(conn, self._config)
+        self._apply_release_sync(conn, self._config)
+
+    @staticmethod
+    def _exec_sync(conn: Any, sql: str, params: dict[str, str] | None) -> None:
+        """Execute a synchronous checkout or release SQL block against a native connection."""
+        execute_fn = getattr(conn, "execute", None)
+        if not callable(execute_fn):
+            return
+        if params is not None:
+            execute_fn(sql, params)
+        else:
+            execute_fn(sql)
+
+    @staticmethod
+    def _rollback_connection_sync(conn: Any) -> None:
+        """Roll back any active synchronous transaction on a native Oracle connection."""
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with contextlib.suppress(Exception):
+                rollback_fn()
+
+    @staticmethod
+    def _apply_checkout_sync(conn: Any, config: OracleSyncConfig, kwargs: Mapping[str, Any]) -> None:
+        """Apply `session_context_hook` and configured transaction priority on synchronous checkout."""
+        priority = kwargs.get("transaction_priority")
+        if priority is None:
+            priority = config.connection_config.get("transaction_priority")
+        if priority is not None:
+            apply_oracle_transaction_priority(conn, priority)
+        hook = config.driver_features.get("session_context_hook")
+        if hook is None:
+            return
+        if callable(hook):
+            hook(conn)
+            return
+        attrs, sql_ops = build_oracle_checkout_operations(hook)
+        apply_oracle_session_attrs(conn, attrs)
+        for sql, params in sql_ops:
+            OracleSyncConnectionContext._exec_sync(conn, sql, params)
+
+    @staticmethod
+    def _apply_release_sync(conn: Any, config: OracleSyncConfig) -> None:
+        """Clear Oracle session context and run `DBMS_SESSION.RESET_PACKAGE` on synchronous release."""
+        hook = config.driver_features.get("session_context_hook")
+        reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
+        if not reset_on_release and hook is None:
+            return
+        clear_attr, sql_ops = build_oracle_release_operations(hook, reset_session_on_release=reset_on_release)
+        if clear_attr:
+            with contextlib.suppress(AttributeError):
+                conn.client_identifier = None
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if reset_on_release and callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+        for sql, params in sql_ops:
+            with contextlib.suppress(Exception):
+                OracleSyncConnectionContext._exec_sync(conn, sql, params)
 
 
 class OracleAsyncConnectionContext(_AsyncConnectionBase):
@@ -454,7 +390,7 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
             current_tag = getattr(conn, "connection_tag", None)
             if requested_tag is not None and current_tag != requested_tag:
                 await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
-        await _apply_checkout_async(conn, self._config, self._kwargs)
+        await self._apply_checkout_async(conn, self._config, self._kwargs)
         return conn
 
     def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
@@ -468,10 +404,74 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
         return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_connection_async(conn)
+        await self._rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _apply_release_async(conn, self._config)
+        await self._apply_release_async(conn, self._config)
+
+    @staticmethod
+    async def _exec_async(conn: Any, sql: str, params: dict[str, str] | None) -> None:
+        """Execute an asynchronous checkout or release SQL block against a native connection."""
+        execute_fn = getattr(conn, "execute", None)
+        if not callable(execute_fn):
+            return
+        res = execute_fn(sql, params) if params is not None else execute_fn(sql)
+        if inspect.isawaitable(res):
+            await res
+
+    @staticmethod
+    async def _rollback_connection_async(conn: Any) -> None:
+        """Roll back any active asynchronous transaction on a native Oracle connection."""
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = rollback_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+    @staticmethod
+    async def _apply_checkout_async(conn: Any, config: OracleAsyncConfig, kwargs: Mapping[str, Any]) -> None:
+        """Apply `session_context_hook` and configured transaction priority on asynchronous checkout."""
+        priority = kwargs.get("transaction_priority")
+        if priority is None:
+            priority = config.connection_config.get("transaction_priority")
+        if priority is not None:
+            apply_oracle_transaction_priority(conn, priority)
+        hook = config.driver_features.get("session_context_hook")
+        if hook is None:
+            return
+        if callable(hook):
+            res = hook(conn)
+            if inspect.isawaitable(res):
+                await res
+            return
+        attrs, sql_ops = build_oracle_checkout_operations(hook)
+        apply_oracle_session_attrs(conn, attrs)
+        for sql, params in sql_ops:
+            await OracleAsyncConnectionContext._exec_async(conn, sql, params)
+
+    @staticmethod
+    async def _apply_release_async(conn: Any, config: OracleAsyncConfig) -> None:
+        """Clear Oracle session context and run `DBMS_SESSION.RESET_PACKAGE` on asynchronous release."""
+        hook = config.driver_features.get("session_context_hook")
+        reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
+        if not reset_on_release and hook is None:
+            return
+        clear_attr, sql_ops = build_oracle_release_operations(hook, reset_session_on_release=reset_on_release)
+        if clear_attr:
+            with contextlib.suppress(AttributeError):
+                conn.client_identifier = None
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if reset_on_release and callable(reset_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+        for sql, params in sql_ops:
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                await OracleAsyncConnectionContext._exec_async(conn, sql, params)
 
 
 class OracleSyncSessionContext(_SyncSessionBase):
@@ -569,7 +569,6 @@ class OracleSyncSessionlessTransactionContext:
         exc_tb: TracebackType | None,
     ) -> Literal[False]:
         """Suspend on clean exit or roll back / suspend when exiting with an error."""
-        _ = exc_tb
         if self._driver.sessionless_transaction_id is None:
             return False
         if exc_type is None:
@@ -635,7 +634,6 @@ class OracleAsyncSessionlessTransactionContext:
         exc_tb: TracebackType | None,
     ) -> Literal[False]:
         """Suspend on clean exit or roll back / suspend when exiting with an error."""
-        _ = exc_tb
         if self._driver.sessionless_transaction_id is None:
             return False
         if exc_type is None:

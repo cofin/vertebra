@@ -43,12 +43,6 @@ __all__ = (
     "SpannerSyncADKMemoryStore",
 )
 
-_SPANNER_DISTANCE_FUNCTIONS: Final[dict[str, str]] = {
-    "COSINE": "APPROX_COSINE_DISTANCE",
-    "EUCLIDEAN": "EUCLIDEAN_DISTANCE",
-    "DOT_PRODUCT": "DOT_PRODUCT",
-}
-
 
 class _SpannerADKMemoryMixin:
     """Shared ScaNN vector, full-text ``TOKENIZE_FULLTEXT``, SQL RRF, and Spanner Graph helpers."""
@@ -105,7 +99,7 @@ class _SpannerADKMemoryMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter)
+        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
         params["top_k"] = int(top_k)
         distance_expr = self._vector_distance_expression(dialect)
         sql = (
@@ -130,7 +124,7 @@ class _SpannerADKMemoryMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter)
+        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
         params["query"] = query
         params["top_k"] = int(top_k)
         if dialect == "spangres":
@@ -163,7 +157,7 @@ class _SpannerADKMemoryMixin:
         """Build a case-insensitive ``LIKE`` text match query ordered by timestamp."""
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter)
+        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
         stripped = query.strip()
         params["pattern"] = f"%{stripped.lower()}%" if stripped else "%"
         params["top_k"] = int(top_k)
@@ -189,7 +183,7 @@ class _SpannerADKMemoryMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter)
+        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
         candidate_limit = max(int(top_k) * 2, 50)
         distance_expr = self._vector_distance_expression(dialect)
         params["candidate_limit"] = candidate_limit
@@ -280,7 +274,7 @@ class _SpannerADKMemoryMixin:
             store._enable_hybrid_search,
             store._enable_memory_graph,
             store._memory_graph_name,
-        ) = _extract_memory_store_options(config, store._memory_table)
+        ) = self._extract_memory_store_options(config, store._memory_table)
         store._json_serializer, store._json_deserializer = resolve_spanner_json_codecs(config)
 
     def _resolved_graph_name(self) -> str:
@@ -307,7 +301,7 @@ class _SpannerADKMemoryMixin:
 
     def _build_memory_table_ddl(self) -> list[str]:
         store = cast("Any", self)
-        return _memory_ddl_statements(
+        return self._memory_ddl_statements(
             store._config,
             store._memory_table,
             store._owner_id_column_ddl,
@@ -330,7 +324,7 @@ class _SpannerADKMemoryMixin:
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
         mapping = row if isinstance(row, Mapping) else dict(row)
-        return _row_to_stored_memory(mapping, deserializer=self._json_deserializer)
+        return self._row_to_stored_memory(mapping, deserializer=self._json_deserializer)
 
     @staticmethod
     def _inserted_row_count(res: Any) -> int:
@@ -456,7 +450,7 @@ class _SpannerADKMemoryMixin:
             if store._owner_id_column_name
             else None
         )
-        sql = _memory_insert_sql(table, dialect, owner_col)
+        sql = self._memory_insert_sql(table, dialect, owner_col)
         emb_raw = entry.get("embedding")
         params: dict[str, Any] = {
             "id": entry["id"],
@@ -510,6 +504,191 @@ class _SpannerADKMemoryMixin:
             clauses.append("scope = @scope")
             params["scope"] = scope
         return f"DELETE FROM {table} WHERE {' AND '.join(clauses)}", params
+
+    @staticmethod
+    def _row_to_stored_memory(
+        row: Mapping[str, Any],
+        *,
+        deserializer: Callable[[str], Any] = from_json,
+    ) -> StoredMemory:
+        emb_raw = row.get("embedding")
+        embedding: list[float] | None
+        if isinstance(emb_raw, str):
+            parsed_emb = deserializer(emb_raw)
+            embedding = [float(x) for x in parsed_emb] if isinstance(parsed_emb, Sequence) else None
+        elif isinstance(emb_raw, Sequence) and not isinstance(emb_raw, (bytes, bytearray, memoryview)):
+            embedding = [float(x) for x in emb_raw]
+        else:
+            embedding = None
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(row.get("id") or ""),
+                "session_id": str(row.get("session_id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "scope": str(row.get("scope") or "user"),
+                "event_id": str(row.get("event_id") or ""),
+                "author": row.get("author"),
+                "timestamp": parse_utc_timestamp(row.get("timestamp")),
+                "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
+                "content_text": str(row.get("content_text") or ""),
+                "metadata_json": (
+                    decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
+                    if row.get("metadata_json") is not None
+                    else None
+                ),
+                "inserted_at": parse_utc_timestamp(row.get("inserted_at")),
+                "embedding": embedding,
+            },
+        )
+
+    @staticmethod
+    def _memory_ddl_statements(
+        config: Any,
+        memory_table: str,
+        owner_id_ddl: str | None,
+        *,
+        vector_dimensions: int,
+        scann_num_leaves: int,
+        scann_tree_depth: int,
+        vector_distance_type: str,
+        use_fts: bool,
+        graph_name: str | None,
+        table_options: str | None,
+        ttl_days: int | None,
+    ) -> list[str]:
+        table = validate_spanner_identifier(memory_table, "memory_table")
+        dialect = config_dialect(config)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        dims = max(1, int(vector_dimensions))
+        leaves = max(1, int(scann_num_leaves))
+        ttl_clause = row_deletion_suffix(dialect, ttl_days, "inserted_at")
+        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        if dialect == "spangres":
+            return [
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "id VARCHAR(128) NOT NULL, "
+                "session_id VARCHAR(128) NOT NULL, "
+                "app_name VARCHAR(128) NOT NULL, "
+                "user_id VARCHAR(128) NOT NULL, "
+                f"{owner_col}"
+                "scope VARCHAR(32) NOT NULL DEFAULT 'user', "
+                "event_id VARCHAR(128) NOT NULL, "
+                "author VARCHAR(128), "
+                "timestamp TIMESTAMPTZ NOT NULL, "
+                "content_json JSONB NOT NULL, "
+                "content_text TEXT NOT NULL, "
+                "metadata_json JSONB, "
+                "inserted_at TIMESTAMPTZ NOT NULL, "
+                "embedding REAL[], "
+                "PRIMARY KEY (id)"
+                f"){ttl_clause}"
+            ]
+        base_name = table.replace(".", "_")
+        statements = [
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "id STRING(128) NOT NULL, "
+            "session_id STRING(128) NOT NULL, "
+            "app_name STRING(128) NOT NULL, "
+            "user_id STRING(128) NOT NULL, "
+            f"{owner_col}"
+            "scope STRING(32) NOT NULL DEFAULT 'user', "
+            "event_id STRING(128) NOT NULL, "
+            "author STRING(128), "
+            "timestamp TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
+            "content_json JSON NOT NULL, "
+            "content_text STRING(MAX) NOT NULL, "
+            "content_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(content_text)) HIDDEN, "
+            "metadata_json JSON, "
+            "inserted_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
+            f"embedding ARRAY<FLOAT32>(vector_length=>{dims})"
+            f") PRIMARY KEY (id){options_clause}{ttl_clause}",
+            f"CREATE VECTOR INDEX IF NOT EXISTS {base_name}_vec_idx ON {table}(embedding) "
+            "WHERE embedding IS NOT NULL "
+            f"OPTIONS (distance_type = '{vector_distance_type}', tree_depth = {scann_tree_depth}, num_leaves = {leaves})",
+        ]
+        if use_fts:
+            statements.append(f"CREATE SEARCH INDEX IF NOT EXISTS {base_name}_fts_idx ON {table}(content_tokens)")
+        if graph_name:
+            safe_graph = validate_spanner_identifier(graph_name, "graph_name")
+            statements.append(
+                f"CREATE OR REPLACE PROPERTY GRAPH {safe_graph} NODE TABLES ({table} KEY (id) LABEL Memory)"
+            )
+        return statements
+
+    @staticmethod
+    def _scope_sql_and_params(app_name: str, user_id: str, scope_filter: str) -> tuple[str, dict[str, Any]]:
+        if scope_filter == "user":
+            return "app_name = @app_name AND scope = 'user' AND user_id = @user_id", {
+                "app_name": app_name,
+                "user_id": user_id,
+            }
+        if scope_filter == "app":
+            return "app_name = @app_name AND scope = 'app'", {"app_name": app_name}
+        return "app_name = @app_name AND ((scope = 'user' AND user_id = @user_id) OR scope = 'app')", {
+            "app_name": app_name,
+            "user_id": user_id,
+        }
+
+    @staticmethod
+    def _memory_insert_sql(
+        table: str,
+        dialect: Literal["googlesql", "spangres"],
+        owner_col: str | None,
+    ) -> str:
+        content_expr = json_expr("content_json", dialect)
+        meta_expr = json_expr("metadata_json", dialect)
+        cols = (
+            "id, session_id, app_name, user_id"
+            + (f", {owner_col}" if owner_col else "")
+            + ", scope, event_id, author, timestamp, content_json, content_text, metadata_json, inserted_at, embedding"
+        )
+        vals = (
+            "@id, @session_id, @app_name, @user_id"
+            + (", @owner_id" if owner_col else "")
+            + f", @scope, @event_id, @author, @timestamp, {content_expr}, @content_text, {meta_expr}, @inserted_at, @embedding"
+        )
+        if dialect == "spangres":
+            return f"INSERT INTO {table} ({cols}) VALUES ({vals}) ON CONFLICT (id) DO NOTHING"
+        return (
+            f"MERGE INTO {table} AS target "
+            "USING (SELECT @id AS id) AS source ON target.id = source.id "
+            f"WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({vals})"
+        )
+
+    @staticmethod
+    def _extract_memory_store_options(
+        config: Any,
+        memory_table: str,
+    ) -> tuple[int, str | None, int | None, str, bool, int, bool, bool, str]:
+        adk = adk_settings(config)
+        raw_shard = adk.get("shard_count")
+        shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
+        raw_distance = str(adk.get("vector_distance_type") or "COSINE").upper()
+        if raw_distance not in _SPANNER_DISTANCE_FUNCTIONS:
+            msg = f"Unsupported Spanner vector_distance_type: {raw_distance!r}"
+            raise ValueError(msg)
+        raw_depth = adk.get("scann_tree_depth", 2)
+        scann_tree_depth = int(raw_depth) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 2
+        if scann_tree_depth not in {2, 3}:
+            msg = f"scann_tree_depth must be 2 or 3, got {scann_tree_depth!r}"
+            raise ValueError(msg)
+        raw_graph = adk.get("memory_graph_name")
+        base_name = validate_spanner_identifier(memory_table, "memory_table").replace(".", "_")
+        graph_name = str(raw_graph) if raw_graph else f"{base_name}_graph"
+        validate_spanner_identifier(graph_name, "memory_graph_name")
+        return (
+            shard_count,
+            cast("str | None", adk.get("memory_table_options")),
+            retention_ttl_days(adk, "memory_ttl_seconds"),
+            raw_distance,
+            bool(adk.get("vector_index_enabled", False)),
+            scann_tree_depth,
+            bool(adk.get("enable_hybrid_search", True)),
+            bool(adk.get("enable_memory_graph", False)),
+            graph_name,
+        )
 
 
 class SpannerSyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterSyncADKMemoryStore):
@@ -650,184 +829,8 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
         return [self._decode_memory_row(row) for row in rows]
 
 
-def _row_to_stored_memory(
-    row: Mapping[str, Any],
-    *,
-    deserializer: Callable[[str], Any] = from_json,
-) -> StoredMemory:
-    emb_raw = row.get("embedding")
-    embedding: list[float] | None
-    if isinstance(emb_raw, str):
-        parsed_emb = deserializer(emb_raw)
-        embedding = [float(x) for x in parsed_emb] if isinstance(parsed_emb, Sequence) else None
-    elif isinstance(emb_raw, Sequence) and not isinstance(emb_raw, (bytes, bytearray, memoryview)):
-        embedding = [float(x) for x in emb_raw]
-    else:
-        embedding = None
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(row.get("id") or ""),
-            "session_id": str(row.get("session_id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "scope": str(row.get("scope") or "user"),
-            "event_id": str(row.get("event_id") or ""),
-            "author": row.get("author"),
-            "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
-            "content_text": str(row.get("content_text") or ""),
-            "metadata_json": (
-                decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
-                if row.get("metadata_json") is not None
-                else None
-            ),
-            "inserted_at": parse_utc_timestamp(row.get("inserted_at")),
-            "embedding": embedding,
-        },
-    )
-
-
-def _memory_ddl_statements(
-    config: Any,
-    memory_table: str,
-    owner_id_ddl: str | None,
-    *,
-    vector_dimensions: int,
-    scann_num_leaves: int,
-    scann_tree_depth: int,
-    vector_distance_type: str,
-    use_fts: bool,
-    graph_name: str | None,
-    table_options: str | None,
-    ttl_days: int | None,
-) -> list[str]:
-    table = validate_spanner_identifier(memory_table, "memory_table")
-    dialect = config_dialect(config)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    dims = max(1, int(vector_dimensions))
-    leaves = max(1, int(scann_num_leaves))
-    ttl_clause = row_deletion_suffix(dialect, ttl_days, "inserted_at")
-    options_clause = f" OPTIONS ({table_options})" if table_options else ""
-    if dialect == "spangres":
-        return [
-            f"CREATE TABLE IF NOT EXISTS {table} ("
-            "id VARCHAR(128) NOT NULL, "
-            "session_id VARCHAR(128) NOT NULL, "
-            "app_name VARCHAR(128) NOT NULL, "
-            "user_id VARCHAR(128) NOT NULL, "
-            f"{owner_col}"
-            "scope VARCHAR(32) NOT NULL DEFAULT 'user', "
-            "event_id VARCHAR(128) NOT NULL, "
-            "author VARCHAR(128), "
-            "timestamp TIMESTAMPTZ NOT NULL, "
-            "content_json JSONB NOT NULL, "
-            "content_text TEXT NOT NULL, "
-            "metadata_json JSONB, "
-            "inserted_at TIMESTAMPTZ NOT NULL, "
-            "embedding REAL[], "
-            "PRIMARY KEY (id)"
-            f"){ttl_clause}"
-        ]
-    base_name = table.replace(".", "_")
-    statements = [
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "id STRING(128) NOT NULL, "
-        "session_id STRING(128) NOT NULL, "
-        "app_name STRING(128) NOT NULL, "
-        "user_id STRING(128) NOT NULL, "
-        f"{owner_col}"
-        "scope STRING(32) NOT NULL DEFAULT 'user', "
-        "event_id STRING(128) NOT NULL, "
-        "author STRING(128), "
-        "timestamp TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
-        "content_json JSON NOT NULL, "
-        "content_text STRING(MAX) NOT NULL, "
-        "content_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(content_text)) HIDDEN, "
-        "metadata_json JSON, "
-        "inserted_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true), "
-        f"embedding ARRAY<FLOAT32>(vector_length=>{dims})"
-        f") PRIMARY KEY (id){options_clause}{ttl_clause}",
-        f"CREATE VECTOR INDEX IF NOT EXISTS {base_name}_vec_idx ON {table}(embedding) "
-        "WHERE embedding IS NOT NULL "
-        f"OPTIONS (distance_type = '{vector_distance_type}', tree_depth = {scann_tree_depth}, num_leaves = {leaves})",
-    ]
-    if use_fts:
-        statements.append(f"CREATE SEARCH INDEX IF NOT EXISTS {base_name}_fts_idx ON {table}(content_tokens)")
-    if graph_name:
-        safe_graph = validate_spanner_identifier(graph_name, "graph_name")
-        statements.append(f"CREATE OR REPLACE PROPERTY GRAPH {safe_graph} NODE TABLES ({table} KEY (id) LABEL Memory)")
-    return statements
-
-
-def _scope_sql_and_params(app_name: str, user_id: str, scope_filter: str) -> tuple[str, dict[str, Any]]:
-    if scope_filter == "user":
-        return "app_name = @app_name AND scope = 'user' AND user_id = @user_id", {
-            "app_name": app_name,
-            "user_id": user_id,
-        }
-    if scope_filter == "app":
-        return "app_name = @app_name AND scope = 'app'", {"app_name": app_name}
-    return "app_name = @app_name AND ((scope = 'user' AND user_id = @user_id) OR scope = 'app')", {
-        "app_name": app_name,
-        "user_id": user_id,
-    }
-
-
-def _memory_insert_sql(
-    table: str,
-    dialect: Literal["googlesql", "spangres"],
-    owner_col: str | None,
-) -> str:
-    content_expr = json_expr("content_json", dialect)
-    meta_expr = json_expr("metadata_json", dialect)
-    cols = (
-        "id, session_id, app_name, user_id"
-        + (f", {owner_col}" if owner_col else "")
-        + ", scope, event_id, author, timestamp, content_json, content_text, metadata_json, inserted_at, embedding"
-    )
-    vals = (
-        "@id, @session_id, @app_name, @user_id"
-        + (", @owner_id" if owner_col else "")
-        + f", @scope, @event_id, @author, @timestamp, {content_expr}, @content_text, {meta_expr}, @inserted_at, @embedding"
-    )
-    if dialect == "spangres":
-        return f"INSERT INTO {table} ({cols}) VALUES ({vals}) ON CONFLICT (id) DO NOTHING"
-    return (
-        f"MERGE INTO {table} AS target "
-        "USING (SELECT @id AS id) AS source ON target.id = source.id "
-        f"WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({vals})"
-    )
-
-
-def _extract_memory_store_options(
-    config: Any,
-    memory_table: str,
-) -> tuple[int, str | None, int | None, str, bool, int, bool, bool, str]:
-    adk = adk_settings(config)
-    raw_shard = adk.get("shard_count")
-    shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
-    raw_distance = str(adk.get("vector_distance_type") or "COSINE").upper()
-    if raw_distance not in _SPANNER_DISTANCE_FUNCTIONS:
-        msg = f"Unsupported Spanner vector_distance_type: {raw_distance!r}"
-        raise ValueError(msg)
-    raw_depth = adk.get("scann_tree_depth", 2)
-    scann_tree_depth = int(raw_depth) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 2
-    if scann_tree_depth not in {2, 3}:
-        msg = f"scann_tree_depth must be 2 or 3, got {scann_tree_depth!r}"
-        raise ValueError(msg)
-    raw_graph = adk.get("memory_graph_name")
-    base_name = validate_spanner_identifier(memory_table, "memory_table").replace(".", "_")
-    graph_name = str(raw_graph) if raw_graph else f"{base_name}_graph"
-    validate_spanner_identifier(graph_name, "memory_graph_name")
-    return (
-        shard_count,
-        cast("str | None", adk.get("memory_table_options")),
-        retention_ttl_days(adk, "memory_ttl_seconds"),
-        raw_distance,
-        bool(adk.get("vector_index_enabled", False)),
-        scann_tree_depth,
-        bool(adk.get("enable_hybrid_search", True)),
-        bool(adk.get("enable_memory_graph", False)),
-        graph_name,
-    )
+_SPANNER_DISTANCE_FUNCTIONS: Final[dict[str, str]] = {
+    "COSINE": "APPROX_COSINE_DISTANCE",
+    "EUCLIDEAN": "EUCLIDEAN_DISTANCE",
+    "DOT_PRODUCT": "DOT_PRODUCT",
+}

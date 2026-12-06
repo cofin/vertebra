@@ -38,10 +38,6 @@ __all__ = (
     "BigQuerySyncDataDictionary",
 )
 
-_BQ_PROJECT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
-_BQ_DATASET_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
-_BQ_REGION_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-
 
 class BigQueryMetadataScope(_UpstreamBigQueryMetadataScope):
     """Validated BigQuery dataset and region scope used to format ``INFORMATION_SCHEMA`` queries."""
@@ -223,6 +219,11 @@ class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
             include_dependencies=include_dependencies,
             redact=redact,
         )
+
+
+_BQ_PROJECT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+_BQ_DATASET_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+_BQ_REGION_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def _resolve_effective_schema(driver: Any, schema: str | None) -> str | None:

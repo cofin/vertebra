@@ -54,8 +54,6 @@ __all__ = (
     "OracleSyncADKStore",
 )
 
-_MAX_STATE_MERGE_ATTEMPTS: Final[int] = 8
-
 
 class _OracleADKSessionSQLMixin:
     """Shared Oracle DDL and named-bind SQL builders for sync/async ADK session stores."""
@@ -95,19 +93,21 @@ class _OracleADKSessionSQLMixin:
         )
 
     def _build_sessions_ddl(self, storage_mode: str) -> str:
-        return _sessions_ddl(self._session_table, self._owner_id_column_ddl, storage_mode, adk_settings(self._config))
+        return self._sessions_ddl(
+            self._session_table, self._owner_id_column_ddl, storage_mode, adk_settings(self._config)
+        )
 
     def _build_events_ddl(self, storage_mode: str) -> str:
-        return _events_ddl(self._events_table, self._session_table, storage_mode, adk_settings(self._config))
+        return self._events_ddl(self._events_table, self._session_table, storage_mode, adk_settings(self._config))
 
     def _build_app_states_ddl(self, storage_mode: str) -> str:
-        return _app_states_ddl(self._app_state_table, storage_mode, adk_settings(self._config))
+        return self._app_states_ddl(self._app_state_table, storage_mode, adk_settings(self._config))
 
     def _build_user_states_ddl(self, storage_mode: str) -> str:
-        return _user_states_ddl(self._user_state_table, storage_mode, adk_settings(self._config))
+        return self._user_states_ddl(self._user_state_table, storage_mode, adk_settings(self._config))
 
     def _build_metadata_ddl(self) -> str:
-        return _metadata_ddl(self._metadata_table)
+        return self._metadata_ddl(self._metadata_table)
 
     def _drop_app_states_table_sql(self) -> str:
         return plsql_ignore_missing(f"DROP TABLE {oracle_table_ref(self._app_state_table)}")
@@ -346,7 +346,7 @@ class _OracleADKSessionSQLMixin:
         return oracle_row_value(row, name, index)
 
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
-        return _decode_json_dict(raw, deserializer=self._json_deserializer)
+        return self._decode_json_dict(raw, deserializer=self._json_deserializer)
 
     def _decode_session_row(
         self,
@@ -356,7 +356,7 @@ class _OracleADKSessionSQLMixin:
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        return _row_to_stored_session(
+        return self._row_to_stored_session(
             row,
             deserializer=self._json_deserializer,
             app_state=app_state,
@@ -365,7 +365,7 @@ class _OracleADKSessionSQLMixin:
         )
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        return _row_to_stored_event(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_event(row, deserializer=self._json_deserializer)
 
     def _create_session_plan(
         self,
@@ -376,7 +376,6 @@ class _OracleADKSessionSQLMixin:
         owner_id: Any | None,
         now: Any,
     ) -> WriteStatement:
-        _ = now
         sql, params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
         return WriteStatement(sql=sql, params=params)
 
@@ -386,7 +385,6 @@ class _OracleADKSessionSQLMixin:
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
-        _ = now
         params = {"app_name": app_name, "user_id": user_id, "id": session_id}
         return WriteThenSelectStatements(
             write_sql=self._touch_session_sql(),
@@ -403,7 +401,6 @@ class _OracleADKSessionSQLMixin:
         state: Mapping[str, Any],
         now: Any,
     ) -> WriteThenSelectStatements:
-        _ = now
         update_sql, update_params = self._update_session_state_sql_and_params(app_name, user_id, session_id, state)
         return WriteThenSelectStatements(
             write_sql=update_sql,
@@ -441,10 +438,164 @@ class _OracleADKSessionSQLMixin:
         if row is None:
             merged = dict(delta)
         else:
-            existing = _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
+            existing = self._decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
             merged = {**existing, **delta}
         merged_json = oracle_json_dumps(merged, serializer=self._json_serializer)
         return merged, {**key_params, "state": merged_json}
+
+    @staticmethod
+    def _decode_json_dict(raw: Any, *, deserializer: Any = None) -> dict[str, Any]:
+        """Decode an Oracle JSON, BLOB, or LOB payload into a dictionary."""
+        if raw is None:
+            return {}
+        read_fn = getattr(raw, "read", None)
+        if callable(read_fn):
+            raw = read_fn()
+        decoded = oracle_json_loads(raw, deserializer=deserializer)
+        return dict(decoded) if isinstance(decoded, Mapping) else {}
+
+    @staticmethod
+    def _sessions_ddl(
+        session_table: str, owner_id_ddl: str | None, storage_mode: str, adk_cfg: Mapping[str, Any]
+    ) -> str:
+        """Build PL/SQL idempotent DDL for Oracle ADK sessions table."""
+        table_ref = oracle_table_ref(session_table)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
+        features = oracle_adk_table_features(adk_cfg, "session")
+        idx_app = oracle_index_name("idx", session_table, "app_usr")
+        idx_upd = oracle_index_name("idx", session_table, "upd")
+        return "\n".join(
+            [
+                plsql_ignore_exists(
+                    f"CREATE TABLE {table_ref} ("
+                    "id VARCHAR2(128) PRIMARY KEY, "
+                    "app_name VARCHAR2(128) NOT NULL, "
+                    "user_id VARCHAR2(128) NOT NULL, "
+                    f"{owner_col}"
+                    f"{state_col}, "
+                    "create_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+                    "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
+                    f"){features}"
+                ),
+                plsql_ignore_exists(f"CREATE INDEX {idx_app} ON {table_ref} (app_name, user_id)"),
+                plsql_ignore_exists(f"CREATE INDEX {idx_upd} ON {table_ref} (update_time DESC)"),
+            ]
+        )
+
+    @staticmethod
+    def _events_ddl(events_table: str, session_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
+        """Build PL/SQL idempotent DDL for Oracle ADK events table."""
+        events_ref = oracle_table_ref(events_table)
+        sessions_ref = oracle_table_ref(session_table)
+        event_col = oracle_json_column_ddl("event_data", storage_mode, not_null=True)
+        fk_name = oracle_index_name("fk", events_table, "sess")
+        idx_sess = oracle_index_name("idx", events_table, "sess")
+        idx_inv = oracle_index_name("idx", events_table, "inv")
+        idx_ts = oracle_index_name("idx", events_table, "ts")
+        features = oracle_adk_table_features(adk_cfg, "events")
+        return "\n".join(
+            [
+                plsql_ignore_exists(
+                    f"CREATE TABLE {events_ref} ("
+                    "id VARCHAR2(128) PRIMARY KEY, "
+                    "app_name VARCHAR2(128) NOT NULL, "
+                    "user_id VARCHAR2(128) NOT NULL, "
+                    "session_id VARCHAR2(128) NOT NULL, "
+                    "invocation_id VARCHAR2(256), "
+                    "timestamp TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+                    f"{event_col}, "
+                    f"CONSTRAINT {fk_name} FOREIGN KEY (session_id) REFERENCES {sessions_ref}(id) ON DELETE CASCADE"
+                    f"){features}"
+                ),
+                plsql_ignore_exists(f"CREATE INDEX {idx_sess} ON {events_ref} (session_id, timestamp ASC)"),
+                plsql_ignore_exists(f"CREATE INDEX {idx_inv} ON {events_ref} (invocation_id)"),
+                plsql_ignore_exists(f"CREATE INDEX {idx_ts} ON {events_ref} (app_name, timestamp ASC)"),
+            ]
+        )
+
+    @staticmethod
+    def _app_states_ddl(app_state_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
+        """Build PL/SQL idempotent DDL for Oracle app states table."""
+        table_ref = oracle_table_ref(app_state_table)
+        state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
+        features = oracle_adk_table_features(adk_cfg, "app_state")
+        return plsql_ignore_exists(
+            f"CREATE TABLE {table_ref} ("
+            "app_name VARCHAR2(128) PRIMARY KEY, "
+            f"{state_col}, "
+            "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
+            f"){features}"
+        )
+
+    @staticmethod
+    def _user_states_ddl(user_state_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
+        """Build PL/SQL idempotent DDL for Oracle user states table."""
+        table_ref = oracle_table_ref(user_state_table)
+        state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
+        features = oracle_adk_table_features(adk_cfg, "user_state")
+        return plsql_ignore_exists(
+            f"CREATE TABLE {table_ref} ("
+            "app_name VARCHAR2(128) NOT NULL, "
+            "user_id VARCHAR2(128) NOT NULL, "
+            f"{state_col}, "
+            "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+            "PRIMARY KEY (app_name, user_id)"
+            f"){features}"
+        )
+
+    @staticmethod
+    def _metadata_ddl(metadata_table: str) -> str:
+        """Build PL/SQL idempotent DDL for Oracle ADK metadata table."""
+        table_ref = oracle_table_ref(metadata_table)
+        return plsql_ignore_exists(
+            f"CREATE TABLE {table_ref} ("
+            "key VARCHAR2(255) PRIMARY KEY, "
+            "value CLOB NOT NULL, "
+            "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
+            ")"
+        )
+
+    @staticmethod
+    def _row_to_stored_session(
+        row: Any,
+        *,
+        deserializer: Any = None,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        """Decode an Oracle session row into a ``StoredSession`` dictionary."""
+        persisted_state = _OracleADKSessionSQLMixin._decode_json_dict(
+            oracle_row_value(row, "state", 3), deserializer=deserializer
+        )
+        resolved_state = merge_scoped_state(persisted_state, app_state, user_state) if merge_scopes else persisted_state
+        return StoredSession(
+            id=str(oracle_row_value(row, "id", 0)),
+            app_name=str(oracle_row_value(row, "app_name", 1)),
+            user_id=str(oracle_row_value(row, "user_id", 2)),
+            state=resolved_state,
+            create_time=oracle_ensure_utc(oracle_row_value(row, "create_time", 4)),
+            update_time=oracle_ensure_utc(oracle_row_value(row, "update_time", 5)),
+        )
+
+    @staticmethod
+    def _row_to_stored_event(row: Any, *, deserializer: Any = None) -> StoredEvent:
+        """Decode an Oracle event row into a ``StoredEvent`` dictionary."""
+        raw_data = oracle_row_value(row, "event_data", 6)
+        read_fn = getattr(raw_data, "read", None)
+        if callable(read_fn):
+            raw_data = read_fn()
+        decoded = oracle_json_loads(raw_data, deserializer=deserializer) if raw_data is not None else {}
+        return StoredEvent(
+            id=str(oracle_row_value(row, "id", 0)),
+            session_id=str(oracle_row_value(row, "session_id", 1)),
+            app_name=str(oracle_row_value(row, "app_name", 2)),
+            user_id=str(oracle_row_value(row, "user_id", 3)),
+            invocation_id=oracle_row_value(row, "invocation_id", 4),
+            timestamp=oracle_ensure_utc(oracle_row_value(row, "timestamp", 5)),
+            event_data=decoded if isinstance(decoded, dict) else {},
+        )
 
 
 class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
@@ -501,7 +652,6 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         return self._apply_state_delta_with_driver(
             driver, self._app_state_table, ("app_name",), {"app_name": app_name}, delta
         )
@@ -509,7 +659,6 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def _merge_user_state_delta_sync(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         return self._apply_state_delta_with_driver(
             driver,
             self._user_state_table,
@@ -598,7 +747,6 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         return await self._apply_state_delta_with_driver(
             driver, self._app_state_table, ("app_name",), {"app_name": app_name}, delta
         )
@@ -606,7 +754,6 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _merge_user_state_delta_async(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         return await self._apply_state_delta_with_driver(
             driver,
             self._user_state_table,
@@ -641,151 +788,4 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
         raise SerializationConflictError(msg)
 
 
-def _decode_json_dict(raw: Any, *, deserializer: Any = None) -> dict[str, Any]:
-    """Decode an Oracle JSON, BLOB, or LOB payload into a dictionary."""
-    if raw is None:
-        return {}
-    read_fn = getattr(raw, "read", None)
-    if callable(read_fn):
-        raw = read_fn()
-    decoded = oracle_json_loads(raw, deserializer=deserializer)
-    return dict(decoded) if isinstance(decoded, Mapping) else {}
-
-
-def _sessions_ddl(session_table: str, owner_id_ddl: str | None, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
-    """Build PL/SQL idempotent DDL for Oracle ADK sessions table."""
-    table_ref = oracle_table_ref(session_table)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
-    features = oracle_adk_table_features(adk_cfg, "session")
-    idx_app = oracle_index_name("idx", session_table, "app_usr")
-    idx_upd = oracle_index_name("idx", session_table, "upd")
-    return "\n".join(
-        [
-            plsql_ignore_exists(
-                f"CREATE TABLE {table_ref} ("
-                "id VARCHAR2(128) PRIMARY KEY, "
-                "app_name VARCHAR2(128) NOT NULL, "
-                "user_id VARCHAR2(128) NOT NULL, "
-                f"{owner_col}"
-                f"{state_col}, "
-                "create_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
-                "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
-                f"){features}"
-            ),
-            plsql_ignore_exists(f"CREATE INDEX {idx_app} ON {table_ref} (app_name, user_id)"),
-            plsql_ignore_exists(f"CREATE INDEX {idx_upd} ON {table_ref} (update_time DESC)"),
-        ]
-    )
-
-
-def _events_ddl(events_table: str, session_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
-    """Build PL/SQL idempotent DDL for Oracle ADK events table."""
-    events_ref = oracle_table_ref(events_table)
-    sessions_ref = oracle_table_ref(session_table)
-    event_col = oracle_json_column_ddl("event_data", storage_mode, not_null=True)
-    fk_name = oracle_index_name("fk", events_table, "sess")
-    idx_sess = oracle_index_name("idx", events_table, "sess")
-    idx_inv = oracle_index_name("idx", events_table, "inv")
-    idx_ts = oracle_index_name("idx", events_table, "ts")
-    features = oracle_adk_table_features(adk_cfg, "events")
-    return "\n".join(
-        [
-            plsql_ignore_exists(
-                f"CREATE TABLE {events_ref} ("
-                "id VARCHAR2(128) PRIMARY KEY, "
-                "app_name VARCHAR2(128) NOT NULL, "
-                "user_id VARCHAR2(128) NOT NULL, "
-                "session_id VARCHAR2(128) NOT NULL, "
-                "invocation_id VARCHAR2(256), "
-                "timestamp TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
-                f"{event_col}, "
-                f"CONSTRAINT {fk_name} FOREIGN KEY (session_id) REFERENCES {sessions_ref}(id) ON DELETE CASCADE"
-                f"){features}"
-            ),
-            plsql_ignore_exists(f"CREATE INDEX {idx_sess} ON {events_ref} (session_id, timestamp ASC)"),
-            plsql_ignore_exists(f"CREATE INDEX {idx_inv} ON {events_ref} (invocation_id)"),
-            plsql_ignore_exists(f"CREATE INDEX {idx_ts} ON {events_ref} (app_name, timestamp ASC)"),
-        ]
-    )
-
-
-def _app_states_ddl(app_state_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
-    """Build PL/SQL idempotent DDL for Oracle app states table."""
-    table_ref = oracle_table_ref(app_state_table)
-    state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
-    features = oracle_adk_table_features(adk_cfg, "app_state")
-    return plsql_ignore_exists(
-        f"CREATE TABLE {table_ref} ("
-        "app_name VARCHAR2(128) PRIMARY KEY, "
-        f"{state_col}, "
-        "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
-        f"){features}"
-    )
-
-
-def _user_states_ddl(user_state_table: str, storage_mode: str, adk_cfg: Mapping[str, Any]) -> str:
-    """Build PL/SQL idempotent DDL for Oracle user states table."""
-    table_ref = oracle_table_ref(user_state_table)
-    state_col = oracle_json_column_ddl("state", storage_mode, not_null=True)
-    features = oracle_adk_table_features(adk_cfg, "user_state")
-    return plsql_ignore_exists(
-        f"CREATE TABLE {table_ref} ("
-        "app_name VARCHAR2(128) NOT NULL, "
-        "user_id VARCHAR2(128) NOT NULL, "
-        f"{state_col}, "
-        "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
-        "PRIMARY KEY (app_name, user_id)"
-        f"){features}"
-    )
-
-
-def _metadata_ddl(metadata_table: str) -> str:
-    """Build PL/SQL idempotent DDL for Oracle ADK metadata table."""
-    table_ref = oracle_table_ref(metadata_table)
-    return plsql_ignore_exists(
-        f"CREATE TABLE {table_ref} ("
-        "key VARCHAR2(255) PRIMARY KEY, "
-        "value CLOB NOT NULL, "
-        "update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL"
-        ")"
-    )
-
-
-def _row_to_stored_session(
-    row: Any,
-    *,
-    deserializer: Any = None,
-    app_state: dict[str, Any] | None = None,
-    user_state: dict[str, Any] | None = None,
-    merge_scopes: bool = False,
-) -> StoredSession:
-    """Decode an Oracle session row into a ``StoredSession`` dictionary."""
-    persisted_state = _decode_json_dict(oracle_row_value(row, "state", 3), deserializer=deserializer)
-    resolved_state = merge_scoped_state(persisted_state, app_state, user_state) if merge_scopes else persisted_state
-    return StoredSession(
-        id=str(oracle_row_value(row, "id", 0)),
-        app_name=str(oracle_row_value(row, "app_name", 1)),
-        user_id=str(oracle_row_value(row, "user_id", 2)),
-        state=resolved_state,
-        create_time=oracle_ensure_utc(oracle_row_value(row, "create_time", 4)),
-        update_time=oracle_ensure_utc(oracle_row_value(row, "update_time", 5)),
-    )
-
-
-def _row_to_stored_event(row: Any, *, deserializer: Any = None) -> StoredEvent:
-    """Decode an Oracle event row into a ``StoredEvent`` dictionary."""
-    raw_data = oracle_row_value(row, "event_data", 6)
-    read_fn = getattr(raw_data, "read", None)
-    if callable(read_fn):
-        raw_data = read_fn()
-    decoded = oracle_json_loads(raw_data, deserializer=deserializer) if raw_data is not None else {}
-    return StoredEvent(
-        id=str(oracle_row_value(row, "id", 0)),
-        session_id=str(oracle_row_value(row, "session_id", 1)),
-        app_name=str(oracle_row_value(row, "app_name", 2)),
-        user_id=str(oracle_row_value(row, "user_id", 3)),
-        invocation_id=oracle_row_value(row, "invocation_id", 4),
-        timestamp=oracle_ensure_utc(oracle_row_value(row, "timestamp", 5)),
-        event_data=decoded if isinstance(decoded, dict) else {},
-    )
+_MAX_STATE_MERGE_ATTEMPTS: Final[int] = 8

@@ -91,15 +91,11 @@ __all__ = (
 )
 
 ADAPTER_NAME: Final[str] = "vertebra_spanner"
-
 DEFAULT_SPANNER_SCOPES: Final[tuple[str, ...]] = (
     "https://www.googleapis.com/auth/spanner.data",
     "https://www.googleapis.com/auth/spanner.admin",
     "https://www.googleapis.com/auth/cloud-platform",
 )
-
-_SAFE_TABLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
-_SPANNER_SCHEMES: Final[tuple[str, ...]] = ("spanner", "spangres")
 
 
 def normalize_spanner_dialect(value: Any) -> Literal["googlesql", "spangres"]:
@@ -186,19 +182,6 @@ def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
     )
 
 
-def _format_typed_element(value: Any) -> Any:
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return base64.b64encode(bytes(value)).decode("ascii")
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    if isinstance(value, date):
-        return value.isoformat()
-    return value
-
-
 def encode_typed_spanner_value(value: Any) -> Any:
     """Convert SQLSpec ``TypedParameter`` or native Python values into Rust Spanner JSON descriptors."""
     if isinstance(value, TypedParameter):
@@ -236,15 +219,6 @@ def encode_typed_spanner_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [encode_typed_spanner_value(item) for item in value]
     return value
-
-
-def _normalize_spangres_key(key: Any) -> str:
-    text = str(key).lstrip("@")
-    if text.startswith("$") and text[1:].isdigit():
-        return f"p{text[1:]}"
-    if text.isdigit():
-        return f"p{text}"
-    return text
 
 
 def encode_spanner_parameters(
@@ -295,11 +269,6 @@ def compile_spanner_statement(statement: SQL, *, dialect: str) -> tuple[str, str
     if encoded is None:
         return sql, None
     return sql, SpannerCore.encode_parameters_json(encoded, dialect=norm_dialect)
-
-
-def _is_google_api_exception(exc: BaseException) -> bool:
-    """Check whether ``exc`` originates from ``google.api_core`` or ``google.cloud`` without importing them."""
-    return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
 
 
 def map_native_database_exception(exc: BaseException) -> Exception | None:
@@ -620,7 +589,6 @@ class SpannerConnectionShim:
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Execute a SQL query or DML statement over ``SyncSpannerDriver``."""
-        _ = kwargs
         stripped = sql.strip().upper()
         if stripped.startswith(("SELECT", "WITH", "GRAPH")):
             return list(self._driver.select(sql, params))
@@ -638,17 +606,6 @@ class SpannerConnectionShim:
     def close(self) -> None:
         """Close the wrapped ``SyncSpannerDriver``."""
         self._driver.close()
-
-
-def _validate_dsn_scheme(dsn: str) -> None:
-    if "://" not in dsn:
-        msg = f"Invalid Spanner DSN {dsn!r}: expected spanner:// or spangres://"
-        raise ImproperConfigurationError(msg)
-    scheme = dsn.partition("://")[0].lower()
-    base = scheme.split("+", 1)[0]
-    if base not in _SPANNER_SCHEMES:
-        msg = f"Unsupported Spanner DSN scheme {scheme!r}; expected 'spanner://' or 'spangres://'"
-        raise ImproperConfigurationError(msg)
 
 
 def resolve_spanner_config(
@@ -726,6 +683,48 @@ def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectS
         return ObjectStoreBackend(backend)
     msg = f"Unsupported Spanner storage_backend: {backend!r}"
     raise ImproperConfigurationError(msg)
+
+
+_SAFE_TABLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_SPANNER_SCHEMES: Final[tuple[str, ...]] = ("spanner", "spangres")
+
+
+def _format_typed_element(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def _normalize_spangres_key(key: Any) -> str:
+    text = str(key).lstrip("@")
+    if text.startswith("$") and text[1:].isdigit():
+        return f"p{text[1:]}"
+    if text.isdigit():
+        return f"p{text}"
+    return text
+
+
+def _is_google_api_exception(exc: BaseException) -> bool:
+    """Check whether ``exc`` originates from ``google.api_core`` or ``google.cloud`` without importing them."""
+    return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
+
+
+def _validate_dsn_scheme(dsn: str) -> None:
+    if "://" not in dsn:
+        msg = f"Invalid Spanner DSN {dsn!r}: expected spanner:// or spangres://"
+        raise ImproperConfigurationError(msg)
+    scheme = dsn.partition("://")[0].lower()
+    base = scheme.split("+", 1)[0]
+    if base not in _SPANNER_SCHEMES:
+        msg = f"Unsupported Spanner DSN scheme {scheme!r}; expected 'spanner://' or 'spangres://'"
+        raise ImproperConfigurationError(msg)
 
 
 def _apply_spanner_overrides(

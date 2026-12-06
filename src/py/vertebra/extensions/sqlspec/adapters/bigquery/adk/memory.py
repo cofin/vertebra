@@ -87,7 +87,9 @@ class _BigQueryADKMemoryMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter, require_partition_filter=require_filter)
+        where, params = self._scope_sql_and_params(
+            app_name, user_id, scope_filter, require_partition_filter=require_filter
+        )
         params["top_k"] = top_k
         sql = (
             "SELECT base.id, base.session_id, base.app_name, base.user_id, base.scope, base.event_id, "
@@ -112,7 +114,9 @@ class _BigQueryADKMemoryMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter, require_partition_filter=require_filter)
+        where, params = self._scope_sql_and_params(
+            app_name, user_id, scope_filter, require_partition_filter=require_filter
+        )
         params["query"] = query
         params["top_k"] = top_k
         sql = (
@@ -136,7 +140,9 @@ class _BigQueryADKMemoryMixin:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
         _, _, require_filter, _ = partition_settings(store._config)
-        where, params = _scope_sql_and_params(app_name, user_id, scope_filter, require_partition_filter=require_filter)
+        where, params = self._scope_sql_and_params(
+            app_name, user_id, scope_filter, require_partition_filter=require_filter
+        )
         stripped = query.strip()
         params["pattern"] = f"%{stripped}%" if stripped else "%"
         params["top_k"] = top_k
@@ -150,7 +156,7 @@ class _BigQueryADKMemoryMixin:
 
     def _build_memory_table_ddl(self) -> list[str]:
         store = cast("Any", self)
-        return _memory_ddl_statements(
+        return self._memory_ddl_statements(
             store._config,
             store._memory_table,
             store._owner_id_column_ddl,
@@ -165,7 +171,7 @@ class _BigQueryADKMemoryMixin:
         return is_bigquery_table_missing(exc)
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
-        return _row_to_stored_memory(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_memory(row, deserializer=self._json_deserializer)
 
     @staticmethod
     def _inserted_row_count(res: Any) -> int:
@@ -289,6 +295,96 @@ class _BigQueryADKMemoryMixin:
         part_filter = partition_filter_clause("timestamp", require_filter=require_filter)
         return f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}{part_filter}", params
 
+    @staticmethod
+    def _memory_ddl_statements(config: Any, memory_table: str, owner_id_ddl: str | None, *, use_fts: bool) -> list[str]:
+        with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
+        if expiration_days is None:
+            adk = adk_settings(config)
+            expiration_days = positive_int_or_none(adk.get("memory_retention_days"), "memory_retention_days")
+        part_sql, opt_sql = bigquery_partition_clauses(
+            "timestamp",
+            enabled=with_partitioning,
+            expiration_days=expiration_days,
+            require_filter=require_filter,
+            cluster_by=("app_name", "user_id", "session_id"),
+        )
+        table_ref = qualify_store_table(config, memory_table)
+        owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
+        ddl = (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id STRING NOT NULL, "
+            "session_id STRING NOT NULL, "
+            "app_name STRING NOT NULL, "
+            "user_id STRING NOT NULL, "
+            f"{owner_col}"
+            "scope STRING NOT NULL DEFAULT 'user', "
+            "event_id STRING NOT NULL, "
+            "author STRING, "
+            "timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+            "content_json JSON NOT NULL, "
+            "content_text STRING NOT NULL, "
+            "metadata_json JSON, "
+            "inserted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+            "embedding ARRAY<FLOAT64>"
+            f"){part_sql}{opt_sql}"
+        )
+        statements = [ddl]
+        if use_fts:
+            idx_name = quote_bigquery_identifier(f"{memory_table.replace('.', '_')}_fts_idx")
+            statements.append(f"CREATE SEARCH INDEX IF NOT EXISTS {idx_name} ON {table_ref}(content_text)")
+        return statements
+
+    @staticmethod
+    def _scope_sql_and_params(
+        app_name: str,
+        user_id: str,
+        scope_filter: str,
+        *,
+        require_partition_filter: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        params: dict[str, Any] = {"app_name": app_name, "user_id": user_id}
+        if scope_filter == "user":
+            where = "app_name = @app_name AND user_id = @user_id AND scope = 'user'"
+        elif scope_filter == "app":
+            where = "app_name = @app_name AND scope = 'app'"
+        else:
+            where = "app_name = @app_name AND (user_id = @user_id OR scope = 'app')"
+        where += partition_filter_clause("timestamp", require_filter=require_partition_filter)
+        return where, params
+
+    @staticmethod
+    def _row_to_stored_memory(row: dict[str, Any], *, deserializer: Any = None) -> StoredMemory:
+        raw_embedding = row.get("embedding")
+        embedding: list[float] | None = None
+        if raw_embedding is not None:
+            if isinstance(raw_embedding, str):
+                loader = deserializer if callable(deserializer) else from_json
+                parsed = loader(raw_embedding)
+                if isinstance(parsed, Sequence) and not isinstance(parsed, (str, bytes, bytearray)):
+                    embedding = [float(x) for x in parsed]
+            elif isinstance(raw_embedding, Sequence) and not isinstance(raw_embedding, (bytes, bytearray)):
+                embedding = [float(x) for x in raw_embedding]
+        return cast(
+            "StoredMemory",
+            {
+                "id": str(row.get("id") or ""),
+                "session_id": str(row.get("session_id") or ""),
+                "app_name": str(row.get("app_name") or ""),
+                "user_id": str(row.get("user_id") or ""),
+                "scope": str(row.get("scope") or "user"),
+                "event_id": str(row.get("event_id") or ""),
+                "author": row.get("author"),
+                "timestamp": parse_utc_timestamp(row.get("timestamp")),
+                "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
+                "content_text": str(row.get("content_text") or ""),
+                "metadata_json": decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
+                if row.get("metadata_json") is not None
+                else None,
+                "inserted_at": parse_utc_timestamp(row.get("inserted_at")),
+                "embedding": embedding,
+            },
+        )
+
 
 class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemoryStore):
     """BigQuery synchronous ADK memory store with ``VECTOR_SEARCH`` and ``SEARCH`` support."""
@@ -332,93 +428,3 @@ class BigQueryAsyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterAsyncADKMemory
                 res = await driver.execute(sql, params)
                 inserted += self._inserted_row_count(res)
         return inserted
-
-
-def _memory_ddl_statements(config: Any, memory_table: str, owner_id_ddl: str | None, *, use_fts: bool) -> list[str]:
-    with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
-    if expiration_days is None:
-        adk = adk_settings(config)
-        expiration_days = positive_int_or_none(adk.get("memory_retention_days"), "memory_retention_days")
-    part_sql, opt_sql = bigquery_partition_clauses(
-        "timestamp",
-        enabled=with_partitioning,
-        expiration_days=expiration_days,
-        require_filter=require_filter,
-        cluster_by=("app_name", "user_id", "session_id"),
-    )
-    table_ref = qualify_store_table(config, memory_table)
-    owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-    ddl = (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id STRING NOT NULL, "
-        "session_id STRING NOT NULL, "
-        "app_name STRING NOT NULL, "
-        "user_id STRING NOT NULL, "
-        f"{owner_col}"
-        "scope STRING NOT NULL DEFAULT 'user', "
-        "event_id STRING NOT NULL, "
-        "author STRING, "
-        "timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
-        "content_json JSON NOT NULL, "
-        "content_text STRING NOT NULL, "
-        "metadata_json JSON, "
-        "inserted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
-        "embedding ARRAY<FLOAT64>"
-        f"){part_sql}{opt_sql}"
-    )
-    statements = [ddl]
-    if use_fts:
-        idx_name = quote_bigquery_identifier(f"{memory_table.replace('.', '_')}_fts_idx")
-        statements.append(f"CREATE SEARCH INDEX IF NOT EXISTS {idx_name} ON {table_ref}(content_text)")
-    return statements
-
-
-def _scope_sql_and_params(
-    app_name: str,
-    user_id: str,
-    scope_filter: str,
-    *,
-    require_partition_filter: bool = False,
-) -> tuple[str, dict[str, Any]]:
-    params: dict[str, Any] = {"app_name": app_name, "user_id": user_id}
-    if scope_filter == "user":
-        where = "app_name = @app_name AND user_id = @user_id AND scope = 'user'"
-    elif scope_filter == "app":
-        where = "app_name = @app_name AND scope = 'app'"
-    else:
-        where = "app_name = @app_name AND (user_id = @user_id OR scope = 'app')"
-    where += partition_filter_clause("timestamp", require_filter=require_partition_filter)
-    return where, params
-
-
-def _row_to_stored_memory(row: dict[str, Any], *, deserializer: Any = None) -> StoredMemory:
-    raw_embedding = row.get("embedding")
-    embedding: list[float] | None = None
-    if raw_embedding is not None:
-        if isinstance(raw_embedding, str):
-            loader = deserializer if callable(deserializer) else from_json
-            parsed = loader(raw_embedding)
-            if isinstance(parsed, Sequence) and not isinstance(parsed, (str, bytes, bytearray)):
-                embedding = [float(x) for x in parsed]
-        elif isinstance(raw_embedding, Sequence) and not isinstance(raw_embedding, (bytes, bytearray)):
-            embedding = [float(x) for x in raw_embedding]
-    return cast(
-        "StoredMemory",
-        {
-            "id": str(row.get("id") or ""),
-            "session_id": str(row.get("session_id") or ""),
-            "app_name": str(row.get("app_name") or ""),
-            "user_id": str(row.get("user_id") or ""),
-            "scope": str(row.get("scope") or "user"),
-            "event_id": str(row.get("event_id") or ""),
-            "author": row.get("author"),
-            "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
-            "content_text": str(row.get("content_text") or ""),
-            "metadata_json": decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
-            if row.get("metadata_json") is not None
-            else None,
-            "inserted_at": parse_utc_timestamp(row.get("inserted_at")),
-            "embedding": embedding,
-        },
-    )

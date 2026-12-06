@@ -428,13 +428,13 @@ class _MySQLADKSessionSQLMixin:
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        rec = _row_to_session(row, deserializer=self._json_deserializer)
+        rec = self._row_to_session(row, deserializer=self._json_deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        return _row_to_event(row, deserializer=self._json_deserializer)
+        return self._row_to_event(row, deserializer=self._json_deserializer)
 
     def _update_session_state_sql_and_params(
         self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
@@ -475,7 +475,6 @@ class _MySQLADKSessionSQLMixin:
         owner_id: Any | None,
         now: Any,
     ) -> WriteThenSelectStatements:
-        _ = now
         insert_sql, insert_params = self._create_session_sql_and_params(
             session_id, app_name, user_id, dict(state), owner_id
         )
@@ -494,7 +493,6 @@ class _MySQLADKSessionSQLMixin:
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
-        _ = now
         return WriteThenSelectStatements(
             write_sql=self._get_session_touch_sql(),
             write_params=(app_name, user_id, session_id),
@@ -510,7 +508,6 @@ class _MySQLADKSessionSQLMixin:
         state: Mapping[str, Any],
         now: Any,
     ) -> WriteThenSelectStatements:
-        _ = now
         return WriteThenSelectStatements(
             write_sql=self._update_session_state_sql(),
             write_params=(self._json_serializer(dict(state)), app_name, user_id, session_id),
@@ -527,6 +524,31 @@ class _MySQLADKSessionSQLMixin:
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
         return mysql_json_dict(raw, deserializer=self._json_deserializer)
 
+    @staticmethod
+    def _row_to_session(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredSession:
+        """Decode a MySQL session row mapping into a ``StoredSession``."""
+        return {
+            "id": str(row["id"]),
+            "app_name": str(row["app_name"]),
+            "user_id": str(row["user_id"]),
+            "state": mysql_json_dict(row.get("state"), deserializer=deserializer),
+            "create_time": ensure_utc(row["create_time"]),
+            "update_time": ensure_utc(row["update_time"]),
+        }
+
+    @staticmethod
+    def _row_to_event(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredEvent:
+        """Decode a MySQL event row mapping into a ``StoredEvent``."""
+        return {
+            "id": str(row["id"]),
+            "app_name": str(row["app_name"]),
+            "user_id": str(row["user_id"]),
+            "session_id": str(row["session_id"]),
+            "invocation_id": str(row["invocation_id"]),
+            "timestamp": ensure_utc(row["timestamp"]),
+            "event_data": mysql_json_dict(row.get("event_data"), deserializer=deserializer),
+        }
+
 
 class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous MySQL/MariaDB ADK session, event, state, and metadata store using ``?`` binds."""
@@ -540,7 +562,6 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         merged, encoded = self._merge_state_delta(row, delta)
@@ -555,7 +576,6 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        _ = now
         driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         merged, encoded = self._merge_state_delta(row, delta)
@@ -575,7 +595,6 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         await driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         merged, encoded = self._merge_state_delta(row, delta)
@@ -590,34 +609,8 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        _ = now
         await driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         merged, encoded = self._merge_state_delta(row, delta)
         await driver.execute(self._update_user_state_sql(), encoded, app_name, user_id)
         return merged
-
-
-def _row_to_session(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredSession:
-    """Decode a MySQL session row mapping into a ``StoredSession``."""
-    return {
-        "id": str(row["id"]),
-        "app_name": str(row["app_name"]),
-        "user_id": str(row["user_id"]),
-        "state": mysql_json_dict(row.get("state"), deserializer=deserializer),
-        "create_time": ensure_utc(row["create_time"]),
-        "update_time": ensure_utc(row["update_time"]),
-    }
-
-
-def _row_to_event(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredEvent:
-    """Decode a MySQL event row mapping into a ``StoredEvent``."""
-    return {
-        "id": str(row["id"]),
-        "app_name": str(row["app_name"]),
-        "user_id": str(row["user_id"]),
-        "session_id": str(row["session_id"]),
-        "invocation_id": str(row["invocation_id"]),
-        "timestamp": ensure_utc(row["timestamp"]),
-        "event_data": mysql_json_dict(row.get("event_data"), deserializer=deserializer),
-    }

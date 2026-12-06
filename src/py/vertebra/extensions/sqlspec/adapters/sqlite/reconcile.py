@@ -6,15 +6,17 @@ from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_a
 
 __all__ = ("down", "downgrade", "reconcile")
 
-_SPEC = AdapterReconcilerSpec(
-    label="SQLite",
-    supported_adapters=frozenset({"aiosqlite", "sqlite", "vertebra_sqlite"}),
-    litestar_module="vertebra.extensions.sqlspec.adapters.sqlite.litestar",
-    litestar_class="SQLiteLitestarStore",
-    events_module="vertebra.extensions.sqlspec.adapters.sqlite.events",
-    events_class="SQLiteEventQueueStore",
-    fallback_extension_name="sqlite",
-)
 
-reconcile, downgrade = make_adapter_reconciler(_SPEC, module_name=__name__)
+reconcile, downgrade = make_adapter_reconciler(
+    AdapterReconcilerSpec(
+        label="SQLite",
+        supported_adapters=frozenset({"aiosqlite", "sqlite", "vertebra_sqlite"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.sqlite.litestar",
+        litestar_class="SQLiteLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.sqlite.events",
+        events_class="SQLiteEventQueueStore",
+        fallback_extension_name="sqlite",
+    ),
+    module_name=__name__,
+)
 down = downgrade

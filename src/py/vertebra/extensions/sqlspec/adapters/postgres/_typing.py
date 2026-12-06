@@ -129,66 +129,6 @@ class PostgresDriverFeatures(TypedDict):
     """Hook invoked with each newly established connection."""
 
 
-def _rollback_connection_sync(conn: Any) -> None:
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with contextlib.suppress(Exception):
-            execute_fn("ROLLBACK")
-
-
-def _reset_connection_sync(conn: Any) -> None:
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with contextlib.suppress(Exception):
-            execute_fn("RESET ALL")
-
-
-async def _rollback_connection_async(conn: Any) -> None:
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res: Any = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = execute_fn("ROLLBACK")
-            if inspect.isawaitable(res):
-                await res
-
-
-async def _reset_connection_async(conn: Any) -> None:
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res: Any = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = execute_fn("RESET ALL")
-            if inspect.isawaitable(res):
-                await res
-
-
 class PostgresSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring and releasing PostgreSQL leases."""
 
@@ -197,10 +137,36 @@ class PostgresSyncConnectionContext(_SyncConnectionBase):
     _run_on_connection_create: ClassVar[bool] = False
 
     def _rollback_conn(self, conn: Any) -> None:
-        _rollback_connection_sync(conn)
+        self._rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_connection_sync(conn)
+        self._reset_connection_sync(conn)
+
+    @staticmethod
+    def _rollback_connection_sync(conn: Any) -> None:
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with contextlib.suppress(Exception):
+                rollback_fn()
+            return
+        execute_fn = getattr(conn, "execute", None)
+        if callable(execute_fn):
+            with contextlib.suppress(Exception):
+                execute_fn("ROLLBACK")
+
+    @staticmethod
+    def _reset_connection_sync(conn: Any) -> None:
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+            return
+        execute_fn = getattr(conn, "execute", None)
+        if callable(execute_fn):
+            with contextlib.suppress(Exception):
+                execute_fn("RESET ALL")
 
 
 class PostgresAsyncConnectionContext(_AsyncConnectionBase):
@@ -211,10 +177,44 @@ class PostgresAsyncConnectionContext(_AsyncConnectionBase):
     _run_on_connection_create: ClassVar[bool] = False
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_connection_async(conn)
+        await self._rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_connection_async(conn)
+        await self._reset_connection_async(conn)
+
+    @staticmethod
+    async def _rollback_connection_async(conn: Any) -> None:
+        if not getattr(conn, "in_transaction", False):
+            return
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res: Any = rollback_fn()
+                if inspect.isawaitable(res):
+                    await res
+            return
+        execute_fn = getattr(conn, "execute", None)
+        if callable(execute_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = execute_fn("ROLLBACK")
+                if inspect.isawaitable(res):
+                    await res
+
+    @staticmethod
+    async def _reset_connection_async(conn: Any) -> None:
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res: Any = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+            return
+        execute_fn = getattr(conn, "execute", None)
+        if callable(execute_fn):
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                res = execute_fn("RESET ALL")
+                if inspect.isawaitable(res):
+                    await res
 
 
 class PostgresSyncSessionContext(_SyncSessionBase):

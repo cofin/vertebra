@@ -29,9 +29,6 @@ from vertebra.extensions.sqlspec.adapters.mssql.adk.session import (
 )
 from vertebra.utils.module_loader import ensure_module
 
-if not TYPE_CHECKING:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-
 __all__ = (
     "MSSQLADKConfig",
     "MSSQLAsyncADKArtifactStore",
@@ -41,6 +38,9 @@ __all__ = (
     "MSSQLSyncADKMemoryStore",
     "MSSQLSyncADKStore",
 )
+
+if not TYPE_CHECKING:
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 
 class MSSQLADKConfig(ADKConfig, total=False):

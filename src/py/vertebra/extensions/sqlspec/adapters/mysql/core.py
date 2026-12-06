@@ -64,94 +64,6 @@ __all__ = (
 MYSQL_TABLE_NOT_FOUND_ERRNO = 1146
 MYSQL_SUPPORTS_VECTOR_ERR_HINT = "STRING_TO_VECTOR"
 
-_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
-_REFERENCES_RE = re.compile(r"\s+REFERENCES\s+(.+)", re.IGNORECASE)
-
-_ERRNO_MAP: dict[int, type[SQLSpecError]] = {
-    1062: UniqueViolationError,
-    1169: UniqueViolationError,
-    1586: UniqueViolationError,
-    1216: ForeignKeyViolationError,
-    1217: ForeignKeyViolationError,
-    1451: ForeignKeyViolationError,
-    1452: ForeignKeyViolationError,
-    1048: NotNullViolationError,
-    1364: NotNullViolationError,
-    3819: CheckViolationError,
-    4025: CheckViolationError,
-    1044: PermissionDeniedError,
-    1045: PermissionDeniedError,
-    1142: PermissionDeniedError,
-    1213: DeadlockError,
-    1205: QueryTimeoutError,
-    1969: QueryTimeoutError,
-    3024: QueryTimeoutError,
-    1317: OperationCancelledError,
-    2013: ConnectionTimeoutError,
-    1040: DatabaseConnectionError,
-    1042: DatabaseConnectionError,
-    1043: DatabaseConnectionError,
-    1047: DatabaseConnectionError,
-    1053: DatabaseConnectionError,
-    1152: DatabaseConnectionError,
-    1153: DatabaseConnectionError,
-    1154: DatabaseConnectionError,
-    1155: DatabaseConnectionError,
-    1156: DatabaseConnectionError,
-    1157: DatabaseConnectionError,
-    1158: DatabaseConnectionError,
-    1159: DatabaseConnectionError,
-    1160: DatabaseConnectionError,
-    1161: DatabaseConnectionError,
-    2002: DatabaseConnectionError,
-    2003: DatabaseConnectionError,
-    2004: DatabaseConnectionError,
-    2005: DatabaseConnectionError,
-    2006: DatabaseConnectionError,
-    2026: DatabaseConnectionError,
-    2055: DatabaseConnectionError,
-    4031: DatabaseConnectionError,
-    1264: DataError,
-    1265: DataError,
-    1292: DataError,
-    1366: DataError,
-    1406: DataError,
-    1411: DataError,
-    1690: DataError,
-    3140: DataError,
-    3141: DataError,
-    3142: DataError,
-    3143: DataError,
-    1049: SQLParsingError,
-    1050: SQLParsingError,
-    1051: SQLParsingError,
-    1054: SQLParsingError,
-    1064: SQLParsingError,
-    1146: SQLParsingError,
-    1305: SQLParsingError,
-    1061: OperationalError,
-    1091: OperationalError,
-}
-
-
-def _coerce_mysql_datetime(value: datetime) -> datetime:
-    """Strip timezone metadata from aware `datetime` values for MySQL bind compatibility."""
-    if value.tzinfo is not None:
-        return value.replace(tzinfo=None)
-    return value
-
-
-def _unwrap_typed_parameter(value: TypedParameter) -> Any:
-    """Unwrap nested `TypedParameter` wrappers and apply MySQL scalar coercions."""
-    unwrapped: Any = value
-    while isinstance(unwrapped, TypedParameter):
-        unwrapped = unwrapped.value
-    if isinstance(unwrapped, bool):
-        return int(unwrapped)
-    if isinstance(unwrapped, datetime) and unwrapped.tzinfo is not None:
-        return unwrapped.replace(tzinfo=None)
-    return unwrapped
-
 
 def driver_profile() -> DriverParameterProfile:
     """Build the MySQL driver parameter profile using `ParameterStyle.QMARK` (`?`) execution."""
@@ -204,29 +116,6 @@ def build_statement_config(
 def default_statement_config() -> StatementConfig:
     """Return the default `ParameterStyle.QMARK` MySQL statement configuration."""
     return build_statement_config()
-
-
-def _extract_errno_and_sqlstate(exc: BaseException) -> tuple[int | None, str | None]:
-    errno: int | None = None
-    sqlstate: str | None = None
-    raw_errno = getattr(exc, "vendor_code", None)
-    if raw_errno is None:
-        raw_errno = getattr(exc, "errno", None)
-    if isinstance(raw_errno, int):
-        errno = raw_errno
-    args = getattr(exc, "args", ())
-    if errno is None and args and isinstance(args[0], int):
-        errno = int(args[0])
-    raw_state = getattr(exc, "sqlstate", None)
-    if isinstance(raw_state, str) and raw_state:
-        sqlstate = raw_state
-    if errno is None:
-        match = _SERVER_ERR_RE.search(str(exc))
-        if match is not None:
-            errno = int(match.group(1))
-            if sqlstate is None:
-                sqlstate = match.group(2)
-    return errno, sqlstate
 
 
 def map_mysql_exception(exc: BaseException) -> Exception | None:
@@ -423,17 +312,6 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     return dot / denom if denom > 0.0 else 0.0
 
 
-def _extract_url_alias(mapping: Mapping[str, Any] | None) -> str | None:
-    """Return the first non-empty URL or DSN string alias from `mapping`, or `None`."""
-    if not isinstance(mapping, Mapping):
-        return None
-    for key in ("url", "dsn", "connection_string", "conninfo"):
-        val = mapping.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
-
-
 def build_connection_config(
     connection_config: Mapping[str, Any] | None = None,
     driver_features: Mapping[str, Any] | None = None,
@@ -481,3 +359,125 @@ def build_connection_config(
     if isinstance(url, str) and url.strip():
         return MySQLConfig.from_url(url.strip(), **cfg_kwargs)
     return MySQLConfig(**cfg_kwargs)
+
+
+_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
+_REFERENCES_RE = re.compile(r"\s+REFERENCES\s+(.+)", re.IGNORECASE)
+_ERRNO_MAP: dict[int, type[SQLSpecError]] = {
+    1062: UniqueViolationError,
+    1169: UniqueViolationError,
+    1586: UniqueViolationError,
+    1216: ForeignKeyViolationError,
+    1217: ForeignKeyViolationError,
+    1451: ForeignKeyViolationError,
+    1452: ForeignKeyViolationError,
+    1048: NotNullViolationError,
+    1364: NotNullViolationError,
+    3819: CheckViolationError,
+    4025: CheckViolationError,
+    1044: PermissionDeniedError,
+    1045: PermissionDeniedError,
+    1142: PermissionDeniedError,
+    1213: DeadlockError,
+    1205: QueryTimeoutError,
+    1969: QueryTimeoutError,
+    3024: QueryTimeoutError,
+    1317: OperationCancelledError,
+    2013: ConnectionTimeoutError,
+    1040: DatabaseConnectionError,
+    1042: DatabaseConnectionError,
+    1043: DatabaseConnectionError,
+    1047: DatabaseConnectionError,
+    1053: DatabaseConnectionError,
+    1152: DatabaseConnectionError,
+    1153: DatabaseConnectionError,
+    1154: DatabaseConnectionError,
+    1155: DatabaseConnectionError,
+    1156: DatabaseConnectionError,
+    1157: DatabaseConnectionError,
+    1158: DatabaseConnectionError,
+    1159: DatabaseConnectionError,
+    1160: DatabaseConnectionError,
+    1161: DatabaseConnectionError,
+    2002: DatabaseConnectionError,
+    2003: DatabaseConnectionError,
+    2004: DatabaseConnectionError,
+    2005: DatabaseConnectionError,
+    2006: DatabaseConnectionError,
+    2026: DatabaseConnectionError,
+    2055: DatabaseConnectionError,
+    4031: DatabaseConnectionError,
+    1264: DataError,
+    1265: DataError,
+    1292: DataError,
+    1366: DataError,
+    1406: DataError,
+    1411: DataError,
+    1690: DataError,
+    3140: DataError,
+    3141: DataError,
+    3142: DataError,
+    3143: DataError,
+    1049: SQLParsingError,
+    1050: SQLParsingError,
+    1051: SQLParsingError,
+    1054: SQLParsingError,
+    1064: SQLParsingError,
+    1146: SQLParsingError,
+    1305: SQLParsingError,
+    1061: OperationalError,
+    1091: OperationalError,
+}
+
+
+def _coerce_mysql_datetime(value: datetime) -> datetime:
+    """Strip timezone metadata from aware `datetime` values for MySQL bind compatibility."""
+    if value.tzinfo is not None:
+        return value.replace(tzinfo=None)
+    return value
+
+
+def _unwrap_typed_parameter(value: TypedParameter) -> Any:
+    """Unwrap nested `TypedParameter` wrappers and apply MySQL scalar coercions."""
+    unwrapped: Any = value
+    while isinstance(unwrapped, TypedParameter):
+        unwrapped = unwrapped.value
+    if isinstance(unwrapped, bool):
+        return int(unwrapped)
+    if isinstance(unwrapped, datetime) and unwrapped.tzinfo is not None:
+        return unwrapped.replace(tzinfo=None)
+    return unwrapped
+
+
+def _extract_errno_and_sqlstate(exc: BaseException) -> tuple[int | None, str | None]:
+    errno: int | None = None
+    sqlstate: str | None = None
+    raw_errno = getattr(exc, "vendor_code", None)
+    if raw_errno is None:
+        raw_errno = getattr(exc, "errno", None)
+    if isinstance(raw_errno, int):
+        errno = raw_errno
+    args = getattr(exc, "args", ())
+    if errno is None and args and isinstance(args[0], int):
+        errno = int(args[0])
+    raw_state = getattr(exc, "sqlstate", None)
+    if isinstance(raw_state, str) and raw_state:
+        sqlstate = raw_state
+    if errno is None:
+        match = _SERVER_ERR_RE.search(str(exc))
+        if match is not None:
+            errno = int(match.group(1))
+            if sqlstate is None:
+                sqlstate = match.group(2)
+    return errno, sqlstate
+
+
+def _extract_url_alias(mapping: Mapping[str, Any] | None) -> str | None:
+    """Return the first non-empty URL or DSN string alias from `mapping`, or `None`."""
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in ("url", "dsn", "connection_string", "conninfo"):
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None

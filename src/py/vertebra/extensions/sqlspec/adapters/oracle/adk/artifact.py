@@ -58,7 +58,7 @@ class _OracleADKArtifactSQLMixin:
         self._json_storage_override = adk_settings(config).get("json_storage")
 
     def _build_artifact_table_ddl(self, storage_mode: str) -> str:
-        return _artifact_table_ddl(self._artifact_table, storage_mode)
+        return self._artifact_table_ddl(self._artifact_table, storage_mode)
 
     def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
         table_ref = oracle_table_ref(self._artifact_table)
@@ -262,10 +262,72 @@ class _OracleADKArtifactSQLMixin:
         return is_oracle_table_missing(exc)
 
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
+        return self._row_to_stored_artifact(row, deserializer=self._json_deserializer)
 
     def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
-        return _row_to_artifact_reference(row)
+        return self._row_to_artifact_reference(row)
+
+    @staticmethod
+    def _artifact_table_ddl(artifact_table: str, storage_mode: str) -> str:
+        """Build PL/SQL idempotent DDL for Oracle ADK artifacts and object references."""
+        table_ref = oracle_table_ref(artifact_table)
+        meta_col = oracle_json_column_ddl("custom_metadata", storage_mode, not_null=False)
+        return plsql_ignore_exists(
+            f"CREATE TABLE {table_ref} ("
+            "app_name VARCHAR2(128) NOT NULL, "
+            "user_id VARCHAR2(128) NOT NULL, "
+            "session_id VARCHAR2(128) DEFAULT '' NOT NULL, "
+            "filename VARCHAR2(512) NOT NULL, "
+            "version NUMBER(10) NOT NULL, "
+            "mime_type VARCHAR2(255), "
+            "canonical_uri VARCHAR2(4000) NOT NULL, "
+            f"{meta_col}, "
+            "size NUMBER(19), "
+            "updated TIMESTAMP WITH TIME ZONE, "
+            "signed_url VARCHAR2(4000), "
+            "created_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+            "PRIMARY KEY (app_name, user_id, session_id, filename, version)"
+            ")"
+        )
+
+    @staticmethod
+    def _row_to_stored_artifact(row: Any, *, deserializer: Any = None) -> StoredArtifact:
+        """Decode an Oracle artifact row into a ``StoredArtifact`` dictionary."""
+        sess_raw = oracle_row_value(row, "session_id", 2)
+        mime_raw = oracle_row_value(row, "mime_type", 5)
+        meta_raw = oracle_row_value(row, "custom_metadata", 7)
+        return cast(
+            "StoredArtifact",
+            {
+                "app_name": str(oracle_row_value(row, "app_name", 0)),
+                "user_id": str(oracle_row_value(row, "user_id", 1)),
+                "session_id": str(sess_raw) if sess_raw else None,
+                "filename": str(oracle_row_value(row, "filename", 3)),
+                "version": int(oracle_row_value(row, "version", 4)),
+                "mime_type": str(mime_raw) if mime_raw is not None else None,
+                "canonical_uri": str(oracle_row_value(row, "canonical_uri", 6)),
+                "custom_metadata": oracle_json_loads(meta_raw, deserializer=deserializer)
+                if meta_raw is not None
+                else None,
+                "created_at": oracle_ensure_utc(oracle_row_value(row, "created_at", 8)),
+            },
+        )
+
+    @staticmethod
+    def _row_to_artifact_reference(row: Any) -> ArtifactReference:
+        """Decode an Oracle artifact row into a ``vertebra.storage.ArtifactReference``."""
+        mime_raw = oracle_row_value(row, "mime_type", 5)
+        size_raw = oracle_row_value(row, "size", 8)
+        updated_raw = oracle_row_value(row, "updated", 9)
+        signed_raw = oracle_row_value(row, "signed_url", 10)
+        return ArtifactReference(
+            uri=str(oracle_row_value(row, "canonical_uri", 6)),
+            version=int(oracle_row_value(row, "version", 4)),
+            content_type=str(mime_raw) if mime_raw is not None else None,
+            size=int(size_raw) if size_raw is not None else None,
+            updated=oracle_ensure_utc(updated_raw) if updated_raw is not None else None,
+            signed_url=str(signed_raw) if signed_raw is not None else None,
+        )
 
 
 class OracleSyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
@@ -300,63 +362,3 @@ class OracleAsyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterAsyncADKArt
         async with self._config.provide_session() as driver:
             await driver.execute_script(self._build_artifact_table_ddl(mode))
             await driver.commit()
-
-
-def _artifact_table_ddl(artifact_table: str, storage_mode: str) -> str:
-    """Build PL/SQL idempotent DDL for Oracle ADK artifacts and object references."""
-    table_ref = oracle_table_ref(artifact_table)
-    meta_col = oracle_json_column_ddl("custom_metadata", storage_mode, not_null=False)
-    return plsql_ignore_exists(
-        f"CREATE TABLE {table_ref} ("
-        "app_name VARCHAR2(128) NOT NULL, "
-        "user_id VARCHAR2(128) NOT NULL, "
-        "session_id VARCHAR2(128) DEFAULT '' NOT NULL, "
-        "filename VARCHAR2(512) NOT NULL, "
-        "version NUMBER(10) NOT NULL, "
-        "mime_type VARCHAR2(255), "
-        "canonical_uri VARCHAR2(4000) NOT NULL, "
-        f"{meta_col}, "
-        "size NUMBER(19), "
-        "updated TIMESTAMP WITH TIME ZONE, "
-        "signed_url VARCHAR2(4000), "
-        "created_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
-        "PRIMARY KEY (app_name, user_id, session_id, filename, version)"
-        ")"
-    )
-
-
-def _row_to_stored_artifact(row: Any, *, deserializer: Any = None) -> StoredArtifact:
-    """Decode an Oracle artifact row into a ``StoredArtifact`` dictionary."""
-    sess_raw = oracle_row_value(row, "session_id", 2)
-    mime_raw = oracle_row_value(row, "mime_type", 5)
-    meta_raw = oracle_row_value(row, "custom_metadata", 7)
-    return cast(
-        "StoredArtifact",
-        {
-            "app_name": str(oracle_row_value(row, "app_name", 0)),
-            "user_id": str(oracle_row_value(row, "user_id", 1)),
-            "session_id": str(sess_raw) if sess_raw else None,
-            "filename": str(oracle_row_value(row, "filename", 3)),
-            "version": int(oracle_row_value(row, "version", 4)),
-            "mime_type": str(mime_raw) if mime_raw is not None else None,
-            "canonical_uri": str(oracle_row_value(row, "canonical_uri", 6)),
-            "custom_metadata": oracle_json_loads(meta_raw, deserializer=deserializer) if meta_raw is not None else None,
-            "created_at": oracle_ensure_utc(oracle_row_value(row, "created_at", 8)),
-        },
-    )
-
-
-def _row_to_artifact_reference(row: Any) -> ArtifactReference:
-    """Decode an Oracle artifact row into a ``vertebra.storage.ArtifactReference``."""
-    mime_raw = oracle_row_value(row, "mime_type", 5)
-    size_raw = oracle_row_value(row, "size", 8)
-    updated_raw = oracle_row_value(row, "updated", 9)
-    signed_raw = oracle_row_value(row, "signed_url", 10)
-    return ArtifactReference(
-        uri=str(oracle_row_value(row, "canonical_uri", 6)),
-        version=int(oracle_row_value(row, "version", 4)),
-        content_type=str(mime_raw) if mime_raw is not None else None,
-        size=int(size_raw) if size_raw is not None else None,
-        updated=oracle_ensure_utc(updated_raw) if updated_raw is not None else None,
-        signed_url=str(signed_raw) if signed_raw is not None else None,
-    )
