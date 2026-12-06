@@ -13,7 +13,7 @@ import msgspec
 
 from vertebra._vertebra import ShmQueueRing
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.extensions.litestar.queues.backend import _ensure_utc, _parse_dt
+from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

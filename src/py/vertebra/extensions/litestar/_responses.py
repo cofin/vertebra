@@ -8,6 +8,7 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
 from typing import Any
 
+from vertebra.extensions._web.asgi_headers import set_content_length
 from vertebra.extensions.litestar.offload import (
     _is_default_local_filesystem,
     _is_empty_sentinel,
@@ -29,12 +30,7 @@ def ensure_content_length_header(
     length: int,
 ) -> list[tuple[bytes, bytes]]:
     """Set or replace the content-length header in an ASGI header list."""
-    encoded_len = str(length).encode("ascii")
-    for idx, (key, _) in enumerate(headers):
-        if key.lower() == b"content-length":
-            headers[idx] = (b"content-length", encoded_len)
-            return headers
-    headers.append((b"content-length", encoded_len))
+    set_content_length(headers, length)
     return headers
 
 

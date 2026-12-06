@@ -14,6 +14,7 @@ from vertebra.extensions._web.asgi_headers import (
     encode_str_headers,
     set_content_length,
 )
+from vertebra.extensions._web.docs import mount_starlette_health_endpoint
 from vertebra.extensions._web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.fastapi import responses as fastapi_responses
 from vertebra.extensions.fastapi.config import VertebraConfig
@@ -36,8 +37,6 @@ from vertebra.extensions.fastapi.router import RouterTable, extract_routes
 from vertebra.extensions.fastapi.vite import ViteExtension
 from vertebra.server._fastpath import resolve_relative_path, send_asgi_direct
 from vertebra.server._fastpath_core import set_attached_fastpath
-from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -218,7 +217,7 @@ class VertebraPlugin:
                 app.router.default_response_class = fastapi_responses.MsgspecJSONResponse
 
         if self._config.enable_health_endpoint:
-            _mount_health_endpoint(app, self._config.health_path)
+            mount_starlette_health_endpoint(app, self._config.health_path)
 
         if self._config.openapi_config is not None:
             mount_docs_routes(app, self._config.openapi_config)
@@ -379,30 +378,3 @@ def _install_asgi_middleware(plugin: VertebraPlugin, app: Any) -> bool:
         return False
     add_middleware(FastAPIOffloadMiddleware, plugin=plugin, app_ref=app)
     return True
-
-
-def _mount_health_endpoint(app: Any, health_path: str) -> None:
-    routes = getattr(app, "routes", None)
-    if not isinstance(routes, list):
-        return
-    for existing in routes:
-        if getattr(existing, "path", None) == health_path:
-            return
-
-    routing_mod = ensure_module("starlette.routing", package="starlette")
-    responses_mod = ensure_module("starlette.responses", package="starlette")
-
-    async def _vertebra_health_endpoint(_request: Any) -> Any:
-        return responses_mod.Response(
-            content=encode_json_bytes({"status": "ok"}),
-            media_type="application/json",
-        )
-
-    routes.append(
-        routing_mod.Route(
-            health_path,
-            endpoint=_vertebra_health_endpoint,
-            methods=["GET"],
-            include_in_schema=False,
-        )
-    )

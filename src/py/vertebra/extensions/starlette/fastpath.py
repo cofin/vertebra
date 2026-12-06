@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 import anyio.to_thread
 import msgspec
 
+from vertebra.extensions._web.asgi_headers import set_content_length
 from vertebra.extensions._web.fastpath_base import (
-    BUFFERED_RESPONSE_TYPES,
     AsgiFastPathBase,
+    get_buffered_response_types,
     get_starlette_request_cls,
     preseed_request_body,
     serialize_buffered_response,
@@ -34,6 +35,8 @@ from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
+
+    BUFFERED_RESPONSE_TYPES: frozenset[type]
 
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
@@ -262,12 +265,7 @@ def _strip_head_body(
         return result
     status_code, headers, payload = result
     out_headers = list(headers)
-    encoded_len = str(len(payload)).encode("ascii")
-    for idx, (key, _) in enumerate(out_headers):
-        if key.lower() == b"content-length":
-            out_headers[idx] = (b"content-length", encoded_len)
-            return status_code, out_headers, b""
-    out_headers.append((b"content-length", encoded_len))
+    set_content_length(out_headers, len(payload))
     return status_code, out_headers, b""
 
 
@@ -298,3 +296,11 @@ def _compile_routes_from_table(
             is_asgi_endpoint=is_asgi_cls,
         )
     return compiled
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve buffered response types on first attribute access."""
+    if name == "BUFFERED_RESPONSE_TYPES":
+        return get_buffered_response_types()
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Callable
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast, get_args, get_origin
 
 import click
@@ -1924,11 +1924,17 @@ def test_lazy_host_bound_classes_preserve_identity_and_metadata(
         _ = mod._DefinitelyMissingBoundClass
 
 
-def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep() -> None:
+def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify make_host_binder handles re-entrant chained bases, slots, post_bind, cycles, and missing packages."""
 
     class _BaseHost:
         pass
+
+    synthetic_host_mod = ModuleType("_vertebra_synthetic_host_base")
+    cast("Any", synthetic_host_mod).BaseHost = _BaseHost
+    monkeypatch.setitem(sys.modules, "_vertebra_synthetic_host_base", synthetic_host_mod)
 
     class _PrimaryImpl:
         """Primary impl doc."""
@@ -1946,7 +1952,8 @@ def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep() -> None
         {
             "Primary": HostBindingSpec(
                 impl_cls=_PrimaryImpl,
-                base_resolver=lambda: _BaseHost,
+                host_module="_vertebra_synthetic_host_base",
+                host_attr="BaseHost",
                 slots=(),
                 post_bind=registered.append,
             ),

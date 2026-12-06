@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 
 from vertebra.agent.mcp.controllers import (
@@ -24,7 +23,7 @@ from vertebra.agent.mcp.webmcp import (
     build_webmcp_manifest,
     render_webmcp_manifest_json,
 )
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "AsgiMCPApp",
@@ -80,29 +79,19 @@ def mount_mcp_routes(
 
     routes = getattr(app, "routes", None)
     if isinstance(routes, list):
-        routing_mod = import_optional("starlette.routing")
-        responses_mod = import_optional("starlette.responses")
+        routing_mod = ensure_module("starlette.routing", package="starlette")
+        responses_mod = ensure_module("starlette.responses", package="starlette")
         existing_paths = {getattr(r, "path", None) for r in routes}
 
         if resolved_config.path not in existing_paths:
-            if routing_mod is not None and hasattr(routing_mod, "Route"):
-                routes.append(
-                    routing_mod.Route(
-                        resolved_config.path,
-                        endpoint=mcp_app.handle_starlette_request,
-                        methods=["POST", "GET", "OPTIONS"],
-                        include_in_schema=False,
-                    )
+            routes.append(
+                routing_mod.Route(
+                    resolved_config.path,
+                    endpoint=mcp_app.handle_starlette_request,
+                    methods=["POST", "GET", "OPTIONS"],
+                    include_in_schema=False,
                 )
-            else:
-                routes.append(
-                    SimpleNamespace(
-                        path=resolved_config.path,
-                        endpoint=mcp_app.handle_starlette_request,
-                        methods=["POST", "GET", "OPTIONS"],
-                        name="_vertebra_mcp_endpoint",
-                    )
-                )
+            )
 
         if resolved_config.expose_well_known and resolved_config.well_known_path not in existing_paths:
             skill_names = [s.name for s in resolved_skills.list_skills()] if resolved_skills is not None else None
@@ -114,28 +103,16 @@ def mount_mcp_routes(
             well_known_bytes = raw_well_known if isinstance(raw_well_known, bytes) else raw_well_known.encode("utf-8")
 
             async def _serve_well_known(_request: Any) -> Any:
-                if responses_mod is not None and hasattr(responses_mod, "Response"):
-                    return responses_mod.Response(content=well_known_bytes, media_type="application/json")
-                return well_known_bytes
+                return responses_mod.Response(content=well_known_bytes, media_type="application/json")
 
-            if routing_mod is not None and hasattr(routing_mod, "Route"):
-                routes.append(
-                    routing_mod.Route(
-                        resolved_config.well_known_path,
-                        endpoint=_serve_well_known,
-                        methods=["GET"],
-                        include_in_schema=False,
-                    )
+            routes.append(
+                routing_mod.Route(
+                    resolved_config.well_known_path,
+                    endpoint=_serve_well_known,
+                    methods=["GET"],
+                    include_in_schema=False,
                 )
-            else:
-                routes.append(
-                    SimpleNamespace(
-                        path=resolved_config.well_known_path,
-                        endpoint=_serve_well_known,
-                        methods=["GET"],
-                        name="_vertebra_mcp_well_known",
-                    )
-                )
+            )
 
         if (
             resolved_webmcp is not None
@@ -146,26 +123,14 @@ def mount_mcp_routes(
             manifest_bytes = raw_manifest if isinstance(raw_manifest, bytes) else raw_manifest.encode("utf-8")
 
             async def _serve_webmcp(_request: Any) -> Any:
-                if responses_mod is not None and hasattr(responses_mod, "Response"):
-                    return responses_mod.Response(content=manifest_bytes, media_type="application/json")
-                return manifest_bytes
+                return responses_mod.Response(content=manifest_bytes, media_type="application/json")
 
-            if routing_mod is not None and hasattr(routing_mod, "Route"):
-                routes.append(
-                    routing_mod.Route(
-                        resolved_webmcp.manifest_path,
-                        endpoint=_serve_webmcp,
-                        methods=["GET"],
-                        include_in_schema=False,
-                    )
+            routes.append(
+                routing_mod.Route(
+                    resolved_webmcp.manifest_path,
+                    endpoint=_serve_webmcp,
+                    methods=["GET"],
+                    include_in_schema=False,
                 )
-            else:
-                routes.append(
-                    SimpleNamespace(
-                        path=resolved_webmcp.manifest_path,
-                        endpoint=_serve_webmcp,
-                        methods=["GET"],
-                        name="_vertebra_webmcp_manifest",
-                    )
-                )
+            )
     return resolved_registry

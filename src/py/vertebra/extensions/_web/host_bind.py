@@ -28,7 +28,6 @@ class HostBindingSpec:
         host_attr: Attribute name of the host base class inside ``host_module``.
         package: Optional distribution name forwarded to ``ensure_module`` for error messages.
         base_name: Name of another bound class in the same module to use as the base class.
-        base_resolver: Optional zero-argument callable returning the host base class.
         slots: Optional ``__slots__`` tuple written into the generated class namespace.
         doc: Optional docstring override; defaults to ``impl_cls.__doc__``.
         post_bind: Optional callback invoked with the created class under the binder lock before caching.
@@ -39,7 +38,6 @@ class HostBindingSpec:
     host_attr: str | None = None
     package: str | None = None
     base_name: str | None = None
-    base_resolver: Callable[[], type[Any]] | None = None
     slots: tuple[str, ...] | None = None
     doc: str | None = None
     post_bind: Callable[[type[Any]], None] | None = None
@@ -51,9 +49,9 @@ class HostBindingSpec:
         if has_host_module != has_host_attr:
             msg = "host_module and host_attr must either both be set or both be None"
             raise ValueError(msg)
-        source_count = int(has_host_module) + int(self.base_name is not None) + int(self.base_resolver is not None)
+        source_count = int(has_host_module) + int(self.base_name is not None)
         if source_count != 1:
-            msg = "Specify exactly one of (host_module, host_attr), base_name, or base_resolver"
+            msg = "Specify exactly one of (host_module, host_attr) or base_name"
             raise ValueError(msg)
 
 
@@ -104,8 +102,6 @@ def make_host_binder(
                 spec = spec_map[name]
                 if spec.base_name is not None:
                     base_cls = _resolve(spec.base_name)
-                elif spec.base_resolver is not None:
-                    base_cls = spec.base_resolver()
                 else:
                     if spec.host_module is None or spec.host_attr is None:
                         msg = f"Host binding {name!r} is missing host_module or host_attr"
