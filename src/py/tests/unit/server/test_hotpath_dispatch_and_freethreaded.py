@@ -884,12 +884,10 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
         del scope, receive, send
 
     runner = AsgiRunner(dummy_asgi, mount_prefix="/api")
-    non_matching = runner._build_scope_from_stub(
-        SimpleNamespace(method="GET", path="/api2/users", raw_path=b"/api2/users")
-    )
+    non_matching = runner._build_scope(Request.from_parts("GET", "/api2/users", b"", request_id=1))
     assert non_matching["path"] == "/api2/users"
     assert non_matching["raw_path"] == b"/api2/users"
-    matching = runner._build_scope_from_stub(SimpleNamespace(method="GET", path="/api/users", raw_path=b"/api/users"))
+    matching = runner._build_scope(Request.from_parts("GET", "/api/users", b"", request_id=2))
     assert matching["path"] == "/users"
     assert matching["raw_path"] == b"/users"
 
@@ -900,8 +898,8 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
         protocol.response_bytes(200, [], b"ok")
 
     rsgi_adapter = RsgiAdapter(rsgi_app, mount_prefix="/api")
-    await rsgi_adapter.run_single(SimpleNamespace(method="GET", path="/api2/items", request_id=1))
-    await rsgi_adapter.run_single(SimpleNamespace(method="GET", path="/api/items", request_id=2))
+    await rsgi_adapter.run_single(Request.from_parts("GET", "/api2/items", b"", request_id=1))
+    await rsgi_adapter.run_single(Request.from_parts("GET", "/api/items", b"", request_id=2))
     assert seen_rsgi_paths == ["/api2/items", "/items"]
 
 
@@ -945,7 +943,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
     app = _App()
     runner = AsgiRunner(app)
     assert finalized == [app]
-    resp = await runner.run_single(type("Req", (), {"method": "GET", "path": "/", "body": b"hi", "request_id": 1})())
+    resp = await runner.run_single(Request.from_parts("GET", "/", b"hi", request_id=1))
     assert resp.status == 200
     assert resp.body == b"hi"
 
@@ -1075,3 +1073,256 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() 
         assert bytes(submitted[0].body) == b"rsgi:/custom"
     finally:
         pool.stop()
+
+
+def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -> None:
+    """Verify background stream tasks track on per-loop slots without process-global sets."""
+    import threading
+    from collections.abc import AsyncIterator
+
+    from vertebra.server._dispatch import _submit_coerced
+    from vertebra.server._loops import get_loop_task_set
+
+    assert not hasattr(_dispatch, "_BACKGROUND_STREAM_TASKS")
+    assert not hasattr(_dispatch, "_CONTEXT_CACHE")
+
+    pool = EventLoopPool(size=2)
+    try:
+        release = threading.Event()
+        started = [threading.Event(), threading.Event()]
+        seen_in_shard = [False, False]
+        frames: list[tuple[int, bytes]] = []
+        finished = [threading.Event(), threading.Event()]
+
+        async def _stream(shard_idx: int) -> AsyncIterator[bytes]:
+            await asyncio.sleep(0)
+            current = asyncio.current_task()
+            assert current is not None
+            seen_in_shard[shard_idx] = current in pool._task_sets[shard_idx]
+            started[shard_idx].set()
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            yield f"chunk-{shard_idx}".encode()
+
+        def _capture_frame(req_id: int, _status: int, _flags: int, _headers: Any, chunk: bytes) -> None:
+            if chunk:
+                frames.append((req_id, bytes(chunk)))
+
+        def _spawn_on_shard(shard_idx: int) -> None:
+            _submit_coerced(
+                _stream(shard_idx),
+                100 + shard_idx,
+                lambda _resp: None,
+                stream_submitter=_capture_frame,
+                on_complete=finished[shard_idx].set,
+            )
+
+        for idx in (0, 1):
+            pool.get_loop(idx).call_soon_threadsafe(_spawn_on_shard, idx)
+
+        assert started[0].wait(timeout=2.0)
+        assert started[1].wait(timeout=2.0)
+        assert seen_in_shard == [True, True]
+        assert pool._task_sets[0] is not pool._task_sets[1]
+
+        release.set()
+        assert finished[0].wait(timeout=2.0)
+        assert finished[1].wait(timeout=2.0)
+        assert sorted(frames) == [(100, b"chunk-0"), (101, b"chunk-1")]
+        for idx in (0, 1):
+            pool.schedule(asyncio.sleep(0), worker_index=idx).result(timeout=2.0)
+        assert all(len(task_set) == 0 for task_set in pool._task_sets)
+    finally:
+        pool.stop()
+
+    ext_loop = asyncio.new_event_loop()
+    try:
+        ext_seen = False
+        ext_done = asyncio.Event()
+        ext_chunks: list[bytes] = []
+
+        async def _ext_stream() -> AsyncIterator[bytes]:
+            nonlocal ext_seen
+            current = asyncio.current_task()
+            assert current is not None
+            ext_seen = current in get_loop_task_set(ext_loop)
+            await asyncio.sleep(0)
+            yield b"ext-ok"
+
+        async def _drive_external() -> None:
+            _submit_coerced(
+                _ext_stream(),
+                200,
+                lambda _resp: None,
+                stream_submitter=lambda _rid, _st, _fl, _hd, chunk: ext_chunks.append(bytes(chunk)) if chunk else None,
+                on_complete=ext_done.set,
+            )
+            await asyncio.wait_for(ext_done.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+
+        ext_loop.run_until_complete(_drive_external())
+        assert ext_seen is True
+        assert ext_chunks == [b"ext-ok"]
+        assert len(get_loop_task_set(ext_loop)) == 0
+    finally:
+        ext_loop.close()
+
+
+def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compile_handler_table pre-merges route exception contexts once with zero per-request merges."""
+    import vertebra.server.worker as worker_mod
+    from vertebra.framework._app import Vertebra
+    from vertebra.framework._router import get
+    from vertebra.server._exception_policy import ExceptionDispatchContext
+
+    class _CustomBoom(Exception):
+        pass
+
+    def route_exc_handler(request: Any, _exc: Exception) -> Response:
+        return Response(status=418, body=b"route-teapot", request_id=request.request_id)
+
+    def base_error_handler(request: Any, _exc: Exception) -> Response:
+        return Response(status=503, body=b"base-error", request_id=request.request_id)
+
+    @get("/boom", exception_handlers={_CustomBoom: route_exc_handler})
+    def boom() -> bytes:
+        raise _CustomBoom
+
+    app = Vertebra(route_handlers=[boom])
+    worker = Worker(app, error_handler=base_error_handler)
+    compiled = compile_handler_table(worker._handlers, exception_context=worker._exception_context)
+    hid = next(iter(compiled))
+    merged_ctx = compiled[hid].exception_context
+    assert merged_ctx is not None
+    assert _CustomBoom in merged_ctx.exception_handlers
+    assert merged_ctx.error_handler is base_error_handler
+
+    def fail_merge_route(_self: ExceptionDispatchContext, _route_ctx: ExceptionDispatchContext | None) -> Any:
+        msg = "merge_route must not run per request when contexts are pre-merged"
+        raise AssertionError(msg)
+
+    submitted: list[Response] = []
+    monkeypatch.setattr(ExceptionDispatchContext, "merge_route", fail_merge_route)
+    monkeypatch.setattr(worker_mod, "submit_response", submitted.append)
+
+    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        worker._process_batch(
+            [
+                Request.from_parts("GET", "/boom", b"", request_id=11, handler_id=hid),
+                Request.from_parts("GET", "/boom", b"", request_id=12, handler_id=hid),
+            ],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=True,
+            native_only=True,
+            loop_pool=loop_pool,
+            contexts_premerged=True,
+        )
+    finally:
+        loop_pool.stop()
+
+    assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
+        (11, 418, b"route-teapot"),
+        (12, 418, b"route-teapot"),
+    ]
+
+
+def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
+    """Verify specialized sync and async scoped invokers preserve names, guard checks, and scope teardown."""
+    from collections.abc import AsyncIterator, Iterator
+    from typing import Annotated
+
+    from vertebra.framework._app import Vertebra
+    from vertebra.framework._router import get
+    from vertebra.framework.di import Dependency, Provider
+    from vertebra.framework.security import PermissionDeniedError
+
+    events: list[str] = []
+
+    def provide_req_gen() -> Iterator[str]:
+        events.append("sync_req_open")
+        try:
+            yield "req-val"
+        finally:
+            events.append("sync_req_close")
+
+    def provide_handler_gen() -> Iterator[str]:
+        events.append("sync_handler_open")
+        try:
+            yield "handler-val"
+        finally:
+            events.append("sync_handler_close")
+
+    async def provide_async_req() -> AsyncIterator[str]:
+        events.append("async_req_open")
+        try:
+            yield "async-req"
+        finally:
+            events.append("async_req_close")
+
+    def allow_header(request: Request) -> bool:
+        return request.headers.get("x-allow") == "1"
+
+    @get("/sync-unguarded")
+    def sync_unguarded(val: Annotated[str, Dependency("req_gen")]) -> str:
+        return val
+
+    @get("/sync-guarded", guards=(allow_header,))
+    def sync_guarded(
+        req_val: Annotated[str, Dependency("req_gen")],
+        handler_val: Annotated[str, Dependency("handler_gen")],
+    ) -> tuple[str, str]:
+        return req_val, handler_val
+
+    @get("/async-unguarded")
+    async def async_unguarded(val: Annotated[str, Dependency("async_req")]) -> str:
+        return val
+
+    @get("/async-guarded", guards=(allow_header,))
+    async def async_guarded(val: Annotated[str, Dependency("async_req")]) -> str:
+        return val
+
+    app = Vertebra(
+        route_handlers=[sync_unguarded, sync_guarded, async_unguarded, async_guarded],
+        dependencies={
+            "req_gen": Provider(provide_req_gen, scope="request"),
+            "handler_gen": Provider(provide_handler_gen, scope="handler"),
+            "async_req": Provider(provide_async_req, scope="request"),
+        },
+    )
+    compiled = compile_handler_table(app._handlers)
+    by_path = {info.path: compiled[hid] for hid, info in app.handler_index.items()}
+
+    assert by_path["/sync-unguarded"].invoker.__name__ == "_invoke_sync_scoped"
+    assert by_path["/sync-guarded"].invoker.__name__ == "_invoke_sync_scoped"
+    assert by_path["/async-unguarded"].invoker.__name__ == "_invoke_compiled_async"
+    assert by_path["/async-guarded"].invoker.__name__ == "_invoke_compiled_async"
+
+    ok_req = Request.from_parts("GET", "/ok", b"", headers=[("x-allow", "1")])
+    deny_req = Request.from_parts("GET", "/deny", b"", headers=[("x-allow", "0")])
+
+    assert by_path["/sync-unguarded"].invoker(ok_req) == "req-val"
+    assert events == ["sync_req_open", "sync_req_close"]
+    events.clear()
+
+    assert by_path["/sync-guarded"].invoker(ok_req) == ("req-val", "handler-val")
+    assert events == ["sync_req_open", "sync_handler_open", "sync_handler_close", "sync_req_close"]
+    events.clear()
+
+    with pytest.raises(PermissionDeniedError):
+        by_path["/sync-guarded"].invoker(deny_req)
+    assert events == []
+
+    assert asyncio.run(by_path["/async-unguarded"].invoker(ok_req)) == "async-req"
+    assert events == ["async_req_open", "async_req_close"]
+    events.clear()
+
+    assert asyncio.run(by_path["/async-guarded"].invoker(ok_req)) == "async-req"
+    assert events == ["async_req_open", "async_req_close"]
+    events.clear()
+
+    with pytest.raises(PermissionDeniedError):
+        asyncio.run(by_path["/async-guarded"].invoker(deny_req))
+    assert events == []

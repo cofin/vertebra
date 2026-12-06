@@ -61,7 +61,6 @@ from vertebra.server._dispatch import (
     _has_custom_not_found,
     _is_potential_special_return,
     _resolve_asgi_batch_timeout,
-    _resolve_exception_context,
     _runs_before_send,
     _schedule_coros,
     _submit_coerced,
@@ -638,7 +637,7 @@ class Worker:
         )
 
         shard_count = resolve_loop_shards(audit_report=self._gil_report)
-        compiled_handlers = compile_handler_table(self._handlers)
+        compiled_handlers = compile_handler_table(self._handlers, exception_context=self._exception_context)
         configured_iface = _resolve_configured_interface()
         raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
         native_mode = raw_native not in {"0", "false", "no", "off"}
@@ -786,6 +785,7 @@ class Worker:
                     single_root_wsgi=single_root_wsgi,
                     loop_pool=loop_pool,
                     executor=executor,
+                    contexts_premerged=True,
                 )
             else:
                 batches_processed = 0
@@ -807,6 +807,7 @@ class Worker:
                         single_root_wsgi=single_root_wsgi,
                         loop_pool=loop_pool,
                         executor=executor,
+                        contexts_premerged=True,
                     )
                     batch = None
                     batches_processed += 1
@@ -971,6 +972,7 @@ class Worker:
         single_root_wsgi: WsgiAdapter | None = None,
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None,
+        contexts_premerged: bool = False,
     ) -> None:
         loop = loop_pool.primary_loop
         asyncio.set_event_loop(loop)
@@ -1030,6 +1032,7 @@ class Worker:
                     single_root_wsgi=single_root_wsgi,
                     loop_pool=loop_pool,
                     executor=executor,
+                    contexts_premerged=contexts_premerged,
                 )
                 batches_processed += 1
                 drained += 1
@@ -1057,6 +1060,7 @@ class Worker:
                     single_root_wsgi=single_root_wsgi,
                     loop_pool=loop_pool,
                     executor=executor,
+                    contexts_premerged=contexts_premerged,
                 )
                 batches_processed += 1
                 _schedule_drain()
@@ -1090,6 +1094,7 @@ class Worker:
         single_root_asgi: AsgiRunner | None = None,
         single_root_rsgi: RsgiAdapter | None = None,
         single_root_wsgi: WsgiAdapter | None = None,
+        contexts_premerged: bool = False,
     ) -> None:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
@@ -1123,7 +1128,11 @@ class Worker:
                             append_raw((req_id, 404, b"not found"))
                         continue
                     route_ctx = spec.exception_context
-                    effective_ctx = base_ctx if route_ctx is None else _resolve_exception_context(base_ctx, route_ctx)
+                    effective_ctx = (
+                        base_ctx
+                        if route_ctx is None
+                        else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
+                    )
                     if not all_sync_native and spec.is_async:
                         try:
                             coro = spec.invoker(req)
@@ -1243,6 +1252,7 @@ class Worker:
                 submit_raw=submit_response_raw,
                 executor=executor,
                 exception_context=self._exception_context,
+                contexts_premerged=contexts_premerged,
             )
         finally:
             self._lame_duck.release_request(batch_len)

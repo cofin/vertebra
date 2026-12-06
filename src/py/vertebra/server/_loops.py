@@ -8,10 +8,11 @@ import os
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Coroutine, Iterable
 from contextlib import suppress
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import msgspec
 
@@ -30,14 +31,61 @@ __all__ = (
     "configure_worker_affinity",
     "create_event_loop",
     "format_task_call_graphs",
+    "get_loop_task_set",
     "resolve_loop_backend",
     "resolve_loop_shards",
+    "spawn_loop_task",
 )
 
 logger = logging.getLogger(__name__)
 _SHARD_START_TIMEOUT_SECONDS: float = 5.0
 _STOP_TIMEOUT_SECONDS: float = 5.0
 _TASKZ_PROBE_TASK_NAME: str = "vertebra.zpages.taskz_probe"
+_LOOP_TASK_SETS_LOCK: threading.Lock = threading.Lock()
+_LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_TASK_CACHE = threading.local()
+
+
+def _register_loop_task_set(loop: asyncio.AbstractEventLoop, task_set: set[asyncio.Task[Any]]) -> None:
+    """Bind a per-loop task tracking set to ``loop``."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS[loop] = task_set
+
+
+def _unregister_loop_task_set(loop: asyncio.AbstractEventLoop) -> None:
+    """Detach ``loop`` from the per-loop task tracking registry."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS.pop(loop, None)
+
+
+def get_loop_task_set(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task[Any]]:
+    """Return the per-loop active task set for ``loop``, creating one for external loops on demand."""
+    cached_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = getattr(_LOOP_TASK_CACHE, "loop_ref", None)
+    if cached_ref is not None and cached_ref() is loop:
+        return cast("set[asyncio.Task[Any]]", _LOOP_TASK_CACHE.task_set)
+    with _LOOP_TASK_SETS_LOCK:
+        task_set = _LOOP_TASK_SETS.get(loop)
+        if task_set is None:
+            task_set = set()
+            _LOOP_TASK_SETS[loop] = task_set
+    _LOOP_TASK_CACHE.loop_ref = weakref.ref(loop)
+    _LOOP_TASK_CACHE.task_set = task_set
+    return task_set
+
+
+def spawn_loop_task(
+    loop: asyncio.AbstractEventLoop,
+    coro: Coroutine[Any, Any, Any],
+) -> asyncio.Task[Any]:
+    """Create a background task on ``loop`` and retain a strong reference on that loop's own slot until completion."""
+    task_set = get_loop_task_set(loop)
+    task = loop.create_task(coro)
+    if not task.done():
+        task_set.add(task)
+        task.add_done_callback(task_set.discard)
+    return task
 
 
 class LoopBackend(StrEnum):
@@ -329,8 +377,10 @@ class EventLoopPool:
                 backend=self._loop_backend,
                 quarantined_modules=self._quarantined_modules,
             )
+            inline_tasks: set[asyncio.Task[Any]] = set()
             self._loops.append(inline_loop)
-            self._task_sets.append(set())
+            self._task_sets.append(inline_tasks)
+            _register_loop_task_set(inline_loop, inline_tasks)
             self._task_counters.append(itertools.count(1))
             self._install_shard_task_naming(0, inline_loop)
             self._install_inline_exit_hook(inline_loop)
@@ -344,8 +394,10 @@ class EventLoopPool:
                 backend=self._loop_backend,
                 quarantined_modules=self._quarantined_modules,
             )
+            shard_tasks: set[asyncio.Task[Any]] = set()
             self._loops.append(loop)
-            self._task_sets.append(set())
+            self._task_sets.append(shard_tasks)
+            _register_loop_task_set(loop, shard_tasks)
             self._task_counters.append(itertools.count(1))
             self._install_shard_task_naming(shard_idx, loop)
             thread = threading.Thread(
@@ -635,6 +687,7 @@ class EventLoopPool:
                 finally:
                     self._inline_drained = True
                     self._task_sets[0].clear()
+                    _unregister_loop_task_set(loop)
                 if not loop.is_closed():
                     loop.close()
             return
@@ -652,10 +705,12 @@ class EventLoopPool:
         for thread in self._threads:
             thread.join(timeout=_STOP_TIMEOUT_SECONDS)
 
-        for loop, thread in zip(self._loops, self._threads, strict=True):
+        for idx, (loop, thread) in enumerate(zip(self._loops, self._threads, strict=True)):
             if thread.is_alive():
                 logger.warning("Event loop thread %s is still running; leaving its loop open", thread.name)
                 continue
+            self._task_sets[idx].clear()
+            _unregister_loop_task_set(loop)
             if not loop.is_closed():
                 loop.close()
 
@@ -809,6 +864,7 @@ class EventLoopPool:
                     logger.warning("Inline event loop did not drain within %.1fs", _STOP_TIMEOUT_SECONDS)
             self._inline_drain_task = None
             self._task_sets[0].clear()
+            _unregister_loop_task_set(loop)
             if not loop.is_closed():
                 loop.close()
 

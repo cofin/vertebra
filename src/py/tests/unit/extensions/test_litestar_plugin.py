@@ -33,6 +33,7 @@ from litestar.static_files import create_static_files_router
 from litestar.stores.base import Store
 from litestar.testing import AsyncTestClient
 
+from vertebra._vertebra import Request as NativeRequest
 from vertebra.build import BuildOrchestrator
 from vertebra.extensions.litestar import (
     MemoryStore,
@@ -176,22 +177,15 @@ def test_asgi_runner_invokes_attached_vertebra_fastpath(monkeypatch: pytest.Monk
             self.fallback_paths.append(scope["path"])
             await self._inner(scope, receive, send)
 
-    class _SimpleRequest:
-        __slots__ = ("body", "handler_id", "headers", "method", "path", "query", "request_id")
-
-        def __init__(self, path: str, request_id: int) -> None:
-            self.method = "GET"
-            self.path = path
-            self.query = None
-            self.body = b""
-            self.handler_id = 1
-            self.request_id = request_id
-            self.headers: dict[str, str] = {}
-
     wrapper = _FastPathOnlyAsgiWrapper(litestar_app, bypass)
     runner = AsgiRunner(wrapper)
     try:
-        responses = runner([_SimpleRequest("/accelerated", 1), _SimpleRequest("/missing", 2)])
+        responses = runner(
+            [
+                NativeRequest.from_parts("GET", "/accelerated", b"", request_id=1, handler_id=1),
+                NativeRequest.from_parts("GET", "/missing", b"", request_id=2, handler_id=1),
+            ]
+        )
         assert len(responses) == 2
         assert responses[0].status == 200
         assert decode_json(bytes(responses[0].body)) == {"fast": "yes"}
@@ -218,21 +212,9 @@ def test_asgi_runner_supports_anyio_task_group() -> None:
 
     app = Litestar(route_handlers=[concurrent_handler])
 
-    class _SimpleRequest:
-        __slots__ = ("body", "handler_id", "headers", "method", "path", "query", "request_id")
-
-        def __init__(self) -> None:
-            self.method = "GET"
-            self.path = "/concurrent"
-            self.query = None
-            self.body = b""
-            self.handler_id = 1
-            self.request_id = 1
-            self.headers: dict[str, str] = {}
-
     runner = AsgiRunner(app)
     try:
-        responses = runner([_SimpleRequest()])
+        responses = runner([NativeRequest.from_parts("GET", "/concurrent", b"", request_id=1, handler_id=1)])
         assert len(responses) == 1
         assert responses[0].status == 200
         assert sorted(results_log) == ["w1", "w2"]
