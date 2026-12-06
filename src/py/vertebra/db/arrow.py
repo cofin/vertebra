@@ -7,13 +7,16 @@ import mmap
 import os
 import threading
 from collections.abc import Buffer, Callable, Mapping, Sequence
-from typing import Any, Final, Self
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from vertebra.db.driver import DataError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import ZeroCopyCodecRegistry
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
@@ -30,7 +33,7 @@ _VTBARROW_MAGIC: Final[bytes] = b"VTBARROW"
 _VTBARROW_HEADER_SIZE: Final[int] = 16
 
 
-def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> Any:
+def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> NativeArrowCursor:
     """Validate and construct a native `vertebra._vertebra.ArrowCursor` over raw Arrow IPC bytes."""
     native_mod = import_optional("vertebra._vertebra")
     native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
@@ -38,7 +41,7 @@ def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> Any:
     if not callable(from_ipc_bytes):
         raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
     try:
-        return from_ipc_bytes(payload)
+        return cast("NativeArrowCursor", from_ipc_bytes(payload))
     except (TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
         msg = f"{error_prefix}: {exc}"
         raise DataError(msg) from exc
@@ -126,7 +129,7 @@ class ArrowCursor:
         self._shm_anchor = shm_anchor
         self._row_count = row_count
         self._ipc_table_cache: Any = None
-        self._native_ipc_cursor: Any = None
+        self._native_ipc_cursor: NativeArrowCursor | None = None
         self._released = False
 
     def _check_not_released(self) -> None:
@@ -145,7 +148,7 @@ class ArrowCursor:
             msg = f"ArrowCursor buffer is not a valid bytes-like object: {exc}"
             raise DataError(msg) from exc
 
-    def _ensure_native_ipc_cursor(self) -> Any:
+    def _ensure_native_ipc_cursor(self) -> NativeArrowCursor:
         """Lazily construct and memoize a native `from_ipc_bytes` cursor over `self._buffer`."""
         self._check_not_released()
         if self._native_ipc_cursor is None:
@@ -156,7 +159,7 @@ class ArrowCursor:
             )
         return self._native_ipc_cursor
 
-    def _try_native_ipc_cursor(self) -> Any:
+    def _try_native_ipc_cursor(self) -> NativeArrowCursor | None:
         """Return a memoized native IPC cursor when `self._buffer` contains valid IPC bytes, else `None`."""
         if self._released:
             return None
@@ -237,8 +240,7 @@ class ArrowCursor:
                 except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
                     msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
                     raise DataError(msg) from exc
-                if hasattr(reader, "__arrow_c_stream__"):
-                    return reader.__arrow_c_stream__(requested_schema=requested_schema)
+                return reader.__arrow_c_stream__(requested_schema=requested_schema)
             tbl = self.to_arrow_table()
             if tbl is not self and hasattr(tbl, "__arrow_c_stream__"):
                 return tbl.__arrow_c_stream__(requested_schema=requested_schema)
@@ -398,10 +400,9 @@ class ArrowCursor:
             if len(view) > 0:
                 if pa is not None:
                     tbl = self.to_arrow_table()
-                    if hasattr(tbl, "to_pylist"):
-                        ipc_res: list[dict[str, Any]] = tbl.to_pylist()
-                        if ipc_res or not self._rows:
-                            return ipc_res
+                    ipc_res: list[dict[str, Any]] = tbl.to_pylist()
+                    if ipc_res or not self._rows:
+                        return ipc_res
                 elif self._rows:
                     native_cur = self._try_native_ipc_cursor()
                     if native_cur is not None:
@@ -426,7 +427,7 @@ class ArrowCursor:
         has_native_backing = (
             self._shm_cursor is not None or self._mmap is not None or self._native_ipc_cursor is not None
         )
-        if self._native_ipc_cursor is not None and hasattr(self._native_ipc_cursor, "release"):
+        if self._native_ipc_cursor is not None:
             with contextlib.suppress(Exception):
                 released = bool(self._native_ipc_cursor.release()) or released
         if self._shm_cursor is not None and hasattr(self._shm_cursor, "release"):
