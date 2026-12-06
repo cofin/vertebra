@@ -19,24 +19,6 @@ if TYPE_CHECKING:
 __all__ = ("DatabasePlugin",)
 
 
-def _make_async_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnyDatabaseDriver]:
-    """Return a zero-argument callable resolving the async driver for ``alias``."""
-
-    def _provide_driver() -> AnyDatabaseDriver:
-        return registry.get_driver(alias)
-
-    return _provide_driver
-
-
-def _make_sync_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnySyncDatabaseDriver]:
-    """Return a zero-argument callable resolving the sync driver for ``alias``."""
-
-    def _provide_sync_driver() -> AnySyncDatabaseDriver:
-        return registry.get_sync_driver(alias)
-
-    return _provide_sync_driver
-
-
 class DatabasePlugin(InitPlugin):
     """Init plugin registering database aliases, DI v3 providers, and lazy shutdown."""
 
@@ -74,12 +56,12 @@ class DatabasePlugin(InitPlugin):
 
     @property
     def registry(self) -> DatabaseRegistry:
-        """Return the managed ``DatabaseRegistry`` instance."""
+        """Managed ``DatabaseRegistry`` holding registered database aliases and drivers."""
         return self._registry
 
     @property
     def aliases(self) -> tuple[str, ...]:
-        """Return the tuple of registered database alias names."""
+        """Registered database alias names in registration order."""
         return self._registry.names
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -99,11 +81,11 @@ class DatabasePlugin(InitPlugin):
             sync_key = "db_sync_driver" if name == "default" else f"{name}_sync_driver"
             app_config.dependencies.setdefault(
                 async_key,
-                Provider(_make_async_driver_provider(self._registry, name), key=async_key, scope="app"),
+                Provider(self._make_async_driver_provider(self._registry, name), key=async_key, scope="app"),
             )
             app_config.dependencies.setdefault(
                 sync_key,
-                Provider(_make_sync_driver_provider(self._registry, name), key=sync_key, scope="app"),
+                Provider(self._make_sync_driver_provider(self._registry, name), key=sync_key, scope="app"),
             )
         app_config.on_shutdown.append(self.aclose)
         return app_config
@@ -111,3 +93,21 @@ class DatabasePlugin(InitPlugin):
     async def aclose(self) -> None:
         """Close all opened drivers on the managed ``DatabaseRegistry``."""
         await self._registry.aclose()
+
+    @staticmethod
+    def _make_async_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnyDatabaseDriver]:
+        """Return a zero-argument callable resolving the async driver for ``alias``."""
+
+        def _provide_driver() -> AnyDatabaseDriver:
+            return registry.get_driver(alias)
+
+        return _provide_driver
+
+    @staticmethod
+    def _make_sync_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnySyncDatabaseDriver]:
+        """Return a zero-argument callable resolving the sync driver for ``alias``."""
+
+        def _provide_sync_driver() -> AnySyncDatabaseDriver:
+            return registry.get_sync_driver(alias)
+
+        return _provide_sync_driver

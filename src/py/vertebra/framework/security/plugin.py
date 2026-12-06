@@ -190,37 +190,37 @@ class SecurityPlugin(InitPlugin):
 
     @property
     def config(self) -> SecurityConfig:
-        """Return the aggregate SecurityConfig."""
+        """Aggregate ``SecurityConfig`` active for this plugin."""
         return self._config
 
     @property
     def csrf_middleware(self) -> CsrfMiddleware | None:
-        """Return the constructed CsrfMiddleware when CSRF protection is configured."""
+        """Constructed ``CsrfMiddleware``, or None when CSRF protection is disabled."""
         return self._csrf_middleware
 
     @property
     def rate_limiter(self) -> RateLimitGuard | None:
-        """Return the constructed RateLimitGuard when rate limiting is configured."""
+        """Constructed ``RateLimitGuard``, or None when rate limiting is disabled."""
         return self._rate_limiter
 
     @property
     def jwt_auth(self) -> JWTAuthGuard | None:
-        """Return the configured HMAC JWTAuthGuard when present."""
+        """Configured HMAC ``JWTAuthGuard``, or None when absent."""
         return self._jwt_auth
 
     @property
     def jwks_verifier(self) -> JWKSVerifier | None:
-        """Return the configured JWKSVerifier when asymmetric JWKS verification is enabled."""
+        """Configured ``JWKSVerifier``, or None when asymmetric JWKS verification is disabled."""
         return self._jwks_verifier
 
     @property
     def iap_source(self) -> Any | None:
-        """Return the primary configured IAP identity source when enabled."""
+        """Primary configured IAP identity source, or None when IAP is disabled."""
         return self._iap_source
 
     @property
     def iap_sources(self) -> tuple[Any, ...]:
-        """Return all configured IAP identity sources in evaluation order."""
+        """Configured IAP identity sources in evaluation order."""
         return tuple(source for _name, _header, source in self._iap_sources)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

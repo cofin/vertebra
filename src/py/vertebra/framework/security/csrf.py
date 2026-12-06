@@ -35,7 +35,7 @@ class CsrfMiddleware:
 
     @property
     def config(self) -> CsrfConfig:
-        """Return the CSRF configuration."""
+        """Immutable CSRF protection configuration."""
         return self._config
 
     def generate_token(self, *, binding: str | None = None) -> str:

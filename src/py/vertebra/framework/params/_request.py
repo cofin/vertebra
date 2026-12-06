@@ -34,10 +34,6 @@ __all__ = (
 )
 
 _EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
-_MISSING: Final[object] = object()
-_RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
-_AT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"- at `\$\.([A-Za-z0-9_]+)(?:\.[^`]*)?`")
-_MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([A-Za-z0-9_]+)`")
 
 
 class RequestParams:
@@ -335,6 +331,11 @@ def compile_request_params(
 
 type _CompiledParamDecl = tuple[str, ParamKey, str | None, ParamDeclaration]
 type _CompiledQueryMultiDecl = tuple[str, ParamKey, str | None, ParamDeclaration, bool]
+
+_MISSING: Final[object] = object()
+_RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
+_AT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"- at `\$\.([A-Za-z0-9_]+)(?:\.[^`]*)?`")
+_MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([A-Za-z0-9_]+)`")
 
 
 def _merge_compatible_declarations(

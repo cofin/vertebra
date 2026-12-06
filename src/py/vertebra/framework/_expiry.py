@@ -6,8 +6,6 @@ from collections.abc import Callable
 
 __all__ = ("ExpiringStore",)
 
-_STALE_RECORD_SLACK = 16
-
 
 class ExpiringStore[K, V]:
     """Bounded mapping whose entries leave in expiry order."""
@@ -97,3 +95,6 @@ class ExpiringStore[K, V]:
                 return None
             del self._entries[key]
             return value
+
+
+_STALE_RECORD_SLACK = 16

@@ -82,7 +82,7 @@ class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
 
     @property
     def param_key(self) -> ParamKey:
-        """Return the canonical ``(location, wire_name)`` deduplication key."""
+        """Canonical ``(location, wire_name)`` deduplication key."""
         return (self.location, self.wire_name)
 
 

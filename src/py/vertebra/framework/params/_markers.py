@@ -43,29 +43,6 @@ type ParamKey = tuple[ParameterLocation, str]
 
 RawBody = NewType("RawBody", bytes)
 
-_T = TypeVar("_T")
-
-_DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
-_PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
-_CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
-    "ge",
-    "gt",
-    "le",
-    "lt",
-    "multiple_of",
-    "min_length",
-    "max_length",
-    "pattern",
-)
-_DOC_FIELDS: Final[tuple[str, ...]] = (
-    "title",
-    "description",
-    "examples",
-    "deprecated",
-    "read_only",
-    "const",
-)
-
 
 class ParamConflictError(VertebraError):
     """Raised at startup when declarations for the same (location, wire_name) are invalid or incompatible."""
@@ -138,7 +115,30 @@ class KwargDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             self.max_length,
             self.pattern,
         )
-        return _cached_msgspec_meta(key)
+        return self._cached_msgspec_meta(key)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=512)
+    def _cached_msgspec_meta(
+        values: tuple[
+            int | float | None,
+            int | float | None,
+            int | float | None,
+            int | float | None,
+            int | float | None,
+            int | None,
+            int | None,
+            str | None,
+        ],
+    ) -> msgspec.Meta | None:
+        """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
+        meta_kwargs: dict[str, Any] = {}
+        for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True):
+            if val is not None:
+                meta_kwargs[field] = val
+        if not meta_kwargs:
+            return None
+        return msgspec.Meta(**meta_kwargs)
 
 
 class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
@@ -166,7 +166,7 @@ class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
 
     @property
     def canonical_name(self) -> str | None:
-        """Return the normalized wire name, lowercasing ASCII characters for headers."""
+        """Normalized wire name with ASCII characters lowercased for headers, or None."""
         if self.name is None:
             return None
         if self.param_type == "header":
@@ -175,7 +175,7 @@ class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
 
     @property
     def param_key(self) -> ParamKey | None:
-        """Return ``(param_type, canonical_name)`` when both are declared, else ``None``."""
+        """Canonical ``(param_type, canonical_name)`` key when both are declared, or None."""
         if self.param_type is None or self.name is None:
             return None
         return (self.param_type, _ascii_lower(self.name) if self.param_type == "header" else self.name)
@@ -282,6 +282,9 @@ def Body(
     )
 
 
+_T = TypeVar("_T")
+
+
 class _Location(msgspec.Struct, frozen=True, gc=False):
     """Internal parameter location metadata attached via ``typing.Annotated``."""
 
@@ -306,28 +309,26 @@ MultipartBody = Annotated[_T, _Location("body", "multipart/form-data")]
 URLEncodedBody = Annotated[_T, _Location("body", "application/x-www-form-urlencoded")]
 SkipValidation = Annotated[_T, _SkipValidation()]
 
-
-@functools.lru_cache(maxsize=512)
-def _cached_msgspec_meta(
-    values: tuple[
-        int | float | None,
-        int | float | None,
-        int | float | None,
-        int | float | None,
-        int | float | None,
-        int | None,
-        int | None,
-        str | None,
-    ],
-) -> msgspec.Meta | None:
-    """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
-    meta_kwargs: dict[str, Any] = {}
-    for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True):
-        if val is not None:
-            meta_kwargs[field] = val
-    if not meta_kwargs:
-        return None
-    return msgspec.Meta(**meta_kwargs)
+_DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
+_PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
+_CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
+    "ge",
+    "gt",
+    "le",
+    "lt",
+    "multiple_of",
+    "min_length",
+    "max_length",
+    "pattern",
+)
+_DOC_FIELDS: Final[tuple[str, ...]] = (
+    "title",
+    "description",
+    "examples",
+    "deprecated",
+    "read_only",
+    "const",
+)
 
 
 def _ascii_lower(value: str) -> str:

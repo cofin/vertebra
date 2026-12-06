@@ -63,13 +63,23 @@ class BaseKeyValueStore(_StoreBase):
 
     @property
     def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
-        """Return the underlying Valkey or Redis driver when configured."""
+        """Underlying Valkey or Redis driver, or None for in-memory stores."""
         return self._driver
 
     @property
     def max_l1_entries(self) -> int:
-        """Return the maximum number of entries retained in the L1 cache."""
+        """Maximum entry count retained in the in-process L1 cache."""
         return self._max_l1_entries
+
+    @property
+    def key_prefix(self) -> str:
+        """Keyspace prefix prepended to every stored key."""
+        return self._key_prefix
+
+    @property
+    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
+        """Underlying ordered L1 cache entries mapping."""
+        return self._l1_cache
 
     @classmethod
     def from_valkey(
@@ -106,16 +116,6 @@ class BaseKeyValueStore(_StoreBase):
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
         )
-
-    @property
-    def key_prefix(self) -> str:
-        """Return the namespace prepended to every stored key."""
-        return self._key_prefix
-
-    @property
-    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
-        """Return the underlying L1 cache entries mapping."""
-        return self._l1_cache
 
     async def __aenter__(self) -> Any:
         """Enter the async context manager and return the store instance."""
@@ -440,7 +440,7 @@ class NamespacedStore:
 
     @property
     def namespace(self) -> str:
-        """Return the configured key namespace."""
+        """Configured keyspace prefix with leading/trailing colons stripped."""
         return self._namespace
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
@@ -480,7 +480,7 @@ class StoresPlugin(InitPlugin):
 
     @property
     def stores(self) -> dict[str, BaseKeyValueStore]:
-        """Return a shallow copy of configured key-value stores keyed by alias."""
+        """Shallow copy of configured key-value stores keyed by alias."""
         return dict(self._stores)
 
     def get(self, name: str | None = None) -> BaseKeyValueStore:

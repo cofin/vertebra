@@ -55,8 +55,6 @@ type ExceptionHandlersMap = dict[int | type[Exception], ExceptionHandler]
 type AfterExceptionHookHandler = Callable[[Exception, Any], Any]
 type BeforeSendHookHandler = Callable[[Any, Any], Any]
 
-_LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
-
 
 class HTTPException(VertebraError):
     """Base HTTP exception carrying a status code, detail message, headers, and optional extra data."""
@@ -244,7 +242,7 @@ class WebSocketException(VertebraError):
 
     @property
     def detail(self) -> str:
-        """Return the WebSocket close reason."""
+        """Human-readable WebSocket close reason string."""
         return self.reason
 
     def __repr__(self) -> str:
@@ -355,6 +353,9 @@ def create_debug_response(
         headers=[("content-type", "application/json")],
         request_id=req_id,
     )
+
+
+_LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
 
 
 def _default_status_phrase(status_code: int) -> str:
