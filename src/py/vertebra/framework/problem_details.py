@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Request, Response
 from vertebra.framework._exceptions import (
     ExceptionHandler,
     HTTPException,
@@ -19,6 +19,7 @@ from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
+    from vertebra.server._responses import _AsyncErrorStub
 
 __all__ = (
     "PROBLEM_DETAILS_MEDIA_TYPE",
@@ -88,7 +89,7 @@ class ProblemDetailsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 def create_problem_details_response(
-    request: Any,
+    request: Request | _AsyncErrorStub | None,
     exc: ProblemDetailsException,
     *,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
@@ -109,8 +110,7 @@ def create_problem_details_response(
             merged[lower] = (name, value)
     if not has_exc_content_type:
         merged["content-type"] = ("content-type", PROBLEM_DETAILS_MEDIA_TYPE)
-    raw_id = getattr(request, "request_id", 0)
-    req_id = int(raw_id) if raw_id is not None else 0
+    req_id = request.request_id if request is not None else 0
     return Response(
         status=exc.status_code,
         body=body,
@@ -137,7 +137,9 @@ class ProblemDetailsPlugin(InitPlugin):
         merged_encoders = self._resolve_type_encoders(app_config.type_encoders)
         extra_headers = dict(self._config.extra_headers) if self._config.extra_headers else None
 
-        def _problem_details_handler(request: Any, exc: ProblemDetailsException) -> Any:
+        def _problem_details_handler(
+            request: Request | _AsyncErrorStub | None, exc: ProblemDetailsException
+        ) -> Response:
             return create_problem_details_response(
                 request,
                 exc,
@@ -149,7 +151,7 @@ class ProblemDetailsPlugin(InitPlugin):
 
         if self._config.enable_for_all_http_exceptions:
 
-            def _http_exception_handler(request: Any, exc: HTTPException) -> Any:
+            def _http_exception_handler(request: Request | _AsyncErrorStub | None, exc: HTTPException) -> Response:
                 if isinstance(exc, ProblemDetailsException):
                     return create_problem_details_response(
                         request,
@@ -218,7 +220,7 @@ class ProblemDetailsPlugin(InitPlugin):
     ) -> ExceptionHandler:
         """Build a Problem Details handler for a mapped domain exception."""
 
-        def _mapped_handler(request: Any, exc: Any) -> Any:
+        def _mapped_handler(request: Request | _AsyncErrorStub | None, exc: Any) -> Response:
             problem = converter(exc)
             return create_problem_details_response(
                 request,
