@@ -17,10 +17,8 @@ from vertebra.db.dialer._base import (
     validate_dialer_non_empty,
     validate_dialer_port,
 )
-from vertebra.db.driver._cloud_auth import (
-    AzureEntraTokenProvider,
-    DatabaseTokenProvider,
-)
+from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 _ENGINE_DEFAULT_DATABASES: Final[dict[str, str]] = {
