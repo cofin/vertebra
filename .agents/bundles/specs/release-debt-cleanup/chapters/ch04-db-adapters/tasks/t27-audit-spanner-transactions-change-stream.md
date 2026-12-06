@@ -30,12 +30,12 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: f891b9f3
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T18:13:00Z"
+updated_at: "2026-12-06T19:40:00Z"
 commit: f891b9f3
 sources:
   - id: scout-db-adapters

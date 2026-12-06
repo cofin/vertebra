@@ -6,7 +6,7 @@ title: "Update docs, knowledge chapters, and CHANGELOG"
 description: "Record ch04 public changes in CHANGELOG.md, update docs references, and point knowledge chapters at the new shared and split modules."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -40,13 +40,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: d1f19e7e
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:40:00Z"
+commit: d1f19e7e
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

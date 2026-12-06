@@ -15,11 +15,11 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: ch04-db-adapters:t17
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: d1f19e7e
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T18:14:00Z"
+updated_at: "2026-12-06T19:40:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -164,7 +164,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/6 files documented]`
+`[6/6 files documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -248,7 +248,7 @@ Ready at start: `t01`, `t02`, `t05`, `t06`, `t12`, `t13`, `t14`, `t18`, `t20`, `
 - [x] [a79ad71c] t14 — Spanner driver base and generic `run_in_transaction` (tasks/t14-spanner-driver-base-and-typed-transactions.md)
 - [x] [54aa8024] t15 — Shared SQL queue row helpers (tasks/t15-shared-sql-queue-rows.md)
 - [x] [67a75ed7] t16 — Move FarmHash to `spanner/_farmhash.py` (tasks/t16-farmhash-module.md)
-- [~] t17 — Split `spanner/queue.py` into schema, SQL, and stores (tasks/t17-spanner-queue-split.md)
+- [x] [e0af6437] t17 — Split `spanner/queue.py` into schema, SQL, and stores (tasks/t17-spanner-queue-split.md)
 
 ### Embedded Engines and RESP
 
@@ -264,17 +264,17 @@ Ready at start: `t01`, `t02`, `t05`, `t06`, `t12`, `t13`, `t14`, `t18`, `t20`, `
 - [x] [061a3bfe] t26 — Cut probes, dead helpers, and typing gaps in Postgres arrow, change stream, and types (tasks/t26-audit-postgres-arrow-change-stream-types.md)
 - [x] [f891b9f3] t27 — Cut twin duplication and broad catch in Spanner transactions, change stream, and mutations (tasks/t27-audit-spanner-transactions-change-stream.md)
 - [x] [22e46526] t28 — Cut probes, swallows, and dead helpers in Oracle notify/embeddings and DataFusion (tasks/t28-audit-oracle-bigquery-datafusion.md)
-- [~] t29 — Narrow exception catches and verify R2 across SQL engines (tasks/t29-error-audit-sql-engines.md)
-- [ ] t30 — Narrow exception catches and verify R2 across cloud, embedded, and RESP engines (tasks/t30-error-audit-other-engines.md)
-- [ ] t31 — Layout pass for Postgres, Oracle, and shared SQL modules (tasks/t31-layout-postgres-oracle.md)
-- [ ] t32 — Layout pass for MySQL, MSSQL, Redis, and Valkey (tasks/t32-layout-mysql-mssql-resp.md)
-- [ ] t33 — Layout pass for BigQuery, Spanner, DuckDB, SQLite, and DataFusion (tasks/t33-layout-cloud-embedded.md)
-- [ ] t34 — Delete native codec fallbacks behind `_vertebra` probes (tasks/t34-pa10-delete-native-fallbacks.md)
-- [ ] t35 — Remove `pgbouncer_mode` and `to_redis_config` aliases (tasks/t35-pa11-remove-aliases.md)
-- [ ] t36 — Rename public mixed-suffix methods (tasks/t36-pa11-rename-mixed-suffix.md)
-- [ ] t37 — Let row and notification hydration errors raise (tasks/t37-hydration-errors-raise.md)
-- [ ] t38 — Remove `redis_hash_slot` and `valkey_hash_slot` aliases (tasks/t38-remove-hash-slot-aliases.md)
-- [ ] t39 — Update docs, knowledge chapters, and CHANGELOG (tasks/t39-docs-and-changelog.md)
+- [x] [4d3ea0d7] t29 — Narrow exception catches and verify R2 across SQL engines (tasks/t29-error-audit-sql-engines.md)
+- [x] [6925e5fc] t30 — Narrow exception catches and verify R2 across cloud, embedded, and RESP engines (tasks/t30-error-audit-other-engines.md)
+- [x] [04f54a41] t31 — Layout pass for Postgres, Oracle, and shared SQL modules (tasks/t31-layout-postgres-oracle.md)
+- [x] [94b08b96] t32 — Layout pass for MySQL, MSSQL, Redis, and Valkey (tasks/t32-layout-mysql-mssql-resp.md)
+- [x] [78e7e1b1] t33 — Layout pass for BigQuery, Spanner, DuckDB, SQLite, and DataFusion (tasks/t33-layout-cloud-embedded.md)
+- [x] [45e6e825] t34 — Delete native codec fallbacks behind `_vertebra` probes (tasks/t34-pa10-delete-native-fallbacks.md)
+- [x] [a39ac86d] t35 — Remove `pgbouncer_mode` and `to_redis_config` aliases (tasks/t35-pa11-remove-aliases.md)
+- [x] [a3bd13d3] t36 — Rename public mixed-suffix methods (tasks/t36-pa11-rename-mixed-suffix.md)
+- [x] [b54ed2dc] t37 — Let row and notification hydration errors raise (tasks/t37-hydration-errors-raise.md)
+- [x] [1bb519ad] t38 — Remove `redis_hash_slot` and `valkey_hash_slot` aliases (tasks/t38-remove-hash-slot-aliases.md)
+- [x] [d1f19e7e] t39 — Update docs, knowledge chapters, and CHANGELOG (tasks/t39-docs-and-changelog.md)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -289,8 +289,8 @@ Each worksheet names its own narrower check. Full suites run at `/flow:finish` [
 
 - **Status / State:** `stable` / `in_progress` (`planning_status: complete`, `plan_revision: 2`, `plan_commit: a75234db`).
 - **Depends On:** `ch03-data-plane`.
-- **Completed Tasks:** `22` of `34` (`2` in progress: `t17`, `t29`; `0` blocked, `0` deferred).
-- **Current Task:** `ch04-db-adapters:t17` (in parallel with `ch04-db-adapters:t29`).
+- **Completed Tasks:** `34` of `34` (`0` blocked, `0` deferred; awaiting dual review).
+- **Current Task:** none (pre-review verification complete at `d1f19e7e`).
 - **Last Reviewed Commit:** none.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup spec with R1-R9 and the Owner Approval Register.

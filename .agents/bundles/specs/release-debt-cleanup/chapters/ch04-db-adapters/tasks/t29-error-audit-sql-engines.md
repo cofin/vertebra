@@ -6,7 +6,7 @@ title: "Narrow exception catches and verify R2 across SQL engines"
 description: "Narrow broad catches in postgres/options.py, oracle/config.py, and oracle/core.py, remove non-error-path suppress(Exception) in mysql drivers, verify t26/t28 R2 cuts, and record verified keep-list swallows."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -55,13 +55,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 4d3ea0d7
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T18:13:00Z"
-commit: null
+updated_at: "2026-12-06T19:40:00Z"
+commit: 4d3ea0d7
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

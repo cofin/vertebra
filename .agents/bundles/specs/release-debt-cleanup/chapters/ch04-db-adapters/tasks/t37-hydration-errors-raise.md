@@ -6,7 +6,7 @@ title: "Let row and notification hydration errors raise"
 description: "Remove the swallow-and-retry ladder in _gcp.hydrate_query_rows and the except-Exception-pass blocks in _resp_notify._hydrate_payload."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: b54ed2dc
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:40:00Z"
+commit: b54ed2dc
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

@@ -6,7 +6,7 @@ title: "Narrow exception catches and verify R2 across cloud, embedded, and RESP 
 description: "Switch BigQuery cleanup to except BaseException, add ImproperConfigurationError parity in duckdb/_async.py, narrow _resp_notify.py suppress, and verify t27 R2 cut."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -61,13 +61,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 6925e5fc
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:40:00Z"
+commit: 6925e5fc
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

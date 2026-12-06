@@ -6,7 +6,7 @@ title: "Layout pass for BigQuery, Spanner, DuckDB, SQLite, and DataFusion"
 description: "Reorder classes and modules public-then-private and drop private mixed suffixes in bigquery/, spanner/, duckdb/, sqlite/, datafusion/, and _gcp.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -40,13 +40,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 78e7e1b1
 last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:40:00Z"
+commit: 78e7e1b1
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
