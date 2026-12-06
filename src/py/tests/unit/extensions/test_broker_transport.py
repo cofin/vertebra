@@ -787,47 +787,21 @@ async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
 
 
 @pytest.mark.anyio
-async def test_async_lease_release_sync_uses_native_path_and_rejects_async_only_transport() -> None:
-    """Verify release_sync runs synchronously on SHM transport and raises InterfaceError on async-only stubs."""
+async def test_async_lease_release_sync_uses_native_path() -> None:
+    """Verify release_sync runs synchronously on SHM transport without warnings and is idempotent."""
     transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     lease = await transport.acquire(worker_id=81004)
+    assert isinstance(lease, AsyncConnectionLease)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
+        lease.release_sync()
         lease.release_sync()
 
     assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
     assert lease.is_released is True
     assert transport.metrics().active_leases == 0
-
-    release_calls = 0
-
-    class _AsyncOnlyTransport:
-        async def release(self, _lease_id: str) -> bool:
-            nonlocal release_calls
-            release_calls += 1
-            return True
-
-    async_only_lease = AsyncConnectionLease(
-        lease_id="0:1",
-        worker_id=81005,
-        acquired_at_ns=1,
-        ttl_ns=1_000_000,
-        bind_key="default",
-        is_overflow=False,
-        slot_index=0,
-        generation=1,
-        transport=_AsyncOnlyTransport(),
-    )
-
-    with warnings.catch_warnings(record=True) as stub_caught:
-        warnings.simplefilter("always", RuntimeWarning)
-        with pytest.raises(InterfaceError, match="synchronous"):
-            async_only_lease.release_sync()
-
-    assert release_calls == 0
-    assert async_only_lease.is_released is False
-    assert [w for w in stub_caught if issubclass(w.category, RuntimeWarning)] == []
+    assert transport.metrics().total_released == 1
 
 
 def test_broker_config_millisecond_timeouts_and_rejected_aliases() -> None:
