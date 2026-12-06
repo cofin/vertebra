@@ -165,6 +165,35 @@ class JWTIdentityResolver:
         )
 
 
+def create_jwt_authentication_mechanism(
+    secret: str | bytes | None = None,
+    *,
+    leeway_secs: int = 60,
+    scheme_name: str = "BearerAuth",
+    security_scheme: SecurityScheme | None = None,
+    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    slot: str = "bearer",
+    session_capable: bool = False,
+    jwks_verifier: JWKSVerifier | None = None,
+    issuer: str | None = None,
+    audience: str | tuple[str, ...] | None = None,
+) -> AuthenticationMechanism[Any, Any, Any]:
+    """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
+    mechanism_cls = cast("type[JWTAuthenticationMechanism]", __getattr__("JWTAuthenticationMechanism"))
+    return mechanism_cls(
+        secret,
+        leeway_secs=leeway_secs,
+        scheme_name=scheme_name,
+        security_scheme=security_scheme,
+        principal_factory=principal_factory,
+        slot=slot,
+        session_capable=session_capable,
+        jwks_verifier=jwks_verifier,
+        issuer=issuer,
+        audience=audience,
+    )
+
+
 class _JWTAuthenticationMechanismImpl:
     """Pair a JWT authenticator with an identity resolver and OpenAPI scheme."""
 
@@ -229,32 +258,3 @@ __getattr__, __dir__ = make_host_binder(
     },
     exports=__all__,
 )
-
-
-def create_jwt_authentication_mechanism(
-    secret: str | bytes | None = None,
-    *,
-    leeway_secs: int = 60,
-    scheme_name: str = "BearerAuth",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
-    slot: str = "bearer",
-    session_capable: bool = False,
-    jwks_verifier: JWKSVerifier | None = None,
-    issuer: str | None = None,
-    audience: str | tuple[str, ...] | None = None,
-) -> AuthenticationMechanism[Any, Any, Any]:
-    """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
-    mechanism_cls = cast("type[JWTAuthenticationMechanism]", __getattr__("JWTAuthenticationMechanism"))
-    return mechanism_cls(
-        secret,
-        leeway_secs=leeway_secs,
-        scheme_name=scheme_name,
-        security_scheme=security_scheme,
-        principal_factory=principal_factory,
-        slot=slot,
-        session_capable=session_capable,
-        jwks_verifier=jwks_verifier,
-        issuer=issuer,
-        audience=audience,
-    )

@@ -51,6 +51,11 @@ class CacheStore:
         self._sync_store: SyncCacheStore | None = resolved_sync
         self._async_store: AsyncCacheStore = resolved_async
 
+    @property
+    def key_prefix(self) -> str:
+        """Namespace prepended to every stored key."""
+        return self._key_prefix
+
     @classmethod
     def from_valkey(
         cls,
@@ -74,11 +79,6 @@ class CacheStore:
         """Create a ``CacheStore`` backed by Redis."""
         url = config_or_url if isinstance(config_or_url, str) else config_or_url.url
         return cls(url, include_sync=include_sync, key_prefix=key_prefix)
-
-    @property
-    def key_prefix(self) -> str:
-        """Return the namespace prepended to every stored key."""
-        return self._key_prefix
 
     def get_sync(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Synchronously retrieve bytes for ``key`` if present and unexpired."""

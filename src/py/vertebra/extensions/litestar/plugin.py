@@ -1,4 +1,4 @@
-"""First-class Litestar plugin activating Vertebra Rust accelerations and CLI server lifespan hooks."""
+"""Litestar plugin activating Vertebra Rust accelerations and CLI server lifespan hooks."""
 
 from __future__ import annotations
 
@@ -52,22 +52,22 @@ class VertebraPlugin:
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the active VertebraConfig."""
+        """Active VertebraConfig."""
         return self._config
 
     @property
     def offload_plan(self) -> OffloadPlan | None:
-        """Return the compiled OffloadPlan after app initialization."""
+        """Compiled OffloadPlan after app initialization."""
         return self._offload_plan
 
     @property
     def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return pre-compiled direct-dispatch route descriptors indexed by handler_id."""
+        """Pre-compiled direct-dispatch route descriptors indexed by handler_id."""
         return self._compiled_routes
 
     @property
     def router_table(self) -> Any:
-        """Return the extracted router table if fastpath bypass is enabled."""
+        """Extracted router table if fastpath bypass is enabled."""
         return self._router_table
 
     def on_app_init(self, app_config: Any) -> Any:

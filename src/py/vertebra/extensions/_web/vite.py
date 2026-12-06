@@ -38,17 +38,17 @@ class BaseViteExtension:
 
     @property
     def bridge(self) -> ViteBridge:
-        """Return the underlying neutral ``ViteBridge``."""
+        """Underlying neutral ``ViteBridge``."""
         return self._bridge
 
     @property
     def manifest(self) -> AssetManifest | None:
-        """Return the loaded ``AssetManifest`` when available."""
+        """Loaded ``AssetManifest`` when available."""
         return self._bridge.manifest
 
     @property
     def early_hints(self) -> EarlyHintsSpec:
-        """Return the active ``EarlyHintsSpec``."""
+        """Active ``EarlyHintsSpec``."""
         return self._bridge.early_hints
 
     def hmr_client_tag(self, *, csp_nonce: str | None = None) -> str:

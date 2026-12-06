@@ -1,4 +1,4 @@
-"""High-throughput MsgspecJSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
+"""MsgspecJSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
 
 from __future__ import annotations
 

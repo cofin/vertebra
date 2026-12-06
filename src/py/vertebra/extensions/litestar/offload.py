@@ -1,4 +1,4 @@
-"""Zero-code-change Litestar v2 and v3 startup introspection for Rust middleware and asset offloading."""
+"""Litestar v2 and v3 startup introspection for Rust middleware and asset offloading."""
 
 from __future__ import annotations
 
@@ -34,15 +34,6 @@ __all__ = (
     "OffloadPlan",
     "OpenApiOffloadSpec",
     "StaticMountOffloadSpec",
-    "_get_handler_after_response",
-    "_get_handler_exception_handlers",
-    "_get_handler_guards",
-    "_get_handler_middleware",
-    "_get_handler_opt",
-    "_get_handler_request_class",
-    "_is_default_local_filesystem",
-    "_rebuild_litestar_routing_trie",
-    "_supports_v2_layer_resolution",
     "evaluate_cors_preflight",
     "evaluate_cors_response_headers",
     "evaluate_openapi_cache_request",

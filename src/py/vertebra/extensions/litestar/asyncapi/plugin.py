@@ -1,4 +1,4 @@
-"""First-class integration for litestar-asyncapi."""
+"""Integration for litestar-asyncapi."""
 
 from __future__ import annotations
 

@@ -24,6 +24,11 @@ __all__ = (
     "serialize_buffered_response",
 )
 
+_BUFFERED_TYPES_LOCK = threading.Lock()
+_CACHED_BUFFERED_RESPONSE_TYPES: frozenset[type] | None = None
+_REQUEST_CLS_LOCK = threading.Lock()
+_CACHED_STARLETTE_REQUEST_CLS: Any | None = None
+
 
 class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
     """Shared ASGI FastPath lifecycle, route extraction, compilation, and wrapping base."""
@@ -61,12 +66,12 @@ class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
 
     @property
     def router_table(self) -> RouterTableT | None:
-        """Return the extracted router table."""
+        """Extracted router table."""
         return self._router_table
 
     @property
     def compiled_routes(self) -> dict[int, CompiledRouteT]:
-        """Return the compiled route lookup table."""
+        """Compiled route lookup table."""
         return self._compiled_routes
 
     @classmethod
@@ -207,22 +212,6 @@ def preseed_request_body(scope: Any, request: Any, body: bytes | None = None) ->
     request._body = resolved
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Starlette/FastAPI response types on first attribute access."""
-    if name == "BUFFERED_RESPONSE_TYPES":
-        resolved = _get_buffered_response_types()
-        globals()[name] = resolved
-        return resolved
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-_BUFFERED_TYPES_LOCK = threading.Lock()
-_CACHED_BUFFERED_RESPONSE_TYPES: frozenset[type] | None = None
-_REQUEST_CLS_LOCK = threading.Lock()
-_CACHED_STARLETTE_REQUEST_CLS: Any | None = None
-
-
 def _build_buffered_response_types() -> frozenset[type]:
     """Collect exact Starlette, FastAPI, and Vertebra buffered Response classes when installed."""
     candidates: list[type] = []
@@ -261,3 +250,13 @@ def _get_buffered_response_types() -> frozenset[type]:
         resolved = _build_buffered_response_types()
         _CACHED_BUFFERED_RESPONSE_TYPES = resolved
         return resolved
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional Starlette/FastAPI response types on first attribute access."""
+    if name == "BUFFERED_RESPONSE_TYPES":
+        resolved = _get_buffered_response_types()
+        globals()[name] = resolved
+        return resolved
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

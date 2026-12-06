@@ -1,4 +1,4 @@
-"""First-class integration for litestar-vite with wheel-native @vertebra/client asset resolution and static hooks."""
+"""Integration for litestar-vite with wheel-native @vertebra/client asset resolution and static hooks."""
 
 from __future__ import annotations
 
@@ -61,6 +61,36 @@ __all__ = (
 )
 
 
+def create_vite_plugin(
+    config: LitestarViteConfig | None = None,
+    *,
+    bundle_dir: str | Path = "public",
+    resource_dir: str | Path = "resources",
+    include_client_alias: bool = True,
+    **kwargs: Any,
+) -> BundlerVitePlugin:
+    """Create a slotted BundlerVitePlugin configured with @vertebra/client asset paths."""
+    plugin_cls = cast("type[BundlerVitePlugin]", __getattr__("BundlerVitePlugin"))
+    aliases = get_vertebra_client_vite_aliases() if include_client_alias else {}
+    if config is not None:
+        return plugin_cls(config, client_aliases=aliases)
+
+    vite_mod = ensure_module("litestar_vite", package="litestar-vite")
+    config_mod = import_optional("litestar_vite.config")
+    path_config_cls = getattr(config_mod, "PathConfig", None) if config_mod is not None else None
+    if path_config_cls is None:
+        paths_mod = ensure_module("litestar_vite.config._paths", package="litestar-vite")
+        path_config_cls = paths_mod.PathConfig
+    resolved_config = vite_mod.ViteConfig(
+        paths=path_config_cls(
+            bundle_dir=Path(bundle_dir),
+            resource_dir=Path(resource_dir),
+        ),
+        **kwargs,
+    )
+    return plugin_cls(resolved_config, client_aliases=aliases)
+
+
 class _BundlerVitePluginImpl:
     """Slotted VitePlugin subclass exposing resolved @vertebra/client aliases."""
 
@@ -77,21 +107,6 @@ class _BundlerVitePluginImpl:
         vite_mod = ensure_module("litestar_vite", package="litestar-vite")
         vite_mod.VitePlugin.__init__(self, config)
         cast("Any", self).client_aliases = dict(client_aliases) if client_aliases is not None else {}
-
-
-__getattr__, __dir__ = make_host_binder(
-    __name__,
-    {
-        "BundlerVitePlugin": HostBindingSpec(
-            impl_cls=_BundlerVitePluginImpl,
-            host_module="litestar_vite",
-            host_attr="VitePlugin",
-            package="litestar-vite",
-            slots=("client_aliases",),
-        ),
-    },
-    exports=__all__,
-)
 
 
 class _StaticBeforeRequestHook:
@@ -134,31 +149,16 @@ class _StaticAfterRequestHook:
         return response
 
 
-def create_vite_plugin(
-    config: LitestarViteConfig | None = None,
-    *,
-    bundle_dir: str | Path = "public",
-    resource_dir: str | Path = "resources",
-    include_client_alias: bool = True,
-    **kwargs: Any,
-) -> BundlerVitePlugin:
-    """Create a slotted BundlerVitePlugin configured with @vertebra/client asset paths."""
-    plugin_cls = cast("type[BundlerVitePlugin]", __getattr__("BundlerVitePlugin"))
-    aliases = get_vertebra_client_vite_aliases() if include_client_alias else {}
-    if config is not None:
-        return plugin_cls(config, client_aliases=aliases)
-
-    vite_mod = ensure_module("litestar_vite", package="litestar-vite")
-    config_mod = import_optional("litestar_vite.config")
-    path_config_cls = getattr(config_mod, "PathConfig", None) if config_mod is not None else None
-    if path_config_cls is None:
-        paths_mod = ensure_module("litestar_vite.config._paths", package="litestar-vite")
-        path_config_cls = paths_mod.PathConfig
-    resolved_config = vite_mod.ViteConfig(
-        paths=path_config_cls(
-            bundle_dir=Path(bundle_dir),
-            resource_dir=Path(resource_dir),
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "BundlerVitePlugin": HostBindingSpec(
+            impl_cls=_BundlerVitePluginImpl,
+            host_module="litestar_vite",
+            host_attr="VitePlugin",
+            package="litestar-vite",
+            slots=("client_aliases",),
         ),
-        **kwargs,
-    )
-    return plugin_cls(resolved_config, client_aliases=aliases)
+    },
+    exports=__all__,
+)
