@@ -2,12 +2,13 @@
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from vertebra._vertebra import LeaseBroker, PoolExhaustedError
+from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError
 from vertebra.db.driver._common import CommonDriverMixin
+from vertebra.extensions.broker import AsyncBrokerLeaseSource, AsyncSHMBrokerTransport, BrokerConfig
 
 pytestmark = pytest.mark.anyio
 
@@ -64,3 +65,56 @@ class _Driver(CommonDriverMixin[Any]):
     """Minimal driver exposing the shared lease helpers."""
 
     __slots__ = ()
+
+
+async def test_async_transport_and_custom_async_source_checkout_and_reject_sync() -> None:
+    """Async transports and AsyncBrokerLeaseSource acquire asynchronously and reject synchronous acquire."""
+    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    driver = _Driver(object(), broker=transport)
+    with pytest.raises(InterfaceError, match="SyncSHMBrokerTransport"):
+        driver._acquire_broker_lease()
+    lease = await driver._acquire_broker_lease_async(timeout_ms=500)
+    assert transport.metrics().active_leases == 1
+    driver._release_pid_lease(lease)
+    assert transport.metrics().active_leases == 0
+
+    class _CustomAsyncLease:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def release_sync(self) -> None:
+            self.released += 1
+
+    class _CustomAsyncSource:
+        def __init__(self) -> None:
+            self.acquired: list[tuple[str | None, int | None]] = []
+
+        async def acquire(
+            self,
+            *,
+            bind_key: str | None = "default",
+            worker_id: int | None = None,
+        ) -> _CustomAsyncLease:
+            self.acquired.append((bind_key, worker_id))
+            return _CustomAsyncLease()
+
+        async def quarantine(self, lease: Any) -> None:
+            _ = lease
+
+    source = _CustomAsyncSource()
+    assert isinstance(source, AsyncBrokerLeaseSource)
+    source_driver = _Driver(object(), broker=source)
+    with pytest.raises(InterfaceError, match="SyncSHMBrokerTransport"):
+        source_driver._acquire_broker_lease()
+    custom_lease = await source_driver._acquire_broker_lease_async()
+    assert len(source.acquired) == 1
+    source_driver._release_pid_lease(custom_lease)
+    assert custom_lease.released == 1
+
+    class _BadAsyncBroker:
+        async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
+            _ = (bind_key, worker_id)
+            return object()
+
+    with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        _Driver(object(), broker=cast("Any", _BadAsyncBroker()))

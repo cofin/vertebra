@@ -2797,13 +2797,21 @@ class _RecordingBroker:
         self.release_calls = 0
         self.events: list[str] = []
 
-    def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease | None:
-        _ = (pid, timeout_ms)
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLease | None:
+        _ = (bind_key, worker_id)
         self.acquire_calls += 1
         self.events.append("acquire")
         if self.refuse:
             return None
         return _RecordingLease(self)
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
 
 class _AsyncRecordingBroker:
@@ -2813,14 +2821,22 @@ class _AsyncRecordingBroker:
         self.release_calls = 0
         self.events: list[str] = []
 
-    async def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease | None:
-        _ = (pid, timeout_ms)
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _RecordingLease | None:
+        _ = (bind_key, worker_id)
         await asyncio.sleep(0)
         self.acquire_calls += 1
         self.events.append("acquire")
         if self.refuse:
             return None
         return _RecordingLease(self)
+
+    async def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
 
 @pytest.mark.anyio
