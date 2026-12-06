@@ -5,9 +5,11 @@ PlanTree task decomposition, Workflow DAG orchestration, pluggable session store
 streaming chat controllers, and GenAI telemetry.
 """
 
-from typing import TYPE_CHECKING, Any
+from __future__ import annotations
 
-from vertebra.utils.module_loader import ensure_module
+from typing import TYPE_CHECKING
+
+from vertebra.agent._lazy import agent_lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.agent import a2a, bridges, mcp, tools
@@ -297,301 +299,136 @@ __all__ = (
     "tools",
 )
 
-_TOOLS_EXPORTS = frozenset({"build_tools"})
+_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "A2AAgentBridge": ("vertebra.agent.bridges", "A2AAgentBridge"),
+    "A2AConfig": ("vertebra.agent.a2a", "A2AConfig"),
+    "A2AHttpHandler": ("vertebra.agent.a2a", "A2AHttpHandler"),
+    "A2AService": ("vertebra.agent.a2a", "A2AService"),
+    "A2ATaskStore": ("vertebra.agent.a2a", "A2ATaskStore"),
+    "ANONYMOUS_OWNER": ("vertebra.agent.sessions", "ANONYMOUS_OWNER"),
+    "Agent": ("vertebra.agent.agents", "Agent"),
+    "AgentAuditEvent": ("vertebra.agent.telemetry", "AgentAuditEvent"),
+    "AgentCard": ("vertebra.agent.a2a", "AgentCard"),
+    "AgentCardSigner": ("vertebra.agent.a2a", "AgentCardSigner"),
+    "AgentChatController": ("vertebra.agent.controller", "AgentChatController"),
+    "AgentContext": ("vertebra.agent.core", "AgentContext"),
+    "AgentGroup": ("vertebra.agent.agents", "AgentGroup"),
+    "AgentMessage": ("vertebra.agent.agents", "AgentMessage"),
+    "AgentPlugin": ("vertebra.agent.plugin", "AgentPlugin"),
+    "AgentPluginConfig": ("vertebra.agent.plugin", "AgentPluginConfig"),
+    "AgentRuntime": ("vertebra.agent.runtime", "AgentRuntime"),
+    "AgentSessionStore": ("vertebra.agent.sessions", "AgentSessionStore"),
+    "AgentStreamFrame": ("vertebra.agent.runtime", "AgentStreamFrame"),
+    "AgentTelemetryRecorder": ("vertebra.agent.telemetry", "AgentTelemetryRecorder"),
+    "AlchemySessionStore": ("vertebra.agent.sessions", "AlchemySessionStore"),
+    "AnthropicProvider": ("vertebra.agent.providers", "AnthropicProvider"),
+    "AzureOpenAIProvider": ("vertebra.agent.providers", "AzureOpenAIProvider"),
+    "BatchedModelProvider": ("vertebra.agent.runtime", "BatchedModelProvider"),
+    "BedrockProvider": ("vertebra.agent.providers", "BedrockProvider"),
+    "BudgetExceededError": ("vertebra.agent.core", "BudgetExceededError"),
+    "CacheSessionStore": ("vertebra.agent.sessions", "CacheSessionStore"),
+    "CallerIdentity": ("vertebra.agent.core", "CallerIdentity"),
+    "CancellationToken": ("vertebra.agent.core", "CancellationToken"),
+    "ChatRequest": ("vertebra.agent.controller", "ChatRequest"),
+    "ConfirmationCapacityError": ("vertebra.agent.runtime", "ConfirmationCapacityError"),
+    "ConfirmationDecisionRequest": ("vertebra.agent.controller", "ConfirmationDecisionRequest"),
+    "ConfirmationGate": ("vertebra.agent.runtime", "ConfirmationGate"),
+    "ConfirmationTicket": ("vertebra.agent.runtime", "ConfirmationTicket"),
+    "CursorPage": ("vertebra.agent.core", "CursorPage"),
+    "GoogleGenAIProvider": ("vertebra.agent.runtime", "GoogleGenAIProvider"),
+    "GuardCallable": ("vertebra.agent.core", "GuardCallable"),
+    "GuardChain": ("vertebra.agent.core", "GuardChain"),
+    "GuardProtocol": ("vertebra.agent.core", "GuardProtocol"),
+    "HubStreamBroker": ("vertebra.agent.core", "HubStreamBroker"),
+    "JSONRPCError": ("vertebra.agent.core", "JSONRPCError"),
+    "JSONRPCException": ("vertebra.agent.core", "JSONRPCException"),
+    "JSONRPCRequest": ("vertebra.agent.core", "JSONRPCRequest"),
+    "JSONRPCResponse": ("vertebra.agent.core", "JSONRPCResponse"),
+    "JSONRPCRouter": ("vertebra.agent.core", "JSONRPCRouter"),
+    "MCPCore": ("vertebra.agent.mcp", "MCPCore"),
+    "MCPHttpRequest": ("vertebra.agent.mcp", "MCPHttpRequest"),
+    "MCPHttpResponse": ("vertebra.agent.mcp", "MCPHttpResponse"),
+    "MCPToolBridge": ("vertebra.agent.bridges", "MCPToolBridge"),
+    "MemorySessionStore": ("vertebra.agent.sessions", "MemorySessionStore"),
+    "MemoryWorkflowCheckpointStore": ("vertebra.agent.workflow_store", "MemoryWorkflowCheckpointStore"),
+    "ModelDelta": ("vertebra.agent.runtime", "ModelDelta"),
+    "ModelProvider": ("vertebra.agent.runtime", "ModelProvider"),
+    "ObjectStoreSessionStore": ("vertebra.agent.sessions", "ObjectStoreSessionStore"),
+    "OllamaProvider": ("vertebra.agent.providers", "OllamaProvider"),
+    "OpenAICompatibleProvider": ("vertebra.agent.providers", "OpenAICompatibleProvider"),
+    "OpenAIProvider": ("vertebra.agent.providers", "OpenAIProvider"),
+    "OpenRouterProvider": ("vertebra.agent.providers", "OpenRouterProvider"),
+    "PermissionDeniedError": ("vertebra.agent.core", "PermissionDeniedError"),
+    "PlanNode": ("vertebra.agent.planning", "PlanNode"),
+    "PlanNodeStatus": ("vertebra.agent.planning", "PlanNodeStatus"),
+    "PlanTree": ("vertebra.agent.planning", "PlanTree"),
+    "ProgressCallback": ("vertebra.agent.core", "ProgressCallback"),
+    "ProgressReporter": ("vertebra.agent.core", "ProgressReporter"),
+    "PushNotificationDispatcher": ("vertebra.agent.a2a", "PushNotificationDispatcher"),
+    "QueuedTurnTicket": ("vertebra.agent.controller", "QueuedTurnTicket"),
+    "RateLimitExceededError": ("vertebra.agent.core", "RateLimitExceededError"),
+    "RequireAuthenticated": ("vertebra.agent.core", "RequireAuthenticated"),
+    "RequireRoles": ("vertebra.agent.core", "RequireRoles"),
+    "RequireScopes": ("vertebra.agent.core", "RequireScopes"),
+    "RetryPolicy": ("vertebra.agent.runtime", "RetryPolicy"),
+    "SQLiteWorkflowCheckpointStore": ("vertebra.agent.workflow_store", "SQLiteWorkflowCheckpointStore"),
+    "SQLSpecSessionStore": ("vertebra.agent.sessions", "SQLSpecSessionStore"),
+    "SchemaBuilder": ("vertebra.agent.core", "SchemaBuilder"),
+    "SchemaDigestCache": ("vertebra.agent.core", "SchemaDigestCache"),
+    "SessionHistory": ("vertebra.agent.controller", "SessionHistory"),
+    "SessionNotFoundError": ("vertebra.agent.controller", "SessionNotFoundError"),
+    "SseFrame": ("vertebra.agent.core", "SseFrame"),
+    "SseReplayBuffer": ("vertebra.agent.core", "SseReplayBuffer"),
+    "SseStreamBroker": ("vertebra.agent.core", "SseStreamBroker"),
+    "StoredCheckpoint": ("vertebra.agent.workflow_store", "StoredCheckpoint"),
+    "TRANSFER_TOOL_NAME": ("vertebra.agent.agents", "TRANSFER_TOOL_NAME"),
+    "TenantIsolationGuard": ("vertebra.agent.core", "TenantIsolationGuard"),
+    "TokenBucketGuard": ("vertebra.agent.core", "TokenBucketGuard"),
+    "Tool": ("vertebra.agent.core", "Tool"),
+    "ToolAnnotations": ("vertebra.agent.core", "ToolAnnotations"),
+    "ToolArgumentError": ("vertebra.agent.core", "ToolArgumentError"),
+    "ToolCall": ("vertebra.agent.core", "ToolCall"),
+    "ToolExposure": ("vertebra.agent.core", "ToolExposure"),
+    "ToolRegistry": ("vertebra.agent.mcp", "ToolRegistry"),
+    "ToolResult": ("vertebra.agent.core", "ToolResult"),
+    "ToolSpec": ("vertebra.agent.core", "ToolSpec"),
+    "TurnBudget": ("vertebra.agent.core", "TurnBudget"),
+    "TurnRequest": ("vertebra.agent.runtime", "TurnRequest"),
+    "TurnResponse": ("vertebra.agent.runtime", "TurnResponse"),
+    "TurnResult": ("vertebra.agent.controller", "TurnResult"),
+    "Workflow": ("vertebra.agent.workflow", "Workflow"),
+    "WorkflowAction": ("vertebra.agent.workflow", "WorkflowAction"),
+    "WorkflowCheckpoint": ("vertebra.agent.workflow", "WorkflowCheckpoint"),
+    "WorkflowCheckpointStore": ("vertebra.agent.workflow_store", "WorkflowCheckpointStore"),
+    "WorkflowContext": ("vertebra.agent.workflow", "WorkflowContext"),
+    "WorkflowEngine": ("vertebra.agent.workflow", "WorkflowEngine"),
+    "WorkflowLiveState": ("vertebra.agent.workflow", "WorkflowLiveState"),
+    "WorkflowOutputBinding": ("vertebra.agent.workflow", "WorkflowOutputBinding"),
+    "WorkflowPlan": ("vertebra.agent.workflow", "WorkflowPlan"),
+    "WorkflowPlanCheckpoint": ("vertebra.agent.workflow", "WorkflowPlanCheckpoint"),
+    "WorkflowPlanStep": ("vertebra.agent.workflow", "WorkflowPlanStep"),
+    "WorkflowPlanner": ("vertebra.agent.planning", "WorkflowPlanner"),
+    "WorkflowReservation": ("vertebra.agent.workflow", "WorkflowReservation"),
+    "WorkflowStep": ("vertebra.agent.workflow", "WorkflowStep"),
+    "WorkflowStepResult": ("vertebra.agent.workflow", "WorkflowStepResult"),
+    "a2a": ("vertebra.agent.a2a", ""),
+    "a2a_card_to_mcp_tools": ("vertebra.agent.bridges", "a2a_card_to_mcp_tools"),
+    "agent_turn_channel": ("vertebra.agent.controller", "agent_turn_channel"),
+    "authorize": ("vertebra.agent.core", "authorize"),
+    "bind_agent_context": ("vertebra.agent.core", "bind_agent_context"),
+    "bridges": ("vertebra.agent.bridges", ""),
+    "build_tools": ("vertebra.agent.tools", "build_tools"),
+    "current_agent_context": ("vertebra.agent.core", "current_agent_context"),
+    "decode_cursor": ("vertebra.agent.core", "decode_cursor"),
+    "encode_cursor": ("vertebra.agent.core", "encode_cursor"),
+    "execute_tool_calls": ("vertebra.agent.core", "execute_tool_calls"),
+    "mcp": ("vertebra.agent.mcp", ""),
+    "mcp_service_to_a2a": ("vertebra.agent.bridges", "mcp_service_to_a2a"),
+    "paginate_sequence": ("vertebra.agent.core", "paginate_sequence"),
+    "resolve_stream_broker": ("vertebra.agent.core", "resolve_stream_broker"),
+    "scoped_topic": ("vertebra.agent.core", "scoped_topic"),
+    "tool": ("vertebra.agent.core", "tool"),
+    "tools": ("vertebra.agent.tools", ""),
+}
 
-_CORE_EXPORTS = frozenset(
-    {
-        "AgentContext",
-        "BudgetExceededError",
-        "CallerIdentity",
-        "CancellationToken",
-        "CursorPage",
-        "GuardCallable",
-        "GuardChain",
-        "GuardProtocol",
-        "HubStreamBroker",
-        "JSONRPCError",
-        "JSONRPCException",
-        "JSONRPCRequest",
-        "JSONRPCResponse",
-        "JSONRPCRouter",
-        "PermissionDeniedError",
-        "ProgressCallback",
-        "ProgressReporter",
-        "RateLimitExceededError",
-        "RequireAuthenticated",
-        "RequireRoles",
-        "RequireScopes",
-        "SchemaBuilder",
-        "SchemaDigestCache",
-        "SseFrame",
-        "SseReplayBuffer",
-        "SseStreamBroker",
-        "TenantIsolationGuard",
-        "TokenBucketGuard",
-        "Tool",
-        "ToolAnnotations",
-        "ToolArgumentError",
-        "ToolCall",
-        "ToolExposure",
-        "ToolResult",
-        "ToolSpec",
-        "TurnBudget",
-        "authorize",
-        "bind_agent_context",
-        "current_agent_context",
-        "decode_cursor",
-        "encode_cursor",
-        "execute_tool_calls",
-        "paginate_sequence",
-        "resolve_stream_broker",
-        "scoped_topic",
-        "tool",
-    }
-)
-
-_TELEMETRY_EXPORTS = frozenset(
-    {
-        "AgentAuditEvent",
-        "AgentTelemetryRecorder",
-    }
-)
-
-_A2A_EXPORTS = frozenset(
-    {
-        "A2AConfig",
-        "A2AHttpHandler",
-        "A2AService",
-        "A2ATaskStore",
-        "AgentCard",
-        "AgentCardSigner",
-        "PushNotificationDispatcher",
-    }
-)
-
-_BRIDGE_EXPORTS = frozenset(
-    {
-        "A2AAgentBridge",
-        "MCPToolBridge",
-        "a2a_card_to_mcp_tools",
-        "mcp_service_to_a2a",
-    }
-)
-
-_AGENT_EXPORTS = frozenset(
-    {
-        "Agent",
-        "AgentGroup",
-        "AgentMessage",
-        "TRANSFER_TOOL_NAME",
-    }
-)
-
-_PLANNING_EXPORTS = frozenset(
-    {
-        "PlanNode",
-        "PlanNodeStatus",
-        "PlanTree",
-        "WorkflowPlanner",
-    }
-)
-
-_RUNTIME_EXPORTS = frozenset(
-    {
-        "AgentRuntime",
-        "AgentStreamFrame",
-        "BatchedModelProvider",
-        "ConfirmationCapacityError",
-        "ConfirmationGate",
-        "ConfirmationTicket",
-        "GoogleGenAIProvider",
-        "ModelDelta",
-        "ModelProvider",
-        "RetryPolicy",
-        "TurnRequest",
-        "TurnResponse",
-    }
-)
-
-_WORKFLOW_EXPORTS = frozenset(
-    {
-        "Workflow",
-        "WorkflowAction",
-        "WorkflowCheckpoint",
-        "WorkflowContext",
-        "WorkflowEngine",
-        "WorkflowLiveState",
-        "WorkflowOutputBinding",
-        "WorkflowPlan",
-        "WorkflowPlanCheckpoint",
-        "WorkflowPlanStep",
-        "WorkflowReservation",
-        "WorkflowStep",
-        "WorkflowStepResult",
-    }
-)
-
-_WORKFLOW_STORE_EXPORTS = frozenset(
-    {"MemoryWorkflowCheckpointStore", "SQLiteWorkflowCheckpointStore", "StoredCheckpoint", "WorkflowCheckpointStore"}
-)
-
-_SESSION_EXPORTS = frozenset(
-    {
-        "ANONYMOUS_OWNER",
-        "AgentSessionStore",
-        "AlchemySessionStore",
-        "CacheSessionStore",
-        "MemorySessionStore",
-        "ObjectStoreSessionStore",
-        "SQLSpecSessionStore",
-    }
-)
-
-_CONTROLLER_EXPORTS = frozenset(
-    {
-        "AgentChatController",
-        "ChatRequest",
-        "ConfirmationDecisionRequest",
-        "QueuedTurnTicket",
-        "SessionHistory",
-        "SessionNotFoundError",
-        "TurnResult",
-        "agent_turn_channel",
-    }
-)
-
-_PLUGIN_EXPORTS = frozenset(
-    {
-        "AgentPlugin",
-        "AgentPluginConfig",
-    }
-)
-
-
-_PROVIDER_EXPORTS = frozenset(
-    {
-        "AnthropicProvider",
-        "AzureOpenAIProvider",
-        "BedrockProvider",
-        "OllamaProvider",
-        "OpenAICompatibleProvider",
-        "OpenAIProvider",
-        "OpenRouterProvider",
-    }
-)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazy-load agent package exports on first attribute access."""
-    if name == "tools":
-        mod = ensure_module("vertebra.agent.tools")
-        globals()["tools"] = mod
-        return mod
-
-    if name in _TOOLS_EXPORTS:
-        mod = ensure_module("vertebra.agent.tools")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name == "a2a":
-        mod = ensure_module("vertebra.agent.a2a")
-        globals()["a2a"] = mod
-        return mod
-
-    if name == "bridges":
-        mod = ensure_module("vertebra.agent.bridges")
-        globals()["bridges"] = mod
-        return mod
-
-    if name == "mcp":
-        mod = ensure_module("vertebra.agent.mcp")
-        globals()["mcp"] = mod
-        return mod
-
-    if name in ("ToolRegistry", "MCPCore", "MCPHttpRequest", "MCPHttpResponse"):
-        mod = ensure_module("vertebra.agent.mcp")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _CORE_EXPORTS:
-        mod = ensure_module("vertebra.agent.core")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _TELEMETRY_EXPORTS:
-        mod = ensure_module("vertebra.agent.telemetry")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _A2A_EXPORTS:
-        mod = ensure_module("vertebra.agent.a2a")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _BRIDGE_EXPORTS:
-        mod = ensure_module("vertebra.agent.bridges")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _AGENT_EXPORTS:
-        mod = ensure_module("vertebra.agent.agents")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _PLANNING_EXPORTS:
-        mod = ensure_module("vertebra.agent.planning")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _RUNTIME_EXPORTS:
-        mod = ensure_module("vertebra.agent.runtime")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _WORKFLOW_EXPORTS:
-        mod = ensure_module("vertebra.agent.workflow")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _WORKFLOW_STORE_EXPORTS:
-        mod = ensure_module("vertebra.agent.workflow_store")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _SESSION_EXPORTS:
-        mod = ensure_module("vertebra.agent.sessions")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _CONTROLLER_EXPORTS:
-        mod = ensure_module("vertebra.agent.controller")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _PLUGIN_EXPORTS:
-        mod = ensure_module("vertebra.agent.plugin")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _PROVIDER_EXPORTS:
-        mod = ensure_module("vertebra.agent.providers")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
+__getattr__, __dir__ = agent_lazy_exports(__name__, __all__, _EXPORT_MAP)
