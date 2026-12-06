@@ -12,6 +12,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed `_resolve_exception_context`, the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, and internal dispatch helpers, and the redundant `Worker._error_handler` slot.
 - `vertebra._vertebra.submit_raw_response` now returns `None` instead of encoded frame bytes, avoiding redundant frame encoding on the response submission path.
 - Rust runtime crates (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`) recover poisoned `Mutex`, `RwLock`, and `Condvar` locks via `PoisonError::into_inner` instead of panicking on subsequent acquisitions.
+- Attaching to a pre-v2 `ShmCache` shared-memory header in `vertebra-core` now reports `InvalidMagic` instead of `UnsupportedAbi(1)`, and the internal batch-loop callback class in `vertebra-py` is renamed from `_NativeBatchLoopCallback` to `_BatchLoopCallback`.
 
 ### Removed
 
