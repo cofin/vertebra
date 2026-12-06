@@ -7,6 +7,8 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(all(feature = "python", unix))]
+use std::sync::PoisonError;
 #[cfg(feature = "python")]
 use std::thread::JoinHandle;
 
@@ -1049,7 +1051,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     if let Some(factory) = shm_factory.as_ref() {
-        let lease_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let lease_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .sse_hub
             .set_detach_sink(Arc::new(move |channel: &str, topic: &str| {
@@ -1064,7 +1071,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
-        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let broker_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .pubsub_broker
             .spawn_shm_channel_forwarder(broker_table, server_shutdown_token.clone())
@@ -1072,7 +1084,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     let discovery_forwarder = shm_factory.as_ref().map(|factory| {
-        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let broker_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .discovery_cache
             .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
@@ -1136,7 +1153,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
         use vertebra_http::workers::RingFactory;
 
         info!("shutting down multi-process workers");
-        let mut factory = factory.lock().unwrap();
+        let mut factory = factory.lock().unwrap_or_else(PoisonError::into_inner);
         let lifecycles = factory.lifecycles_mut();
         let mut children: Vec<_> = lifecycles
             .iter_mut()

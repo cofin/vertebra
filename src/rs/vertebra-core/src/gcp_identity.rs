@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, dangerous::insecure_decode, encode};
@@ -327,10 +327,7 @@ impl GcpIdTokenCache {
 
     pub fn get_cached(&self, audience: &str, now_unix_ms: u64) -> Option<Arc<GcpIdTokenSnapshot>> {
         let aud = validate_id_token_audience(audience).ok()?;
-        let guard = self
-            .entries
-            .read()
-            .expect("id token snapshot lock poisoned");
+        let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         let entry = guard.get(aud)?;
         let lifetime_ms = entry
             .snapshot
@@ -352,10 +349,7 @@ impl GcpIdTokenCache {
         let Ok(aud) = validate_id_token_audience(audience) else {
             return;
         };
-        let mut guard = self
-            .entries
-            .write()
-            .expect("id token snapshot lock poisoned");
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = guard.get(aud)
             && current.snapshot.generation == failed_generation
         {
@@ -378,7 +372,7 @@ impl GcpIdTokenCache {
             let mut locks = self
                 .inflight_locks
                 .lock()
-                .expect("id token inflight lock map poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             if locks.len() > self.options.max_audiences {
                 locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
@@ -406,10 +400,7 @@ impl GcpIdTokenCache {
         });
 
         {
-            let mut guard = self
-                .entries
-                .write()
-                .expect("id token snapshot lock poisoned");
+            let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
             guard.insert(
                 aud.clone(),
                 CachedIdTokenEntry {

@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use crate::layout::CacheLine;
@@ -426,13 +426,19 @@ impl BatchBridge {
         {
             return;
         }
-        *self.override_sink.write().unwrap() = Some(sink);
+        *self
+            .override_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
         self.has_override_sink.store(true, Ordering::Release);
     }
 
     /// Clear any registered direct response completion callback, restoring channel delivery.
     pub fn clear_response_sink(&self) {
-        *self.override_sink.write().unwrap() = None;
+        *self
+            .override_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.has_override_sink.store(true, Ordering::Release);
     }
 
@@ -443,13 +449,19 @@ impl BatchBridge {
         {
             return;
         }
-        *self.override_batch_sink.write().unwrap() = Some(sink);
+        *self
+            .override_batch_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
         self.has_override_batch_sink.store(true, Ordering::Release);
     }
 
     /// Clear any registered batch response completion callback, falling back to `ResponseSink` or `resp_tx`.
     pub fn clear_batch_response_sink(&self) {
-        *self.override_batch_sink.write().unwrap() = None;
+        *self
+            .override_batch_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.has_override_batch_sink.store(true, Ordering::Release);
     }
 
@@ -579,7 +591,7 @@ impl BatchBridge {
     fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryState> {
         self.discovery
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Register the ticket grant insert callback for embedded workers.
@@ -672,7 +684,10 @@ impl BatchBridge {
     pub fn batch_writer(&self) -> BatchWriter<'_> {
         BatchWriter {
             bridge: self,
-            _guard: self.write_lock.lock().unwrap(),
+            _guard: self
+                .write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         }
     }
 
@@ -780,7 +795,12 @@ impl BatchBridge {
             }
             return Err(response);
         }
-        let sink = self.override_sink.read().unwrap().as_ref().cloned();
+        let sink = self
+            .override_sink
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .cloned();
         if let Some(sink) = sink {
             sink(response);
             return Ok(());
@@ -799,7 +819,12 @@ impl BatchBridge {
                 return Ok(());
             }
         } else {
-            let sink = self.override_batch_sink.read().unwrap().as_ref().cloned();
+            let sink = self
+                .override_batch_sink
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .cloned();
             if let Some(sink) = sink {
                 sink(responses);
                 return Ok(());
@@ -815,7 +840,12 @@ impl BatchBridge {
             }
             return Err(responses);
         }
-        let sink = self.override_sink.read().unwrap().as_ref().cloned();
+        let sink = self
+            .override_sink
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .cloned();
         if let Some(sink) = sink {
             for resp in responses {
                 sink(resp);
@@ -2164,5 +2194,39 @@ mod tests {
         let queued = bridge.try_recv_responses().expect("fallback channel");
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].request_id, 10);
+    }
+
+    #[test]
+    fn bridge_recovers_after_poisoned_write_lock() {
+        let bridge = Arc::new(make_bridge());
+
+        let poison_writer = Arc::clone(&bridge);
+        let handle = thread::spawn(move || {
+            let _writer = poison_writer.batch_writer();
+            panic!("simulated panic while holding bridge write_lock");
+        });
+        assert!(handle.join().is_err());
+        assert!(bridge.write_lock.is_poisoned());
+
+        let req = WriteRequest {
+            method_tag: 0,
+            http_version_tag: 1,
+            handler_id: 7,
+            correlation_id: 42,
+            path: b"/recovered",
+            query: None,
+            headers_raw: b"",
+            body: b"ok",
+        };
+        bridge.push_request(&req).expect("push after poison");
+        bridge.seal_batch().expect("seal after poison");
+
+        let snapshot = bridge
+            .poll_batch(Duration::from_millis(50))
+            .expect("batch snapshot after poison recovery");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.node(0).correlation_id, 42);
+        assert_eq!(snapshot.path(0), "/recovered");
+        assert_eq!(snapshot.body(0), b"ok");
     }
 }

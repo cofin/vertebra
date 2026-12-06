@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -273,7 +273,9 @@ impl ShmDispatcher {
             let mut allocated = None;
             for attempt in 0..SHM_CORRELATION_SHARDS {
                 let shard_idx = (start_shard + attempt) & SHM_CORRELATION_MASK;
-                let mut shard_guard = self.correlation_shards[shard_idx].lock().unwrap();
+                let mut shard_guard = self.correlation_shards[shard_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if shard_guard.in_flight() < shard_guard.capacity() {
                     let cid = shard_guard
                         .insert(shard_idx as u8, reply_opt.take().unwrap(), worker_id as u32)
@@ -355,7 +357,9 @@ impl ShmDispatcher {
         let cid = CorrelationId::from_raw(correlation_id);
         let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
         let removed = {
-            let mut slab = self.correlation_shards[shard_idx].lock().unwrap();
+            let mut slab = self.correlation_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             slab.take_completed_with_worker(cid)
         };
         if let Some((reply, worker_id)) = removed {
@@ -415,20 +419,23 @@ impl ShmDispatcher {
         *self
             .pubsub_sink
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
     /// Return the registered publication receiver, if any.
     pub(crate) fn pubsub_sink(&self) -> Option<PubSubMessageSink> {
         self.pubsub_sink
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     /// Attach a shared-memory lease table for dead-worker lease reclamation.
     pub fn set_lease_table(&self, lease_table: Arc<vertebra_core::broker::ShmLeaseTable>) {
-        *self.lease_table.lock().unwrap() = Some(lease_table);
+        *self
+            .lease_table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(lease_table);
     }
 
     /// Builder-style attachment of a shared-memory lease table.
@@ -442,7 +449,11 @@ impl ShmDispatcher {
 
     /// Reclaim active connection leases held by an exited worker PID.
     pub fn reclaim_worker_leases(&self, worker_pid: u32) -> u32 {
-        if let Some(ref table) = *self.lease_table.lock().unwrap() {
+        if let Some(ref table) = *self
+            .lease_table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
             table.reclaim_worker(worker_pid)
         } else {
             0
@@ -584,7 +595,9 @@ impl ShmDispatcher {
 
         let now = std::time::Instant::now();
         {
-            let mut shard_guard = self.correlation_shards[shard_idx].lock().unwrap();
+            let mut shard_guard = self.correlation_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             for req in requests.drain(..) {
                 let crate::batcher::PendingRequest {
                     handler_id,
@@ -630,7 +643,9 @@ impl ShmDispatcher {
                         let mut found = None;
                         for attempt in 1..SHM_CORRELATION_SHARDS {
                             let alt_idx = (shard_idx + attempt) & SHM_CORRELATION_MASK;
-                            let alt_guard = self.correlation_shards[alt_idx].lock().unwrap();
+                            let alt_guard = self.correlation_shards[alt_idx]
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
                             if alt_guard.in_flight() < alt_guard.capacity() {
                                 found = Some((alt_idx, alt_guard));
                                 break;
@@ -640,7 +655,9 @@ impl ShmDispatcher {
                             shard_idx = new_idx;
                             shard_guard = new_guard;
                         } else {
-                            shard_guard = self.correlation_shards[shard_idx].lock().unwrap();
+                            shard_guard = self.correlation_shards[shard_idx]
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
                             if let Some(tx) = reply_opt.take() {
                                 scratch.rejected_replies.push(tx);
                             }
@@ -849,7 +866,7 @@ impl ShmDispatcher {
         let mut total = 0;
         for shard in &self.correlation_shards {
             let expired = {
-                let mut slab = shard.lock().unwrap();
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 slab.take_expired_with_worker(timeout)
             };
             if !expired.is_empty() {
@@ -893,7 +910,7 @@ impl ShmDispatcher {
         let mut total = 0;
         for shard in &self.correlation_shards {
             let targets = {
-                let mut slab = shard.lock().unwrap();
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 slab.take_for_worker(worker_id)
             };
             if !targets.is_empty() {
@@ -919,7 +936,9 @@ impl ShmDispatcher {
         let cid = CorrelationId::from_raw(correlation_id);
         let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
         let completed = {
-            let mut slab = self.correlation_shards[shard_idx].lock().unwrap();
+            let mut slab = self.correlation_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let completed = slab.take_completed_with_worker(cid);
             if response.stream_rx.is_some()
                 && let Some((_, worker_id)) = &completed
@@ -987,7 +1006,9 @@ impl ShmDispatcher {
             let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)> =
                 Vec::with_capacity(responses.len());
             {
-                let mut slab = self.correlation_shards[first_shard].lock().unwrap();
+                let mut slab = self.correlation_shards[first_shard]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 for (raw_id, response) in responses {
                     let cid = CorrelationId::from_raw(raw_id);
                     if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
@@ -1021,7 +1042,9 @@ impl ShmDispatcher {
             }
             ready.clear();
             {
-                let mut slab = self.correlation_shards[shard_idx].lock().unwrap();
+                let mut slab = self.correlation_shards[shard_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 for (cid, response) in bucket {
                     if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
                         ready.push((tx, response, worker_id));

@@ -5,7 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
@@ -146,7 +146,7 @@ impl ShmBroadcastRing {
         let idx = (seq as usize) & (self.slots.len() - 1);
         let slot = &self.slots[idx];
         {
-            let mut guard = slot.data.lock().expect("shm slot lock");
+            let mut guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
             guard.clear();
             guard.extend_from_slice(frame);
         }
@@ -168,7 +168,7 @@ impl ShmBroadcastRing {
             let idx = (seq as usize) & (self.slots.len() - 1);
             let slot = &self.slots[idx];
             if slot.seq.load(Ordering::Acquire) == seq {
-                let guard = slot.data.lock().expect("shm slot lock");
+                let guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
                 out.push(guard.clone());
             }
         }
@@ -490,7 +490,7 @@ impl PubSubBroker {
         let rx = meta.envelope_tx.subscribe();
         let replayed = match last_event_id {
             Some(since_id) => {
-                let guard = meta.history.read().expect("topic history read lock");
+                let guard = meta.history.read().unwrap_or_else(PoisonError::into_inner);
                 guard
                     .iter()
                     .filter(|(id, _)| *id > since_id)
@@ -539,7 +539,10 @@ impl PubSubBroker {
         if let Some(key) = idempotency_key
             && !key.is_empty()
         {
-            let mut guard = meta.idempotency.lock().expect("idempotency mutex");
+            let mut guard = meta
+                .idempotency
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !guard.check_and_insert(key) {
                 return None;
             }
@@ -555,7 +558,7 @@ impl PubSubBroker {
         };
 
         {
-            let mut history = meta.history.write().expect("topic history write lock");
+            let mut history = meta.history.write().unwrap_or_else(PoisonError::into_inner);
             if history.len() >= meta.max_history {
                 history.pop_front();
             }

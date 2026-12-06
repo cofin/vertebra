@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -756,7 +756,7 @@ impl GcpTokenCache {
     }
 
     pub fn get_cached(&self, now_unix_ms: u64) -> Option<Arc<GcpTokenSnapshot>> {
-        let guard = self.snapshot.read().expect("token snapshot lock poisoned");
+        let guard = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
         let snap = guard.as_ref()?;
         if now_unix_ms.saturating_add(self.refresh_skew_ms) < snap.expires_at_unix_ms {
             Some(snap.clone())
@@ -770,7 +770,10 @@ impl GcpTokenCache {
     }
 
     pub fn invalidate(&self, failed_generation: u64) {
-        let mut guard = self.snapshot.write().expect("token snapshot lock poisoned");
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = guard.as_ref()
             && current.generation == failed_generation
         {
@@ -803,7 +806,10 @@ impl GcpTokenCache {
             quota_project_id,
         });
         {
-            let mut guard = self.snapshot.write().expect("token snapshot lock poisoned");
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             *guard = Some(new_snapshot.clone());
         }
         Ok(new_snapshot)

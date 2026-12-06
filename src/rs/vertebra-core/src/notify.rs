@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Platform-independent notification handle for async signaling.
@@ -439,7 +439,7 @@ impl<T> AsyncCompletionQueue<T> {
     /// (meaning the caller should wake the consumer if not relying solely on `notifier`),
     /// or `false` if a wakeup is already armed.
     pub fn push(&self, item: T) -> bool {
-        let mut guard = self.queue.lock().expect("lock completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push(item);
         let should_signal = !self.wake_armed.swap(true, Ordering::AcqRel);
         if should_signal && let Some(ref notifier) = self.notifier {
@@ -454,7 +454,7 @@ impl<T> AsyncCompletionQueue<T> {
     /// When the queue is empty, clears any pending [`Notifier`] readiness, disarms
     /// `wake_armed` with `Ordering::Release`, and returns `false`.
     pub fn drain_into(&self, out: &mut Vec<T>) -> bool {
-        let mut guard = self.queue.lock().expect("lock completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_empty() {
             if let Some(ref notifier) = self.notifier {
                 let _ = notifier.clear();
@@ -510,21 +510,24 @@ impl<T> SyncCompletionQueue<T> {
 
     /// Return the number of queued items.
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("lock sync completion queue").len()
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Return `true` if the queue contains no items.
     pub fn is_empty(&self) -> bool {
         self.queue
             .lock()
-            .expect("lock sync completion queue")
+            .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
     }
 
     /// Push an item onto the back of the queue, waking one waiting thread and signaling the notifier.
     pub fn push(&self, item: T) {
         {
-            let mut guard = self.queue.lock().expect("lock sync completion queue");
+            let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             guard.push_back(item);
             self.cvar.notify_one();
         }
@@ -535,13 +538,13 @@ impl<T> SyncCompletionQueue<T> {
 
     /// Try to pop an item from the front of the queue without blocking.
     pub fn try_pop(&self) -> Option<T> {
-        let mut guard = self.queue.lock().expect("lock sync completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         guard.pop_front()
     }
 
     /// Pop an item from the front of the queue, blocking until an item is available.
     pub fn pop_blocking(&self) -> T {
-        let mut guard = self.queue.lock().expect("lock sync completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(item) = guard.pop_front() {
                 return item;
@@ -549,7 +552,7 @@ impl<T> SyncCompletionQueue<T> {
             guard = self
                 .cvar
                 .wait(guard)
-                .expect("wait on sync completion queue");
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -557,7 +560,7 @@ impl<T> SyncCompletionQueue<T> {
     ///
     /// Returns `Some(item)` if an item became available within `timeout`, or `None` on timeout.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<T> {
-        let mut guard = self.queue.lock().expect("lock sync completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let start = std::time::Instant::now();
         loop {
             if let Some(item) = guard.pop_front() {
@@ -571,7 +574,7 @@ impl<T> SyncCompletionQueue<T> {
             let (new_guard, wait_res) = self
                 .cvar
                 .wait_timeout(guard, remaining)
-                .expect("wait on sync completion queue");
+                .unwrap_or_else(PoisonError::into_inner);
             guard = new_guard;
             if let Some(item) = guard.pop_front() {
                 return Some(item);
@@ -587,7 +590,7 @@ impl<T> SyncCompletionQueue<T> {
     /// Clears `out` and moves all items currently in the queue into `out`.
     /// Clears any pending readiness on the underlying [`Notifier`].
     pub fn drain_into(&self, out: &mut Vec<T>) {
-        let mut guard = self.queue.lock().expect("lock sync completion queue");
+        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         out.clear();
         out.reserve(guard.len());
         out.extend(guard.drain(..));
