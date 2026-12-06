@@ -6,7 +6,7 @@ title: "Drop native and transport probes in broker"
 description: "Call LeaseBroker methods declared in _vertebra.pyi directly, delete the SyncPool fallback acquire path, and stop leases probing their own transport."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 5077d3ba
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "LeaseBroker/transport direct calls, broker_lease_checkout 453k ops/s, 115 passed, 0 native probes"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 5077d3ba
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

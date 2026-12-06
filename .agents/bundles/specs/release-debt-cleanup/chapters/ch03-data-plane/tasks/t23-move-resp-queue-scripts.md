@@ -6,7 +6,7 @@ title: "Move RESP queue Lua scripts to their own module"
 description: "Pure move of the 19 Lua script constants from _resp_queue.py into _resp_queue_scripts.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -28,13 +28,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 6d4f3029
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "19 RESP Lua scripts moved to _resp_queue_scripts.py (SHA1 identical), 191 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 6d4f3029
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

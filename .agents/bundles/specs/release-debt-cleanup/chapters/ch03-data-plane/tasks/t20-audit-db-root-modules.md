@@ -6,7 +6,7 @@ title: "Type RLS tenant drivers and drop scheme probe in staging"
 description: "Define _SyncTenantDriver/_AsyncTenantDriver protocols and drop isawaitable/getattr probes in db/rls.py, and read store.scheme directly in db/_staging.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on: []
@@ -29,13 +29,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: df381edf
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "RLS tenant driver protocols + direct store.scheme read, 139 passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: df381edf
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md
