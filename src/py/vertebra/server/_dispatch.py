@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import os
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -49,7 +48,6 @@ from vertebra.server._responses import (
     get_worker_executor,
     shutdown_worker_executor,
 )
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -63,7 +61,6 @@ __all__ = (
     "shutdown_worker_executor",
 )
 
-_DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS: float = 30.0
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
@@ -415,30 +412,6 @@ def dispatch_batch(
 
     if raw_batch:
         submit_batch_raw(raw_batch)
-
-
-def _resolve_asgi_batch_timeout() -> float | None:
-    """Resolve ``VERTEBRA_ASGI_BATCH_TIMEOUT`` (seconds) for buffered sharded batches.
-
-    Unset or empty means the 30 second default. ``0`` or ``none`` (any case) disables the
-    timeout. Any other value must be a positive number of seconds.
-
-    Raises:
-        ImproperConfigurationError: When the value is negative or not a number.
-    """
-    raw = os.environ.get("VERTEBRA_ASGI_BATCH_TIMEOUT", "").strip()
-    if not raw:
-        return _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS
-    if raw.lower() == "none":
-        return None
-    msg = f"VERTEBRA_ASGI_BATCH_TIMEOUT must be a non-negative number of seconds or 'none', got {raw!r}"
-    try:
-        timeout = float(raw)
-    except ValueError as exc:
-        raise ImproperConfigurationError(msg) from exc
-    if timeout < 0:
-        raise ImproperConfigurationError(msg)
-    return None if timeout == 0 else timeout
 
 
 def _try_submit_native_special_return(

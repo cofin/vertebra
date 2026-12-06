@@ -30,9 +30,9 @@ from vertebra._vertebra import (
 from vertebra.cli import cli
 from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.server._protocol import detect_interface
 from vertebra.server._rsgi import RsgiAdapter, is_rsgi_app
-from vertebra.server.worker import _instantiate_mount_runners
 
 
 class RsgiWebsocketMockTransport:

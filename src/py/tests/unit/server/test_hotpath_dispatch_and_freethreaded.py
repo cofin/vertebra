@@ -52,9 +52,10 @@ from vertebra.server._fastpath import (
 from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server.platform import SHMAllocationPolicy
-from vertebra.server.worker import Worker, _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.portal import PortalProvider
