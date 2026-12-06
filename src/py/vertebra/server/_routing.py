@@ -12,13 +12,6 @@ from uuid import UUID
 
 import msgspec
 
-try:
-    import vertebra._vertebra as _vtb
-
-    _native_handler_id: Callable[[str, str], int] | None = getattr(_vtb, "handler_id", None)
-except ImportError:
-    _native_handler_id = None
-
 __all__ = (
     "PARAM_CONVERTERS",
     "BaseRouteCompiler",
@@ -98,8 +91,6 @@ PARAM_CONVERTERS: dict[str, Callable[[str], Any]] = {
 
 def make_handler_id(method: str, path: str, name: str | None = None) -> int:
     """Derive a stable uint64 handler ID from method, path, and optional route name using FNV-1a."""
-    if name is None and _native_handler_id is not None:
-        return int(_native_handler_id(method, path))
     h = _FNV_OFFSET
     h = _fnv1a_write(h, method.upper().encode())
     h = _fnv1a_write(h, b"\xff")
