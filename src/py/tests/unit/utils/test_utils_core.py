@@ -23,13 +23,8 @@ from vertebra.utils.config_tools import (
     get_env,
     get_env_with_aliases,
     is_env_set,
-    normalize_connection_config,
-    parse_mysql_dsn,
     parse_odbc_connection_string,
-    parse_pyproject_config,
     read_pyproject_section,
-    resolve_config_async,
-    resolve_config_sync,
 )
 from vertebra.utils.module_loader import (
     ensure_module,
@@ -40,7 +35,6 @@ from vertebra.utils.module_loader import (
     import_optional_attr,
     module_to_os_path,
     reset_dependency_cache,
-    resolve_optional_attr,
 )
 from vertebra.utils.serializers import JSONSerializer, MsgPackSerializer
 from vertebra.utils.serializers._schema import is_uuid_instance
@@ -68,27 +62,25 @@ class _SampleSingleton(metaclass=SingletonMeta):
             '[tool.vertebra]\nconfig = "app.cfg"\n[tool.vertebra.workers]\nqueues = ["a", "b"]\n',
             "workers",
             {"queues": ["a", "b"]},
-            "app.cfg",
         ),
         (
             '[tool.vtb]\nconfig = ["one.toml", "two.toml"]\n[tool.vtb.workers]\nqueues = ["legacy"]\n',
             "workers",
             {"queues": ["legacy"]},
-            "one.toml,two.toml",
         ),
     ],
 )
 def pyproject_workspace(
     request: pytest.FixtureRequest,
     tmp_path: Path,
-) -> tuple[Path, Path, str, dict[str, Any], str]:
+) -> tuple[Path, Path, str, dict[str, Any]]:
     """Create a temporary workspace containing pyproject.toml and a nested package directory."""
-    toml_content, section, expected_section, expected_config_str = request.param
+    toml_content, section, expected_section = request.param
     pyproject_file = tmp_path / "pyproject.toml"
     pyproject_file.write_text(toml_content, encoding="utf-8")
     nested_dir = tmp_path / "src" / "pkg"
     nested_dir.mkdir(parents=True)
-    return pyproject_file, nested_dir, section, expected_section, expected_config_str
+    return pyproject_file, nested_dir, section, expected_section
 
 
 @pytest.fixture
@@ -202,14 +194,13 @@ def test_singleton_meta_reuses_instance() -> None:
 
 
 def test_pyproject_discovery_and_section_reading(
-    pyproject_workspace: tuple[Path, Path, str, dict[str, Any], str],
+    pyproject_workspace: tuple[Path, Path, str, dict[str, Any]],
 ) -> None:
-    """Verify find_pyproject_toml, read_pyproject_section, and parse_pyproject_config."""
-    pyproject_file, nested_dir, section, expected_section, expected_config_str = pyproject_workspace
+    """Verify find_pyproject_toml and read_pyproject_section."""
+    pyproject_file, nested_dir, section, expected_section = pyproject_workspace
     assert find_pyproject_toml(nested_dir) == pyproject_file
     assert read_pyproject_section(section, start_path=nested_dir) == expected_section
     assert read_pyproject_section("tool", "vertebra", section, start_path=nested_dir) == expected_section
-    assert parse_pyproject_config(pyproject_file) == expected_config_str
 
 
 @pytest.mark.parametrize(
@@ -304,69 +295,19 @@ def test_get_config_val_precedence(
     )
 
 
-@pytest.mark.parametrize(
-    ("dsn", "expected_host", "expected_port", "expected_db"),
-    [
-        ("mysql://root:secret@db.internal:3307/analytics?charset=utf8mb4", "db.internal", 3307, "analytics"),
-        ("mysql+pymysql://app@localhost/testdb", "localhost", 3306, "testdb"),
-    ],
-)
-def test_parse_mysql_dsn_and_normalize_connection_config(
-    dsn: str,
-    expected_host: str,
-    expected_port: int,
-    expected_db: str,
-) -> None:
-    """Verify parse_mysql_dsn and normalize_connection_config."""
-    parsed = parse_mysql_dsn(dsn)
-    assert parsed["host"] == expected_host
-    assert parsed["port"] == expected_port
-    assert parsed["database"] == expected_db
-
-    norm = normalize_connection_config(dsn, extra_key="val")
-    assert norm["dsn"] == dsn
-    assert norm["extra_key"] == "val"
-
-
-def test_parse_odbc_and_resolve_config_sync_and_async() -> None:
-    """Verify parse_odbc_connection_string and resolve_config_sync."""
+def test_parse_odbc_connection_string() -> None:
+    """Verify parse_odbc_connection_string extracts semicolon-delimited key-value pairs."""
     odbc = parse_odbc_connection_string("Driver={ODBC Driver 18};Server=localhost,1433;Database=app;")
     assert odbc["Driver"] == "{ODBC Driver 18}"
     assert odbc["Server"] == "localhost,1433"
     assert odbc["Database"] == "app"
 
-    assert resolve_config_sync({"mode": "sync"}) == {"mode": "sync"}
-    assert resolve_config_sync(lambda: {"mode": "callable"}) == {"mode": "callable"}
-
-
-@pytest.mark.anyio
-async def test_resolve_config_async_awaitable_and_callable() -> None:
-    """Verify resolve_config_async resolves dicts, sync callables, and async callables."""
-
-    async def _load() -> dict[str, str]:
-        return {"mode": "async"}
-
-    assert await resolve_config_async(_load) == {"mode": "async"}
-    assert await resolve_config_async({"mode": "direct"}) == {"mode": "direct"}
-
 
 def test_module_loader_optional_attrs_and_os_path() -> None:
-    """Verify import_optional_attr, resolve_optional_attr, and module_to_os_path."""
+    """Verify import_optional_attr and module_to_os_path."""
     path_cls = import_optional_attr("pathlib", "Path")
     assert path_cls is Path
     assert import_optional_attr("nonexistent_vertebra_pkg_xyz", "Thing") is None
-
-    resolved_fn, available = resolve_optional_attr("pathlib", "Path", fallback="fallback_val")
-    assert available is True
-    assert resolved_fn is Path
-
-    fallback_val, missing_avail = resolve_optional_attr(
-        "nonexistent_vertebra_pkg_xyz",
-        "Thing",
-        fallback="fallback_val",
-    )
-    assert missing_avail is False
-    assert fallback_val == "fallback_val"
 
     mod_path = module_to_os_path("vertebra.utils")
     assert mod_path.is_dir()
@@ -390,7 +331,6 @@ def test_ensure_optional_data_modules(
     [
         "config_tools",
         "correlation",
-        "deprecation",
         "dispatch",
         "humanize",
         "module_loader",

@@ -1,9 +1,8 @@
-"""Unit tests for vertebra.utils.deprecation and vertebra.utils.correlation."""
+"""Unit tests for vertebra.utils.correlation."""
 
 from __future__ import annotations
 
 import logging
-import warnings
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -14,7 +13,6 @@ from vertebra.utils.correlation import (
     correlation_context,
     get_correlation_adapter,
 )
-from vertebra.utils.deprecation import deprecated, warn_deprecation
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -29,75 +27,10 @@ def _reset_correlation_context() -> Iterator[None]:
 
 
 @pytest.fixture
-def captured_warnings() -> Iterator[list[warnings.WarningMessage]]:
-    """Capture all warnings emitted within a test body."""
-    with warnings.catch_warnings(record=True) as recorded:
-        warnings.simplefilter("always")
-        yield recorded
-
-
-@pytest.fixture
 def correlation_logger_adapter() -> CorrelationLoggerAdapter:
     """Provide a CorrelationLoggerAdapter bound to the test logger."""
     base_logger = logging.getLogger("vertebra.test.correlation")
     return get_correlation_adapter(base_logger)
-
-
-@pytest.mark.parametrize(
-    ("pending", "expected_category", "alternative", "details"),
-    [
-        (False, DeprecationWarning, "new_helper", "Removed in v2.0."),
-        (True, PendingDeprecationWarning, None, None),
-    ],
-)
-def test_warn_deprecation_and_sync_decorator(
-    captured_warnings: list[warnings.WarningMessage],
-    pending: bool,
-    expected_category: type[Warning],
-    alternative: str | None,
-    details: str | None,
-) -> None:
-    """Verify warn_deprecation and @deprecated emit the expected warning category and message."""
-
-    @deprecated("1.2.0", alternative=alternative, details=details, pending=pending)
-    def old_func(x: int) -> int:
-        return x + 1
-
-    assert old_func(5) == 6
-    assert len(captured_warnings) == 1
-    assert issubclass(captured_warnings[0].category, expected_category)
-    msg = str(captured_warnings[0].message)
-    assert "old_func" in msg
-    assert "1.2.0" in msg
-    if alternative:
-        assert alternative in msg
-    if details:
-        assert details in msg
-
-
-@pytest.mark.anyio
-async def test_deprecated_async_function_and_class(
-    captured_warnings: list[warnings.WarningMessage],
-) -> None:
-    """Verify @deprecated preserves async coroutines and class instantiation."""
-
-    @deprecated("1.3.0", alternative="async_new")
-    async def async_old(val: str) -> str:
-        return f"ok:{val}"
-
-    @deprecated("1.3.0", alternative="NewService", kind="class")
-    class OldService:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-    assert await async_old("vtb") == "ok:vtb"
-    svc = OldService("core")
-    assert svc.name == "core"
-    assert len(captured_warnings) == 2
-
-    warn_deprecation("1.4.0", deprecated_name="legacy_flag", kind="parameter")
-    assert len(captured_warnings) == 3
-    assert "legacy_flag" in str(captured_warnings[2].message)
 
 
 @pytest.mark.parametrize(

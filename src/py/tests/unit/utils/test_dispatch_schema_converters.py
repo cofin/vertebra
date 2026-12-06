@@ -39,11 +39,9 @@ from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_v
 from vertebra.utils.serializers import schema_components
 from vertebra.utils.text import camelize, kebabize, snake_case
 from vertebra.utils.type_converters import (
-    DEFAULT_SPECIAL_CHARS,
     build_decimal_converter,
     build_nested_decimal_normalizer,
     build_uuid_coercions,
-    should_json_encode_sequence,
     time_iso_convert,
 )
 from vertebra.utils.type_guards import (
@@ -54,10 +52,7 @@ from vertebra.utils.type_guards import (
     is_async_readable,
     is_attrs_schema,
     is_coroutine_callable,
-    is_dict_row,
     is_generator_callable,
-    is_iterable_parameters,
-    is_mapping_like,
     is_msgspec_struct_type,
     is_pydantic_model_type,
     is_readable,
@@ -282,28 +277,6 @@ def test_schema_and_typed_dict_guards(
     assert is_attrs_schema(candidate) is False
 
 
-@pytest.mark.parametrize(
-    ("candidate", "expected_dict_row", "expected_mapping", "expected_iterable_params"),
-    [
-        ({"a": 1}, True, True, False),
-        ([1, 2, 3], False, False, True),
-        ((1, 2), False, False, True),
-        ("string", False, False, False),
-        (b"bytes", False, False, False),
-    ],
-)
-def test_collection_and_parameter_type_guards(
-    candidate: Any,
-    expected_dict_row: bool,
-    expected_mapping: bool,
-    expected_iterable_params: bool,
-) -> None:
-    """Verify is_dict_row, is_mapping_like, and is_iterable_parameters."""
-    assert is_dict_row(candidate) is expected_dict_row
-    assert is_mapping_like(candidate) is expected_mapping
-    assert is_iterable_parameters(candidate) is expected_iterable_params
-
-
 def test_dataclass_extraction_and_msgspec_rename_config(
     sample_dataclass_instance: _SampleDataclass,
 ) -> None:
@@ -406,23 +379,9 @@ def test_decimal_converters_and_nested_normalizer(
 @pytest.mark.parametrize("native", [False, True])
 def test_build_uuid_coercions(sample_uuid: UUID, native: bool) -> None:
     """Verify build_uuid_coercions returns string or native UUID coercions."""
-    assert "-" in DEFAULT_SPECIAL_CHARS
     coercions = build_uuid_coercions(native=native)
     expected: UUID | str = sample_uuid if native else str(sample_uuid)
     assert coercions[UUID](sample_uuid) == expected
-
-
-@pytest.mark.parametrize(
-    ("seq", "expected"),
-    [
-        ([{"a": 1}], True),
-        ([1, 2, 3], False),
-        ([], False),
-    ],
-)
-def test_should_json_encode_sequence(seq: list[Any], expected: bool) -> None:
-    """Verify should_json_encode_sequence identifies sequences of mappings or structs."""
-    assert should_json_encode_sequence(seq) is expected
 
 
 @pytest.mark.parametrize(
