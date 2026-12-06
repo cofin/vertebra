@@ -743,7 +743,7 @@ impl LeaseBroker {
         {
             let table = py
                 .detach(|| {
-                    ShmLeaseTable::open_with_statements_matching_opt(
+                    ShmLeaseTable::open_with_statements(
                         name,
                         pool_size,
                         max_overflow,
@@ -1200,10 +1200,6 @@ impl LeaseBroker {
     }
 }
 
-// ============================================================================
-// Statement Cache PyO3 Bindings (Task 2.1)
-// ============================================================================
-
 #[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementPlan {
@@ -1272,8 +1268,8 @@ impl StatementCache {
         let req_size = ShmStatementCache::required_size(capacity);
         let region = ShmRegion::create(req_size)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        let cache =
-            ShmStatementCache::init_in_region(region, capacity).map_err(broker_err_to_py)?;
+        let cache = ShmStatementCache::from_region_at_offset(Arc::new(region), 0, capacity, true)
+            .map_err(broker_err_to_py)?;
         Ok(Self {
             cache: Arc::new(cache),
         })
@@ -1302,7 +1298,8 @@ impl StatementCache {
                     other => pyo3::exceptions::PyRuntimeError::new_err(other.to_string()),
                 })?;
             let cache =
-                ShmStatementCache::init_in_region(region, capacity).map_err(broker_err_to_py)?;
+                ShmStatementCache::from_region_at_offset(Arc::new(region), 0, capacity, true)
+                    .map_err(broker_err_to_py)?;
             Ok(Self {
                 cache: Arc::new(cache),
             })
@@ -1341,7 +1338,8 @@ impl StatementCache {
                     other => pyo3::exceptions::PyRuntimeError::new_err(other.to_string()),
                 })?;
             let cache =
-                ShmStatementCache::attach_region(region, capacity).map_err(broker_err_to_py)?;
+                ShmStatementCache::from_region_at_offset(Arc::new(region), 0, capacity, false)
+                    .map_err(broker_err_to_py)?;
             Ok(Self {
                 cache: Arc::new(cache),
             })
@@ -1512,7 +1510,7 @@ impl ShmCache {
         {
             let (cache, _created) = py
                 .detach(|| {
-                    RsShmCache::open_or_create_named_with_value_limit(
+                    RsShmCache::open_or_create_named(
                         name,
                         capacity_bytes,
                         max_entries,
@@ -1604,9 +1602,9 @@ impl ShmCache {
         let val_bytes = extract_bytes_or_str(value)?;
         let parsed_ttl = parse_py_ttl(ttl)?;
         let ok = match parsed_ttl {
-            ParsedTtl::Immortal => py.detach(|| self.cache.add(&key_bytes, &val_bytes, None)),
+            ParsedTtl::Immortal => py.detach(|| self.cache.add(&key_bytes, &val_bytes, None, true)),
             ParsedTtl::DurationNs(ns) => {
-                py.detach(|| self.cache.add(&key_bytes, &val_bytes, Some(ns)))
+                py.detach(|| self.cache.add(&key_bytes, &val_bytes, Some(ns), true))
             }
             ParsedTtl::ExpireNow => {
                 if key_bytes.is_empty()

@@ -14,20 +14,20 @@ use crate::shm::ShmRegion;
 use crate::shm::{NamedAttach, ShmError};
 
 pub const BROKER_MAGIC: u64 = u64::from_le_bytes(*b"VTBBRKR1");
-pub const BROKER_ABI_VERSION: u32 = 2;
-pub const MAX_BROKER_SLOTS: u32 = 4096;
-pub const MAX_STATEMENT_CAPACITY: u32 = 1 << 20;
+const BROKER_ABI_VERSION: u32 = 2;
+const MAX_BROKER_SLOTS: u32 = 4096;
+const MAX_STATEMENT_CAPACITY: u32 = 1 << 20;
 pub const MAX_POOL_PARTITIONS: usize = 64;
 const NO_PARTITION: u32 = u32::MAX;
 const PARTITION_EMPTY: u32 = 0;
 const PARTITION_INIT: u32 = 1;
 const PARTITION_READY: u32 = 2;
 
-pub const SLOT_STATE_FREE: u32 = 0;
-pub const SLOT_STATE_PRIMARY: u32 = 1;
-pub const SLOT_STATE_OVERFLOW: u32 = 2;
+const SLOT_STATE_FREE: u32 = 0;
+const SLOT_STATE_PRIMARY: u32 = 1;
+const SLOT_STATE_OVERFLOW: u32 = 2;
 const SLOT_STATE_CLAIMING: u32 = 3;
-pub const SLOT_STATE_QUARANTINED: u32 = 4;
+const SLOT_STATE_QUARANTINED: u32 = 4;
 const SLOT_STATE_RECLAIMING: u32 = 5;
 
 /// Public lifecycle state of a broker lease slot.
@@ -62,15 +62,15 @@ pub struct PartitionStats {
     pub total_disposed: u64,
 }
 
-pub const STMT_SLOT_PAYLOAD_BYTES: usize = 224;
-pub const CLOCK_REF_BIT: u32 = 1 << 8;
+const STMT_SLOT_PAYLOAD_BYTES: usize = 224;
+const CLOCK_REF_BIT: u32 = 1 << 8;
 
-pub const DEFAULT_CHANNEL_CAPACITY: u32 = 64;
-pub const CHAN_SLOT_FREE: u32 = 0;
-pub const CHAN_SLOT_WRITING: u32 = 1;
-pub const CHAN_SLOT_READY: u32 = 2;
+const DEFAULT_CHANNEL_CAPACITY: u32 = 64;
+const CHAN_SLOT_FREE: u32 = 0;
+const CHAN_SLOT_WRITING: u32 = 1;
+const CHAN_SLOT_READY: u32 = 2;
 pub const CHAN_MAX_NAME_BYTES: usize = 64;
-pub const CHAN_MAX_LEASE_ID_BYTES: usize = 32;
+const CHAN_MAX_LEASE_ID_BYTES: usize = 32;
 pub const CHAN_MAX_PAYLOAD_BYTES: usize = 256;
 
 struct WaitGuard<'a>(&'a AtomicU32);
@@ -246,12 +246,12 @@ fn checked_aligned_section<T>(
 }
 
 #[inline]
-pub fn pack_state_pid(state: u32, pid: u32) -> u64 {
+fn pack_state_pid(state: u32, pid: u32) -> u64 {
     ((state as u64) << 32) | (pid as u64)
 }
 
 #[inline]
-pub fn unpack_state_pid(raw: u64) -> (u32, u32) {
+fn unpack_state_pid(raw: u64) -> (u32, u32) {
     ((raw >> 32) as u32, raw as u32)
 }
 
@@ -447,23 +447,18 @@ impl ShmLeaseTable {
             .ok_or(BrokerError::InvalidCapacity)
     }
 
-    pub const fn lease_section_size(pool_size: u32, max_overflow: u32) -> usize {
+    const fn lease_section_size(pool_size: u32, max_overflow: u32) -> usize {
         let total = (pool_size as usize).saturating_add(max_overflow as usize);
         let raw = std::mem::size_of::<ShmLeaseHeader>()
             .saturating_add(total.saturating_mul(std::mem::size_of::<LeaseSlot>()));
         raw.saturating_add(63) & !63
     }
 
-    pub const fn channel_section_size(capacity: u32) -> usize {
+    const fn channel_section_size(capacity: u32) -> usize {
         let raw = std::mem::size_of::<ShmChannelHeader>().saturating_add(
             (capacity as usize).saturating_mul(std::mem::size_of::<ShmChannelSlot>()),
         );
         raw.saturating_add(63) & !63
-    }
-
-    pub const fn required_size(pool_size: u32, max_overflow: u32) -> usize {
-        Self::lease_section_size(pool_size, max_overflow)
-            .saturating_add(Self::channel_section_size(DEFAULT_CHANNEL_CAPACITY))
     }
 
     pub const fn required_size_with_statements(
@@ -471,20 +466,13 @@ impl ShmLeaseTable {
         max_overflow: u32,
         stmt_capacity: u32,
     ) -> usize {
-        let base = Self::required_size(pool_size, max_overflow);
+        let base = Self::lease_section_size(pool_size, max_overflow)
+            .saturating_add(Self::channel_section_size(DEFAULT_CHANNEL_CAPACITY));
         if stmt_capacity == 0 {
             base
         } else {
             base.saturating_add(ShmStatementCache::required_size(stmt_capacity))
         }
-    }
-
-    pub fn init_in_region(
-        region: ShmRegion,
-        pool_size: u32,
-        max_overflow: u32,
-    ) -> Result<Self, BrokerError> {
-        Self::init_in_region_with_statements(region, pool_size, max_overflow, 0)
     }
 
     pub fn init_in_region_with_statements(
@@ -702,24 +690,11 @@ impl ShmLeaseTable {
     }
 
     #[cfg(unix)]
-    pub fn open_with_statements(name: &str) -> Result<(Self, ShmStatementCache), BrokerError> {
-        Self::open_with_statements_internal(name, (None, None, None))
-    }
-
-    #[cfg(unix)]
-    pub fn open_with_statements_matching_opt(
+    pub fn open_with_statements(
         name: &str,
         pool_size: Option<u32>,
         max_overflow: Option<u32>,
         stmt_capacity: Option<u32>,
-    ) -> Result<(Self, ShmStatementCache), BrokerError> {
-        Self::open_with_statements_internal(name, (pool_size, max_overflow, stmt_capacity))
-    }
-
-    #[cfg(unix)]
-    fn open_with_statements_internal(
-        name: &str,
-        expected: (Option<u32>, Option<u32>, Option<u32>),
     ) -> Result<(Self, ShmStatementCache), BrokerError> {
         let probe = ShmRegion::open_named(name, std::mem::size_of::<ShmLeaseHeader>())
             .map_err(|e| map_shm_error(e, name))?;
@@ -753,7 +728,8 @@ impl ShmLeaseTable {
                 }
                 return Err(BrokerError::InvalidCapacity);
             }
-            let (exp_pool_opt, exp_ovf_opt, exp_stmt_opt) = expected;
+            let (exp_pool_opt, exp_ovf_opt, exp_stmt_opt) =
+                (pool_size, max_overflow, stmt_capacity);
             if let Some(exp_pool) = exp_pool_opt {
                 if exp_pool == 0 || exp_pool > MAX_BROKER_SLOTS {
                     return Err(BrokerError::InvalidCapacity);
@@ -918,11 +894,6 @@ impl ShmLeaseTable {
     #[inline]
     pub fn region_id(&self) -> u64 {
         self.header().region_id
-    }
-
-    #[inline]
-    pub fn owner_alive(&self) -> bool {
-        self.region.owner_alive()
     }
 
     #[cfg(unix)]
@@ -2077,7 +2048,6 @@ impl ShmLeaseTable {
 
         let mut claimed_idx: Option<usize> = None;
 
-        // Pass 1: find a free slot
         for offset in 0..cap_usize {
             let idx = (start + offset) % cap_usize;
             // SAFETY: `idx < cap_usize` and `slots_ptr` spans `cap_usize` `ShmChannelSlot` entries.
@@ -2098,7 +2068,6 @@ impl ShmLeaseTable {
             }
         }
 
-        // Pass 2: if full, evict the oldest ready slot
         if claimed_idx.is_none() {
             let mut oldest_idx = start;
             let mut oldest_seq = u64::MAX;
@@ -2420,10 +2389,6 @@ impl ShmLeaseTable {
     }
 }
 
-// ============================================================================
-// Shared-Memory Prepared Statement Cache (Task 2.1)
-// ============================================================================
-
 #[repr(C, align(64))]
 pub struct StatementSlot {
     pub seq: AtomicU64,
@@ -2567,14 +2532,6 @@ impl ShmStatementCache {
         })
     }
 
-    pub fn init_in_region(region: ShmRegion, capacity: u32) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset(Arc::new(region), 0, capacity, true)
-    }
-
-    pub fn attach_region(region: ShmRegion, capacity: u32) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset(Arc::new(region), 0, capacity, false)
-    }
-
     #[cfg(unix)]
     pub fn open_or_create_named(name: &str, capacity: u32) -> Result<(Self, bool), BrokerError> {
         let base = capacity.max(4);
@@ -2605,7 +2562,7 @@ impl ShmStatementCache {
             NamedAttach::Created(r) => (r, true),
             NamedAttach::Attached(r) => (r, false),
         };
-        let cache = Self::attach_region(region, cap)?;
+        let cache = Self::from_region_at_offset(Arc::new(region), 0, cap, false)?;
         if !created && cache.capacity() != cap {
             return Err(BrokerError::SegmentInUse {
                 owner_pid: cache.owner_pid().unwrap_or(0),
@@ -2644,21 +2601,6 @@ impl ShmStatementCache {
     #[inline]
     pub fn capacity(&self) -> u32 {
         self.header().capacity
-    }
-
-    pub fn get(&self, dialect_tag: u8, raw_sql: &[u8]) -> Option<StatementPlanEntry> {
-        self.lookup(dialect_tag, raw_sql)
-    }
-
-    pub fn put(
-        &self,
-        dialect_tag: u8,
-        raw_sql: &[u8],
-        param_count: u16,
-        compiled_sql: &[u8],
-        param_plan: &[u8],
-    ) -> bool {
-        self.insert(dialect_tag, raw_sql, param_count, compiled_sql, param_plan)
     }
 
     pub fn invalidate_all(&self) {
@@ -2702,7 +2644,6 @@ impl ShmStatementCache {
                 continue;
             }
 
-            // Copy 64-bit words from payload
             let total_bytes = sql_len + plan_len;
             let num_words = total_bytes.div_ceil(8);
             let mut words = [0u64; 28];
@@ -2713,7 +2654,6 @@ impl ShmStatementCache {
             std::sync::atomic::fence(Ordering::Acquire);
             let seq2 = slot.seq.load(Ordering::Relaxed);
 
-            // Optimistic seqlock validation
             if seq1 == seq2 {
                 slot.dialect_and_clock
                     .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
@@ -2758,10 +2698,8 @@ impl ShmStatementCache {
         let set_idx = (hash as usize) & (hdr.set_mask as usize);
         let base = set_idx * 4;
 
-        // Choose victim way
         let mut target_way = None;
 
-        // Pass 1: exact match or empty slot
         for way in 0..4 {
             let slot = self.slot(base + way);
             let seq = slot.seq.load(Ordering::Relaxed);
@@ -2778,7 +2716,6 @@ impl ShmStatementCache {
             }
         }
 
-        // Pass 2: Clock sweep across the 4 ways
         if target_way.is_none() {
             for _ in 0..2 {
                 for way in 0..4 {
@@ -2857,7 +2794,6 @@ impl ShmStatementCache {
             }
         };
 
-        // Prepare payload buffer
         let mut payload_buf = [0u8; STMT_SLOT_PAYLOAD_BYTES];
         payload_buf[..compiled_sql.len()].copy_from_slice(compiled_sql);
         payload_buf[compiled_sql.len()..compiled_sql.len() + param_plan.len()]
@@ -2865,7 +2801,6 @@ impl ShmStatementCache {
 
         let num_words = total_bytes.div_ceil(8).min(28);
 
-        // Write fields
         slot.dialect_and_clock
             .store((dialect_tag as u32) | CLOCK_REF_BIT, Ordering::Relaxed);
         slot.param_count.store(param_count, Ordering::Relaxed);
@@ -2911,23 +2846,19 @@ impl ShmStatementCache {
     }
 }
 
-// ============================================================================
-// Shared-Memory Key-Value Cache (ShmCache)
-// ============================================================================
-
 pub const SHM_CACHE_MAX_KEY_BYTES: usize = 128;
 pub const SHM_CACHE_MAX_VALUE_BYTES: usize = 856;
-pub const SHM_CACHE_MAX_CONFIGURABLE_VALUE_BYTES: usize = 4 * 1024 * 1024;
-pub const SHM_CACHE_DEFAULT_ARENA_MIN_BYTES: usize = 4 * 1024 * 1024;
-pub const SHM_CACHE_MAX_ARENA_BYTES: usize = 256 * 1024 * 1024;
-pub const SHM_CACHE_HEADER_VERSION: u32 = 2;
+const SHM_CACHE_MAX_CONFIGURABLE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const SHM_CACHE_DEFAULT_ARENA_MIN_BYTES: usize = 4 * 1024 * 1024;
+const SHM_CACHE_MAX_ARENA_BYTES: usize = 256 * 1024 * 1024;
+const SHM_CACHE_HEADER_VERSION: u32 = 2;
 /// Value of `ShmCacheHeader::magic`.
 ///
 /// Header version 1 stored the slot capacity at this offset, so the value sits outside the
 /// valid capacity range and attachers built against that layout reject the segment.
-pub const SHM_CACHE_MAGIC: u32 = 0x4342_5456;
-pub const MAX_SHM_CACHE_CAPACITY: u32 = 1 << 20;
-pub const SHM_CACHE_PROBE_STEPS: usize = 16;
+const SHM_CACHE_MAGIC: u32 = 0x4342_5456;
+const MAX_SHM_CACHE_CAPACITY: u32 = 1 << 20;
+const SHM_CACHE_PROBE_STEPS: usize = 16;
 const VAL_FLAG_ARENA: u32 = 1 << 9;
 
 const _: () = assert!(SHM_CACHE_MAGIC > MAX_SHM_CACHE_CAPACITY);
@@ -3030,7 +2961,7 @@ unsafe impl Sync for ShmCache {}
 
 impl ShmCache {
     #[inline]
-    pub fn compute_key_hash(key: &[u8]) -> u64 {
+    fn compute_key_hash(key: &[u8]) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
         for &b in key {
             hash ^= b as u64;
@@ -3039,11 +2970,7 @@ impl ShmCache {
         hash
     }
 
-    pub const fn required_size(capacity: u32) -> usize {
-        Self::required_size_with_arena(capacity, 0)
-    }
-
-    pub const fn required_size_with_arena(capacity: u32, arena_bytes: usize) -> usize {
+    const fn required_size(capacity: u32, arena_bytes: usize) -> usize {
         let base = if capacity < 16 { 16 } else { capacity };
         let cap = if base > MAX_SHM_CACHE_CAPACITY {
             MAX_SHM_CACHE_CAPACITY
@@ -3126,7 +3053,7 @@ impl ShmCache {
         if max_val == 0 || max_val > SHM_CACHE_MAX_CONFIGURABLE_VALUE_BYTES {
             return Err(BrokerError::InvalidCapacity);
         }
-        let slots_end = Self::required_size(cap);
+        let slots_end = Self::required_size(cap, 0);
         let arena_off =
             usize::try_from(hdr_arena_offset).map_err(|_| BrokerError::InvalidCapacity)?;
         let arena_sz = usize::try_from(hdr_arena_size).map_err(|_| BrokerError::InvalidCapacity)?;
@@ -3182,23 +3109,7 @@ impl ShmCache {
         Ok(total_needed)
     }
 
-    pub fn from_region_at_offset(
-        region: Arc<ShmRegion>,
-        offset: usize,
-        capacity: u32,
-        create: bool,
-    ) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset_with_value_limit(
-            region,
-            offset,
-            capacity,
-            SHM_CACHE_MAX_VALUE_BYTES,
-            0,
-            create,
-        )
-    }
-
-    pub fn from_region_at_offset_with_value_limit(
+    fn from_region_at_offset(
         region: Arc<ShmRegion>,
         offset: usize,
         capacity: u32,
@@ -3220,8 +3131,8 @@ impl ShmCache {
                 .ok_or(BrokerError::InvalidCapacity)?;
             let (max_val, arena_sz) =
                 Self::normalize_value_and_arena(max_value_bytes, arena_bytes)?;
-            let slots_end = Self::required_size(cap);
-            let req_size = Self::required_size_with_arena(cap, arena_sz);
+            let slots_end = Self::required_size(cap, 0);
+            let req_size = Self::required_size(cap, arena_sz);
             let arena_off = if arena_sz > 0 { slots_end } else { 0 };
             let expected_end = offset
                 .checked_add(req_size)
@@ -3322,47 +3233,8 @@ impl ShmCache {
         })
     }
 
-    pub fn init_in_region(region: ShmRegion, capacity: u32) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset(Arc::new(region), 0, capacity, true)
-    }
-
-    pub fn init_in_region_with_value_limit(
-        region: ShmRegion,
-        capacity: u32,
-        max_value_bytes: usize,
-        arena_bytes: usize,
-    ) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset_with_value_limit(
-            Arc::new(region),
-            0,
-            capacity,
-            max_value_bytes,
-            arena_bytes,
-            true,
-        )
-    }
-
-    pub fn attach_region(region: ShmRegion, capacity: u32) -> Result<Self, BrokerError> {
-        Self::from_region_at_offset(Arc::new(region), 0, capacity, false)
-    }
-
     #[cfg(unix)]
     pub fn open_or_create_named(
-        name: &str,
-        capacity_bytes: usize,
-        max_entries: u32,
-    ) -> Result<(Self, bool), BrokerError> {
-        Self::open_or_create_named_with_value_limit(
-            name,
-            capacity_bytes,
-            max_entries,
-            SHM_CACHE_MAX_VALUE_BYTES,
-            0,
-        )
-    }
-
-    #[cfg(unix)]
-    pub fn open_or_create_named_with_value_limit(
         name: &str,
         capacity_bytes: usize,
         max_entries: u32,
@@ -3379,8 +3251,8 @@ impl ShmCache {
         let cap = target
             .checked_next_power_of_two()
             .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_end = Self::required_size(cap);
-        let req_size = Self::required_size_with_arena(cap, resolved_arena);
+        let slots_end = Self::required_size(cap, 0);
+        let req_size = Self::required_size(cap, resolved_arena);
         let arena_off = if resolved_arena > 0 { slots_end } else { 0 };
         let normalized = if name.starts_with('/') {
             name.to_string()
@@ -3450,7 +3322,14 @@ impl ShmCache {
                     .map_err(|e| map_shm_error(e, &normalized))?;
             }
         }
-        let cache = Self::attach_region(region, cap)?;
+        let cache = Self::from_region_at_offset(
+            Arc::new(region),
+            0,
+            cap,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+            false,
+        )?;
         Ok((cache, created))
     }
 
@@ -4219,18 +4098,10 @@ impl ShmCache {
         false
     }
 
-    pub fn add(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
-        self.add_with_policy(key, value, ttl_ns, true)
-    }
-
-    /// Insert `key` only when it is absent and a free, tombstoned, or expired slot exists.
+    /// Insert `key` only when it is absent.
     ///
-    /// Behaves as [`ShmCache::add`] and returns `false` where `add` would evict a live entry.
-    pub fn add_no_evict(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
-        self.add_with_policy(key, value, ttl_ns, false)
-    }
-
-    fn add_with_policy(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>, evict: bool) -> bool {
+    /// When `evict` is `false`, returns `false` rather than evicting a live entry.
+    pub fn add(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>, evict: bool) -> bool {
         if key.is_empty()
             || key.len() > SHM_CACHE_MAX_KEY_BYTES
             || value.len() > self.max_value_bytes
@@ -4746,7 +4617,9 @@ mod tests {
                 max_len: crate::shm::SHM_NAME_MAX_LEN
             }
         );
-        let Err(err) = ShmLeaseTable::open_with_statements("missing-leading-slash") else {
+        let Err(err) =
+            ShmLeaseTable::open_with_statements("missing-leading-slash", None, None, None)
+        else {
             panic!("shared memory name without a leading slash must be rejected");
         };
         assert!(matches!(err, BrokerError::InvalidName { .. }));
@@ -4754,9 +4627,9 @@ mod tests {
 
     #[test]
     fn test_lease_table_basic_acquire_release() {
-        let req_size = ShmLeaseTable::required_size(4, 2);
+        let req_size = ShmLeaseTable::required_size_with_statements(4, 2, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = ShmLeaseTable::init_in_region(region, 4, 2).unwrap();
+        let table = ShmLeaseTable::init_in_region_with_statements(region, 4, 2, 0).unwrap();
 
         assert_eq!(table.pool_size(), 4);
         assert_eq!(table.max_overflow(), 2);
@@ -4780,9 +4653,9 @@ mod tests {
 
     #[test]
     fn test_lease_table_overflow_marking() {
-        let req_size = ShmLeaseTable::required_size(2, 2);
+        let req_size = ShmLeaseTable::required_size_with_statements(2, 2, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = ShmLeaseTable::init_in_region(region, 2, 2).unwrap();
+        let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 2, 0).unwrap();
 
         let g0 = table.try_acquire(1001, 0, 0).unwrap();
         let g1 = table.try_acquire(1002, 0, 0).unwrap();
@@ -4807,9 +4680,9 @@ mod tests {
 
     #[test]
     fn test_lease_table_generation_mismatch() {
-        let req_size = ShmLeaseTable::required_size(2, 0);
+        let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = ShmLeaseTable::init_in_region(region, 2, 0).unwrap();
+        let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap();
 
         let g = table.try_acquire(1001, 0, 0).unwrap();
         // Stale generation release
@@ -4826,7 +4699,8 @@ mod tests {
     fn test_statement_cache_lookup_insert() {
         let req_size = ShmStatementCache::required_size(16);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmStatementCache::init_in_region(region, 16).unwrap();
+        let cache =
+            ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 16, true).unwrap();
 
         let sql = b"SELECT id, name FROM users WHERE id = $1";
         let compiled = b"SELECT id, name FROM users WHERE id = :p0";
@@ -4851,11 +4725,21 @@ mod tests {
 
     #[test]
     fn lease_region_id_is_unique_per_region_and_shared_by_attach() {
-        let req_size = ShmLeaseTable::required_size(2, 0);
-        let first = ShmLeaseTable::init_in_region(ShmRegion::create(req_size).unwrap(), 2, 0)
-            .expect("first lease table");
-        let second = ShmLeaseTable::init_in_region(ShmRegion::create(req_size).unwrap(), 2, 0)
-            .expect("second lease table");
+        let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
+        let first = ShmLeaseTable::init_in_region_with_statements(
+            ShmRegion::create(req_size).unwrap(),
+            2,
+            0,
+            0,
+        )
+        .expect("first lease table");
+        let second = ShmLeaseTable::init_in_region_with_statements(
+            ShmRegion::create(req_size).unwrap(),
+            2,
+            0,
+            0,
+        )
+        .expect("second lease table");
         assert_ne!(first.region_id(), 0);
         assert_ne!(first.region_id(), second.region_id());
 
@@ -4886,7 +4770,7 @@ mod tests {
         let compiled = b"SELECT * FROM orders WHERE tenant_id = :p0";
         let plan = b"\x91\xa2p0";
 
-        assert!(cache.put(1, sql, 1, compiled, plan));
+        assert!(cache.insert(1, sql, 1, compiled, plan));
 
         // Exhaust all leases while statement cache is populated
         let mut grants = Vec::new();
@@ -4896,7 +4780,7 @@ mod tests {
         assert_eq!(table.stats().active_leases, 6);
 
         // Verify statement cache entry is completely unaffected by lease mutations
-        let entry = cache.get(1, sql).expect("statement entry present");
+        let entry = cache.lookup(1, sql).expect("statement entry present");
         assert_eq!(entry.compiled_sql, compiled);
         assert_eq!(entry.param_plan, plan);
 
@@ -4915,7 +4799,7 @@ mod tests {
 
         // Invalidate all statements and verify leases remain intact
         cache.invalidate_all();
-        assert_eq!(cache.get(1, sql), None);
+        assert_eq!(cache.lookup(1, sql), None);
         assert_eq!(table.stats().active_leases, 6);
 
         for g in grants {
@@ -4983,12 +4867,14 @@ mod tests {
 
     #[test]
     fn test_invalid_huge_capacities_fail_loudly_without_overflow() {
-        let region = ShmRegion::create(ShmLeaseTable::required_size(2, 0)).unwrap();
+        let region =
+            ShmRegion::create(ShmLeaseTable::required_size_with_statements(2, 0, 0)).unwrap();
         assert_eq!(
-            ShmLeaseTable::init_in_region(region, u32::MAX, 1).err(),
+            ShmLeaseTable::init_in_region_with_statements(region, u32::MAX, 1, 0).err(),
             Some(BrokerError::InvalidCapacity)
         );
-        let region2 = ShmRegion::create(ShmLeaseTable::required_size(2, 0)).unwrap();
+        let region2 =
+            ShmRegion::create(ShmLeaseTable::required_size_with_statements(2, 0, 0)).unwrap();
         assert_eq!(
             ShmLeaseTable::init_in_region_with_statements(region2, 2, 0, u32::MAX).err(),
             Some(BrokerError::InvalidCapacity)
@@ -4998,9 +4884,10 @@ mod tests {
 
     #[test]
     fn test_reap_expired_does_not_reap_reacquired_same_pid_lease_aba() {
-        let req_size = ShmLeaseTable::required_size(1, 0);
+        let req_size = ShmLeaseTable::required_size_with_statements(1, 0, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 1, 0).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 1, 0, 0).unwrap());
 
         let old = table.try_acquire(4242, 10_000_000, 1).unwrap();
         table.release(old.slot_index, old.generation).unwrap();
@@ -5030,9 +4917,10 @@ mod tests {
 
     #[test]
     fn test_concurrent_register_partition_deduplicates_identical_keys() {
-        let req_size = ShmLeaseTable::required_size(8, 2);
+        let req_size = ShmLeaseTable::required_size_with_statements(8, 2, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 8, 2).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 8, 2, 0).unwrap());
 
         let key = stable_hash64(b"shared-partition-race");
         let barrier = Arc::new(std::sync::Barrier::new(8));
@@ -5060,9 +4948,10 @@ mod tests {
 
     #[test]
     fn test_quarantine_and_dispose_never_underflows_partition_counter() {
-        let req_size = ShmLeaseTable::required_size(2, 0);
+        let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 2, 0).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap());
 
         let key = stable_hash64(b"quarantine-dispose-race");
         let part = table
@@ -5092,9 +4981,10 @@ mod tests {
 
     #[test]
     fn test_reclaim_worker_steals_stalled_claiming_slot_without_underflow() {
-        let req_size = ShmLeaseTable::required_size(2, 0);
+        let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 2, 0).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap());
 
         assert_eq!(
             table.slot(0).partition_id.load(Ordering::Acquire),
@@ -5193,9 +5083,10 @@ mod tests {
 
     #[test]
     fn test_concurrent_reclaim_vs_heartbeat_release_and_quarantine_preserves_invariants() {
-        let req_size = ShmLeaseTable::required_size(4, 2);
+        let req_size = ShmLeaseTable::required_size_with_statements(4, 2, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 4, 2).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 4, 2, 0).unwrap());
 
         let key = stable_hash64(b"concurrent-reclaim-stress");
         let part = table
@@ -5267,7 +5158,9 @@ mod tests {
     #[test]
     fn test_shm_cache_lifecycle() {
         let name = unique_test_shm_name("test-shm-cache");
-        let (cache, created) = ShmCache::open_or_create_named(&name, 1024 * 32, 32).unwrap();
+        let (cache, created) =
+            ShmCache::open_or_create_named(&name, 1024 * 32, 32, SHM_CACHE_MAX_VALUE_BYTES, 0)
+                .unwrap();
         assert!(created);
         assert!(cache.set(b"key1", b"val1", None));
         assert_eq!(cache.get(b"key1").unwrap(), b"val1");
@@ -5297,9 +5190,17 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_validates_capacity_and_corrupted_slot_lengths() {
-        let req_size = ShmCache::required_size(16);
+        let req_size = ShmCache::required_size(16, 0);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, true).unwrap();
+        let cache = ShmCache::from_region_at_offset(
+            Arc::clone(&region),
+            0,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+            true,
+        )
+        .unwrap();
         assert_eq!(cache.capacity(), 16);
         assert!(cache.set(b"alpha", b"1", None));
 
@@ -5311,7 +5212,15 @@ mod tests {
             hdr.capacity = 0;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, false).err(),
+            ShmCache::from_region_at_offset(
+                Arc::clone(&region),
+                0,
+                16,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                false,
+            )
+            .err(),
             Some(BrokerError::InvalidCapacity)
         );
         // SAFETY: `region` holds a valid `ShmCacheHeader` at offset 0 and no concurrent mutators exist in this test.
@@ -5320,7 +5229,15 @@ mod tests {
             hdr.capacity = 24;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, false).err(),
+            ShmCache::from_region_at_offset(
+                Arc::clone(&region),
+                0,
+                16,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                false,
+            )
+            .err(),
             Some(BrokerError::InvalidCapacity)
         );
         // SAFETY: `region` holds a valid `ShmCacheHeader` at offset 0 and no concurrent mutators exist in this test.
@@ -5329,7 +5246,15 @@ mod tests {
             hdr.capacity = 64;
         }
         assert!(matches!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, false).err(),
+            ShmCache::from_region_at_offset(
+                Arc::clone(&region),
+                0,
+                16,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                false,
+            )
+            .err(),
             Some(BrokerError::RegionTooSmall { .. })
         ));
         // Existing attached instance does not re-read corrupted `hdr.capacity`.
@@ -5354,9 +5279,17 @@ mod tests {
 
     #[test]
     fn test_shm_cache_tombstone_monotonicity_and_expired_collision_probing() {
-        let req_size = ShmCache::required_size(16);
+        let req_size = ShmCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::init_in_region(region, 16).unwrap();
+        let cache = ShmCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+            true,
+        )
+        .unwrap();
 
         // Find three distinct keys hashing to the same bucket index (`hash & 15`).
         let target_bucket = (ShmCache::compute_key_hash(b"k0") as usize) & 15;
@@ -5402,9 +5335,19 @@ mod tests {
 
     #[test]
     fn test_shm_cache_concurrent_atomic_add_and_incr_preserves_ttl() {
-        let req_size = ShmCache::required_size(64);
+        let req_size = ShmCache::required_size(64, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = Arc::new(ShmCache::init_in_region(region, 64).unwrap());
+        let cache = Arc::new(
+            ShmCache::from_region_at_offset(
+                Arc::new(region),
+                0,
+                64,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                true,
+            )
+            .unwrap(),
+        );
 
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let wins: usize = std::thread::scope(|s| {
@@ -5414,7 +5357,7 @@ mod tests {
                 let b = Arc::clone(&barrier);
                 handles.push(s.spawn(move || {
                     b.wait();
-                    usize::from(c.add(b"once-key", format!("val-{i}").as_bytes(), None))
+                    usize::from(c.add(b"once-key", format!("val-{i}").as_bytes(), None, true))
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).sum()
@@ -5449,29 +5392,37 @@ mod tests {
 
     #[test]
     fn add_no_evict_refuses_when_probe_window_is_live() {
-        let req_size = ShmCache::required_size(16);
+        let req_size = ShmCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::init_in_region(region, 16).unwrap();
+        let cache = ShmCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+            true,
+        )
+        .unwrap();
 
         let keys: Vec<Vec<u8>> = (0..16).map(|i| format!("live-{i}").into_bytes()).collect();
         for key in &keys {
-            assert!(cache.add_no_evict(key, b"v", Some(60_000_000_000)));
+            assert!(cache.add(key, b"v", Some(60_000_000_000), false));
         }
-        assert!(!cache.add_no_evict(&keys[0], b"again", None));
+        assert!(!cache.add(&keys[0], b"again", None, false));
 
-        assert!(!cache.add_no_evict(b"refused", b"v", None));
+        assert!(!cache.add(b"refused", b"v", None, false));
         assert_eq!(cache.stats().evictions, 0);
         for key in &keys {
             assert_eq!(cache.get(key).as_deref(), Some(&b"v"[..]));
         }
 
         assert!(cache.delete(&keys[3]));
-        assert!(cache.add_no_evict(b"tombstone", b"v", None));
+        assert!(cache.add(b"tombstone", b"v", None, false));
         cache.set_slot_expiry_for_test(0, 1);
-        assert!(cache.add_no_evict(b"expired", b"v", None));
-        assert!(!cache.add_no_evict(b"refused", b"v", None));
+        assert!(cache.add(b"expired", b"v", None, false));
+        assert!(!cache.add(b"refused", b"v", None, false));
 
-        assert!(cache.add(b"evicting", b"v", None));
+        assert!(cache.add(b"evicting", b"v", None, true));
         assert_eq!(cache.stats().evictions, 1);
     }
 
@@ -5480,10 +5431,11 @@ mod tests {
         let cap = 64u32;
         let max_val = 65_536usize;
         let arena_bytes = 256 * 1024usize;
-        let req_size = ShmCache::required_size_with_arena(cap, arena_bytes);
+        let req_size = ShmCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
         let cache =
-            ShmCache::init_in_region_with_value_limit(region, cap, max_val, arena_bytes).unwrap();
+            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+                .unwrap();
 
         assert_eq!(cache.max_value_bytes(), max_val);
         assert_eq!(cache.arena_bytes(), arena_bytes);
@@ -5510,7 +5462,7 @@ mod tests {
         assert!(cache.set(b"k:16k", &payload_16k, None));
         assert!(cache.set(b"k:64k", &payload_64k, None));
         assert!(!cache.set(b"k:oversize", &payload_oversize, None));
-        assert!(!cache.add(b"k:oversize", &payload_oversize, None));
+        assert!(!cache.add(b"k:oversize", &payload_oversize, None, true));
 
         assert_eq!(cache.get(b"k:empty").as_deref(), Some(&payload_empty[..]));
         assert_eq!(cache.get(b"k:856").as_deref(), Some(&payload_856[..]));
@@ -5540,7 +5492,7 @@ mod tests {
         cache.set_slot_expiry_for_test(bucket_1k, 1);
         assert_eq!(cache.get(b"k:1k"), None);
         assert!(!cache.touch(b"k:1k", Some(60_000_000_000)));
-        assert!(cache.add(b"k:1k", &payload_857, None));
+        assert!(cache.add(b"k:1k", &payload_857, None, true));
         assert_eq!(cache.get(b"k:1k").as_deref(), Some(&payload_857[..]));
 
         // Delete and prefix invalidation across mixed inline and arena entries.
@@ -5560,10 +5512,11 @@ mod tests {
         let cap = 64u32;
         let max_val = 4096usize;
         let arena_bytes = 16_384usize;
-        let req_size = ShmCache::required_size_with_arena(cap, arena_bytes);
+        let req_size = ShmCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
         let cache =
-            ShmCache::init_in_region_with_value_limit(region, cap, max_val, arena_bytes).unwrap();
+            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+                .unwrap();
 
         let v0 = vec![0xA0u8; 4096];
         assert!(cache.set(b"wrap:0", &v0, None));
@@ -5579,7 +5532,7 @@ mod tests {
         assert_eq!(cache.get(b"wrap:0"), None);
         assert!(!cache.touch(b"wrap:0", None));
         assert!(!cache.delete(b"wrap:0"));
-        assert!(cache.add(b"wrap:0", &vec![0xCCu8; 2000], None));
+        assert!(cache.add(b"wrap:0", &vec![0xCCu8; 2000], None, true));
         assert_eq!(
             cache.get(b"wrap:0").as_deref(),
             Some(&vec![0xCCu8; 2000][..])
@@ -5603,10 +5556,10 @@ mod tests {
 
         let cap = 64u32;
         let arena_bytes = 32_768usize;
-        let region =
-            ShmRegion::create(ShmCache::required_size_with_arena(cap, arena_bytes)).unwrap();
+        let region = ShmRegion::create(ShmCache::required_size(cap, arena_bytes)).unwrap();
         let cache = Arc::new(
-            ShmCache::init_in_region_with_value_limit(region, cap, 4096, arena_bytes).unwrap(),
+            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, 4096, arena_bytes, true)
+                .unwrap(),
         );
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5679,8 +5632,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_payload() {
-        let region = ShmRegion::create(ShmCache::required_size_with_arena(16, 2048)).unwrap();
-        let cache = ShmCache::init_in_region_with_value_limit(region, 16, 1024, 2048).unwrap();
+        let region = ShmRegion::create(ShmCache::required_size(16, 2048)).unwrap();
+        let cache =
+            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 1024, 2048, true).unwrap();
         let stalled_payload = vec![0xA1u8; 1024];
         let published_payload: Vec<u8> = (0..1024usize).map(|i| (i % 251) as u8).collect();
 
@@ -5713,30 +5667,15 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_rejects_corrupted_arena_header_fields() {
-        let req_size = ShmCache::required_size_with_arena(16, 16_384);
+        let req_size = ShmCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset_with_value_limit(
-            Arc::clone(&region),
-            0,
-            16,
-            4096,
-            16_384,
-            true,
-        )
-        .unwrap();
+        let cache = ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, true)
+            .unwrap();
         let large = vec![0x5Au8; 2048];
         assert!(cache.set(b"large", &large, None));
 
         let attach_err = || {
-            ShmCache::from_region_at_offset_with_value_limit(
-                Arc::clone(&region),
-                0,
-                16,
-                4096,
-                16_384,
-                false,
-            )
-            .err()
+            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, false).err()
         };
         // SAFETY: `region` holds a valid `ShmCacheHeader` at offset 0 and this test is the only writer.
         let header = || unsafe { &mut *(region.as_ptr() as *mut ShmCacheHeader) };
@@ -5792,8 +5731,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_slot_with_out_of_range_ticket_or_length_reads_as_absent() {
-        let region = ShmRegion::create(ShmCache::required_size_with_arena(16, 16_384)).unwrap();
-        let cache = ShmCache::init_in_region_with_value_limit(region, 16, 4096, 16_384).unwrap();
+        let region = ShmRegion::create(ShmCache::required_size(16, 16_384)).unwrap();
+        let cache =
+            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 4096, 16_384, true).unwrap();
         let large = vec![0x3Cu8; 2048];
         assert!(cache.set(b"large", &large, None));
         let idx = (0..cache.capacity() as usize)
@@ -5831,8 +5771,7 @@ mod tests {
     fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
         let name_large = unique_test_shm_name("test-shm-large");
         let (creator, created) =
-            ShmCache::open_or_create_named_with_value_limit(&name_large, 65_536, 64, 65_536, 0)
-                .unwrap();
+            ShmCache::open_or_create_named(&name_large, 65_536, 64, 65_536, 0).unwrap();
         assert!(created);
         assert_eq!(creator.max_value_bytes(), 65_536);
         assert_eq!(creator.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -5840,9 +5779,10 @@ mod tests {
         let large_val: Vec<u8> = (0..16_384usize).map(|i| (i % 251) as u8).collect();
         assert!(creator.set(b"shared:large", &large_val, None));
 
-        // Attacher using the legacy inline-only constructor must adopt creator's arena & value limit.
+        // Attacher using inline-only limits must adopt creator's arena & value limit.
         let (attacher, attacher_created) =
-            ShmCache::open_or_create_named(&name_large, 16_384, 16).unwrap();
+            ShmCache::open_or_create_named(&name_large, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
+                .unwrap();
         assert!(!attacher_created);
         assert_eq!(attacher.max_value_bytes(), 65_536);
         assert_eq!(attacher.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -5855,15 +5795,15 @@ mod tests {
         // Reverse direction: inline-only creator, large-value attacher adopts creator's 856B limit.
         let name_inline = unique_test_shm_name("test-shm-inline");
         let (inline_creator, inline_created) =
-            ShmCache::open_or_create_named(&name_inline, 16_384, 16).unwrap();
+            ShmCache::open_or_create_named(&name_inline, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
+                .unwrap();
         assert!(inline_created);
         assert_eq!(inline_creator.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(inline_creator.arena_bytes(), 0);
         assert!(inline_creator.set(b"small", b"ok", None));
 
         let (large_attacher, large_attacher_created) =
-            ShmCache::open_or_create_named_with_value_limit(&name_inline, 65_536, 64, 65_536, 0)
-                .unwrap();
+            ShmCache::open_or_create_named(&name_inline, 65_536, 64, 65_536, 0).unwrap();
         assert!(!large_attacher_created);
         assert_eq!(large_attacher.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(large_attacher.arena_bytes(), 0);
@@ -5874,22 +5814,14 @@ mod tests {
 
     #[test]
     fn test_shm_cache_rejects_invalid_value_and_arena_limits() {
-        let req_size = ShmCache::required_size_with_arena(16, 16_384);
+        let req_size = ShmCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
         assert_eq!(
-            ShmCache::from_region_at_offset_with_value_limit(
-                Arc::clone(&region),
-                0,
-                16,
-                0,
-                0,
-                true,
-            )
-            .err(),
+            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 0, 0, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset_with_value_limit(
+            ShmCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -5901,19 +5833,11 @@ mod tests {
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset_with_value_limit(
-                Arc::clone(&region),
-                0,
-                16,
-                4096,
-                4096,
-                true,
-            )
-            .err(),
+            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 4096, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset_with_value_limit(
+            ShmCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -5930,7 +5854,8 @@ mod tests {
     fn test_statement_cache_recovers_from_stuck_odd_seqlock() {
         let req_size = ShmStatementCache::required_size(16);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmStatementCache::init_in_region(region, 16).unwrap();
+        let cache =
+            ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 16, true).unwrap();
 
         let raw_sql = b"SELECT * FROM stuck_seqlock WHERE id = $1";
         let compiled_sql = b"SELECT * FROM stuck_seqlock WHERE id = :p0";
@@ -6006,7 +5931,7 @@ mod tests {
             })
         );
 
-        let lease_req = ShmLeaseTable::required_size(2, 0);
+        let lease_req = ShmLeaseTable::required_size_with_statements(2, 0, 0);
         let mut backing = vec![0u8; lease_req.max(req_size) + 128];
         let raw_ptr = backing.as_mut_ptr();
         let align_pad = (64 - (raw_ptr as usize % 64)) % 64;
@@ -6034,7 +5959,7 @@ mod tests {
         );
 
         let table_region = ShmRegion::create(lease_req).unwrap();
-        let table = ShmLeaseTable::init_in_region(table_region, 2, 0).unwrap();
+        let table = ShmLeaseTable::init_in_region_with_statements(table_region, 2, 0, 0).unwrap();
         let orig_channel_offset = table.header().channel_offset;
         assert!(table.channel_header_and_slots().is_some());
 
@@ -6065,9 +5990,10 @@ mod tests {
 
     #[test]
     fn test_wait_for_wake_immediate_timeout_and_release_modes() {
-        let req = ShmLeaseTable::required_size(2, 0);
+        let req = ShmLeaseTable::required_size_with_statements(2, 0, 0);
         let region = ShmRegion::create(req).unwrap();
-        let table = Arc::new(ShmLeaseTable::init_in_region(region, 2, 0).unwrap());
+        let table =
+            Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap());
         assert_eq!(table.partition_count(), 0);
 
         let initial_seq = table.wake_seq();

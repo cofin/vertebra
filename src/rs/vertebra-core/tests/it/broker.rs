@@ -9,9 +9,9 @@ use vertebra_core::shm::ShmRegion;
 
 #[test]
 fn test_shm_lease_table_capacity_and_overflow_under_contention() {
-    let req_size = ShmLeaseTable::required_size(4, 2);
+    let req_size = ShmLeaseTable::required_size_with_statements(4, 2, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = Arc::new(ShmLeaseTable::init_in_region(region, 4, 2).unwrap());
+    let table = Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 4, 2, 0).unwrap());
 
     assert_eq!(table.pool_size(), 4);
     assert_eq!(table.max_overflow(), 2);
@@ -58,9 +58,9 @@ fn test_shm_lease_table_capacity_and_overflow_under_contention() {
 
 #[test]
 fn test_shm_lease_table_futex_wakeup_latency() {
-    let req_size = ShmLeaseTable::required_size(2, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = Arc::new(ShmLeaseTable::init_in_region(region, 2, 0).unwrap());
+    let table = Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap());
 
     let g0 = table.try_acquire(100, 0, 0).unwrap();
     let g1 = table.try_acquire(101, 0, 0).unwrap();
@@ -101,9 +101,9 @@ fn test_shm_lease_table_futex_wakeup_latency() {
 
 #[test]
 fn test_shm_lease_table_ttl_reap_and_aba_generation_guard() {
-    let req_size = ShmLeaseTable::required_size(1, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(1, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 1, 0).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 1, 0, 0).unwrap();
 
     // Acquire slot 0 with 1ms TTL
     let g0 = table.try_acquire(100, 1_000_000, 0).unwrap();
@@ -135,7 +135,7 @@ fn test_shm_lease_table_ttl_reap_and_aba_generation_guard() {
 #[test]
 fn test_shm_lease_table_cross_process_named_shm() {
     let name = crate::unique_shm_name("/vtb-test-broker");
-    let req_size = ShmLeaseTable::required_size(4, 2);
+    let req_size = ShmLeaseTable::required_size_with_statements(4, 2, 0);
 
     let region_primary = match ShmRegion::create_named(&name, req_size) {
         Ok(r) => r,
@@ -147,7 +147,8 @@ fn test_shm_lease_table_cross_process_named_shm() {
         Err(err) => panic!("create_named failed: {err:?}"),
     };
 
-    let table_primary = ShmLeaseTable::init_in_region(region_primary, 4, 2).unwrap();
+    let table_primary =
+        ShmLeaseTable::init_in_region_with_statements(region_primary, 4, 2, 0).unwrap();
 
     let region_secondary = ShmRegion::open_named(&name, req_size).unwrap();
     let table_secondary = ShmLeaseTable::attach_region(region_secondary).unwrap();
@@ -191,7 +192,7 @@ fn test_shm_statement_cache_create_and_attach_persistence() {
     let shm_name = crate::unique_shm_name("/vtb-stmt-test");
     let req_size = ShmStatementCache::required_size(16);
     let region1 = ShmRegion::create_named(&shm_name, req_size).unwrap();
-    let cache1 = ShmStatementCache::init_in_region(region1, 16).unwrap();
+    let cache1 = ShmStatementCache::from_region_at_offset(Arc::new(region1), 0, 16, true).unwrap();
 
     let raw_sql = b"SELECT 1 FROM test WHERE id = $1";
     let compiled_sql = b"SELECT 1 FROM test WHERE id = $1";
@@ -205,9 +206,9 @@ fn test_shm_statement_cache_create_and_attach_persistence() {
     assert_eq!(&looked_up.compiled_sql[..], compiled_sql);
     assert_eq!(&looked_up.param_plan[..], param_plan);
 
-    // Open existing named region with attach_region (does not zero out cache)
+    // Open existing named region without re-initializing the cache
     let region2 = ShmRegion::open_named(&shm_name, req_size).unwrap();
-    let cache2 = ShmStatementCache::attach_region(region2, 16).unwrap();
+    let cache2 = ShmStatementCache::from_region_at_offset(Arc::new(region2), 0, 16, false).unwrap();
 
     let looked_up2 = cache2.lookup(1, raw_sql).unwrap();
     assert_eq!(looked_up2.dialect_tag, 1);
@@ -225,7 +226,8 @@ fn test_shm_lease_table_colocated_statement_cache_and_channel_ring_across_named_
         Ok(pair) => pair,
         Err(_) => return,
     };
-    let (secondary, secondary_stmt) = ShmLeaseTable::open_with_statements(&name).unwrap();
+    let (secondary, secondary_stmt) =
+        ShmLeaseTable::open_with_statements(&name, None, None, None).unwrap();
 
     assert_eq!(primary.stmt_capacity(), 16);
     assert_eq!(secondary.stmt_capacity(), 16);
@@ -285,9 +287,9 @@ fn test_stable_hash64_and_partition_admission_bounds() {
         stable_hash64(b"\x01SELECT 1")
     );
 
-    let req_size = ShmLeaseTable::required_size(8, 2);
+    let req_size = ShmLeaseTable::required_size_with_statements(8, 2, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 8, 2).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 8, 2, 0).unwrap();
 
     let h_a = stable_hash64(b"part_a");
     let h_b = stable_hash64(b"part_b");
@@ -346,9 +348,9 @@ fn test_stable_hash64_and_partition_admission_bounds() {
 
 #[test]
 fn test_heartbeat_extends_lease_and_rejects_stale_generation() {
-    let req_size = ShmLeaseTable::required_size(2, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 2, 0).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap();
 
     let g = table.try_acquire(2001, 30_000_000, 0).unwrap();
     let t0 = g.acquired_ns;
@@ -368,9 +370,9 @@ fn test_heartbeat_extends_lease_and_rejects_stale_generation() {
 
 #[test]
 fn test_quarantine_blocks_slot_until_dispose_and_reclaim_worker_leases_isolates_pids() {
-    let req_size = ShmLeaseTable::required_size(2, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 2, 0).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap();
 
     let h = stable_hash64(b"pool-quarantine-test");
     let part = table
@@ -433,9 +435,9 @@ fn test_quarantine_blocks_slot_until_dispose_and_reclaim_worker_leases_isolates_
 
 #[test]
 fn test_lookup_partition_partition_stats_and_unpartitioned_reclaim() {
-    let req_size = ShmLeaseTable::required_size(4, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(4, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 4, 0).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 4, 0, 0).unwrap();
 
     let h_a = stable_hash64(b"partition-a");
     let h_missing = stable_hash64(b"partition-missing");
@@ -498,9 +500,9 @@ fn test_lookup_partition_partition_stats_and_unpartitioned_reclaim() {
 
 #[test]
 fn test_shm_lease_table_direct_quarantine_partition_stats() {
-    let req_size = ShmLeaseTable::required_size(2, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = ShmLeaseTable::init_in_region(region, 2, 0).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap();
 
     let key_hash = 0xCAFE_BABE_0001_0002;
     let pool_id = table
@@ -535,9 +537,9 @@ fn test_shm_lease_table_direct_quarantine_partition_stats() {
 
 #[test]
 fn test_shm_lease_table_aba_cross_partition_release_and_partition_wakeup() {
-    let req_size = ShmLeaseTable::required_size(2, 0);
+    let req_size = ShmLeaseTable::required_size_with_statements(2, 0, 0);
     let region = ShmRegion::create(req_size).unwrap();
-    let table = Arc::new(ShmLeaseTable::init_in_region(region, 2, 0).unwrap());
+    let table = Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap());
 
     let key_a = 0x1111_2222_3333_4444;
     let key_b = 0x5555_6666_7777_8888;

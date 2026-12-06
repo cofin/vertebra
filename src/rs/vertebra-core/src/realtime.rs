@@ -203,7 +203,8 @@ impl SharedGrantTable {
             .checked_mul(8)
             .and_then(u32::checked_next_power_of_two)
             .ok_or(BrokerError::InvalidCapacity)?;
-        let (cache, created) = ShmCache::open_or_create_named(name, 0, slots)?;
+        let (cache, created) =
+            ShmCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
         if !created {
             let posix_name = if name.starts_with('/') {
                 name.to_owned()
@@ -238,7 +239,8 @@ impl SharedGrantTable {
             .rsplit_once(':')
             .ok_or(BrokerError::InvalidCapacity)?;
         let slots: u32 = slots.parse().map_err(|_| BrokerError::InvalidCapacity)?;
-        let (cache, created) = ShmCache::open_or_create_named(name, 0, slots)?;
+        let (cache, created) =
+            ShmCache::open_or_create_named(name, 0, slots, SHM_CACHE_MAX_VALUE_BYTES, 0)?;
         if created {
             cache.unlink();
             return Err(BrokerError::NotFound);
@@ -268,7 +270,7 @@ impl SharedGrantTable {
         let mut written = 0u8;
         for chunk in overflow.chunks(SHM_CACHE_MAX_VALUE_BYTES) {
             let key = continuation_key(&record.digest, written + 1);
-            if !self.cache.add_no_evict(&key, chunk, ttl_ns) {
+            if !self.cache.add(&key, chunk, ttl_ns, false) {
                 self.delete_continuations(&record.digest, written);
                 return GrantPut::Full;
             }
@@ -276,7 +278,7 @@ impl SharedGrantTable {
         }
         let mut head = Vec::with_capacity(SHM_CACHE_MAX_VALUE_BYTES);
         record.encode_head(written, &mut head);
-        if self.cache.add_no_evict(&record.digest, &head, ttl_ns) {
+        if self.cache.add(&record.digest, &head, ttl_ns, false) {
             return GrantPut::Stored;
         }
         self.delete_continuations(&record.digest, written);
@@ -583,7 +585,7 @@ mod tests {
             }
 
             let corrupt = digest(51);
-            assert!(table.cache.add_no_evict(&corrupt, &[2u8; 40], None));
+            assert!(table.cache.add(&corrupt, &[2u8; 40], None, false));
             assert_eq!(table.take(&corrupt, now), None);
             assert!(!table.cache.has_key(&corrupt));
             table.unlink();
