@@ -1223,23 +1223,7 @@ impl SpscRing {
     unsafe fn read_slot(&self, index: u64, out: &mut [u8]) -> Result<usize, ChannelError> {
         // SAFETY: Caller guarantees slot `index` was published via Acquire load of `write_head`
         // and no producer overwrites it before `publish_read`; `len` is bounds-checked before copy.
-        unsafe {
-            let slot = self.slot_ptr(index);
-            let header = &*slot.cast::<SlotHeader>();
-            let len = header.len as usize;
-            if len > self.payload_capacity() {
-                return Err(ChannelError::CorruptedSlot);
-            }
-            if len > out.len() {
-                return Err(ChannelError::BufferTooSmall {
-                    len,
-                    capacity: out.len(),
-                });
-            }
-            let payload_ptr = slot.add(core::mem::size_of::<SlotHeader>());
-            ptr::copy_nonoverlapping(payload_ptr, out.as_mut_ptr(), len);
-            Ok(len)
-        }
+        unsafe { self.read_slot_with_flags(index, out).map(|(len, _)| len) }
     }
 
     unsafe fn read_slot_with_flags(
@@ -2085,23 +2069,7 @@ impl MpmcRing {
     unsafe fn read_slot(&self, index: usize, out: &mut [u8]) -> Result<usize, ChannelError> {
         // SAFETY: Caller guarantees slot `index` was synchronized via Acquire load of `sequence`
         // and exclusively claimed until release; `len` is bounds-checked before copy.
-        unsafe {
-            let slot = self.slot_ptr(index);
-            let header = &*slot.cast::<SlotHeader>();
-            let len = header.len as usize;
-            if len > self.payload_capacity() {
-                return Err(ChannelError::CorruptedSlot);
-            }
-            if len > out.len() {
-                return Err(ChannelError::BufferTooSmall {
-                    len,
-                    capacity: out.len(),
-                });
-            }
-            let payload_ptr = slot.add(core::mem::size_of::<SlotHeader>());
-            ptr::copy_nonoverlapping(payload_ptr, out.as_mut_ptr(), len);
-            Ok(len)
-        }
+        unsafe { self.read_slot_with_flags(index, out).map(|(len, _)| len) }
     }
 
     unsafe fn read_slot_with_flags(
