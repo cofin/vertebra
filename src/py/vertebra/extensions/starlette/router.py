@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.asgi_starlette import join_mount_path, mount_has_wrapped_middleware
+from vertebra.extensions._web.offload import mount_has_wrapped_middleware
+from vertebra.extensions._web.state import join_mount_path
 from vertebra.server._routing import (
     PARAM_CONVERTERS,
     BaseRouteCompiler,

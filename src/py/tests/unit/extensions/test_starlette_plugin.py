@@ -897,7 +897,7 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     from starlette.routing import Mount
     from starlette.staticfiles import StaticFiles
 
-    from vertebra.extensions._web.asgi_starlette import extract_asgi_static_mounts
+    from vertebra.extensions._web.offload import extract_asgi_static_mounts
     from vertebra.extensions.starlette import MsgspecJSONResponse, StarletteOffloadMiddleware
     from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
     from vertebra.extensions.starlette.plugin import _maybe_compress_body

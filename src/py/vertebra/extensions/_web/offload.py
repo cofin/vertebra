@@ -1,0 +1,281 @@
+"""Shared ASGI middleware, static mount, and OpenAPI offload extraction helpers."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any, Protocol
+
+from vertebra.extensions._web.state import join_mount_path
+from vertebra.server._offload import (
+    CompressionOffloadSpec,
+    CorsOffloadSpec,
+    OffloadPlan,
+    OpenApiOffloadSpec,
+    StaticMountOffloadSpec,
+    is_rust_offload_active,
+)
+from vertebra.utils.serializers import encode_json_bytes
+
+__all__ = (
+    "OffloadToggles",
+    "build_openapi_offload_spec",
+    "extract_asgi_openapi_spec",
+    "extract_asgi_static_mounts",
+    "has_non_offloadable_asgi_middleware",
+    "mount_has_wrapped_middleware",
+    "offload_asgi_middlewares",
+)
+
+_STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
+    {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
+)
+
+
+class OffloadToggles(Protocol):
+    """Structural config contract for ASGI middleware and route offload toggles."""
+
+    @property
+    def offload_compression(self) -> bool: ...
+
+    @property
+    def offload_cors(self) -> bool: ...
+
+    @property
+    def offload_static_files(self) -> bool: ...
+
+    @property
+    def offload_openapi(self) -> bool: ...
+
+
+def mount_has_wrapped_middleware(route: Any) -> bool:
+    """Return True when a Starlette or FastAPI ``Mount`` applies middleware around its sub-app."""
+    if getattr(route, "middleware", None):
+        return True
+    if hasattr(route, "_base_app"):
+        return getattr(route, "app", None) is not getattr(route, "_base_app", None)
+    return False
+
+
+def build_openapi_offload_spec(schema_path: str, schema_dict: dict[str, Any]) -> OpenApiOffloadSpec:
+    """Serialize an OpenAPI schema mapping into a hashed ``OpenApiOffloadSpec``."""
+    body_bytes = bytes(encode_json_bytes(schema_dict))
+    digest = hashlib.sha256(body_bytes).hexdigest()[:16]
+    return OpenApiOffloadSpec(
+        schema_path=schema_path,
+        body=body_bytes,
+        etag=f'"{digest}"',
+        content_type="application/json",
+    )
+
+
+def extract_asgi_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
+    """Extract mounted ``StaticFiles`` apps from a Starlette/FastAPI route list."""
+    if _has_static_blocking_middleware(getattr(app, "user_middleware", None)):
+        return ()
+    mounts: list[StaticMountOffloadSpec] = []
+    _walk_asgi_static_mounts(getattr(app, "routes", None) or (), prefix="", out=mounts)
+    return tuple(mounts)
+
+
+def extract_asgi_openapi_spec(
+    app: Any,
+    *,
+    config: Any = None,
+    check_state: bool = True,
+) -> OpenApiOffloadSpec | None:
+    """Build an ``OpenApiOffloadSpec`` from app state or ``app.openapi()``."""
+    if check_state:
+        state = getattr(app, "state", None)
+        if state is not None:
+            direct_spec = getattr(state, "vertebra_openapi_spec", None)
+            if isinstance(direct_spec, OpenApiOffloadSpec):
+                return direct_spec
+            raw_schema = getattr(state, "openapi_schema", None)
+            if isinstance(raw_schema, dict):
+                openapi_cfg = getattr(config, "openapi_config", None) if config is not None else None
+                schema_path = str(getattr(openapi_cfg, "schema_path", "/openapi.json") or "/openapi.json")
+                return build_openapi_offload_spec(schema_path, raw_schema)
+
+    openapi_url = getattr(app, "openapi_url", None)
+    openapi_fn = getattr(app, "openapi", None)
+    if isinstance(openapi_url, str) and openapi_url and callable(openapi_fn):
+        try:
+            schema_dict = openapi_fn()
+        except Exception:
+            return None
+        if isinstance(schema_dict, dict):
+            return build_openapi_offload_spec(openapi_url, schema_dict)
+    return None
+
+
+def offload_asgi_middlewares(
+    app: Any,
+    *,
+    config: OffloadToggles | None = None,
+    strip_python_middleware: bool = False,
+    internal_middleware_names: frozenset[str] = frozenset(),
+    check_state_openapi: bool = True,
+) -> OffloadPlan:
+    """Extract GZip, CORS, StaticFiles mounts, and OpenAPI schema from a Starlette/FastAPI app."""
+    enable_compression = True if config is None else bool(config.offload_compression)
+    enable_cors = True if config is None else bool(config.offload_cors)
+    enable_static = True if config is None else bool(config.offload_static_files)
+    enable_openapi = True if config is None else bool(config.offload_openapi)
+
+    compression_spec: CompressionOffloadSpec | None = None
+    cors_spec: CorsOffloadSpec | None = None
+    retained_middleware: list[Any] = []
+    removed_any = False
+    rust_active = is_rust_offload_active()
+
+    for mw in list(getattr(app, "user_middleware", None) or ()):
+        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
+        if cls_name in internal_middleware_names:
+            retained_middleware.append(mw)
+            continue
+        kwargs = dict(getattr(mw, "kwargs", None) or {})
+        args = tuple(getattr(mw, "args", None) or ())
+
+        if cls_name == "GZipMiddleware" and enable_compression and compression_spec is None:
+            min_size = int(kwargs.get("minimum_size", args[0] if args else 500))
+            compresslevel = int(kwargs.get("compresslevel", args[1] if len(args) > 1 else 9))
+            compression_spec = CompressionOffloadSpec(
+                backend="gzip",
+                minimum_size=min_size,
+                gzip_compress_level=compresslevel,
+                brotli_quality=4,
+                zstd_level=3,
+                exclude_patterns=(),
+                exclude_opt_key=None,
+                excluded_paths=(),
+            )
+            if strip_python_middleware and rust_active:
+                removed_any = True
+                continue
+        elif cls_name == "CORSMiddleware" and enable_cors and cors_spec is None:
+            allow_origins = tuple(str(o) for o in kwargs.get("allow_origins", ()))
+            allow_credentials = bool(kwargs.get("allow_credentials", False))
+            if not (allow_credentials and "*" in allow_origins):
+                allow_origin_regex = kwargs.get("allow_origin_regex")
+                cors_spec = CorsOffloadSpec(
+                    allow_origins=allow_origins,
+                    allow_methods=tuple(str(m).upper() for m in kwargs.get("allow_methods", ("GET",))),
+                    allow_headers=tuple(str(h) for h in kwargs.get("allow_headers", ())),
+                    allow_credentials=allow_credentials,
+                    expose_headers=tuple(str(h) for h in kwargs.get("expose_headers", ())),
+                    max_age=int(kwargs.get("max_age", 600)),
+                    allow_origin_regex=str(allow_origin_regex) if allow_origin_regex is not None else None,
+                )
+                if strip_python_middleware and rust_active:
+                    removed_any = True
+                    continue
+
+        retained_middleware.append(mw)
+
+    if removed_any and hasattr(app, "user_middleware"):
+        app.user_middleware = retained_middleware
+        build_stack = getattr(app, "build_middleware_stack", None)
+        if callable(build_stack):
+            app.middleware_stack = build_stack()
+
+    return OffloadPlan(
+        compression=compression_spec,
+        cors=cors_spec,
+        static_mounts=extract_asgi_static_mounts(app) if enable_static else (),
+        openapi=extract_asgi_openapi_spec(app, config=config, check_state=check_state_openapi)
+        if enable_openapi
+        else None,
+    )
+
+
+def has_non_offloadable_asgi_middleware(
+    app: Any,
+    *,
+    internal_middleware_names: frozenset[str] = frozenset(),
+    config: OffloadToggles | None = None,
+    offload_compression: bool | None = None,
+    offload_cors: bool | None = None,
+) -> bool:
+    """Return True if the app registers custom Python middleware beyond enabled offloaded GZip/CORS."""
+    rust_active = is_rust_offload_active()
+    resolved_cfg: OffloadToggles | None = config
+    if resolved_cfg is None:
+        state = getattr(app, "state", None)
+        if state is not None:
+            resolved_cfg = (
+                state.get("vertebra_config") if hasattr(state, "get") else getattr(state, "vertebra_config", None)
+            )
+    allow_gzip = (
+        offload_compression
+        if offload_compression is not None
+        else (True if resolved_cfg is None else bool(resolved_cfg.offload_compression))
+    )
+    allow_cors = (
+        offload_cors
+        if offload_cors is not None
+        else (True if resolved_cfg is None else bool(resolved_cfg.offload_cors))
+    )
+    offloadable: set[str] = set()
+    if allow_gzip:
+        offloadable.add("GZipMiddleware")
+    if allow_cors:
+        offloadable.add("CORSMiddleware")
+
+    for mw in getattr(app, "user_middleware", None) or ():
+        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
+        if cls_name in internal_middleware_names:
+            continue
+        if not (rust_active and cls_name in offloadable):
+            return True
+    return False
+
+
+def _has_static_blocking_middleware(middlewares: Any) -> bool:
+    for mw in middlewares or ():
+        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
+        if cls_name in _STATIC_BLOCKING_MIDDLEWARE_NAMES:
+            return True
+    return False
+
+
+def _walk_asgi_static_mounts(routes: Any, *, prefix: str, out: list[StaticMountOffloadSpec]) -> None:
+    for route in routes or ():
+        if type(route).__name__ != "Mount":
+            continue
+        if mount_has_wrapped_middleware(route):
+            continue
+        route_path = str(getattr(route, "path", "") or "/")
+        full_prefix = join_mount_path(prefix, route_path)
+        mounted_app = getattr(route, "app", None)
+        if mounted_app is not None and type(mounted_app).__name__ == "StaticFiles":
+            directories: list[str] = []
+            raw_dir = getattr(mounted_app, "directory", None)
+            if raw_dir is not None:
+                directories.append(str(Path(raw_dir).resolve()))
+            for extra_dir in getattr(mounted_app, "all_directories", ()) or ():
+                dir_str = str(Path(extra_dir).resolve())
+                if dir_str not in directories:
+                    directories.append(dir_str)
+            if directories:
+                follow_symlinks = bool(
+                    getattr(mounted_app, "follow_symlink", getattr(mounted_app, "follow_symlinks", False))
+                )
+                out.append(
+                    StaticMountOffloadSpec(
+                        path_prefix=full_prefix,
+                        directories=tuple(directories),
+                        html_mode=bool(getattr(mounted_app, "html", False)),
+                        send_as_attachment=False,
+                        headers={},
+                        follow_symlinks=follow_symlinks,
+                    )
+                )
+            continue
+        if mounted_app is not None and _has_static_blocking_middleware(getattr(mounted_app, "user_middleware", None)):
+            continue
+        child_routes = getattr(route, "routes", None)
+        if child_routes is None and mounted_app is not None:
+            child_routes = getattr(mounted_app, "routes", None)
+        if child_routes:
+            _walk_asgi_static_mounts(child_routes, prefix=full_prefix, out=out)

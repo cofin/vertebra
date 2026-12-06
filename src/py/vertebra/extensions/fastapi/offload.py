@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vertebra.extensions._web.asgi_starlette import (
+from vertebra.extensions._web.offload import (
     has_non_offloadable_asgi_middleware,
     offload_asgi_middlewares,
 )

@@ -10,7 +10,7 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.extensions._web.asgi_starlette import join_mount_path
+from vertebra.extensions._web.state import join_mount_path
 from vertebra.server._fastpath_core import has_custom_exception_handlers
 from vertebra.server._routing import (
     RouterTable as CoreRouterTable,
