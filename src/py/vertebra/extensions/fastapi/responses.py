@@ -1,4 +1,4 @@
-"""High-throughput MsgspecJSONResponse for FastAPI applications."""
+"""MsgspecJSONResponse for FastAPI applications."""
 
 from __future__ import annotations
 
@@ -113,6 +113,11 @@ class _FallbackJSONResponse:
         self.raw_headers: list[tuple[bytes, bytes]] = []
         self.init_headers(headers)
 
+    @property
+    def headers(self) -> _RawHeadersView:
+        """Mutable view over ``raw_headers``."""
+        return _RawHeadersView(self.raw_headers)
+
     if TYPE_CHECKING:
 
         def render(self, content: Any) -> bytes: ...
@@ -142,11 +147,6 @@ class _FallbackJSONResponse:
         if self.media_type is not None and not has_content_type and self.status_code not in (204, 304):
             raw_hdrs.append((b"content-type", self.media_type.encode("latin-1")))
         self.raw_headers = raw_hdrs
-
-    @property
-    def headers(self) -> _RawHeadersView:
-        """Return a mutable view over ``raw_headers``."""
-        return _RawHeadersView(self.raw_headers)
 
     def set_cookie(
         self,

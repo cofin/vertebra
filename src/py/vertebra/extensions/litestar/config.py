@@ -8,7 +8,7 @@ __all__ = ("VertebraConfig",)
 
 
 class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
-    """Configuration controlling zero-code-change Litestar accelerations and runtime hooks."""
+    """Configuration controlling Litestar accelerations and runtime hooks."""
 
     offload_compression: bool = True
     """Compress responses in the native server instead of Litestar middleware."""

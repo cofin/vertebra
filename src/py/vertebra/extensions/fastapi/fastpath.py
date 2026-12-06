@@ -135,14 +135,14 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     @property
     def needs_request(self) -> bool:
-        """Return True when the endpoint or any sub-dependency accepts a Request parameter."""
+        """Whether the endpoint or any sub-dependency accepts a Request parameter."""
         if self.request_param_name is not None:
             return True
         return bool(self.dependant_plan is not None and self.dependant_plan.needs_request)
 
     @property
     def is_bypass_eligible(self) -> bool:
-        """Return True when outer middleware and custom exception layers can be bypassed safely."""
+        """Whether outer middleware and custom exception layers can be bypassed safely."""
         if (
             self.has_middleware
             or self.has_custom_exception_handlers

@@ -64,150 +64,6 @@ _SHM_QUEUE_SLOTS: tuple[str, ...] = (
 _SHM_EXEC_SLOTS: tuple[str, ...] = ("_warm_contexts",)
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _fmt_dt(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    return _ensure_utc(value).astimezone(UTC).isoformat()
-
-
-def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
-    payload = {
-        "id": str(record.id),
-        "task_name": record.task_name,
-        "args": list(record.args),
-        "kwargs": dict(record.kwargs),
-        "queue": record.queue,
-        "execution_backend": record.execution_backend,
-        "execution_profile": record.execution_profile,
-        "execution_ref": record.execution_ref,
-        "worker_id": record.worker_id,
-        "status": record.status,
-        "priority": record.priority,
-        "max_retries": record.max_retries,
-        "retry_count": record.retry_count,
-        "scheduled_at": _fmt_dt(record.scheduled_at),
-        "expires_at": _fmt_dt(record.expires_at),
-        "created_at": _fmt_dt(record.created_at),
-        "queued_at": _fmt_dt(record.queued_at),
-        "started_at": _fmt_dt(record.started_at),
-        "completed_at": _fmt_dt(record.completed_at),
-        "heartbeat_at": _fmt_dt(record.heartbeat_at),
-        "result": record.result,
-        "error": record.error,
-        "key": record.key,
-        "metadata": dict(record.metadata),
-        "dispatch_checked_at": _fmt_dt(record.dispatch_checked_at),
-    }
-    return encode_json_bytes(payload)
-
-
-def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-    data = decode_json(raw)
-    if not isinstance(data, dict):
-        msg = "Corrupt SHM queue task payload"
-        raise ValueError(msg)
-    status_raw = str(data.get("status", "pending"))
-    status: TaskStatus = cast("TaskStatus", status_raw if status_raw in _VALID_STATUSES else "pending")
-    return cast(
-        "QueuedTaskRecord",
-        models_mod.QueuedTaskRecord(
-            task_name=str(data["task_name"]),
-            id=UUID(str(data["id"])),
-            args=tuple(data.get("args", ())),
-            kwargs=dict(data.get("kwargs", {})),
-            queue=str(data.get("queue", "default")),
-            execution_backend=str(data.get("execution_backend", "local")),
-            execution_profile=data.get("execution_profile"),
-            execution_ref=data.get("execution_ref"),
-            worker_id=data.get("worker_id"),
-            status=status,
-            priority=int(data.get("priority", 0)),
-            max_retries=int(data.get("max_retries", 0)),
-            retry_count=int(data.get("retry_count", 0)),
-            scheduled_at=_parse_dt(data.get("scheduled_at")),
-            expires_at=_parse_dt(data.get("expires_at")),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
-            queued_at=_parse_dt(data.get("queued_at")) or _utc_now(),
-            started_at=_parse_dt(data.get("started_at")),
-            completed_at=_parse_dt(data.get("completed_at")),
-            heartbeat_at=_parse_dt(data.get("heartbeat_at")),
-            result=data.get("result"),
-            error=data.get("error"),
-            key=data.get("key"),
-            metadata=dict(data.get("metadata", {})),
-            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
-        ),
-    )
-
-
-def _reservation_to_bytes(res: TaskReservation) -> bytes:
-    return encode_json_bytes(
-        {
-            "key": res.key,
-            "task_id": str(res.task_id),
-            "task_name": res.task_name,
-            "created_at": _fmt_dt(res.created_at),
-        }
-    )
-
-
-def _bytes_to_reservation(raw: bytes) -> TaskReservation:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-    data = decode_json(raw)
-    return cast(
-        "TaskReservation",
-        models_mod.TaskReservation(
-            key=str(data["key"]),
-            task_id=UUID(str(data["task_id"])),
-            task_name=str(data["task_name"]),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
-        ),
-    )
-
-
-def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
-    record.status = "expired"
-    record.completed_at = completed_at
-    record.heartbeat_at = None
-
-
-def _set_execution_fields(
-    record: QueuedTaskRecord,
-    execution_backend: str,
-    execution_profile: str | None,
-    execution_ref: str | None,
-) -> bool:
-    record.execution_backend = execution_backend
-    record.execution_profile = execution_profile
-    record.execution_ref = execution_ref
-    return True
-
-
-def _mutate_fenced_execution_ref(
-    record: QueuedTaskRecord,
-    expected_retry_count: int,
-    expected_execution_ref: str,
-    execution_ref: str | None,
-) -> bool:
-    if (
-        record.status not in {"pending", "scheduled"}
-        or record.retry_count != expected_retry_count
-        or record.execution_ref != expected_execution_ref
-    ):
-        return False
-    record.execution_ref = execution_ref
-    return True
-
-
-def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
-    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
-
-
 class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
     """Configuration for vertebra_shm queue backend."""
 
@@ -303,32 +159,32 @@ class _SHMQueueBackendImpl:
 
     @property
     def min_wakeup_timeout(self) -> float:
-        """Return the minimum clamped wakeup timeout in seconds."""
+        """Minimum clamped wakeup timeout in seconds."""
         return self._min_wakeup_timeout
 
     @property
     def max_wakeup_timeout(self) -> float:
-        """Return the maximum clamped wakeup timeout in seconds."""
+        """Maximum clamped wakeup timeout in seconds."""
         return self._max_wakeup_timeout
 
     @property
     def segment_name(self) -> str:
-        """Return the shared memory segment name."""
+        """Shared memory segment name."""
         return self._segment_name
 
     @property
     def ring_name(self) -> str:
-        """Return the shared memory ring name."""
+        """Shared memory ring name."""
         return self._ring_name
 
     @property
     def terminal_ttl(self) -> timedelta | None:
-        """Return the terminal retention duration."""
+        """Terminal retention duration."""
         return self._terminal_ttl
 
     @property
     def ring(self) -> ShmQueueRing:
-        """Return the active ShmQueueRing instance, reopening if closed."""
+        """Active ShmQueueRing instance, reopening if closed."""
         if self._ring is None:
             self._ring = ShmQueueRing(
                 self._segment_name,
@@ -339,7 +195,7 @@ class _SHMQueueBackendImpl:
 
     @property
     def capabilities(self) -> QueueBackendCapabilities:
-        """Return shared-memory backend capabilities."""
+        """Shared-memory backend capabilities."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         return cast(
             "QueueBackendCapabilities",
@@ -362,47 +218,6 @@ class _SHMQueueBackendImpl:
         if self._ring is not None:
             self._ring.close()
             self._ring = None
-
-    def _emit_wakeup(self) -> None:
-        ring = self.ring
-        try:
-            ring.push(b"\x01")
-        except OverflowError:
-            ring.wake(False)
-
-    def _drain_wakeups(self) -> None:
-        ring = self.ring
-        while ring.pop() is not None:
-            pass
-
-    def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
-        items: list[tuple[str, bytes, QueuedTaskRecord]] = []
-        for rec_key, raw in self.ring.list_records("task:"):
-            items.append((rec_key, raw, _bytes_to_record(raw)))
-        return items
-
-    async def _cas_task_record(
-        self,
-        task_id: UUID,
-        mutator: Callable[[QueuedTaskRecord], bool],
-        *,
-        max_attempts: int = 1,
-        notify: bool = False,
-    ) -> QueuedTaskRecord | None:
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(max_attempts):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            if not mutator(record):
-                return None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                if notify:
-                    await self.notify_new_task(record)
-                return record
-        return None
 
     async def enqueue(
         self,
@@ -1494,6 +1309,47 @@ class _SHMQueueBackendImpl:
                 slice_ms = 50
             await asyncio.to_thread(ring.wait, slice_ms)
 
+    def _emit_wakeup(self) -> None:
+        ring = self.ring
+        try:
+            ring.push(b"\x01")
+        except OverflowError:
+            ring.wake(False)
+
+    def _drain_wakeups(self) -> None:
+        ring = self.ring
+        while ring.pop() is not None:
+            pass
+
+    def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
+        items: list[tuple[str, bytes, QueuedTaskRecord]] = []
+        for rec_key, raw in self.ring.list_records("task:"):
+            items.append((rec_key, raw, _bytes_to_record(raw)))
+        return items
+
+    async def _cas_task_record(
+        self,
+        task_id: UUID,
+        mutator: Callable[[QueuedTaskRecord], bool],
+        *,
+        max_attempts: int = 1,
+        notify: bool = False,
+    ) -> QueuedTaskRecord | None:
+        ring = self.ring
+        rec_key = f"task:{task_id}"
+        for _ in range(max_attempts):
+            raw = ring.get_record(rec_key)
+            if raw is None:
+                return None
+            record = _bytes_to_record(raw)
+            if not mutator(record):
+                return None
+            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+                if notify:
+                    await self.notify_new_task(record)
+                return record
+        return None
+
 
 class _SHMExecutionBackendImpl:
     """Vertebra shared-memory execution backend with zero-cold-start execution."""
@@ -1515,6 +1371,155 @@ class _SHMExecutionBackendImpl:
         return await service.execute_record(record, worker_id=worker_id)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _fmt_dt(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return _ensure_utc(value).astimezone(UTC).isoformat()
+
+
+def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
+    payload = {
+        "id": str(record.id),
+        "task_name": record.task_name,
+        "args": list(record.args),
+        "kwargs": dict(record.kwargs),
+        "queue": record.queue,
+        "execution_backend": record.execution_backend,
+        "execution_profile": record.execution_profile,
+        "execution_ref": record.execution_ref,
+        "worker_id": record.worker_id,
+        "status": record.status,
+        "priority": record.priority,
+        "max_retries": record.max_retries,
+        "retry_count": record.retry_count,
+        "scheduled_at": _fmt_dt(record.scheduled_at),
+        "expires_at": _fmt_dt(record.expires_at),
+        "created_at": _fmt_dt(record.created_at),
+        "queued_at": _fmt_dt(record.queued_at),
+        "started_at": _fmt_dt(record.started_at),
+        "completed_at": _fmt_dt(record.completed_at),
+        "heartbeat_at": _fmt_dt(record.heartbeat_at),
+        "result": record.result,
+        "error": record.error,
+        "key": record.key,
+        "metadata": dict(record.metadata),
+        "dispatch_checked_at": _fmt_dt(record.dispatch_checked_at),
+    }
+    return encode_json_bytes(payload)
+
+
+def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+    data = decode_json(raw)
+    if not isinstance(data, dict):
+        msg = "Corrupt SHM queue task payload"
+        raise ValueError(msg)
+    status_raw = str(data.get("status", "pending"))
+    status: TaskStatus = cast("TaskStatus", status_raw if status_raw in _VALID_STATUSES else "pending")
+    return cast(
+        "QueuedTaskRecord",
+        models_mod.QueuedTaskRecord(
+            task_name=str(data["task_name"]),
+            id=UUID(str(data["id"])),
+            args=tuple(data.get("args", ())),
+            kwargs=dict(data.get("kwargs", {})),
+            queue=str(data.get("queue", "default")),
+            execution_backend=str(data.get("execution_backend", "local")),
+            execution_profile=data.get("execution_profile"),
+            execution_ref=data.get("execution_ref"),
+            worker_id=data.get("worker_id"),
+            status=status,
+            priority=int(data.get("priority", 0)),
+            max_retries=int(data.get("max_retries", 0)),
+            retry_count=int(data.get("retry_count", 0)),
+            scheduled_at=_parse_dt(data.get("scheduled_at")),
+            expires_at=_parse_dt(data.get("expires_at")),
+            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
+            queued_at=_parse_dt(data.get("queued_at")) or _utc_now(),
+            started_at=_parse_dt(data.get("started_at")),
+            completed_at=_parse_dt(data.get("completed_at")),
+            heartbeat_at=_parse_dt(data.get("heartbeat_at")),
+            result=data.get("result"),
+            error=data.get("error"),
+            key=data.get("key"),
+            metadata=dict(data.get("metadata", {})),
+            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
+        ),
+    )
+
+
+def _reservation_to_bytes(res: TaskReservation) -> bytes:
+    return encode_json_bytes(
+        {
+            "key": res.key,
+            "task_id": str(res.task_id),
+            "task_name": res.task_name,
+            "created_at": _fmt_dt(res.created_at),
+        }
+    )
+
+
+def _bytes_to_reservation(raw: bytes) -> TaskReservation:
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+    data = decode_json(raw)
+    return cast(
+        "TaskReservation",
+        models_mod.TaskReservation(
+            key=str(data["key"]),
+            task_id=UUID(str(data["task_id"])),
+            task_name=str(data["task_name"]),
+            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
+        ),
+    )
+
+
+def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
+    record.status = "expired"
+    record.completed_at = completed_at
+    record.heartbeat_at = None
+
+
+def _set_execution_fields(
+    record: QueuedTaskRecord,
+    execution_backend: str,
+    execution_profile: str | None,
+    execution_ref: str | None,
+) -> bool:
+    record.execution_backend = execution_backend
+    record.execution_profile = execution_profile
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_fenced_execution_ref(
+    record: QueuedTaskRecord,
+    expected_retry_count: int,
+    expected_execution_ref: str,
+    execution_ref: str | None,
+) -> bool:
+    if (
+        record.status not in {"pending", "scheduled"}
+        or record.retry_count != expected_retry_count
+        or record.execution_ref != expected_execution_ref
+    ):
+        return False
+    record.execution_ref = execution_ref
+    return True
+
+
+def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
+    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
+
+
+def _register_shm_queue_backend(cls: type[Any]) -> None:
+    factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
+    factory_mod.queue_backend("vertebra_shm")(cls)
+
+
 if TYPE_CHECKING:
 
     class SHMQueueBackend(_SHMQueueBackendImpl, _BaseQueueBackend):
@@ -1522,11 +1527,6 @@ if TYPE_CHECKING:
 
     class SHMExecutionBackend(_SHMExecutionBackendImpl, _BaseExecutionBackend):
         """Vertebra shared-memory execution backend with zero-cold-start execution."""
-
-
-def _register_shm_queue_backend(cls: type[Any]) -> None:
-    factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
-    factory_mod.queue_backend("vertebra_shm")(cls)
 
 
 __getattr__, __dir__ = make_host_binder(

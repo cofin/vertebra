@@ -1,4 +1,4 @@
-"""First-class FastAPI plugin activating Vertebra Rust accelerations, CompiledDependantPlan, and docs."""
+"""FastAPI plugin activating Vertebra Rust accelerations, CompiledDependantPlan, and docs."""
 
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ __all__ = (
 )
 
 _FASTPATH_ATTEMPTED_KEY = "_vertebra_fastpath_attempted"
+_WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class FastAPIOffloadMiddleware:
@@ -183,27 +184,27 @@ class VertebraPlugin:
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the active VertebraConfig."""
+        """Active VertebraConfig."""
         return self._config
 
     @property
     def offload_plan(self) -> OffloadPlan | None:
-        """Return the compiled OffloadPlan after app initialization."""
+        """Compiled OffloadPlan after app initialization."""
         return self._offload_plan
 
     @property
     def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return pre-compiled direct-dispatch route descriptors indexed by handler_id."""
+        """Pre-compiled direct-dispatch route descriptors indexed by handler_id."""
         return self._compiled_routes
 
     @property
     def router_table(self) -> RouterTable | None:
-        """Return the extracted RouterTable."""
+        """Extracted RouterTable."""
         return self._router_table
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the active FastPath dispatcher when bypass is enabled."""
+        """Active FastPath dispatcher when bypass is enabled."""
         return self._fastpath
 
     def init_app(self, app: Any) -> Any:
@@ -333,9 +334,6 @@ def enter_fastapi_server_lifespan(app: Any) -> Iterator[None]:
             yield
         return
     yield
-
-
-_WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _routes_signature(app: Any) -> tuple[int, ...]:

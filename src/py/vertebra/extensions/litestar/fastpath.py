@@ -82,7 +82,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     @property
     def is_bypass_eligible(self) -> bool:
-        """Return True when outer Litestar ASGI middleware and guard layers can be bypassed safely."""
+        """Whether outer Litestar ASGI middleware and guard layers can be bypassed safely."""
         return (
             not self.has_guards
             and not self.has_middleware
@@ -93,7 +93,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     @property
     def can_dispatch_direct(self) -> bool:
-        """Return True when Litestar v2 or v3 direct handler invocation is available."""
+        """Whether Litestar v2 or v3 direct handler invocation is available."""
         return self.request_class is not None and (
             self.handler_owns_call_handler
             or self.handler_owns_get_response
@@ -399,9 +399,6 @@ def _load_litestar_fastpath_types() -> tuple[Any, Any]:
     return _FallbackASGIResponse, _FallbackScopeState
 
 
-ASGIResponse, ScopeState = _load_litestar_fastpath_types()
-
-
 def _compile_routes_from_table(
     router_table: RouterTable,
     app: Any,
@@ -490,3 +487,6 @@ def _compile_routes_from_table(
             sync_to_thread=sync_to_thread,
         )
     return compiled
+
+
+ASGIResponse, ScopeState = _load_litestar_fastpath_types()

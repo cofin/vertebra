@@ -27,85 +27,6 @@ __all__ = (
 type _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
-def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
-    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
-
-
-def _is_trusted_peer(connection: Any, networks: tuple[_IPNetwork, ...]) -> bool:
-    if not networks:
-        return True
-    client = getattr(connection, "client", None)
-    host = getattr(client, "host", None)
-    if not isinstance(host, str) or not host:
-        scope = getattr(connection, "scope", None)
-        if scope is not None and (isinstance(scope, dict) or hasattr(scope, "get")):
-            raw_client = scope.get("client")
-            if isinstance(raw_client, tuple | list) and raw_client and isinstance(raw_client[0], str):
-                host = raw_client[0]
-    if not isinstance(host, str) or not host:
-        return False
-    try:
-        peer_ip = ipaddress.ip_address(host.strip())
-    except ValueError:
-        return False
-    return any(peer_ip in net for net in networks)
-
-
-def _matches_trusted_san_prefix(identity: str, prefix: str) -> bool:
-    if not prefix:
-        return False
-    if prefix.endswith("/"):
-        return identity.startswith(prefix)
-    return identity == prefix or identity.startswith(f"{prefix}/")
-
-
-def _split_quoted(text: str, delimiter: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            continue
-        if in_quotes and ch == "\\":
-            escaped = True
-            buf.append(ch)
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            buf.append(ch)
-            continue
-        if ch == delimiter and not in_quotes:
-            parts.append("".join(buf))
-            buf = []
-            continue
-        buf.append(ch)
-    parts.append("".join(buf))
-    return parts
-
-
-def _unquote_xfcc_value(raw: str) -> str:
-    stripped = raw.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        inner = stripped[1:-1]
-        out: list[str] = []
-        escaped = False
-        for ch in inner:
-            if escaped:
-                out.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            else:
-                out.append(ch)
-        if escaped:
-            out.append("\\")
-        return "".join(out)
-    return stripped
-
-
 class IngressIdentitySlot:
     """Synchronous credential slot extracting mTLS / XFCC identity headers from trusted ingress."""
 
@@ -248,6 +169,29 @@ class IngressIdentityResolver:
         )
 
 
+def create_ingress_identity_mechanism(
+    *,
+    trusted_san_prefixes: Sequence[str] = (),
+    trusted_proxies: Sequence[str] = (),
+    scheme_name: str = "IngressIdentity",
+    security_scheme: SecurityScheme | None = None,
+    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    slot: str = "ingress_identity",
+    session_capable: bool = False,
+) -> AuthenticationMechanism[Any, Any, Any]:
+    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
+    mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
+    return mechanism_cls(
+        trusted_san_prefixes=trusted_san_prefixes,
+        trusted_proxies=trusted_proxies,
+        scheme_name=scheme_name,
+        security_scheme=security_scheme,
+        principal_factory=principal_factory,
+        slot=slot,
+        session_capable=session_capable,
+    )
+
+
 class _IngressIdentityMechanismImpl:
     """Pair an ingress identity authenticator with an identity resolver and OpenAPI scheme."""
 
@@ -291,6 +235,85 @@ class _IngressIdentityMechanismImpl:
         )
 
 
+def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
+    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
+
+
+def _is_trusted_peer(connection: Any, networks: tuple[_IPNetwork, ...]) -> bool:
+    if not networks:
+        return True
+    client = getattr(connection, "client", None)
+    host = getattr(client, "host", None)
+    if not isinstance(host, str) or not host:
+        scope = getattr(connection, "scope", None)
+        if scope is not None and (isinstance(scope, dict) or hasattr(scope, "get")):
+            raw_client = scope.get("client")
+            if isinstance(raw_client, tuple | list) and raw_client and isinstance(raw_client[0], str):
+                host = raw_client[0]
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        peer_ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    return any(peer_ip in net for net in networks)
+
+
+def _matches_trusted_san_prefix(identity: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    if prefix.endswith("/"):
+        return identity.startswith(prefix)
+    return identity == prefix or identity.startswith(f"{prefix}/")
+
+
+def _split_quoted(text: str, delimiter: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes and ch == "\\":
+            escaped = True
+            buf.append(ch)
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            continue
+        if ch == delimiter and not in_quotes:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _unquote_xfcc_value(raw: str) -> str:
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        inner = stripped[1:-1]
+        out: list[str] = []
+        escaped = False
+        for ch in inner:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            else:
+                out.append(ch)
+        if escaped:
+            out.append("\\")
+        return "".join(out)
+    return stripped
+
+
 if TYPE_CHECKING:
 
     class IngressIdentityMechanism(_IngressIdentityMechanismImpl, AuthenticationMechanism[Any, dict[str, Any], Any]):
@@ -309,26 +332,3 @@ __getattr__, __dir__ = make_host_binder(
     },
     exports=__all__,
 )
-
-
-def create_ingress_identity_mechanism(
-    *,
-    trusted_san_prefixes: Sequence[str] = (),
-    trusted_proxies: Sequence[str] = (),
-    scheme_name: str = "IngressIdentity",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
-    slot: str = "ingress_identity",
-    session_capable: bool = False,
-) -> AuthenticationMechanism[Any, Any, Any]:
-    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
-    mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
-    return mechanism_cls(
-        trusted_san_prefixes=trusted_san_prefixes,
-        trusted_proxies=trusted_proxies,
-        scheme_name=scheme_name,
-        security_scheme=security_scheme,
-        principal_factory=principal_factory,
-        slot=slot,
-        session_capable=session_capable,
-    )

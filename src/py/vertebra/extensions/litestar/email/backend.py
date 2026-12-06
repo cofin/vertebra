@@ -26,26 +26,6 @@ __all__ = (
 )
 
 
-def _parse_retry_after(value: str | None) -> int | None:
-    """Parse an HTTP ``Retry-After`` header as non-negative integer seconds."""
-    if not value:
-        return None
-    stripped = value.strip()
-    if not stripped:
-        return None
-    try:
-        return max(0, int(stripped))
-    except ValueError:
-        pass
-    try:
-        parsed_dt = email.utils.parsedate_to_datetime(stripped)
-    except (TypeError, ValueError):
-        return None
-    if parsed_dt.tzinfo is None:
-        parsed_dt = parsed_dt.replace(tzinfo=UTC)
-    return max(0, int((parsed_dt - datetime.now(UTC)).total_seconds()))
-
-
 class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for the Amazon SES email backend.
 
@@ -170,7 +150,7 @@ class _SESEmailBackendImpl:
 
     @property
     def config(self) -> SESEmailConfig:
-        """Return the active SESEmailConfig."""
+        """Active SESEmailConfig."""
         return self._config
 
     async def open(self) -> bool:
@@ -315,6 +295,26 @@ class _SESEmailBackendImpl:
             session_token=self._config.aws_session_token,
         )
         return dict(headers)
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    """Parse an HTTP ``Retry-After`` header as non-negative integer seconds."""
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        return max(0, int(stripped))
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(stripped)
+    except (TypeError, ValueError):
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    return max(0, int((parsed_dt - datetime.now(UTC)).total_seconds()))
 
 
 if TYPE_CHECKING:

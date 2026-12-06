@@ -61,7 +61,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     @property
     def is_bypass_eligible(self) -> bool:
-        """Return True when outer Starlette middleware and exception stacks can be bypassed safely."""
+        """Whether outer Starlette middleware and exception stacks can be bypassed safely."""
         return not self.has_middleware and not self.has_custom_exception_handlers
 
 

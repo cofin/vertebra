@@ -31,7 +31,7 @@ class RouteCompilerProtocol(Protocol):
 
     @property
     def router(self) -> CompiledRouterProtocol:
-        """Return the compiled router instance."""
+        """Compiled router instance."""
         ...
 
 
@@ -55,7 +55,7 @@ class WsgiFastPathBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRouteBa
 
     @property
     def routes(self) -> dict[int, RouteT]:
-        """Return mapping from ``handler_id`` to compiled route descriptor."""
+        """Mapping from ``handler_id`` to compiled route descriptor."""
         return self._routes
 
     def match(self, method: str, path: str) -> tuple[RouteT, dict[str, str]] | None:

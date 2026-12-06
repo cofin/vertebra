@@ -1,4 +1,4 @@
-"""First-class Starlette plugin activating Vertebra Rust accelerations, fastpath dispatch, and lifespans."""
+"""Starlette plugin activating Vertebra Rust accelerations, fastpath dispatch, and lifespans."""
 
 from __future__ import annotations
 
@@ -280,32 +280,32 @@ class VertebraPlugin:
 
     @property
     def python_middleware_stripped(self) -> bool:
-        """Return True when Starlette's native CORS/GZip middleware was stripped during offload."""
+        """Whether Starlette's native CORS/GZip middleware was stripped during offload."""
         return self._python_middleware_stripped
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the active VertebraConfig."""
+        """Active VertebraConfig."""
         return self._config
 
     @property
     def offload_plan(self) -> OffloadPlan | None:
-        """Return the compiled OffloadPlan after app initialization."""
+        """Compiled OffloadPlan after app initialization."""
         return self._offload_plan
 
     @property
     def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return pre-compiled direct-dispatch route descriptors indexed by handler_id."""
+        """Pre-compiled direct-dispatch route descriptors indexed by handler_id."""
         return self._compiled_routes
 
     @property
     def router_table(self) -> RouterTable | None:
-        """Return the extracted RouterTable."""
+        """Extracted RouterTable."""
         return self._router_table
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the active FastPath dispatcher when bypass is enabled."""
+        """Active FastPath dispatcher when bypass is enabled."""
         return self._fastpath
 
     def resolve_openapi_spec(self, path: str, plan: OffloadPlan | None = None) -> OpenApiOffloadSpec | None:

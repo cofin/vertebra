@@ -27,7 +27,6 @@ __all__ = (
     "ExtractedRoute",
     "RouteCompiler",
     "RouterTable",
-    "_unpack_route_handler_map_entry",
     "convert_path_params",
     "extract_route_entries",
     "extract_routes",

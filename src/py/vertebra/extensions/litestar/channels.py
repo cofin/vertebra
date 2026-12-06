@@ -28,58 +28,6 @@ __all__ = (
 )
 
 
-class _ChannelsBackendImpl(ChannelBus):
-    """Litestar channels pub/sub backend adapter with cancellation shielding and capability bridges."""
-
-    __slots__ = ()
-
-    async def unsubscribe(self, channels: Iterable[str]) -> None:
-        """Remove subscription topic slots with shielded cancellation cleanup."""
-        with anyio.CancelScope(shield=True):
-            await super().unsubscribe(channels)
-
-    async def on_shutdown(self) -> None:
-        """Flush and clear active subscriptions with shielded cancellation cleanup."""
-        with anyio.CancelScope(shield=True):
-            await super().on_shutdown()
-
-    async def stream_events(self) -> AsyncGenerator[tuple[str, bytes], None]:
-        """Yield (channel, data) events with shielded cleanup on SSE disconnect."""
-        queue = self._register_stream_queue()
-        try:
-            while self._running:
-                item = await queue.get()
-                if item is None:
-                    break
-                channel, payload = item
-                if channel in self._subscribed_channels:
-                    yield channel, payload
-        finally:
-            with anyio.CancelScope(shield=True):
-                self._unregister_stream_queue(queue)
-
-
-if TYPE_CHECKING:
-
-    class ChannelsBackend(_ChannelsBackendImpl, _LitestarChannelsBackend):
-        """Litestar channels pub/sub backend adapter with cancellation shielding and capability bridges."""
-
-
-__getattr__, __dir__ = make_host_binder(
-    __name__,
-    {
-        "ChannelsBackend": HostBindingSpec(
-            impl_cls=_ChannelsBackendImpl,
-            host_module="litestar.channels.backends.base",
-            host_attr="ChannelsBackend",
-            package="litestar",
-            slots=(),
-        ),
-    },
-    exports=__all__,
-)
-
-
 def create_channels_plugin(
     backend: str | ChannelsBackend | ChannelBus | None = "memory",
     *,
@@ -146,3 +94,55 @@ def create_channels_plugin(
         create_ws_route_handlers=create_ws_route_handlers,
         ws_handler_base_path=ws_handler_base_path,
     )
+
+
+class _ChannelsBackendImpl(ChannelBus):
+    """Litestar channels pub/sub backend adapter with cancellation shielding and capability bridges."""
+
+    __slots__ = ()
+
+    async def unsubscribe(self, channels: Iterable[str]) -> None:
+        """Remove subscription topic slots with shielded cancellation cleanup."""
+        with anyio.CancelScope(shield=True):
+            await super().unsubscribe(channels)
+
+    async def on_shutdown(self) -> None:
+        """Flush and clear active subscriptions with shielded cancellation cleanup."""
+        with anyio.CancelScope(shield=True):
+            await super().on_shutdown()
+
+    async def stream_events(self) -> AsyncGenerator[tuple[str, bytes], None]:
+        """Yield (channel, data) events with shielded cleanup on SSE disconnect."""
+        queue = self._register_stream_queue()
+        try:
+            while self._running:
+                item = await queue.get()
+                if item is None:
+                    break
+                channel, payload = item
+                if channel in self._subscribed_channels:
+                    yield channel, payload
+        finally:
+            with anyio.CancelScope(shield=True):
+                self._unregister_stream_queue(queue)
+
+
+if TYPE_CHECKING:
+
+    class ChannelsBackend(_ChannelsBackendImpl, _LitestarChannelsBackend):
+        """Litestar channels pub/sub backend adapter with cancellation shielding and capability bridges."""
+
+
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "ChannelsBackend": HostBindingSpec(
+            impl_cls=_ChannelsBackendImpl,
+            host_module="litestar.channels.backends.base",
+            host_attr="ChannelsBackend",
+            package="litestar",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)
