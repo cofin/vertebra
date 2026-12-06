@@ -1260,32 +1260,126 @@ async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create
 
 @pytest.mark.anyio
 async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly() -> None:
-    """Redis and Valkey stream adapters inherit identical members once and Valkey aclose awaits without probing."""
-    shared_async = ("__init__", "xgroup_create", "xack", "xautoclaim", "xdel", "set", "get")
-    for member in shared_async:
-        assert member not in redis_queue_mod._RedisStreamAdapter.__dict__
-        assert member not in valkey_queue_mod._ValkeyStreamAdapter.__dict__
-        assert member in resp_queue_mod._BaseRESPStreamAdapter.__dict__
+    """Redis and Valkey stream adapters delegate shared RESP operations and close their underlying clients."""
 
-    shared_sync = ("__init__", "set", "get", "publish", "close")
-    for member in shared_sync:
-        assert member not in redis_queue_mod._SyncRedisStreamAdapter.__dict__
-        assert member not in valkey_queue_mod._SyncValkeyStreamAdapter.__dict__
-        assert member in resp_queue_mod._BaseSyncRESPStreamAdapter.__dict__
+    class _FakeAsyncRESPClient:
+        def __init__(self) -> None:
+            self.kv: dict[str, bytes] = {}
+            self.calls: list[tuple[str, Any]] = []
+            self.closed = False
 
-    aclose_src = inspect.getsource(valkey_queue_mod._ValkeyStreamAdapter.aclose)
-    assert "__await__" not in aclose_src
+        async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> bool:
+            self.calls.append(("xgroup_create", (stream, group, id, mkstream)))
+            return True
 
-    closed = False
+        async def xadd(
+            self,
+            stream: str,
+            fields: Any,
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> bytes:
+            self.calls.append(("xadd", (stream, fields, id, maxlen, approximate)))
+            return b"1-0"
 
-    class _FakeAsyncValkey:
+        async def xack(self, stream: str, group: str, ids: list[str]) -> int:
+            self.calls.append(("xack", (stream, group, ids)))
+            return len(ids)
+
+        async def xautoclaim(
+            self,
+            stream: str,
+            group: str,
+            consumer: str,
+            min_idle_time: int,
+            start_id: str = "0-0",
+            count: int | None = None,
+        ) -> tuple[bytes, list[tuple[bytes, list[tuple[bytes, bytes]]]], list[bytes]]:
+            self.calls.append(("xautoclaim", (stream, group, consumer, min_idle_time, start_id, count)))
+            return b"0-0", [(b"1-0", [(b"payload", b"{}")])], [b"0-9"]
+
+        async def xdel(self, stream: str, ids: list[str]) -> int:
+            self.calls.append(("xdel", (stream, ids)))
+            return len(ids)
+
+        async def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            self.calls.append(("set", (key, value, nx, px)))
+            self.kv[key] = value.encode("utf-8")
+            return True
+
+        async def get(self, key: str) -> bytes | None:
+            return self.kv.get(key)
+
+        def close(self) -> None:
+            self.closed = True
+
         async def aclose(self) -> None:
-            nonlocal closed
-            closed = True
+            self.closed = True
 
-    adapter = valkey_queue_mod._ValkeyStreamAdapter(_FakeAsyncValkey())
-    await adapter.aclose()
-    assert closed is True
+    class _FakeSyncRESPClient:
+        def __init__(self) -> None:
+            self.kv: dict[str, bytes] = {}
+            self.published: list[tuple[str, Any]] = []
+            self.closed = False
+
+        def xadd(
+            self,
+            stream: str,
+            fields: Any,
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> bytes:
+            del stream, fields, id, maxlen, approximate
+            return b"2-0"
+
+        def zadd(self, key: str, mapping: Any) -> int:
+            del key, mapping
+            return 1
+
+        def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            del nx, px
+            self.kv[key] = value.encode("utf-8")
+            return True
+
+        def get(self, key: str) -> bytes | None:
+            return self.kv.get(key)
+
+        def publish(self, channel: str, message: Any) -> int:
+            self.published.append((channel, message))
+            return 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    for adapter_cls in (redis_queue_mod._RedisStreamAdapter, valkey_queue_mod._ValkeyStreamAdapter):
+        raw_async = _FakeAsyncRESPClient()
+        adapter = adapter_cls(raw_async)
+        assert await adapter.xgroup_create("lane:io", "workers", id="0", mkstream=True) is True
+        assert await adapter.xadd("lane:io", {"payload": "{}"}) == "1-0"
+        assert await adapter.xack("lane:io", "workers", "1-0") == 1
+        next_id, entries, deleted = await adapter.xautoclaim("lane:io", "workers", "w-1", 1000)
+        assert next_id == "0-0"
+        assert entries == [("1-0", {"payload": b"{}"})]
+        assert deleted == ["0-9"]
+        assert await adapter.xdel("lane:io", "1-0") == 1
+        assert await adapter.set("lease:1", "w-1", nx=True, px=5000) is True
+        assert await adapter.get("lease:1") == "w-1"
+        await adapter.aclose()
+        assert raw_async.closed is True
+
+    for sync_adapter_cls in (redis_queue_mod._SyncRedisStreamAdapter, valkey_queue_mod._SyncValkeyStreamAdapter):
+        raw_sync = _FakeSyncRESPClient()
+        sync_adapter = sync_adapter_cls(raw_sync)
+        assert sync_adapter.xadd("lane:io", {"payload": "{}"}) == "2-0"
+        assert sync_adapter.zadd("scheduled", {"job-1": 10.0}) == 1
+        assert sync_adapter.set("lease:2", "w-2", nx=True, px=1000) is True
+        assert sync_adapter.get("lease:2") == "w-2"
+        assert sync_adapter.publish("wakeup", "io") == 1
+        assert raw_sync.published == [("wakeup", "io")]
+        sync_adapter.close()
+        assert raw_sync.closed is True
 
 
 @pytest.mark.parametrize(

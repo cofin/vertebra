@@ -76,11 +76,6 @@ class BaseKeyValueStore(_StoreBase):
         """Keyspace prefix prepended to every stored key."""
         return self._key_prefix
 
-    @property
-    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
-        """Underlying ordered L1 cache entries mapping."""
-        return self._l1_cache
-
     @classmethod
     def from_valkey(
         cls,
@@ -262,6 +257,11 @@ class BaseKeyValueStore(_StoreBase):
         """Close the underlying driver when configured."""
         if self._driver is not None:
             await self._driver.close()
+
+    @property
+    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
+        """Underlying ordered L1 cache entries mapping."""
+        return self._l1_cache
 
     def _make_key(self, key: str) -> str:
         """Return the driver key <key_prefix>:<key>."""

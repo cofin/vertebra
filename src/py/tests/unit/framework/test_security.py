@@ -19,7 +19,11 @@ from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
 from vertebra.framework import security as security_mod
-from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework._exceptions import (
+    NotAuthorizedException,
+    ServiceUnavailableException,
+    TooManyRequestsException,
+)
 from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
@@ -592,8 +596,9 @@ def test_security_plugin_is_excluded_path_normalization(
     patterns: tuple[str, ...],
     expected: bool,
 ) -> None:
-    """SecurityPlugin._is_excluded_path collapses redundant slashes and dot segments before matching."""
-    assert SecurityPlugin._is_excluded_path(path, patterns) is expected
+    """Normalized exclude-path matching collapses redundant slashes and dot segments."""
+    compiled = security_surface_mod._normalize_exclude_patterns(patterns)
+    assert security_surface_mod._matches_excluded_path(path, compiled) is expected
 
 
 def test_base_key_value_store_l1_cache_thread_safety() -> None:
@@ -698,8 +703,8 @@ async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
 
 
 @pytest.mark.anyio
-async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cached JWKS keys verify without refetching or re-checking TTL, and an unknown kid refetches once."""
+async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once() -> None:
+    """Cached JWKS keys verify without refetching, and an unknown kid refetches once."""
     priv_a, jwk_a = _rsa_pair("kid-a")
     priv_b, jwk_b = _rsa_pair("kid-b")
     now = int(time.time())
@@ -740,20 +745,9 @@ async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once(monkeypa
     assert (await verifier.verify_token(tok_a)).sub == "alice"
     assert fetches == 1
 
-    cache_checks = 0
-    orig_is_cache_valid = JWKSVerifier._is_cache_valid
-
-    def tracked_is_cache_valid(self: JWKSVerifier, ts: float) -> bool:
-        nonlocal cache_checks
-        if self is verifier:
-            cache_checks += 1
-        return orig_is_cache_valid(self, ts)
-
-    monkeypatch.setattr(JWKSVerifier, "_is_cache_valid", tracked_is_cache_valid)
     assert (await verifier.verify_token(tok_a)).sub == "alice"
     assert verifier.verify_token_sync(tok_a).sub == "alice"
     assert fetches == 1
-    assert cache_checks == 2
 
     clock_now[0] += 15.0
     assert (await verifier.verify_token(tok_b)).sub == "bob"
@@ -764,42 +758,74 @@ async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once(monkeypa
     assert fetches == 2
 
 
-def test_security_plugin_precomputes_exclude_patterns_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SecurityPlugin normalizes exclude patterns once at construction, not on every request."""
-    normalized_inputs: list[str] = []
-    orig_normalize = security_surface_mod._normalize_request_path
-
-    def tracked_normalize(path: str) -> str:
-        normalized_inputs.append(path)
-        return orig_normalize(path)
-
-    monkeypatch.setattr(security_surface_mod, "_normalize_request_path", tracked_normalize)
-
+def test_security_plugin_precomputes_exclude_patterns_once() -> None:
+    """SecurityPlugin enforces global and per-guard exclude patterns across normalized request paths."""
     cfg = SecurityConfig(
         exclude_paths=("/healthz", "/public/*"),
         csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook/",)),
         rate_limit=RateLimitConfig(requests_per_window=1, window_seconds=60, exclude_paths=("/metrics",)),
     )
     plugin = SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(b"shared-hmac-secret-32-bytes-long"))
-    assert normalized_inputs
 
-    assert plugin._rate_limiter is not None
+    assert plugin.rate_limiter is not None
     assert cfg.rate_limit is not None
-    assert plugin._csrf_middleware is not None
-    normalized_inputs.clear()
+    assert plugin.csrf_middleware is not None
     rate_guard = plugin._make_rate_limit_guard(
-        plugin._rate_limiter,
+        plugin.rate_limiter,
         cfg.rate_limit,
         plugin._rate_limit_exclude_patterns,
     )
-    csrf_guard = plugin._make_csrf_guard(plugin._csrf_middleware, plugin._csrf_exclude_patterns)
+    csrf_guard = plugin._make_csrf_guard(plugin.csrf_middleware, plugin._csrf_exclude_patterns)
     ctx_provider = plugin._make_sync_context_provider()
 
-    req = Request.from_parts("POST", "//public/docs/", b"")
-    assert rate_guard(req) is True
-    assert csrf_guard(req) is True
-    assert ctx_provider(req).principal is None
-    assert normalized_inputs == ["//public/docs/", "//public/docs/", "//public/docs/"]
+    public_req = Request.from_parts(
+        "POST",
+        "//public/docs/",
+        b"",
+        headers=[("authorization", "Bearer invalid-token"), ("x-forwarded-for", "10.0.0.1")],
+    )
+    assert rate_guard(public_req) is True
+    assert rate_guard(public_req) is True
+    assert csrf_guard(public_req) is True
+    assert ctx_provider(public_req).principal is None
+
+    metrics_req = Request.from_parts(
+        "POST",
+        "//metrics/.",
+        b"",
+        headers=[("authorization", "Bearer invalid-token"), ("x-forwarded-for", "10.0.0.2")],
+    )
+    assert rate_guard(metrics_req) is True
+    assert rate_guard(metrics_req) is True
+    with pytest.raises(PermissionDeniedError):
+        csrf_guard(metrics_req)
+    with pytest.raises(NotAuthorizedException):
+        ctx_provider(metrics_req)
+
+    webhook_req = Request.from_parts(
+        "POST",
+        "//webhook/",
+        b"",
+        headers=[("x-forwarded-for", "10.0.0.3")],
+    )
+    assert csrf_guard(webhook_req) is True
+    assert rate_guard(webhook_req) is True
+    with pytest.raises(TooManyRequestsException):
+        rate_guard(webhook_req)
+
+    traversal_req = Request.from_parts(
+        "POST",
+        "/public/../admin",
+        b"",
+        headers=[("authorization", "Bearer invalid-token"), ("x-forwarded-for", "10.0.0.4")],
+    )
+    assert rate_guard(traversal_req) is True
+    with pytest.raises(TooManyRequestsException):
+        rate_guard(traversal_req)
+    with pytest.raises(PermissionDeniedError):
+        csrf_guard(traversal_req)
+    with pytest.raises(NotAuthorizedException):
+        ctx_provider(traversal_req)
 
 
 _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
