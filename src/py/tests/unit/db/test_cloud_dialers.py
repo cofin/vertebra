@@ -77,7 +77,7 @@ from vertebra.db.driver import (
     AzureEntraTokenProvider,
     DatabaseTokenProvider,
 )
-from vertebra.db.driver._cloud_auth import _sign_sigv4_presigned_token
+from vertebra.db.driver._aws_auth import _sign_sigv4_presigned_token
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes

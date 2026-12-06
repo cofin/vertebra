@@ -10,8 +10,9 @@ from urllib.parse import urlparse
 import msgspec
 
 from vertebra._vertebra import DatabaseError
-from vertebra.db.driver._cloud_auth import AZURE_REDIS_SCOPE, AzureEntraTokenProvider, DatabaseTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_REDIS_SCOPE, DatabaseTokenProvider
 from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 

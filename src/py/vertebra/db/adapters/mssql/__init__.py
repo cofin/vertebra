@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
     from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
     from vertebra.db.arrow import ArrowCursor
-    from vertebra.db.driver._cloud_auth import AzureEntraTokenProvider
+    from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 
 __all__ = (
     "MSSQL_DIALECT_TAG",
@@ -37,7 +37,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.mssql.driver",
     "vertebra.db.adapters.mssql.pipeline",
     "vertebra.db.arrow",
-    "vertebra.db.driver._cloud_auth",
+    "vertebra.db.driver._entra_auth",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -45,7 +45,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "AsyncMSSQLDriver"),
     "AsyncMSSQLPipeline": ("vertebra.db.adapters.mssql.pipeline", "AsyncMSSQLPipeline"),
-    "AzureEntraTokenProvider": ("vertebra.db.driver._cloud_auth", "AzureEntraTokenProvider"),
+    "AzureEntraTokenProvider": ("vertebra.db.driver._entra_auth", "AzureEntraTokenProvider"),
     "MSSQLConfig": ("vertebra.db.adapters.mssql.config", "MSSQLConfig"),
     "MSSQLCore": ("vertebra.db.adapters.mssql.core", "MSSQLCore"),
     "SyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "SyncMSSQLDriver"),

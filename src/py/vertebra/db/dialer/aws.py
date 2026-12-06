@@ -18,11 +18,8 @@ from vertebra.db.dialer._base import (
     validate_dialer_non_empty,
     validate_dialer_port,
 )
-from vertebra.db.driver._cloud_auth import (
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
-    DatabaseTokenProvider,
-)
+from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 _POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
