@@ -19,18 +19,34 @@ __all__ = (
 _PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
 
 
-class SyncSQLitePipeline:
-    """Synchronous delayed-commit query pipeline batching operations on `SyncSQLiteDriver`."""
+class _SQLitePipelineBase[DriverT]:
+    """Shared no-I/O state and operation queueing for SQLite pipelines."""
 
     __slots__ = ("_driver", "_failed", "_ops", "_owns_tx", "_savepoint_name")
 
-    def __init__(self, driver: SyncSQLiteDriver) -> None:
-        """Initialize a synchronous pipeline bound to the given SQLite driver."""
-        self._driver = driver
+    def __init__(self, driver: DriverT) -> None:
+        """Initialize a pipeline bound to the given SQLite driver."""
+        self._driver: DriverT = driver
         self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None]] = []
         self._owns_tx: bool = False
         self._savepoint_name: str | None = None
         self._failed: bool = False
+
+    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
+        """Queue a DML or DDL statement for batched execution."""
+        self._ops.append(("execute", sql, parameters))
+
+    def select(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
+        """Queue a row-returning query for batched selection."""
+        self._ops.append(("select", sql, parameters))
+
+
+class SyncSQLitePipeline(_SQLitePipelineBase["SyncSQLiteDriver"]):
+    """Synchronous delayed-commit query pipeline batching operations on `SyncSQLiteDriver`."""
+
+    __slots__ = ()
+
+    _driver: SyncSQLiteDriver
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
@@ -48,7 +64,6 @@ class SyncSQLitePipeline:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Flush remaining operations and commit on clean exit, or roll back pipeline scope on error."""
-        _ = (exc, tb)
         if exc_type is not None or self._failed:
             self._ops.clear()
             self._rollback_scope()
@@ -61,14 +76,6 @@ class SyncSQLitePipeline:
                 self._rollback_scope()
                 raise
         self._commit_scope()
-
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for batched execution."""
-        self._ops.append(("execute", sql, parameters))
-
-    def select(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a row-returning query for batched selection."""
-        self._ops.append(("select", sql, parameters))
 
     def results(self) -> list[Any]:
         """Flush queued pipeline operations and return their ordered results."""
@@ -102,18 +109,12 @@ class SyncSQLitePipeline:
             self._driver.rollback()
 
 
-class AsyncSQLitePipeline:
+class AsyncSQLitePipeline(_SQLitePipelineBase["AsyncSQLiteDriver"]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncSQLiteDriver`."""
 
-    __slots__ = ("_driver", "_failed", "_ops", "_owns_tx", "_savepoint_name")
+    __slots__ = ()
 
-    def __init__(self, driver: AsyncSQLiteDriver) -> None:
-        """Initialize an asynchronous pipeline bound to the given SQLite driver."""
-        self._driver = driver
-        self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None]] = []
-        self._owns_tx: bool = False
-        self._savepoint_name: str | None = None
-        self._failed: bool = False
+    _driver: AsyncSQLiteDriver
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""
@@ -131,7 +132,6 @@ class AsyncSQLitePipeline:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Flush remaining operations and commit on clean exit, or roll back pipeline scope on error."""
-        _ = (exc, tb)
         if exc_type is not None or self._failed:
             self._ops.clear()
             with CancelScope(shield=True):
@@ -146,14 +146,6 @@ class AsyncSQLitePipeline:
                     await self._rollback_scope()
                 raise
         await self._commit_scope()
-
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for batched execution."""
-        self._ops.append(("execute", sql, parameters))
-
-    def select(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a row-returning query for batched selection."""
-        self._ops.append(("select", sql, parameters))
 
     async def results(self) -> list[Any]:
         """Flush queued pipeline operations asynchronously and return their ordered results."""

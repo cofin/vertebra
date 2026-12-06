@@ -16,14 +16,8 @@ __all__ = (
 )
 
 
-class SyncMySQLPipeline:
-    """Synchronous batch pipeline for `SyncMySQLDriver`.
-
-    Queues `execute()` and `select()` operations and runs them inside an outer
-    transaction or nested `SAVEPOINT` when `results()` is invoked or on clean
-    context exit, committing or releasing the savepoint on clean exit and
-    discarding unexecuted ops and rolling back on error.
-    """
+class _MySQLPipelineBase[DriverT]:
+    """Shared no-I/O state and operation queueing for MySQL and MariaDB pipelines."""
 
     __slots__ = (
         "_driver",
@@ -34,38 +28,14 @@ class SyncMySQLPipeline:
         "_settled",
     )
 
-    def __init__(self, driver: SyncMySQLDriver) -> None:
-        self._driver = driver
+    def __init__(self, driver: DriverT) -> None:
+        """Initialize a pipeline bound to the given MySQL driver."""
+        self._driver: DriverT = driver
         self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None]] = []
         self._failed: bool = False
         self._owns_tx: bool = False
         self._savepoint_name: str | None = None
         self._settled: bool = False
-
-    def __enter__(self) -> Self:
-        self._failed = False
-        self._settled = False
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        _ = (exc_val, exc_tb)
-        if exc_type is not None or self._failed:
-            self._ops.clear()
-            self._rollback_scope()
-            return
-        if self._ops:
-            try:
-                self.results()
-            except BaseException:
-                self._ops.clear()
-                self._rollback_scope()
-                raise
-        self._commit_scope()
 
     def execute(
         self,
@@ -82,6 +52,46 @@ class SyncMySQLPipeline:
     ) -> None:
         """Queue a `SELECT` statement to return `list[dict[str, Any]]`."""
         self._ops.append(("select", sql, parameters))
+
+
+class SyncMySQLPipeline(_MySQLPipelineBase["SyncMySQLDriver"]):
+    """Synchronous batch pipeline for `SyncMySQLDriver`.
+
+    Queues `execute()` and `select()` operations and runs them inside an outer
+    transaction or nested `SAVEPOINT` when `results()` is invoked or on clean
+    context exit, committing or releasing the savepoint on clean exit and
+    discarding unexecuted ops and rolling back on error.
+    """
+
+    __slots__ = ()
+
+    _driver: SyncMySQLDriver
+
+    def __enter__(self) -> Self:
+        """Enter the synchronous pipeline context."""
+        self._failed = False
+        self._settled = False
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> None:
+        """Flush queued operations and commit on clean exit, or discard and roll back on error."""
+        if exc_type is not None or self._failed:
+            self._ops.clear()
+            self._rollback_scope()
+            return
+        if self._ops:
+            try:
+                self.results()
+            except BaseException:
+                self._ops.clear()
+                self._rollback_scope()
+                raise
+        self._commit_scope()
 
     def results(self) -> list[Any]:
         """Execute all queued operations in order and return their results."""
@@ -144,7 +154,7 @@ class SyncMySQLPipeline:
             self._driver.rollback()
 
 
-class AsyncMySQLPipeline:
+class AsyncMySQLPipeline(_MySQLPipelineBase["AsyncMySQLDriver"]):
     """Asynchronous batch pipeline for `AsyncMySQLDriver`.
 
     Queues `execute()` and `select()` operations and runs them inside an outer
@@ -153,24 +163,12 @@ class AsyncMySQLPipeline:
     discarding unexecuted ops and rolling back on error.
     """
 
-    __slots__ = (
-        "_driver",
-        "_failed",
-        "_ops",
-        "_owns_tx",
-        "_savepoint_name",
-        "_settled",
-    )
+    __slots__ = ()
 
-    def __init__(self, driver: AsyncMySQLDriver) -> None:
-        self._driver = driver
-        self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None]] = []
-        self._failed: bool = False
-        self._owns_tx: bool = False
-        self._savepoint_name: str | None = None
-        self._settled: bool = False
+    _driver: AsyncMySQLDriver
 
     async def __aenter__(self) -> Self:
+        """Enter the asynchronous pipeline context."""
         self._failed = False
         self._settled = False
         return self
@@ -181,7 +179,7 @@ class AsyncMySQLPipeline:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
-        _ = (exc_val, exc_tb)
+        """Flush queued operations and commit on clean exit, or discard and roll back on error."""
         if exc_type is not None or self._failed:
             self._ops.clear()
             with CancelScope(shield=True):
@@ -196,22 +194,6 @@ class AsyncMySQLPipeline:
                     await self._rollback_scope()
                 raise
         await self._commit_scope()
-
-    def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a DML or DDL statement to return an affected row count."""
-        self._ops.append(("execute", sql, parameters))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a `SELECT` statement to return `list[dict[str, Any]]`."""
-        self._ops.append(("select", sql, parameters))
 
     async def results(self) -> list[Any]:
         """Execute all queued operations in order and return their results."""

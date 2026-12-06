@@ -31,8 +31,8 @@ class _QueuedMSSQLOperation(FrozenBaseStruct, frozen=True, gc=True):
     """Optional bound parameters."""
 
 
-class SyncMSSQLPipeline:
-    """Synchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
+class _MSSQLPipelineBase[DriverT]:
+    """Shared no-I/O state and operation queueing for SQL Server pipelines."""
 
     __slots__ = (
         "_driver",
@@ -44,38 +44,15 @@ class SyncMSSQLPipeline:
         "_tx_active",
     )
 
-    def __init__(self, driver: SyncMSSQLDriver) -> None:
-        self._driver = driver
+    def __init__(self, driver: DriverT) -> None:
+        """Initialize a pipeline bound to the given SQL Server driver."""
+        self._driver: DriverT = driver
         self._queue: list[_QueuedMSSQLOperation] = []
         self._tx_active: bool = False
         self._owns_outer_tx: bool = False
         self._savepoint_name: str | None = None
         self._savepoint_seq: int = 0
         self._failed: bool = False
-
-    def __enter__(self) -> Self:
-        """Enter the synchronous pipeline context."""
-        self._failed = False
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Flush queued operations and commit on clean exit, or discard and roll back on error."""
-        _ = (exc, tb)
-        if exc_type is not None or self._failed:
-            self._queue.clear()
-            if self._tx_active:
-                self._rollback_active()
-            return
-        if self._queue:
-            try:
-                self.results()
-            except BaseException:
-                self._queue.clear()
-                if self._tx_active:
-                    self._rollback_active()
-                raise
-        if self._tx_active:
-            self._commit_active()
 
     def execute(
         self,
@@ -92,6 +69,37 @@ class SyncMSSQLPipeline:
     ) -> None:
         """Queue a row-returning `SELECT` statement for batched pipeline execution."""
         self._queue.append(_QueuedMSSQLOperation(kind="select", sql=sql, parameters=parameters))
+
+
+class SyncMSSQLPipeline(_MSSQLPipelineBase["SyncMSSQLDriver"]):
+    """Synchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
+
+    __slots__ = ()
+
+    _driver: SyncMSSQLDriver
+
+    def __enter__(self) -> Self:
+        """Enter the synchronous pipeline context."""
+        self._failed = False
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Flush queued operations and commit on clean exit, or discard and roll back on error."""
+        if exc_type is not None or self._failed:
+            self._queue.clear()
+            if self._tx_active:
+                self._rollback_active()
+            return
+        if self._queue:
+            try:
+                self.results()
+            except BaseException:
+                self._queue.clear()
+                if self._tx_active:
+                    self._rollback_active()
+                raise
+        if self._tx_active:
+            self._commit_active()
 
     def results(self) -> list[Any]:
         """Execute all queued pipeline operations inside a delayed-commit transaction or savepoint."""
@@ -151,27 +159,12 @@ class SyncMSSQLPipeline:
             self._savepoint_name = None
 
 
-class AsyncMSSQLPipeline:
+class AsyncMSSQLPipeline(_MSSQLPipelineBase["AsyncMSSQLDriver"]):
     """Asynchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
 
-    __slots__ = (
-        "_driver",
-        "_failed",
-        "_owns_outer_tx",
-        "_queue",
-        "_savepoint_name",
-        "_savepoint_seq",
-        "_tx_active",
-    )
+    __slots__ = ()
 
-    def __init__(self, driver: AsyncMSSQLDriver) -> None:
-        self._driver = driver
-        self._queue: list[_QueuedMSSQLOperation] = []
-        self._tx_active: bool = False
-        self._owns_outer_tx: bool = False
-        self._savepoint_name: str | None = None
-        self._savepoint_seq: int = 0
-        self._failed: bool = False
+    _driver: AsyncMSSQLDriver
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context."""
@@ -180,7 +173,6 @@ class AsyncMSSQLPipeline:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Flush queued operations and commit on clean exit, or discard and roll back on error."""
-        _ = (exc, tb)
         if exc_type is not None or self._failed:
             self._queue.clear()
             if self._tx_active:
@@ -198,22 +190,6 @@ class AsyncMSSQLPipeline:
                 raise
         if self._tx_active:
             await self._commit_active()
-
-    def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a DML or DDL statement for batched pipeline execution."""
-        self._queue.append(_QueuedMSSQLOperation(kind="execute", sql=sql, parameters=parameters))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a row-returning `SELECT` statement for batched pipeline execution."""
-        self._queue.append(_QueuedMSSQLOperation(kind="select", sql=sql, parameters=parameters))
 
     async def results(self) -> list[Any]:
         """Execute all queued pipeline operations asynchronously inside a transaction or savepoint."""
