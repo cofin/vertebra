@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import logging
 from collections.abc import AsyncGenerator, Awaitable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -57,8 +56,6 @@ __all__ = (
 type SyncBrokerTransport = SyncSHMBrokerTransport | SyncBrokerLeaseSource
 type AsyncBrokerTransport = AsyncSHMBrokerTransport | AsyncBrokerLeaseSource
 
-logger = logging.getLogger(__name__)
-
 SQLSPEC_PLUGIN_PRIORITY: int = -5800
 SQLSPEC_STATE_KEY: str = "sqlspec"
 
@@ -102,6 +99,15 @@ class _BaseProxyConfig:
     _DEFAULT_DSN: ClassVar[str] = "sqlite:///:memory:"
     config: Any
     extension_config: dict[str, Any]
+    broker: Any
+    provider: Any
+    bind_key: str | None
+    statement_config: Any
+
+    if TYPE_CHECKING:
+
+        @property
+        def is_replica(self) -> bool: ...
 
     @property
     def dsn(self) -> str:
@@ -230,11 +236,7 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a read/write routing session using proxied replica groups or wrapped configuration."""
-        if (
-            getattr(self, "_replica_groups", None)
-            or getattr(self, "provider", None) is not None
-            or getattr(self, "broker", None) is not None
-        ):
+        if getattr(self, "_replica_groups", None) or self.provider is not None or self.broker is not None:
             return cast("Any", super()).provide_routing_session(
                 *args,
                 replica_group=replica_group,
@@ -314,14 +316,13 @@ class _BaseProxyConfig:
         is_replica: bool | None = None,
         extra_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        target = cast("Any", self)
-        target.config = config
+        self.config = config
         if isinstance(broker, _BaseSQLSpecProvider):
-            target.provider = provider or broker
-            target.broker = broker.broker
+            self.provider = provider or broker
+            self.broker = broker.broker
         else:
-            target.provider = provider
-            target.broker = broker
+            self.provider = provider
+            self.broker = broker
         resolved_bind_key = bind_key or getattr(config, "bind_key", "default")
         stmt_cfg = statement_config or getattr(config, "statement_config", None)
         driver_feats = extra_kwargs.pop("driver_features", None)
@@ -347,22 +348,21 @@ class _BaseProxyConfig:
         worker_pid: int | None = None,
         statement_config: Any = None,
     ) -> Any:
-        target = cast("Any", self)
-        resolved_bind_key = getattr(self, "bind_key", None) or "default"
-        if target.provider is None:
-            target.provider = provider_cls(target.config, broker=target.broker, pool_name=resolved_bind_key)
+        resolved_bind_key = self.bind_key or "default"
+        if self.provider is None:
+            self.provider = provider_cls(self.config, broker=self.broker, pool_name=resolved_bind_key)
         return context_cls(
-            target.provider,
-            broker=target.broker,
+            self.provider,
+            broker=self.broker,
             pool_name=resolved_bind_key,
             worker_pid=worker_pid,
-            statement_config=statement_config or getattr(self, "statement_config", None),
-            dialect=getattr(target.config, "dialect", None),
+            statement_config=statement_config or self.statement_config,
+            dialect=getattr(self.config, "dialect", None),
         )
 
     def _derive_proxy_pool(self, overrides: dict[str, Any]) -> Any:
         cls: Any = type(self)
-        ext_cfg = getattr(self, "extension_config", None)
+        ext_cfg = self.extension_config
         fn = getattr(self.config, "derive_pool", None)
         if callable(fn):
             derived = fn(**overrides)
@@ -378,9 +378,9 @@ class _BaseProxyConfig:
                 self.config,
                 broker=self.broker,
                 provider=self.provider,
-                bind_key=overrides.get("bind_key", getattr(self, "bind_key", None)),
+                bind_key=overrides.get("bind_key", self.bind_key),
                 extension_config=overrides.get("extension_config", ext_cfg),
-                is_replica=bool(overrides.get("is_replica", getattr(self, "is_replica", False))),
+                is_replica=bool(overrides.get("is_replica", self.is_replica)),
             )
         return self
 
@@ -392,7 +392,7 @@ class _BaseProxyConfig:
                 fn(),
                 broker=self.broker,
                 provider=self.provider,
-                extension_config=getattr(self, "extension_config", None),
+                extension_config=self.extension_config,
             )
         return self
 
@@ -401,7 +401,6 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
     """Generic synchronous SQLSpec proxy configuration preserving inner SyncConfigT types."""
 
     __slots__ = ("broker", "config", "provider")
-    _DEFAULT_DSN: ClassVar[str] = "sqlite:///:memory:"
     is_async: ClassVar[bool] = False
     supports_connection_pooling: ClassVar[bool] = True
 

@@ -89,7 +89,7 @@ def _decode_wakeup_event_id(raw_payload: bytes | str) -> str | None:
     text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
     try:
         decoded = from_json(text)
-    except Exception:
+    except (ValueError, TypeError):
         return None
     if isinstance(decoded, dict) and decoded.get("spilled_to_queue") is True:
         event_id = decoded.get("event_id")
