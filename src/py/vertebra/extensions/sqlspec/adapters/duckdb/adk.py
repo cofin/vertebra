@@ -33,6 +33,8 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_sync,
     merge_scoped_state,
     resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     build_duckdb_scope_where,
@@ -849,38 +851,30 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
         super().create_tables()
         self.reconcile_schema(assume_existing=True)
 
+    @returns_when_table_missing(0)
     def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
         """Delete sessions (and child events) whose `update_time` predates `updated_before`."""
         delete_events_sql, delete_sessions_sql, params = self._delete_idle_sessions_sqls_and_params(
             updated_before, app_name
         )
-        try:
-            with self._config.provide_session() as driver:
-                driver.begin()
-                try:
-                    driver.execute(delete_events_sql, *params)
-                    rows = driver.select(delete_sessions_sql, *params)
-                    driver.commit()
-                except BaseException:
-                    with contextlib.suppress(Exception):
-                        driver.rollback()
-                    raise
-            return len(rows)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._config.provide_session() as driver:
+            driver.begin()
+            try:
+                driver.execute(delete_events_sql, *params)
+                rows = driver.select(delete_sessions_sql, *params)
+                driver.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    driver.rollback()
+                raise
+        return len(rows)
 
+    @returns_when_table_missing(None)
     def get_metadata(self, key: str) -> str | None:
         """Fetch an internal ADK metadata string synchronously."""
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                val = driver.select_value_or_none(self._get_metadata_sql(), key)
-            return str(val) if val is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._provide_replica_session(primary=False) as driver:
+            val = driver.select_value_or_none(self._get_metadata_sql(), key)
+        return str(val) if val is not None else None
 
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -938,38 +932,30 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
         await super().create_tables()
         await self.reconcile_schema(assume_existing=True)
 
+    @returns_when_table_missing_async(0)
     async def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
         """Delete sessions (and child events) whose `update_time` predates `updated_before`."""
         delete_events_sql, delete_sessions_sql, params = self._delete_idle_sessions_sqls_and_params(
             updated_before, app_name
         )
-        try:
-            async with self._config.provide_session() as driver:
-                await driver.begin()
-                try:
-                    await driver.execute(delete_events_sql, *params)
-                    rows = await driver.select(delete_sessions_sql, *params)
-                    await driver.commit()
-                except BaseException:
-                    with contextlib.suppress(Exception):
-                        await driver.rollback()
-                    raise
-            return len(rows)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._config.provide_session() as driver:
+            await driver.begin()
+            try:
+                await driver.execute(delete_events_sql, *params)
+                rows = await driver.select(delete_sessions_sql, *params)
+                await driver.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await driver.rollback()
+                raise
+        return len(rows)
 
+    @returns_when_table_missing_async(None)
     async def get_metadata(self, key: str) -> str | None:
         """Fetch an internal ADK metadata string asynchronously."""
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                val = await driver.select_value_or_none(self._get_metadata_sql(), key)
-            return str(val) if val is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._provide_replica_session(primary=False) as driver:
+            val = await driver.select_value_or_none(self._get_metadata_sql(), key)
+        return str(val) if val is not None else None
 
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -1365,6 +1351,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
                 self._refresh_fts_index(driver, overwrite=True)
         return inserted
 
+    @returns_when_table_missing(list)
     def search_entries(
         self,
         query: str,
@@ -1382,36 +1369,21 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
         rows: list[dict[str, Any]] | None = None
         if vec_plan is not None:
             vec_sql, vec_params = vec_plan
-            try:
-                with self._provide_replica_session(primary=False) as driver:
-                    rows = driver.select(vec_sql, *vec_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            with self._provide_replica_session(primary=False) as driver:
+                rows = driver.select(vec_sql, *vec_params)
 
         if rows is None and fts_plan is not None:
             fts_sql, fts_params = fts_plan
-            try:
-                with self._provide_replica_session(primary=False) as driver:
-                    if self._ensure_fts_extension(driver):
-                        rows = driver.select(fts_sql, *fts_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            with self._provide_replica_session(primary=False) as driver:
+                if self._ensure_fts_extension(driver):
+                    rows = driver.select(fts_sql, *fts_params)
 
         if rows is None:
             if ilike_plan is None:
                 return []
             ilike_sql, ilike_params = ilike_plan
-            try:
-                with self._provide_replica_session(primary=False) as driver:
-                    rows = driver.select(ilike_sql, *ilike_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            with self._provide_replica_session(primary=False) as driver:
+                rows = driver.select(ilike_sql, *ilike_params)
 
         return [self._decode_memory_row(row) for row in (rows or ())]
 
@@ -1498,6 +1470,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
                 await self._refresh_fts_index(driver, overwrite=True)
         return inserted
 
+    @returns_when_table_missing_async(list)
     async def search_entries(
         self,
         query: str,
@@ -1515,36 +1488,21 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
         rows: list[dict[str, Any]] | None = None
         if vec_plan is not None:
             vec_sql, vec_params = vec_plan
-            try:
-                async with self._provide_replica_session(primary=False) as driver:
-                    rows = await driver.select(vec_sql, *vec_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            async with self._provide_replica_session(primary=False) as driver:
+                rows = await driver.select(vec_sql, *vec_params)
 
         if rows is None and fts_plan is not None:
             fts_sql, fts_params = fts_plan
-            try:
-                async with self._provide_replica_session(primary=False) as driver:
-                    if await self._ensure_fts_extension(driver):
-                        rows = await driver.select(fts_sql, *fts_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            async with self._provide_replica_session(primary=False) as driver:
+                if await self._ensure_fts_extension(driver):
+                    rows = await driver.select(fts_sql, *fts_params)
 
         if rows is None:
             if ilike_plan is None:
                 return []
             ilike_sql, ilike_params = ilike_plan
-            try:
-                async with self._provide_replica_session(primary=False) as driver:
-                    rows = await driver.select(ilike_sql, *ilike_params)
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
+            async with self._provide_replica_session(primary=False) as driver:
+                rows = await driver.select(ilike_sql, *ilike_params)
 
         return [self._decode_memory_row(row) for row in (rows or ())]
 

@@ -31,6 +31,8 @@ from vertebra.extensions.sqlspec._adk import (
     item_embedding,
     merge_scoped_state,
     resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
     build_mysql_scope_where,
@@ -1139,6 +1141,7 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
             driver.commit()
             return int(res.rows_affected or 0)
 
+    @returns_when_table_missing(list)
     def search_entries(
         self,
         query: str,
@@ -1153,17 +1156,12 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         if validated is None:
             return []
         has_query, limit_value = validated
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                self._resolve_native_vector_sync(driver)
-                sql, params = self._build_memory_search_query(
-                    query, has_query, app_name, user_id, limit_value, scope_filter, embedding
-                )
-                rows = driver.select(sql, *params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False) as driver:
+            self._resolve_native_vector_sync(driver)
+            sql, params = self._build_memory_search_query(
+                query, has_query, app_name, user_id, limit_value, scope_filter, embedding
+            )
+            rows = driver.select(sql, *params)
         return self._decode_and_finalize_memory(rows, embedding, limit_value)
 
     def _resolve_native_vector_sync(self, driver: Any) -> bool:
@@ -1216,6 +1214,7 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
             await driver.commit()
             return int(res.rows_affected or 0)
 
+    @returns_when_table_missing_async(list)
     async def search_entries(
         self,
         query: str,
@@ -1230,17 +1229,12 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         if validated is None:
             return []
         has_query, limit_value = validated
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                await self._resolve_native_vector_async(driver)
-                sql, params = self._build_memory_search_query(
-                    query, has_query, app_name, user_id, limit_value, scope_filter, embedding
-                )
-                rows = await driver.select(sql, *params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False) as driver:
+            await self._resolve_native_vector_async(driver)
+            sql, params = self._build_memory_search_query(
+                query, has_query, app_name, user_id, limit_value, scope_filter, embedding
+            )
+            rows = await driver.select(sql, *params)
         return self._decode_and_finalize_memory(rows, embedding, limit_value)
 
     async def _resolve_native_vector_async(self, driver: Any) -> bool:

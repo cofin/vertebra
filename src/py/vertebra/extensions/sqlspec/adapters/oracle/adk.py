@@ -28,6 +28,8 @@ from vertebra.extensions.sqlspec._adk import (
     adk_settings,
     merge_scoped_state,
     resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
@@ -1466,6 +1468,7 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
             driver.commit()
         return inserted
 
+    @returns_when_table_missing(list)
     def search_entries(
         self,
         query: str,
@@ -1480,19 +1483,14 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
         if built is None:
             return []
         sql, params, post_sort_cosine, effective_limit = built
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                rows = driver.select(sql, params)
-            return self._decode_search_rows(
-                rows,
-                post_sort_cosine=post_sort_cosine,
-                embedding=embedding,
-                effective_limit=effective_limit,
-            )
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False) as driver:
+            rows = driver.select(sql, params)
+        return self._decode_search_rows(
+            rows,
+            post_sort_cosine=post_sort_cosine,
+            embedding=embedding,
+            effective_limit=effective_limit,
+        )
 
     def _memory_table_ddl(self) -> str:
         mode = _detect_storage_mode_sync(self._config, self._json_storage_override)
@@ -1532,6 +1530,7 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
             await driver.commit()
         return inserted
 
+    @returns_when_table_missing_async(list)
     async def search_entries(
         self,
         query: str,
@@ -1546,19 +1545,14 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
         if built is None:
             return []
         sql, params, post_sort_cosine, effective_limit = built
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                rows = await driver.select(sql, params)
-            return self._decode_search_rows(
-                rows,
-                post_sort_cosine=post_sort_cosine,
-                embedding=embedding,
-                effective_limit=effective_limit,
-            )
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False) as driver:
+            rows = await driver.select(sql, params)
+        return self._decode_search_rows(
+            rows,
+            post_sort_cosine=post_sort_cosine,
+            embedding=embedding,
+            effective_limit=effective_limit,
+        )
 
     async def _memory_table_ddl(self) -> str:
         mode = await _detect_storage_mode_async(self._config, self._json_storage_override)

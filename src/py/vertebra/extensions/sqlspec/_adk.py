@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
+    from typing import Protocol
 
     from sqlspec.config import DatabaseConfigProtocol
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
@@ -25,6 +27,12 @@ if TYPE_CHECKING:
     from sqlspec.extensions.adk.converters import merge_scoped_state
     from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore as _BaseAsyncADKMemoryStore
     from sqlspec.extensions.adk.memory.store import BaseSyncADKMemoryStore as _BaseSyncADKMemoryStore
+
+    class _SyncMissingTableDecorator(Protocol):
+        def __call__[F: Callable[..., Any]](self, func: F) -> F: ...
+
+    class _AsyncMissingTableDecorator(Protocol):
+        def __call__[F: Callable[..., Awaitable[Any]]](self, func: F) -> F: ...
 else:
     _memory_store_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
     _artifact_store_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk")
@@ -72,6 +80,8 @@ __all__ = (
     "item_embedding",
     "merge_scoped_state",
     "resolve_json_codecs",
+    "returns_when_table_missing",
+    "returns_when_table_missing_async",
     "rows_affected",
     "validate_event_scope",
 )
@@ -241,6 +251,60 @@ async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable
         with contextlib.suppress(Exception):
             await driver.rollback()
         raise
+
+
+def returns_when_table_missing(default: Any) -> _SyncMissingTableDecorator:
+    """Decorate a sync ADK store method to return ``default`` when its table is missing.
+
+    If ``default`` is callable, it is invoked per missing-table error so mutable
+    defaults such as ``list`` or ``dict`` are never shared across calls. Mutable
+    ``list``, ``dict``, and ``set`` instances are shallow-copied for the same reason.
+    """
+
+    def decorator[F: Callable[..., Any]](func: F) -> F:
+        @functools.wraps(func)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return func(self, *args, **kwargs)
+            except Exception as exc:
+                if self._is_table_missing(exc):
+                    return _resolve_missing_table_default(default)
+                raise
+
+        return cast("F", wrapper)
+
+    return decorator
+
+
+def returns_when_table_missing_async(default: Any) -> _AsyncMissingTableDecorator:
+    """Decorate an async ADK store method to return ``default`` when its table is missing.
+
+    If ``default`` is callable, it is invoked per missing-table error so mutable
+    defaults such as ``list`` or ``dict`` are never shared across calls. Mutable
+    ``list``, ``dict``, and ``set`` instances are shallow-copied for the same reason.
+    """
+
+    def decorator[F: Callable[..., Awaitable[Any]]](func: F) -> F:
+        @functools.wraps(func)
+        async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await func(self, *args, **kwargs)
+            except Exception as exc:
+                if self._is_table_missing(exc):
+                    return _resolve_missing_table_default(default)
+                raise
+
+        return cast("F", wrapper)
+
+    return decorator
+
+
+def _resolve_missing_table_default(default: Any) -> Any:
+    if callable(default):
+        return default()
+    if isinstance(default, list | dict | set):
+        return default.copy()
+    return default
 
 
 class _ADKAdapterHooksMixin:
@@ -710,6 +774,7 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
+    @returns_when_table_missing(None)
     def get_artifact(
         self,
         app_name: str,
@@ -722,16 +787,12 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
         sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=False
         )
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_artifact_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_artifact_row(row) if row is not None else None
 
+    @returns_when_table_missing(None)
     def get_artifact_reference(
         self,
         app_name: str,
@@ -744,44 +805,32 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
         sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=True
         )
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_artifact_ref_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_artifact_ref_row(row) if row is not None else None
 
+    @returns_when_table_missing(list)
     def list_artifact_keys(self, app_name: str, user_id: str, session_id: str | None = None) -> list[str]:
         """Return distinct sorted filenames stored under an app, user, and optional session scope."""
         sql, params = self._list_artifact_keys_sql_and_params(app_name, user_id, session_id)
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [str(self._row_field(r, "filename", 0)) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [str(self._row_field(r, "filename", 0)) for r in rows]
 
+    @returns_when_table_missing(list)
     def list_artifact_versions(
         self, app_name: str, user_id: str, filename: str, session_id: str | None = None
     ) -> list[StoredArtifact]:
         """Return ascending ``StoredArtifact`` versions for a filename."""
         sql, params = self._list_artifact_versions_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_artifact_row(r) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_artifact_row(r) for r in rows]
 
+    @returns_when_table_missing(list)
     def delete_artifact(
         self, app_name: str, user_id: str, filename: str, session_id: str | None = None
     ) -> list[StoredArtifact]:
@@ -791,77 +840,57 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
             select_sql, select_params = self._list_artifact_versions_sql_and_params(
                 app_name, user_id, filename, session_id
             )
-            try:
-                with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                    self._prepare_driver_sync(driver)
-                    driver.begin()
-                    try:
-                        rows = list(
-                            driver.select(select_sql, *adk_bind_args(select_params, unpack=self._unpack_params))
-                        )
-                        driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
-                        self._commit_sync(driver)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            driver.rollback()
-                        raise
-                return [self._decode_artifact_row(r) for r in rows]
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
-        existing = self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
-        try:
             with self._config.provide_session(**self._write_session_kwargs_map) as driver:
                 self._prepare_driver_sync(driver)
-                driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
-                self._commit_sync(driver)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+                driver.begin()
+                try:
+                    rows = list(driver.select(select_sql, *adk_bind_args(select_params, unpack=self._unpack_params)))
+                    driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
+                    self._commit_sync(driver)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        driver.rollback()
+                    raise
+            return [self._decode_artifact_row(r) for r in rows]
+        existing = self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
+            self._commit_sync(driver)
         return existing
 
+    @returns_when_table_missing(0)
     def get_next_version(self, app_name: str, user_id: str, filename: str, session_id: str | None = None) -> int:
         """Return the next sequential artifact version (``MAX(version) + 1`` or ``0``)."""
         sql, params = self._get_next_version_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                val = driver.select_value_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            val = driver.select_value_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         return 0 if val is None else int(val) + 1
 
+    @returns_when_table_missing(list)
     def delete_artifacts_older_than(self, before: datetime, app_name: str | None = None) -> list[StoredArtifact]:
         """Delete artifact rows older than ``before`` and return the removed records."""
         select_sql, delete_sql, params = self._delete_older_than_sqls_and_params(before, app_name)
-        try:
-            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                if self._transactional_artifact_delete:
-                    driver.begin()
-                    try:
-                        rows = list(driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
-                        if rows or not self._skip_empty_delete_artifacts_older_than:
-                            driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
-                        self._commit_sync(driver)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            driver.rollback()
-                        raise
-                else:
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            if self._transactional_artifact_delete:
+                driver.begin()
+                try:
                     rows = list(driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
                     if rows or not self._skip_empty_delete_artifacts_older_than:
                         driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
-                        self._commit_sync(driver)
-            return [self._decode_artifact_row(r) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+                    self._commit_sync(driver)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        driver.rollback()
+                    raise
+            else:
+                rows = list(driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
+                if rows or not self._skip_empty_delete_artifacts_older_than:
+                    driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
+                    self._commit_sync(driver)
+        return [self._decode_artifact_row(r) for r in rows]
 
 
 class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactStore[Any]):
@@ -908,6 +937,7 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
+    @returns_when_table_missing_async(None)
     async def get_artifact(
         self,
         app_name: str,
@@ -920,16 +950,12 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
         sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=False
         )
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_artifact_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_artifact_row(row) if row is not None else None
 
+    @returns_when_table_missing_async(None)
     async def get_artifact_reference(
         self,
         app_name: str,
@@ -942,44 +968,32 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
         sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=True
         )
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_artifact_ref_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_artifact_ref_row(row) if row is not None else None
 
+    @returns_when_table_missing_async(list)
     async def list_artifact_keys(self, app_name: str, user_id: str, session_id: str | None = None) -> list[str]:
         """Asynchronously list distinct artifact filenames."""
         sql, params = self._list_artifact_keys_sql_and_params(app_name, user_id, session_id)
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [str(self._row_field(r, "filename", 0)) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [str(self._row_field(r, "filename", 0)) for r in rows]
 
+    @returns_when_table_missing_async(list)
     async def list_artifact_versions(
         self, app_name: str, user_id: str, filename: str, session_id: str | None = None
     ) -> list[StoredArtifact]:
         """Asynchronously list stored ``StoredArtifact`` versions for an artifact."""
         sql, params = self._list_artifact_versions_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_artifact_row(r) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_artifact_row(r) for r in rows]
 
+    @returns_when_table_missing_async(list)
     async def delete_artifact(
         self, app_name: str, user_id: str, filename: str, session_id: str | None = None
     ) -> list[StoredArtifact]:
@@ -989,77 +1003,59 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
             select_sql, select_params = self._list_artifact_versions_sql_and_params(
                 app_name, user_id, filename, session_id
             )
-            try:
-                async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                    await self._prepare_driver_async(driver)
-                    await driver.begin()
-                    try:
-                        rows = list(
-                            await driver.select(select_sql, *adk_bind_args(select_params, unpack=self._unpack_params))
-                        )
-                        await driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
-                        await self._commit_async(driver)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            await driver.rollback()
-                        raise
-                return [self._decode_artifact_row(r) for r in rows]
-            except Exception as exc:
-                if self._is_table_missing(exc):
-                    return []
-                raise
-        existing = await self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
-        try:
             async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
                 await self._prepare_driver_async(driver)
-                await driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
-                await self._commit_async(driver)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+                await driver.begin()
+                try:
+                    rows = list(
+                        await driver.select(select_sql, *adk_bind_args(select_params, unpack=self._unpack_params))
+                    )
+                    await driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
+                    await self._commit_async(driver)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await driver.rollback()
+                    raise
+            return [self._decode_artifact_row(r) for r in rows]
+        existing = await self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            await driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
+            await self._commit_async(driver)
         return existing
 
+    @returns_when_table_missing_async(0)
     async def get_next_version(self, app_name: str, user_id: str, filename: str, session_id: str | None = None) -> int:
         """Asynchronously compute the next sequential artifact version."""
         sql, params = self._get_next_version_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            async with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                val = await driver.select_value_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            val = await driver.select_value_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         return 0 if val is None else int(val) + 1
 
+    @returns_when_table_missing_async(list)
     async def delete_artifacts_older_than(self, before: datetime, app_name: str | None = None) -> list[StoredArtifact]:
         """Asynchronously delete artifact metadata rows older than ``before`` and return removed records."""
         select_sql, delete_sql, params = self._delete_older_than_sqls_and_params(before, app_name)
-        try:
-            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                if self._transactional_artifact_delete:
-                    await driver.begin()
-                    try:
-                        rows = list(await driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
-                        if rows or not self._skip_empty_delete_artifacts_older_than:
-                            await driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
-                        await self._commit_async(driver)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            await driver.rollback()
-                        raise
-                else:
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            if self._transactional_artifact_delete:
+                await driver.begin()
+                try:
                     rows = list(await driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
                     if rows or not self._skip_empty_delete_artifacts_older_than:
                         await driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
-                        await self._commit_async(driver)
-            return [self._decode_artifact_row(r) for r in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+                    await self._commit_async(driver)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await driver.rollback()
+                    raise
+            else:
+                rows = list(await driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
+                if rows or not self._skip_empty_delete_artifacts_older_than:
+                    await driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
+                    await self._commit_async(driver)
+        return [self._decode_artifact_row(r) for r in rows]
 
 
 class AdapterSyncADKMemoryStore(_ADKMemoryStoreCore, _BaseSyncADKMemoryStore[Any]):
@@ -1104,6 +1100,7 @@ class AdapterSyncADKMemoryStore(_ADKMemoryStoreCore, _BaseSyncADKMemoryStore[Any
             self._commit_sync(driver)
         return inserted
 
+    @returns_when_table_missing(list)
     def search_entries(
         self,
         query: str,
@@ -1118,45 +1115,32 @@ class AdapterSyncADKMemoryStore(_ADKMemoryStoreCore, _BaseSyncADKMemoryStore[Any
         if built is None:
             return []
         sql, params = built
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_memory_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_memory_row(row) for row in rows]
 
+    @returns_when_table_missing(0)
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries associated with ``session_id`` owned by ``app_name`` and ``user_id``."""
         self._ensure_enabled()
         sql, params = self._delete_by_session_sql_and_params(session_id, app_name, user_id)
-        try:
-            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                self._commit_sync(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            self._commit_sync(driver)
+            return rows_affected(res)
 
+    @returns_when_table_missing(0)
     def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memory entries older than ``days`` days."""
         self._ensure_enabled()
         sql, params = self._delete_older_than_sql_and_params(days, app_name, scope)
-        try:
-            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                self._commit_sync(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            self._commit_sync(driver)
+            return rows_affected(res)
 
     def _memory_table_ddl(self) -> str | list[str]:
         """Return DDL statements creating the memory table and companion indexes."""
@@ -1205,6 +1189,7 @@ class AdapterAsyncADKMemoryStore(_ADKMemoryStoreCore, _BaseAsyncADKMemoryStore[A
             await self._commit_async(driver)
         return inserted
 
+    @returns_when_table_missing_async(list)
     async def search_entries(
         self,
         query: str,
@@ -1219,45 +1204,32 @@ class AdapterAsyncADKMemoryStore(_ADKMemoryStoreCore, _BaseAsyncADKMemoryStore[A
         if built is None:
             return []
         sql, params = built
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_memory_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_memory_row(row) for row in rows]
 
+    @returns_when_table_missing_async(0)
     async def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Asynchronously delete memory entries associated with ``session_id``."""
         self._ensure_enabled()
         sql, params = self._delete_by_session_sql_and_params(session_id, app_name, user_id)
-        try:
-            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                await self._commit_async(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            await self._commit_async(driver)
+            return rows_affected(res)
 
+    @returns_when_table_missing_async(0)
     async def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Asynchronously delete memory entries older than ``days`` days."""
         self._ensure_enabled()
         sql, params = self._delete_older_than_sql_and_params(days, app_name, scope)
-        try:
-            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                await self._commit_async(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            await self._commit_async(driver)
+            return rows_affected(res)
 
     async def _memory_table_ddl(self) -> str | list[str]:
         """Return DDL statements creating the memory table and companion indexes."""
@@ -1344,6 +1316,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
         return created
 
+    @returns_when_table_missing(None)
     def get_session(
         self,
         app_name: str,
@@ -1355,32 +1328,23 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         """Fetch an ADK session by composite key, optionally renewing ``update_time``."""
         should_renew = is_renewal_requested(renew_for)
         encoded_now = self._encode_session_timestamp(datetime.now(UTC)) if should_renew else None
-        try:
-            with self._provide_replica_session(
-                primary=renew_for is not None, **self._read_session_kwargs_map
-            ) as driver:
-                self._prepare_driver_sync(driver)
-                if should_renew:
-                    plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
-                    if isinstance(plan, ReturningStatement):
-                        row = driver.select_one_or_none(
-                            plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
-                        )
-                        self._commit_sync(driver)
-                    else:
-                        driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
-                        self._commit_sync(driver)
-                        row = driver.select_one_or_none(
-                            plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
-                        )
+        with self._provide_replica_session(primary=renew_for is not None, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            if should_renew:
+                plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
+                if isinstance(plan, ReturningStatement):
+                    row = driver.select_one_or_none(plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params))
+                    self._commit_sync(driver)
                 else:
-                    sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
-                    row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                return self._decode_session_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+                    driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    self._commit_sync(driver)
+                    row = driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+            else:
+                sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
+                row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            return self._decode_session_row(row) if row is not None else None
 
     def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Update JSON session state for a single ADK session."""
@@ -1390,6 +1354,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
+    @returns_when_table_missing(list)
     def list_sessions(
         self,
         app_name: str,
@@ -1407,15 +1372,10 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         if built is None:
             return []
         sql, params = built
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_session_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_session_row(row) for row in rows]
 
     def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete an ADK session row (and cascading/explicit events per dialect)."""
@@ -1493,6 +1453,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             merge_scopes=True,
         )
 
+    @returns_when_table_missing(list)
     def get_events(
         self,
         app_name: str,
@@ -1505,15 +1466,10 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         if limit == 0:
             return []
         sql, params = self._get_events_sql_and_params(app_name, user_id, session_id, after_timestamp, limit)
-        try:
-            with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return self._decode_event_rows(rows, limit)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            rows = list(driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return self._decode_event_rows(rows, limit)
 
     def delete_expired_events(self, before: datetime, app_name: str | None = None) -> int:
         """Delete events older than ``before``, optionally restricted to one app."""
@@ -1527,17 +1483,13 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         """Delete sessions whose ``update_time`` is older than ``updated_before``."""
         return self._delete_before_sync(self._session_table, "update_time", updated_before, app_name)
 
+    @returns_when_table_missing(None)
     def get_app_state(self, app_name: str) -> dict[str, Any] | None:
         """Fetch app-scoped ADK state for ``app_name``."""
         sql, params = self._get_app_state_sql_and_params(app_name)
-        try:
-            with self._provide_state_read_session_sync() as driver:
-                self._prepare_driver_sync(driver)
-                return self._select_state_with_driver_sync(driver, sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._provide_state_read_session_sync() as driver:
+            self._prepare_driver_sync(driver)
+            return self._select_state_with_driver_sync(driver, sql, params)
 
     def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Upsert app-scoped ADK state."""
@@ -1547,17 +1499,13 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
+    @returns_when_table_missing(None)
     def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
         """Fetch user-scoped ADK state for ``(app_name, user_id)``."""
         sql, params = self._get_user_state_sql_and_params(app_name, user_id)
-        try:
-            with self._provide_state_read_session_sync() as driver:
-                self._prepare_driver_sync(driver)
-                return self._select_state_with_driver_sync(driver, sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._provide_state_read_session_sync() as driver:
+            self._prepare_driver_sync(driver)
+            return self._select_state_with_driver_sync(driver, sql, params)
 
     def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Upsert user-scoped ADK state."""
@@ -1567,18 +1515,14 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
+    @returns_when_table_missing(None)
     def get_metadata(self, key: str) -> str | None:
         """Return a metadata value from ``adk_internal_metadata`` or ``None`` if absent."""
         sql, params = self._get_metadata_sql_and_params(key)
-        try:
-            with self._config.provide_session(**self._read_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_metadata_row(row)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        with self._config.provide_session(**self._read_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_metadata_row(row)
 
     def set_metadata(self, key: str, value: str) -> None:
         """Upsert a metadata key-value entry."""
@@ -1603,18 +1547,14 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
     def _metadata_table_ddl(self) -> str:
         return self._build_metadata_ddl()
 
+    @returns_when_table_missing(0)
     def _delete_before_sync(self, table_name: str, column_name: str, before: datetime, app_name: str | None) -> int:
         sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
-        try:
-            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                self._commit_sync(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            self._prepare_driver_sync(driver)
+            res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            self._commit_sync(driver)
+            return rows_affected(res)
 
     def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
         return implicit_write_tx_sync(driver, self._commit_sync)
@@ -1622,18 +1562,14 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
         return cast("AbstractContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
+    @returns_when_table_missing(None)
     def _select_state_with_driver_sync(
         self,
         driver: Any,
         sql: str,
         params: ADKParams,
     ) -> dict[str, Any] | None:
-        try:
-            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         if row is None:
             return None
         return self._decode_state_value(self._row_field(row, "state", 0))
@@ -1740,6 +1676,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
         return created
 
+    @returns_when_table_missing_async(None)
     async def get_session(
         self,
         app_name: str,
@@ -1751,34 +1688,27 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         """Asynchronously fetch an ADK session by composite key, optionally renewing ``update_time``."""
         should_renew = is_renewal_requested(renew_for)
         encoded_now = self._encode_session_timestamp(datetime.now(UTC)) if should_renew else None
-        try:
-            async with self._provide_replica_session(
-                primary=renew_for is not None, **self._read_session_kwargs_map
-            ) as driver:
-                await self._prepare_driver_async(driver)
-                if should_renew:
-                    plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
-                    if isinstance(plan, ReturningStatement):
-                        row = await driver.select_one_or_none(
-                            plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
-                        )
-                        await self._commit_async(driver)
-                    else:
-                        await driver.execute(
-                            plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params)
-                        )
-                        await self._commit_async(driver)
-                        row = await driver.select_one_or_none(
-                            plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
-                        )
+        async with self._provide_replica_session(
+            primary=renew_for is not None, **self._read_session_kwargs_map
+        ) as driver:
+            await self._prepare_driver_async(driver)
+            if should_renew:
+                plan = self._get_session_renew_plan(app_name, user_id, session_id, encoded_now)
+                if isinstance(plan, ReturningStatement):
+                    row = await driver.select_one_or_none(
+                        plan.sql, *adk_bind_args(plan.params, unpack=self._unpack_params)
+                    )
+                    await self._commit_async(driver)
                 else:
-                    sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
-                    row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                return self._decode_session_row(row) if row is not None else None
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+                    await driver.execute(plan.write_sql, *adk_bind_args(plan.write_params, unpack=self._unpack_params))
+                    await self._commit_async(driver)
+                    row = await driver.select_one_or_none(
+                        plan.select_sql, *adk_bind_args(plan.select_params, unpack=self._unpack_params)
+                    )
+            else:
+                sql, params = self._get_session_sql_and_params(app_name, user_id, session_id)
+                row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            return self._decode_session_row(row) if row is not None else None
 
     async def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Asynchronously update JSON session state for a single ADK session."""
@@ -1788,6 +1718,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
+    @returns_when_table_missing_async(list)
     async def list_sessions(
         self,
         app_name: str,
@@ -1805,15 +1736,10 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         if built is None:
             return []
         sql, params = built
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return [self._decode_session_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return [self._decode_session_row(row) for row in rows]
 
     async def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Asynchronously delete an ADK session row (and cascading/explicit events per dialect)."""
@@ -1893,6 +1819,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             merge_scopes=True,
         )
 
+    @returns_when_table_missing_async(list)
     async def get_events(
         self,
         app_name: str,
@@ -1905,15 +1832,10 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         if limit == 0:
             return []
         sql, params = self._get_events_sql_and_params(app_name, user_id, session_id, after_timestamp, limit)
-        try:
-            async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
-            return self._decode_event_rows(rows, limit)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            rows = list(await driver.select(sql, *adk_bind_args(params, unpack=self._unpack_params)))
+        return self._decode_event_rows(rows, limit)
 
     async def delete_expired_events(self, before: datetime, app_name: str | None = None) -> int:
         """Asynchronously delete events older than ``before``, optionally restricted to one app."""
@@ -1927,17 +1849,13 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         """Asynchronously delete sessions whose ``update_time`` is older than ``updated_before``."""
         return await self._delete_before_async(self._session_table, "update_time", updated_before, app_name)
 
+    @returns_when_table_missing_async(None)
     async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
         """Asynchronously fetch app-scoped ADK state for ``app_name``."""
         sql, params = self._get_app_state_sql_and_params(app_name)
-        try:
-            async with self._provide_state_read_session_async() as driver:
-                await self._prepare_driver_async(driver)
-                return await self._select_state_with_driver_async(driver, sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._provide_state_read_session_async() as driver:
+            await self._prepare_driver_async(driver)
+            return await self._select_state_with_driver_async(driver, sql, params)
 
     async def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Asynchronously upsert app-scoped ADK state."""
@@ -1947,17 +1865,13 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
+    @returns_when_table_missing_async(None)
     async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
         """Asynchronously fetch user-scoped ADK state for ``(app_name, user_id)``."""
         sql, params = self._get_user_state_sql_and_params(app_name, user_id)
-        try:
-            async with self._provide_state_read_session_async() as driver:
-                await self._prepare_driver_async(driver)
-                return await self._select_state_with_driver_async(driver, sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._provide_state_read_session_async() as driver:
+            await self._prepare_driver_async(driver)
+            return await self._select_state_with_driver_async(driver, sql, params)
 
     async def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Asynchronously upsert user-scoped ADK state."""
@@ -1967,18 +1881,14 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
+    @returns_when_table_missing_async(None)
     async def get_metadata(self, key: str) -> str | None:
         """Asynchronously return a metadata value from ``adk_internal_metadata`` or ``None`` if absent."""
         sql, params = self._get_metadata_sql_and_params(key)
-        try:
-            async with self._config.provide_session(**self._read_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return self._decode_metadata_row(row)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        async with self._config.provide_session(**self._read_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
+        return self._decode_metadata_row(row)
 
     async def set_metadata(self, key: str, value: str) -> None:
         """Asynchronously upsert a metadata key-value entry."""
@@ -2003,20 +1913,16 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
     async def _metadata_table_ddl(self) -> str:
         return self._build_metadata_ddl()
 
+    @returns_when_table_missing_async(0)
     async def _delete_before_async(
         self, table_name: str, column_name: str, before: datetime, app_name: str | None
     ) -> int:
         sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
-        try:
-            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                await self._commit_async(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+            await self._prepare_driver_async(driver)
+            res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+            await self._commit_async(driver)
+            return rows_affected(res)
 
     def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
         return implicit_write_tx_async(driver, self._commit_async)
@@ -2024,18 +1930,14 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
         return cast("AbstractAsyncContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
+    @returns_when_table_missing_async(None)
     async def _select_state_with_driver_async(
         self,
         driver: Any,
         sql: str,
         params: ADKParams,
     ) -> dict[str, Any] | None:
-        try:
-            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return None
-            raise
+        row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         if row is None:
             return None
         return self._decode_state_value(self._row_field(row, "state", 0))
@@ -2074,16 +1976,12 @@ class CloudSyncADKArtifactStore(_CloudADKArtifactStoreCore, AdapterSyncADKArtifa
         super().__init__(config, read_config=read_config)
         self._storage_backend: Any | None = self._init_storage(config, storage_backend)
 
+    @returns_when_table_missing(0)
     def get_next_version(self, app_name: str, user_id: str, filename: str, session_id: str | None = None) -> int:
         """Compute the next zero-based integer artifact version."""
         sql, params = self._get_next_version_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
-                row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
+            row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         return self._decode_next_version_row(row)
 
     def save_artifact_object(
@@ -2137,16 +2035,12 @@ class CloudAsyncADKArtifactStore(_CloudADKArtifactStoreCore, AdapterAsyncADKArti
         super().__init__(config, read_config=read_config)
         self._storage_backend: Any | None = self._init_storage(config, storage_backend)
 
+    @returns_when_table_missing_async(0)
     async def get_next_version(self, app_name: str, user_id: str, filename: str, session_id: str | None = None) -> int:
         """Asynchronously compute the next zero-based integer artifact version."""
         sql, params = self._get_next_version_sql_and_params(app_name, user_id, filename, session_id)
-        try:
-            async with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
-                row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
-            raise
+        async with self._provide_replica_session(primary=True, **self._read_session_kwargs_map) as driver:
+            row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
         return self._decode_next_version_row(row)
 
     async def save_artifact_object(

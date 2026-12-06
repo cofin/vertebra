@@ -29,6 +29,8 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_sync,
     merge_scoped_state,
     resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     build_mssql_scope_where,
@@ -1259,6 +1261,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
             driver.commit()
             return int(res.rows_affected or 0)
 
+    @returns_when_table_missing(list)
     def search_entries(
         self,
         query: str,
@@ -1273,13 +1276,8 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         if prepared is None:
             return []
         sql, params, limit_value = prepared
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                rows = driver.select(sql, *params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False) as driver:
+            rows = driver.select(sql, *params)
         return self._decode_memory_rows(rows, limit_value)
 
 
@@ -1331,6 +1329,7 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
             await driver.commit()
             return int(res.rows_affected or 0)
 
+    @returns_when_table_missing_async(list)
     async def search_entries(
         self,
         query: str,
@@ -1345,13 +1344,8 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         if prepared is None:
             return []
         sql, params, limit_value = prepared
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                rows = await driver.select(sql, *params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False) as driver:
+            rows = await driver.select(sql, *params)
         return self._decode_memory_rows(rows, limit_value)
 
 

@@ -27,6 +27,8 @@ from vertebra.extensions.sqlspec._adk import (
     adk_settings,
     decode_json_dict,
     merge_scoped_state,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
@@ -824,6 +826,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
             for ddl in self._all_table_ddls():
                 driver.execute(ddl)
 
+    @returns_when_table_missing(list)
     def get_events(
         self,
         app_name: str,
@@ -837,14 +840,9 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         if built is None:
             return []
         sql, params = built
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                rows = driver.select(sql, params)
-            return [self._decode_event_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False) as driver:
+            rows = driver.select(sql, params)
+        return [self._decode_event_row(row) for row in rows]
 
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -885,6 +883,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
             for ddl in self._all_table_ddls():
                 await driver.execute(ddl)
 
+    @returns_when_table_missing_async(list)
     async def get_events(
         self,
         app_name: str,
@@ -898,14 +897,9 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         if built is None:
             return []
         sql, params = built
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                rows = await driver.select(sql, params)
-            return [self._decode_event_row(row) for row in rows]
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False) as driver:
+            rows = await driver.select(sql, params)
+        return [self._decode_event_row(row) for row in rows]
 
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
         return self._provide_replica_session(primary=False)

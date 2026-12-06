@@ -25,6 +25,8 @@ from vertebra.extensions.sqlspec._adk import (
     decode_json_dict,
     merge_scoped_state,
     resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     is_spanner_table_missing,
@@ -1153,6 +1155,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             session_id, app_name, user_id, session_state, existing_row, now, merged_app, merged_user
         )
 
+    @returns_when_table_missing(list)
     def get_events(
         self,
         app_name: str,
@@ -1166,13 +1169,8 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
         if built is None:
             return []
         sql, params = built
-        try:
-            with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
-                rows = driver.select(sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
+            rows = driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
@@ -1295,6 +1293,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             session_id, app_name, user_id, session_state, existing_row, now, merged_app, merged_user
         )
 
+    @returns_when_table_missing_async(list)
     async def get_events(
         self,
         app_name: str,
@@ -1308,13 +1307,8 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
         if built is None:
             return []
         sql, params = built
-        try:
-            async with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
-                rows = await driver.select(sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
+            rows = await driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
@@ -1999,6 +1993,7 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterSyncADKMemoryStor
                 inserted += self._inserted_row_count(res)
         return inserted
 
+    @returns_when_table_missing(list)
     def hybrid_rrf_search(
         self,
         *,
@@ -2023,13 +2018,8 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterSyncADKMemoryStor
         if built is None:
             return []
         sql, params = built
-        try:
-            with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
-                rows = driver.select(sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
+            rows = driver.select(sql, params)
         return [self._decode_memory_row(row) for row in rows]
 
 
@@ -2072,6 +2062,7 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
                 inserted += self._inserted_row_count(res)
         return inserted
 
+    @returns_when_table_missing_async(list)
     async def hybrid_rrf_search(
         self,
         *,
@@ -2096,13 +2087,8 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
         if built is None:
             return []
         sql, params = built
-        try:
-            async with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
-                rows = await driver.select(sql, params)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return []
-            raise
+        async with self._provide_replica_session(primary=False, transaction=False, read_only=True) as driver:
+            rows = await driver.select(sql, params)
         return [self._decode_memory_row(row) for row in rows]
 
 
