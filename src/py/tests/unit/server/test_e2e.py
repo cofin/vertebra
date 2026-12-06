@@ -11,10 +11,10 @@ from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import (
     _MOUNT_HANDLER_MASK,
-    compile_handler_table,
     dispatch_batch,
     partition_batch,
 )
+from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import detect_interface
 from vertebra.server.worker import _build_mount_adapters

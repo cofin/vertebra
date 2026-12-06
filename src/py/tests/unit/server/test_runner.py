@@ -37,15 +37,12 @@ from vertebra.framework.params import (
     RequestBody,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server import _dispatch, worker
+from vertebra.server import _dispatch, _guards, _responses, worker
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import (
-    _JSON_CONTENT_TYPE_COMPACT,
     _MOUNT_HANDLER_MASK,
     _ZPAGES_HANDLER_ID,
     BatchDispatchPlan,
-    compile_handler_spec,
-    compile_handler_table,
     dispatch_batch,
     get_worker_executor,
     partition_batch,
@@ -53,7 +50,9 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._gil_audit import is_free_threaded
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.platform import ZPagesRegistry
 from vertebra.server.worker import Worker, WorkerStartupError, _AsgiMountRunner, _instantiate_mount_runners, run_worker
 from vertebra.telemetry.otel import EventLoopRecorder
@@ -1412,7 +1411,7 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
         seeds={Request: unauth_req},
         allow_lazy_seeds=True,
     ) as req_ctx:
-        resolved = _dispatch._resolve_security_context_sync(req_ctx)
+        resolved = _guards._resolve_security_context_sync(req_ctx)
         assert resolved == SecurityContext(principal=None)
     unauth_replies = _dispatch_collect(partition_batch([unauth_req], unauth_compiled, []))
     assert unauth_replies[0].status == 403
@@ -1813,11 +1812,11 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             super().__init__(*args, **kwargs)
 
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-            seen_none_during_shutdown.append(_dispatch._WORKER_EXECUTOR is None)
+            seen_none_during_shutdown.append(_responses._WORKER_EXECUTOR is None)
             shutdown_waits.append(wait)
             super().shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    monkeypatch.setattr(_dispatch, "ThreadPoolExecutor", _TrackedExecutor)
+    monkeypatch.setattr(_responses, "ThreadPoolExecutor", _TrackedExecutor)
     pool = EventLoopPool(size=1)
     try:
         if workload == "pure_async":
@@ -1903,7 +1902,7 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
         return b"ok"
 
     monkeypatch.setattr(worker, "ThreadPoolExecutor", _WorkerTrackedExecutor)
-    monkeypatch.setattr(_dispatch, "ThreadPoolExecutor", _DispatchTrackedExecutor)
+    monkeypatch.setattr(_responses, "ThreadPoolExecutor", _DispatchTrackedExecutor)
     monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
     monkeypatch.setattr(worker, "get_batch", lambda _timeout: [object()])
 
@@ -1924,7 +1923,7 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
             w.run()
         assert worker_shutdowns == [True]
         assert dispatch_shutdowns == [True]
-        assert _dispatch._WORKER_EXECUTOR is None
+        assert _responses._WORKER_EXECUTOR is None
     finally:
         shutdown_worker_executor(wait=True)
 

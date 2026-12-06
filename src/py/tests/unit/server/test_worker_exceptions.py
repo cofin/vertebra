@@ -15,7 +15,7 @@ from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import get
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
-from vertebra.server._dispatch import HandlerSpec, compile_handler_table
+from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server.worker import Worker
 from vertebra.utils.serializers import decode_json

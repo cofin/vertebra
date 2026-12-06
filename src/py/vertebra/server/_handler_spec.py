@@ -1,0 +1,952 @@
+"""Handler dispatch specification compilation, invoker builders, and protocol wrappers."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import inspect
+import types
+from collections.abc import Callable, Mapping, Sequence
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+
+import msgspec
+
+from vertebra._vertebra import Request
+from vertebra.framework._app import State
+from vertebra.framework._router import (
+    ParamSpec,
+    Route,
+    _compile_path_extractor,
+)
+from vertebra.framework.di import (
+    DependencyKey,
+    DIContext,
+    DIRegistry,
+    inspect_callable_bindings,
+)
+from vertebra.framework.params import (
+    ParamDeclaration,
+    ParamKey,
+    RequestParams,
+    apply_layer_parameters,
+    compile_request_params,
+)
+from vertebra.server._args import (
+    _EMPTY_SEED_MAP,
+    _EMPTY_VALIDATED_PARAMS,
+    _assemble_async_args,
+    _assemble_sync_args,
+    _assemble_sync_fast_args,
+    _bind_param_extractor,
+    _build_async_no_di_flat_invoker,
+    _build_default_route_registry,
+    _build_sync_arg_resolver,
+    _can_solve_subgraph_sync_fast,
+    _compile_handler_param_plans,
+    _name_invoker,
+    _ParamExtractor,
+    _ParamPlan,
+)
+from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._guards import (
+    _build_async_scoped_guarded,
+    _build_sync_fast_guarded,
+    _build_sync_scoped_guarded,
+    _compile_guard_plans,
+    _GuardPlan,
+)
+from vertebra.server._responses import (
+    _build_route_exception_context,
+    get_worker_executor,
+)
+
+__all__ = (
+    "HandlerSpec",
+    "compile_handler_spec",
+    "compile_handler_table",
+)
+
+
+class HandlerSpec(msgspec.Struct, frozen=True, gc=False):
+    """Pre-compiled dispatch specification and invoker for a route handler."""
+
+    has_params: bool
+    """Whether the route handler declares one or more parameters."""
+    is_async: bool
+    """Whether execution requires awaiting a coroutine (async handler, async DI, or async guard)."""
+    param_names: tuple[str, ...]
+    """Ordered tuple of parameter names declared on the handler signature."""
+    invoker: Callable[..., Any]
+    """Pre-compiled single-argument callable `invoker(request)` executing guards, DI, and the handler."""
+    sync_to_thread: bool = False
+    """When True, offload synchronous handler execution onto the worker thread pool."""
+    status_code: int = 200
+    """Default HTTP response status code configured on the route."""
+    arg_resolver: Callable[[Any], tuple[Any, ...]] | None = None
+    """Optional pre-compiled callable resolving positional arguments from a `Request`."""
+    exception_context: ExceptionDispatchContext | None = None
+    """Optional route-scoped exception handling, hook, and debug context."""
+
+
+def compile_handler_spec(
+    handler: Callable[..., Any],
+    *,
+    sync_to_thread: bool | None = None,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> HandlerSpec:
+    """Compile one-shot request parameters, DI v3 plans, guards, and invocation strategy for a handler."""
+    bound_app_ctx: DIContext | None = app_di_context or getattr(handler, "__vertebra_app_di_context__", None)
+    spec = _compile_handler_spec_core(
+        handler,
+        sync_to_thread=sync_to_thread,
+        route=route,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
+    if bound_app_ctx is not None:
+        app_state = bound_app_ctx.seeds.get(State)
+        inertia_plugin = app_state.get("inertia_plugin") if isinstance(app_state, Mapping) else None
+        if inertia_plugin is not None:
+            return _wrap_inertia_handler_spec(spec, inertia_plugin, handler)
+    return spec
+
+
+def compile_handler_table(
+    handlers: Mapping[int, Callable[..., Any]],
+    *,
+    exception_context: ExceptionDispatchContext | None = None,
+) -> dict[int, HandlerSpec]:
+    """Pre-compile dispatch specs for all registered handler callables, optionally pre-merging exception context."""
+    compiled = {hid: (fn if isinstance(fn, HandlerSpec) else compile_handler_spec(fn)) for hid, fn in handlers.items()}
+    if exception_context is None:
+        return compiled
+    return {
+        hid: msgspec.structs.replace(
+            spec,
+            exception_context=(
+                exception_context
+                if spec.exception_context is None
+                else exception_context.merge_route(spec.exception_context)
+            ),
+        )
+        for hid, spec in compiled.items()
+    }
+
+
+class _ResolvedHandlerContext(msgspec.Struct, frozen=True, gc=False):
+    """Compile-time route, DI registry, and scope metadata resolved in step 1 of spec compilation."""
+
+    handler: Callable[..., Any]
+    bound_route: Route | None
+    route_registry: DIRegistry | None
+    bound_app_ctx: DIContext | None
+    req_scope_index: int | None
+    handler_scope_index: int | None
+    default_sync_to_thread: bool
+    guards: tuple[Callable[..., Any], ...]
+    segments: tuple[str | ParamSpec, ...]
+    status_code: int
+    path_param_names: frozenset[str]
+    handler_name: str
+    route_exception_context: ExceptionDispatchContext | None
+
+
+class _CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
+    """Compile-time parameter, guard, and DI scope plan produced in step 2 of spec compilation."""
+
+    handler: Callable[..., Any]
+    params: tuple[str, ...]
+    has_params: bool
+    handler_is_async: bool
+    effective_is_async: bool
+    resolved_sync_to_thread: bool
+    status_code: int
+    route_exception_context: ExceptionDispatchContext | None
+    compiled_plans: tuple[_ParamPlan, ...]
+    guard_plans: tuple[_GuardPlan, ...]
+    route_registry: DIRegistry | None
+    bound_app_ctx: DIContext | None
+    req_scope_index: int | None
+    handler_scope_index: int | None
+    has_di_params: bool
+    has_di_context_param: bool
+    has_async_di: bool
+    has_gen_di: bool
+    can_use_sync_fast: bool
+    seed_request: bool
+    has_req_scope: bool
+    has_handler_scope: bool
+    compiled_params: RequestParams | None
+    guard_compiled_params: RequestParams | None
+    deferred_compiled_params: RequestParams | None
+    path_extractor: Callable[[Any], dict[str, Any]] | None
+    guard_path_extractor: Callable[[Any], dict[str, Any]] | None
+    deferred_path_extractor: Callable[[Any], dict[str, Any]] | None
+
+
+def _resolve_handler_context(
+    handler: Callable[..., Any],
+    *,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> _ResolvedHandlerContext:
+    """Resolve bound route metadata, frozen DI registry, and request/handler scope indices."""
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    bound_route = route or registered_route
+    if bound_route is None:
+        attached_routes: Sequence[Route] = getattr(handler, "__vertebra_routes__", ())
+        if len(attached_routes) == 1:
+            bound_route = attached_routes[0]
+
+    attached_registry: DIRegistry | None = getattr(handler, "__vertebra_di_registry__", None)
+    attached_app_hooks: tuple[Any, Any, Any, Any] | None = getattr(handler, "__vertebra_app_hooks__", None)
+    bound_app_ctx: DIContext | None = app_di_context or getattr(handler, "__vertebra_app_di_context__", None)
+    attached_req_scope_index: int | None = getattr(handler, "__vertebra_request_scope_index__", None)
+    attached_handler_scope_index: int | None = getattr(handler, "__vertebra_handler_scope_index__", None)
+
+    route_registry: DIRegistry | None
+    if di_registry is not None:
+        route_registry = (
+            di_registry.merge(bound_route.dependencies).freeze()
+            if (bound_route is not None and bound_route.dependencies)
+            else (di_registry if di_registry.is_frozen else di_registry.freeze())
+        )
+    elif attached_registry is not None:
+        route_registry = attached_registry if attached_registry.is_frozen else attached_registry.freeze()
+    elif bound_app_ctx is not None:
+        base_reg = bound_app_ctx.registry
+        route_registry = (
+            base_reg.merge(bound_route.dependencies).freeze()
+            if (bound_route is not None and bound_route.dependencies)
+            else base_reg
+        )
+    elif bound_route is not None and bound_route.dependencies:
+        route_registry = _build_default_route_registry(bound_route.dependencies)
+    else:
+        route_registry = None
+
+    if registered_route is not None:
+        handler = registered_route.handler
+        default_sync_to_thread = (route or registered_route).sync_to_thread
+    else:
+        default_sync_to_thread = bool(getattr(handler, "__vertebra_sync_to_thread__", False))
+
+    guards: tuple[Callable[..., Any], ...] = bound_route.guards if bound_route is not None else ()
+    segments: tuple[str | ParamSpec, ...] = bound_route.segments if bound_route is not None else ()
+    status_code: int = bound_route.status_code if bound_route is not None else 200
+    path_param_names = frozenset(seg.name for seg in segments if isinstance(seg, ParamSpec))
+    handler_name = getattr(handler, "__qualname__", repr(handler))
+
+    req_scope_index: int | None = None
+    handler_scope_index: int | None = None
+    if route_registry is not None:
+        if "request" in route_registry.scopes:
+            if di_registry is None and attached_registry is route_registry and attached_req_scope_index is not None:
+                req_scope_index = attached_req_scope_index
+            else:
+                req_scope_index = route_registry.validate_scope(
+                    "request",
+                    parent_scope=bound_app_ctx.scope if bound_app_ctx is not None else None,
+                )
+        if "handler" in route_registry.scopes:
+            if di_registry is None and attached_registry is route_registry and attached_handler_scope_index is not None:
+                handler_scope_index = attached_handler_scope_index
+            else:
+                handler_parent = (
+                    "request"
+                    if "request" in route_registry.scopes
+                    else (bound_app_ctx.scope if bound_app_ctx is not None else None)
+                )
+                handler_scope_index = route_registry.validate_scope("handler", parent_scope=handler_parent)
+
+    return _ResolvedHandlerContext(
+        handler=handler,
+        bound_route=bound_route,
+        route_registry=route_registry,
+        bound_app_ctx=bound_app_ctx,
+        req_scope_index=req_scope_index,
+        handler_scope_index=handler_scope_index,
+        default_sync_to_thread=default_sync_to_thread,
+        guards=guards,
+        segments=segments,
+        status_code=status_code,
+        path_param_names=path_param_names,
+        handler_name=handler_name,
+        route_exception_context=_build_route_exception_context(bound_route, attached_app_hooks),
+    )
+
+
+def _plan_handler_compilation(
+    ctx: _ResolvedHandlerContext,
+    *,
+    sync_to_thread: bool | None = None,
+) -> _CompiledHandlerPlan:
+    """Compile parameter plans, guard plans, RequestParams extractors, and DI scope flags."""
+    route_registry = ctx.route_registry
+    bound_app_ctx = ctx.bound_app_ctx
+    req_scope_index = ctx.req_scope_index
+    handler_scope_index = ctx.handler_scope_index
+
+    bindings = (
+        route_registry.resolve_callable_bindings(ctx.handler)
+        if route_registry is not None
+        else inspect_callable_bindings(ctx.handler)
+    )
+    params = tuple(b.name for b in bindings)
+    has_params = bool(params)
+    handler_is_async = inspect.iscoroutinefunction(ctx.handler)
+    guard_plans, guard_param_decls, guard_di_keys = _compile_guard_plans(
+        ctx.guards,
+        bound_route=ctx.bound_route,
+        route_registry=route_registry,
+        path_param_names=ctx.path_param_names,
+    )
+    has_async_guards = any(gp.is_async for gp in guard_plans)
+    guards_need_di_context = any(arg.kind == "di_context" for gp in guard_plans for arg in gp.args)
+
+    (
+        param_plans,
+        handler_param_decls,
+        handler_di_keys,
+        has_di_params,
+        has_di_context_param,
+        has_async_di,
+        has_gen_di,
+    ) = _compile_handler_param_plans(
+        bindings,
+        handler_name=ctx.handler_name,
+        route_registry=route_registry,
+        path_param_names=ctx.path_param_names,
+    )
+
+    if route_registry is None and (has_di_context_param or guards_need_di_context):
+        route_registry = _build_default_route_registry()
+        if "request" in route_registry.scopes:
+            req_scope_index = route_registry.validate_scope(
+                "request",
+                parent_scope=bound_app_ctx.scope if bound_app_ctx is not None else None,
+            )
+        if "handler" in route_registry.scopes:
+            handler_parent = (
+                "request"
+                if "request" in route_registry.scopes
+                else (bound_app_ctx.scope if bound_app_ctx is not None else None)
+            )
+            handler_scope_index = route_registry.validate_scope("handler", parent_scope=handler_parent)
+
+    has_guard_async_di = False
+    has_guard_gen_di = False
+    if route_registry is not None:
+        for key in guard_di_keys:
+            plan = route_registry.get_plan(key)
+            has_guard_async_di = has_guard_async_di or plan.is_subgraph_async or plan.requires_thread
+            has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator
+
+    all_di_keys: list[DependencyKey] = [*handler_di_keys, *guard_di_keys]
+    provider_param_decls: tuple[ParamDeclaration, ...] = (
+        route_registry.collect_request_param_declarations(all_di_keys)
+        if (route_registry is not None and all_di_keys)
+        else ()
+    )
+    all_consumer_decls: list[ParamDeclaration] = [*handler_param_decls, *guard_param_decls, *provider_param_decls]
+    layer_parameters = ctx.bound_route.parameters if ctx.bound_route is not None else None
+    all_param_decls: tuple[ParamDeclaration, ...] = (
+        apply_layer_parameters(all_consumer_decls, layer_parameters) if layer_parameters else tuple(all_consumer_decls)
+    )
+    compiled_params: RequestParams | None = compile_request_params(all_param_decls) if all_param_decls else None
+    needs_path_params = compiled_params is not None and compiled_params.needs_path
+
+    guard_compiled_params: RequestParams | None = None
+    deferred_compiled_params: RequestParams | None = None
+    if ctx.guards and compiled_params is not None:
+        guard_provider_decls: tuple[ParamDeclaration, ...] = (
+            route_registry.collect_request_param_declarations(guard_di_keys)
+            if (route_registry is not None and guard_di_keys)
+            else ()
+        )
+        requested_guard_keys = {decl.param_key for decl in (*guard_param_decls, *guard_provider_decls)}
+        if requested_guard_keys:
+            guard_decls = tuple(
+                decl for decl in compiled_params.canonical_declarations if decl.param_key in requested_guard_keys
+            )
+            deferred_decls = tuple(
+                decl for decl in compiled_params.canonical_declarations if decl.param_key not in requested_guard_keys
+            )
+            guard_compiled_params = compile_request_params(guard_decls) if guard_decls else None
+            deferred_compiled_params = compile_request_params(deferred_decls) if deferred_decls else None
+        else:
+            deferred_compiled_params = compiled_params
+
+    effective_is_async = handler_is_async or has_async_di or has_async_guards or has_guard_async_di
+    resolved_sync_to_thread = (ctx.default_sync_to_thread if sync_to_thread is None else sync_to_thread) and (
+        not effective_is_async
+    )
+    compiled_plans = tuple(param_plans)
+    path_extractor = _compile_path_extractor(ctx.segments) if needs_path_params else None
+    guard_path_extractor = (
+        path_extractor if (guard_compiled_params is not None and guard_compiled_params.needs_path) else None
+    )
+    deferred_path_extractor = (
+        path_extractor if (deferred_compiled_params is not None and deferred_compiled_params.needs_path) else None
+    )
+    seed_request = (
+        route_registry is not None and Request in route_registry.providers and route_registry.providers[Request].is_seed
+    )
+    app_scope_index = bound_app_ctx.scope_index if bound_app_ctx is not None else None
+    app_provider_keys = bound_app_ctx.registry.providers if bound_app_ctx is not None else None
+    can_use_sync_fast = (
+        not has_async_di
+        and not has_gen_di
+        and not has_guard_async_di
+        and not has_guard_gen_di
+        and not guard_di_keys
+        and not has_di_context_param
+        and not guards_need_di_context
+        and (
+            route_registry is None
+            or all(
+                _can_solve_subgraph_sync_fast(
+                    route_registry,
+                    key,
+                    req_scope_index=req_scope_index,
+                    handler_scope_index=handler_scope_index,
+                    app_scope_index=app_scope_index,
+                    app_providers=app_provider_keys,
+                )
+                for key in handler_di_keys
+            )
+        )
+    )
+    guards_need_req_scope = (
+        guards_need_di_context
+        or bool(guard_di_keys)
+        or any(
+            gp.is_security_guard
+            or any(arg.kind in ("security_context", "principal", "di", "di_context") for arg in gp.args)
+            for gp in guard_plans
+        )
+    )
+    has_handler_scope = (
+        route_registry is not None
+        and handler_scope_index is not None
+        and (
+            has_di_context_param
+            or any(plan.kind == "di" and plan.scope_index == handler_scope_index for plan in compiled_plans)
+        )
+    )
+    has_req_scope = (
+        route_registry is not None
+        and req_scope_index is not None
+        and (has_di_context_param or guards_need_req_scope or has_di_params or has_handler_scope)
+    )
+
+    return _CompiledHandlerPlan(
+        handler=ctx.handler,
+        params=params,
+        has_params=has_params,
+        handler_is_async=handler_is_async,
+        effective_is_async=effective_is_async,
+        resolved_sync_to_thread=resolved_sync_to_thread,
+        status_code=ctx.status_code,
+        route_exception_context=ctx.route_exception_context,
+        compiled_plans=compiled_plans,
+        guard_plans=guard_plans,
+        route_registry=route_registry,
+        bound_app_ctx=bound_app_ctx,
+        req_scope_index=req_scope_index,
+        handler_scope_index=handler_scope_index,
+        has_di_params=has_di_params,
+        has_di_context_param=has_di_context_param,
+        has_async_di=has_async_di,
+        has_gen_di=has_gen_di,
+        can_use_sync_fast=can_use_sync_fast,
+        seed_request=seed_request,
+        has_req_scope=has_req_scope,
+        has_handler_scope=has_handler_scope,
+        compiled_params=compiled_params,
+        guard_compiled_params=guard_compiled_params,
+        deferred_compiled_params=deferred_compiled_params,
+        path_extractor=path_extractor,
+        guard_path_extractor=guard_path_extractor,
+        deferred_path_extractor=deferred_path_extractor,
+    )
+
+
+def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build an unguarded pure-sync fast-path invoker with compile-time bound extractors."""
+    handler = plan.handler
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    registry = plan.route_registry
+    compiled_params = plan.compiled_params
+    path_extractor = plan.path_extractor
+
+    if not plan.has_di_params or registry is None:
+        if compiled_params is None:
+
+            def _invoke_no_params(
+                request: Request,
+                _h: Any = handler,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _app_ctx: DIContext | None = app_ctx,
+            ) -> Any:
+                return _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, _app_ctx))
+
+            return _name_invoker(_invoke_no_params, "_invoke_sync_fast")
+        extract = compiled_params.extract_and_validate
+        if path_extractor is None:
+
+            def _invoke_no_path(
+                request: Request,
+                _h: Any = handler,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _extract: Callable[..., dict[ParamKey, Any]] = extract,
+                _app_ctx: DIContext | None = app_ctx,
+            ) -> Any:
+                return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
+
+            return _name_invoker(_invoke_no_path, "_invoke_sync_fast")
+
+        def _invoke_with_path(
+            request: Request,
+            _h: Any = handler,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: Callable[..., dict[ParamKey, Any]] = extract,
+            _read_path: Callable[[Any], dict[str, Any]] = path_extractor,
+            _app_ctx: DIContext | None = app_ctx,
+        ) -> Any:
+            return _h(*_assemble_sync_args(_plans, request, _extract(request, _read_path(request)), _app_ctx))
+
+        return _name_invoker(_invoke_with_path, "_invoke_sync_fast")
+
+    extract_validated = _bind_param_extractor(compiled_params, path_extractor)
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+
+    def _invoke_fast_di(
+        request: Request,
+        _h: Any = handler,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract_validated,
+        _reg: DIRegistry = registry,
+        _app_ctx: DIContext | None = app_ctx,
+        _req_idx: int | None = req_idx,
+        _h_idx: int | None = handler_idx,
+        _seed_req: bool = seed_req,
+    ) -> Any:
+        seeds: Mapping[DependencyKey, Any] = {Request: request} if _seed_req else _EMPTY_SEED_MAP
+        call_args = _assemble_sync_fast_args(
+            _plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx
+        )
+        return _h(*call_args)
+
+    return _name_invoker(_invoke_fast_di, "_invoke_sync_fast")
+
+
+def _build_sync_fast_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch pure-sync fast-path invoker construction by guard presence."""
+    if plan.guard_plans:
+        return _build_sync_fast_guarded(plan)
+    return _build_sync_fast_unguarded(plan)
+
+
+def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build a specialized unguarded scoped sync invoker by (has_req_scope, has_handler_scope)."""
+    handler = plan.handler
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    registry = plan.route_registry
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+    extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
+
+    if plan.has_req_scope and registry is not None and req_idx is not None:
+        if plan.has_handler_scope and handler_idx is not None:
+
+            def _invoke_req_handler(
+                request: Request,
+                _h: Any = handler,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _extract: _ParamExtractor = extract,
+                _reg: DIRegistry = registry,
+                _app_ctx: DIContext | None = app_ctx,
+                _req_idx: int = req_idx,
+                _h_idx: int = handler_idx,
+                _seed_req: bool = seed_req,
+            ) -> Any:
+                validated = _extract(request)
+                seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+                with (
+                    DIContext(
+                        _reg,
+                        "request",
+                        parent=_app_ctx,
+                        seeds=seeds,
+                        request_params=validated,
+                        scope_index=_req_idx,
+                        allow_lazy_seeds=True,
+                    ) as req_ctx,
+                    DIContext(
+                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
+                    ) as handler_ctx,
+                ):
+                    return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+
+            return _name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
+
+        def _invoke_req_only(
+            request: Request,
+            _h: Any = handler,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _req_idx: int = req_idx,
+            _seed_req: bool = seed_req,
+        ) -> Any:
+            validated = _extract(request)
+            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            with DIContext(
+                _reg,
+                "request",
+                parent=_app_ctx,
+                seeds=seeds,
+                request_params=validated,
+                scope_index=_req_idx,
+                allow_lazy_seeds=True,
+            ) as req_ctx:
+                return _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+
+        return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
+
+    if plan.has_handler_scope and registry is not None and handler_idx is not None:
+
+        def _invoke_handler_only(
+            request: Request,
+            _h: Any = handler,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _h_idx: int = handler_idx,
+        ) -> Any:
+            validated = _extract(request)
+            with DIContext(
+                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            ) as handler_ctx:
+                return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+
+        return _name_invoker(_invoke_handler_only, "_invoke_sync_scoped")
+
+    def _invoke_unscoped(
+        request: Request,
+        _h: Any = handler,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract,
+        _app_ctx: DIContext | None = app_ctx,
+    ) -> Any:
+        return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
+
+    return _name_invoker(_invoke_unscoped, "_invoke_sync_scoped")
+
+
+def _build_sync_scoped_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch scoped synchronous invoker construction by (has_guards, has_req_scope, has_handler_scope)."""
+    if plan.guard_plans:
+        return _build_sync_scoped_guarded(plan)
+    return _build_sync_scoped_unguarded(plan)
+
+
+def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build a specialized unguarded async invoker by (has_req_scope, has_handler_scope)."""
+    handler = plan.handler
+    handler_is_async = plan.handler_is_async
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    registry = plan.route_registry
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+    extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
+
+    if plan.has_req_scope and registry is not None and req_idx is not None:
+        if plan.has_handler_scope and handler_idx is not None:
+
+            async def _invoke_req_handler(
+                request: Request,
+                _h: Any = handler,
+                _h_is_async: bool = handler_is_async,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _extract: _ParamExtractor = extract,
+                _reg: DIRegistry = registry,
+                _app_ctx: DIContext | None = app_ctx,
+                _req_idx: int = req_idx,
+                _h_idx: int = handler_idx,
+                _seed_req: bool = seed_req,
+            ) -> Any:
+                validated = _extract(request)
+                seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+                async with (
+                    DIContext(
+                        _reg,
+                        "request",
+                        parent=_app_ctx,
+                        seeds=seeds,
+                        request_params=validated,
+                        scope_index=_req_idx,
+                        allow_lazy_seeds=True,
+                    ) as req_ctx,
+                    DIContext(
+                        _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
+                    ) as handler_ctx,
+                ):
+                    result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                    return await result if _h_is_async or inspect.isawaitable(result) else result
+
+            return _name_invoker(_invoke_req_handler, "_invoke_compiled_async")
+
+        async def _invoke_req_only(
+            request: Request,
+            _h: Any = handler,
+            _h_is_async: bool = handler_is_async,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _req_idx: int = req_idx,
+            _seed_req: bool = seed_req,
+        ) -> Any:
+            validated = _extract(request)
+            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            async with DIContext(
+                _reg,
+                "request",
+                parent=_app_ctx,
+                seeds=seeds,
+                request_params=validated,
+                scope_index=_req_idx,
+                allow_lazy_seeds=True,
+            ) as req_ctx:
+                result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
+                return await result if _h_is_async or inspect.isawaitable(result) else result
+
+        return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
+
+    if plan.has_handler_scope and registry is not None and handler_idx is not None:
+
+        async def _invoke_handler_only(
+            request: Request,
+            _h: Any = handler,
+            _h_is_async: bool = handler_is_async,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _h_idx: int = handler_idx,
+        ) -> Any:
+            validated = _extract(request)
+            async with DIContext(
+                _reg, "handler", parent=_app_ctx, request_params=validated, scope_index=_h_idx, allow_lazy_seeds=True
+            ) as handler_ctx:
+                result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                return await result if _h_is_async or inspect.isawaitable(result) else result
+
+        return _name_invoker(_invoke_handler_only, "_invoke_compiled_async")
+
+    use_async_assemble = plan.has_di_params and app_ctx is not None
+
+    async def _invoke_unscoped(
+        request: Request,
+        _h: Any = handler,
+        _h_is_async: bool = handler_is_async,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract,
+        _app_ctx: DIContext | None = app_ctx,
+        _use_async_di: bool = use_async_assemble,
+    ) -> Any:
+        validated = _extract(request)
+        call_args = (
+            await _assemble_async_args(_plans, request, validated, _app_ctx)
+            if _use_async_di
+            else _assemble_sync_args(_plans, request, validated, _app_ctx)
+        )
+        result = _h(*call_args)
+        return await result if _h_is_async or inspect.isawaitable(result) else result
+
+    return _name_invoker(_invoke_unscoped, "_invoke_compiled_async")
+
+
+def _build_compiled_async_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch compiled async invoker construction by (has_guards, has_req_scope, has_handler_scope)."""
+    if plan.guard_plans:
+        return _build_async_scoped_guarded(plan)
+    return _build_async_scoped_unguarded(plan)
+
+
+def _compile_handler_spec_core(
+    handler: Callable[..., Any],
+    *,
+    sync_to_thread: bool | None = None,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> HandlerSpec:
+    """Compile the core parameter, DI, and guard execution spec prior to optional protocol wrappers."""
+    resolved = _resolve_handler_context(
+        handler,
+        route=route,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
+    plan = _plan_handler_compilation(resolved, sync_to_thread=sync_to_thread)
+
+    if not plan.has_params and not plan.guard_plans and plan.compiled_params is None:
+
+        def _invoke_no_args(_request: Any, _h: Any = plan.handler) -> Any:
+            return _h()
+
+        return HandlerSpec(
+            has_params=False,
+            is_async=plan.effective_is_async,
+            param_names=(),
+            invoker=_invoke_no_args,
+            sync_to_thread=plan.resolved_sync_to_thread,
+            status_code=plan.status_code,
+            exception_context=plan.route_exception_context,
+            arg_resolver=lambda _req: (),
+        )
+
+    if (
+        len(plan.compiled_plans) == 1
+        and plan.compiled_plans[0].kind == "request"
+        and not plan.guard_plans
+        and plan.compiled_params is None
+    ):
+        return HandlerSpec(
+            has_params=True,
+            is_async=plan.effective_is_async,
+            param_names=plan.params,
+            invoker=plan.handler,
+            sync_to_thread=plan.resolved_sync_to_thread,
+            status_code=plan.status_code,
+            exception_context=plan.route_exception_context,
+            arg_resolver=lambda req: (req,),
+        )
+
+    arg_resolver = _build_sync_arg_resolver(plan)
+
+    if plan.handler_is_async and not plan.has_di_params and not plan.has_di_context_param and not plan.guard_plans:
+        invoker = _build_async_no_di_flat_invoker(plan)
+        is_async = True
+        use_sync_to_thread = False
+    elif not plan.effective_is_async and plan.can_use_sync_fast:
+        invoker = _build_sync_fast_invoker(plan)
+        is_async = False
+        use_sync_to_thread = plan.resolved_sync_to_thread
+    elif not plan.effective_is_async:
+        invoker = _build_sync_scoped_invoker(plan)
+        is_async = False
+        use_sync_to_thread = plan.resolved_sync_to_thread
+    else:
+        invoker = _build_compiled_async_invoker(plan)
+        is_async = True
+        use_sync_to_thread = False
+
+    return HandlerSpec(
+        has_params=plan.has_params,
+        is_async=is_async,
+        param_names=plan.params,
+        invoker=invoker,
+        sync_to_thread=use_sync_to_thread,
+        status_code=plan.status_code,
+        exception_context=plan.route_exception_context,
+        arg_resolver=arg_resolver,
+    )
+
+
+def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any, handler: Callable[..., Any]) -> HandlerSpec:
+    """Wrap a compiled HandlerSpec so InertiaResponse returns negotiate through InertiaPlugin middleware.
+
+    A handler whose return annotation rules out the plugin response type keeps its original spec. Under an
+    asynchronous SSR client a synchronous handler keeps its thread placement: a ``sync_to_thread`` handler
+    runs on the worker executor, any other handler runs inline, and only the SSR render is awaited on the loop.
+    """
+    response_cls: type = inertia_plugin.response_type
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    if not _may_return_type(registered_route.handler if registered_route is not None else handler, response_cls):
+        return spec
+
+    base_invoker = spec.invoker
+    async_mw = inertia_plugin.async_middleware
+    sync_mw = inertia_plugin.sync_middleware
+
+    if spec.is_async or inertia_plugin.has_async_ssr:
+        base_is_async = spec.is_async
+        base_in_thread = spec.sync_to_thread
+
+        async def _invoke_inertia_async(request: Any) -> Any:
+            if base_is_async:
+                raw = await base_invoker(request)
+            elif base_in_thread:
+                raw = await asyncio.get_running_loop().run_in_executor(
+                    get_worker_executor(),
+                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                )
+            else:
+                raw = base_invoker(request)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if isinstance(raw, response_cls):
+                return await async_mw.process(request, raw)
+            return raw
+
+        return msgspec.structs.replace(
+            spec,
+            is_async=True,
+            sync_to_thread=False,
+            invoker=_invoke_inertia_async,
+        )
+
+    def _invoke_inertia_sync(request: Any) -> Any:
+        raw = base_invoker(request)
+        if isinstance(raw, response_cls):
+            return sync_mw.process(request, raw)
+        return raw
+
+    return msgspec.structs.replace(spec, invoker=_invoke_inertia_sync)
+
+
+def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
+    """Return False only when the handler return annotation rules out an instance of ``target_cls``.
+
+    A missing, ``Any``, or unresolvable annotation counts as able to return it.
+    """
+    try:
+        annotation = get_type_hints(handler, include_extras=True).get("return", Any)
+        return _annotation_admits_type(annotation, target_cls)
+    except Exception:
+        return True
+
+
+def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
+    """Return True when a resolved annotation, union member, or ``Annotated`` base can hold ``target_cls``."""
+    if annotation is Any:
+        return True
+    origin = get_origin(annotation)
+    if origin is None:
+        if isinstance(annotation, type):
+            return issubclass(annotation, target_cls) or issubclass(target_cls, annotation)
+        return True
+    if origin is Annotated:
+        return _annotation_admits_type(get_args(annotation)[0], target_cls)
+    if origin is Union or origin is types.UnionType:
+        return any(_annotation_admits_type(member, target_cls) for member in get_args(annotation))
+    if isinstance(origin, type):
+        return issubclass(target_cls, origin)
+    return True

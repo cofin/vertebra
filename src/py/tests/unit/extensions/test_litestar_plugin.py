@@ -49,9 +49,9 @@ from vertebra.extensions.litestar.channels import ChannelsBackend, create_channe
 from vertebra.extensions.litestar.store import RedisStore, ValkeyStore
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._channels import ChannelBus
-from vertebra.server._dispatch import _schedule_coros
 from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._responses import _schedule_coros
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes

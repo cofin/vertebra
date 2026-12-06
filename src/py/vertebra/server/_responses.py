@@ -1,0 +1,862 @@
+"""Response coercion, header and streaming helpers, special-return submission, and worker executor lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import inspect
+import logging
+import threading
+from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Final
+
+import msgspec
+
+from vertebra._vertebra import (
+    STREAM_FLAG_ERROR,
+    STREAM_FLAG_FINAL,
+    STREAM_FLAG_HEADERS_SENT,
+    STREAM_FLAG_STREAMING,
+    GrpcResponseStream,
+    Request,
+    Response,
+    TopicSubscription,
+    submit_response,
+    submit_stream_frame,
+    submit_topic_subscription,
+)
+from vertebra._vertebra import (
+    ArrowCursor as RustArrowCursor,
+)
+from vertebra.db.arrow import ArrowCursor
+from vertebra.framework._exceptions import NotFoundException, get_exception_handler
+from vertebra.server._exception_policy import (
+    ExceptionDispatchContext,
+    apply_before_send_async,
+    apply_before_send_sync,
+    handle_exception_async,
+    handle_exception_sync,
+)
+from vertebra.server._fastpath import serialize_fastpath_special_result
+from vertebra.server._loops import spawn_loop_task
+from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.utils.serializers import encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework._router import Route
+    from vertebra.server._loops import EventLoopPool
+
+__all__ = (
+    "get_worker_executor",
+    "shutdown_worker_executor",
+)
+
+log = logging.getLogger(__name__)
+_EXECUTOR_LOCK = threading.Lock()
+_WORKER_EXECUTOR: ThreadPoolExecutor | None = None
+_JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
+_RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
+_PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
+_DIRECT_SUBMIT_TYPES: Final = (ArrowCursor, RustArrowCursor, StreamingStorageResponse)
+_DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
+_SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
+
+
+def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:
+    """Return the lazily initialized worker-scoped ThreadPoolExecutor."""
+    global _WORKER_EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _WORKER_EXECUTOR is None:
+            _WORKER_EXECUTOR = ThreadPoolExecutor(
+                max_workers=max(1, min_workers),
+                thread_name_prefix="vertebra-worker",
+            )
+        return _WORKER_EXECUTOR
+
+
+def shutdown_worker_executor(wait: bool = True) -> None:
+    """Atomically clear and shut down the cached worker-scoped ThreadPoolExecutor."""
+    global _WORKER_EXECUTOR
+    with _EXECUTOR_LOCK:
+        pool = _WORKER_EXECUTOR
+        _WORKER_EXECUTOR = None
+    if pool is not None:
+        pool.shutdown(wait=wait)
+
+
+class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
+    """Lightweight request metadata carrier avoiding BatchSnapshot retention across await."""
+
+    request_id: int
+    method: str = "-"
+    path: str = "-"
+
+
+def _schedule_coros(scheduler: EventLoopPool, coros: list[Coroutine[Any, Any, Any]]) -> None:
+    """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
+    if not coros:
+        return
+    scheduler.spawn_batch(coros)
+
+
+def _build_route_exception_context(
+    bound_route: Route | None,
+    app_hooks: tuple[Any, Any, Any, Any] | None,
+) -> ExceptionDispatchContext | None:
+    """Build the route-scoped exception context from route handlers and app hooks, or None when both are empty."""
+    handlers = bound_route.exception_handlers if bound_route is not None else None
+    after_exception, before_send, debug, app_encoders = app_hooks if app_hooks is not None else ((), (), False, None)
+    route_encoders = bound_route.type_encoders if bound_route is not None else None
+    merged_encoders: dict[Any, Callable[[Any], Any]] | None
+    if app_encoders and route_encoders:
+        merged_encoders = {**app_encoders, **route_encoders}
+    elif route_encoders:
+        merged_encoders = dict(route_encoders)
+    elif app_encoders:
+        merged_encoders = dict(app_encoders)
+    else:
+        merged_encoders = None
+    if not handlers and not after_exception and not before_send and not debug and not merged_encoders:
+        return None
+    return ExceptionDispatchContext(
+        exception_handlers=dict(handlers) if handlers else {},
+        after_exception=tuple(after_exception or ()),
+        before_send=tuple(before_send or ()),
+        debug=bool(debug),
+        type_encoders=merged_encoders,
+    )
+
+
+def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
+    """Return True when unmatched requests need the exception policy instead of the raw 404 fast path."""
+    return (
+        bool(ctx.before_send)
+        or bool(ctx.after_exception)
+        or get_exception_handler(ctx.exception_handlers, _SYNTHETIC_NOT_FOUND) is not None
+    )
+
+
+def _materialize_response(raw: Any, request_id: int, status_code: int) -> Response:
+    """Turn a handler return value into a Response carrying the headers the raw fast path would send."""
+    if isinstance(raw, (*_RAW_BUFFER_TYPES, str, Response)) or _is_potential_special_return(raw):
+        return _coerce_response(raw, request_id, status_code=status_code)
+    return Response(
+        status=status_code,
+        body=encode_json_bytes(raw),
+        headers=[("content-type", "application/json")],
+        request_id=request_id,
+    )
+
+
+def _run_before_send_sync(response: Any, request: Request | _AsyncErrorStub, ctx: ExceptionDispatchContext) -> Any:
+    """Run before_send hooks on a successful response, routing hook failures through the exception policy."""
+    try:
+        return apply_before_send_sync(response, request, ctx.before_send)
+    except Exception as exc:
+        return handle_exception_sync(
+            exc,
+            request,
+            ctx,
+            coerce_response=_coerce_response,
+            run_before_send=False,
+        )
+
+
+async def _run_before_send_async(
+    response: Any,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+) -> Any:
+    """Await before_send hooks on a successful response, routing hook failures through the exception policy."""
+    try:
+        return await apply_before_send_async(response, request, ctx.before_send)
+    except Exception as exc:
+        return await handle_exception_async(
+            exc,
+            request,
+            ctx,
+            coerce_response=_coerce_response,
+            run_before_send=False,
+        )
+
+
+async def _submit_before_send_async(
+    response: Any,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+) -> None:
+    """Await before_send hooks and submit the resulting response."""
+    submit(await _run_before_send_async(response, request, ctx))
+
+
+def _submit_with_before_send(
+    raw: Any,
+    request: Request | _AsyncErrorStub,
+    request_id: int,
+    status_code: int,
+    ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+    scheduler: EventLoopPool | None,
+) -> None:
+    """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
+    response = _materialize_response(raw, request_id, status_code)
+    if ctx.has_async_before_send and scheduler is not None:
+        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit)])
+        return
+    submit(_run_before_send_sync(response, request, ctx))
+
+
+async def _submit_exception_async(
+    exc: Exception,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+) -> None:
+    """Resolve an exception through the async exception policy and submit the resulting response."""
+    submit(await handle_exception_async(exc, request, ctx, coerce_response=_coerce_response))
+
+
+def _submit_exception(
+    exc: Exception,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+    scheduler: EventLoopPool | None,
+) -> None:
+    """Submit the policy response for an exception, scheduling async handlers and hooks when configured."""
+    if ctx.has_async_exception_hooks and scheduler is not None:
+        _schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, submit)])
+        return
+    submit(handle_exception_sync(exc, request, ctx, coerce_response=_coerce_response))
+
+
+async def _guard_native_coro(
+    coro: Any,
+    stub: _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+) -> Any:
+    """Await a native-batch handler coroutine, converting exceptions into policy responses."""
+    try:
+        return await coro
+    except Exception as exc:
+        return await handle_exception_async(exc, stub, ctx)
+
+
+def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Response:
+    """Turn a handler return value into a Response object."""
+    if isinstance(raw, Response):
+        if raw.request_id == 0:
+            raw.request_id = request_id
+        return raw
+    if isinstance(raw, bytes):
+        body = raw
+    elif isinstance(raw, bytearray | memoryview):
+        return Response.from_buffer(status_code, raw, None, request_id)
+    elif isinstance(raw, str):
+        body = raw.encode("utf-8")
+    else:
+        unary_tuple = _extract_unary_tuple_response(raw)
+        if unary_tuple is not None:
+            tup_status, tup_headers, tup_body = unary_tuple
+            return Response(
+                status=tup_status,
+                body=tup_body,
+                headers=tup_headers or None,
+                request_id=request_id,
+            )
+        stream_match = _extract_streaming_response(raw, default_status=status_code)
+        if stream_match is not None:
+            st_status, st_byte_headers, st_body = stream_match
+            str_headers = _to_str_header_pairs(st_byte_headers)
+            if isinstance(st_body, AsyncIterable):
+                collected = asyncio.run(_collect_async_stream_bytes(st_body))
+            else:
+                collected = _collect_sync_stream_bytes(st_body)
+            return Response(
+                status=st_status,
+                body=collected,
+                headers=str_headers or None,
+                request_id=request_id,
+            )
+        special = serialize_fastpath_special_result(raw, default_status=status_code)
+        if special is not None:
+            sp_status, sp_headers, sp_body = special
+            sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+            if isinstance(sp_body, memoryview):
+                return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+            return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+        body = encode_json_bytes(raw)
+    return Response(status=status_code, body=body, request_id=request_id)
+
+
+def _direct_submit_status(raw: Any, default_status: int) -> int:
+    """Resolve the HTTP status code for a streaming, Arrow, storage, or tuple direct-submit response."""
+    if isinstance(raw, tuple) and len(raw) >= 2 and isinstance(raw[0], int):
+        return raw[0]
+    for attr in ("status_code", "status"):
+        val = getattr(raw, attr, None)
+        if isinstance(val, int):
+            return val
+    return default_status
+
+
+def _notify_direct_submit(ctx: ExceptionDispatchContext, request: Request | _AsyncErrorStub, status_code: int) -> None:
+    """Notify before_send hooks that opt into direct-submit completion cleanup."""
+    for hook in ctx.before_send:
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is not None:
+            with contextlib.suppress(Exception):
+                on_direct(request, status_code)
+
+
+async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], None]) -> None:
+    """Await a streaming response coroutine and invoke ``on_complete`` when it finishes."""
+    try:
+        await coro
+    finally:
+        on_complete()
+
+
+def _submit_coerced(
+    raw: Any,
+    request_id: int,
+    submit: Callable[[Any], None],
+    submit_raw: Callable[..., None] | None = None,
+    *,
+    status_code: int = 200,
+    scheduler: EventLoopPool | None = None,
+    stream_submitter: Callable[..., None] | None = None,
+    on_complete: Callable[[], None] | None = None,
+) -> None:
+    """Submit a handler response using raw fastpath, progressive stream frames, or Py<Response> fallback."""
+    if submit_raw is not None:
+        if isinstance(raw, _RAW_BUFFER_TYPES):
+            submit_raw(request_id, status_code, raw)
+            if on_complete is not None:
+                on_complete()
+            return
+        if isinstance(raw, str):
+            submit_raw(request_id, status_code, raw.encode("utf-8"))
+            if on_complete is not None:
+                on_complete()
+            return
+    if isinstance(raw, Response):
+        if raw.request_id == 0:
+            raw.request_id = request_id
+        submit(raw)
+        if on_complete is not None:
+            on_complete()
+        return
+
+    special_outcome = _dispatch_special_return(
+        raw,
+        request_id,
+        submit,
+        status_code=status_code,
+        stream_submitter=stream_submitter,
+    )
+    if special_outcome is True:
+        if on_complete is not None:
+            on_complete()
+        return
+    if inspect.iscoroutine(special_outcome):
+        target_coro = (
+            _await_with_completion(special_outcome, on_complete) if on_complete is not None else special_outcome
+        )
+        if scheduler is not None:
+            _schedule_coros(scheduler, [target_coro])
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(target_coro)
+            return
+        spawn_loop_task(running_loop, target_coro)
+        return
+
+    if submit_raw is not None:
+        submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+        if on_complete is not None:
+            on_complete()
+        return
+
+    submit(_coerce_response(raw, request_id, status_code=status_code))
+    if on_complete is not None:
+        on_complete()
+
+
+async def _await_async_item(
+    coro: Coroutine[Any, Any, Any],
+    request_id: int,
+    err_target: Request | _AsyncErrorStub,
+    active_submit: Callable[[Any], None],
+    active_submit_raw: Callable[..., None] | None,
+    status_code: int = 200,
+    stream_submitter: Callable[..., None] | None = None,
+    exception_context: ExceptionDispatchContext | None = None,
+) -> None:
+    """Await a pre-invoked handler coroutine and submit its response or policy error response."""
+    ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
+    try:
+        raw = await coro
+        if ctx.before_send and _runs_before_send(raw):
+            response = _materialize_response(raw, request_id, status_code)
+            active_submit(await _run_before_send_async(response, err_target, ctx))
+            return
+        if active_submit_raw is not None:
+            if isinstance(raw, _RAW_BUFFER_TYPES):
+                active_submit_raw(request_id, status_code, raw)
+                return
+            if isinstance(raw, str):
+                active_submit_raw(request_id, status_code, raw.encode("utf-8"))
+                return
+        if isinstance(raw, Response):
+            if raw.request_id == 0:
+                raw.request_id = request_id
+            active_submit(raw)
+            return
+        special_outcome = _dispatch_special_return(
+            raw,
+            request_id,
+            active_submit,
+            status_code=status_code,
+            stream_submitter=stream_submitter,
+        )
+        if special_outcome is True:
+            if ctx.before_send:
+                _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+            return
+        if inspect.iscoroutine(special_outcome):
+            try:
+                await special_outcome
+            finally:
+                if ctx.before_send:
+                    _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+            return
+        if active_submit_raw is not None:
+            active_submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+            if ctx.before_send:
+                _notify_direct_submit(ctx, err_target, status_code)
+            return
+        active_submit(_coerce_response(raw, request_id, status_code=status_code))
+        if ctx.before_send:
+            _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+    except Exception as exc:
+        active_submit(await handle_exception_async(exc, err_target, ctx, coerce_response=_coerce_response))
+
+
+def _is_potential_special_return(raw: Any) -> bool:
+    """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, or tuple response."""
+    if raw is None or isinstance(raw, _PLAIN_RETURN_TYPES):
+        return False
+    if isinstance(raw, _DIRECT_SUBMIT_TYPES):
+        return True
+    if isinstance(raw, msgspec.Struct):
+        return getattr(type(raw), "to_fastpath_tuple", None) is not None
+    if dataclasses.is_dataclass(raw):
+        return False
+    return isinstance(raw, tuple | AsyncIterable) or hasattr(raw, "status_code") or hasattr(raw, "status")
+
+
+def _runs_before_send(raw: Any) -> bool:
+    """Return True when before_send hooks apply to a successful handler result.
+
+    Hooks run on every fully buffered result: a native response, a JSON or byte payload, and a buffered
+    response struct such as an HTMX fragment or Inertia page. Streaming, Arrow, storage, and tuple results
+    keep their direct submission path.
+    """
+    if isinstance(raw, Response) or not _is_potential_special_return(raw):
+        return True
+    return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
+
+
+def _is_async_storage_response(raw: Any) -> bool:
+    """Return True when raw is a StreamingStorageResponse backed by an unloaded AsyncObjectStore."""
+    return (
+        isinstance(raw, StreamingStorageResponse)
+        and raw.data is None
+        and raw.store is not None
+        and type(raw.store).__name__ == "AsyncObjectStore"
+    )
+
+
+def _is_valid_response_headers(headers: Any) -> bool:
+    """Return True if headers is None, a Mapping, or a 2-tuple header sequence."""
+    if headers is None or isinstance(headers, Mapping):
+        return True
+    if isinstance(headers, Sequence) and not isinstance(headers, str | bytes | bytearray | memoryview):
+        return all(
+            isinstance(item, tuple | list)
+            and len(item) == 2
+            and isinstance(item[0], str | bytes)
+            and isinstance(item[1], str | bytes)
+            for item in headers
+        )
+    return False
+
+
+def _normalize_header_pairs(headers: Any) -> list[tuple[bytes, bytes]]:
+    """Normalize a mapping or header tuple sequence into raw latin-1 byte pairs."""
+    if headers is None:
+        return []
+    pairs: list[tuple[bytes, bytes]] = []
+    items = headers.items() if isinstance(headers, Mapping) else headers
+    for k, v in items:
+        kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
+        vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
+        pairs.append((kb, vb))
+    return pairs
+
+
+def _to_str_header_pairs(byte_pairs: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
+    """Convert raw byte header pairs into latin-1 string pairs for native Response."""
+    return [(k.decode("latin-1"), v.decode("latin-1")) for k, v in byte_pairs]
+
+
+def _is_stream_body(body: Any) -> bool:
+    """Return True when body is an AsyncIterable or a non-scalar byte-chunk Iterable."""
+    if isinstance(body, AsyncIterable):
+        return True
+    if isinstance(body, bytes | bytearray | memoryview | str | Mapping):
+        return False
+    if isinstance(body, Sequence):
+        return len(body) == 0 or isinstance(body[0], bytes | bytearray | memoryview)
+    return isinstance(body, Iterable)
+
+
+def _extract_streaming_response(
+    raw: Any,
+    *,
+    default_status: int = 200,
+) -> tuple[int, list[tuple[bytes, bytes]], AsyncIterable[Any] | Iterable[Any]] | None:
+    """Extract (status, byte_headers, stream_body) when raw represents a streaming response."""
+    if isinstance(raw, AsyncIterable):
+        return default_status, [], raw
+    if isinstance(raw, tuple) and len(raw) == 3:
+        st, hdrs, body = raw
+        if (
+            isinstance(st, int)
+            and not isinstance(st, bool)
+            and 100 <= st <= 599
+            and _is_valid_response_headers(hdrs)
+            and _is_stream_body(body)
+        ):
+            return st, _normalize_header_pairs(hdrs), body
+        return None
+    if not isinstance(
+        raw,
+        bytes
+        | bytearray
+        | memoryview
+        | str
+        | Mapping
+        | Sequence
+        | msgspec.Struct
+        | Response
+        | ArrowCursor
+        | RustArrowCursor,
+    ) and not dataclasses.is_dataclass(raw):
+        raw_status = getattr(raw, "status_code", None)
+        if raw_status is None:
+            raw_status = getattr(raw, "status", None)
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 100 <= raw_status <= 599:
+            for attr_name in ("stream", "iterator", "body_iterator", "content", "body"):
+                cand = getattr(raw, attr_name, None)
+                if cand is not None and _is_stream_body(cand):
+                    return raw_status, _normalize_header_pairs(getattr(raw, "headers", None)), cand
+    return None
+
+
+def _extract_unary_tuple_response(raw: Any) -> tuple[int, list[tuple[str, str]], bytes] | None:
+    """Extract (status, str_headers, body_bytes) when raw is a unary (status, headers, bytes|str) tuple."""
+    if not (isinstance(raw, tuple) and len(raw) == 3):
+        return None
+    st, hdrs, body = raw
+    if not (
+        isinstance(st, int)
+        and not isinstance(st, bool)
+        and 100 <= st <= 599
+        and _is_valid_response_headers(hdrs)
+        and isinstance(body, bytes | bytearray | memoryview | str)
+    ):
+        return None
+    if isinstance(body, str):
+        body_bytes = body.encode("utf-8")
+    elif isinstance(body, bytes):
+        body_bytes = body
+    else:
+        body_bytes = bytes(body)
+    return st, _to_str_header_pairs(_normalize_header_pairs(hdrs)), body_bytes
+
+
+def _coerce_stream_chunk(item: Any) -> bytes:
+    """Coerce an emitted stream chunk into raw bytes."""
+    if isinstance(item, bytes):
+        return item
+    if isinstance(item, bytearray | memoryview):
+        return bytes(item)
+    if isinstance(item, str):
+        return item.encode("utf-8")
+    encode_fn = getattr(item, "encode", None)
+    if callable(encode_fn):
+        encoded = encode_fn()
+        if isinstance(encoded, bytes):
+            return encoded
+    return bytes(item)
+
+
+def _collect_sync_stream_bytes(body_iter: Iterable[Any]) -> bytes:
+    """Drain a synchronous byte iterable into a single bytes buffer for buffered test callers."""
+    iterator = iter(body_iter)
+    close_fn = getattr(iterator, "close", None)
+    try:
+        return b"".join(_coerce_stream_chunk(item) for item in iterator)
+    finally:
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+async def _collect_async_stream_bytes(body_iter: AsyncIterable[Any]) -> bytes:
+    """Drain an asynchronous byte iterable into a single bytes buffer for buffered test callers."""
+    aiterator = aiter(body_iter)
+    aclose_fn = getattr(aiterator, "aclose", None)
+    parts: list[bytes] = []
+    try:
+        async for item in aiterator:
+            parts.append(_coerce_stream_chunk(item))
+        return b"".join(parts)
+    finally:
+        if callable(aclose_fn):
+            with contextlib.suppress(Exception):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+
+def _stream_sync_iterable(
+    request_id: int,
+    status: int,
+    headers: list[tuple[bytes, bytes]],
+    body_iter: Iterable[Any],
+    *,
+    stream_submitter: Callable[..., None] | None = None,
+) -> None:
+    """Flush a synchronous byte iterable progressively via submit_stream_frame."""
+    active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
+    iterator = iter(body_iter)
+    close_fn = getattr(iterator, "close", None)
+    try:
+        active_submit(
+            request_id,
+            status,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT,
+            headers,
+            b"",
+        )
+        for item in iterator:
+            chunk = _coerce_stream_chunk(item)
+            if chunk:
+                active_submit(
+                    request_id,
+                    status,
+                    STREAM_FLAG_STREAMING,
+                    None,
+                    chunk,
+                )
+        active_submit(
+            request_id,
+            status,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+            None,
+            b"",
+        )
+    except ConnectionResetError:
+        return
+    except Exception:
+        log.exception("Streaming sync iterator error for request %s", request_id)
+        with contextlib.suppress(ConnectionResetError):
+            active_submit(
+                request_id,
+                status,
+                STREAM_FLAG_STREAMING | STREAM_FLAG_ERROR,
+                None,
+                b"",
+            )
+    finally:
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+async def _stream_async_iterable(
+    request_id: int,
+    status: int,
+    headers: list[tuple[bytes, bytes]],
+    body_iter: AsyncIterable[Any],
+    *,
+    stream_submitter: Callable[..., None] | None = None,
+) -> None:
+    """Flush an asynchronous byte iterable progressively via submit_stream_frame."""
+    active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
+    aiterator = aiter(body_iter)
+    aclose_fn = getattr(aiterator, "aclose", None)
+    headers_sent = False
+    terminal_sent = False
+    try:
+        active_submit(
+            request_id,
+            status,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT,
+            headers,
+            b"",
+        )
+        headers_sent = True
+        async for item in aiterator:
+            chunk = _coerce_stream_chunk(item)
+            if chunk:
+                active_submit(
+                    request_id,
+                    status,
+                    STREAM_FLAG_STREAMING,
+                    None,
+                    chunk,
+                )
+        active_submit(
+            request_id,
+            status,
+            STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+            None,
+            b"",
+        )
+        terminal_sent = True
+    except ConnectionResetError:
+        return
+    except asyncio.CancelledError:
+        if headers_sent and not terminal_sent:
+            with contextlib.suppress(ConnectionResetError):
+                active_submit(
+                    request_id,
+                    status,
+                    STREAM_FLAG_STREAMING | STREAM_FLAG_ERROR,
+                    None,
+                    b"",
+                )
+        raise
+    except Exception:
+        log.exception("Streaming async iterator error for request %s", request_id)
+        if not terminal_sent:
+            with contextlib.suppress(ConnectionResetError):
+                active_submit(
+                    request_id,
+                    status,
+                    STREAM_FLAG_STREAMING | STREAM_FLAG_ERROR,
+                    None,
+                    b"",
+                )
+    finally:
+        if callable(aclose_fn):
+            with contextlib.suppress(Exception):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+
+def _submit_fastpath_tuple(
+    sp_status: int,
+    sp_headers: Sequence[tuple[bytes, bytes]],
+    sp_body: bytes | memoryview,
+    request_id: int,
+    submit: Callable[[Any], None],
+) -> None:
+    """Submit a pre-serialized (status, byte_headers, body_or_view) tuple."""
+    sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+    if isinstance(sp_body, memoryview):
+        submit(Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id))
+        return
+    submit(
+        Response(
+            status=sp_status,
+            body=sp_body,
+            headers=sp_str_headers,
+            request_id=request_id,
+        )
+    )
+
+
+async def _submit_async_storage_response(
+    resp: StreamingStorageResponse,
+    request_id: int,
+    submit: Callable[[Any], None] = submit_response,
+) -> None:
+    """Resolve an AsyncObjectStore-backed StreamingStorageResponse and submit its payload."""
+    sp_status, sp_headers, sp_body = await resp.to_async_fastpath_tuple()
+    _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
+
+
+def _dispatch_special_return(
+    raw: Any,
+    request_id: int,
+    submit: Callable[[Any], None],
+    *,
+    status_code: int = 200,
+    stream_submitter: Callable[..., None] | None = None,
+) -> bool | Coroutine[Any, Any, None]:
+    """Handle gRPC streams, Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    if type(raw) is GrpcResponseStream:
+        if not raw.finished:
+            raw.finish(13, "handler returned an unfinished stream")
+        return True
+    raw_type = type(raw)
+    if raw_type is TopicSubscription:
+        submit_topic_subscription(request_id, raw, status_code)
+        return True
+    if raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        hub_status, hub_headers, subscription = raw
+        if (
+            isinstance(hub_status, int)
+            and not isinstance(hub_status, bool)
+            and 100 <= hub_status <= 599
+            and _is_valid_response_headers(hub_headers)
+        ):
+            submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
+            return True
+    if _is_async_storage_response(raw):
+        return _submit_async_storage_response(raw, request_id, submit)
+
+    special = serialize_fastpath_special_result(raw, default_status=status_code)
+    if special is not None:
+        sp_status, sp_headers, sp_body = special
+        _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
+        return True
+
+    unary_tuple = _extract_unary_tuple_response(raw)
+    if unary_tuple is not None:
+        tup_status, tup_headers, tup_body = unary_tuple
+        submit(Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id))
+        return True
+
+    stream_match = _extract_streaming_response(raw, default_status=status_code)
+    if stream_match is not None:
+        st_status, st_headers, st_body = stream_match
+        if isinstance(st_body, AsyncIterable):
+            return _stream_async_iterable(
+                request_id,
+                st_status,
+                st_headers,
+                st_body,
+                stream_submitter=stream_submitter,
+            )
+        _stream_sync_iterable(
+            request_id,
+            st_status,
+            st_headers,
+            st_body,
+            stream_submitter=stream_submitter,
+        )
+        return True
+
+    return False

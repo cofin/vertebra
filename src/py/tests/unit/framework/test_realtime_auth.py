@@ -25,7 +25,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._asgi import run_asgi_websocket
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.serializers import decode_msgpack
 
 ORIGIN = "tauri://localhost"

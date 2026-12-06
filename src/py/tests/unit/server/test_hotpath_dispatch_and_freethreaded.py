@@ -41,16 +41,16 @@ from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
-from vertebra.server import _dispatch
+from vertebra.server import _dispatch, _responses
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import compile_handler_spec, compile_handler_table
 from vertebra.server._fastpath import (
     PayloadTooLargeError,
     extract_scope_body_fast,
     wrap_asgi_fastpath,
 )
 from vertebra.server._gil_audit import GilAuditReport
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server.platform import SHMAllocationPolicy
@@ -813,7 +813,7 @@ def test_native_batch_leaves_plain_struct_for_json_encoding(monkeypatch: pytest.
     monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
 
     assert _dispatch._try_submit_native_special_return(_OrderStatus(order_id=3), 7) is False
-    assert _dispatch._is_potential_special_return(_OrderStatus(order_id=3)) is False
+    assert _responses._is_potential_special_return(_OrderStatus(order_id=3)) is False
     assert submitted == []
 
 
@@ -1080,8 +1080,8 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
     import threading
     from collections.abc import AsyncIterator
 
-    from vertebra.server._dispatch import _submit_coerced
     from vertebra.server._loops import get_loop_task_set
+    from vertebra.server._responses import _submit_coerced
 
     assert not hasattr(_dispatch, "_BACKGROUND_STREAM_TASKS")
     assert not hasattr(_dispatch, "_CONTEXT_CACHE")

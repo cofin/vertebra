@@ -54,9 +54,9 @@ from vertebra.framework._router import handler_id
 from vertebra.server import worker as server_worker_module
 from vertebra.server._dispatch import (
     BatchDispatchPlan,
-    compile_handler_spec,
     dispatch_batch,
 )
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.supervisor import _worker as worker_module
 from vertebra.utils.module_loader import import_app
