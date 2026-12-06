@@ -24,6 +24,9 @@ _MYSQL_DISCONNECT_CODES: frozenset[int] = frozenset({1927, 2006, 2013, 2014, 204
 class _MySQLDialectMixin:
     """Shared MySQL dialect behavior for vendor error extraction, charset detection, and disconnects."""
 
+    _disconnect_codes = _MYSQL_DISCONNECT_CODES
+    _guard_parent_dbapi = True
+
     def _detect_charset(self, connection: Any) -> str:
         """Detect the active connection character set, defaulting to utf8mb4."""
         raw_conn = getattr(connection, "connection", None)
@@ -72,9 +75,6 @@ class _MySQLDialectMixin:
                     continue
             current = current.__cause__
         return None
-
-    _disconnect_codes = _MYSQL_DISCONNECT_CODES
-    _guard_parent_dbapi = True
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
         return self._extract_error_code(e)

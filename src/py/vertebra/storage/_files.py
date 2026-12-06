@@ -42,15 +42,6 @@ __all__ = (
 )
 
 
-def _take_part(buffer: bytearray, part_size: int) -> bytes:
-    """Copy the next part out of a writer's rolling buffer as immutable bytes and drop it from the buffer."""
-    size = min(part_size, len(buffer))
-    with memoryview(buffer) as view:
-        part = bytes(view[:size])
-    del buffer[:size]
-    return part
-
-
 class _ReadableFileMixin[
     StoreT: SyncObjectStore | AsyncObjectStore,
     ReaderT: SyncStreamReader | AsyncStreamReader,
@@ -73,35 +64,6 @@ class _ReadableFileMixin[
     _stream_buf: bytes
     _stream_eof: bool
     _stream_reader: ReaderT | None
-
-    def _init_readable(
-        self,
-        store: StoreT,
-        key: str,
-        *,
-        size: int | None,
-        chunk_size: int,
-        read_ahead: int,
-        expected_sha256: str | None,
-    ) -> None:
-        if chunk_size < 1:
-            raise ValueError("chunk_size must be >= 1")
-        if read_ahead < 0:
-            raise ValueError("read_ahead must be >= 0")
-        store._validate_expected_hex("expected_sha256", expected_sha256, 64)
-        self._store = store
-        self._key = key
-        self._size = size
-        self._chunk_size = chunk_size
-        self._read_ahead = read_ahead
-        self._expected_sha256 = expected_sha256
-        self._buf = b""
-        self._buf_start = 0
-        self._pos = 0
-        self._stream_buf = b""
-        self._stream_eof = False
-        self._stream_reader = None
-        self._closed = False
 
     @property
     def closed(self) -> bool:
@@ -154,6 +116,35 @@ class _ReadableFileMixin[
                 self._stream_eof = False
         self._pos = clamped
         return self._pos
+
+    def _init_readable(
+        self,
+        store: StoreT,
+        key: str,
+        *,
+        size: int | None,
+        chunk_size: int,
+        read_ahead: int,
+        expected_sha256: str | None,
+    ) -> None:
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be >= 1")
+        if read_ahead < 0:
+            raise ValueError("read_ahead must be >= 0")
+        store._validate_expected_hex("expected_sha256", expected_sha256, 64)
+        self._store = store
+        self._key = key
+        self._size = size
+        self._chunk_size = chunk_size
+        self._read_ahead = read_ahead
+        self._expected_sha256 = expected_sha256
+        self._buf = b""
+        self._buf_start = 0
+        self._pos = 0
+        self._stream_buf = b""
+        self._stream_eof = False
+        self._stream_reader = None
+        self._closed = False
 
     def _validate_read_at(self, offset: int, length: int) -> None:
         self._ensure_open()
@@ -538,6 +529,33 @@ class _WritableFileMixin[
     _upload: UploadT | None
     _written: int
 
+    @property
+    def closed(self) -> bool:
+        """Return True once the writer has been completed or aborted."""
+        return self._closed
+
+    @property
+    def result(self) -> PutResult | None:
+        """Return the completed upload metadata, or None until a successful close."""
+        return self._result
+
+    def readable(self) -> bool:
+        """Return False indicating this stream is write-only."""
+        return False
+
+    def seekable(self) -> bool:
+        """Return False indicating this stream only appends."""
+        return False
+
+    def writable(self) -> bool:
+        """Return True indicating this stream supports writing."""
+        return True
+
+    def tell(self) -> int:
+        """Return the total number of bytes accepted by ``write``."""
+        self._ensure_open()
+        return self._written
+
     def _init_writable(
         self,
         store: StoreT,
@@ -581,33 +599,6 @@ class _WritableFileMixin[
         self._written = 0
         self._result = None
         self._closed = False
-
-    @property
-    def closed(self) -> bool:
-        """Return True once the writer has been completed or aborted."""
-        return self._closed
-
-    @property
-    def result(self) -> PutResult | None:
-        """Return the completed upload metadata, or None until a successful close."""
-        return self._result
-
-    def readable(self) -> bool:
-        """Return False indicating this stream is write-only."""
-        return False
-
-    def seekable(self) -> bool:
-        """Return False indicating this stream only appends."""
-        return False
-
-    def writable(self) -> bool:
-        """Return True indicating this stream supports writing."""
-        return True
-
-    def tell(self) -> int:
-        """Return the total number of bytes accepted by ``write``."""
-        self._ensure_open()
-        return self._written
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -891,3 +882,12 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
             self._upload = upload
             return upload
         return self._upload
+
+
+def _take_part(buffer: bytearray, part_size: int) -> bytes:
+    """Copy the next part out of a writer's rolling buffer as immutable bytes and drop it from the buffer."""
+    size = min(part_size, len(buffer))
+    with memoryview(buffer) as view:
+        part = bytes(view[:size])
+    del buffer[:size]
+    return part

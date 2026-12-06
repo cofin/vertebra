@@ -21,9 +21,6 @@ from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIa
 from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
-_POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
-_MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
-
 __all__ = (
     "AsyncAwsAuroraDsqlDialer",
     "AsyncAwsRdsDialer",
@@ -31,12 +28,6 @@ __all__ = (
     "SyncAwsRdsDialer",
     "aws_rds_root_ca_pem",
 )
-
-
-def _ambient_aws_region() -> str | None:
-    """Return `AWS_REGION` or `AWS_DEFAULT_REGION` when set in the process environment."""
-    raw = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
-    return raw or None
 
 
 class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
@@ -507,3 +498,13 @@ class AsyncAwsAuroraDsqlDialer(_AsyncTokenDialerMixin, _BaseAwsAuroraDsqlDialer)
     """Asynchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
+
+
+_POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
+_MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
+
+
+def _ambient_aws_region() -> str | None:
+    """Return `AWS_REGION` or `AWS_DEFAULT_REGION` when set in the process environment."""
+    raw = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+    return raw or None

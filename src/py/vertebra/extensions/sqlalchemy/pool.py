@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
@@ -20,6 +19,7 @@ from sqlalchemy.util.concurrency import in_greenlet
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.dbapi import SyncDBAPIConnection
 from vertebra.db.driver import InterfaceError
+from vertebra.db.driver._common import _cached_pid
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.alchemy.broker import _BaseSHMSessionBroker
 from vertebra.extensions.broker import (
@@ -51,91 +51,6 @@ __all__ = (
     "SyncBrokerPool",
     "broker_creator",
 )
-
-logger = logging.getLogger(__name__)
-
-_DEFAULT_POOL_SIZE = 5
-_DEFAULT_MAX_OVERFLOW = 10
-
-_CACHED_PID: int = os.getpid()
-
-
-def _refresh_cached_pid() -> None:
-    """Refresh the cached worker PID in child processes after ``os.fork()``."""
-    global _CACHED_PID
-    _CACHED_PID = os.getpid()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_refresh_cached_pid)
-
-
-@runtime_checkable
-class _HasPoolKey(Protocol):
-    def pool_key(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasPoolSize(Protocol):
-    pool_size: Any
-
-
-@runtime_checkable
-class _HasMaxOverflow(Protocol):
-    max_overflow: Any
-
-
-@runtime_checkable
-class _SyncTeardownLease(Protocol):
-    def release_sync(self) -> Any: ...
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    def release(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasLeaseId(Protocol):
-    lease_id: str
-
-
-@runtime_checkable
-class _TerminableConnection(Protocol):
-    def terminate(self) -> Any: ...
-
-
-@runtime_checkable
-class _CloseableConnection(Protocol):
-    def close(self) -> Any: ...
-
-
-def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
-    """Unwrap a session broker and validate the underlying lease transport or protocol."""
-    if isinstance(broker, _BaseSHMSessionBroker):
-        return broker.transport
-    if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
-        return broker
-    if isinstance(broker, SyncBrokerLeaseSource) and callable(broker.acquire) and callable(broker.quarantine):
-        return cast("PoolBrokerTransport", broker)
-    msg = (
-        f"Unsupported broker type {type(broker).__name__!r}: expected "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-        "AsyncBrokerLeaseSource, or a session broker wrapping one"
-    )
-    raise TypeError(msg)
-
-
-def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tuple[int, int]:
-    resolved_size = _DEFAULT_POOL_SIZE if pool_size is None else pool_size
-    resolved_overflow = _DEFAULT_MAX_OVERFLOW if max_overflow is None else max_overflow
-    if isinstance(resolved_size, bool) or not isinstance(resolved_size, int) or resolved_size < 0:
-        msg = f"pool_size must be an integer >= 0 (got {resolved_size!r})"
-        raise ImproperConfigurationError(msg)
-    if isinstance(resolved_overflow, bool) or not isinstance(resolved_overflow, int) or resolved_overflow < -1:
-        msg = f"max_overflow must be an integer >= -1 (got {resolved_overflow!r})"
-        raise ImproperConfigurationError(msg)
-    return resolved_size, resolved_overflow
 
 
 def broker_creator(
@@ -420,9 +335,6 @@ class SyncBrokerPool(Pool):
         if pool_ref is not None:
             pool_ref._handle_invalidate(dbapi_connection, connection_record, exception)
 
-    def _transport_target(self) -> PoolBrokerTransport:
-        return self._target
-
     def _register_partition(self, target: PoolBrokerTransport) -> None:
         if not isinstance(target, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
             return
@@ -451,7 +363,7 @@ class SyncBrokerPool(Pool):
         target = self._target
         self._ensure_partition_registered(target)
 
-        worker = self._worker_id if self._worker_id is not None else _CACHED_PID
+        worker = self._worker_id if self._worker_id is not None else _cached_pid()
         if isinstance(target, AsyncSHMBrokerTransport):
             if self._is_asyncio or in_greenlet():
                 if not in_greenlet():
@@ -658,11 +570,6 @@ class AsyncBrokerPool(SyncBrokerPool):
 
     _dialect: _ConnDialect | Dialect = _AsyncConnDialect()
 
-    @hybridproperty
-    def _is_asyncio(self) -> bool:
-        """Report that AsyncBrokerPool coordinates asynchronous greenlet connections."""
-        return True
-
     def __init__(
         self,
         creator: Callable[..., Any] | None = None,
@@ -696,3 +603,82 @@ class AsyncBrokerPool(SyncBrokerPool):
             reset_on_return=reset_on_return,
             **pool_kw,
         )
+
+    @hybridproperty
+    def _is_asyncio(self) -> bool:
+        """Report that AsyncBrokerPool coordinates asynchronous greenlet connections."""
+        return True
+
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_POOL_SIZE = 5
+_DEFAULT_MAX_OVERFLOW = 10
+
+
+@runtime_checkable
+class _HasPoolKey(Protocol):
+    def pool_key(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasPoolSize(Protocol):
+    pool_size: Any
+
+
+@runtime_checkable
+class _HasMaxOverflow(Protocol):
+    max_overflow: Any
+
+
+@runtime_checkable
+class _SyncTeardownLease(Protocol):
+    def release_sync(self) -> Any: ...
+
+
+@runtime_checkable
+class _ReleasableLease(Protocol):
+    def release(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasLeaseId(Protocol):
+    lease_id: str
+
+
+@runtime_checkable
+class _TerminableConnection(Protocol):
+    def terminate(self) -> Any: ...
+
+
+@runtime_checkable
+class _CloseableConnection(Protocol):
+    def close(self) -> Any: ...
+
+
+def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
+    """Unwrap a session broker and validate the underlying lease transport or protocol."""
+    if isinstance(broker, _BaseSHMSessionBroker):
+        return broker.transport
+    if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+        return broker
+    if isinstance(broker, SyncBrokerLeaseSource) and callable(broker.acquire) and callable(broker.quarantine):
+        return cast("PoolBrokerTransport", broker)
+    msg = (
+        f"Unsupported broker type {type(broker).__name__!r}: expected "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "AsyncBrokerLeaseSource, or a session broker wrapping one"
+    )
+    raise TypeError(msg)
+
+
+def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tuple[int, int]:
+    resolved_size = _DEFAULT_POOL_SIZE if pool_size is None else pool_size
+    resolved_overflow = _DEFAULT_MAX_OVERFLOW if max_overflow is None else max_overflow
+    if isinstance(resolved_size, bool) or not isinstance(resolved_size, int) or resolved_size < 0:
+        msg = f"pool_size must be an integer >= 0 (got {resolved_size!r})"
+        raise ImproperConfigurationError(msg)
+    if isinstance(resolved_overflow, bool) or not isinstance(resolved_overflow, int) or resolved_overflow < -1:
+        msg = f"max_overflow must be an integer >= -1 (got {resolved_overflow!r})"
+        raise ImproperConfigurationError(msg)
+    return resolved_size, resolved_overflow

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import threading
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
 from vertebra.db.driver import InterfaceError
+from vertebra.db.driver._common import _cached_pid
 from vertebra.extensions.broker import (
     AsyncConnectionLease,
     AsyncSHMBrokerTransport,
@@ -49,79 +49,6 @@ __all__ = (
     "SyncSHMBrokerTransport",
     "SyncSHMSessionBroker",
 )
-
-_CACHED_PID: int = os.getpid()
-
-
-def _refresh_cached_pid() -> None:
-    """Refresh the cached worker PID in child processes after ``os.fork()``."""
-    global _CACHED_PID
-    _CACHED_PID = os.getpid()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_refresh_cached_pid)
-
-
-@runtime_checkable
-class _HasSyncEngine(Protocol):
-    sync_engine: object
-
-
-@runtime_checkable
-class _HasPool(Protocol):
-    pool: object
-
-
-@runtime_checkable
-class _HasLeaseId(Protocol):
-    lease_id: str
-
-
-@runtime_checkable
-class _HasSlotGeneration(Protocol):
-    slot_index: int
-    generation: int
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    def release(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasProvideSession(Protocol):
-    def provide_session(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasRollback(Protocol):
-    def rollback(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasClose(Protocol):
-    def close(self) -> Any: ...
-
-
-def _validate_session_transport(transport: object) -> tuple[SessionBrokerTransport, bool]:
-    """Validate ``transport`` against supported broker types and return ``(transport, is_async)``."""
-    if isinstance(transport, SyncSHMBrokerTransport):
-        return transport, False
-    if isinstance(transport, AsyncSHMBrokerTransport):
-        return transport, True
-    if (
-        isinstance(transport, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
-        and callable(transport.acquire)
-        and callable(transport.quarantine)
-    ):
-        return transport, is_coroutine_callable(transport.acquire)
-    msg = (
-        f"Unsupported broker transport {type(transport).__name__!r}: expected "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-        "or AsyncBrokerLeaseSource"
-    )
-    raise TypeError(msg)
 
 
 class _BaseSHMSessionBroker:
@@ -207,7 +134,7 @@ class _BaseSHMSessionBroker:
         """SQLAlchemy PoolEvents.checkout hook acquiring a lease."""
         _ = (connection_record, connection_proxy)
         conn_id = id(dbapi_connection)
-        lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=_CACHED_PID)
+        lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=_cached_pid())
         key = self._lease_key(lease)
         with self._lock:
             self._active_leases[key] = lease
@@ -285,7 +212,7 @@ class _BaseSHMSessionBroker:
     ) -> Any:
         """Acquire a connection lease from the underlying transport synchronously."""
         eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else _CACHED_PID
+        pid = worker_pid if worker_pid is not None else _cached_pid()
         lease = self._acquire_transport_sync(
             pool_name=eff_pool,
             worker_pid=pid,
@@ -345,7 +272,7 @@ class SyncSHMSessionBroker(_BaseSHMSessionBroker):
         try:
             lease = self._acquire_transport_sync(
                 pool_name=self.bind_key,
-                worker_pid=_CACHED_PID,
+                worker_pid=_cached_pid(),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -465,61 +392,12 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
         msg = "AsyncSHMSessionBroker does not support synchronous pool checkin hooks; use SyncSHMSessionBroker"
         raise InterfaceError(msg)
 
-    async def _acquire_transport_async(
-        self,
-        pool_name: str,
-        worker_pid: int,
-        timeout_ms: int | None = None,
-        timeout: float | None = None,
-    ) -> Any:
-        """Acquire a lease from the asynchronous or compatible transport without signature inspection."""
-        if isinstance(self.transport, AsyncSHMBrokerTransport):
-            return await self.transport.acquire(
-                worker_id=worker_pid,
-                timeout_ms=timeout_ms,
-                bind_key=pool_name,
-                timeout=timeout,
-            )
-        if isinstance(self.transport, SyncSHMBrokerTransport):
-            return self.transport.acquire(
-                worker_id=worker_pid,
-                timeout_ms=timeout_ms,
-                bind_key=pool_name,
-                timeout=timeout,
-            )
-        if self._transport_is_async:
-            return await cast("AsyncBrokerLeaseSource", self.transport).acquire(
-                bind_key=pool_name,
-                worker_id=worker_pid,
-            )
-        return cast("SyncBrokerLeaseSource", self.transport).acquire(bind_key=pool_name, worker_id=worker_pid)
-
-    async def _release_async_target(self, target_lease: object) -> bool:
-        """Release a tracked lease via ``lease.release()`` or transport fallback."""
-        if isinstance(target_lease, AsyncConnectionLease):
-            await target_lease.release()
-            return True
-        if isinstance(target_lease, SyncConnectionLease):
-            target_lease.release()
-            return True
-        if isinstance(target_lease, _ReleasableLease) and callable(target_lease.release):
-            res = target_lease.release()
-            if isinstance(res, Awaitable):
-                await res
-            return True
-        if isinstance(target_lease, str):
-            if isinstance(self.transport, AsyncSHMBrokerTransport):
-                return await self.transport.release(target_lease)
-            if isinstance(self.transport, SyncSHMBrokerTransport):
-                return self.transport.release(target_lease)
-        return False
-
     async def acquire(self, timeout: float | None = None) -> bool:
         """Acquire a session lease asynchronously from the underlying transport."""
         try:
             lease = await self._acquire_transport_async(
                 pool_name=self.bind_key,
-                worker_pid=_CACHED_PID,
+                worker_pid=_cached_pid(),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -552,7 +430,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
     ) -> Any:
         """Acquire a connection lease from the underlying transport asynchronously."""
         eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else _CACHED_PID
+        pid = worker_pid if worker_pid is not None else _cached_pid()
         lease = await self._acquire_transport_async(
             pool_name=eff_pool,
             worker_pid=pid,
@@ -619,3 +497,113 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
                         await res
             if not released:
                 await self.release_lease(lease, in_tx=False, pool_name=pool_name)
+
+    async def _acquire_transport_async(
+        self,
+        pool_name: str,
+        worker_pid: int,
+        timeout_ms: int | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Acquire a lease from the asynchronous or compatible transport without signature inspection."""
+        if isinstance(self.transport, AsyncSHMBrokerTransport):
+            return await self.transport.acquire(
+                worker_id=worker_pid,
+                timeout_ms=timeout_ms,
+                bind_key=pool_name,
+                timeout=timeout,
+            )
+        if isinstance(self.transport, SyncSHMBrokerTransport):
+            return self.transport.acquire(
+                worker_id=worker_pid,
+                timeout_ms=timeout_ms,
+                bind_key=pool_name,
+                timeout=timeout,
+            )
+        if self._transport_is_async:
+            return await cast("AsyncBrokerLeaseSource", self.transport).acquire(
+                bind_key=pool_name,
+                worker_id=worker_pid,
+            )
+        return cast("SyncBrokerLeaseSource", self.transport).acquire(bind_key=pool_name, worker_id=worker_pid)
+
+    async def _release_async_target(self, target_lease: object) -> bool:
+        """Release a tracked lease via ``lease.release()`` or transport fallback."""
+        if isinstance(target_lease, AsyncConnectionLease):
+            await target_lease.release()
+            return True
+        if isinstance(target_lease, SyncConnectionLease):
+            target_lease.release()
+            return True
+        if isinstance(target_lease, _ReleasableLease) and callable(target_lease.release):
+            res = target_lease.release()
+            if isinstance(res, Awaitable):
+                await res
+            return True
+        if isinstance(target_lease, str):
+            if isinstance(self.transport, AsyncSHMBrokerTransport):
+                return await self.transport.release(target_lease)
+            if isinstance(self.transport, SyncSHMBrokerTransport):
+                return self.transport.release(target_lease)
+        return False
+
+
+@runtime_checkable
+class _HasSyncEngine(Protocol):
+    sync_engine: object
+
+
+@runtime_checkable
+class _HasPool(Protocol):
+    pool: object
+
+
+@runtime_checkable
+class _HasLeaseId(Protocol):
+    lease_id: str
+
+
+@runtime_checkable
+class _HasSlotGeneration(Protocol):
+    slot_index: int
+    generation: int
+
+
+@runtime_checkable
+class _ReleasableLease(Protocol):
+    def release(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasProvideSession(Protocol):
+    def provide_session(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasRollback(Protocol):
+    def rollback(self) -> Any: ...
+
+
+@runtime_checkable
+class _HasClose(Protocol):
+    def close(self) -> Any: ...
+
+
+def _validate_session_transport(transport: object) -> tuple[SessionBrokerTransport, bool]:
+    """Validate ``transport`` against supported broker types and return ``(transport, is_async)``."""
+    if isinstance(transport, SyncSHMBrokerTransport):
+        return transport, False
+    if isinstance(transport, AsyncSHMBrokerTransport):
+        return transport, True
+    if (
+        isinstance(transport, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
+        and callable(transport.acquire)
+        and callable(transport.quarantine)
+    ):
+        return transport, is_coroutine_callable(transport.acquire)
+    msg = (
+        f"Unsupported broker transport {type(transport).__name__!r}: expected "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "or AsyncBrokerLeaseSource"
+    )
+    raise TypeError(msg)

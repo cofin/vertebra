@@ -9,14 +9,14 @@ import os
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ("ObjectStoreStaging",)
 
