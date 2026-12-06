@@ -13,8 +13,7 @@ import threading
 import time
 import warnings
 import weakref
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -686,46 +685,6 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
     del loop
     gc.collect()
     assert loop_ref() is None
-
-
-@pytest.mark.anyio
-async def test_async_broker_mock_native_fallback_uses_sync_pool() -> None:
-    """Verify AsyncSHMBrokerTransport falls back to SyncPool when _native lacks wait_for_wake_async."""
-    grant = SimpleNamespace(
-        slot_index=0,
-        generation=1,
-        worker_pid=1,
-        is_overflow=False,
-        acquired_ns=10,
-        expiry_ns=0,
-        bind_key_hash=0,
-    )
-    calls: list[str] = []
-
-    class _MockNative:
-        def statement_cache(self) -> None:
-            return None
-
-        def lookup_partition(self, _key_hash: int) -> None:
-            return None
-
-        def try_acquire(self, **_kwargs: Any) -> None:
-            calls.append("try_acquire")
-            return None
-
-        def acquire(self, *_args: Any, **_kwargs: Any) -> Any:
-            calls.append("acquire")
-            return grant
-
-        def release(self, _slot: int, _gen: int) -> bool:
-            calls.append("release")
-            return True
-
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0), native=cast("Any", _MockNative()))
-    lease = await transport.acquire(worker_id=1, timeout_ms=100)
-    assert lease.slot_index == 0
-    assert await transport.release(lease.lease_id) is True
-    assert calls == ["try_acquire", "acquire", "release"]
 
 
 @pytest.mark.anyio

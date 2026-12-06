@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import os
 import threading
 import time
@@ -18,7 +17,6 @@ from vertebra._vertebra import (
     BrokerAttachClient,
     BrokerEngineRegistry,
     DataError,
-    InterfaceError,
     LeaseBroker,
     ReclaimedLease,
     StatementCache,
@@ -44,8 +42,6 @@ from vertebra.utils.sync_tools import SyncPool
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
     from types import TracebackType
-
-    from vertebra._vertebra import PartitionStats
 
 __all__ = (
     "AsyncBrokerLeaseSource",
@@ -266,6 +262,8 @@ class _BaseConnectionLease:
 class SyncConnectionLease(_BaseConnectionLease):
     """Synchronous connection lease context manager."""
 
+    _transport: _BaseSHMBrokerTransport | None
+
     def release(self) -> None:
         """Release the connection lease."""
         if self._quarantined:
@@ -276,13 +274,7 @@ class SyncConnectionLease(_BaseConnectionLease):
             )
         if not self._released:
             if self._transport is not None:
-                release_sync_fn = getattr(self._transport, "_release_sync", None)
-                if not callable(release_sync_fn):
-                    release_sync_fn = getattr(self._transport, "release_sync", None)
-                if callable(release_sync_fn):
-                    release_sync_fn(self.lease_id)
-                else:
-                    self._transport.release(self.lease_id)
+                self._transport._release_sync(self.lease_id)
             self._released = True
 
     def __enter__(self) -> SyncConnectionLease:
@@ -301,6 +293,8 @@ class SyncConnectionLease(_BaseConnectionLease):
 class AsyncConnectionLease(_BaseConnectionLease):
     """Asynchronous connection lease context manager."""
 
+    _transport: AsyncSHMBrokerTransport | None
+
     async def release(self) -> None:
         """Release the connection lease asynchronously."""
         if self._quarantined:
@@ -311,9 +305,7 @@ class AsyncConnectionLease(_BaseConnectionLease):
             )
         if not self._released:
             if self._transport is not None:
-                res = self._transport.release(self.lease_id)
-                if inspect.isawaitable(res):
-                    await res
+                await self._transport.release(self.lease_id)
             self._released = True
 
     def release_sync(self) -> None:
@@ -326,12 +318,7 @@ class AsyncConnectionLease(_BaseConnectionLease):
             )
         if not self._released:
             if self._transport is not None:
-                release_sync_fn = getattr(self._transport, "_release_sync", None)
-                if not callable(release_sync_fn):
-                    release_sync_fn = getattr(self._transport, "release_sync", None)
-                if not callable(release_sync_fn):
-                    raise InterfaceError("transport does not support synchronous lease release")
-                release_sync_fn(self.lease_id)
+                self._transport._release_sync(self.lease_id)
             self._released = True
 
     async def __aenter__(self) -> AsyncConnectionLease:
@@ -642,6 +629,7 @@ class _BaseSHMBrokerTransport:
             raise ValueError(f"unsupported broker role: {raw_cfg.role!r}")
 
         self._created: bool = False
+        self._native: LeaseBroker
         if native is not None:
             self._native = native
         else:
@@ -675,7 +663,6 @@ class _BaseSHMBrokerTransport:
         self._lease_partition_ids: dict[tuple[int, int], int] = {}
         self._quarantined_partitions: dict[tuple[int, int], str] = {}
         self._quarantined_partition_ids: dict[tuple[int, int], int] = {}
-        self._has_partition_count = callable(getattr(self._native, "partition_count", None))
         self._request_seq = 0
         self._lock = threading.Lock()
 
@@ -801,7 +788,7 @@ class _BaseSHMBrokerTransport:
     def _resolve_partition(self, partition: int | None, bind_key: str | None, bind_hash: int) -> int | None:
         if partition is not None or bind_key is None:
             return partition
-        if self._has_partition_count and self._native.partition_count() == 0:
+        if self._native.partition_count() == 0:
             return None
         with self._lock:
             resolved = self._partitions.get(bind_key)
@@ -935,9 +922,6 @@ class _BaseSHMBrokerTransport:
         """Return live metrics snapshot across processes."""
         stats = self._native.stats()
         stmt_stats = self._stmt_cache.stats()
-        partition_stats_fn: Callable[[int], PartitionStats | None] | None = getattr(
-            self._native, "partition_stats", None
-        )
         with self._lock:
             partition_items = [
                 (pool_name, pool_id, dict(self._pool_counters.get(pool_name, self._empty_pool_counters())))
@@ -945,7 +929,7 @@ class _BaseSHMBrokerTransport:
             ]
         pools: dict[str, PoolMetrics] = {}
         for pool_name, pool_id, counts in partition_items:
-            shm_stats = partition_stats_fn(self._bind_key_hash(pool_name)) if callable(partition_stats_fn) else None
+            shm_stats = self._native.partition_stats(self._bind_key_hash(pool_name))
             if shm_stats is not None:
                 pools[pool_name] = PoolMetrics(
                     pool_name=pool_name,
@@ -1573,19 +1557,11 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         self._waiter_queues: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int | None, _PartitionWaitQueue]] = (
             WeakKeyDictionary()
         )
-        self._has_native_wake = callable(getattr(self._native, "wait_for_wake_async", None)) and callable(
-            getattr(self._native, "wake_seq", None)
-        )
-        self._has_record_timeout = callable(getattr(self._native, "record_timeout", None))
 
     @staticmethod
     def _resolve_future(fut: asyncio.Future[bool], from_broker: bool) -> None:
         if not fut.done():
             fut.set_result(from_broker)
-
-    def _record_timeout(self) -> None:
-        if self._has_record_timeout:
-            self._native.record_timeout()
 
     def _try_acquire_once(
         self,
@@ -1691,8 +1667,8 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
                         queue.local_wakes = 0
 
     @staticmethod
-    def _credit_local_wake_locked(queue: _PartitionWaitQueue, post_release_seq: int | None) -> None:
-        if post_release_seq is None or not queue.watcher_active:
+    def _credit_local_wake_locked(queue: _PartitionWaitQueue, post_release_seq: int) -> None:
+        if not queue.watcher_active:
             return
         pending_delta = (post_release_seq - queue.watcher_seq) & 0xFFFFFFFF
         if 0 < pending_delta < 0x80000000 and queue.local_wakes < pending_delta:
@@ -1705,7 +1681,7 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         except RuntimeError:
             running_loop = None
 
-        post_release_seq = self._native.wake_seq() if self._has_native_wake else None
+        post_release_seq = self._native.wake_seq()
         to_wake: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[bool]]] = []
         with self._waiter_lock:
             if not self._waiter_queues:
@@ -1778,38 +1754,15 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
 
         if timeout is not None:
             if timeout <= 0:
-                self._record_timeout()
+                self._native.record_timeout()
                 raise TimeoutError("Connection broker pool exhausted")
             timeout_s = timeout
-            effective_timeout_ms = max(1, int(timeout * 1000))
         else:
             effective_timeout_ms = timeout_ms if timeout_ms is not None else self._config.acquire_timeout_ms
             if effective_timeout_ms <= 0:
-                self._record_timeout()
+                self._native.record_timeout()
                 raise TimeoutError("Connection broker pool exhausted")
             timeout_s = effective_timeout_ms / 1000.0
-
-        if not self._has_native_wake:
-            if resolved_partition is not None:
-                blocking_grant = await SyncPool.default().submit_async(
-                    self._native.acquire_in,
-                    resolved_partition,
-                    worker,
-                    ttl_ns,
-                    effective_timeout_ms,
-                    bind_hash,
-                )
-            else:
-                blocking_grant = await SyncPool.default().submit_async(
-                    self._native.acquire,
-                    worker,
-                    ttl_ns,
-                    effective_timeout_ms,
-                    bind_hash,
-                )
-            if blocking_grant is None:
-                raise TimeoutError("Connection broker pool exhausted")
-            return self._build_async_lease(blocking_grant, worker, resolved_partition, resolved_bind_key)
 
         loop = asyncio.get_running_loop()
         queue = self._get_wait_queue(loop, resolved_partition)
@@ -1823,7 +1776,7 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
 
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
-                self._record_timeout()
+                self._native.record_timeout()
                 raise TimeoutError("Connection broker pool exhausted")
 
             waiter: asyncio.Future[bool] = loop.create_future()
