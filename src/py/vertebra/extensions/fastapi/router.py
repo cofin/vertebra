@@ -117,10 +117,7 @@ class RouterTable:
         if matched is not None:
             return matched[0], matched[1]
         for entry in self._core._fallback_routes.get(method.upper(), ()):
-            pattern = getattr(entry, "regex_pattern", None)
-            if pattern is None:
-                continue
-            regex_match = pattern.match(path)
+            regex_match = entry.regex_pattern.match(path)
             if regex_match is None:
                 continue
             raw_groups = regex_match.groupdict()

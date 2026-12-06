@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.framework.channels import create_channels_backend
 from vertebra.framework.openapi import OpenAPIConfig
@@ -56,6 +56,22 @@ __all__ = (
 _STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
     {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
 )
+
+
+class OffloadToggles(Protocol):
+    """Structural config contract for ASGI middleware and route offload toggles."""
+
+    @property
+    def offload_compression(self) -> bool: ...
+
+    @property
+    def offload_cors(self) -> bool: ...
+
+    @property
+    def offload_static_files(self) -> bool: ...
+
+    @property
+    def offload_openapi(self) -> bool: ...
 
 
 def join_mount_path(prefix: str, path: str) -> str:
@@ -366,16 +382,16 @@ def extract_asgi_openapi_spec(
 def offload_asgi_middlewares(
     app: Any,
     *,
-    config: Any = None,
+    config: OffloadToggles | None = None,
     strip_python_middleware: bool = False,
     internal_middleware_names: frozenset[str] = frozenset(),
     check_state_openapi: bool = True,
 ) -> OffloadPlan:
     """Extract GZip, CORS, StaticFiles mounts, and OpenAPI schema from a Starlette/FastAPI app."""
-    enable_compression = True if config is None else bool(getattr(config, "offload_compression", True))
-    enable_cors = True if config is None else bool(getattr(config, "offload_cors", True))
-    enable_static = True if config is None else bool(getattr(config, "offload_static_files", True))
-    enable_openapi = True if config is None else bool(getattr(config, "offload_openapi", True))
+    enable_compression = True if config is None else bool(config.offload_compression)
+    enable_cors = True if config is None else bool(config.offload_cors)
+    enable_static = True if config is None else bool(config.offload_static_files)
+    enable_openapi = True if config is None else bool(config.offload_openapi)
 
     compression_spec: CompressionOffloadSpec | None = None
     cors_spec: CorsOffloadSpec | None = None
@@ -447,13 +463,13 @@ def has_non_offloadable_asgi_middleware(
     app: Any,
     *,
     internal_middleware_names: frozenset[str] = frozenset(),
-    config: Any = None,
+    config: OffloadToggles | None = None,
     offload_compression: bool | None = None,
     offload_cors: bool | None = None,
 ) -> bool:
     """Return True if the app registers custom Python middleware beyond enabled offloaded GZip/CORS."""
     rust_active = is_rust_offload_active()
-    resolved_cfg = config
+    resolved_cfg: OffloadToggles | None = config
     if resolved_cfg is None:
         state = getattr(app, "state", None)
         if state is not None:
@@ -463,12 +479,12 @@ def has_non_offloadable_asgi_middleware(
     allow_gzip = (
         offload_compression
         if offload_compression is not None
-        else (True if resolved_cfg is None else bool(getattr(resolved_cfg, "offload_compression", True)))
+        else (True if resolved_cfg is None else bool(resolved_cfg.offload_compression))
     )
     allow_cors = (
         offload_cors
         if offload_cors is not None
-        else (True if resolved_cfg is None else bool(getattr(resolved_cfg, "offload_cors", True)))
+        else (True if resolved_cfg is None else bool(resolved_cfg.offload_cors))
     )
     offloadable: set[str] = set()
     if allow_gzip:
