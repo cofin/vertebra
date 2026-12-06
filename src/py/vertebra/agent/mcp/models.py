@@ -16,7 +16,7 @@ from vertebra.agent.core._validation import (
     require_positive_int,
     validate_allowed_host_patterns,
 )
-from vertebra.cache._sync import _parse_url_scheme
+from vertebra.cache._keys import parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:
@@ -199,7 +199,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         if self.cache_url is not None:
-            _parse_url_scheme(self.cache_url)
+            parse_url_scheme(self.cache_url)
         if self.allowed_hosts:
             validate_allowed_host_patterns(self.allowed_hosts)
         if self.trust_proxy_identity and self.identity_source is None:
