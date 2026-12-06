@@ -267,10 +267,10 @@ class _BaseSpannerChangeStreamSource[DriverT]:
             if isinstance(col_val, str) and col_val.lstrip().startswith("{"):
                 try:
                     parsed_json = decode_json(col_val)
-                    if isinstance(parsed_json, dict):
-                        return self._parse_mapping(parsed_json, partition_token=partition_token)
-                except Exception:
-                    pass
+                except ValueError:
+                    continue
+                if isinstance(parsed_json, dict):
+                    return self._parse_mapping(parsed_json, partition_token=partition_token)
 
         return self._parse_mapping(row, partition_token=partition_token)
 
@@ -335,19 +335,11 @@ class _BaseSpannerChangeStreamSource[DriverT]:
             for dc in items:
                 if not isinstance(dc, Mapping):
                     continue
-                raw_mods = dc.get("mods") or ()
-                mods_tuple = tuple(dict(m) for m in raw_mods if isinstance(m, Mapping))
                 records.append(
-                    SpannerChangeStreamRecord(
-                        record_type="data_change",
-                        commit_timestamp=str(dc.get("commit_timestamp") or ""),
-                        record_sequence=str(dc.get("record_sequence") or ""),
-                        server_transaction_id=str(dc.get("server_transaction_id") or ""),
-                        table_name=str(dc.get("table_name") or dc.get("row_type") or ""),
-                        mod_type=str(dc.get("mod_type") or "CHANGE"),
-                        mods=mods_tuple,
-                        value_capture_type=str(dc.get("value_capture_type") or "OLD_AND_NEW_VALUES"),
+                    self._build_data_change_record(
+                        dc,
                         partition_token=partition_token,
+                        allow_row_type=True,
                     )
                 )
 
@@ -402,23 +394,33 @@ class _BaseSpannerChangeStreamSource[DriverT]:
                 )
 
         if not records and "table_name" in data and "mods" in data:
-            raw_mods = data.get("mods") or ()
-            mods_tuple = tuple(dict(m) for m in raw_mods if isinstance(m, Mapping))
-            records.append(
-                SpannerChangeStreamRecord(
-                    record_type="data_change",
-                    commit_timestamp=str(data.get("commit_timestamp") or ""),
-                    record_sequence=str(data.get("record_sequence") or ""),
-                    server_transaction_id=str(data.get("server_transaction_id") or ""),
-                    table_name=str(data.get("table_name") or ""),
-                    mod_type=str(data.get("mod_type") or "CHANGE"),
-                    mods=mods_tuple,
-                    value_capture_type=str(data.get("value_capture_type") or "OLD_AND_NEW_VALUES"),
-                    partition_token=partition_token,
-                )
-            )
+            records.append(self._build_data_change_record(data, partition_token=partition_token))
 
         return records
+
+    @staticmethod
+    def _build_data_change_record(
+        entry: Mapping[str, Any],
+        *,
+        partition_token: str | None = None,
+        allow_row_type: bool = False,
+    ) -> SpannerChangeStreamRecord:
+        raw_mods = entry.get("mods") or ()
+        mods_tuple = tuple(dict(m) for m in raw_mods if isinstance(m, Mapping))
+        table_name = entry.get("table_name")
+        if not table_name and allow_row_type:
+            table_name = entry.get("row_type")
+        return SpannerChangeStreamRecord(
+            record_type="data_change",
+            commit_timestamp=str(entry.get("commit_timestamp") or ""),
+            record_sequence=str(entry.get("record_sequence") or ""),
+            server_transaction_id=str(entry.get("server_transaction_id") or ""),
+            table_name=str(table_name or ""),
+            mod_type=str(entry.get("mod_type") or "CHANGE"),
+            mods=mods_tuple,
+            value_capture_type=str(entry.get("value_capture_type") or "OLD_AND_NEW_VALUES"),
+            partition_token=partition_token,
+        )
 
     def _build_read_params(
         self,
@@ -446,6 +448,22 @@ class _BaseSpannerChangeStreamSource[DriverT]:
     def _resolve_start_timestamp(self, start_timestamp: str | None) -> str:
         return start_timestamp or self._start_timestamp or datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
+    def _prepare_poll(
+        self,
+        partition_token: str | None,
+        start_timestamp: str | None,
+        end_timestamp: str | None,
+        heartbeat_milliseconds: int | None,
+    ) -> tuple[str | None, str, dict[str, Any] | list[Any]]:
+        token = self._partition_token if partition_token is None else partition_token
+        params = self._build_read_params(
+            token,
+            self._resolve_start_timestamp(start_timestamp),
+            self._end_timestamp if end_timestamp is None else end_timestamp,
+            heartbeat_milliseconds,
+        )
+        return token, self.build_read_query(), params
+
     def _publish_rows(self, rows: list[Any], partition_token: str | None) -> list[ChangeEvent]:
         parsed: list[SpannerChangeStreamRecord] = []
         for row in rows:
@@ -469,14 +487,13 @@ class SyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_SyncSelectDr
         heartbeat_milliseconds: int | None = None,
     ) -> list[ChangeEvent]:
         """Query one partition synchronously and publish its change events."""
-        token = self._partition_token if partition_token is None else partition_token
-        params = self._build_read_params(
-            token,
-            self._resolve_start_timestamp(start_timestamp),
-            self._end_timestamp if end_timestamp is None else end_timestamp,
+        token, query, params = self._prepare_poll(
+            partition_token,
+            start_timestamp,
+            end_timestamp,
             heartbeat_milliseconds,
         )
-        rows = self._driver.select(self.build_read_query(), params)
+        rows = self._driver.select(query, params)
         return self._publish_rows(rows, token)
 
     def stream(
@@ -542,14 +559,13 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_AsyncSelect
         heartbeat_milliseconds: int | None = None,
     ) -> list[ChangeEvent]:
         """Await one partition query directly and publish its change events."""
-        token = self._partition_token if partition_token is None else partition_token
-        params = self._build_read_params(
-            token,
-            self._resolve_start_timestamp(start_timestamp),
-            self._end_timestamp if end_timestamp is None else end_timestamp,
+        token, query, params = self._prepare_poll(
+            partition_token,
+            start_timestamp,
+            end_timestamp,
             heartbeat_milliseconds,
         )
-        rows = await self._driver.select(self.build_read_query(), params)
+        rows = await self._driver.select(query, params)
         return self._publish_rows(rows, token)
 
     async def stream(

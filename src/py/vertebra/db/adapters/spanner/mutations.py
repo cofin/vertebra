@@ -99,12 +99,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `insert` mutation."""
-        return cls(
-            op="insert",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("insert", table, columns, values)
 
     @classmethod
     def update(
@@ -114,12 +109,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `update` mutation."""
-        return cls(
-            op="update",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("update", table, columns, values)
 
     @classmethod
     def insert_or_update(
@@ -129,12 +119,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `insert_or_update` (upsert) mutation."""
-        return cls(
-            op="insert_or_update",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("insert_or_update", table, columns, values)
 
     @classmethod
     def replace(
@@ -144,12 +129,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct a `replace` mutation."""
-        return cls(
-            op="replace",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("replace", table, columns, values)
 
     @classmethod
     def delete(
@@ -242,6 +222,21 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
             "columns": list(self.columns),
             "values": [[self._normalize_cell(c) for c in row] for row in self.values],
         }
+
+    @classmethod
+    def _write(
+        cls,
+        op: Literal["insert", "update", "insert_or_update", "replace"],
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> Self:
+        return cls(
+            op=op,
+            table=table,
+            columns=tuple(str(c) for c in columns),
+            values=tuple(tuple(row) for row in values),
+        )
 
     @classmethod
     def _normalize_cell(cls, val: Any) -> Any:
