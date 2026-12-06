@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -13,14 +12,21 @@ import msgspec
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver import CommonDriverMixin, InterfaceError, NotFoundError
+from vertebra.db.driver import CommonDriverMixin, NotFoundError
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
-    AsyncSHMBrokerTransport,
     SyncBrokerLeaseSource,
-    SyncSHMBrokerTransport,
 )
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._leases import (
+    acquire_lease,
+    acquire_lease_async,
+    extract_lease_coords,
+    quarantine_lease,
+    quarantine_lease_async,
+    release_lease,
+    release_lease_async,
+)
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, VertebraError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import (
@@ -30,7 +36,7 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 from vertebra.utils.sync_tools import SyncPool
-from vertebra.utils.type_guards import is_coroutine_callable, is_msgspec_struct
+from vertebra.utils.type_guards import is_msgspec_struct
 
 __all__ = (
     "ArrowCursor",
@@ -422,7 +428,13 @@ class _BaseSQLSpecProvider:
                     with self._lock:
                         lease = self._broker_leases.pop(lease_key, None)
                     if lease is not None:
-                        self._release_broker_lease(lease, lease_key, in_tx=False)
+                        release_lease(
+                            self.broker,
+                            lease,
+                            slot_idx=lease_key[0],
+                            generation=lease_key[1],
+                            in_tx=False,
+                        )
                     raise
                 return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
 
@@ -564,7 +576,13 @@ class _BaseSQLSpecProvider:
                     with self._lock:
                         lease = self._broker_leases.pop(lease_key, None)
                     if lease is not None:
-                        await self._release_broker_lease_async(lease, lease_key, in_tx=False)
+                        await release_lease_async(
+                            self.broker,
+                            lease,
+                            slot_idx=lease_key[0],
+                            generation=lease_key[1],
+                            in_tx=False,
+                        )
                     raise
                 return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
 
@@ -756,89 +774,36 @@ class _BaseSQLSpecProvider:
             return upstream
         raise ImproperConfigurationError(f"No upstream SQLSpec config or driver registered for pool {pool_name!r}")
 
+    def _allocate_generation(self) -> int:
+        """Allocate and return the next monotonically increasing lease generation."""
+        with self._lock:
+            gen = self._next_generation
+            self._next_generation += 1
+            return gen
+
     def _acquire_slot_sync(self, request: BrokerRpcRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair synchronously from broker or internal counter."""
         if request.generation > 0:
             return request.slot_idx, request.generation
         if self.broker is not None:
-            lease = self._acquire_from_broker_sync(request.pool_name, request.worker_pid)
-            slot_idx, generation = self._extract_lease_coords(lease)
+            lease = acquire_lease(self.broker, request.pool_name, request.worker_pid)
+            slot_idx, generation = extract_lease_coords(lease, next_generation=self._allocate_generation)
             with self._lock:
                 self._broker_leases[(slot_idx, generation)] = lease
             return slot_idx, generation
-        with self._lock:
-            gen = self._next_generation
-            self._next_generation += 1
-            return request.slot_idx, gen
+        return request.slot_idx, self._allocate_generation()
 
     async def _acquire_slot_async(self, request: BrokerRpcRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair asynchronously from broker or internal counter."""
         if request.generation > 0:
             return request.slot_idx, request.generation
         if self.broker is not None:
-            lease = await self._acquire_from_broker_async(request.pool_name, request.worker_pid)
-            slot_idx, generation = self._extract_lease_coords(lease)
+            lease = await acquire_lease_async(self.broker, request.pool_name, request.worker_pid)
+            slot_idx, generation = extract_lease_coords(lease, next_generation=self._allocate_generation)
             with self._lock:
                 self._broker_leases[(slot_idx, generation)] = lease
             return slot_idx, generation
-        with self._lock:
-            gen = self._next_generation
-            self._next_generation += 1
-            return request.slot_idx, gen
-
-    @staticmethod
-    async def _invoke_async_or_offload(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Invoke a coroutine callable directly or offload a synchronous callable onto SyncPool."""
-        if is_coroutine_callable(fn):
-            return await fn(*args, **kwargs)
-        res = await SyncPool.default().submit_async(fn, *args, **kwargs)
-        return await res if isinstance(res, Awaitable) else res
-
-    def _acquire_from_broker_sync(self, pool_name: str, worker_pid: int) -> Any:
-        """Acquire a lease from self.broker synchronously via typed lease source contracts."""
-        pid = worker_pid if worker_pid > 0 else os.getpid()
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return target.acquire(bind_key=pool_name, worker_id=pid)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
-            )
-        acquire_lease_fn = getattr(self.broker, "acquire_lease", None)
-        if callable(acquire_lease_fn):
-            return acquire_lease_fn(pool_name=pool_name, worker_pid=pid)
-        if isinstance(target, SyncBrokerLeaseSource):
-            return target.acquire(bind_key=pool_name, worker_id=pid)
-        raise ImproperConfigurationError("Configured broker does not support synchronous lease acquisition")
-
-    async def _acquire_from_broker_async(self, pool_name: str, worker_pid: int) -> Any:
-        """Acquire a lease from self.broker asynchronously via typed lease source contracts."""
-        pid = worker_pid if worker_pid > 0 else os.getpid()
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            return await target.acquire(bind_key=pool_name, worker_id=pid)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return await SyncPool.default().submit_async(target.acquire, bind_key=pool_name, worker_id=pid)
-        candidates: tuple[tuple[Any, dict[str, Any]], ...] = (
-            (getattr(self.broker, "acquire_lease", None), {"pool_name": pool_name, "worker_pid": pid}),
-            (getattr(target, "acquire", None), {"bind_key": pool_name, "worker_id": pid}),
-        )
-        for fn, call_kwargs in candidates:
-            if callable(fn):
-                return await self._invoke_async_or_offload(fn, **call_kwargs)
-        raise ImproperConfigurationError("Configured broker does not support asynchronous lease acquisition")
-
-    def _extract_lease_coords(self, lease: Any) -> tuple[int, int]:
-        """Extract (slot_idx, generation) from a broker lease object or tuple."""
-        if isinstance(lease, tuple) and len(lease) >= 2:
-            return int(lease[0]), int(lease[1])
-        slot_idx = int(getattr(lease, "slot_idx", getattr(lease, "slot_index", 0)))
-        generation = int(getattr(lease, "generation", 0))
-        if generation <= 0:
-            with self._lock:
-                generation = self._next_generation
-                self._next_generation += 1
-        return slot_idx, generation
+        return request.slot_idx, self._allocate_generation()
 
     def _ensure_session_sync(self, key: tuple[int, int], pool_name: str) -> Any:
         """Return the existing leased session for key or checkout a new session synchronously."""
@@ -904,30 +869,6 @@ class _BaseSQLSpecProvider:
                 self._leased_contexts[key] = ctx_mgr
             self._tx_states.setdefault(key, False)
         return session
-
-    def _quarantine_broker_lease(self, lease: Any, key: tuple[int, int]) -> None:
-        """Quarantine a lease or coordinate pair on self.broker without releasing it."""
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        lease_arg = lease if lease is not None else key
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot quarantine leases synchronously; use SyncSHMBrokerTransport"
-            )
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn) and not is_coroutine_callable(quarantine_fn):
-            quarantine_fn(lease_arg)
-
-    async def _quarantine_broker_lease_async(self, lease: Any, key: tuple[int, int]) -> None:
-        """Quarantine a lease or coordinate pair asynchronously without releasing it."""
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        lease_arg = lease if lease is not None else key
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn):
-            await self._invoke_async_or_offload(quarantine_fn, lease_arg)
 
     def _release_arrow_buffer(self, shm_name: str, key: tuple[int, int] | None = None) -> None:
         """Release and unlink an active VTBARROW SHM cursor tracked by this provider."""
@@ -996,7 +937,7 @@ class _BaseSQLSpecProvider:
 
         if cleanup_exc is not None:
             try:
-                self._quarantine_broker_lease(lease, key)
+                quarantine_lease(self.broker, lease, key=key)
             except BaseException as quarantine_exc:
                 if isinstance(cleanup_exc, Exception) and isinstance(quarantine_exc, Exception):
                     msg = (
@@ -1010,7 +951,7 @@ class _BaseSQLSpecProvider:
             raise cleanup_exc
 
         if lease is not None:
-            self._release_broker_lease(lease, key, in_tx=False)
+            release_lease(self.broker, lease, slot_idx=key[0], generation=key[1], in_tx=False)
 
     async def _release_session_async(self, key: tuple[int, int], in_tx: bool) -> None:
         """Release a pinned session asynchronously, quarantining on rollback or context-exit error."""
@@ -1041,7 +982,7 @@ class _BaseSQLSpecProvider:
 
         if cleanup_exc is not None:
             try:
-                await self._quarantine_broker_lease_async(lease, key)
+                await quarantine_lease_async(self.broker, lease, key=key)
             except BaseException as quarantine_exc:
                 if isinstance(cleanup_exc, Exception) and isinstance(quarantine_exc, Exception):
                     msg = (
@@ -1055,47 +996,7 @@ class _BaseSQLSpecProvider:
             raise cleanup_exc
 
         if lease is not None:
-            await self._release_broker_lease_async(lease, key, in_tx=False)
-
-    def _release_broker_lease(self, lease: Any, key: tuple[int, int], *, in_tx: bool = False) -> None:
-        """Release a broker lease back to self.broker."""
-        lease_release_sync = getattr(lease, "release_sync", None)
-        if callable(lease_release_sync):
-            lease_release_sync()
-            return
-        if hasattr(lease, "release") and callable(lease.release) and not is_coroutine_callable(lease.release):
-            lease.release()
-            return
-        if self.broker is None:
-            return
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            release_lease_fn(key[0], key[1], in_tx=in_tx)
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot release leases synchronously without a lease.release_sync() handle"
-            )
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn) and not is_coroutine_callable(release_fn):
-            release_fn(f"{key[0]}:{key[1]}")
-
-    async def _release_broker_lease_async(self, lease: Any, key: tuple[int, int], *, in_tx: bool = False) -> None:
-        """Release a broker lease back to self.broker asynchronously."""
-        if hasattr(lease, "release") and callable(lease.release):
-            await self._invoke_async_or_offload(lease.release)
-            return
-        if self.broker is None:
-            return
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            await self._invoke_async_or_offload(release_lease_fn, key[0], key[1], in_tx=in_tx)
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn):
-            await self._invoke_async_or_offload(release_fn, f"{key[0]}:{key[1]}")
+            await release_lease_async(self.broker, lease, slot_idx=key[0], generation=key[1], in_tx=False)
 
     def _exec_begin_sync(self, session: Any, key: tuple[int, int]) -> None:
         """Begin a transaction on session synchronously and mark key as in-transaction."""

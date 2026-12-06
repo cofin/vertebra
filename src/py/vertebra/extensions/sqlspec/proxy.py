@@ -50,19 +50,21 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
 from vertebra.db.arrow import ArrowCursor, read_arrow_shm
-from vertebra.db.driver import InterfaceError
-from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
-    SyncBrokerLeaseSource,
-    SyncSHMBrokerTransport,
-)
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._leases import (
+    acquire_lease,
+    acquire_lease_async,
+    extract_lease_coords,
+    quarantine_lease,
+    quarantine_lease_async,
+    release_lease,
+    release_lease_async,
+)
 from vertebra.extensions.sqlspec.provider import (
     BrokerRpcRequest,
     BrokerRpcResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
-    _BaseSQLSpecProvider,
     _coerce_pyarrow_table,
     _unlink_arrow_shm,
 )
@@ -73,7 +75,6 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 from vertebra.utils.sync_tools import SyncPool
-from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -283,7 +284,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         if self.broker is not None:
             lease = self._acquire_broker_lease()
             self._broker_lease = lease
-            slot_idx, generation = self._extract_lease_coords(lease)
+            slot_idx, generation = extract_lease_coords(lease)
 
         try:
             resp = self._send_rpc(
@@ -295,7 +296,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             failed_lease = self._broker_lease
             self._broker_lease = None
             if failed_lease is not None:
-                failed_slot, failed_gen = self._extract_lease_coords(failed_lease)
+                failed_slot, failed_gen = extract_lease_coords(failed_lease)
                 self._release_broker_lease(failed_lease, slot_idx=failed_slot, generation=failed_gen)
             raise
         self.slot_idx = resp.slot_idx
@@ -888,41 +889,14 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             _unlink_arrow_shm(shm_name)
 
     def _acquire_broker_lease(self) -> Any:
-        """Acquire a lease from self.broker via typed broker contracts."""
+        """Acquire a lease from self.broker via shared lease helpers unless shared with provider."""
         if self.provider is not None and self.broker is self.provider.broker:
             return None
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
-            )
-        acquire_lease_fn = getattr(self.broker, "acquire_lease", None)
-        if callable(acquire_lease_fn):
-            return acquire_lease_fn(pool_name=self.pool_name, worker_pid=self.worker_pid)
-        if isinstance(target, SyncBrokerLeaseSource):
-            return target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        return None
+        return acquire_lease(self.broker, self.pool_name, self.worker_pid, required=False)
 
     def _quarantine_broker_lease(self, lease: Any) -> None:
-        """Quarantine a directly held broker lease if not already quarantined."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot quarantine leases synchronously; use SyncSHMBrokerTransport"
-            )
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn) and not is_coroutine_callable(quarantine_fn):
-            try:
-                quarantine_fn(lease)
-            except RuntimeError as exc:
-                if "invalid lease state for operation" not in str(exc):
-                    raise
+        """Quarantine a directly held broker lease via shared lease helpers."""
+        quarantine_lease(self.broker, lease, ignore_invalid_state=True)
 
     def _release_broker_lease(
         self,
@@ -931,43 +905,14 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         slot_idx: int | None = None,
         generation: int | None = None,
     ) -> None:
-        """Release a directly acquired broker lease."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        lease_release_sync = getattr(lease, "release_sync", None)
-        if callable(lease_release_sync):
-            lease_release_sync()
-            return
-        if hasattr(lease, "release") and callable(lease.release) and not is_coroutine_callable(lease.release):
-            lease.release()
-            return
-        if self.broker is None:
-            return
-        resolved_slot = self.slot_idx if slot_idx is None else slot_idx
-        resolved_gen = self.generation if generation is None else generation
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            release_lease_fn(resolved_slot, resolved_gen, in_tx=False)
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot release leases synchronously without a lease.release_sync() handle"
-            )
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn) and not is_coroutine_callable(release_fn):
-            release_fn(f"{resolved_slot}:{resolved_gen}")
-
-    @staticmethod
-    def _extract_lease_coords(lease: Any) -> tuple[int, int]:
-        """Extract (slot_idx, generation) from a lease object or tuple."""
-        if lease is None:
-            return 0, 0
-        if isinstance(lease, tuple) and len(lease) >= 2:
-            return int(lease[0]), int(lease[1])
-        slot_idx = int(getattr(lease, "slot_idx", getattr(lease, "slot_index", 0)))
-        generation = int(getattr(lease, "generation", 1))
-        return slot_idx, max(1, generation)
+        """Release a directly acquired broker lease via shared lease helpers."""
+        release_lease(
+            self.broker,
+            lease,
+            slot_idx=self.slot_idx if slot_idx is None else slot_idx,
+            generation=self.generation if generation is None else generation,
+            in_tx=False,
+        )
 
     @staticmethod
     def _rows_to_dicts(
@@ -1073,7 +1018,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         if self.broker is not None:
             lease = await self._acquire_broker_lease()
             self._broker_lease = lease
-            slot_idx, generation = ProxySyncDriver._extract_lease_coords(lease)
+            slot_idx, generation = extract_lease_coords(lease)
 
         try:
             resp = await self._send_rpc(
@@ -1085,11 +1030,13 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             failed_lease = self._broker_lease
             self._broker_lease = None
             if failed_lease is not None:
-                failed_slot, failed_gen = ProxySyncDriver._extract_lease_coords(failed_lease)
-                await self._release_broker_lease_async(
+                failed_slot, failed_gen = extract_lease_coords(failed_lease)
+                await release_lease_async(
+                    self.broker,
                     failed_lease,
                     slot_idx=failed_slot,
                     generation=failed_gen,
+                    in_tx=False,
                 )
             raise
         self.slot_idx = resp.slot_idx
@@ -1115,11 +1062,17 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             )
             ProxySyncDriver._raise_for_error(rel_resp)
         except BaseException as exc:
-            await self._quarantine_broker_lease_async(lease)
+            await quarantine_lease_async(self.broker, lease, ignore_invalid_state=True)
             if isinstance(exc, Exception) and not isinstance(exc, LeaseQuarantinedError):
                 raise LeaseQuarantinedError(self.slot_idx, self.generation, str(exc)) from exc
             raise
-        await self._release_broker_lease_async(lease)
+        await release_lease_async(
+            self.broker,
+            lease,
+            slot_idx=self.slot_idx,
+            generation=self.generation,
+            in_tx=False,
+        )
 
     async def close(self) -> None:
         """Close open streams and release the held async proxy lease."""
@@ -1567,67 +1520,10 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name)
 
     async def _acquire_broker_lease(self) -> Any:
-        """Acquire a lease asynchronously from self.broker via typed broker contracts."""
+        """Acquire a lease asynchronously via shared lease helpers unless shared with provider."""
         if self.provider is not None and self.broker is self.provider.broker:
             return None
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            return await target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return await SyncPool.default().submit_async(
-                target.acquire,
-                bind_key=self.pool_name,
-                worker_id=self.worker_pid,
-            )
-        acquire_kwargs = (
-            (getattr(self.broker, "acquire_lease", None), {"pool_name": self.pool_name, "worker_pid": self.worker_pid}),
-            (getattr(target, "acquire", None), {"bind_key": self.pool_name, "worker_id": self.worker_pid}),
-        )
-        for fn, call_kwargs in acquire_kwargs:
-            if callable(fn):
-                return await _BaseSQLSpecProvider._invoke_async_or_offload(fn, **call_kwargs)
-        return None
-
-    async def _quarantine_broker_lease_async(self, lease: Any) -> None:
-        """Quarantine a directly held async broker lease if not already quarantined."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn):
-            try:
-                await _BaseSQLSpecProvider._invoke_async_or_offload(quarantine_fn, lease)
-            except RuntimeError as exc:
-                if "invalid lease state for operation" not in str(exc):
-                    raise
-
-    async def _release_broker_lease_async(
-        self,
-        lease: Any,
-        *,
-        slot_idx: int | None = None,
-        generation: int | None = None,
-    ) -> None:
-        """Release a directly acquired broker lease asynchronously."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if hasattr(lease, "release") and callable(lease.release):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(lease.release)
-            return
-        resolved_slot = self.slot_idx if slot_idx is None else slot_idx
-        resolved_gen = self.generation if generation is None else generation
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(
-                release_lease_fn, resolved_slot, resolved_gen, in_tx=False
-            )
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(release_fn, f"{resolved_slot}:{resolved_gen}")
+        return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid, required=False)
 
 
 class ProxySyncSessionContext:
