@@ -64,11 +64,11 @@ __all__ = (
     "AsyncSHMBrokerTransport",
     "BrokerConfig",
     "BrokerMetrics",
-    "SyncBrokerStream",
     "ChannelMessage",
     "PoolMetrics",
     "StatementPlan",
     "SyncBrokerLeaseSource",
+    "SyncBrokerStream",
     "SyncConnectionLease",
     "SyncSHMBrokerTransport",
 )

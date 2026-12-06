@@ -23,29 +23,6 @@ if TYPE_CHECKING:
 __all__ = ()
 
 
-def _incr_shm_handle(
-    shm: ShmCache,
-    key_prefix: str,
-    default_ttl: float | None,
-    key: str,
-    delta: int,
-) -> int:
-    """Atomically increment an integer entry in a POSIX shared-memory cache handle."""
-    dkey = _keys._encode_shm_key(key_prefix, key)
-    while True:
-        existing = shm.get(dkey)
-        if existing is not None:
-            _keys._parse_int_bytes(existing, key)
-            return int(shm.incr(dkey, delta))
-        if default_ttl is not None and default_ttl <= 0:
-            return delta
-        if default_ttl is None:
-            return int(shm.incr(dkey, delta))
-        encoded = str(delta).encode("utf-8")
-        if shm.add(dkey, encoded, ttl=default_ttl):
-            return delta
-
-
 class _SyncCacheBackend(Protocol):
     """Internal synchronous backend protocol delegated to by ``SyncCacheStore``."""
 
@@ -234,6 +211,14 @@ class _BaseMemoryBackend:
         self._default_ttl = default_ttl
         self._clock = clock
 
+    def stats(self) -> CacheStats:
+        """Return a snapshot of in-memory cache metrics."""
+        return self._state.stats()
+
+    def record_hit(self) -> None:
+        """Record an L1 hit against the shared memory state."""
+        self._state.record_hit()
+
     def _get_sync(self, key: str) -> bytes | None:
         """Return live cached bytes for ``key`` or ``None``, updating memory stats."""
         state = self._state
@@ -292,14 +277,6 @@ class _BaseMemoryBackend:
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
         return self._state.append_capped(key, value, maxlen, effective_ttl)
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of in-memory cache metrics."""
-        return self._state.stats()
-
-    def record_hit(self) -> None:
-        """Record an L1 hit against the shared memory state."""
-        self._state.record_hit()
 
 
 class _SyncMemoryBackend(_BaseMemoryBackend):
@@ -471,6 +448,21 @@ class _BaseShmBackend:
         self._default_ttl = default_ttl
         self._capacity = capacity
 
+    def stats(self) -> CacheStats:
+        """Return a snapshot of shared-memory cache metrics."""
+        raw = self._shm.stats()
+        return CacheStats(
+            hits=raw.hits,
+            misses=raw.misses,
+            evictions=raw.evictions,
+            expirations=raw.expirations,
+            size=0,
+            capacity=self._capacity,
+        )
+
+    def record_hit(self) -> None:
+        """No-op L1 hit hook because SHM stats come directly from the shared segment."""
+
     def _get_sync(self, key: str) -> bytes | None:
         return self._shm.get(_keys._encode_shm_key(self._key_prefix, key))
 
@@ -531,21 +523,6 @@ class _BaseShmBackend:
 
     def _clear_sync(self) -> None:
         self._shm.invalidate_prefix(self._ns_prefix)
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of shared-memory cache metrics."""
-        raw = self._shm.stats()
-        return CacheStats(
-            hits=raw.hits,
-            misses=raw.misses,
-            evictions=raw.evictions,
-            expirations=raw.expirations,
-            size=0,
-            capacity=self._capacity,
-        )
-
-    def record_hit(self) -> None:
-        """No-op L1 hit hook because SHM stats come directly from the shared segment."""
 
 
 class _SyncShmBackend(_BaseShmBackend):
@@ -698,6 +675,21 @@ class _BaseRespBackend:
         self._hits = 0
         self._misses = 0
 
+    def stats(self) -> CacheStats:
+        """Return a snapshot of RESP backend counters."""
+        return CacheStats(
+            hits=self._hits,
+            misses=self._misses,
+            evictions=0,
+            expirations=0,
+            size=0,
+            capacity=self._capacity,
+        )
+
+    def record_hit(self) -> None:
+        """Record an L1 hit against this backend's hit counter."""
+        self._hits += 1
+
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
 
@@ -746,21 +738,6 @@ class _BaseRespBackend:
         if _keys._is_redis_int_error(exc):
             msg = f"Cache value for key {key!r} is not a valid integer"
             raise ValueError(msg) from exc
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of RESP backend counters."""
-        return CacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=0,
-            expirations=0,
-            size=0,
-            capacity=self._capacity,
-        )
-
-    def record_hit(self) -> None:
-        """Record an L1 hit against this backend's hit counter."""
-        self._hits += 1
 
 
 class _SyncRespBackend(_BaseRespBackend):
@@ -1119,6 +1096,21 @@ class _BaseObjectBackend:
         self._misses = 0
         self._expirations = 0
 
+    def stats(self) -> CacheStats:
+        """Return a snapshot of object-storage cache metrics."""
+        return CacheStats(
+            hits=self._hits,
+            misses=self._misses,
+            evictions=0,
+            expirations=self._expirations,
+            size=0,
+            capacity=self._capacity,
+        )
+
+    def record_hit(self) -> None:
+        """Record an L1 hit against this backend's hit counter."""
+        self._hits += 1
+
     def _object_key(self, key: str) -> str:
         return _keys._object_store_key(self._ns_dir, key)
 
@@ -1169,21 +1161,6 @@ class _BaseObjectBackend:
 
     def _decode_capped_head_entry(self, found: tuple[float | None, bytes] | None) -> tuple[int, int] | None:
         return None if found is None else _keys._decode_capped_head(found[1])
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of object-storage cache metrics."""
-        return CacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=0,
-            expirations=self._expirations,
-            size=0,
-            capacity=self._capacity,
-        )
-
-    def record_hit(self) -> None:
-        """Record an L1 hit against this backend's hit counter."""
-        self._hits += 1
 
 
 class _SyncObjectBackend(_BaseObjectBackend):
@@ -1651,3 +1628,26 @@ class _AsyncObjectBackend(_BaseObjectBackend):
     async def _delete_raw(self, key: str) -> None:
         """Delete the object behind ``key`` regardless of its deadline."""
         await self._store.delete(self._object_key(key))
+
+
+def _incr_shm_handle(
+    shm: ShmCache,
+    key_prefix: str,
+    default_ttl: float | None,
+    key: str,
+    delta: int,
+) -> int:
+    """Atomically increment an integer entry in a POSIX shared-memory cache handle."""
+    dkey = _keys._encode_shm_key(key_prefix, key)
+    while True:
+        existing = shm.get(dkey)
+        if existing is not None:
+            _keys._parse_int_bytes(existing, key)
+            return int(shm.incr(dkey, delta))
+        if default_ttl is not None and default_ttl <= 0:
+            return delta
+        if default_ttl is None:
+            return int(shm.incr(dkey, delta))
+        encoded = str(delta).encode("utf-8")
+        if shm.add(dkey, encoded, ttl=default_ttl):
+            return delta

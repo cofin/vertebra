@@ -29,8 +29,6 @@ if TYPE_CHECKING:
 
 __all__ = ("SyncCacheStore",)
 
-_logger = logging.getLogger(__name__)
-
 
 class _BaseCacheStore:
     """Shared cache metadata, stats snapshot, SHM counter, and initialization logic."""
@@ -581,3 +579,6 @@ class SyncCacheStore(_BaseCacheStore):
         self._backend = backend
         self._get = backend.get
         self._set = backend.set
+
+
+_logger = logging.getLogger(__name__)
