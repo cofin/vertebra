@@ -2557,7 +2557,14 @@ class _SpannerADKArtifactMixin:
         return self._build_insert_artifact_sql_and_params(record)
 
     def _get_artifact_sql_and_params(
-        self, app_name: str, user_id: str, filename: str, session_id: str | None, version: int | None
+        self,
+        app_name: str,
+        user_id: str,
+        filename: str,
+        session_id: str | None,
+        version: int | None,
+        *,
+        include_ref_cols: bool = False,
     ) -> tuple[str, Any]:
         return self._build_get_artifact_sql_and_params(app_name, user_id, filename, session_id, version)
 

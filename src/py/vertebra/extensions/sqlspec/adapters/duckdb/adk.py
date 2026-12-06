@@ -1888,6 +1888,8 @@ class _DuckDBADKArtifactSQLMixin:
         filename: str,
         session_id: str | None,
         version: int | None,
+        *,
+        include_ref_cols: bool = False,
     ) -> tuple[str, tuple[Any, ...]]:
         table_ref = format_duckdb_identifier(self._artifact_table)
         session_val = session_id if session_id is not None else ""
@@ -1978,8 +1980,6 @@ class _DuckDBADKArtifactSQLMixin:
         select_sql = f"SELECT * FROM {table_ref} WHERE created_at < ? ORDER BY created_at ASC"
         delete_sql = f"DELETE FROM {table_ref} WHERE created_at < ?"
         return select_sql, delete_sql, (cutoff,)
-
-    _include_ref_cols_kwarg = False
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_duckdb_table_missing(exc)

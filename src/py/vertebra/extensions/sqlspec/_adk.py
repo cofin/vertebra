@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore, StoredEvent, StoredSession
 from sqlspec.utils.serializers import from_json
@@ -218,20 +218,8 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
 
     __slots__ = ("_json_deserializer", "_json_serializer")
 
-    if TYPE_CHECKING:
-        _build_artifact_table_ddl: Any
-        _insert_artifact_sql_and_params: Any
-        _insert_artifact_ref_sql_and_params: Any
-        _get_artifact_sql_and_params: Any
-        _list_artifact_keys_sql_and_params: Any
-        _list_artifact_versions_sql_and_params: Any
-        _delete_artifact_sql_and_params: Any
-        _get_next_version_sql_and_params: Any
-        _delete_older_than_sqls_and_params: Any
-        _decode_artifact_row: Any
-        _decode_artifact_ref_row: Any
-
-    _include_ref_cols_kwarg: ClassVar[bool] = True
+    _transactional_artifact_delete: ClassVar[bool] = False
+    _skip_empty_delete_artifacts_older_than: ClassVar[bool] = False
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the synchronous ADK artifact store and resolve JSON codecs."""
@@ -272,28 +260,6 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
-    def _resolve_get_artifact_sql(
-        self,
-        app_name: str,
-        user_id: str,
-        filename: str,
-        session_id: str | None,
-        version: int | None,
-        *,
-        include_ref_cols: bool,
-    ) -> tuple[str, Any]:
-        if self._include_ref_cols_kwarg:
-            return cast(
-                "tuple[str, Any]",
-                self._get_artifact_sql_and_params(
-                    app_name, user_id, filename, session_id, version, include_ref_cols=include_ref_cols
-                ),
-            )
-        return cast(
-            "tuple[str, Any]",
-            cast("Any", self._get_artifact_sql_and_params)(app_name, user_id, filename, session_id, version),
-        )
-
     def get_artifact(
         self,
         app_name: str,
@@ -303,14 +269,14 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
         version: int | None = None,
     ) -> StoredArtifact | None:
         """Fetch an ADK artifact metadata dictionary by key and optional version."""
-        sql, params = self._resolve_get_artifact_sql(
+        sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=False
         )
         try:
             with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
                 self._prepare_driver_sync(driver)
                 row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return cast("StoredArtifact", self._decode_artifact_row(row)) if row is not None else None
+            return self._decode_artifact_row(row) if row is not None else None
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -325,14 +291,14 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
         version: int | None = None,
     ) -> ArtifactReference | None:
         """Retrieve stored object metadata as a ``vertebra.storage.ArtifactReference``."""
-        sql, params = self._resolve_get_artifact_sql(
+        sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=True
         )
         try:
             with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
                 self._prepare_driver_sync(driver)
                 row = driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return cast("ArtifactReference", self._decode_artifact_ref_row(row)) if row is not None else None
+            return self._decode_artifact_ref_row(row) if row is not None else None
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -365,9 +331,6 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
             if self._is_table_missing(exc):
                 return []
             raise
-
-    _transactional_artifact_delete: ClassVar[bool] = False
-    _skip_empty_delete_artifacts_older_than: ClassVar[bool] = False
 
     def delete_artifact(
         self, app_name: str, user_id: str, filename: str, session_id: str | None = None
@@ -450,6 +413,66 @@ class AdapterSyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseSyncADKArtifactSto
                 return []
             raise
 
+    def _build_artifact_table_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _insert_artifact_ref_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        filename: str,
+        reference: ArtifactReference,
+        session_id: str | None,
+        custom_metadata: dict[str, Any] | None,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_artifact_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        filename: str,
+        session_id: str | None,
+        version: int | None,
+        *,
+        include_ref_cols: bool,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_artifact_keys_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_artifact_versions_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_artifact_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_next_version_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_older_than_sqls_and_params(
+        self, before: datetime, app_name: str | None
+    ) -> tuple[str, str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _decode_artifact_row(self, row: Any) -> StoredArtifact:
+        raise NotImplementedError
+
+    def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
+        raise NotImplementedError
+
 
 class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactStore[Any]):
     """Shared asynchronous template-method ADK artifact metadata store."""
@@ -458,21 +481,6 @@ class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactS
 
     _transactional_artifact_delete: ClassVar[bool] = False
     _skip_empty_delete_artifacts_older_than: ClassVar[bool] = False
-
-    if TYPE_CHECKING:
-        _build_artifact_table_ddl: Any
-        _insert_artifact_sql_and_params: Any
-        _insert_artifact_ref_sql_and_params: Any
-        _get_artifact_sql_and_params: Any
-        _list_artifact_keys_sql_and_params: Any
-        _list_artifact_versions_sql_and_params: Any
-        _delete_artifact_sql_and_params: Any
-        _get_next_version_sql_and_params: Any
-        _delete_older_than_sqls_and_params: Any
-        _decode_artifact_row: Any
-        _decode_artifact_ref_row: Any
-
-    _include_ref_cols_kwarg: ClassVar[bool] = True
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the asynchronous ADK artifact store and resolve JSON codecs."""
@@ -513,28 +521,6 @@ class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactS
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
-    def _resolve_get_artifact_sql(
-        self,
-        app_name: str,
-        user_id: str,
-        filename: str,
-        session_id: str | None,
-        version: int | None,
-        *,
-        include_ref_cols: bool,
-    ) -> tuple[str, Any]:
-        if self._include_ref_cols_kwarg:
-            return cast(
-                "tuple[str, Any]",
-                self._get_artifact_sql_and_params(
-                    app_name, user_id, filename, session_id, version, include_ref_cols=include_ref_cols
-                ),
-            )
-        return cast(
-            "tuple[str, Any]",
-            cast("Any", self._get_artifact_sql_and_params)(app_name, user_id, filename, session_id, version),
-        )
-
     async def get_artifact(
         self,
         app_name: str,
@@ -544,14 +530,14 @@ class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactS
         version: int | None = None,
     ) -> StoredArtifact | None:
         """Asynchronously fetch an ADK artifact record."""
-        sql, params = self._resolve_get_artifact_sql(
+        sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=False
         )
         try:
             async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
                 await self._prepare_driver_async(driver)
                 row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return cast("StoredArtifact", self._decode_artifact_row(row)) if row is not None else None
+            return self._decode_artifact_row(row) if row is not None else None
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -566,14 +552,14 @@ class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactS
         version: int | None = None,
     ) -> ArtifactReference | None:
         """Asynchronously retrieve stored object metadata as an ``ArtifactReference``."""
-        sql, params = self._resolve_get_artifact_sql(
+        sql, params = self._get_artifact_sql_and_params(
             app_name, user_id, filename, session_id, version, include_ref_cols=True
         )
         try:
             async with self._provide_replica_session(primary=False, **self._read_session_kwargs_map) as driver:
                 await self._prepare_driver_async(driver)
                 row = await driver.select_one_or_none(sql, *adk_bind_args(params, unpack=self._unpack_params))
-            return cast("ArtifactReference", self._decode_artifact_ref_row(row)) if row is not None else None
+            return self._decode_artifact_ref_row(row) if row is not None else None
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -688,28 +674,76 @@ class AdapterAsyncADKArtifactStore(_ADKAdapterHooksMixin, _BaseAsyncADKArtifactS
                 return []
             raise
 
+    def _build_artifact_table_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _insert_artifact_ref_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        filename: str,
+        reference: ArtifactReference,
+        session_id: str | None,
+        custom_metadata: dict[str, Any] | None,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_artifact_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        filename: str,
+        session_id: str | None,
+        version: int | None,
+        *,
+        include_ref_cols: bool,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_artifact_keys_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_artifact_versions_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_artifact_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_next_version_sql_and_params(
+        self, app_name: str, user_id: str, filename: str, session_id: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_older_than_sqls_and_params(
+        self, before: datetime, app_name: str | None
+    ) -> tuple[str, str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _decode_artifact_row(self, row: Any) -> StoredArtifact:
+        raise NotImplementedError
+
+    def _decode_artifact_ref_row(self, row: Any) -> ArtifactReference:
+        raise NotImplementedError
+
 
 class AdapterSyncADKMemoryStore(_ADKAdapterHooksMixin, _BaseSyncADKMemoryStore[Any]):
     """Shared synchronous template-method ADK memory store."""
 
     __slots__ = ("_json_deserializer", "_json_serializer")
 
-    if TYPE_CHECKING:
-        _build_memory_table_ddl: Any
-        _build_insert_sql_and_params: Any
-        _build_search_sql_and_params: Any
-        _delete_by_session_sql_and_params: Any
-        _delete_older_than_sql_and_params: Any
-        _decode_memory_row: Any
-
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the synchronous ADK memory store and resolve JSON codecs."""
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    def _memory_table_ddl(self) -> str | list[str]:
-        """Return DDL statements creating the memory table and companion indexes."""
-        return cast("str | list[str]", self._build_memory_table_ddl())
 
     def create_tables(self) -> None:
         """Create the ADK memory table and indexes idempotently."""
@@ -803,28 +837,52 @@ class AdapterSyncADKMemoryStore(_ADKAdapterHooksMixin, _BaseSyncADKMemoryStore[A
                 return 0
             raise
 
+    def _memory_table_ddl(self) -> str | list[str]:
+        """Return DDL statements creating the memory table and companion indexes."""
+        return self._build_memory_table_ddl()
+
+    def _build_memory_table_ddl(self, *args: Any, **kwargs: Any) -> str | list[str]:
+        raise NotImplementedError
+
+    def _build_insert_sql_and_params(
+        self, entry: Any, owner_id: object | None, /
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _build_search_sql_and_params(
+        self,
+        query: str,
+        app_name: str,
+        user_id: str,
+        limit: int | None,
+        scope_filter: Literal["all", "user", "app"],
+        embedding: Sequence[float] | None,
+    ) -> tuple[str, *tuple[Any, ...]] | None:
+        raise NotImplementedError
+
+    def _delete_by_session_sql_and_params(
+        self, session_id: str, app_name: str, user_id: str
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_older_than_sql_and_params(
+        self, days: int, app_name: str | None, scope: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _decode_memory_row(self, row: Any) -> StoredMemory:
+        raise NotImplementedError
+
 
 class AdapterAsyncADKMemoryStore(_ADKAdapterHooksMixin, _BaseAsyncADKMemoryStore[Any]):
     """Shared asynchronous template-method ADK memory store."""
 
     __slots__ = ("_json_deserializer", "_json_serializer")
 
-    if TYPE_CHECKING:
-        _build_memory_table_ddl: Any
-        _build_insert_sql_and_params: Any
-        _build_search_sql_and_params: Any
-        _delete_by_session_sql_and_params: Any
-        _delete_older_than_sql_and_params: Any
-        _decode_memory_row: Any
-
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the asynchronous ADK memory store and resolve JSON codecs."""
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    async def _memory_table_ddl(self) -> str | list[str]:
-        """Return DDL statements creating the memory table and companion indexes."""
-        return cast("str | list[str]", self._build_memory_table_ddl())
 
     async def create_tables(self) -> None:
         """Asynchronously create the ADK memory table and indexes idempotently."""
@@ -918,6 +976,42 @@ class AdapterAsyncADKMemoryStore(_ADKAdapterHooksMixin, _BaseAsyncADKMemoryStore
                 return 0
             raise
 
+    async def _memory_table_ddl(self) -> str | list[str]:
+        """Return DDL statements creating the memory table and companion indexes."""
+        return self._build_memory_table_ddl()
+
+    def _build_memory_table_ddl(self, *args: Any, **kwargs: Any) -> str | list[str]:
+        raise NotImplementedError
+
+    def _build_insert_sql_and_params(
+        self, entry: Any, owner_id: object | None, /
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _build_search_sql_and_params(
+        self,
+        query: str,
+        app_name: str,
+        user_id: str,
+        limit: int | None,
+        scope_filter: Literal["all", "user", "app"],
+        embedding: Sequence[float] | None,
+    ) -> tuple[str, *tuple[Any, ...]] | None:
+        raise NotImplementedError
+
+    def _delete_by_session_sql_and_params(
+        self, session_id: str, app_name: str, user_id: str
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_older_than_sql_and_params(
+        self, days: int, app_name: str | None, scope: str | None
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _decode_memory_row(self, row: Any) -> StoredMemory:
+        raise NotImplementedError
+
 
 class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
     """Shared synchronous template-method ADK session and event store."""
@@ -925,46 +1019,12 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
     __slots__ = ("_json_deserializer", "_json_serializer")
 
     _reverse_limited_events: ClassVar[bool] = True
-
-    if TYPE_CHECKING:
-        _build_sessions_ddl: Any
-        _build_events_ddl: Any
-        _build_app_states_ddl: Any
-        _build_user_states_ddl: Any
-        _build_metadata_ddl: Any
-        _decode_session_row: Any
-        _decode_event_row: Any
-        _decode_state_row: Any
-        _update_session_state_sql_and_params: Any
-        _list_sessions_sql_and_params: Any
-        _get_events_sql_and_params: Any
-        _delete_session_sqls_and_params: Any
-        _append_event_sql_and_params: Any
-        _delete_before_sql_and_params: Any
-        _upsert_app_state_sql_and_params: Any
-        _upsert_user_state_sql_and_params: Any
-        _get_metadata_sql_and_params: Any
-        _set_metadata_sql_and_params: Any
+    _ignore_missing_on_delete_session: ClassVar[bool] = False
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the synchronous ADK session store and resolve JSON codecs."""
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    def _sessions_table_ddl(self) -> str:
-        return cast("str", self._build_sessions_ddl())
-
-    def _events_table_ddl(self) -> str:
-        return cast("str", self._build_events_ddl())
-
-    def _app_states_table_ddl(self) -> str:
-        return cast("str", self._build_app_states_ddl())
-
-    def _user_states_table_ddl(self) -> str:
-        return cast("str", self._build_user_states_ddl())
-
-    def _metadata_table_ddl(self) -> str:
-        return cast("str", self._build_metadata_ddl())
 
     def create_tables(self) -> None:
         """Create ADK session, event, scoped state, and metadata tables idempotently."""
@@ -1029,8 +1089,6 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
                 return
             raise
 
-    _ignore_missing_on_delete_session: ClassVar[bool] = False
-
     def append_event(self, event_record: StoredEvent) -> None:
         """Append a single ADK event row after verifying the target session exists."""
         sql, params = self._append_event_sql_and_params(event_record)
@@ -1069,19 +1127,6 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
         except Exception as exc:
             if self._is_table_missing(exc):
                 return []
-            raise
-
-    def _delete_before_sync(self, table_name: str, column_name: str, before: datetime, app_name: str | None) -> int:
-        sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
-        try:
-            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                self._prepare_driver_sync(driver)
-                res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                self._commit_sync(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
             raise
 
     def delete_expired_events(self, before: datetime, app_name: str | None = None) -> int:
@@ -1136,6 +1181,115 @@ class AdapterSyncADKStore(_ADKAdapterHooksMixin, BaseSyncADKStore[Any]):
             driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             self._commit_sync(driver)
 
+    def _sessions_table_ddl(self) -> str:
+        return self._build_sessions_ddl()
+
+    def _events_table_ddl(self) -> str:
+        return self._build_events_ddl()
+
+    def _app_states_table_ddl(self) -> str:
+        return self._build_app_states_ddl()
+
+    def _user_states_table_ddl(self) -> str:
+        return self._build_user_states_ddl()
+
+    def _metadata_table_ddl(self) -> str:
+        return self._build_metadata_ddl()
+
+    def _delete_before_sync(self, table_name: str, column_name: str, before: datetime, app_name: str | None) -> int:
+        sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
+        try:
+            with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+                self._prepare_driver_sync(driver)
+                res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+                self._commit_sync(driver)
+                return rows_affected(res)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return 0
+            raise
+
+    def _build_sessions_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_events_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_app_states_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_user_states_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_metadata_ddl(self) -> str:
+        raise NotImplementedError
+
+    def _decode_session_row(
+        self,
+        row: Any,
+        *,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        raise NotImplementedError
+
+    def _decode_event_row(self, row: Any) -> StoredEvent:
+        raise NotImplementedError
+
+    def _update_session_state_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_sessions_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]] | None:
+        raise NotImplementedError
+
+    def _get_events_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        after_timestamp: datetime | None,
+        limit: int | None,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_session_sqls_and_params(
+        self, app_name: str, user_id: str, session_id: str
+    ) -> Sequence[tuple[str, Sequence[Any] | Mapping[str, Any]]]:
+        raise NotImplementedError
+
+    def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_before_sql_and_params(
+        self, table_name: str, column_name: str, before: datetime, app_name: str | None, /
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _upsert_user_state_sql_and_params(
+        self, app_name: str, user_id: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
 
 class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
     """Shared asynchronous template-method ADK session and event store."""
@@ -1143,46 +1297,12 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
     __slots__ = ("_json_deserializer", "_json_serializer")
 
     _reverse_limited_events: ClassVar[bool] = True
-
-    if TYPE_CHECKING:
-        _build_sessions_ddl: Any
-        _build_events_ddl: Any
-        _build_app_states_ddl: Any
-        _build_user_states_ddl: Any
-        _build_metadata_ddl: Any
-        _decode_session_row: Any
-        _decode_event_row: Any
-        _decode_state_row: Any
-        _update_session_state_sql_and_params: Any
-        _list_sessions_sql_and_params: Any
-        _get_events_sql_and_params: Any
-        _delete_session_sqls_and_params: Any
-        _append_event_sql_and_params: Any
-        _delete_before_sql_and_params: Any
-        _upsert_app_state_sql_and_params: Any
-        _upsert_user_state_sql_and_params: Any
-        _get_metadata_sql_and_params: Any
-        _set_metadata_sql_and_params: Any
+    _ignore_missing_on_delete_session: ClassVar[bool] = False
 
     def __init__(self, config: Any, *, read_config: Any | None = None) -> None:
         """Initialize the asynchronous ADK session store and resolve JSON codecs."""
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    async def _sessions_table_ddl(self) -> str:
-        return cast("str", self._build_sessions_ddl())
-
-    async def _events_table_ddl(self) -> str:
-        return cast("str", self._build_events_ddl())
-
-    async def _app_states_table_ddl(self) -> str:
-        return cast("str", self._build_app_states_ddl())
-
-    async def _user_states_table_ddl(self) -> str:
-        return cast("str", self._build_user_states_ddl())
-
-    async def _metadata_table_ddl(self) -> str:
-        return cast("str", self._build_metadata_ddl())
 
     async def create_tables(self) -> None:
         """Asynchronously create ADK session, event, scoped state, and metadata tables idempotently."""
@@ -1247,8 +1367,6 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
                 return
             raise
 
-    _ignore_missing_on_delete_session: ClassVar[bool] = False
-
     async def append_event(self, event_record: StoredEvent) -> None:
         """Asynchronously append a single ADK event row after verifying the target session exists."""
         sql, params = self._append_event_sql_and_params(event_record)
@@ -1287,21 +1405,6 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
         except Exception as exc:
             if self._is_table_missing(exc):
                 return []
-            raise
-
-    async def _delete_before_async(
-        self, table_name: str, column_name: str, before: datetime, app_name: str | None
-    ) -> int:
-        sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
-        try:
-            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
-                await self._prepare_driver_async(driver)
-                res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
-                await self._commit_async(driver)
-                return rows_affected(res)
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return 0
             raise
 
     async def delete_expired_events(self, before: datetime, app_name: str | None = None) -> int:
@@ -1356,6 +1459,117 @@ class AdapterAsyncADKStore(_ADKAdapterHooksMixin, BaseAsyncADKStore[Any]):
             await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             await self._commit_async(driver)
 
+    async def _sessions_table_ddl(self) -> str:
+        return self._build_sessions_ddl()
+
+    async def _events_table_ddl(self) -> str:
+        return self._build_events_ddl()
+
+    async def _app_states_table_ddl(self) -> str:
+        return self._build_app_states_ddl()
+
+    async def _user_states_table_ddl(self) -> str:
+        return self._build_user_states_ddl()
+
+    async def _metadata_table_ddl(self) -> str:
+        return self._build_metadata_ddl()
+
+    async def _delete_before_async(
+        self, table_name: str, column_name: str, before: datetime, app_name: str | None
+    ) -> int:
+        sql, params = self._delete_before_sql_and_params(table_name, column_name, before, app_name)
+        try:
+            async with self._config.provide_session(**self._write_session_kwargs_map) as driver:
+                await self._prepare_driver_async(driver)
+                res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
+                await self._commit_async(driver)
+                return rows_affected(res)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return 0
+            raise
+
+    def _build_sessions_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_events_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_app_states_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_user_states_ddl(self, *args: Any, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_metadata_ddl(self) -> str:
+        raise NotImplementedError
+
+    def _decode_session_row(
+        self,
+        row: Any,
+        *,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        raise NotImplementedError
+
+    def _decode_event_row(self, row: Any) -> StoredEvent:
+        raise NotImplementedError
+
+    def _update_session_state_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _list_sessions_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]] | None:
+        raise NotImplementedError
+
+    def _get_events_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        after_timestamp: datetime | None,
+        limit: int | None,
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_session_sqls_and_params(
+        self, app_name: str, user_id: str, session_id: str
+    ) -> Sequence[tuple[str, Sequence[Any] | Mapping[str, Any]]]:
+        raise NotImplementedError
+
+    def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_before_sql_and_params(
+        self, table_name: str, column_name: str, before: datetime, app_name: str | None, /
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _upsert_user_state_sql_and_params(
+        self, app_name: str, user_id: str, state: dict[str, Any]
+    ) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
+    def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, Sequence[Any] | Mapping[str, Any]]:
+        raise NotImplementedError
+
 
 class CloudSyncADKArtifactStore(AdapterSyncADKArtifactStore):
     """Synchronous cloud ADK artifact store combining SQL metadata and object-storage writes."""
@@ -1364,13 +1578,6 @@ class CloudSyncADKArtifactStore(AdapterSyncADKArtifactStore):
 
     _commit_after_write: ClassVar[bool] = False
     _unpack_params: ClassVar[bool] = False
-    _include_ref_cols_kwarg: ClassVar[bool] = False
-
-    if TYPE_CHECKING:
-        _storage_backend: Any | None
-        _init_storage: Any
-        _object_key: Any
-        _stored_artifact_to_ref: Any
 
     def __init__(
         self,
@@ -1381,7 +1588,7 @@ class CloudSyncADKArtifactStore(AdapterSyncADKArtifactStore):
     ) -> None:
         """Initialize the synchronous cloud artifact store with optional storage backend."""
         super().__init__(config, read_config=read_config)
-        self._storage_backend = self._init_storage(config, storage_backend)
+        self._storage_backend: Any | None = self._init_storage(config, storage_backend)
 
     @property
     def storage_backend(self) -> Any | None:
@@ -1426,22 +1633,19 @@ class CloudSyncADKArtifactStore(AdapterSyncADKArtifactStore):
             canonical_uri = f"{base_uri}/{key}" if base_uri else key
         else:
             canonical_uri = key
-        record = cast(
-            "StoredArtifact",
-            {
-                "app_name": app_name,
-                "user_id": user_id,
-                "session_id": session_id,
-                "filename": filename,
-                "version": version,
-                "mime_type": mime_type,
-                "canonical_uri": canonical_uri,
-                "custom_metadata": custom_metadata,
-                "created_at": datetime.now(UTC),
-            },
-        )
+        record: StoredArtifact = {
+            "app_name": app_name,
+            "user_id": user_id,
+            "session_id": session_id,
+            "filename": filename,
+            "version": version,
+            "mime_type": mime_type,
+            "canonical_uri": canonical_uri,
+            "custom_metadata": custom_metadata,
+            "created_at": datetime.now(UTC),
+        }
         self.insert_artifact(record)
-        return cast("ArtifactReference", self._stored_artifact_to_ref(record, size=len(data)))
+        return self._stored_artifact_to_ref(record, size=len(data))
 
     def get_artifact_reference(
         self,
@@ -1453,7 +1657,18 @@ class CloudSyncADKArtifactStore(AdapterSyncADKArtifactStore):
     ) -> ArtifactReference | None:
         """Return a storage-neutral ``ArtifactReference`` for a stored artifact."""
         record = self.get_artifact(app_name, user_id, filename, session_id=session_id, version=version)
-        return cast("ArtifactReference", self._stored_artifact_to_ref(dict(record))) if record is not None else None
+        return self._stored_artifact_to_ref(record) if record is not None else None
+
+    def _init_storage(self, config: Any, storage_backend: Any = None) -> Any | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _object_key(app_name: str, user_id: str, filename: str, session_id: str | None, version: int) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _stored_artifact_to_ref(record: StoredArtifact, size: int | None = None) -> ArtifactReference:
+        raise NotImplementedError
 
 
 class CloudAsyncADKArtifactStore(AdapterAsyncADKArtifactStore):
@@ -1463,13 +1678,6 @@ class CloudAsyncADKArtifactStore(AdapterAsyncADKArtifactStore):
 
     _commit_after_write: ClassVar[bool] = False
     _unpack_params: ClassVar[bool] = False
-    _include_ref_cols_kwarg: ClassVar[bool] = False
-
-    if TYPE_CHECKING:
-        _storage_backend: Any | None
-        _init_storage: Any
-        _object_key: Any
-        _stored_artifact_to_ref: Any
 
     def __init__(
         self,
@@ -1480,7 +1688,7 @@ class CloudAsyncADKArtifactStore(AdapterAsyncADKArtifactStore):
     ) -> None:
         """Initialize the asynchronous cloud artifact store with optional storage backend."""
         super().__init__(config, read_config=read_config)
-        self._storage_backend = self._init_storage(config, storage_backend)
+        self._storage_backend: Any | None = self._init_storage(config, storage_backend)
 
     @property
     def storage_backend(self) -> Any | None:
@@ -1525,22 +1733,19 @@ class CloudAsyncADKArtifactStore(AdapterAsyncADKArtifactStore):
             canonical_uri = f"{base_uri}/{key}" if base_uri else key
         else:
             canonical_uri = key
-        record = cast(
-            "StoredArtifact",
-            {
-                "app_name": app_name,
-                "user_id": user_id,
-                "session_id": session_id,
-                "filename": filename,
-                "version": version,
-                "mime_type": mime_type,
-                "canonical_uri": canonical_uri,
-                "custom_metadata": custom_metadata,
-                "created_at": datetime.now(UTC),
-            },
-        )
+        record: StoredArtifact = {
+            "app_name": app_name,
+            "user_id": user_id,
+            "session_id": session_id,
+            "filename": filename,
+            "version": version,
+            "mime_type": mime_type,
+            "canonical_uri": canonical_uri,
+            "custom_metadata": custom_metadata,
+            "created_at": datetime.now(UTC),
+        }
         await self.insert_artifact(record)
-        return cast("ArtifactReference", self._stored_artifact_to_ref(record, size=len(data)))
+        return self._stored_artifact_to_ref(record, size=len(data))
 
     async def get_artifact_reference(
         self,
@@ -1552,4 +1757,15 @@ class CloudAsyncADKArtifactStore(AdapterAsyncADKArtifactStore):
     ) -> ArtifactReference | None:
         """Asynchronously return a storage-neutral ``ArtifactReference`` for a stored artifact."""
         record = await self.get_artifact(app_name, user_id, filename, session_id=session_id, version=version)
-        return cast("ArtifactReference", self._stored_artifact_to_ref(dict(record))) if record is not None else None
+        return self._stored_artifact_to_ref(record) if record is not None else None
+
+    def _init_storage(self, config: Any, storage_backend: Any = None) -> Any | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _object_key(app_name: str, user_id: str, filename: str, session_id: str | None, version: int) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _stored_artifact_to_ref(record: StoredArtifact, size: int | None = None) -> ArtifactReference:
+        raise NotImplementedError
