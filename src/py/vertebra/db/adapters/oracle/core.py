@@ -252,9 +252,6 @@ class OracleCore:
     @staticmethod
     def encode_tns_connect_packet(descriptor: str) -> bytes:
         """Encode an Oracle TNS `Connect` (`type = 1`) packet wrapping a `(DESCRIPTION=...)` descriptor."""
-        native_fn = getattr(_vertebra_mod, "encode_tns_connect_packet", None)
-        if native_fn is not None:
-            return bytes(native_fn(descriptor))
         desc_bytes = descriptor.encode("utf-8")
         connect_header_len = 58
         total_len = connect_header_len + len(desc_bytes)
@@ -284,9 +281,6 @@ class OracleCore:
     @staticmethod
     def encode_tns_data_packet(data_flags: int, payload: bytes) -> bytes:
         """Encode an Oracle TNS `Data` (`type = 6`) packet with 2-byte big-endian `data_flags`."""
-        native_fn = getattr(_vertebra_mod, "encode_tns_data_packet", None)
-        if native_fn is not None:
-            return bytes(native_fn(data_flags, payload))
         total_len = 10 + len(payload)
         header = struct.pack(">HHBBHH", total_len, 0, 6, 0, 0, data_flags & 0xFFFF)
         return header + payload

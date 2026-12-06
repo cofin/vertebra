@@ -6,11 +6,19 @@ import inspect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
-from vertebra.db.adapters.oracle.config import OracleConfig, OracleSessionAttrs
-from vertebra.db.adapters.oracle.core import ORACLE_DIALECT_TAG, OracleCore
+from vertebra.db.adapters.oracle._base import (
+    _DEFAULT_TENANT_SCOPE,
+    _EXECUTE_DML,
+    _FETCH_DICTS,
+    _FETCH_ROWS,
+    _FETCH_VALUE,
+    _OracleDriverBase,
+    _OraclePoolBase,
+)
+from vertebra.db.adapters.oracle.config import OracleConfig
+from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.adapters.oracle.notify import (
     OracleNotifyConfig,
     SyncOracleNotificationSource,
@@ -31,7 +39,15 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._oracle import SyncOracleCursor
+    from vertebra._oracle import (
+        SyncOracleClient as NativeSyncOracleClient,
+    )
+    from vertebra._oracle import (
+        SyncOracleCursor,
+    )
+    from vertebra._oracle import (
+        SyncOraclePool as NativeSyncOraclePool,
+    )
     from vertebra.db.cdc import ChangeFeed
 
 __all__ = (
@@ -39,19 +55,16 @@ __all__ = (
     "SyncOraclePool",
 )
 
-_DEFAULT_TENANT_SCOPE = TenantScopeConfig()
 _SYNC_PINNED_TX: ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None] = ContextVar(
     "_SYNC_PINNED_TX",
     default=None,
 )
-_FETCH_ROWS = attrgetter("fetch_rows")
-_FETCH_DICTS = attrgetter("fetch_dicts")
-_FETCH_VALUE = attrgetter("fetch_value")
-_EXECUTE_DML = attrgetter("execute_dml")
 
 
-class SyncOraclePool:
+class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
     """Synchronous physical Oracle connection pool backed by `vertebra._oracle.SyncOraclePool`."""
+
+    _pool: NativeSyncOraclePool
 
     def __init__(
         self,
@@ -61,57 +74,12 @@ class SyncOraclePool:
         **kwargs: Any,
     ) -> None:
         resolved_cfg, pool_kwargs = OracleConfig.resolve_pool_kwargs(config, kwargs)
-        self._config: OracleConfig = resolved_cfg
+        self._config = resolved_cfg
         if native_pool is not None:
             self._pool = native_pool
         else:
             mod = OracleCore.require_native_module()
             self._pool = mod.SyncOraclePool(**pool_kwargs)
-
-    @property
-    def config(self) -> OracleConfig:
-        """Return the `OracleConfig` governing this connection pool."""
-        return self._config
-
-    @property
-    def native_pool(self) -> Any:
-        """Return the underlying `vertebra._oracle.SyncOraclePool` instance."""
-        return self._pool
-
-    @property
-    def min_size(self) -> int:
-        """Minimum number of pooled physical connections."""
-        return int(self._pool.min_size)
-
-    @property
-    def max_size(self) -> int:
-        """Maximum number of pooled physical connections."""
-        return int(self._pool.max_size)
-
-    @property
-    def size(self) -> int:
-        """Current total number of open + opening connections in the pool."""
-        return int(self._pool.size)
-
-    @property
-    def idle_size(self) -> int:
-        """Current number of idle connections available for checkout."""
-        return int(self._pool.idle_size)
-
-    @property
-    def borrowed_size(self) -> int:
-        """Current number of borrowed connections checked out by callers."""
-        return int(self._pool.borrowed_size)
-
-    @property
-    def closed(self) -> bool:
-        """Return `True` when the pool has been closed."""
-        return bool(self._pool.closed)
-
-    @property
-    def is_closed(self) -> bool:
-        """Return `True` when the pool has been closed."""
-        return bool(self._pool.closed)
 
     @classmethod
     def invoke_session_callback(
@@ -151,7 +119,7 @@ class SyncOraclePool:
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> Any:
+    ) -> NativeSyncOracleClient:
         """Acquire a `SyncOracleClient` lease from the pool."""
         client = self._pool.acquire(
             timeout=timeout,
@@ -165,7 +133,7 @@ class SyncOraclePool:
         self._run_checkout_session_callback(client, connection_tag)
         return client
 
-    def acquire_from_pool(self, **kwargs: Any) -> Any:
+    def acquire_from_pool(self, **kwargs: Any) -> NativeSyncOracleClient:
         """Acquire a `SyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
         if hasattr(self._pool, "acquire_from_pool"):
             client = self._pool.acquire_from_pool(**kwargs)
@@ -176,7 +144,7 @@ class SyncOraclePool:
 
     def release(
         self,
-        client: Any,
+        client: NativeSyncOracleClient,
         *,
         connection_tag: str | None = None,
         discard: bool = False,
@@ -184,20 +152,16 @@ class SyncOraclePool:
         """Release a borrowed `SyncOracleClient` lease back to the pool."""
         self._pool.release(client, connection_tag=connection_tag, discard=discard)
 
-    def release_to_pool(self, client: Any, **kwargs: Any) -> None:
+    def release_to_pool(self, client: NativeSyncOracleClient, **kwargs: Any) -> None:
         """Release a borrowed `SyncOracleClient` lease back to the pool with tag or discard flags."""
         if hasattr(self._pool, "release_to_pool"):
             self._pool.release_to_pool(client, **kwargs)
         else:
             self._pool.release(client, **kwargs)
 
-    def evict(self, client: Any) -> None:
+    def evict(self, client: NativeSyncOracleClient) -> None:
         """Permanently evict and close a broken or poisoned `SyncOracleClient`."""
         self._pool.evict(client)
-
-    def stats(self) -> dict[str, int]:
-        """Return a snapshot dictionary of pool metrics."""
-        return dict(self._pool.stats())
 
     @contextmanager
     def lease(
@@ -229,14 +193,14 @@ class SyncOraclePool:
         try:
             yield drv
         except BaseException as exc:
-            discard = bool(getattr(client, "closed", False)) or OracleCore.is_fatal_transport_error(exc)
+            discard = bool(client.closed) or OracleCore.is_fatal_transport_error(exc)
             raise
         finally:
-            effective_tag = getattr(client, "connection_tag", None) or connection_tag
+            effective_tag = client.connection_tag or connection_tag
             self.release_to_pool(
                 client,
                 connection_tag=effective_tag,
-                discard=discard or bool(getattr(client, "closed", False)),
+                discard=discard or bool(client.closed),
             )
 
     def close(self) -> None:
@@ -251,30 +215,13 @@ class SyncOraclePool:
         """Close the synchronous pool on context exit."""
         self.close()
 
-    @staticmethod
-    def _callback_accepts_requested_tag(callback: Callable[..., Any]) -> bool:
-        try:
-            sig = inspect.signature(callback)
-        except (TypeError, ValueError):
-            return True
-        positional = 0
-        for param in sig.parameters.values():
-            if param.kind is inspect.Parameter.VAR_POSITIONAL:
-                return True
-            if param.kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            ):
-                positional += 1
-        return positional >= 2
-
-    def _run_checkout_session_callback(self, client: Any, connection_tag: str | None) -> None:
+    def _run_checkout_session_callback(self, client: NativeSyncOracleClient, connection_tag: str | None) -> None:
         callback = self._config.session_callback
         if callback is None:
             return
-        was_created = bool(getattr(client, "was_created", False))
-        eff_req_tag = connection_tag if connection_tag is not None else getattr(client, "requested_tag", None)
-        tag_matched = bool(getattr(client, "tag_matched", False))
+        was_created = bool(client.was_created)
+        eff_req_tag = connection_tag if connection_tag is not None else client.requested_tag
+        tag_matched = bool(client.tag_matched)
         if not was_created and (eff_req_tag is None or tag_matched):
             return
         try:
@@ -285,11 +232,13 @@ class SyncOraclePool:
             raise
 
 
-class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
+class SyncOracleDriver(
+    _OracleDriverBase[SyncOraclePool, "NativeSyncOraclePool", "NativeSyncOracleClient"],
+    SyncDatabaseDriver[OracleConfig],
+):
     """Synchronous Oracle 26ai Thin driver backed by `vertebra._oracle.SyncOracleClient`."""
 
-    dialect: ClassVar[str] = "oracle"
-    dialect_tag: ClassVar[int] = ORACLE_DIALECT_TAG
+    _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = _SYNC_PINNED_TX
 
     def __init__(
         self,
@@ -300,43 +249,13 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         pool: SyncOraclePool | Any | None = None,
     ) -> None:
         resolved = config or OracleConfig()
-        super().__init__(resolved, broker=broker)
-        self._pool: SyncOraclePool | Any | None = pool
+        resolved_client: NativeSyncOracleClient
         if client is not None:
-            self._client = client
+            resolved_client = client
         else:
             mod = OracleCore.require_native_module()
-            self._client = mod.SyncOracleClient(**resolved.to_client_kwargs())
-        self._in_transaction: bool = False
-        self._session_context: dict[tuple[str, str], str] = {}
-        initial_attrs = self.config.session_attrs()
-        self._pending_session_attrs: OracleSessionAttrs | None = (
-            initial_attrs
-            if any((initial_attrs.client_identifier, initial_attrs.module, initial_attrs.action, initial_attrs.ecid))
-            else None
-        )
-        self._last_piggyback_frame: bytes | None = None
-        self._pipe_savepoint_seq: int = 0
-        self._pipeline_active: bool = False
-        self._last_pipeline_outcomes: tuple[Any, ...] = ()
-        self._last_out_binds: Any = None
-        self._tx_events: list[str] = []
-        features = self.config.driver_features
-        self._cursor_opts: dict[str, Any] = {
-            "enable_uuid_binary": features.enable_uuid_binary,
-            "fetch_decimals": features.fetch_decimals,
-            "vector_return_format": features.vector_return_format,
-            "enable_lowercase_column_names": features.enable_lowercase_column_names,
-        }
-        self._lease_at_checkout: bool = self._broker is not None
-        self._native_pool: Any = pool.native_pool if isinstance(pool, SyncOraclePool) else pool
-        self._pool_target: Any = (
-            None if (self._lease_at_checkout or self.config.session_callback is not None) else self._native_pool
-        )
-        self._session_callback_ran: bool = False
-
-    def _cursor_options(self) -> dict[str, Any]:
-        return self._cursor_opts
+            resolved_client = mod.SyncOracleClient(**resolved.to_client_kwargs())
+        super().__init__(resolved, broker=broker, client=resolved_client, pool=pool)
 
     def cursor(self, *, lazy_begin: bool = False) -> SyncOracleCursor:
         """Return a native `SyncOracleCursor` on the pinned transaction client or single client."""
@@ -360,85 +279,11 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
             finally:
                 cur.close()
 
-    @property
-    def out_binds(self) -> Any:
-        """Return the coerced `out_binds` payload from the most recent execution."""
-        return self._last_out_binds
-
-    @property
-    def last_pipeline_outcomes(self) -> tuple[Any, ...]:
-        """Return the `OraclePipelineOutcome` items from the most recent pipeline `results()` flush."""
-        return self._last_pipeline_outcomes
-
-    @property
-    def transaction_events(self) -> tuple[str, ...]:
-        """Return the ordered history of transaction lifecycle commands issued on this driver."""
-        return tuple(self._tx_events)
-
-    @property
-    def pool(self) -> SyncOraclePool | Any | None:
-        """Return the optional `SyncOraclePool` attached to this driver."""
-        return self._pool
-
-    @property
-    def client(self) -> Any:
-        """Return the pinned transaction `SyncOracleClient` or the default underlying client."""
-        pinned = self._get_pinned_lease()
-        return pinned if pinned is not None else self._client
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return `True` when an explicit transaction is pinned in the current thread/task."""
-        pinned = self._get_pinned_lease()
-        if pinned is not None:
-            return True
-        if self._pool is not None:
-            return False
-        return bool(getattr(self._client, "in_transaction", self._in_transaction))
-
-    @property
-    def last_piggyback_frame(self) -> bytes | None:
-        """Return the most recently piggybacked TTC `0x11` session attribute frame."""
-        active = self._get_pinned_lease() or (self._client if self._pool is None else None)
-        if active is not None:
-            native_frame = getattr(active, "last_piggyback_frame", None)
-            if native_frame is not None:
-                return bytes(native_frame)
-        return self._last_piggyback_frame
-
     def pipeline(self) -> SyncOraclePipeline:
         """Create a delayed-commit synchronous query pipeline bound to this driver."""
         if self._pipeline_active:
             raise InterfaceError("An Oracle pipeline is already active on this driver")
         return SyncOraclePipeline(self)
-
-    def set_session_attrs(
-        self,
-        *,
-        client_identifier: str | None = None,
-        module: str | None = None,
-        action: str | None = None,
-        ecid: str | None = None,
-    ) -> None:
-        """Queue updated session tracing attributes to be piggybacked onto the next SQL round-trip."""
-        prev = self._pending_session_attrs
-        merged = OracleSessionAttrs(
-            client_identifier=client_identifier
-            if client_identifier is not None
-            else (prev.client_identifier if prev else None),
-            module=module if module is not None else (prev.module if prev else None),
-            action=action if action is not None else (prev.action if prev else None),
-            ecid=ecid if ecid is not None else (prev.ecid if prev else None),
-        )
-        self._pending_session_attrs = merged
-        active = self._get_pinned_lease() or (self._client if self._pool is None else None)
-        if active is not None and hasattr(active, "set_session_attrs"):
-            active.set_session_attrs(
-                client_identifier=client_identifier,
-                module=module,
-                action=action,
-                ecid=ecid,
-            )
 
     def connect(self) -> Self:
         """Establish or validate the underlying Oracle session."""
@@ -483,7 +328,7 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
             except BaseException as exc:
                 self._release_pool_client(
                     lease,
-                    discard=bool(getattr(lease, "closed", False)) or OracleCore.is_fatal_transport_error(exc),
+                    discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc),
                 )
                 raise
             self._set_pinned_lease(lease, from_pool=True)
@@ -508,7 +353,7 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
             try:
                 active_client.commit()
             except BaseException as exc:
-                discard = bool(getattr(active_client, "closed", False)) or OracleCore.is_fatal_transport_error(exc)
+                discard = bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
                 raise
             finally:
                 self._capture_piggyback(active_client)
@@ -646,49 +491,6 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         with suppress(Exception):
             self._client.close()
 
-    def _single_call(
-        self,
-        pick: Callable[[Any], Callable[..., Any]],
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None,
-        out_binds: Any,
-    ) -> Any:
-        """Run one statement through one native single-call method and return its result."""
-        if self._pending_session_attrs is None:
-            target = self._get_pinned_lease()
-            if target is None:
-                target = self._client if self._pool is None else self._pool_target
-            if target is not None:
-                return pick(target)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
-        return self._single_call_checked(pick, sql, parameters, out_binds)
-
-    def _single_call_checked(
-        self,
-        pick: Callable[[Any], Callable[..., Any]],
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None,
-        out_binds: Any,
-    ) -> Any:
-        """Run one statement on a client after applying session attributes or checking it out of the pool."""
-        active = self._get_pinned_lease()
-        if active is None and self._pool is None:
-            active = self._client
-        if active is not None:
-            self._apply_pending_session_attrs(active)
-            try:
-                return pick(active)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
-            finally:
-                self._capture_piggyback(active)
-        lease = self._acquire_pool_client()
-        discard = False
-        try:
-            return pick(lease)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
-        except BaseException as exc:
-            discard = bool(getattr(lease, "closed", False)) or OracleCore.is_fatal_transport_error(exc)
-            raise
-        finally:
-            self._release_pool_client(lease, discard=discard)
-
     def execute_dml(
         self,
         sql: str,
@@ -720,7 +522,6 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute a DML statement across a batch of parameter sets and return total affected rows."""
-        _ = kwargs
         if not parameter_sets:
             return 0
         with self.checkout_cursor() as cur:
@@ -794,21 +595,21 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and materialize the result set as a zero-copy `ArrowCursor`."""
-        if hasattr(self._client, "query_arrow") and (
-            force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS
-        ):
+        if force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS:
             coerced = OracleCore.coerce_parameters(parameters, features=self.config.driver_features)
             with self._checkout_client() as active_client:
                 OracleCore.track_session_context_sql(self._session_context, sql, parameters)
                 effective_batch = int(batch_size) if batch_size is not None and batch_size > 0 else 8192
-                cursor: ArrowCursor = active_client.query_arrow(
+                raw_cursor = active_client.query_arrow(
                     sql,
                     coerced,
                     batch_size=effective_batch,
                     force_shm=force_shm,
                     enable_lowercase_column_names=self.config.driver_features.enable_lowercase_column_names,
                 )
-                return cursor
+                if isinstance(raw_cursor, ArrowCursor):
+                    return raw_cursor
+                return ArrowCursor(raw_cursor, used_shm=True, shm_cursor=raw_cursor)
         rows, raw_cols = self.execute_with_description(sql, parameters, **kwargs)
         cols = [col.lower() if self.config.driver_features.enable_lowercase_column_names else col for col in raw_cols]
         return ArrowCursor.from_rows(rows, cols, threshold_rows=threshold_rows)
@@ -838,7 +639,6 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
-        _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
         col_list: list[str] | None = None
         if columns is not None:
@@ -922,43 +722,50 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         source.subscribe(channels)
         yield from source.listen()
 
-    def _get_pinned_lease(self) -> Any | None:
-        mapping = _SYNC_PINNED_TX.get()
-        if not mapping:
-            return None
-        entry = mapping.get(id(self))
-        if entry is None:
-            return None
-        stored_thread, stored_task, lease, _ = entry
-        curr_thread, curr_task = OracleCore.current_execution_identity()
-        if stored_thread != curr_thread or stored_task != curr_task:
-            return None
-        return lease
+    def _single_call(
+        self,
+        pick: Callable[[Any], Callable[..., Any]],
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> Any:
+        """Run one statement through one native single-call method and return its result."""
+        if self._pending_session_attrs is None:
+            target: Any = self._get_pinned_lease()
+            if target is None:
+                target = self._client if self._pool is None else self._pool_target
+            if target is not None:
+                return pick(target)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
+        return self._single_call_checked(pick, sql, parameters, out_binds)
 
-    def _set_pinned_lease(self, lease: Any, *, from_pool: bool) -> None:
-        curr_thread, curr_task = OracleCore.current_execution_identity()
-        existing = _SYNC_PINNED_TX.get()
-        updated = dict(existing) if existing is not None else {}
-        updated[id(self)] = (curr_thread, curr_task, lease, from_pool)
-        _SYNC_PINNED_TX.set(updated)
+    def _single_call_checked(
+        self,
+        pick: Callable[[Any], Callable[..., Any]],
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> Any:
+        """Run one statement on a client after applying session attributes or checking it out of the pool."""
+        active = self._get_pinned_lease()
+        if active is None and self._pool is None:
+            active = self._client
+        if active is not None:
+            self._apply_pending_session_attrs(active)
+            try:
+                return pick(active)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
+            finally:
+                self._capture_piggyback(active)
+        lease = self._acquire_pool_client()
+        discard = False
+        try:
+            return pick(lease)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
+        except BaseException as exc:
+            discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
+            raise
+        finally:
+            self._release_pool_client(lease, discard=discard)
 
-    def _pop_pinned_entry(self) -> tuple[int, int | None, Any, bool] | None:
-        mapping = _SYNC_PINNED_TX.get()
-        if not mapping:
-            return None
-        entry = mapping.get(id(self))
-        if entry is None:
-            return None
-        stored_thread, stored_task, _, _ = entry
-        curr_thread, curr_task = OracleCore.current_execution_identity()
-        if stored_thread != curr_thread or stored_task != curr_task:
-            return None
-        updated = dict(mapping)
-        updated.pop(id(self), None)
-        _SYNC_PINNED_TX.set(updated or None)
-        return entry
-
-    def _acquire_pool_client(self) -> Any:
+    def _acquire_pool_client(self) -> NativeSyncOracleClient:
         if self._pool is None:
             raise InterfaceError("Oracle connection pool is not configured")
         attrs = self._pending_session_attrs
@@ -976,21 +783,21 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
                 raise
         return client
 
-    def _release_pool_client(self, lease: Any, *, discard: bool = False) -> None:
+    def _release_pool_client(self, lease: NativeSyncOracleClient, *, discard: bool = False) -> None:
         if self._pool is None:
             return
         self._capture_piggyback(lease)
         if self._lease_at_checkout:
             with suppress(Exception):
                 lease.release_lease()
-        effective_tag = getattr(lease, "connection_tag", None)
+        effective_tag = lease.connection_tag
         if hasattr(self._pool, "release_to_pool"):
             self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard)
         else:
             self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @contextmanager
-    def _checkout_client(self) -> Iterator[Any]:
+    def _checkout_client(self) -> Iterator[NativeSyncOracleClient]:
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)
@@ -1013,29 +820,8 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         try:
             yield lease
         except BaseException as exc:
-            discard = bool(getattr(lease, "closed", False)) or OracleCore.is_fatal_transport_error(exc)
+            discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
             raise
         finally:
             self._capture_piggyback(lease)
             self._release_pool_client(lease, discard=discard)
-
-    def _apply_pending_session_attrs(self, client: Any) -> None:
-        if self._pending_session_attrs is None:
-            return
-        attrs = self._pending_session_attrs
-        self._pending_session_attrs = None
-        if any((attrs.client_identifier, attrs.module, attrs.action, attrs.ecid)):
-            if hasattr(client, "set_session_attrs"):
-                client.set_session_attrs(
-                    client_identifier=attrs.client_identifier,
-                    module=attrs.module,
-                    action=attrs.action,
-                    ecid=attrs.ecid,
-                )
-            else:
-                self._last_piggyback_frame = attrs.encode_ttc_piggyback()
-
-    def _capture_piggyback(self, client: Any) -> None:
-        frame = getattr(client, "last_piggyback_frame", None)
-        if frame is not None:
-            self._last_piggyback_frame = bytes(frame)
