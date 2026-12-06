@@ -907,38 +907,6 @@ impl SpscRing {
         })
     }
 
-    /// Receive a message as a zero-copy view, blocking until data is available.
-    pub fn recv_view(self: &Arc<Self>) -> Result<SlotView, ChannelError> {
-        loop {
-            match self.try_recv_view() {
-                Ok(view) => return Ok(view),
-                Err(ChannelError::Empty) => {
-                    self.park_recv(None)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    /// Receive a message as a zero-copy view with timeout.
-    pub fn recv_view_timeout(
-        self: &Arc<Self>,
-        timeout: Duration,
-    ) -> Result<Option<SlotView>, ChannelError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.try_recv_view() {
-                Ok(view) => return Ok(Some(view)),
-                Err(ChannelError::Empty) => {
-                    if !self.park_recv(Some(deadline))? {
-                        return Ok(None);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
     /// Drain up to `max` messages from the ring without blocking.
     ///
     /// This is more efficient than calling `try_recv` in a loop because:
@@ -1952,96 +1920,6 @@ impl MpmcRing {
                 return Err(ChannelError::Empty);
             } else {
                 head = self.head().load(Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Zero-copy receive: claim a slot and pass a slice of its payload and flags to `reader`
-    /// before releasing the slot's sequence number.
-    pub fn try_recv_with<F, R>(&self, reader: F) -> Result<Option<(R, u32)>, ChannelError>
-    where
-        F: FnOnce(&[u8], u32) -> R,
-    {
-        let mut head = self.head().load(Ordering::Relaxed);
-        loop {
-            let index = (head & self.mask) as usize;
-            let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - (head + 1) as i64;
-
-            if diff == 0 {
-                match self.head().compare_exchange(
-                    head,
-                    head + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
-                        // granted exclusive consumer ownership of slot `index` until `sequence.store(Release)`.
-                        let (len, flags, payload_ptr) = unsafe {
-                            let slot = self.slot_ptr(index);
-                            let header = &*slot.cast::<SlotHeader>();
-                            (
-                                header.len as usize,
-                                header.flags,
-                                slot.add(core::mem::size_of::<SlotHeader>()),
-                            )
-                        };
-                        if (flags & SLOT_FLAG_ABORTED) != 0 {
-                            self.sequence(index)
-                                .store(head + self.mask + 1, Ordering::Release);
-                            head = self.head().load(Ordering::Relaxed);
-                            continue;
-                        }
-                        if len > self.payload_capacity() {
-                            self.sequence(index)
-                                .store(head + self.mask + 1, Ordering::Release);
-                            return Err(ChannelError::CorruptedSlot);
-                        }
-                        // SAFETY: `len <= self.payload_capacity()` was checked above and the slot
-                        // remains exclusively owned by this consumer until `sequence.store(Release)`.
-                        let result = unsafe {
-                            let payload_slice = core::slice::from_raw_parts(payload_ptr, len);
-                            reader(payload_slice, flags)
-                        };
-                        self.sequence(index)
-                            .store(head + self.mask + 1, Ordering::Release);
-                        return Ok(Some((result, flags)));
-                    }
-                    Err(actual) => {
-                        head = actual;
-                        continue;
-                    }
-                }
-            } else if diff < 0 {
-                return Ok(None);
-            } else {
-                head = self.head().load(Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Zero-copy receive with timeout.
-    pub fn recv_timeout_with<F, R>(
-        &self,
-        timeout: Duration,
-        mut reader: F,
-    ) -> Result<Option<(R, u32)>, ChannelError>
-    where
-        F: FnMut(&[u8], u32) -> R,
-    {
-        let deadline = Instant::now() + timeout;
-        let backoff = Backoff::new();
-        loop {
-            match self.try_recv_with(&mut reader) {
-                Ok(Some(res)) => return Ok(Some(res)),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    backoff.snooze();
-                }
-                Err(err) => return Err(err),
             }
         }
     }

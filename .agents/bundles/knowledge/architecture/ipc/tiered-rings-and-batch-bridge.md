@@ -103,7 +103,7 @@ Initialized once via `BatchBridge::init` strictly in `Topology::Embedded`:
 | `large` | 256 KiB | 32 |
 | `xlarge` | 2 MiB | 8 |
 
-- **Tier Routing & `VROV` Overflow**: `select_ring` chooses the smallest fitting tier. Unary responses between 2 MiB and 64 MiB (`MAX_OVERFLOW_RESPONSE_SIZE`) spill to a one-shot named segment (`/vtb-rs-...`) with a `VROV` envelope in `small` (unlinked on drain); `> 64 MiB` returns `ResponseTooLarge`. Non-small sends set bits 1..3 in the small ring's `ShmHeader.active_flags` so readers probe larger tiers only when active.
+- **Tier Routing & `VROV` Overflow**: `select_ring_with_bit` chooses the smallest fitting tier and its active-tier bit. Unary responses between 2 MiB and 64 MiB (`MAX_OVERFLOW_RESPONSE_SIZE`) spill to a one-shot named segment (`/vtb-rs-...`) with a `VROV` envelope in `small` (unlinked on drain); `> 64 MiB` returns `ResponseTooLarge`. Non-small sends set bits 1..3 in the small ring's `ShmHeader.active_flags` so readers probe larger tiers only when active.
 - **`VRES` Unary Frames**: 20-byte header (`"VRES"`, `correlation_id`, `status`, `headers_len`, `body_len`) followed by compact headers and body, parsed zero-copy in `drain_with` / `drain_frames_with`.
 
 ## Native `VRSF` Stream Frames & Bounded Delivery
