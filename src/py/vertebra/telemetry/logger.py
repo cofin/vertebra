@@ -251,7 +251,7 @@ class LogHandler(logging.Handler):
         """Encode record to UTF-8 JSON bytes and enqueue into self.sink."""
         trace_id: str | None = getattr(record, "trace_id", None)
         span_id: str | None = getattr(record, "span_id", None)
-        if (trace_id is None or span_id is None) and self._trace_context_getter is not None:
+        if trace_id is None or span_id is None:
             ctx = self._trace_context_getter()
             if isinstance(ctx, TraceContext):
                 trace_id = trace_id or ctx.trace_id

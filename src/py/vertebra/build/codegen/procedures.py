@@ -129,7 +129,7 @@ class ProcedureRegistry:
         return cast("Self", cls._instance)
 
     def __init__(self) -> None:
-        if getattr(self, "_initialized", False):
+        if self._initialized:
             return
         self._procedures = {}
         self._version = 0
