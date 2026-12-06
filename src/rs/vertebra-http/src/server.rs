@@ -499,18 +499,6 @@ pub fn bind_udp_listener(addr: SocketAddr, reuse_port: bool) -> io::Result<std::
     Ok(socket.into())
 }
 
-/// Run the HTTP server with sharded collector channels until the shutdown signal resolves.
-pub async fn run_with_collector(
-    config: Arc<ServerConfig>,
-    router: Arc<Router>,
-    dispatcher: Arc<Dispatcher>,
-    collector_shards: Vec<tokio::sync::mpsc::Sender<PendingRequest>>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = ServerState::new(router, dispatcher, config, collector_shards);
-    run_with_collector_state(state, shutdown).await
-}
-
 /// Run the HTTP server using a pre-constructed [`ServerState`] until `shutdown` resolves.
 pub async fn run_with_collector_state(
     state: ServerState,
