@@ -215,8 +215,8 @@ async def test_queue_backends_visibility_timeout_reclaims_unacked_tasks(
         backend_b = create_backend_by_url(backend_url, config_b)
         if hasattr(backend, "client") and hasattr(backend_b, "_client"):
             backend_b._client = backend.client
-        if hasattr(backend, "_executor") and hasattr(backend_b, "_executor"):
-            backend_b._executor = backend._executor
+        if hasattr(backend, "_store") and hasattr(backend_b, "_store"):
+            backend_b._store = backend._store
 
     claimed_b = await backend_b.dequeue(["io"], batch_size=1)
     assert len(claimed_b) == 1
@@ -240,12 +240,18 @@ async def test_queue_backends_visibility_timeout_reclaims_unacked_tasks(
         "oracle://localhost:1521/FREEPDB1",
     ],
 )
-async def test_queue_backends_delayed_schedule_promotion(backend_url: str) -> None:
+async def test_queue_backends_delayed_schedule_promotion(
+    backend_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify delayed jobs are not visible until scheduled_at and then promoted."""
+    fake_now = [1_700_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: fake_now[0])
+
     config = QueueConfig(backend_url=backend_url)
     backend = create_backend_by_url(backend_url, config)
 
-    t0 = time.time()
+    t0 = fake_now[0]
     env = TaskEnvelope(
         task_id="delayed-1",
         task_name="scheduled_job",
@@ -257,7 +263,8 @@ async def test_queue_backends_delayed_schedule_promotion(backend_url: str) -> No
     immediate = await backend.dequeue(["io"], batch_size=1)
     assert len(immediate) == 0
 
-    promoted_count = await backend.promote_scheduled(now=t0 + 11.0)
+    fake_now[0] = t0 + 11.0
+    promoted_count = await backend.promote_scheduled(now=fake_now[0])
     if "redis" in backend_url or "valkey" in backend_url or "memory" in backend_url:
         assert promoted_count >= 1
 

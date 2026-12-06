@@ -23,8 +23,6 @@ import vertebra.framework.queues._resp as resp_queue_mod
 import vertebra.framework.queues.redis as redis_queue_mod
 import vertebra.framework.queues.valkey as valkey_queue_mod
 from tests.unit.framework.queue_test_doubles import (
-    FakeOracleQueueExecutor,
-    FakePostgreSQLQueueExecutor,
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
     InMemoryAsyncRESPQueueStoreDriver,
@@ -51,9 +49,7 @@ from vertebra.framework.queues import (
     AsyncRESPStreamClient,
     MemoryQueueBackend,
     OracleQueueBackend,
-    OracleQueueExecutor,
     PostgreSQLQueueBackend,
-    PostgreSQLQueueExecutor,
     QueueBackendSettings,
     QueueConfig,
     QueueService,
@@ -82,46 +78,10 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 @pytest.mark.anyio
-async def test_postgres_listen_notify_zero_poll_wakeup_uses_direct_dsn() -> None:
-    """Verify PostgreSQLQueueBackend binds to direct_dsn and wakes on notification in < 50ms."""
-    pg_config = PostgreSQLConfig(
-        dsn="postgresql://pooler:6432/db",
-        direct_dsn="postgresql://primary:5432/db",
-        pooler_mode="transaction",
-    )
-    executor = FakePostgreSQLQueueExecutor()
-    waiter_ready = asyncio.Event()
-    executor.waiter_ready = waiter_ready
-    backend = PostgreSQLQueueBackend(postgres_config=pg_config, executor=executor)
-    assert backend.direct_dsn == "postgresql://primary:5432/db"
-
-    dequeued_result: list[TaskEnvelope] = []
-
-    async def waiter() -> None:
-        claimed = await backend.dequeue(["io"], batch_size=1, timeout_seconds=2.0)
-        dequeued_result.extend(claimed)
-
-    task_coro = asyncio.create_task(waiter())
-    await asyncio.wait_for(waiter_ready.wait(), timeout=2.0)
-
-    t_before = time.time()
-    env = TaskEnvelope(task_id="fast-wakeup", task_name="ping", lane="io")
-    await backend.enqueue(env)
-
-    await task_coro
-    elapsed_ms = (time.time() - t_before) * 1000.0
-
-    assert len(dequeued_result) == 1
-    assert dequeued_result[0].task_id == "fast-wakeup"
-    assert elapsed_ms < 50.0
-    await backend.close()
-
-
-@pytest.mark.anyio
-async def test_oracle_queue_backend_requires_oracledb_and_executor(
+async def test_oracle_queue_backend_requires_native_oracle_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OracleQueueBackend raises MissingDependencyError when vertebra._oracle is absent and ImproperConfigurationError without executor."""
+    """OracleQueueBackend raises MissingDependencyError when vertebra._oracle is absent and validates DSN without a store."""
     monkeypatch.setitem(sys.modules, "vertebra._oracle", None)
     reset_dependency_cache("vertebra._oracle")
     try:
@@ -134,10 +94,8 @@ async def test_oracle_queue_backend_requires_oracledb_and_executor(
             QueueService(QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1"))
         assert svc_exc.value.package == "vertebra-core[oracle]"
 
-        fake = FakeOracleQueueExecutor()
-        assert isinstance(fake, OracleQueueExecutor)
         cfg = QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1")
-        backend = OracleQueueBackend(cfg, executor=fake)
+        backend = OracleQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
         service = QueueService(cfg, backend=backend)
 
         def oracle_ping(val: int) -> int:
@@ -152,15 +110,18 @@ async def test_oracle_queue_backend_requires_oracledb_and_executor(
         reset_dependency_cache("vertebra._oracle")
         with pytest.raises(ImproperConfigurationError, match="is unsupported"):
             OracleQueueBackend(QueueConfig())
+        with pytest.raises(ImproperConfigurationError, match="configured Oracle DSN, driver, or store") as cfg_exc:
+            OracleQueueBackend(QueueConfig(backend_url="oracle://"))
+        assert "executor" not in str(cfg_exc.value).lower()
     finally:
         reset_dependency_cache("vertebra._oracle")
 
 
 @pytest.mark.anyio
-async def test_postgres_queue_backend_requires_native_postgres_and_executor(
+async def test_postgres_queue_backend_requires_native_postgres_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PostgreSQLQueueBackend raises MissingDependencyError when vertebra._postgres is absent and ImproperConfigurationError without executor."""
+    """PostgreSQLQueueBackend raises MissingDependencyError when vertebra._postgres is absent and validates DSN without a store."""
     monkeypatch.setitem(sys.modules, "vertebra._postgres", None)
     reset_dependency_cache("vertebra._postgres")
     try:
@@ -173,14 +134,12 @@ async def test_postgres_queue_backend_requires_native_postgres_and_executor(
             QueueService(QueueConfig(backend_url="postgres://localhost:5432/vtb"))
         assert svc_exc.value.package == "vertebra-core[postgres]"
 
-        fake = FakePostgreSQLQueueExecutor()
-        assert isinstance(fake, PostgreSQLQueueExecutor)
         pg_config = PostgreSQLConfig(
             dsn="postgresql://pooler:6432/db",
             direct_dsn="postgresql://primary:5432/db",
         )
         qcfg = QueueConfig(backend_url="postgresql://pooler:6432/db")
-        backend = PostgreSQLQueueBackend(qcfg, postgres_config=pg_config, executor=fake)
+        backend = PostgreSQLQueueBackend(qcfg, postgres_config=pg_config, store=cast("Any", StatefulAsyncQueueStore()))
         assert backend.direct_dsn == "postgresql://primary:5432/db"
         service = QueueService(qcfg, backend=backend)
 
@@ -196,6 +155,9 @@ async def test_postgres_queue_backend_requires_native_postgres_and_executor(
         reset_dependency_cache("vertebra._postgres")
         with pytest.raises(ImproperConfigurationError, match="do not support memory:// DSNs"):
             PostgreSQLQueueBackend(QueueConfig())
+        with pytest.raises(ImproperConfigurationError, match="configured PostgreSQL DSN, driver, or store") as cfg_exc:
+            PostgreSQLQueueBackend(QueueConfig(backend_url="postgresql://"))
+        assert "executor" not in str(cfg_exc.value).lower()
     finally:
         reset_dependency_cache("vertebra._postgres")
 
@@ -355,40 +317,6 @@ async def test_redis_and_valkey_lua_promote_array_like_envelope_and_nack(
     reclaimed = await backend.dequeue(["agent"], batch_size=1)
     assert len(reclaimed) == 1
     assert reclaimed[0].attempt == 2
-    await backend.close()
-
-
-@pytest.mark.anyio
-async def test_oracle_executor_multilane_binds_update_commit_and_merge_lease() -> None:
-    """OracleQueueBackend executor mode expands multi-lane binds, persists running state, and avoids fetch_one on MERGE."""
-    fake = FakeOracleQueueExecutor()
-    backend = OracleQueueBackend(
-        QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1", consumer_name="ora-worker-1"),
-        executor=fake,
-    )
-    await backend.enqueue(TaskEnvelope(task_id="ora-cpu", task_name="c", lane="cpu"))
-    await backend.enqueue(TaskEnvelope(task_id="ora-agent", task_name="a", lane="agent"))
-
-    commits_before = fake.commit_count
-    claimed = await backend.dequeue(["cpu", "agent"], batch_size=5)
-    assert [c.task_id for c in claimed] == ["ora-cpu", "ora-agent"]
-    assert fake._jobs["ora-cpu"]["status"] == "running"
-    assert fake._jobs["ora-cpu"]["consumer_name"] == backend.claim_id
-    assert backend.claim_id.startswith("ora-worker-1:")
-    assert fake._jobs["ora-cpu"]["receipt_handle"] is not None
-    assert fake.commit_count > commits_before
-
-    lease1 = await backend.acquire_lease("cron:hourly", "leader-a", 30.0, slot="2026-11-16T08:00")
-    assert lease1 is not None
-    assert lease1.owner_id == "leader-a"
-    assert lease1.last_slot == "2026-11-16T08:00"
-
-    competing = await backend.acquire_lease("cron:hourly", "leader-b", 30.0, slot="2026-11-16T08:00")
-    assert competing is None
-
-    renewed = await backend.renew_lease("cron:hourly", "leader-a", 30.0, slot="2026-11-16T09:00")
-    assert renewed is not None
-    assert renewed.last_slot == "2026-11-16T09:00"
     await backend.close()
 
 
@@ -980,27 +908,19 @@ class _DeadLetterReportingQueueStore(StatefulAsyncQueueStore):
         return True, None
 
 
-def _postgres_executor_consumer_pair() -> tuple[Any, Any]:
-    executor = FakePostgreSQLQueueExecutor()
-    return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), executor=executor),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), executor=executor),
-    )
-
-
-def _oracle_executor_consumer_pair() -> tuple[Any, Any]:
-    executor = FakeOracleQueueExecutor()
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), executor=executor),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), executor=executor),
-    )
-
-
 def _postgres_store_consumer_pair() -> tuple[Any, Any]:
     store = cast("Any", StatefulAsyncQueueStore())
     return (
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), store=store),
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), store=store),
+    )
+
+
+def _oracle_store_consumer_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), store=store),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), store=store),
     )
 
 
@@ -1112,9 +1032,8 @@ async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> Non
 @pytest.mark.parametrize(
     "consumer_pair_factory",
     [
-        pytest.param(_postgres_executor_consumer_pair, id="postgres-executor"),
-        pytest.param(_oracle_executor_consumer_pair, id="oracle-executor"),
         pytest.param(_postgres_store_consumer_pair, id="postgres-store"),
+        pytest.param(_oracle_store_consumer_pair, id="oracle-store"),
         pytest.param(_spanner_store_consumer_pair, id="spanner-store"),
     ],
 )
@@ -1137,27 +1056,19 @@ async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attemp
     assert await other.ack(reclaimed[0]) is True
 
 
-def _default_postgres_executor_pair() -> tuple[Any, Any]:
-    executor = FakePostgreSQLQueueExecutor()
-    return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
-    )
-
-
-def _default_oracle_executor_pair() -> tuple[Any, Any]:
-    executor = FakeOracleQueueExecutor()
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
-    )
-
-
 def _default_postgres_store_pair() -> tuple[Any, Any]:
     store = cast("Any", StatefulAsyncQueueStore())
     return (
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+    )
+
+
+def _default_oracle_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
     )
 
 
@@ -1173,9 +1084,8 @@ def _default_spanner_store_pair() -> tuple[Any, Any]:
 @pytest.mark.parametrize(
     "pair_factory",
     [
-        pytest.param(_default_postgres_executor_pair, id="postgres-executor"),
-        pytest.param(_default_oracle_executor_pair, id="oracle-executor"),
         pytest.param(_default_postgres_store_pair, id="postgres-store"),
+        pytest.param(_default_oracle_store_pair, id="oracle-store"),
         pytest.param(_default_spanner_store_pair, id="spanner-store"),
     ],
 )
@@ -1200,41 +1110,6 @@ async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_re
     assert await worker_a.release(claimed_a[0]) is False
     assert await worker_b.list_dlq() == []
     assert await worker_b.ack(claimed_b[0]) is True
-
-
-@pytest.mark.anyio
-async def test_postgres_executor_nack_dlq_uses_single_atomic_cte_statement() -> None:
-    """Verify PostgreSQLQueueBackend moves exhausted jobs to DLQ in one fenced CTE statement."""
-
-    class _RecordingPostgresExecutor(FakePostgreSQLQueueExecutor):
-        def __init__(self) -> None:
-            super().__init__()
-            self.executed_sql: list[str] = []
-
-        async def execute(self, query: str, *params: Any) -> int:
-            self.executed_sql.append(query)
-            return await super().execute(query, *params)
-
-    executor = _RecordingPostgresExecutor()
-    owner = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
-    other = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
-
-    await owner.enqueue(TaskEnvelope(task_id="pg-cte-1", task_name="work", lane="io", max_retries=1))
-    claimed = (await owner.dequeue(["io"], batch_size=1))[0]
-    executor.executed_sql.clear()
-
-    assert await other.nack(claimed, error="fenced", send_to_dlq=True) is None
-    assert len(executor.executed_sql) == 1
-    assert "WITH del AS" in executor.executed_sql[0]
-    assert "INSERT INTO vertebra_queue_dlq" in executor.executed_sql[0]
-    assert await owner.list_dlq() == []
-
-    executor.executed_sql.clear()
-    dlq_entry = await owner.nack(claimed, error="fatal", send_to_dlq=True)
-    assert dlq_entry is not None
-    assert len(executor.executed_sql) == 1
-    assert "WITH del AS" in executor.executed_sql[0]
-    assert len(await owner.list_dlq()) == 1
 
 
 @pytest.mark.anyio

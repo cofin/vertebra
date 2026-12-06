@@ -20,10 +20,10 @@ from vertebra.framework.queues.base import (
     TaskLane,
     TaskResultRecord,
 )
-from vertebra.framework.queues.oracle import OracleQueueBackend, OracleQueueExecutor
-from vertebra.framework.queues.postgres import PostgreSQLQueueBackend, PostgreSQLQueueExecutor
+from vertebra.framework.queues.oracle import OracleQueueBackend
+from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.redis import RedisQueueBackend
-from vertebra.framework.queues.spanner import SpannerQueueBackend, SpannerQueueExecutor
+from vertebra.framework.queues.spanner import SpannerQueueBackend
 from vertebra.framework.queues.valkey import ValkeyQueueBackend
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -33,14 +33,11 @@ if TYPE_CHECKING:
 __all__ = (
     "MemoryQueueBackend",
     "OracleQueueBackend",
-    "OracleQueueExecutor",
     "PostgreSQLQueueBackend",
-    "PostgreSQLQueueExecutor",
     "QueueBackend",
     "RedisQueueBackend",
     "SHMQueueBackend",
     "SpannerQueueBackend",
-    "SpannerQueueExecutor",
     "ValkeyQueueBackend",
 )
 
