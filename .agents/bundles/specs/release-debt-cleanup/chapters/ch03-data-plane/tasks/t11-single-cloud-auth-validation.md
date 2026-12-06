@@ -6,7 +6,7 @@ title: "Validate cloud tokens in one layer"
 description: "Keep awaitable and type checks on user signers and fetchers, delete the re-checks in _resolve_snapshot_sync and _resolve_snapshot_async, and share the close-coroutine idiom."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -30,13 +30,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 00e9f21a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "single-layer cloud token validation + _reject_awaitable, 395 passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 00e9f21a
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

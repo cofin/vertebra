@@ -6,7 +6,7 @@ title: "Require vertebra._vertebra in db and dialers"
 description: "Import vertebra._vertebra directly in db/arrow.py, db/dialer/_base.py, and alloydb.py, call RESP companion natives without Python CRC16 or redirect fallbacks while preserving optional native_module, and delete the ECDSA/cryptography and protobuf fallbacks."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -45,13 +45,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 1ea217b1
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-10 vertebra._vertebra required in db/arrow & dialers, Python RESP/crypto/protobuf fallbacks removed, 3384 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 1ea217b1
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

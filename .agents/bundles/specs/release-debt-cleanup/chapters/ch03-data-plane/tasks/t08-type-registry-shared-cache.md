@@ -6,7 +6,7 @@ title: "Make registry shared-driver cache generic"
 description: "Give DatabaseRegistry._get_or_create_shared a type parameter so get_dialer, get_shared_driver, and get_shared_sync_driver drop their casts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on: []
@@ -25,13 +25,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 401593c2
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PEP 695 generic _get_or_create_shared[T], casts 5->2, 4 passed, mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 401593c2
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

@@ -6,7 +6,7 @@ title: "Type DBAPI drivers by their protocol"
 description: "Declare cursor() on the DBAPI driver protocols, type self._driver by them, and delete the protocol casts; keep boundary checks on driver= and config."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 25484349
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "cursor() declared on DBAPI protocols + generic _BaseDBAPIConnection[TDriver], 244 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 25484349
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

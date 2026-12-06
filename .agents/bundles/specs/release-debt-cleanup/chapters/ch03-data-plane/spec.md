@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Broker, Drivers, Dialers, Cache, and Storage"
 description: "Remove internal over-checking, dead lease shapes, native fallbacks, and copies from the Python data plane, and split its oversize modules."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -15,11 +15,11 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-current_task: ch03-data-plane:t01
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: 1ec9c838
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
+updated_at: "2026-12-06T16:20:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -66,7 +66,7 @@ sources:
 - `db/adapters/**` belongs to chapter 4. Chapter 4 and chapter 5 depend on this chapter typing the lease seam first [^root-spec].
 - The lease seam runs driver -> `db/driver/_common.py` lease plan -> `SyncSHMBrokerTransport`/`AsyncSHMBrokerTransport` -> native `LeaseBroker` [^driver-common] [^transport].
 - `_vertebra.pyi` declares every `LeaseBroker` and `ArrowCursor` member the Python code probes today [^vertebra-stub].
-- PA-09 (`t26`) and PA-10 (`t27`) are approved in the root register; all `28` tasks are `pending` (`0` blocked, `0` deferred) [^root-spec].
+- PA-09 (`t26`) and PA-10 (`t27`) are implemented and verified; all `28` tasks are `completed` (`0` blocked, `0` deferred) [^root-spec].
 - `t05` decides with regression tests whether a DBAPI connection closes a caller-supplied driver; it does not assume [^dbapi-sync].
 - Splits are pure moves in their own tasks, after the logic cuts for the same file (except `t13`, which also hoists msgpack imports and removes a double `bytes(...)` copy in `_keys.py`).
 - Lease acquire and release, broker transport acquire, and cache get/set are hot paths. Record the `ch01-server-runtime:t20` baseline (`cache_memory_get_set` and `broker_lease_checkout`) before executing this chapter, and run `make bench-micro` before and after each hot-path task [^product-guidelines].
@@ -160,7 +160,7 @@ Root requirements R1 to R6 and R9 apply [^root-spec]. Every cut carries one clas
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/5 targets documented]`
+`[5/5 targets documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -187,34 +187,34 @@ Root requirements R1 to R6 and R9 apply [^root-spec]. Every cut carries one clas
 
 Tasks on disjoint files run in parallel. Same-file tasks chain through `depends_on`. `t26` (PA-09) and `t27` (PA-10) run after the layout tasks and serialize `CHANGELOG.md` edits into `t28`.
 
-- [ ] t01 — Remove dead lease and broker shapes (tasks/t01-remove-dead-lease-shapes.md)
-- [ ] t02 — Drop native and transport probes in broker (tasks/t02-drop-transport-native-probes.md)
-- [ ] t03 — Dedupe the begin quarantine check and pass-throughs in transport (tasks/t03-dedupe-transport-guards.md)
-- [ ] t04 — Type DBAPI drivers by their protocol (tasks/t04-type-dbapi-driver-protocol.md)
-- [ ] t05 — Pin DBAPI caller-driver ownership with regression tests (tasks/t05-pin-dbapi-driver-ownership.md)
-- [ ] t06 — Simplify shared SQLAlchemy dialect base (tasks/t06-simplify-dialect-base.md)
-- [ ] t07 — Remove hasattr probes from ArrowCursor (tasks/t07-deguard-arrow-cursor.md)
-- [ ] t08 — Make registry shared-driver cache generic (tasks/t08-type-registry-shared-cache.md)
-- [ ] t09 — Dedupe object store put results and native typing (tasks/t09-dedupe-object-store-results.md)
-- [ ] t10 — Move object store signing into a signer (tasks/t10-split-storage-signing.md)
-- [ ] t11 — Validate cloud tokens in one layer (tasks/t11-single-cloud-auth-validation.md)
-- [ ] t12 — Split cloud auth into HTTP, AWS, and Entra modules (tasks/t12-split-cloud-auth-module.md)
-- [ ] t13 — Move cache key and memory helpers out (tasks/t13-move-cache-helpers.md)
-- [ ] t14 — Replace sync cache backend chains with classes (tasks/t14-split-sync-cache-backends.md)
-- [ ] t15 — Replace async cache backend chains with classes (tasks/t15-split-async-cache-backends.md)
-- [ ] t16 — Cut over-checks and duplication in SQLAlchemy extension (tasks/t16-audit-sqlalchemy-extension.md)
-- [ ] t17 — Cut over-checks and duplication in Advanced Alchemy extension (tasks/t17-audit-alchemy-extension.md)
-- [ ] t18 — Type storage file and arrow native handles (tasks/t18-audit-storage-modules.md)
-- [ ] t19 — Cut duplicate dialer methods and Arrow cursor probe (tasks/t19-audit-dialers-and-driver-base.md)
-- [ ] t20 — Type RLS tenant drivers and drop scheme probe in staging (tasks/t20-audit-db-root-modules.md)
-- [ ] t21 — Cut swallowed publish errors and untyped fields in RESP queue and broker host (tasks/t21-audit-resp-queue-and-broker-host.md)
-- [ ] t22 — Split broker transport into private modules (tasks/t22-split-broker-transport.md)
-- [ ] t23 — Move RESP queue Lua scripts to their own module (tasks/t23-move-resp-queue-scripts.md)
-- [ ] t24 — Reorder db module layout (tasks/t24-reorder-db-modules.md)
-- [ ] t25 — Reorder extension and cache module layout (tasks/t25-reorder-extension-and-cache-modules.md)
-- [ ] t26 — Type the lease seam to broker protocols, PA-09 (tasks/t26-type-lease-seam-pa09.md)
-- [ ] t27 — Require vertebra._vertebra in db and dialers, PA-10 (tasks/t27-require-native-core-pa10.md)
-- [ ] t28 — Sync data-plane docs, changelog, and knowledge (tasks/t28-sync-data-plane-docs.md)
+- [x] [0d5abf2a] t01 — Remove dead lease and broker shapes (tasks/t01-remove-dead-lease-shapes.md)
+- [x] [5077d3ba] t02 — Drop native and transport probes in broker (tasks/t02-drop-transport-native-probes.md)
+- [x] [86b53a0d] t03 — Dedupe the begin quarantine check and pass-throughs in transport (tasks/t03-dedupe-transport-guards.md)
+- [x] [25484349] t04 — Type DBAPI drivers by their protocol (tasks/t04-type-dbapi-driver-protocol.md)
+- [x] [739afedd] t05 — Pin DBAPI caller-driver ownership with regression tests (tasks/t05-pin-dbapi-driver-ownership.md)
+- [x] [7c777fa8] t06 — Simplify shared SQLAlchemy dialect base (tasks/t06-simplify-dialect-base.md)
+- [x] [2567f132] t07 — Remove hasattr probes from ArrowCursor (tasks/t07-deguard-arrow-cursor.md)
+- [x] [401593c2] t08 — Make registry shared-driver cache generic (tasks/t08-type-registry-shared-cache.md)
+- [x] [75ec31d0] t09 — Dedupe object store put results and native typing (tasks/t09-dedupe-object-store-results.md)
+- [x] [475e64ec] t10 — Move object store signing into a signer (tasks/t10-split-storage-signing.md)
+- [x] [00e9f21a] t11 — Validate cloud tokens in one layer (tasks/t11-single-cloud-auth-validation.md)
+- [x] [1caacbf4] t12 — Split cloud auth into HTTP, AWS, and Entra modules (tasks/t12-split-cloud-auth-module.md)
+- [x] [a30b04b3] t13 — Move cache key and memory helpers out (tasks/t13-move-cache-helpers.md)
+- [x] [23a8e5ea] t14 — Replace sync cache backend chains with classes (tasks/t14-split-sync-cache-backends.md)
+- [x] [a83adbf4] t15 — Replace async cache backend chains with classes (tasks/t15-split-async-cache-backends.md)
+- [x] [d1a5a1ea] t16 — Cut over-checks and duplication in SQLAlchemy extension (tasks/t16-audit-sqlalchemy-extension.md)
+- [x] [c97463d5] t17 — Cut over-checks and duplication in Advanced Alchemy extension (tasks/t17-audit-alchemy-extension.md)
+- [x] [d77b0832] t18 — Type storage file and arrow native handles (tasks/t18-audit-storage-modules.md)
+- [x] [9777c8e9] t19 — Cut duplicate dialer methods and Arrow cursor probe (tasks/t19-audit-dialers-and-driver-base.md)
+- [x] [df381edf] t20 — Type RLS tenant drivers and drop scheme probe in staging (tasks/t20-audit-db-root-modules.md)
+- [x] [732a9cdb] t21 — Cut swallowed publish errors and untyped fields in RESP queue and broker host (tasks/t21-audit-resp-queue-and-broker-host.md)
+- [x] [29c831dc] t22 — Split broker transport into private modules (tasks/t22-split-broker-transport.md)
+- [x] [6d4f3029] t23 — Move RESP queue Lua scripts to their own module (tasks/t23-move-resp-queue-scripts.md)
+- [x] [81aa1081] t24 — Reorder db module layout (tasks/t24-reorder-db-modules.md)
+- [x] [ac7a9790] t25 — Reorder extension and cache module layout (tasks/t25-reorder-extension-and-cache-modules.md)
+- [x] [1ec9c838] t26 — Type the lease seam to broker protocols, PA-09 (tasks/t26-type-lease-seam-pa09.md)
+- [x] [1ea217b1] t27 — Require vertebra._vertebra in db and dialers, PA-10 (tasks/t27-require-native-core-pa10.md)
+- [x] [45ca0f6b] t28 — Sync data-plane docs, changelog, and knowledge (tasks/t28-sync-data-plane-docs.md)
 
 ### Dependency Chains
 
@@ -241,7 +241,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/test_shm_lease_broker.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned (`plan_revision: 2`, `plan_commit: a75234db`) and no task has started. All `28` tasks are `pending` (`0` blocked, `0` deferred). Record the `ch01-server-runtime:t20` baseline (`cache_memory_get_set` and `broker_lease_checkout`) and run `make dev` before executing. Execution starts with the independent tasks `t01`, `t02`, `t04`, `t06` to `t09`, `t11`, `t13`, `t16`, `t17`, and `t19` to `t21`.
+All 28 tasks in `ch03-data-plane` are `completed` (`1ec9c838`). `ruff`, `mypy` (74 files), `pyright`, data-plane pytest (`694 passed`), and `baseline check --baseline pre-cleanup` pass (`cache_memory_get_set` ~932k ops/s, `broker_lease_checkout` ~475k ops/s); pending independent chapter review stamp.
 
 Provenance: [^layout-pattern].
 

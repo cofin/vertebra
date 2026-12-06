@@ -6,7 +6,7 @@ title: "Sync data-plane docs, changelog, and knowledge"
 description: "Update CHANGELOG.md, docs/reference, and the data, storage, and extension knowledge chapters for chapter 3 moves and removals."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -65,13 +65,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 45ca0f6b
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "changelog, docs/reference/storage.md, and 9 OKF knowledge chapters synced, validate.py + review_setup validate pass"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 45ca0f6b
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

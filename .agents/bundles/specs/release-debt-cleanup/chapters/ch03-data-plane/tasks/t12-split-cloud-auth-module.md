@@ -6,7 +6,7 @@ title: "Split cloud auth into HTTP, AWS, and Entra modules"
 description: "Pure move of the 1,771-line _cloud_auth.py into _auth_http.py, _aws_auth.py, and _entra_auth.py, with the db.driver lazy export map updated."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 1caacbf4
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "_cloud_auth.py split into _auth_http/_aws_auth/_entra_auth (all <=737 LOC), 667 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 1caacbf4
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md
