@@ -6,7 +6,7 @@ title: "Split litestar/fastpath.py into private modules"
 description: "Pure move of Litestar handler introspection, direct signature plan, and response serialization out of litestar/fastpath.py into _handlers.py, _direct_plan.py, and _responses.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: e9890f7e
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "litestar/fastpath.py split into _handlers/_direct_plan/_responses (fastpath.py 492L <500), 111 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: e9890f7e
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

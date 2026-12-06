@@ -6,7 +6,7 @@ title: "Deduplicate Litestar queue backend helpers and CAS loops"
 description: "Reuse backend.py _ensure_utc and _parse_dt in shm_backend.py and extract _cas_task_record across the six control-plane CAS methods in shm_backend.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -28,13 +28,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: e68efd92
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "_ensure_utc/_parse_dt reused + _cas_task_record extracted (backend.py 1256L, shm_backend.py 1556L seams logged), 29 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: e68efd92
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md
