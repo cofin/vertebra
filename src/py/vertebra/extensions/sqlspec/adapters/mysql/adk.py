@@ -249,8 +249,12 @@ def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
 class _MySQLADKSessionSQLMixin:
     """Shared MySQL DDL and query builders for synchronous and asynchronous ADK session stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
 
+    adapter_name: ClassVar[str | None] = "vertebra_mysql"
+    extension_config_options: ClassVar[frozenset[str]] = _MYSQL_ADK_EXTENSION_OPTIONS
+    _max_table_name_parts: ClassVar[int] = 2
     _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created MySQL ADK session {session_id}"
 
     _config: Any
@@ -269,6 +273,14 @@ class _MySQLADKSessionSQLMixin:
         def _commit_sync(self, driver: Any) -> None: ...
 
         async def _commit_async(self, driver: Any) -> None: ...
+
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+
+    def _merge_state_delta(self, row: Any | None, delta: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
+        current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
+        merged = {**current, **delta}
+        return merged, self._json_serializer(merged)
 
     def _build_sessions_ddl(self) -> str:
         adk_cfg = adk_settings(self._config)
@@ -713,14 +725,9 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ()
 
-    adapter_name = "vertebra_mysql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
         """Initialize the synchronous MySQL ADK session/event store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
@@ -728,9 +735,8 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
         _ = now
         driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
-        current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
-        merged = {**current, **delta}
-        driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
+        merged, encoded = self._merge_state_delta(row, delta)
+        driver.execute(self._update_app_state_sql(), encoded, app_name)
         return merged
 
     def _merge_user_state_delta_sync(
@@ -744,9 +750,8 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
         _ = now
         driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
-        current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
-        merged = {**current, **delta}
-        driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
+        merged, encoded = self._merge_state_delta(row, delta)
+        driver.execute(self._update_user_state_sql(), encoded, app_name, user_id)
         return merged
 
 
@@ -755,14 +760,9 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ()
 
-    adapter_name = "vertebra_mysql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous MySQL ADK session/event store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
@@ -770,9 +770,8 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
         _ = now
         await driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
-        current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
-        merged = {**current, **delta}
-        await driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
+        merged, encoded = self._merge_state_delta(row, delta)
+        await driver.execute(self._update_app_state_sql(), encoded, app_name)
         return merged
 
     async def _merge_user_state_delta_async(
@@ -786,9 +785,8 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
         _ = now
         await driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
-        current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
-        merged = {**current, **delta}
-        await driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
+        merged, encoded = self._merge_state_delta(row, delta)
+        await driver.execute(self._update_user_state_sql(), encoded, app_name, user_id)
         return merged
 
 
@@ -819,7 +817,12 @@ def _parse_probed_vector_support(raw_version: Any) -> tuple[bool, bool]:
 class _MySQLADKMemorySQLMixin:
     """Shared MySQL/MariaDB DDL, vector/FTS query builders, and pruning SQL for ADK memory stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
+
+    adapter_name: ClassVar[str | None] = "vertebra_mysql"
+    extension_config_options: ClassVar[frozenset[str]] = _MYSQL_ADK_EXTENSION_OPTIONS
+    _max_table_name_parts: ClassVar[int] = 2
 
     _config: Any
     _enabled: bool
@@ -835,6 +838,47 @@ class _MySQLADKMemorySQLMixin:
     _vector_resolved: bool
     _native_vector: bool
     _is_mariadb: bool
+
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        (
+            self._use_fts,
+            self._vector_requested,
+            self._vector_resolved,
+            self._native_vector,
+            self._is_mariadb,
+        ) = _resolve_memory_init_state(config, self._use_fts)
+
+    def _cached_native_vector(self) -> bool | None:
+        if self._vector_resolved:
+            return self._native_vector
+        if not self._vector_requested:
+            self._vector_resolved = True
+            self._native_vector = False
+            return False
+        return None
+
+    def _record_probed_vector_support(self, raw_version: Any) -> bool:
+        self._native_vector, self._is_mariadb = _parse_probed_vector_support(raw_version)
+        self._vector_resolved = True
+        return self._native_vector
+
+    def _validate_memory_search_args(
+        self,
+        query: str,
+        limit: int | None,
+        embedding: Sequence[float] | None,
+    ) -> tuple[bool, int] | None:
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+        has_query = bool(query and query.strip())
+        if not has_query and embedding is None:
+            return None
+        limit_value = limit if limit is not None else self._max_results
+        if limit_value <= 0:
+            return None
+        return has_query, limit_value
 
     def _build_memory_table_ddl(self) -> str:
         adk_cfg = adk_settings(self._config)
@@ -1067,40 +1111,9 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         "_vector_resolved",
     )
 
-    adapter_name = "vertebra_mysql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
         """Initialize the synchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        (
-            self._use_fts,
-            self._vector_requested,
-            self._vector_resolved,
-            self._native_vector,
-            self._is_mariadb,
-        ) = _resolve_memory_init_state(config, self._use_fts)
-
-    def _resolve_native_vector_sync(self, driver: Any) -> bool:
-        if self._vector_resolved:
-            return self._native_vector
-        if not self._vector_requested:
-            self._vector_resolved = True
-            self._native_vector = False
-            return False
-        raw_version: Any = None
-        try:
-            raw_version = driver.select_value_or_none("SELECT VERSION()")
-        except Exception:
-            raw_version = None
-        self._native_vector, self._is_mariadb = _parse_probed_vector_support(raw_version)
-        self._vector_resolved = True
-        return self._native_vector
-
-    def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
 
     def create_tables(self) -> None:
         """Create the MySQL memory table and optional ``FULLTEXT`` / ``VECTOR`` columns."""
@@ -1111,14 +1124,12 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
             return
         with self._config.provide_session() as driver:
             self._resolve_native_vector_sync(driver)
-            driver.execute_script(self._memory_table_ddl())
+            driver.execute_script(self._build_memory_table_ddl())
             driver.commit()
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert memory entries ignoring duplicate ``(app_name, user_id, event_id)`` rows."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         with self._config.provide_session() as driver:
@@ -1138,15 +1149,10 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries using native ``VEC_DISTANCE_COSINE``, ``FULLTEXT``, ``LIKE``, or cosine fallback."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        validated = self._validate_memory_search_args(query, limit, embedding)
+        if validated is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
+        has_query, limit_value = validated
         try:
             with self._provide_replica_session(primary=False) as driver:
                 self._resolve_native_vector_sync(driver)
@@ -1155,10 +1161,21 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
                 )
                 rows = driver.select(sql, *params)
         except Exception as exc:
-            if is_mysql_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
         return self._decode_and_finalize_memory(rows, embedding, limit_value)
+
+    def _resolve_native_vector_sync(self, driver: Any) -> bool:
+        cached = self._cached_native_vector()
+        if cached is not None:
+            return cached
+        raw_version: Any = None
+        try:
+            raw_version = driver.select_value_or_none("SELECT VERSION()")
+        except Exception:
+            raw_version = None
+        return self._record_probed_vector_support(raw_version)
 
 
 class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
@@ -1171,40 +1188,9 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         "_vector_resolved",
     )
 
-    adapter_name = "vertebra_mysql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        (
-            self._use_fts,
-            self._vector_requested,
-            self._vector_resolved,
-            self._native_vector,
-            self._is_mariadb,
-        ) = _resolve_memory_init_state(config, self._use_fts)
-
-    async def _resolve_native_vector_async(self, driver: Any) -> bool:
-        if self._vector_resolved:
-            return self._native_vector
-        if not self._vector_requested:
-            self._vector_resolved = True
-            self._native_vector = False
-            return False
-        raw_version: Any = None
-        try:
-            raw_version = await driver.select_value_or_none("SELECT VERSION()")
-        except Exception:
-            raw_version = None
-        self._native_vector, self._is_mariadb = _parse_probed_vector_support(raw_version)
-        self._vector_resolved = True
-        return self._native_vector
-
-    async def _memory_table_ddl(self) -> str:
-        return self._build_memory_table_ddl()
 
     async def create_tables(self) -> None:
         """Create the MySQL memory table asynchronously."""
@@ -1215,14 +1201,12 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
             return
         async with self._config.provide_session() as driver:
             await self._resolve_native_vector_async(driver)
-            await driver.execute_script(await self._memory_table_ddl())
+            await driver.execute_script(self._build_memory_table_ddl())
             await driver.commit()
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk insert memory entries asynchronously ignoring duplicates."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
+        self._ensure_enabled()
         if not entries:
             return 0
         async with self._config.provide_session() as driver:
@@ -1242,15 +1226,10 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries asynchronously via native ``VEC_DISTANCE_COSINE``, ``FULLTEXT``, or ``LIKE``."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        has_query = bool(query and query.strip())
-        if not has_query and embedding is None:
+        validated = self._validate_memory_search_args(query, limit, embedding)
+        if validated is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
+        has_query, limit_value = validated
         try:
             async with self._provide_replica_session(primary=False) as driver:
                 await self._resolve_native_vector_async(driver)
@@ -1259,23 +1238,42 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
                 )
                 rows = await driver.select(sql, *params)
         except Exception as exc:
-            if is_mysql_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
         return self._decode_and_finalize_memory(rows, embedding, limit_value)
+
+    async def _resolve_native_vector_async(self, driver: Any) -> bool:
+        cached = self._cached_native_vector()
+        if cached is not None:
+            return cached
+        raw_version: Any = None
+        try:
+            raw_version = await driver.select_value_or_none("SELECT VERSION()")
+        except Exception:
+            raw_version = None
+        return self._record_probed_vector_support(raw_version)
 
 
 class _MySQLADKArtifactSQLMixin:
     """Shared MySQL DDL and query builders for synchronous and asynchronous ADK artifact stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
+
+    adapter_name: ClassVar[str | None] = "vertebra_mysql"
+    extension_config_options: ClassVar[frozenset[str]] = _MYSQL_ADK_EXTENSION_OPTIONS
+    _transactional_artifact_delete: ClassVar[bool] = True
 
     _config: Any
     _artifact_table: str
     _json_serializer: Any
     _json_deserializer: Any
 
-    def _artifact_table_ddl(self) -> str:
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+
+    def _build_artifact_table_ddl(self) -> str:
         adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "artifact_table_options")
         return (
@@ -1464,9 +1462,6 @@ class _MySQLADKArtifactSQLMixin:
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mysql_table_missing(exc)
 
-    def _build_artifact_table_ddl(self) -> str:
-        return self._artifact_table_ddl()
-
     def _decode_artifact_row(self, row: Any) -> StoredArtifact:
         return _row_to_stored_artifact(row, deserializer=self._json_deserializer)
 
@@ -1477,30 +1472,18 @@ class _MySQLADKArtifactSQLMixin:
 class MySQLSyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
     """Synchronous MySQL ADK artifact metadata store supporting ``ArtifactReference`` records."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ()
-
-    adapter_name = "vertebra_mysql"
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
         """Initialize the synchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
 
 class MySQLAsyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterAsyncADKArtifactStore):
     """Asynchronous MySQL ADK artifact metadata store supporting ``ArtifactReference`` records."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ()
-
-    adapter_name = "vertebra_mysql"
-    extension_config_options = _MYSQL_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)

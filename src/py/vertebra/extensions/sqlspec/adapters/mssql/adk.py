@@ -139,21 +139,36 @@ def _bare_index_name(name: str) -> str:
     return name.rsplit(".", 1)[-1].casefold()
 
 
+def _index_schemas(index_specs: Sequence[tuple[str, str, str]]) -> set[str]:
+    return {split_schema_and_table(tbl)[0] for _, tbl, _ in index_specs} or {_MSSQL_DEFAULT_SCHEMA}
+
+
+def _collect_index_names(rows: Sequence[Any], existing: set[str]) -> None:
+    for row in rows:
+        idx_name = mssql_row_value(row, "index_name")
+        if idx_name:
+            existing.add(_bare_index_name(str(idx_name)))
+
+
+def _missing_index_ddls(index_specs: Sequence[tuple[str, str, str]], existing: set[str]) -> list[str]:
+    return [
+        _create_index_sql(idx_table, idx_name, cols)
+        for idx_name, idx_table, cols in index_specs
+        if _bare_index_name(idx_name) not in existing
+    ]
+
+
 def _existing_index_names_sync(driver: Any, index_specs: list[tuple[str, str, str]]) -> set[str]:
     dd = getattr(driver, "data_dictionary", None)
     if dd is None:
         return set()
-    schemas = {split_schema_and_table(tbl)[0] for _, tbl, _ in index_specs} or {_MSSQL_DEFAULT_SCHEMA}
     existing: set[str] = set()
-    for schema_name in schemas:
+    for schema_name in _index_schemas(index_specs):
         try:
             rows = dd.get_indexes(driver, schema=schema_name)
         except Exception:
             rows = []
-        for row in rows:
-            idx_name = mssql_row_value(row, "index_name")
-            if idx_name:
-                existing.add(_bare_index_name(str(idx_name)))
+        _collect_index_names(rows, existing)
     return existing
 
 
@@ -161,17 +176,13 @@ async def _existing_index_names_async(driver: Any, index_specs: list[tuple[str, 
     dd = getattr(driver, "data_dictionary", None)
     if dd is None:
         return set()
-    schemas = {split_schema_and_table(tbl)[0] for _, tbl, _ in index_specs} or {_MSSQL_DEFAULT_SCHEMA}
     existing: set[str] = set()
-    for schema_name in schemas:
+    for schema_name in _index_schemas(index_specs):
         try:
             rows = await dd.get_indexes(driver, schema=schema_name)
         except Exception:
             rows = []
-        for row in rows:
-            idx_name = mssql_row_value(row, "index_name")
-            if idx_name:
-                existing.add(_bare_index_name(str(idx_name)))
+        _collect_index_names(rows, existing)
     return existing
 
 
@@ -311,8 +322,12 @@ def _row_to_artifact_reference(row: Any) -> ArtifactReference:
 class _MSSQLADKSessionSQLMixin:
     """Shared T-SQL DDL and query builders for synchronous and asynchronous ADK session stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
 
+    adapter_name: ClassVar[str | None] = "vertebra_mssql"
+    extension_config_options: ClassVar[frozenset[str]] = _MSSQL_ADK_EXTENSION_OPTIONS
+    _max_table_name_parts: ClassVar[int] = 2
     _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created MSSQL ADK session {session_id}"
 
     _config: Any
@@ -333,6 +348,35 @@ class _MSSQLADKSessionSQLMixin:
         def _commit_sync(self, driver: Any) -> None: ...
 
         async def _commit_async(self, driver: Any) -> None: ...
+
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._native_json, self._json_column_type = _resolve_json_init(config)
+
+    def _create_table_ddls(self) -> tuple[str, ...]:
+        json_type = self._json_column_type or _JSON_FALLBACK_TYPE
+        return (
+            self._build_sessions_ddl(json_type),
+            self._build_events_ddl(json_type),
+            self._build_app_states_ddl(json_type),
+            self._build_user_states_ddl(json_type),
+            self._build_metadata_ddl(),
+        )
+
+    def _merge_state_plan(
+        self,
+        row: Any | None,
+        keys: tuple[str, ...],
+        delta: Mapping[str, Any],
+        update_sql: str,
+        insert_sql: str,
+    ) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+        if row is not None:
+            current = mssql_json_dict(mssql_row_value(row, "state", 0), deserializer=self._json_deserializer)
+            merged = {**current, **delta}
+            return update_sql, (self._json_serializer(merged), *keys), merged
+        merged = dict(delta)
+        return insert_sql, (*keys, self._json_serializer(merged)), merged
 
     def _build_sessions_ddl(self, json_col_type: str) -> str:
         owner_line = f",\n        {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
@@ -813,15 +857,9 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    adapter_name = "vertebra_mssql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
         """Initialize the synchronous SQL Server ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
 
     def prepare_schema_sync(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type on the supplied synchronous driver."""
@@ -832,9 +870,8 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
         """Create missing ADK session and event companion indexes without committing."""
         index_specs = self._session_index_specs()
         existing = _existing_index_names_sync(driver, index_specs)
-        for idx_name, idx_table, cols in index_specs:
-            if _bare_index_name(idx_name) not in existing:
-                driver.execute(_create_index_sql(idx_table, idx_name, cols))
+        for ddl in _missing_index_ddls(index_specs, existing):
+            driver.execute(ddl)
 
     def create_tables(self) -> None:
         """Create idempotent T-SQL ADK tables and missing indexes via DataDictionary inspection."""
@@ -843,12 +880,8 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
             return
         with self._config.provide_session() as driver:
             self.prepare_schema_sync(driver)
-            json_type = self._json_column_type or _JSON_FALLBACK_TYPE
-            driver.execute_script(self._build_sessions_ddl(json_type))
-            driver.execute_script(self._build_events_ddl(json_type))
-            driver.execute_script(self._build_app_states_ddl(json_type))
-            driver.execute_script(self._build_user_states_ddl(json_type))
-            driver.execute_script(self._build_metadata_ddl())
+            for ddl in self._create_table_ddls():
+                driver.execute_script(ddl)
             self.reconcile_companion_objects_sync(driver)
             driver.commit()
         self.reconcile_schema(assume_existing=True)
@@ -875,21 +908,15 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
     def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(self._resolve_json_type())
 
-    def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_ddl()
-
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
         _ = now
         row = driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
-        if row is not None:
-            current = mssql_json_dict(mssql_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**current, **delta}
-            driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
-            return merged
-        merged = dict(delta)
-        driver.execute(self._insert_app_state_sql(), app_name, self._json_serializer(merged))
+        sql, params, merged = self._merge_state_plan(
+            row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
+        )
+        driver.execute(sql, *params)
         return merged
 
     def _merge_user_state_delta_sync(
@@ -902,13 +929,10 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
     ) -> dict[str, Any]:
         _ = now
         row = driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
-        if row is not None:
-            current = mssql_json_dict(mssql_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**current, **delta}
-            driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
-            return merged
-        merged = dict(delta)
-        driver.execute(self._insert_user_state_sql(), app_name, user_id, self._json_serializer(merged))
+        sql, params, merged = self._merge_state_plan(
+            row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
+        )
+        driver.execute(sql, *params)
         return merged
 
 
@@ -917,15 +941,9 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    adapter_name = "vertebra_mssql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQL Server ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
 
     async def prepare_schema_async(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type on the supplied asynchronous driver."""
@@ -936,9 +954,8 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
         """Create missing ADK session and event companion indexes asynchronously without committing."""
         index_specs = self._session_index_specs()
         existing = await _existing_index_names_async(driver, index_specs)
-        for idx_name, idx_table, cols in index_specs:
-            if _bare_index_name(idx_name) not in existing:
-                await driver.execute(_create_index_sql(idx_table, idx_name, cols))
+        for ddl in _missing_index_ddls(index_specs, existing):
+            await driver.execute(ddl)
 
     async def create_tables(self) -> None:
         """Create idempotent T-SQL ADK tables and missing indexes asynchronously."""
@@ -947,12 +964,8 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
             return
         async with self._config.provide_session() as driver:
             await self.prepare_schema_async(driver)
-            json_type = self._json_column_type or _JSON_FALLBACK_TYPE
-            await driver.execute_script(self._build_sessions_ddl(json_type))
-            await driver.execute_script(self._build_events_ddl(json_type))
-            await driver.execute_script(self._build_app_states_ddl(json_type))
-            await driver.execute_script(self._build_user_states_ddl(json_type))
-            await driver.execute_script(self._build_metadata_ddl())
+            for ddl in self._create_table_ddls():
+                await driver.execute_script(ddl)
             await self.reconcile_companion_objects_async(driver)
             await driver.commit()
         await self.reconcile_schema(assume_existing=True)
@@ -979,21 +992,15 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(await self._resolve_json_type())
 
-    async def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_ddl()
-
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
         _ = now
         row = await driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
-        if row is not None:
-            current = mssql_json_dict(mssql_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**current, **delta}
-            await driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
-            return merged
-        merged = dict(delta)
-        await driver.execute(self._insert_app_state_sql(), app_name, self._json_serializer(merged))
+        sql, params, merged = self._merge_state_plan(
+            row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
+        )
+        await driver.execute(sql, *params)
         return merged
 
     async def _merge_user_state_delta_async(
@@ -1006,20 +1013,22 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
     ) -> dict[str, Any]:
         _ = now
         row = await driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
-        if row is not None:
-            current = mssql_json_dict(mssql_row_value(row, "state", 0), deserializer=self._json_deserializer)
-            merged = {**current, **delta}
-            await driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
-            return merged
-        merged = dict(delta)
-        await driver.execute(self._insert_user_state_sql(), app_name, user_id, self._json_serializer(merged))
+        sql, params, merged = self._merge_state_plan(
+            row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
+        )
+        await driver.execute(sql, *params)
         return merged
 
 
 class _MSSQLADKMemorySQLMixin:
     """Shared T-SQL DDL and query builders for synchronous and asynchronous ADK memory stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
+
+    adapter_name: ClassVar[str | None] = "vertebra_mssql"
+    extension_config_options: ClassVar[frozenset[str]] = _MSSQL_ADK_EXTENSION_OPTIONS
+    _max_table_name_parts: ClassVar[int] = 2
 
     _config: Any
     _enabled: bool
@@ -1033,7 +1042,15 @@ class _MSSQLADKMemorySQLMixin:
     _native_json: bool | None
     _json_column_type: str | None
 
-    def _build_memory_ddl(self, json_col_type: str) -> str:
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._native_json, self._json_column_type = _resolve_json_init(config)
+        adk_cfg = adk_settings(config)
+        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
+            self._use_fts = bool(adk_cfg["use_fts"])
+
+    def _build_memory_table_ddl(self) -> str:
+        json_col_type = self._json_column_type or _JSON_FALLBACK_TYPE
         owner_line = f",\n        {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
         schema_name, table_name = split_schema_and_table(self._memory_table)
         return (
@@ -1152,6 +1169,44 @@ class _MSSQLADKMemorySQLMixin:
         sql = f"DELETE FROM {mssql_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
         return sql, tuple(params)
 
+    def _prepare_memory_insert(
+        self,
+        entries: list[StoredMemory],
+        owner_id: object | None,
+    ) -> tuple[str, list[tuple[Any, ...]]] | None:
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+        if not entries:
+            return None
+        return self._build_memory_insert_statement(entries, owner_id)
+
+    def _prepare_memory_search(
+        self,
+        query: str,
+        app_name: str,
+        user_id: str,
+        limit: int | None,
+        scope_filter: Literal["all", "user", "app"],
+        embedding: Sequence[float] | None,
+    ) -> tuple[str, tuple[Any, ...], int] | None:
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+        if embedding is not None:
+            msg = f"Vector embeddings are not configured for {type(self).__name__}"
+            raise ImproperConfigurationError(msg)
+        if not query or not query.strip():
+            return None
+        limit_value = limit if limit is not None else self._max_results
+        if limit_value <= 0:
+            return None
+        sql, params = self._build_memory_search_query(query, app_name, user_id, limit_value, scope_filter)
+        return sql, params, limit_value
+
+    def _decode_memory_rows(self, rows: Sequence[Any], limit_value: int) -> list[StoredMemory]:
+        return [_row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
+
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mssql_table_missing(exc)
 
@@ -1161,18 +1216,9 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    adapter_name = "vertebra_mssql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
         """Initialize the synchronous SQL Server ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
 
     def prepare_schema_sync(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type for enabled memory stores on the supplied driver."""
@@ -1185,12 +1231,8 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
             return
         index_specs = self._memory_index_specs()
         existing = _existing_index_names_sync(driver, index_specs)
-        for idx_name, idx_table, cols in index_specs:
-            if _bare_index_name(idx_name) not in existing:
-                driver.execute(_create_index_sql(idx_table, idx_name, cols))
-
-    def _memory_table_ddl(self) -> str:
-        return self._build_memory_ddl(self._json_column_type or _JSON_FALLBACK_TYPE)
+        for ddl in _missing_index_ddls(index_specs, existing):
+            driver.execute(ddl)
 
     def create_tables(self) -> None:
         """Create idempotent T-SQL memory table and missing indexes."""
@@ -1201,19 +1243,17 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
             return
         with self._config.provide_session() as driver:
             self.prepare_schema_sync(driver)
-            driver.execute_script(self._memory_table_ddl())
+            driver.execute_script(self._build_memory_table_ddl())
             self.reconcile_companion_objects_sync(driver)
             driver.commit()
         self.reconcile_schema(assume_existing=True)
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk-insert memory entries with ``UPDLOCK, HOLDLOCK`` deduplication."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if not entries:
+        prepared = self._prepare_memory_insert(entries, owner_id)
+        if prepared is None:
             return 0
-        sql, batch = self._build_memory_insert_statement(entries, owner_id)
+        sql, batch = prepared
         with self._config.provide_session() as driver:
             res = driver.execute_many(sql, batch)
             driver.commit()
@@ -1229,26 +1269,18 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries matching ``query``."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if embedding is not None:
-            msg = "Vector embeddings are not configured for MSSQLSyncADKMemoryStore"
-            raise ImproperConfigurationError(msg)
-        if not query or not query.strip():
+        prepared = self._prepare_memory_search(query, app_name, user_id, limit, scope_filter, embedding)
+        if prepared is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
-        sql, params = self._build_memory_search_query(query, app_name, user_id, limit_value, scope_filter)
+        sql, params, limit_value = prepared
         try:
             with self._provide_replica_session(primary=False) as driver:
                 rows = driver.select(sql, *params)
         except Exception as exc:
-            if is_mssql_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
-        return [_row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
+        return self._decode_memory_rows(rows, limit_value)
 
 
 class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
@@ -1256,18 +1288,9 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    adapter_name = "vertebra_mssql"
-    _max_table_name_parts: ClassVar[int] = 2
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
-
     def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQL Server ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
-        adk_cfg = adk_settings(config)
-        if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
-            self._use_fts = bool(adk_cfg["use_fts"])
 
     async def prepare_schema_async(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type asynchronously for enabled memory stores."""
@@ -1280,12 +1303,8 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
             return
         index_specs = self._memory_index_specs()
         existing = await _existing_index_names_async(driver, index_specs)
-        for idx_name, idx_table, cols in index_specs:
-            if _bare_index_name(idx_name) not in existing:
-                await driver.execute(_create_index_sql(idx_table, idx_name, cols))
-
-    async def _memory_table_ddl(self) -> str:
-        return self._build_memory_ddl(self._json_column_type or _JSON_FALLBACK_TYPE)
+        for ddl in _missing_index_ddls(index_specs, existing):
+            await driver.execute(ddl)
 
     async def create_tables(self) -> None:
         """Create idempotent T-SQL memory table and missing indexes asynchronously."""
@@ -1296,19 +1315,17 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
             return
         async with self._config.provide_session() as driver:
             await self.prepare_schema_async(driver)
-            await driver.execute_script(await self._memory_table_ddl())
+            await driver.execute_script(self._build_memory_table_ddl())
             await self.reconcile_companion_objects_async(driver)
             await driver.commit()
         await self.reconcile_schema(assume_existing=True)
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Bulk-insert memory entries asynchronously with ``UPDLOCK, HOLDLOCK`` deduplication."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if not entries:
+        prepared = self._prepare_memory_insert(entries, owner_id)
+        if prepared is None:
             return 0
-        sql, batch = self._build_memory_insert_statement(entries, owner_id)
+        sql, batch = prepared
         async with self._config.provide_session() as driver:
             res = await driver.execute_many(sql, batch)
             await driver.commit()
@@ -1324,32 +1341,29 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         embedding: Sequence[float] | None = None,
     ) -> list[StoredMemory]:
         """Search memory entries asynchronously."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-        if embedding is not None:
-            msg = "Vector embeddings are not configured for MSSQLAsyncADKMemoryStore"
-            raise ImproperConfigurationError(msg)
-        if not query or not query.strip():
+        prepared = self._prepare_memory_search(query, app_name, user_id, limit, scope_filter, embedding)
+        if prepared is None:
             return []
-        limit_value = limit if limit is not None else self._max_results
-        if limit_value <= 0:
-            return []
-        sql, params = self._build_memory_search_query(query, app_name, user_id, limit_value, scope_filter)
+        sql, params, limit_value = prepared
         try:
             async with self._provide_replica_session(primary=False) as driver:
                 rows = await driver.select(sql, *params)
         except Exception as exc:
-            if is_mssql_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
-        return [_row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
+        return self._decode_memory_rows(rows, limit_value)
 
 
 class _MSSQLADKArtifactSQLMixin:
     """Shared T-SQL DDL and query builders for synchronous and asynchronous ADK artifact stores."""
 
-    __slots__ = ()
+    if not TYPE_CHECKING:
+        __slots__ = ()
+
+    adapter_name: ClassVar[str | None] = "vertebra_mssql"
+    extension_config_options: ClassVar[frozenset[str]] = _MSSQL_ADK_EXTENSION_OPTIONS
+    _transactional_artifact_delete: ClassVar[bool] = True
 
     _config: Any
     _artifact_table: str
@@ -1358,7 +1372,12 @@ class _MSSQLADKArtifactSQLMixin:
     _native_json: bool | None
     _json_column_type: str | None
 
-    def _build_artifact_ddl(self, json_col_type: str) -> str:
+    def _init_common(self, config: Any) -> None:
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._native_json, self._json_column_type = _resolve_json_init(config)
+
+    def _build_artifact_table_ddl(self) -> str:
+        json_col_type = self._json_column_type or _JSON_FALLBACK_TYPE
         schema_name, table_name = split_schema_and_table(self._artifact_table)
         return (
             "IF NOT EXISTS ("
@@ -1568,18 +1587,11 @@ class _MSSQLADKArtifactSQLMixin:
 class MSSQLSyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterSyncADKArtifactStore):
     """Synchronous SQL Server ADK artifact metadata store supporting ``ArtifactReference``."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ("_json_column_type", "_native_json")
-
-    adapter_name = "vertebra_mssql"
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
         """Initialize the synchronous SQL Server ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
 
     def prepare_schema_sync(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type on the supplied synchronous driver."""
@@ -1590,25 +1602,18 @@ class MSSQLSyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterSyncADKArtifac
         """Create the SQL Server artifact metadata table if absent."""
         with self._config.provide_session() as driver:
             self.prepare_schema_sync(driver)
-            driver.execute_script(self._build_artifact_ddl(self._json_column_type or _JSON_FALLBACK_TYPE))
+            driver.execute_script(self._build_artifact_table_ddl())
             driver.commit()
 
 
 class MSSQLAsyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterAsyncADKArtifactStore):
     """Asynchronous SQL Server ADK artifact metadata store supporting ``ArtifactReference``."""
 
-    _transactional_artifact_delete: ClassVar[bool] = True
-
     __slots__ = ("_json_column_type", "_native_json")
-
-    adapter_name = "vertebra_mssql"
-    extension_config_options = _MSSQL_ADK_EXTENSION_OPTIONS
 
     def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQL Server ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._native_json, self._json_column_type = _resolve_json_init(config)
 
     async def prepare_schema_async(self, driver: Any) -> None:
         """Resolve the SQL Server JSON column type on the supplied asynchronous driver."""
@@ -1619,5 +1624,5 @@ class MSSQLAsyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterAsyncADKArtif
         """Create the SQL Server artifact metadata table asynchronously."""
         async with self._config.provide_session() as driver:
             await self.prepare_schema_async(driver)
-            await driver.execute_script(self._build_artifact_ddl(self._json_column_type or _JSON_FALLBACK_TYPE))
+            await driver.execute_script(self._build_artifact_table_ddl())
             await driver.commit()
