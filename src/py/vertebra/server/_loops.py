@@ -48,18 +48,6 @@ _LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asynci
 _LOOP_TASK_CACHE = threading.local()
 
 
-def _register_loop_task_set(loop: asyncio.AbstractEventLoop, task_set: set[asyncio.Task[Any]]) -> None:
-    """Bind a per-loop task tracking set to ``loop``."""
-    with _LOOP_TASK_SETS_LOCK:
-        _LOOP_TASK_SETS[loop] = task_set
-
-
-def _unregister_loop_task_set(loop: asyncio.AbstractEventLoop) -> None:
-    """Detach ``loop`` from the per-loop task tracking registry."""
-    with _LOOP_TASK_SETS_LOCK:
-        _LOOP_TASK_SETS.pop(loop, None)
-
-
 def get_loop_task_set(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task[Any]]:
     """Return the per-loop active task set for ``loop``, creating one for external loops on demand."""
     cached_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = getattr(_LOOP_TASK_CACHE, "loop_ref", None)
@@ -203,32 +191,6 @@ def create_event_loop(
     with suppress(AttributeError, NotImplementedError, TypeError):
         loop.set_task_factory(_eager_task_factory)
     return loop
-
-
-def _should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:
-    """Return True when a task should start eagerly, deferring anyio TaskGroup wrappers."""
-    if eager_start is False:
-        return False
-    code = getattr(coro, "cr_code", None)
-    return not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
-
-
-def _eager_task_factory(
-    loop: asyncio.AbstractEventLoop,
-    coro: Any,
-    *,
-    name: str | None = None,
-    context: Any = None,
-    eager_start: bool | None = None,
-) -> asyncio.Task[Any]:
-    """Create an eagerly started asyncio Task compatible with uvloop 0.23+ across Python 3.12-3.15."""
-    return asyncio.Task(
-        coro,
-        loop=loop,
-        name=name,
-        context=context,
-        eager_start=_should_start_eagerly(coro, eager_start),
-    )
 
 
 def configure_worker_affinity(worker_index: int, *, enable_pinning: bool = False) -> bool:
@@ -909,6 +871,44 @@ class EventLoopPool:
         asyncio.set_event_loop(loop)
         loop.call_soon(ready.set)
         loop.run_forever()
+
+
+def _register_loop_task_set(loop: asyncio.AbstractEventLoop, task_set: set[asyncio.Task[Any]]) -> None:
+    """Bind a per-loop task tracking set to ``loop``."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS[loop] = task_set
+
+
+def _unregister_loop_task_set(loop: asyncio.AbstractEventLoop) -> None:
+    """Detach ``loop`` from the per-loop task tracking registry."""
+    with _LOOP_TASK_SETS_LOCK:
+        _LOOP_TASK_SETS.pop(loop, None)
+
+
+def _should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:
+    """Return True when a task should start eagerly, deferring anyio TaskGroup wrappers."""
+    if eager_start is False:
+        return False
+    code = getattr(coro, "cr_code", None)
+    return not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
+
+
+def _eager_task_factory(
+    loop: asyncio.AbstractEventLoop,
+    coro: Any,
+    *,
+    name: str | None = None,
+    context: Any = None,
+    eager_start: bool | None = None,
+) -> asyncio.Task[Any]:
+    """Create an eagerly started asyncio Task compatible with uvloop 0.23+ across Python 3.12-3.15."""
+    return asyncio.Task(
+        coro,
+        loop=loop,
+        name=name,
+        context=context,
+        eager_start=_should_start_eagerly(coro, eager_start),
+    )
 
 
 def _bind_future_task[T](

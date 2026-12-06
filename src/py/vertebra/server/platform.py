@@ -689,54 +689,6 @@ class HealthProbeServer:
         server.close()
         await server.wait_closed()
 
-    async def _handle_connection(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-    ) -> None:
-        try:
-            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
-        except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
-            status = 400
-            payload = encode_json_bytes({"error": "bad_request"})
-            await self._write_response(writer, status, payload)
-            return
-
-        request_line = raw_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        parts = request_line.split(" ", 2)
-        if len(parts) < 2:
-            await self._write_response(writer, 400, encode_json_bytes({"error": "bad_request"}))
-            return
-
-        method = parts[0].upper()
-        raw_target = parts[1]
-        path = raw_target.split("?", 1)[0]
-
-        if method != "GET":
-            await self._write_response(
-                writer,
-                405,
-                encode_json_bytes({"error": "method_not_allowed"}),
-                extra_headers=(("Allow", "GET"),),
-            )
-            return
-
-        content_type = "application/json"
-        if path in {"/healthz", "/readyz"}:
-            status, payload = self._zpages.handle_zpage("/healthz")
-        elif path in {"/statusz", "/varz"}:
-            status, payload = self._zpages.handle_zpage(path)
-        elif path in {"/taskz", "/debug/zpages/tasks"}:
-            status, payload = 200, encode_json_bytes(await self._zpages.get_tasks_payload_async())
-        elif path == "/metrics":
-            status = 200
-            content_type = _PROMETHEUS_CONTENT_TYPE
-            payload = (await self.render_prometheus_metrics()).encode("utf-8")
-        else:
-            status, payload = 404, encode_json_bytes({"error": "not_found"})
-
-        await self._write_response(writer, status, payload, content_type=content_type)
-
     async def render_prometheus_metrics(self) -> str:
         """Render Prometheus 0.0.4 text exposition metrics for worker lanes and optional queue backlogs."""
         ready = 0 if self._zpages.lame_duck.is_lame_duck else 1
@@ -815,6 +767,54 @@ class HealthProbeServer:
 
         return "\n".join(lines) + "\n"
 
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+        except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            status = 400
+            payload = encode_json_bytes({"error": "bad_request"})
+            await self._write_response(writer, status, payload)
+            return
+
+        request_line = raw_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = request_line.split(" ", 2)
+        if len(parts) < 2:
+            await self._write_response(writer, 400, encode_json_bytes({"error": "bad_request"}))
+            return
+
+        method = parts[0].upper()
+        raw_target = parts[1]
+        path = raw_target.split("?", 1)[0]
+
+        if method != "GET":
+            await self._write_response(
+                writer,
+                405,
+                encode_json_bytes({"error": "method_not_allowed"}),
+                extra_headers=(("Allow", "GET"),),
+            )
+            return
+
+        content_type = "application/json"
+        if path in {"/healthz", "/readyz"}:
+            status, payload = self._zpages.handle_zpage("/healthz")
+        elif path in {"/statusz", "/varz"}:
+            status, payload = self._zpages.handle_zpage(path)
+        elif path in {"/taskz", "/debug/zpages/tasks"}:
+            status, payload = 200, encode_json_bytes(await self._zpages.get_tasks_payload_async())
+        elif path == "/metrics":
+            status = 200
+            content_type = _PROMETHEUS_CONTENT_TYPE
+            payload = (await self.render_prometheus_metrics()).encode("utf-8")
+        else:
+            status, payload = 404, encode_json_bytes({"error": "not_found"})
+
+        await self._write_response(writer, status, payload, content_type=content_type)
+
     @staticmethod
     async def _write_response(
         writer: asyncio.StreamWriter,
@@ -843,11 +843,6 @@ class HealthProbeServer:
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
-
-
-def _escape_prom_label(value: str) -> str:
-    """Escape a Prometheus label value per the 0.0.4 text exposition format."""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 class PlatformAdapter(Protocol):
@@ -1008,3 +1003,8 @@ class ZPagesPlugin(InitPlugin):
                 return 200, dict(headers), encode_json_bytes(payload)
 
             app_config.route_handlers.append(Route(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",)))
+
+
+def _escape_prom_label(value: str) -> str:
+    """Escape a Prometheus label value per the 0.0.4 text exposition format."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")

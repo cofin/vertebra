@@ -15,8 +15,6 @@ from vertebra._vertebra import (
     register_webtransport_handler as _native_register_webtransport_handler,
 )
 
-type WebTransportHandler = Callable[[WebTransportSession], Awaitable[None]]
-
 __all__ = (
     "WebTransportDispatcher",
     "WebTransportHandler",
@@ -25,19 +23,9 @@ __all__ = (
     "register_webtransport_handler",
 )
 
+type WebTransportHandler = Callable[[WebTransportSession], Awaitable[None]]
+
 logger = logging.getLogger(__name__)
-
-
-def _strip_query(path: str) -> str:
-    return path.split("?", 1)[0] or "/"
-
-
-def _log_session_task_error(task: asyncio.Task[Any]) -> None:
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.error("WebTransport session handler failed", exc_info=exc)
 
 
 def register_webtransport_handler(
@@ -113,3 +101,15 @@ class WebTransportDispatcher:
             await session.close(404, "Not Found")
             return
         await target(session)
+
+
+def _strip_query(path: str) -> str:
+    return path.split("?", 1)[0] or "/"
+
+
+def _log_session_task_error(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("WebTransport session handler failed", exc_info=exc)

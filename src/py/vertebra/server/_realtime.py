@@ -6,6 +6,8 @@ Python. It sends four operations under ``REALTIME_HANDLER_ID``: ``open`` once pe
 the end. This module answers them through the ``LiveStateTicketMount`` that owns the path.
 """
 
+from __future__ import annotations
+
 import asyncio
 import heapq
 import logging
@@ -46,7 +48,7 @@ _PRUNE_BATCH = 64
 _EMPTY = b""
 
 _SHARED_LOCK = threading.Lock()
-_SHARED: dict[tuple[tuple[str, int], ...], "RealtimeConnections"] = {}
+_SHARED: dict[tuple[tuple[str, int], ...], RealtimeConnections] = {}
 
 
 class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
@@ -58,17 +60,6 @@ class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
     """Operation body."""
     headers: Any
     """Forwarded request headers; any object with ``items()`` yielding name and value."""
-
-
-class _Entry(msgspec.Struct, frozen=True, gc=False):
-    mount: LiveStateTicketMount
-    socket: RoomSocket
-    loop: asyncio.AbstractEventLoop
-    expires_at: float
-
-
-def _join_prefix(parent: str, prefix: str) -> str:
-    return "/" + "/".join(part for part in (parent.strip("/"), prefix.strip("/")) if part)
 
 
 def collect_realtime_mounts(
@@ -162,12 +153,6 @@ def encode_reply(
         for frame in frames:
             out += kind.to_bytes(1, "little") + len(frame).to_bytes(4, "little") + frame
     return bytes(out)
-
-
-async def _on_loop[T](loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T]) -> T:
-    if loop is asyncio.get_running_loop() or loop.is_closed() or not loop.is_running():
-        return await coro
-    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))
 
 
 class RealtimeConnections:
@@ -306,3 +291,20 @@ def shared_connections(mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> Re
         if connections is None:
             connections = _SHARED[key] = RealtimeConnections(mounts)
         return connections
+
+
+class _Entry(msgspec.Struct, frozen=True, gc=False):
+    mount: LiveStateTicketMount
+    socket: RoomSocket
+    loop: asyncio.AbstractEventLoop
+    expires_at: float
+
+
+def _join_prefix(parent: str, prefix: str) -> str:
+    return "/" + "/".join(part for part in (parent.strip("/"), prefix.strip("/")) if part)
+
+
+async def _on_loop[T](loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T]) -> T:
+    if loop is asyncio.get_running_loop() or loop.is_closed() or not loop.is_running():
+        return await coro
+    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))

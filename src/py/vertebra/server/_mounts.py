@@ -75,16 +75,6 @@ class MountSpec(msgspec.Struct, frozen=True, gc=False):
     protocol: str = "auto"
 
 
-def _normalize_mount_prefix(prefix: str) -> str:
-    """Normalize a mount prefix so root maps to empty string and sub-paths have no trailing slash."""
-    cleaned = prefix.strip()
-    if not cleaned or cleaned == "/":
-        return ""
-    if not cleaned.startswith("/"):
-        cleaned = f"/{cleaned}"
-    return cleaned.rstrip("/")
-
-
 def validate_mount_target_spec(target: str, *, prefix: str = "") -> str:
     """Validate a ``module:attr`` or ``module:factory()`` mount import specification.
 
@@ -298,6 +288,16 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     for spec in mount_specs:
         root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
     return root_app
+
+
+def _normalize_mount_prefix(prefix: str) -> str:
+    """Normalize a mount prefix so root maps to empty string and sub-paths have no trailing slash."""
+    cleaned = prefix.strip()
+    if not cleaned or cleaned == "/":
+        return ""
+    if not cleaned.startswith("/"):
+        cleaned = f"/{cleaned}"
+    return cleaned.rstrip("/")
 
 
 def _resolve_asgi_batch_timeout() -> float | None:

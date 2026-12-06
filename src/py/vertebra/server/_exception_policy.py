@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 __all__ = (
     "ExceptionDispatchContext",
     "ExceptionLogMode",
-    "_collapse_exception_group",
     "apply_before_send_async",
     "apply_before_send_sync",
     "classify_exception_logging",
@@ -52,36 +51,6 @@ log = logging.getLogger("vertebra.server.exceptions")
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
 _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
-
-
-def _collapse_exception_group(exc: BaseException) -> BaseException:
-    """Unwrap nested single-exception ``BaseExceptionGroup`` and ``ExceptionGroup`` wrappers."""
-    current = exc
-    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
-        current = current.exceptions[0]
-    return current
-
-
-def _claim_after_exception_notification(*exceptions: BaseException) -> bool:
-    """Record exception instances once so ``after_exception`` hooks fire at most once per exception."""
-    with _NOTIFIED_LOCK:
-        for item in exceptions:
-            with contextlib.suppress(TypeError):
-                if item in _NOTIFIED_EXCEPTIONS:
-                    return False
-        for item in exceptions:
-            with contextlib.suppress(TypeError):
-                _NOTIFIED_EXCEPTIONS.add(item)
-        return True
-
-
-def _is_async_callable(fn: Any) -> bool:
-    """Return True when fn is a coroutine function or callable instance with async __call__."""
-    if inspect.iscoroutinefunction(fn):
-        return True
-    if callable(fn) and not inspect.isclass(fn):
-        return inspect.iscoroutinefunction(type(fn).__call__)
-    return False
 
 
 class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
@@ -195,9 +164,6 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
         )
 
 
-_DEFAULT_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
-
-
 def classify_exception_logging(
     exc: Exception,
     *,
@@ -253,104 +219,6 @@ def log_exception_event(
         trace_suffix,
         exc_info=(type(exc), exc, exc.__traceback__),
     )
-
-
-class _PreparedExceptionDispatch(msgspec.Struct, frozen=True, gc=False):
-    """Pre-resolved non-I/O exception metadata shared by sync and async exception pipelines."""
-
-    ctx: ExceptionDispatchContext
-    req_id: int
-    collapsed: Exception
-    effective_exc: Exception
-    default_status: int
-    selected_handler: Callable[..., Any] | None
-    handler_label: str
-
-
-def _extract_before_send_meta(current: Any, fallback_req_id: int) -> tuple[int, int]:
-    """Return ``(request_id, status_code)`` preserved across a ``before_send`` hook step."""
-    current_req_id = int(getattr(current, "request_id", 0) or 0) or fallback_req_id
-    current_status = int(getattr(current, "status", 200) or 200)
-    return current_req_id, current_status
-
-
-def _finalize_before_send_step(current: Any, updated: Any, req_id: int, status_code: int) -> Any:
-    """Coerce a non-None ``before_send`` hook result while preserving request_id and status."""
-    if updated is None:
-        return current
-    return _default_coerce_response(updated, req_id, status_code=status_code, type_encoders=None)
-
-
-def _prepare_exception_dispatch(
-    exc: Exception,
-    request: Request | _AsyncErrorStub,
-    ctx: ExceptionDispatchContext | None,
-) -> _PreparedExceptionDispatch:
-    """Collapse, normalize, and match an exception handler without performing any I/O."""
-    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
-    req_id = _extract_request_id(request)
-    collapsed = _collapse_exception_group(exc)
-    if not isinstance(collapsed, Exception):
-        raise collapsed
-    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers)
-    default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
-    matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
-    if matched_handler is not None:
-        selected_handler: Callable[..., Any] | None = matched_handler
-        handler_label = "exception handler"
-    elif resolved_ctx.error_handler is not None:
-        selected_handler = resolved_ctx.error_handler
-        handler_label = "error_handler"
-    else:
-        selected_handler = None
-        handler_label = ""
-    return _PreparedExceptionDispatch(
-        ctx=resolved_ctx,
-        req_id=req_id,
-        collapsed=collapsed,
-        effective_exc=effective_exc,
-        default_status=default_status,
-        selected_handler=selected_handler,
-        handler_label=handler_label,
-    )
-
-
-def _finalize_exception_response(
-    raw_response: Any,
-    prepared: _PreparedExceptionDispatch,
-    request: Request | _AsyncErrorStub,
-    *,
-    effective_matched: ExceptionHandler | None,
-    already_logged: bool,
-    coerce_response: Callable[..., Any] | None,
-    logger: logging.Logger,
-) -> Any:
-    """Build the default response if needed, coerce it, and emit policy diagnostics once."""
-    resolved_ctx = prepared.ctx
-    effective_exc = prepared.effective_exc
-    if raw_response is None:
-        raw_response = create_exception_response(
-            request,
-            effective_exc,
-            debug=resolved_ctx.debug,
-            type_encoders=resolved_ctx.type_encoders,
-        )
-    response = _coerce_with_callback(
-        raw_response,
-        prepared.req_id,
-        coerce_response=coerce_response,
-        status_code=prepared.default_status,
-        type_encoders=resolved_ctx.type_encoders,
-    )
-    if not already_logged:
-        status_code = int(getattr(response, "status", 500))
-        mode = classify_exception_logging(
-            effective_exc,
-            status_code=status_code,
-            matched_handler=effective_matched,
-        )
-        log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
-    return response
 
 
 def apply_before_send_sync(
@@ -506,6 +374,137 @@ async def handle_exception_async(
             except Exception:
                 logger.exception("before_send hook failed while handling exception for request %s", prepared.req_id)
 
+    return response
+
+
+def _collapse_exception_group(exc: BaseException) -> BaseException:
+    """Unwrap nested single-exception ``BaseExceptionGroup`` and ``ExceptionGroup`` wrappers."""
+    current = exc
+    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
+        current = current.exceptions[0]
+    return current
+
+
+def _claim_after_exception_notification(*exceptions: BaseException) -> bool:
+    """Record exception instances once so ``after_exception`` hooks fire at most once per exception."""
+    with _NOTIFIED_LOCK:
+        for item in exceptions:
+            with contextlib.suppress(TypeError):
+                if item in _NOTIFIED_EXCEPTIONS:
+                    return False
+        for item in exceptions:
+            with contextlib.suppress(TypeError):
+                _NOTIFIED_EXCEPTIONS.add(item)
+        return True
+
+
+def _is_async_callable(fn: Any) -> bool:
+    """Return True when fn is a coroutine function or callable instance with async __call__."""
+    if inspect.iscoroutinefunction(fn):
+        return True
+    if callable(fn) and not inspect.isclass(fn):
+        return inspect.iscoroutinefunction(type(fn).__call__)
+    return False
+
+
+_DEFAULT_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
+
+
+class _PreparedExceptionDispatch(msgspec.Struct, frozen=True, gc=False):
+    """Pre-resolved non-I/O exception metadata shared by sync and async exception pipelines."""
+
+    ctx: ExceptionDispatchContext
+    req_id: int
+    collapsed: Exception
+    effective_exc: Exception
+    default_status: int
+    selected_handler: Callable[..., Any] | None
+    handler_label: str
+
+
+def _extract_before_send_meta(current: Any, fallback_req_id: int) -> tuple[int, int]:
+    """Return ``(request_id, status_code)`` preserved across a ``before_send`` hook step."""
+    current_req_id = int(getattr(current, "request_id", 0) or 0) or fallback_req_id
+    current_status = int(getattr(current, "status", 200) or 200)
+    return current_req_id, current_status
+
+
+def _finalize_before_send_step(current: Any, updated: Any, req_id: int, status_code: int) -> Any:
+    """Coerce a non-None ``before_send`` hook result while preserving request_id and status."""
+    if updated is None:
+        return current
+    return _default_coerce_response(updated, req_id, status_code=status_code, type_encoders=None)
+
+
+def _prepare_exception_dispatch(
+    exc: Exception,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext | None,
+) -> _PreparedExceptionDispatch:
+    """Collapse, normalize, and match an exception handler without performing any I/O."""
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    req_id = _extract_request_id(request)
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers)
+    default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
+    matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
+    if matched_handler is not None:
+        selected_handler: Callable[..., Any] | None = matched_handler
+        handler_label = "exception handler"
+    elif resolved_ctx.error_handler is not None:
+        selected_handler = resolved_ctx.error_handler
+        handler_label = "error_handler"
+    else:
+        selected_handler = None
+        handler_label = ""
+    return _PreparedExceptionDispatch(
+        ctx=resolved_ctx,
+        req_id=req_id,
+        collapsed=collapsed,
+        effective_exc=effective_exc,
+        default_status=default_status,
+        selected_handler=selected_handler,
+        handler_label=handler_label,
+    )
+
+
+def _finalize_exception_response(
+    raw_response: Any,
+    prepared: _PreparedExceptionDispatch,
+    request: Request | _AsyncErrorStub,
+    *,
+    effective_matched: ExceptionHandler | None,
+    already_logged: bool,
+    coerce_response: Callable[..., Any] | None,
+    logger: logging.Logger,
+) -> Any:
+    """Build the default response if needed, coerce it, and emit policy diagnostics once."""
+    resolved_ctx = prepared.ctx
+    effective_exc = prepared.effective_exc
+    if raw_response is None:
+        raw_response = create_exception_response(
+            request,
+            effective_exc,
+            debug=resolved_ctx.debug,
+            type_encoders=resolved_ctx.type_encoders,
+        )
+    response = _coerce_with_callback(
+        raw_response,
+        prepared.req_id,
+        coerce_response=coerce_response,
+        status_code=prepared.default_status,
+        type_encoders=resolved_ctx.type_encoders,
+    )
+    if not already_logged:
+        status_code = int(getattr(response, "status", 500))
+        mode = classify_exception_logging(
+            effective_exc,
+            status_code=status_code,
+            matched_handler=effective_matched,
+        )
+        log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
     return response
 
 

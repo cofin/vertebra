@@ -11,35 +11,25 @@ from vertebra.utils.serializers import decode_json, format_json
 
 __all__ = ("ImportMapGenerator", "load_client_subpaths")
 
-
-def _client_package_json_candidates() -> tuple[Path, ...]:
-    """Return candidate paths to the ``@vertebra/client`` ``package.json`` manifest."""
-    return (
-        Path(__file__).resolve().parents[3] / "ts" / "vertebra-client" / "package.json",
-        Path(__file__).resolve().parents[1] / "server" / "_js" / "bundle" / "package.json",
-    )
-
-
-def _resolve_client_version(package_json_path: Path | None = None) -> str:
-    """Resolve the ``@vertebra/client`` version from ``package.json`` or package metadata."""
-    candidates = (package_json_path,) if package_json_path is not None else _client_package_json_candidates()
-    for pkg_file in candidates:
-        if not pkg_file.is_file():
-            continue
-        try:
-            raw = decode_json(pkg_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(raw, dict):
-            version = raw.get("version")
-            if isinstance(version, str) and version.strip():
-                return version.strip()
-    try:
-        return importlib.metadata.version("vertebra-core")
-    except importlib.metadata.PackageNotFoundError:
-        from vertebra import __version__
-
-        return __version__
+_FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
+    (".", "./index.js", "./index.d.ts"),
+    ("./vite", "./vite/index.js", "./vite/index.d.ts"),
+    ("./react", "./react/index.js", "./react/index.d.ts"),
+    ("./vue", "./vue/index.js", "./vue/index.d.ts"),
+    ("./svelte", "./svelte/index.js", "./svelte/index.d.ts"),
+    ("./angular", "./angular/index.js", "./angular/index.d.ts"),
+    ("./htmx", "./htmx/index.js", "./htmx/index.d.ts"),
+    ("./store", "./store/index.js", "./store/index.d.ts"),
+    ("./hmr", "./hmr/index.js", "./hmr/index.d.ts"),
+    ("./wasm", "./wasm.js", "./wasm.d.ts"),
+    ("./arrow", "./arrow.js", "./arrow.d.ts"),
+    ("./live", "./live/index.js", "./live/index.d.ts"),
+    ("./apex", "./apex/index.js", "./apex/index.d.ts"),
+    ("./telemetry", "./telemetry.js", "./telemetry.d.ts"),
+    ("./router", "./router.js", "./router.d.ts"),
+    ("./webmcp", "./webmcp.js", "./webmcp.d.ts"),
+    ("./agent", "./agent/index.js", "./agent/index.d.ts"),
+)
 
 
 def load_client_subpaths(package_json_path: Path | None = None) -> tuple[tuple[str, str, str], ...]:
@@ -194,24 +184,34 @@ class ImportMapGenerator:
         return target_dir
 
 
-_FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
-    (".", "./index.js", "./index.d.ts"),
-    ("./vite", "./vite/index.js", "./vite/index.d.ts"),
-    ("./react", "./react/index.js", "./react/index.d.ts"),
-    ("./vue", "./vue/index.js", "./vue/index.d.ts"),
-    ("./svelte", "./svelte/index.js", "./svelte/index.d.ts"),
-    ("./angular", "./angular/index.js", "./angular/index.d.ts"),
-    ("./htmx", "./htmx/index.js", "./htmx/index.d.ts"),
-    ("./store", "./store/index.js", "./store/index.d.ts"),
-    ("./hmr", "./hmr/index.js", "./hmr/index.d.ts"),
-    ("./wasm", "./wasm.js", "./wasm.d.ts"),
-    ("./arrow", "./arrow.js", "./arrow.d.ts"),
-    ("./live", "./live/index.js", "./live/index.d.ts"),
-    ("./apex", "./apex/index.js", "./apex/index.d.ts"),
-    ("./telemetry", "./telemetry.js", "./telemetry.d.ts"),
-    ("./router", "./router.js", "./router.d.ts"),
-    ("./webmcp", "./webmcp.js", "./webmcp.d.ts"),
-    ("./agent", "./agent/index.js", "./agent/index.d.ts"),
-)
+def _client_package_json_candidates() -> tuple[Path, ...]:
+    """Return candidate paths to the ``@vertebra/client`` ``package.json`` manifest."""
+    return (
+        Path(__file__).resolve().parents[3] / "ts" / "vertebra-client" / "package.json",
+        Path(__file__).resolve().parents[1] / "server" / "_js" / "bundle" / "package.json",
+    )
+
+
+def _resolve_client_version(package_json_path: Path | None = None) -> str:
+    """Resolve the ``@vertebra/client`` version from ``package.json`` or package metadata."""
+    candidates = (package_json_path,) if package_json_path is not None else _client_package_json_candidates()
+    for pkg_file in candidates:
+        if not pkg_file.is_file():
+            continue
+        try:
+            raw = decode_json(pkg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            version = raw.get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+    try:
+        return importlib.metadata.version("vertebra-core")
+    except importlib.metadata.PackageNotFoundError:
+        from vertebra import __version__
+
+        return __version__
+
 
 _CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = load_client_subpaths()

@@ -36,26 +36,6 @@ _GENERIC_PARAM_TYPES: frozenset[str] = frozenset({"str", "string", "slug"})
 _NONNEG_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 
 
-def _parse_int_param(raw: str) -> int:
-    """Parse a strict non-negative ASCII digit integer path parameter."""
-    if not raw or not raw.isascii() or not raw.isdigit():
-        msg = f"invalid integer path parameter: {raw!r}"
-        raise ValueError(msg)
-    return int(raw)
-
-
-def _parse_float_param(raw: str) -> float:
-    """Parse a strict finite non-negative float path parameter without underscores."""
-    if not raw or "_" in raw or not _NONNEG_FLOAT_RE.match(raw):
-        msg = f"invalid float path parameter: {raw!r}"
-        raise ValueError(msg)
-    val = float(raw)
-    if not math.isfinite(val) or val < 0.0:
-        msg = f"invalid float path parameter: {raw!r}"
-        raise ValueError(msg)
-    return val
-
-
 def parse_timedelta(raw: str) -> timedelta:
     """Parse an ISO-8601 duration or float seconds string into a timedelta."""
     match = _ISO_DURATION_RE.match(raw)
@@ -73,22 +53,6 @@ def parse_path_param(raw: str) -> str:
     return raw.lstrip("/")
 
 
-PARAM_CONVERTERS: dict[str, Callable[[str], Any]] = {
-    "str": str,
-    "string": str,
-    "int": _parse_int_param,
-    "float": _parse_float_param,
-    "uuid": UUID,
-    "decimal": Decimal,
-    "date": date.fromisoformat,
-    "datetime": datetime.fromisoformat,
-    "time": time.fromisoformat,
-    "timedelta": parse_timedelta,
-    "path": parse_path_param,
-    "slug": str,
-}
-
-
 def make_handler_id(method: str, path: str, name: str | None = None) -> int:
     """Derive a stable uint64 handler ID from method, path, and optional route name using FNV-1a."""
     h = _FNV_OFFSET
@@ -100,14 +64,6 @@ def make_handler_id(method: str, path: str, name: str | None = None) -> int:
     if name is not None:
         h = _fnv1a_write(h, name.encode())
         h = _fnv1a_write(h, b"\xfe")
-    return h
-
-
-def _fnv1a_write(h: int, data: bytes) -> int:
-    """Update FNV-1a hash with each byte of ``data``."""
-    for b in data:
-        h ^= b
-        h = (h * _FNV_PRIME) & _MASK_64
     return h
 
 
@@ -142,53 +98,6 @@ def convert_path_params(
     return converted
 
 
-def _extract_param_types_from_path(path: str) -> dict[str, str]:
-    param_types: dict[str, str] = {}
-    for segment in path.split("/"):
-        matched = _SEGMENT_PARAM_RE.match(segment)
-        if matched is not None:
-            is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3)
-            param_types[param_name] = "path" if is_catchall else (param_type or "str")
-            continue
-        if "{" in segment:
-            for inline in _INLINE_PARAM_RE.finditer(segment):
-                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3)
-                param_types[param_name] = "path" if is_catchall else (param_type or "str")
-    return param_types
-
-
-def _compile_match_regex(path_template: str) -> re.Pattern[str]:
-    parts: list[str] = []
-    for segment in path_template.split("/"):
-        matched = _SEGMENT_PARAM_RE.match(segment)
-        if matched is not None:
-            is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3) or "str"
-            if is_catchall or param_type == "path":
-                parts.append(f"(?P<{param_name}>.+)")
-            else:
-                parts.append(f"(?P<{param_name}>[^/]+)")
-            continue
-        if "{" in segment:
-            seg_parts: list[str] = []
-            cursor = 0
-            for inline in _INLINE_PARAM_RE.finditer(segment):
-                if inline.start() > cursor:
-                    seg_parts.append(re.escape(segment[cursor : inline.start()]))
-                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3) or "str"
-                if is_catchall or param_type == "path":
-                    seg_parts.append(f"(?P<{param_name}>.+)")
-                else:
-                    seg_parts.append(f"(?P<{param_name}>[^/]+?)")
-                cursor = inline.end()
-            if cursor < len(segment):
-                seg_parts.append(re.escape(segment[cursor:]))
-            parts.append("".join(seg_parts))
-            continue
-        parts.append(re.escape(segment))
-    pattern = "/".join(parts) or "/"
-    return re.compile(f"^{pattern}$")
-
-
 class ExtractedRoute(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Framework-neutral compiled route descriptor indexed by stable uint64 handler_id."""
 
@@ -200,18 +109,6 @@ class ExtractedRoute(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     regex_pattern: re.Pattern[str] | None = None
     name: str | None = None
     handler: Any = None
-
-
-class _TrieNode:
-    """Segment trie node resolving static segments before typed parameters and catch-alls."""
-
-    __slots__ = ("param_children", "route", "static_children", "wildcard_child")
-
-    def __init__(self) -> None:
-        self.static_children: dict[str, _TrieNode] = {}
-        self.param_children: list[tuple[str, str, _TrieNode]] = []
-        self.wildcard_child: tuple[str, _TrieNode] | None = None
-        self.route: Any = None
 
 
 class RouterTable:
@@ -427,6 +324,109 @@ class BaseRouteCompiler:
                 )
             )
         return self.build_table(compiled)
+
+
+def _parse_int_param(raw: str) -> int:
+    """Parse a strict non-negative ASCII digit integer path parameter."""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        msg = f"invalid integer path parameter: {raw!r}"
+        raise ValueError(msg)
+    return int(raw)
+
+
+def _parse_float_param(raw: str) -> float:
+    """Parse a strict finite non-negative float path parameter without underscores."""
+    if not raw or "_" in raw or not _NONNEG_FLOAT_RE.match(raw):
+        msg = f"invalid float path parameter: {raw!r}"
+        raise ValueError(msg)
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        msg = f"invalid float path parameter: {raw!r}"
+        raise ValueError(msg)
+    return val
+
+
+PARAM_CONVERTERS: dict[str, Callable[[str], Any]] = {
+    "str": str,
+    "string": str,
+    "int": _parse_int_param,
+    "float": _parse_float_param,
+    "uuid": UUID,
+    "decimal": Decimal,
+    "date": date.fromisoformat,
+    "datetime": datetime.fromisoformat,
+    "time": time.fromisoformat,
+    "timedelta": parse_timedelta,
+    "path": parse_path_param,
+    "slug": str,
+}
+
+
+def _fnv1a_write(h: int, data: bytes) -> int:
+    """Update FNV-1a hash with each byte of ``data``."""
+    for b in data:
+        h ^= b
+        h = (h * _FNV_PRIME) & _MASK_64
+    return h
+
+
+def _extract_param_types_from_path(path: str) -> dict[str, str]:
+    param_types: dict[str, str] = {}
+    for segment in path.split("/"):
+        matched = _SEGMENT_PARAM_RE.match(segment)
+        if matched is not None:
+            is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3)
+            param_types[param_name] = "path" if is_catchall else (param_type or "str")
+            continue
+        if "{" in segment:
+            for inline in _INLINE_PARAM_RE.finditer(segment):
+                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3)
+                param_types[param_name] = "path" if is_catchall else (param_type or "str")
+    return param_types
+
+
+def _compile_match_regex(path_template: str) -> re.Pattern[str]:
+    parts: list[str] = []
+    for segment in path_template.split("/"):
+        matched = _SEGMENT_PARAM_RE.match(segment)
+        if matched is not None:
+            is_catchall, param_name, param_type = matched.group(1), matched.group(2), matched.group(3) or "str"
+            if is_catchall or param_type == "path":
+                parts.append(f"(?P<{param_name}>.+)")
+            else:
+                parts.append(f"(?P<{param_name}>[^/]+)")
+            continue
+        if "{" in segment:
+            seg_parts: list[str] = []
+            cursor = 0
+            for inline in _INLINE_PARAM_RE.finditer(segment):
+                if inline.start() > cursor:
+                    seg_parts.append(re.escape(segment[cursor : inline.start()]))
+                is_catchall, param_name, param_type = inline.group(1), inline.group(2), inline.group(3) or "str"
+                if is_catchall or param_type == "path":
+                    seg_parts.append(f"(?P<{param_name}>.+)")
+                else:
+                    seg_parts.append(f"(?P<{param_name}>[^/]+?)")
+                cursor = inline.end()
+            if cursor < len(segment):
+                seg_parts.append(re.escape(segment[cursor:]))
+            parts.append("".join(seg_parts))
+            continue
+        parts.append(re.escape(segment))
+    pattern = "/".join(parts) or "/"
+    return re.compile(f"^{pattern}$")
+
+
+class _TrieNode:
+    """Segment trie node resolving static segments before typed parameters and catch-alls."""
+
+    __slots__ = ("param_children", "route", "static_children", "wildcard_child")
+
+    def __init__(self) -> None:
+        self.static_children: dict[str, _TrieNode] = {}
+        self.param_children: list[tuple[str, str, _TrieNode]] = []
+        self.wildcard_child: tuple[str, _TrieNode] | None = None
+        self.route: Any = None
 
 
 def _split_path_segments(path: str) -> list[str]:
