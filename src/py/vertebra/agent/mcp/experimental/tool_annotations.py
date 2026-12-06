@@ -9,13 +9,21 @@ from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.extensions import ExtensionBinding
 
+__all__ = [
+    "ACTION_METADATA_EXTENSION",
+    "TOOL_ANNOTATIONS_REVISION",
+    "TRUST_ANNOTATIONS_EXTENSION",
+    "ActionMetadata",
+    "ActionMetadataBinding",
+    "EvidenceReference",
+    "ResultClassifier",
+    "TrustAnnotation",
+    "TrustAnnotationsBinding",
+]
+
 ACTION_METADATA_EXTENSION = "io.modelcontextprotocol/action-metadata"
 TRUST_ANNOTATIONS_EXTENSION = "io.modelcontextprotocol/trust-annotations"
 TOOL_ANNOTATIONS_REVISION = "fecace78a9552f70ba735d750fc3c4b190e20429"
-_SOURCE = (
-    "https://github.com/modelcontextprotocol/experimental-ext-tool-annotations/blob/"
-    f"{TOOL_ANNOTATIONS_REVISION}/specification/draft"
-)
 
 
 class EvidenceReference(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -120,14 +128,7 @@ class TrustAnnotationsBinding:
         }
 
 
-__all__ = [
-    "ACTION_METADATA_EXTENSION",
-    "TOOL_ANNOTATIONS_REVISION",
-    "TRUST_ANNOTATIONS_EXTENSION",
-    "ActionMetadata",
-    "ActionMetadataBinding",
-    "EvidenceReference",
-    "ResultClassifier",
-    "TrustAnnotation",
-    "TrustAnnotationsBinding",
-]
+_SOURCE = (
+    "https://github.com/modelcontextprotocol/experimental-ext-tool-annotations/blob/"
+    f"{TOOL_ANNOTATIONS_REVISION}/specification/draft"
+)

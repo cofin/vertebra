@@ -233,20 +233,6 @@ class MCPCore(
             self._resolved_broker = broker
             self._owned_stream_broker = None
 
-    def _resolve_broker(self) -> SseStreamBroker:
-        if self._configured_broker is not None:
-            return self._configured_broker
-        if self._native_mount and not self._python_streams and hub_transport_ready():
-            cache = self._ensure_owned_sync_cache(self.config.cache_url) if self.config.cache_url is not None else None
-            return hub_stream_broker(namespace="mcp", cache_store=cache)
-        if self.config.cache_url is not None:
-            broker = CacheSseStreamBroker(
-                store=self._ensure_owned_sync_cache(self.config.cache_url), key_prefix="vtb:mcp:sse:"
-            )
-            self._owned_stream_broker = broker
-            return broker
-        return SseStreamBroker()
-
     def mark_native_mount(self) -> None:
         """Record that a native Vertebra route serves this core, so its streams may use the ingress hub.
 
@@ -684,3 +670,17 @@ class MCPCore(
             key = context.identity.owner_key()
             return str(key) if key is not None else None
         return None
+
+    def _resolve_broker(self) -> SseStreamBroker:
+        if self._configured_broker is not None:
+            return self._configured_broker
+        if self._native_mount and not self._python_streams and hub_transport_ready():
+            cache = self._ensure_owned_sync_cache(self.config.cache_url) if self.config.cache_url is not None else None
+            return hub_stream_broker(namespace="mcp", cache_store=cache)
+        if self.config.cache_url is not None:
+            broker = CacheSseStreamBroker(
+                store=self._ensure_owned_sync_cache(self.config.cache_url), key_prefix="vtb:mcp:sse:"
+            )
+            self._owned_stream_broker = broker
+            return broker
+        return SseStreamBroker()

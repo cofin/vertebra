@@ -58,30 +58,12 @@ __all__ = [
     "render_well_known_mcp_json",
 ]
 
-type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
-
-_MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
-
 
 class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Opt into public static discovery and HTTP bearer authorization."""
 
     server_card: MCPServerCard | None = None
     authorization: MCPAuthPolicy | None = None
-
-
-def _copy_context(
-    source: AgentContext, *, identity: CallerIdentity | None = None, metadata: dict[str, Any] | None = None
-) -> AgentContext:
-    return AgentContext(
-        identity=identity if identity is not None else source.identity,
-        session_id=source.session_id,
-        turn_id=source.turn_id,
-        progress_reporter=source.progress_reporter,
-        cancellation_token=source.cancellation_token,
-        trace_context=source.trace_context,
-        metadata=metadata if metadata is not None else dict(source.metadata),
-    )
 
 
 def build_well_known_mcp_document(
@@ -139,18 +121,6 @@ def render_well_known_mcp_json(
     )
 
 
-def _python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
-    """Return a response's SSE byte iterator for a Python host.
-
-    Raises:
-        TypeError: If the stream is a ``TopicSubscription``, which only a native route can serve.
-    """
-    stream = response.stream
-    if stream is None or not hasattr(stream, "__aiter__"):
-        raise TypeError("TopicSubscription requires a native Vertebra route")
-    return cast("AsyncIterator[bytes]", stream)
-
-
 class MCPHttpHandler:
     """Streamable HTTP route handler delegating validation, caching, and dispatch to MCPCore."""
 
@@ -185,15 +155,16 @@ class MCPHttpHandler:
         if service.skill_catalog is not None:
             service.skill_catalog.add_listener(self._invalidate_manifests)
 
-    def _public_tools(self, exposure: ToolExposure) -> list[Tool]:
-        if self.bindings.authorization is not None or not self.config.tools_enabled:
-            return []
-        registry = self.service.registry
-        return [
-            tool
-            for spec, tool in registry.entries(exposure=exposure)
-            if not spec.guards and registry.mcp_tool_visible(spec, apps_enabled=False)
-        ]
+    @property
+    def well_known_path(self) -> str:
+        """Return the absolute path of the public Vertebra manifest."""
+        return "/" + self.config.well_known_path.strip("/")
+
+    @property
+    def webmcp_path(self) -> str | None:
+        """Return the absolute WebMCP manifest path, or `None` when WebMCP is disabled."""
+        webmcp = self.config.webmcp
+        return "/" + webmcp.manifest_path.strip("/") if webmcp is not None and webmcp.enabled else None
 
     def well_known(self) -> dict[str, Any]:
         """Project the independent public Vertebra manifest."""
@@ -213,17 +184,6 @@ class MCPHttpHandler:
             "dict[str, Any]",
             msgspec.to_builtins(build_webmcp_manifest(self._public_tools("webmcp"), self.config.webmcp)),
         )
-
-    @property
-    def well_known_path(self) -> str:
-        """Return the absolute path of the public Vertebra manifest."""
-        return "/" + self.config.well_known_path.strip("/")
-
-    @property
-    def webmcp_path(self) -> str | None:
-        """Return the absolute WebMCP manifest path, or `None` when WebMCP is disabled."""
-        webmcp = self.config.webmcp
-        return "/" + webmcp.manifest_path.strip("/") if webmcp is not None and webmcp.enabled else None
 
     def well_known_document(self) -> DiscoveryDocument:
         """Return the memoized public Vertebra manifest document."""
@@ -251,22 +211,6 @@ class MCPHttpHandler:
             document = DiscoveryDocument(path=path, body=encode_json_bytes(self.webmcp()), headers=_MANIFEST_HEADERS)
             self._webmcp_document = document
         return document
-
-    def _manifest_documents(self) -> list[DiscoveryDocument]:
-        documents = []
-        if self.config.expose_well_known:
-            documents.append(self.well_known_document())
-        if self.webmcp_path is not None:
-            documents.append(self.webmcp_document())
-        return documents
-
-    def _invalidate_manifests(self, *_args: object) -> None:
-        """Drop both manifest memos and republish them when the handler is mounted."""
-        self._well_known_document = None
-        self._webmcp_document = None
-        if (app := self._app) is not None:
-            for document in self._manifest_documents():
-                app.publish_discovery_document(document)
 
     def metadata_paths(self) -> tuple[str, ...]:
         """Return the opted-in public HTTP metadata routes."""
@@ -416,6 +360,32 @@ class MCPHttpHandler:
         response = await self.dispatch(method, path, headers, body, context)
         payload: bytes | StreamBody = response.stream if response.stream is not None else response.body
         return response.status, response.headers, payload
+
+    def _public_tools(self, exposure: ToolExposure) -> list[Tool]:
+        if self.bindings.authorization is not None or not self.config.tools_enabled:
+            return []
+        registry = self.service.registry
+        return [
+            tool
+            for spec, tool in registry.entries(exposure=exposure)
+            if not spec.guards and registry.mcp_tool_visible(spec, apps_enabled=False)
+        ]
+
+    def _manifest_documents(self) -> list[DiscoveryDocument]:
+        documents = []
+        if self.config.expose_well_known:
+            documents.append(self.well_known_document())
+        if self.webmcp_path is not None:
+            documents.append(self.webmcp_document())
+        return documents
+
+    def _invalidate_manifests(self, *_args: object) -> None:
+        """Drop both manifest memos and republish them when the handler is mounted."""
+        self._well_known_document = None
+        self._webmcp_document = None
+        if (app := self._app) is not None:
+            for document in self._manifest_documents():
+                app.publish_discovery_document(document)
 
 
 class AsgiMCPApp:
@@ -777,6 +747,37 @@ class WsgiMCPApp:
                 header_name = key[5:].replace("_", "-").lower()
                 headers[header_name] = str(value)
         return headers
+
+
+type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
+
+_MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
+
+
+def _copy_context(
+    source: AgentContext, *, identity: CallerIdentity | None = None, metadata: dict[str, Any] | None = None
+) -> AgentContext:
+    return AgentContext(
+        identity=identity if identity is not None else source.identity,
+        session_id=source.session_id,
+        turn_id=source.turn_id,
+        progress_reporter=source.progress_reporter,
+        cancellation_token=source.cancellation_token,
+        trace_context=source.trace_context,
+        metadata=metadata if metadata is not None else dict(source.metadata),
+    )
+
+
+def _python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
+    """Return a response's SSE byte iterator for a Python host.
+
+    Raises:
+        TypeError: If the stream is a ``TopicSubscription``, which only a native route can serve.
+    """
+    stream = response.stream
+    if stream is None or not hasattr(stream, "__aiter__"):
+        raise TypeError("TopicSubscription requires a native Vertebra route")
+    return cast("AsyncIterator[bytes]", stream)
 
 
 class _WsgiStreamIterator:

@@ -53,41 +53,6 @@ if TYPE_CHECKING:
 
 __all__ = ("HttpHandlers",)
 
-_MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"})
-
-
-def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
-    """Return whether any lower-case header name starts with ``mcp-param-``."""
-    return any(key.startswith("mcp-param-") for key in headers)
-
-
-@functools.lru_cache(maxsize=64)
-def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
-    """Return the media types an ``Accept`` header admits, in order, without ``q=0`` entries.
-
-    Clients repeat a handful of distinct values, so results are cached per header string.
-    """
-    if not accept_header:
-        return ()
-    accepted: list[str] = []
-    for raw_part in accept_header.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        segments = [seg.strip().lower() for seg in part.split(";")]
-        media_type = segments[0]
-        if not media_type:
-            continue
-        excluded = False
-        for param in segments[1:]:
-            if param.startswith("q="):
-                with contextlib.suppress(ValueError):
-                    if float(param[2:]) <= 0.0:
-                        excluded = True
-        if not excluded:
-            accepted.append(media_type)
-    return tuple(accepted)
-
 
 class HttpHandlers(CoreBase):
     """HTTP transport validation, CORS, parameter-header, and ETag helpers for ``MCPCore``."""
@@ -697,3 +662,39 @@ class HttpHandlers(CoreBase):
             }
         )
         return MCPHttpResponse(status=status, headers={"Content-Type": "application/json"}, body=err_body)
+
+
+_MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"})
+
+
+def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
+    """Return whether any lower-case header name starts with ``mcp-param-``."""
+    return any(key.startswith("mcp-param-") for key in headers)
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
+    """Return the media types an ``Accept`` header admits, in order, without ``q=0`` entries.
+
+    Clients repeat a handful of distinct values, so results are cached per header string.
+    """
+    if not accept_header:
+        return ()
+    accepted: list[str] = []
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = [seg.strip().lower() for seg in part.split(";")]
+        media_type = segments[0]
+        if not media_type:
+            continue
+        excluded = False
+        for param in segments[1:]:
+            if param.startswith("q="):
+                with contextlib.suppress(ValueError):
+                    if float(param[2:]) <= 0.0:
+                        excluded = True
+        if not excluded:
+            accepted.append(media_type)
+    return tuple(accepted)

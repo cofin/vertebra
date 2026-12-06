@@ -22,17 +22,27 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionToolStep
 
+__all__ = [
+    "FILES_EXTENSION",
+    "FILES_REVISION",
+    "FILES_SOURCE",
+    "DownloadFile",
+    "FileArgument",
+    "FileInput",
+    "FileTransferStore",
+    "FilesBinding",
+    "MemoryFileTransferStore",
+    "UploadRecord",
+    "verified_files",
+    "yield_download",
+]
+
 FILES_EXTENSION = "io.modelcontextprotocol/files"
 FILES_REVISION = "8a859b8f268926fe4beb84d78565e7cc6f9fa617"
 FILES_SOURCE = (
     "https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/"
     f"{FILES_REVISION}/specification/draft/file-uploads.md"
 )
-_FILES_CONTEXT = "mcp.files.verified"
-_DOWNLOAD_CONTEXT = "mcp.files.downloads"
-_CAPABILITIES = "mcp_client_capabilities"
-_STATE_PREFIX = "files.v1."
-_MEDIA_TYPE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
 type FileTransferAuthorizer = Callable[[str, Mapping[str, Any], AgentContext], bool | Awaitable[bool]]
 type MimeDetector = Callable[[bytes], str]
@@ -520,6 +530,13 @@ def yield_download(context: AgentContext, file: DownloadFile) -> None:
     context.metadata.setdefault(_DOWNLOAD_CONTEXT, []).append(file)
 
 
+_FILES_CONTEXT = "mcp.files.verified"
+_DOWNLOAD_CONTEXT = "mcp.files.downloads"
+_CAPABILITIES = "mcp_client_capabilities"
+_STATE_PREFIX = "files.v1."
+_MEDIA_TYPE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+
 def _settings(context: AgentContext) -> Mapping[str, Any]:
     caps = context.metadata.get(_CAPABILITIES)
     extensions = caps.get("extensions") if isinstance(caps, Mapping) else None
@@ -654,19 +671,3 @@ def _invalid_grant() -> JSONRPCException:
 
 def _failure(message: str) -> ExtensionToolStep:
     return ExtensionToolStep(result={"content": [{"type": "text", "text": message}], "isError": True})
-
-
-__all__ = [
-    "FILES_EXTENSION",
-    "FILES_REVISION",
-    "FILES_SOURCE",
-    "DownloadFile",
-    "FileArgument",
-    "FileInput",
-    "FileTransferStore",
-    "FilesBinding",
-    "MemoryFileTransferStore",
-    "UploadRecord",
-    "verified_files",
-    "yield_download",
-]

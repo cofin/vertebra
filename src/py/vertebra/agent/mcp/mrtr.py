@@ -29,9 +29,6 @@ __all__ = (
 )
 
 CONTINUATION_CONTEXT_KEY = "mcp.continuation"
-_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
-_CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
-_TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
 
 
 class MCPInputRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -80,78 +77,6 @@ class MCPContinuationStore(Protocol):
         ...
 
 
-class _MemoryStore:
-    def __init__(self, capacity: int) -> None:
-        self._capacity = capacity
-        self._records: dict[str, MCPContinuationRecord] = {}
-        self._lock = Lock()
-
-    def save(self, identifier: str, record: MCPContinuationRecord, now: float) -> bool:
-        with self._lock:
-            if len(self._records) >= self._capacity:
-                self._records = {key: item for key, item in self._records.items() if item.expires_at > now}
-            if identifier in self._records or len(self._records) >= self._capacity:
-                return False
-            self._records[identifier] = record
-            return True
-
-    def get(self, identifier: str) -> MCPContinuationRecord | None:
-        with self._lock:
-            return self._records.get(identifier)
-
-    def take(self, identifier: str, now: float) -> bool:
-        with self._lock:
-            record = self._records.pop(identifier, None)
-            return record is not None and record.expires_at > now
-
-
-def _invalid(message: str) -> JSONRPCException:
-    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=message))
-
-
-def _missing_capability(capability: str, settings: dict[str, Any] | None = None) -> JSONRPCException:
-    return JSONRPCException(
-        JSONRPCError(
-            code=-32021,
-            message=f"MCP client did not declare {capability} capability",
-            data={"requiredCapabilities": {capability: settings or {}}},
-        )
-    )
-
-
-def _ordered(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _ordered(value[key]) for key in sorted(value)}
-    if isinstance(value, (list, tuple)):
-        return [_ordered(item) for item in value]
-    return value
-
-
-def _request_digest(method: str, params: Mapping[str, Any], context: AgentContext) -> bytes:
-    identity = context.identity
-    caller = (
-        (
-            "authenticated",
-            identity.tenant_id,
-            identity.user_id or identity.email or identity.client_cert_subject,
-        )
-        if identity.is_authenticated
-        else ("anonymous",)
-    )
-    semantic_params = {key: value for key, value in params.items() if key not in _TRANSPORT_FIELDS}
-    return hashlib.sha256(encode_json_bytes((caller, method, _ordered(semantic_params)))).digest()
-
-
-def _valid_url(value: Any, allowed_schemes: tuple[str, ...] = ("http", "https")) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        url = urlsplit(value)
-    except ValueError:
-        return False
-    return url.scheme in allowed_schemes and bool(url.netloc or (url.scheme == "file" and url.path.startswith("/")))
-
-
 def check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
     """Validate an MCP server-to-client input request against declared client capabilities."""
     capability = _CAPABILITIES.get(request.method)
@@ -185,61 +110,6 @@ def check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> 
     schema = params.get("requestedSchema")
     if not isinstance(schema, dict) or schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
         raise _invalid("MCP form elicitation requires an object schema")
-
-
-def _string_format(value: str, expected: str | None) -> bool:
-    match expected:
-        case "uri":
-            try:
-                return bool(urlsplit(value).scheme)
-            except ValueError:
-                return False
-        case "email":
-            local, at, domain = value.rpartition("@")
-            return bool(at and local and domain and not any(char.isspace() for char in value))
-        case "date":
-            try:
-                return len(value) == 10 and bool(date.fromisoformat(value))
-            except ValueError:
-                return False
-        case "date-time":
-            try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
-            except ValueError:
-                return False
-        case _:
-            return True
-
-
-def _form_value(value: Any, schema: Mapping[str, Any]) -> bool:
-    if "enum" in schema and value not in schema["enum"]:
-        return False
-    choices = schema.get("oneOf", schema.get("anyOf"))
-    if choices is not None and not any(isinstance(choice, dict) and value == choice.get("const") for choice in choices):
-        return False
-    match schema.get("type"):
-        case "string":
-            return (
-                isinstance(value, str)
-                and schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", float("inf"))
-                and _string_format(value, schema.get("format"))
-            )
-        case "number" | "integer":
-            return (type(value) is int or (schema["type"] == "number" and type(value) is float)) and schema.get(
-                "minimum", float("-inf")
-            ) <= value <= schema.get("maximum", float("inf"))
-        case "boolean":
-            return type(value) is bool
-        case "array":
-            item_schema = schema.get("items")
-            return (
-                isinstance(value, list)
-                and isinstance(item_schema, Mapping)
-                and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", float("inf"))
-                and all(isinstance(item, str) and _form_value(item, item_schema) for item in value)
-            )
-        case _:
-            return choices is not None
 
 
 def check_response(request: MCPInputRequest, value: Any) -> dict[str, Any]:
@@ -308,10 +178,6 @@ class MRTRManager:
         self._store = store if store is not None else _MemoryStore(capacity)
         self._clock = clock
         self._ttl_seconds = ttl_seconds
-
-    def _signature(self, identifier: str) -> str:
-        signature = hmac.digest(self._key, identifier.encode("ascii"), "sha256")
-        return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
 
     def issue(
         self,
@@ -391,3 +257,139 @@ class MRTRManager:
         if missing:
             return MCPInputRequired(input_requests=missing, state=requested.state, received_responses=received)
         return MCPStepContinuation(state=requested.state, input_responses=received)
+
+    def _signature(self, identifier: str) -> str:
+        signature = hmac.digest(self._key, identifier.encode("ascii"), "sha256")
+        return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+
+
+_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
+_CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
+_TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
+
+
+class _MemoryStore:
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._records: dict[str, MCPContinuationRecord] = {}
+        self._lock = Lock()
+
+    def save(self, identifier: str, record: MCPContinuationRecord, now: float) -> bool:
+        with self._lock:
+            if len(self._records) >= self._capacity:
+                self._records = {key: item for key, item in self._records.items() if item.expires_at > now}
+            if identifier in self._records or len(self._records) >= self._capacity:
+                return False
+            self._records[identifier] = record
+            return True
+
+    def get(self, identifier: str) -> MCPContinuationRecord | None:
+        with self._lock:
+            return self._records.get(identifier)
+
+    def take(self, identifier: str, now: float) -> bool:
+        with self._lock:
+            record = self._records.pop(identifier, None)
+            return record is not None and record.expires_at > now
+
+
+def _invalid(message: str) -> JSONRPCException:
+    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=message))
+
+
+def _missing_capability(capability: str, settings: dict[str, Any] | None = None) -> JSONRPCException:
+    return JSONRPCException(
+        JSONRPCError(
+            code=-32021,
+            message=f"MCP client did not declare {capability} capability",
+            data={"requiredCapabilities": {capability: settings or {}}},
+        )
+    )
+
+
+def _ordered(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _ordered(value[key]) for key in sorted(value)}
+    if isinstance(value, (list, tuple)):
+        return [_ordered(item) for item in value]
+    return value
+
+
+def _request_digest(method: str, params: Mapping[str, Any], context: AgentContext) -> bytes:
+    identity = context.identity
+    caller = (
+        (
+            "authenticated",
+            identity.tenant_id,
+            identity.user_id or identity.email or identity.client_cert_subject,
+        )
+        if identity.is_authenticated
+        else ("anonymous",)
+    )
+    semantic_params = {key: value for key, value in params.items() if key not in _TRANSPORT_FIELDS}
+    return hashlib.sha256(encode_json_bytes((caller, method, _ordered(semantic_params)))).digest()
+
+
+def _valid_url(value: Any, allowed_schemes: tuple[str, ...] = ("http", "https")) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return False
+    return url.scheme in allowed_schemes and bool(url.netloc or (url.scheme == "file" and url.path.startswith("/")))
+
+
+def _string_format(value: str, expected: str | None) -> bool:
+    match expected:
+        case "uri":
+            try:
+                return bool(urlsplit(value).scheme)
+            except ValueError:
+                return False
+        case "email":
+            local, at, domain = value.rpartition("@")
+            return bool(at and local and domain and not any(char.isspace() for char in value))
+        case "date":
+            try:
+                return len(value) == 10 and bool(date.fromisoformat(value))
+            except ValueError:
+                return False
+        case "date-time":
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+            except ValueError:
+                return False
+        case _:
+            return True
+
+
+def _form_value(value: Any, schema: Mapping[str, Any]) -> bool:
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    choices = schema.get("oneOf", schema.get("anyOf"))
+    if choices is not None and not any(isinstance(choice, dict) and value == choice.get("const") for choice in choices):
+        return False
+    match schema.get("type"):
+        case "string":
+            return (
+                isinstance(value, str)
+                and schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", float("inf"))
+                and _string_format(value, schema.get("format"))
+            )
+        case "number" | "integer":
+            return (type(value) is int or (schema["type"] == "number" and type(value) is float)) and schema.get(
+                "minimum", float("-inf")
+            ) <= value <= schema.get("maximum", float("inf"))
+        case "boolean":
+            return type(value) is bool
+        case "array":
+            item_schema = schema.get("items")
+            return (
+                isinstance(value, list)
+                and isinstance(item_schema, Mapping)
+                and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", float("inf"))
+                and all(isinstance(item, str) and _form_value(item, item_schema) for item in value)
+            )
+        case _:
+            return choices is not None

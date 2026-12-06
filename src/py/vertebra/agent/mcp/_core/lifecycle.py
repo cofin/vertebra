@@ -50,6 +50,10 @@ __all__ = ("LifecycleHandlers",)
 class LifecycleHandlers(CoreBase):
     """Capabilities, version negotiation, JSON-RPC dispatch, page cache, and lifecycle RPCs for ``MCPCore``."""
 
+    @property
+    def _has_protected_skills(self) -> bool:
+        return self._skills_binding is not None and self._skills_binding.has_authorization
+
     def _server_capabilities(self, *, protocol_version: str = MCP_PROTOCOL_VERSION) -> dict[str, Any]:
         """Build the unified MCP capability map shared by server/discover and initialize."""
         stateless = protocol_version == MCP_PROTOCOL_VERSION
@@ -568,10 +572,6 @@ class LifecycleHandlers(CoreBase):
             and (scope := binding.catalog_scope(fields, context, binding.accepts(MCP_PROTOCOL_VERSION, capabilities)))
             is not None
         )
-
-    @property
-    def _has_protected_skills(self) -> bool:
-        return self._skills_binding is not None and self._skills_binding.has_authorization
 
     async def _handle_discover(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Return server capability manifest and registered count summaries."""

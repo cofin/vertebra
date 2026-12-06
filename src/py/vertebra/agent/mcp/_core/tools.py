@@ -50,34 +50,6 @@ if TYPE_CHECKING:
 
 __all__ = ("ToolHandlers",)
 
-_CONFIRMATION_INPUT_KEY: Final = "confirm"
-_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
-_MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
-
-
-def _validate_base64_blob_size(encoded: str, max_bytes: int) -> None:
-    """Reject an encoded base64 binary payload exceeding ``max_bytes`` before decoding."""
-    max_encoded = 4 * ((max_bytes + 2) // 3)
-    if len(encoded) > max_encoded:
-        raise JSONRPCException(
-            JSONRPCError(
-                code=INVALID_PARAMS,
-                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
-            )
-        )
-    if not encoded:
-        return
-    stripped = encoded.rstrip("=")
-    padding = len(encoded) - len(stripped)
-    estimated = (len(encoded) // 4) * 3 - padding if len(encoded) % 4 == 0 else (len(stripped) * 3) // 4
-    if estimated > max_bytes:
-        raise JSONRPCException(
-            JSONRPCError(
-                code=INVALID_PARAMS,
-                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
-            )
-        )
-
 
 class ToolHandlers(CoreBase):
     """Tool listing, invocation, confirmation, MRTR continuation, and output formatting for ``MCPCore``."""
@@ -748,5 +720,34 @@ class ToolHandlers(CoreBase):
                 code=CONFIRMATION_REQUIRED,
                 message=f"Tool '{tool_name}' requires confirmation",
                 data={"confirmationToken": issued.token, "tool": tool_name},
+            )
+        )
+
+
+_CONFIRMATION_INPUT_KEY: Final = "confirm"
+_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
+_MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
+
+
+def _validate_base64_blob_size(encoded: str, max_bytes: int) -> None:
+    """Reject an encoded base64 binary payload exceeding ``max_bytes`` before decoding."""
+    max_encoded = 4 * ((max_bytes + 2) // 3)
+    if len(encoded) > max_encoded:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
+            )
+        )
+    if not encoded:
+        return
+    stripped = encoded.rstrip("=")
+    padding = len(encoded) - len(stripped)
+    estimated = (len(encoded) // 4) * 3 - padding if len(encoded) % 4 == 0 else (len(stripped) * 3) // 4
+    if estimated > max_bytes:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
             )
         )

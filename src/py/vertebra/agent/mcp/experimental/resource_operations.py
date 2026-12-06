@@ -17,15 +17,23 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
 
+__all__ = [
+    "RESOURCE_OPERATIONS_EXTENSION",
+    "RESOURCE_OPERATIONS_REVISION",
+    "RESOURCE_OPERATIONS_SOURCE",
+    "MemoryResourceOperations",
+    "ResourceOperationAuthorizer",
+    "ResourceOperationsBinding",
+    "ResourceOperationsStore",
+    "ResourceRevision",
+]
+
 RESOURCE_OPERATIONS_EXTENSION = "io.modelcontextprotocol/resource-operations"
 RESOURCE_OPERATIONS_REVISION = "80238acb936513e74cb82359585215fe6299dd59"
 RESOURCE_OPERATIONS_SOURCE = (
     "https://github.com/modelcontextprotocol/experimental-ext-filesystems/blob/"
     f"{RESOURCE_OPERATIONS_REVISION}/docs/proposals/resource-operations.md"
 )
-
-_SEGMENT = re.compile(r"[A-Za-z0-9_.~-]+")
-_METHODS = ("stat", "create", "update", "delete")
 
 type ResourceOperation = Literal["stat", "create", "update", "delete"]
 type ResourceScope = tuple[str, str]
@@ -228,6 +236,10 @@ class ResourceOperationsBinding:
         )
 
 
+_SEGMENT = re.compile(r"[A-Za-z0-9_.~-]+")
+_METHODS = ("stat", "create", "update", "delete")
+
+
 def _canonical_resource_uri(uri: str) -> bool:
     try:
         parsed = urlsplit(uri)
@@ -258,15 +270,3 @@ def _resource_error(code: int, reason: str, uri: str, revision: str | None = Non
     if revision is not None:
         data["currentRevision"] = revision
     return JSONRPCException(JSONRPCError(code=code, message="Resource operation failed", data=data))
-
-
-__all__ = [
-    "RESOURCE_OPERATIONS_EXTENSION",
-    "RESOURCE_OPERATIONS_REVISION",
-    "RESOURCE_OPERATIONS_SOURCE",
-    "MemoryResourceOperations",
-    "ResourceOperationAuthorizer",
-    "ResourceOperationsBinding",
-    "ResourceOperationsStore",
-    "ResourceRevision",
-]

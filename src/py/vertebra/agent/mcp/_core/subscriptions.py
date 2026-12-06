@@ -25,23 +25,6 @@ from vertebra.agent.mcp.tasks import TaskLookupError
 
 __all__ = ("SubscriptionHandlers", "_ListenRegistration")
 
-_LISTEN_FILTERS: dict[str, RegistryChangeKind] = {
-    "toolsListChanged": "tools",
-    "resourcesListChanged": "resources",
-    "promptsListChanged": "prompts",
-}
-
-
-class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
-
-    subscription_id: str | int | None
-    stream_id: str
-    resource_uris: frozenset[str]
-    list_changed_kinds: frozenset[RegistryChangeKind]
-    context: AgentContext
-    owner_id: str | None = None
-
 
 class SubscriptionHandlers(CoreBase):
     """Stateless subscription listen streams, authorization, and list-changed emitters for ``MCPCore``."""
@@ -318,3 +301,21 @@ class SubscriptionHandlers(CoreBase):
         """Drop a subscriptions/listen registration once its stream ends."""
         if self._listen_registrations.pop(stream_id, None) is not None:
             self.stream_broker.close_session(stream_id)
+
+
+_LISTEN_FILTERS: dict[str, RegistryChangeKind] = {
+    "toolsListChanged": "tools",
+    "resourcesListChanged": "resources",
+    "promptsListChanged": "prompts",
+}
+
+
+class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
+
+    subscription_id: str | int | None
+    stream_id: str
+    resource_uris: frozenset[str]
+    list_changed_kinds: frozenset[RegistryChangeKind]
+    context: AgentContext
+    owner_id: str | None = None

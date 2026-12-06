@@ -14,15 +14,20 @@ from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
 
+__all__ = [
+    "INTERCEPTORS_EXTENSION",
+    "INTERCEPTORS_REVISION",
+    "INTERCEPTORS_SOURCE",
+    "Interceptor",
+    "InterceptorsBinding",
+]
+
 INTERCEPTORS_EXTENSION = "io.modelcontextprotocol/interceptors"
 INTERCEPTORS_REVISION = "b488d14e34564dbe4e325632bd73d5f29b25af78"
 INTERCEPTORS_SOURCE = (
     "https://github.com/modelcontextprotocol/experimental-ext-interceptors/blob/"
     f"{INTERCEPTORS_REVISION}/csharp/sdk/README.md"
 )
-_EVENT = "tools/call"
-_PHASE = "request"
-_KINDS = frozenset({"validation", "mutation", "sink"})
 logger = logging.getLogger(__name__)
 
 type InterceptorKind = Literal["validation", "mutation", "sink"]
@@ -224,6 +229,11 @@ class InterceptorsBinding:
         return {**result, "type": item.kind, "phase": _PHASE, "interceptor": item.name}
 
 
+_EVENT = "tools/call"
+_PHASE = "request"
+_KINDS = frozenset({"validation", "mutation", "sink"})
+
+
 def _valid_payload(payload: Any) -> TypeGuard[dict[str, Any]]:
     return (
         isinstance(payload, dict)
@@ -249,12 +259,3 @@ def _blocks(result: dict[str, Any]) -> bool:
 
 def _invalid(message: str) -> JSONRPCException:
     return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=message))
-
-
-__all__ = [
-    "INTERCEPTORS_EXTENSION",
-    "INTERCEPTORS_REVISION",
-    "INTERCEPTORS_SOURCE",
-    "Interceptor",
-    "InterceptorsBinding",
-]

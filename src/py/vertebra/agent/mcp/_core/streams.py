@@ -29,38 +29,6 @@ if TYPE_CHECKING:
 
 __all__ = ("StreamHandlers", "_PendingServerRequest")
 
-_DEFAULT_SERVER_REQUEST_TIMEOUT_S: Final = 60.0
-
-
-class _PendingServerRequest:
-    """In-flight server-initiated JSON-RPC request awaiting a correlated client response."""
-
-    __slots__ = ("error", "event", "loop", "owner_id", "result")
-
-    def __init__(self, *, owner_id: str | None, loop: asyncio.AbstractEventLoop | None) -> None:
-        self.owner_id = owner_id
-        self.loop = loop
-        self.event = anyio.Event()
-        self.result: Any = None
-        self.error: dict[str, Any] | None = None
-
-    def resolve(self, *, result: Any = None, error: dict[str, Any] | None = None) -> None:
-        """Store the response or error and wake the awaiting coroutine on its owning loop."""
-        self.result = result
-        self.error = error
-        if self.loop is not None and not self.loop.is_closed():
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is self.loop:
-                self.event.set()
-            else:
-                with contextlib.suppress(RuntimeError):
-                    self.loop.call_soon_threadsafe(self.event.set)
-        else:
-            self.event.set()
-
 
 class StreamHandlers(CoreBase):
     """SSE stream framing, POST progress streams, lazy SSE upgrade, and server requests for ``MCPCore``."""
@@ -414,3 +382,36 @@ class StreamHandlers(CoreBase):
             err_msg = str(pending.error.get("message") or f"Client rejected {method}")
             raise JSONRPCException(JSONRPCError(code=err_code, message=err_msg, data=pending.error.get("data")))
         return pending.result
+
+
+_DEFAULT_SERVER_REQUEST_TIMEOUT_S: Final = 60.0
+
+
+class _PendingServerRequest:
+    """In-flight server-initiated JSON-RPC request awaiting a correlated client response."""
+
+    __slots__ = ("error", "event", "loop", "owner_id", "result")
+
+    def __init__(self, *, owner_id: str | None, loop: asyncio.AbstractEventLoop | None) -> None:
+        self.owner_id = owner_id
+        self.loop = loop
+        self.event = anyio.Event()
+        self.result: Any = None
+        self.error: dict[str, Any] | None = None
+
+    def resolve(self, *, result: Any = None, error: dict[str, Any] | None = None) -> None:
+        """Store the response or error and wake the awaiting coroutine on its owning loop."""
+        self.result = result
+        self.error = error
+        if self.loop is not None and not self.loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self.loop:
+                self.event.set()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    self.loop.call_soon_threadsafe(self.event.set)
+        else:
+            self.event.set()

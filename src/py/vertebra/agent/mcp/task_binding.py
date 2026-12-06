@@ -17,36 +17,6 @@ __all__ = ["MCP_TASKS_EXTENSION", "TasksBinding"]
 
 MCP_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 
-_SOURCE = (
-    "https://github.com/modelcontextprotocol/ext-tasks/blob/"
-    "cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json"
-)
-
-
-def _task_id(params: Mapping[str, Any]) -> str:
-    task_id = params.get("taskId")
-    if not isinstance(task_id, str) or not task_id:
-        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing or invalid taskId"))
-    return task_id
-
-
-def _task_fields(task: TaskRecord) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "taskId": task.task_id,
-        "status": task.status,
-        "createdAt": task.created_at_iso,
-        "lastUpdatedAt": task.last_updated_at_iso,
-        "ttlMs": task.ttl_ms,
-        "pollIntervalMs": task.poll_interval_ms,
-    }
-    if task.status_message is not None:
-        result["statusMessage"] = task.status_message
-    return result
-
-
-def _missing_task() -> JSONRPCException:
-    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Task not found"))
-
 
 class TasksBinding:
     """Project caller-owned task operations onto the dated beta wire contract."""
@@ -137,3 +107,34 @@ class TasksBinding:
         if changed and self._cancel_execution is not None:
             await maybe_await(self._cancel_execution(task_id, None))
         return {"resultType": "complete"}
+
+
+_SOURCE = (
+    "https://github.com/modelcontextprotocol/ext-tasks/blob/"
+    "cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json"
+)
+
+
+def _task_id(params: Mapping[str, Any]) -> str:
+    task_id = params.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing or invalid taskId"))
+    return task_id
+
+
+def _task_fields(task: TaskRecord) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "taskId": task.task_id,
+        "status": task.status,
+        "createdAt": task.created_at_iso,
+        "lastUpdatedAt": task.last_updated_at_iso,
+        "ttlMs": task.ttl_ms,
+        "pollIntervalMs": task.poll_interval_ms,
+    }
+    if task.status_message is not None:
+        result["statusMessage"] = task.status_message
+    return result
+
+
+def _missing_task() -> JSONRPCException:
+    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Task not found"))

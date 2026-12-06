@@ -10,13 +10,17 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope
 
+__all__ = [
+    "SERVER_VARIANTS_EXTENSION",
+    "SERVER_VARIANTS_REVISION",
+    "SERVER_VARIANT_META",
+    "ServerVariant",
+    "VariantsBinding",
+]
+
 SERVER_VARIANTS_EXTENSION = "io.modelcontextprotocol/server-variants"
 SERVER_VARIANTS_REVISION = "cfc05d6f5eb8829f9896d44a6d47360bd15c3b5c"
 SERVER_VARIANT_META = "io.modelcontextprotocol/server-variant"
-_VARIANTS_SOURCE = (
-    "https://github.com/modelcontextprotocol/experimental-ext-variants/blob/"
-    f"{SERVER_VARIANTS_REVISION}/go/sdk/variants/server_test.go"
-)
 
 type VariantAuthorizer = Callable[[str, AgentContext], bool]
 
@@ -108,10 +112,7 @@ class VariantsBinding:
         return ExtensionCatalogScope(tools=profile.tools, resources=profile.resources)
 
 
-__all__ = [
-    "SERVER_VARIANTS_EXTENSION",
-    "SERVER_VARIANTS_REVISION",
-    "SERVER_VARIANT_META",
-    "ServerVariant",
-    "VariantsBinding",
-]
+_VARIANTS_SOURCE = (
+    "https://github.com/modelcontextprotocol/experimental-ext-variants/blob/"
+    f"{SERVER_VARIANTS_REVISION}/go/sdk/variants/server_test.go"
+)

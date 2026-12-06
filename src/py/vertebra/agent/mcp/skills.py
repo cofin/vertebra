@@ -28,9 +28,22 @@ from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import import_optional
 
+__all__ = [
+    "SKILL_FILE_NAME",
+    "SKILL_URI_PREFIX",
+    "FilesystemSkillSource",
+    "MCPSkillsConfig",
+    "Skill",
+    "SkillAccessError",
+    "SkillCatalog",
+    "SkillFile",
+    "SkillIntegrityError",
+    "SkillSource",
+    "parse_skill_frontmatter",
+]
+
 SKILL_URI_PREFIX: str = "skill://"
 SKILL_FILE_NAME: str = "SKILL.md"
-_MAX_FRONTMATTER_CHARS = 128 * 1024
 
 type SkillResourceAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
@@ -216,85 +229,14 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return data, body
 
 
-@lru_cache(maxsize=1)
-def _json_yaml_loader() -> type[Any]:
-    """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
-    yaml_mod: Any = import_optional("yaml")
-    assert yaml_mod is not None
-    base_loader: Any = yaml_mod.SafeLoader
-    alias_event: Any = yaml_mod.AliasEvent
-    composer_error: Any = yaml_mod.composer.ComposerError
-
-    resolvers = {
-        key: [
-            (tag, pattern)
-            for tag, pattern in values
-            if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp")
-        ]
-        for key, values in base_loader.yaml_implicit_resolvers.items()
-    }
-
-    def _compose_node(self: Any, parent: Any, index: Any) -> Any:
-        if self.check_event(alias_event):
-            raise composer_error(
-                None,
-                None,
-                "YAML aliases are not allowed",
-                self.peek_event().start_mark,
-            )
-        return base_loader.compose_node(self, parent, index)
-
-    loader: Any = type(
-        "_NoAliasSafeLoader",
-        (base_loader,),
-        {"yaml_implicit_resolvers": resolvers, "compose_node": _compose_node},
-    )
-    loader.add_implicit_resolver(
-        "tag:yaml.org,2002:bool",
-        re.compile(r"^(?:true|false)$", re.IGNORECASE),
-        "tTfF",
-    )
-    return cast(type[Any], loader)
-
-
 def has_invalid_skill_uri_chars(value: str) -> bool:
     """Return True when a skill name, path, or URI contains control or reserved query/fragment characters."""
     return any(ord(ch) < 32 or ord(ch) == 127 or ch in "?#\\" for ch in value)
 
 
-def _has_symlink_ancestor(path: Path, root: Path) -> bool:
-    """Return True when ``path`` or any directory between ``root`` and ``path`` is a symlink."""
-    if not path.is_relative_to(root):
-        return True
-    current = path
-    while current != root:
-        if current.is_symlink():
-            return True
-        parent = current.parent
-        if parent == current:
-            return True
-        current = parent
-    return root.is_symlink()
-
-
 def is_json_skill_metadata(value: dict[str, Any]) -> bool:
     """Test whether skill metadata is an acyclic bounded JSON mapping."""
     return _is_json_value(value, [16_384])
-
-
-def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
-    budget[0] -= 1
-    if budget[0] < 0 or depth > 64:
-        return False
-    if type(value) in (type(None), str, bool, int):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, list):
-        return all(_is_json_value(item, budget, depth + 1) for item in value)
-    if isinstance(value, dict):
-        return all(isinstance(key, str) and _is_json_value(item, budget, depth + 1) for key, item in value.items())
-    return False
 
 
 def describe_skill_file(path: str, content: bytes, *, real_path: str | None = None) -> SkillFile:
@@ -310,30 +252,6 @@ def describe_skill_file(path: str, content: bytes, *, real_path: str | None = No
         content_bytes=content if real_path is None else None,
         real_path=real_path,
     )
-
-
-def _read_local_file(path: Path, limit: int) -> bytes:
-    """Open a regular file below its lexical path without following symlinks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
-        if path.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
-            raise SkillAccessError("Skill resource is not a regular file")
-        if path.resolve(strict=True) != path:
-            raise SkillAccessError("Skill file path has changed")
-        with path.open("rb") as stream:
-            return stream.read(limit + 1)
-    directory_flags = flags | os.O_DIRECTORY
-    with ExitStack() as stack:
-        directory_fd = os.open(path.anchor, directory_flags)
-        stack.callback(os.close, directory_fd)
-        for part in path.parts[1:-1]:
-            directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
-            stack.callback(os.close, directory_fd)
-        file_fd = os.open(path.name, flags, dir_fd=directory_fd)
-        with os.fdopen(file_fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise SkillAccessError("Skill resource is not a regular file")
-            return stream.read(limit + 1)
 
 
 class FilesystemSkillSource:
@@ -488,6 +406,11 @@ class SkillCatalog:
         source_skills = self._load_from_sources() if (self._sources and not skills) else {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
 
+    @property
+    def generation(self) -> int:
+        """Return the change counter, increased once per catalog change before listeners run."""
+        return self._generation
+
     @classmethod
     def coerce(
         cls,
@@ -522,11 +445,6 @@ class SkillCatalog:
             if hasattr(src, "load_skills") and callable(src.load_skills):
                 sources.append(src)
         return cls(telemetry=telemetry, sources=sources, config=config)
-
-    @property
-    def generation(self) -> int:
-        """Return the change counter, increased once per catalog change before listeners run."""
-        return self._generation
 
     def add_listener(self, listener: Callable[..., Any]) -> None:
         """Register a listener invoked when the skill catalog changes.
@@ -794,16 +712,99 @@ def _resolve_skill_base_path(raw_path: str | Path) -> Path:
     return candidate
 
 
-__all__ = [
-    "FilesystemSkillSource",
-    "MCPSkillsConfig",
-    "SKILL_FILE_NAME",
-    "SKILL_URI_PREFIX",
-    "Skill",
-    "SkillAccessError",
-    "SkillCatalog",
-    "SkillFile",
-    "SkillIntegrityError",
-    "SkillSource",
-    "parse_skill_frontmatter",
-]
+_MAX_FRONTMATTER_CHARS = 128 * 1024
+
+
+@lru_cache(maxsize=1)
+def _json_yaml_loader() -> type[Any]:
+    """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
+    yaml_mod: Any = import_optional("yaml")
+    assert yaml_mod is not None
+    base_loader: Any = yaml_mod.SafeLoader
+    alias_event: Any = yaml_mod.AliasEvent
+    composer_error: Any = yaml_mod.composer.ComposerError
+
+    resolvers = {
+        key: [
+            (tag, pattern)
+            for tag, pattern in values
+            if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp")
+        ]
+        for key, values in base_loader.yaml_implicit_resolvers.items()
+    }
+
+    def _compose_node(self: Any, parent: Any, index: Any) -> Any:
+        if self.check_event(alias_event):
+            raise composer_error(
+                None,
+                None,
+                "YAML aliases are not allowed",
+                self.peek_event().start_mark,
+            )
+        return base_loader.compose_node(self, parent, index)
+
+    loader: Any = type(
+        "_NoAliasSafeLoader",
+        (base_loader,),
+        {"yaml_implicit_resolvers": resolvers, "compose_node": _compose_node},
+    )
+    loader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|false)$", re.IGNORECASE),
+        "tTfF",
+    )
+    return cast(type[Any], loader)
+
+
+def _has_symlink_ancestor(path: Path, root: Path) -> bool:
+    """Return True when ``path`` or any directory between ``root`` and ``path`` is a symlink."""
+    if not path.is_relative_to(root):
+        return True
+    current = path
+    while current != root:
+        if current.is_symlink():
+            return True
+        parent = current.parent
+        if parent == current:
+            return True
+        current = parent
+    return root.is_symlink()
+
+
+def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 64:
+        return False
+    if type(value) in (type(None), str, bool, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_is_json_value(item, budget, depth + 1) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_value(item, budget, depth + 1) for key, item in value.items())
+    return False
+
+
+def _read_local_file(path: Path, limit: int) -> bytes:
+    """Open a regular file below its lexical path without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        if path.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
+            raise SkillAccessError("Skill resource is not a regular file")
+        if path.resolve(strict=True) != path:
+            raise SkillAccessError("Skill file path has changed")
+        with path.open("rb") as stream:
+            return stream.read(limit + 1)
+    directory_flags = flags | os.O_DIRECTORY
+    with ExitStack() as stack:
+        directory_fd = os.open(path.anchor, directory_flags)
+        stack.callback(os.close, directory_fd)
+        for part in path.parts[1:-1]:
+            directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            stack.callback(os.close, directory_fd)
+        file_fd = os.open(path.name, flags, dir_fd=directory_fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise SkillAccessError("Skill resource is not a regular file")
+            return stream.read(limit + 1)
