@@ -8,10 +8,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule};
 use vertebra_core::gcp_auth::{
-    GCP_TOKEN_CACHE_CAPSULE_NAME, GcpRefreshCompleteFn, GcpTokenCache as NativeGcpTokenCache,
-    GcpTokenCacheCapsule, GcpTokenSnapshot as NativeGcpTokenSnapshot,
-    gcp_http2_post as native_gcp_http2_post, gcp_http2_request as native_gcp_http2_request,
-    invoke_capsule_refresh_on_runtime, validate_gcp_http_method,
+    GCP_TOKEN_CACHE_CAPSULE_NAME, GcpRefreshCompleteFn, GcpTokenCache, GcpTokenCacheCapsule,
+    GcpTokenSnapshot, gcp_http2_post, gcp_http2_request, invoke_capsule_refresh_on_runtime,
+    validate_gcp_http_method,
 };
 use vertebra_core::util::unix_now_ms;
 
@@ -19,7 +18,7 @@ use crate::async_bridge::{TaskAwaitable, block_on_db, db_runtime_handle, spawn_r
 use crate::errors::{auth_error_to_py, exception_types};
 
 // SAFETY: C-ABI callback registered inside `GcpTokenCacheCapsule`; callers must supply a live
-// `Arc<NativeGcpTokenCache>` pointer as `ctx`, valid `out_ctx`, and valid `complete_cb` pointer.
+// `Arc<GcpTokenCache>` pointer as `ctx`, valid `out_ctx`, and valid `complete_cb` pointer.
 unsafe extern "C" fn refresh_token_cache_on_db_runtime(
     ctx: *const c_void,
     force_refresh: bool,
@@ -35,7 +34,7 @@ unsafe extern "C" fn refresh_token_cache_on_db_runtime(
 
 fn build_token_cache_pycapsule(
     py: Python<'_>,
-    cache: &Arc<NativeGcpTokenCache>,
+    cache: &Arc<GcpTokenCache>,
 ) -> PyResult<Py<PyCapsule>> {
     let capsule = GcpTokenCacheCapsule::new(Arc::clone(cache), refresh_token_cache_on_db_runtime);
     Ok(PyCapsule::new_with_value(py, capsule, GCP_TOKEN_CACHE_CAPSULE_NAME)?.unbind())
@@ -55,8 +54,8 @@ pub struct PyGcpTokenSnapshot {
     pub quota_project_id: Option<String>,
 }
 
-impl From<&NativeGcpTokenSnapshot> for PyGcpTokenSnapshot {
-    fn from(value: &NativeGcpTokenSnapshot) -> Self {
+impl From<&GcpTokenSnapshot> for PyGcpTokenSnapshot {
+    fn from(value: &GcpTokenSnapshot) -> Self {
         Self {
             access_token: value.access_token.clone(),
             expires_at_unix_ms: value.expires_at_unix_ms,
@@ -97,7 +96,7 @@ fn build_token_cache(
     options: Option<HashMap<String, String>>,
     scopes: Option<Vec<String>>,
     allow_ambient_adc: bool,
-) -> PyResult<Arc<NativeGcpTokenCache>> {
+) -> PyResult<Arc<GcpTokenCache>> {
     let mut opts = options.unwrap_or_default();
     if !allow_ambient_adc {
         opts.entry("allow_ambient_adc".to_string())
@@ -109,7 +108,7 @@ fn build_token_cache(
     let effective_scopes: &[&str] = scopes_vec
         .as_deref()
         .unwrap_or(vertebra_core::gcp_auth::DEFAULT_GCP_SCOPES);
-    py.detach(|| NativeGcpTokenCache::from_options_result(&opts, effective_scopes))
+    py.detach(|| GcpTokenCache::from_options_result(&opts, effective_scopes))
         .map_err(|err| {
             PyValueError::new_err(format!(
                 "unable to configure GcpTokenCache from options: {err}"
@@ -120,11 +119,11 @@ fn build_token_cache(
 /// Synchronous lock-free Google Cloud OAuth2 token cache with single-flight refresh.
 #[pyclass(name = "SyncGcpTokenCache", frozen, immutable_type)]
 pub struct PySyncGcpTokenCache {
-    inner: Arc<NativeGcpTokenCache>,
+    inner: Arc<GcpTokenCache>,
 }
 
 impl PySyncGcpTokenCache {
-    pub fn inner(&self) -> &Arc<NativeGcpTokenCache> {
+    pub fn inner(&self) -> &Arc<GcpTokenCache> {
         &self.inner
     }
 }
@@ -228,11 +227,11 @@ impl PySyncGcpTokenCache {
 /// Asynchronous lock-free Google Cloud OAuth2 token cache returning `TaskAwaitable`.
 #[pyclass(name = "AsyncGcpTokenCache", frozen, immutable_type)]
 pub struct PyAsyncGcpTokenCache {
-    inner: Arc<NativeGcpTokenCache>,
+    inner: Arc<GcpTokenCache>,
 }
 
 impl PyAsyncGcpTokenCache {
-    pub fn inner(&self) -> &Arc<NativeGcpTokenCache> {
+    pub fn inner(&self) -> &Arc<GcpTokenCache> {
         &self.inner
     }
 }
@@ -344,9 +343,9 @@ pub fn gcp_http2_post_sync<'py>(
     let payload = body.to_vec();
     let (status, resp_headers, resp_body) = py
         .detach(|| {
-            block_on_db(async move {
-                native_gcp_http2_post(&url_owned, &headers, payload, timeout_ms).await
-            })
+            block_on_db(
+                async move { gcp_http2_post(&url_owned, &headers, payload, timeout_ms).await },
+            )
         })
         .map_err(|e| auth_error_to_py(py, e))?;
     Ok((status, resp_headers, PyBytes::new(py, &resp_body)))
@@ -398,7 +397,7 @@ pub fn gcp_http2_post_async(
 ) -> PyResult<TaskAwaitable> {
     spawn_rust_db_task(
         py,
-        async move { native_gcp_http2_post(&url, &headers, body, timeout_ms).await },
+        async move { gcp_http2_post(&url, &headers, body, timeout_ms).await },
         |py, (status, resp_headers, resp_body)| {
             let tuple = (status, resp_headers, PyBytes::new(py, &resp_body)).into_pyobject(py)?;
             Ok(tuple.into_any().unbind())
@@ -424,7 +423,7 @@ pub fn gcp_http2_request_sync<'py>(
     let (status, resp_headers, resp_body) = py
         .detach(|| {
             block_on_db(async move {
-                native_gcp_http2_request(
+                gcp_http2_request(
                     normalized_method,
                     &url_owned,
                     &headers,
@@ -452,9 +451,7 @@ pub fn gcp_http2_request_async(
     let (normalized_method, timeout_u64) = validate_request_args(method, timeout_ms)?;
     spawn_rust_db_task(
         py,
-        async move {
-            native_gcp_http2_request(normalized_method, &url, &headers, body, timeout_u64).await
-        },
+        async move { gcp_http2_request(normalized_method, &url, &headers, body, timeout_u64).await },
         |py, (status, resp_headers, resp_body)| {
             let tuple = (status, resp_headers, PyBytes::new(py, &resp_body)).into_pyobject(py)?;
             Ok(tuple.into_any().unbind())
@@ -499,7 +496,7 @@ mod tests {
                 "application/grpc+proto".to_string(),
             );
             let url = format!("http://{addr}/google.ai.generativelanguage.v1beta.GenerativeService/BatchEmbedContents");
-            let out = native_gcp_http2_post(&url, &headers, vec![0, 0, 0, 0, 0], 5_000).await?;
+            let out = gcp_http2_post(&url, &headers, vec![0, 0, 0, 0, 0], 5_000).await?;
             let _ = server.await;
             Ok::<_, String>(out)
         })
@@ -548,9 +545,9 @@ mod tests {
             headers.insert("x-custom-hdr".to_string(), "val-1".to_string());
             let base = format!("http://{addr}/v1/entryGroups");
 
-            let get_res = native_gcp_http2_request("get", &base, &headers, None, 5_000).await?;
-            let del_res = native_gcp_http2_request("Delete", &base, &headers, None, 5_000).await?;
-            let post_res = native_gcp_http2_request(
+            let get_res = gcp_http2_request("get", &base, &headers, None, 5_000).await?;
+            let del_res = gcp_http2_request("Delete", &base, &headers, None, 5_000).await?;
+            let post_res = gcp_http2_request(
                 "POST",
                 &base,
                 &headers,
@@ -558,7 +555,7 @@ mod tests {
                 5_000,
             )
             .await?;
-            let patch_res = native_gcp_http2_request(
+            let patch_res = gcp_http2_request(
                 "patch",
                 &base,
                 &headers,
@@ -566,7 +563,7 @@ mod tests {
                 5_000,
             )
             .await?;
-            let put_res = native_gcp_http2_request(
+            let put_res = gcp_http2_request(
                 "PUT",
                 &base,
                 &headers,
@@ -624,8 +621,7 @@ mod tests {
 
         let err = block_on_db(async {
             let headers = HashMap::new();
-            native_gcp_http2_request("TRACE", "http://127.0.0.1:9/unused", &headers, None, 1_000)
-                .await
+            gcp_http2_request("TRACE", "http://127.0.0.1:9/unused", &headers, None, 1_000).await
         })
         .unwrap_err();
         assert!(err.contains("unsupported HTTP method"));
@@ -640,7 +636,7 @@ mod tests {
         let url = format!("http://{addr}/unreachable");
         let err = block_on_db(async {
             let headers = HashMap::new();
-            native_gcp_http2_request("GET", &url, &headers, None, 2_000).await
+            gcp_http2_request("GET", &url, &headers, None, 2_000).await
         })
         .unwrap_err();
         assert!(err.contains("GCP HTTP/2 GET"));

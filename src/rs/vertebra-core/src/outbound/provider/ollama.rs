@@ -41,7 +41,7 @@ struct Message<'a> {
 }
 
 #[derive(Deserialize)]
-struct NativeCall<'a> {
+struct OllamaToolCall<'a> {
     #[serde(borrow)]
     id: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -67,7 +67,7 @@ enum DoneReason {
 #[derive(Default)]
 pub(super) struct OllamaState {
     thinking: String,
-    native_calls: Vec<Box<RawValue>>,
+    raw_tool_calls: Vec<Box<RawValue>>,
     response_model: Option<String>,
     done: bool,
     done_reason: DoneReason,
@@ -82,7 +82,7 @@ fn build_call(raw: &RawValue) -> Result<ToolCall, ProviderError> {
     if !is_object(raw.get().as_bytes()) {
         return Err(invalid);
     }
-    let call: NativeCall<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid.clone())?;
+    let call: OllamaToolCall<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid.clone())?;
     let function: Function<'_> = match call.function.filter(|f| f.get() != "null") {
         Some(f) if is_object(f.get().as_bytes()) => {
             serde_json::from_str(f.get()).map_err(|_| invalid.clone())?
@@ -141,7 +141,7 @@ impl DialectState for OllamaState {
             if let Some(calls) = message.tool_calls.filter(|c| c.get() != "null") {
                 let calls: Vec<Box<RawValue>> = serde_json::from_str(calls.get())
                     .map_err(|_| ProviderError::Stream(INVALID_CALL))?;
-                self.native_calls.extend(calls);
+                self.raw_tool_calls.extend(calls);
             }
             if let Some(text) = raw_str(message.content).filter(|t| !t.is_empty()) {
                 out.push(Delta::text(text));
@@ -185,7 +185,7 @@ impl DialectState for OllamaState {
         };
         let mut tool_calls = Vec::new();
         if complete {
-            for raw in &self.native_calls {
+            for raw in &self.raw_tool_calls {
                 tool_calls.push(build_call(raw)?);
             }
             let mut seen = std::collections::HashSet::new();
@@ -196,18 +196,18 @@ impl DialectState for OllamaState {
             }
         }
         let mut replay = None;
-        if complete && (!self.thinking.is_empty() || !self.native_calls.is_empty()) {
+        if complete && (!self.thinking.is_empty() || !self.raw_tool_calls.is_empty()) {
             let mut json = String::from("{");
             if !self.thinking.is_empty() {
                 json.push_str("\"thinking\":");
                 push_json_str(&mut json, &self.thinking);
             }
-            if !self.native_calls.is_empty() {
+            if !self.raw_tool_calls.is_empty() {
                 if json.len() > 1 {
                     json.push(',');
                 }
                 json.push_str("\"tool_calls\":");
-                push_json_array(&mut json, self.native_calls.iter().map(|c| c.get()));
+                push_json_array(&mut json, self.raw_tool_calls.iter().map(|c| c.get()));
             }
             json.push('}');
             replay = Some(json.into_bytes());

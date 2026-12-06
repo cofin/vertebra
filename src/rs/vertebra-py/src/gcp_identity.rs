@@ -4,8 +4,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vertebra_core::gcp_identity::{
-    GcpIdTokenCache as NativeGcpIdTokenCache, GcpIdTokenSnapshot as NativeGcpIdTokenSnapshot,
-    validate_id_token_audience,
+    GcpIdTokenCache, GcpIdTokenSnapshot, validate_id_token_audience,
 };
 use vertebra_core::util::unix_now_ms;
 
@@ -25,8 +24,8 @@ pub struct PyGcpIdTokenSnapshot {
     pub generation: u64,
 }
 
-impl From<&NativeGcpIdTokenSnapshot> for PyGcpIdTokenSnapshot {
-    fn from(snap: &NativeGcpIdTokenSnapshot) -> Self {
+impl From<&GcpIdTokenSnapshot> for PyGcpIdTokenSnapshot {
+    fn from(snap: &GcpIdTokenSnapshot) -> Self {
         Self {
             id_token: snap.id_token.clone(),
             audience: snap.audience.clone(),
@@ -61,18 +60,18 @@ fn build_id_token_cache(
     py: Python<'_>,
     options: Option<HashMap<String, String>>,
     allow_ambient_adc: bool,
-) -> PyResult<Arc<NativeGcpIdTokenCache>> {
+) -> PyResult<Arc<GcpIdTokenCache>> {
     let mut opts = options.unwrap_or_default();
     if !allow_ambient_adc {
         opts.insert("allow_ambient_adc".to_string(), "false".to_string());
     }
-    py.detach(|| NativeGcpIdTokenCache::from_options(&opts))
+    py.detach(|| GcpIdTokenCache::from_options(&opts))
         .map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "SyncGcpIdTokenCache", frozen, immutable_type)]
 pub struct PySyncGcpIdTokenCache {
-    inner: Arc<NativeGcpIdTokenCache>,
+    inner: Arc<GcpIdTokenCache>,
 }
 
 #[pymethods]
@@ -139,7 +138,7 @@ impl PySyncGcpIdTokenCache {
 
 #[pyclass(name = "AsyncGcpIdTokenCache", frozen, immutable_type)]
 pub struct PyAsyncGcpIdTokenCache {
-    inner: Arc<NativeGcpIdTokenCache>,
+    inner: Arc<GcpIdTokenCache>,
 }
 
 #[pymethods]
