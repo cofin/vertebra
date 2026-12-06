@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, cast
 
 from sqlspec.config import ADKConfig
@@ -24,8 +23,11 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    WriteThenSelectStatements,
     adk_settings,
     ensure_utc,
+    explicit_write_tx_async,
+    explicit_write_tx_sync,
     item_embedding,
     merge_scoped_state,
     resolve_json_codecs,
@@ -46,6 +48,8 @@ from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
     from sqlspec.extensions.adk.converters import merge_scoped_state
@@ -247,6 +251,8 @@ class _MySQLADKSessionSQLMixin:
 
     __slots__ = ()
 
+    _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created MySQL ADK session {session_id}"
+
     _config: Any
     _session_table: str
     _events_table: str
@@ -257,6 +263,12 @@ class _MySQLADKSessionSQLMixin:
     _owner_id_column_name: str | None
     _json_serializer: Any
     _json_deserializer: Any
+
+    if TYPE_CHECKING:
+
+        def _commit_sync(self, driver: Any) -> None: ...
+
+        async def _commit_async(self, driver: Any) -> None: ...
 
     def _build_sessions_ddl(self) -> str:
         adk_cfg = adk_settings(self._config)
@@ -628,6 +640,73 @@ class _MySQLADKSessionSQLMixin:
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
+    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+        return explicit_write_tx_sync(driver, self._commit_sync)
+
+    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+        return explicit_write_tx_async(driver, self._commit_async)
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> WriteThenSelectStatements:
+        _ = now
+        insert_sql, insert_params = self._create_session_sql_and_params(
+            session_id, app_name, user_id, dict(state), owner_id
+        )
+        return WriteThenSelectStatements(
+            write_sql=insert_sql,
+            write_params=insert_params,
+            select_sql=self._get_session_select_sql(),
+            select_params=(app_name, user_id, session_id),
+        )
+
+    def _get_session_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str
+    ) -> tuple[str, tuple[str, str, str]]:
+        return self._get_session_select_sql(), (app_name, user_id, session_id)
+
+    def _get_session_renew_plan(
+        self, app_name: str, user_id: str, session_id: str, now: Any
+    ) -> WriteThenSelectStatements:
+        _ = now
+        return WriteThenSelectStatements(
+            write_sql=self._get_session_touch_sql(),
+            write_params=(app_name, user_id, session_id),
+            select_sql=self._get_session_select_sql(),
+            select_params=(app_name, user_id, session_id),
+        )
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> WriteThenSelectStatements:
+        _ = now
+        return WriteThenSelectStatements(
+            write_sql=self._update_session_state_sql(),
+            write_params=(self._json_serializer(dict(state)), app_name, user_id, session_id),
+            select_sql=self._get_session_select_sql(),
+            select_params=(app_name, user_id, session_id),
+        )
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, tuple[str]]:
+        return self._select_app_state_sql(), (app_name,)
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, tuple[str, str]]:
+        return self._select_user_state_sql(), (app_name, user_id)
+
+    def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
+        return mysql_json_dict(raw, deserializer=self._json_deserializer)
+
 
 class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous MySQL/MariaDB ADK session, event, state, and metadata store using ``?`` binds."""
@@ -643,15 +722,10 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
-    def _select_app_state_sync(self, driver: Any, app_name: str) -> dict[str, Any] | None:
-        row = driver.select_one_or_none(self._select_app_state_sql(), app_name)
-        return mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-
-    def _select_user_state_sync(self, driver: Any, app_name: str, user_id: str) -> dict[str, Any] | None:
-        row = driver.select_one_or_none(self._select_user_state_sql(), app_name, user_id)
-        return mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-
-    def _apply_app_state_delta_sync(self, driver: Any, app_name: str, delta: Mapping[str, Any]) -> dict[str, Any]:
+    def _merge_app_state_delta_sync(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
         driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
@@ -659,151 +733,21 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
         driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
         return merged
 
-    def _apply_user_state_delta_sync(
+    def _merge_user_state_delta_sync(
         self,
         driver: Any,
         app_name: str,
         user_id: str,
         delta: Mapping[str, Any],
+        now: Any,
     ) -> dict[str, Any]:
+        _ = now
         driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
         merged = {**current, **delta}
         driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
         return merged
-
-    def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Create a new ADK session row and atomically apply/read scoped state."""
-        insert_sql, insert_params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
-        select_sql = self._get_session_select_sql()
-        with self._config.provide_session() as driver:
-            driver.begin()
-            try:
-                driver.execute(insert_sql, *insert_params)
-                row = driver.select_one_or_none(select_sql, app_name, user_id, session_id)
-                if row is None:
-                    msg = f"Failed to reload newly created MySQL ADK session {session_id}"
-                    raise RuntimeError(msg)
-                resolved_app = (
-                    self._apply_app_state_delta_sync(driver, app_name, app_state_delta)
-                    if app_state_delta
-                    else self._select_app_state_sync(driver, app_name)
-                )
-                resolved_user = (
-                    self._apply_user_state_delta_sync(driver, app_name, user_id, user_state_delta)
-                    if user_state_delta
-                    else self._select_user_state_sync(driver, app_name, user_id)
-                )
-                driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    driver.rollback()
-                raise
-        session = _row_to_session(row, deserializer=self._json_deserializer)
-        session["state"] = merge_scoped_state(session["state"], resolved_app, resolved_user)
-        return session
-
-    def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Fetch an ADK session by composite key and optionally touch ``update_time``."""
-        should_renew = self._is_renewal_requested(renew_for)
-        try:
-            with self._provide_replica_session(primary=should_renew) as driver:
-                if should_renew:
-                    driver.execute(self._get_session_touch_sql(), app_name, user_id, session_id)
-                    driver.commit()
-                row = driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return _row_to_session(row, deserializer=self._json_deserializer) if row is not None else None
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event and merge session, app, and user state deltas."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        insert_sql, insert_params = self._insert_event_sql_and_params(event_record)
-        with self._config.provide_session() as driver:
-            driver.begin()
-            try:
-                driver.execute(
-                    self._update_session_state_sql(),
-                    self._json_serializer(state),
-                    app_name,
-                    user_id,
-                    session_id,
-                )
-                row = driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-                if row is None:
-                    msg = f"Session {session_id} not found during append_event_and_update_state."
-                    raise ValueError(msg)
-                driver.execute(insert_sql, *insert_params)
-                merged_app = (
-                    self._apply_app_state_delta_sync(driver, app_name, app_state_delta) if app_state_delta else None
-                )
-                merged_user = (
-                    self._apply_user_state_delta_sync(driver, app_name, user_id, user_state_delta)
-                    if user_state_delta
-                    else None
-                )
-                driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    driver.rollback()
-                raise
-        session = _row_to_session(row, deserializer=self._json_deserializer)
-        if merged_app is not None or merged_user is not None:
-            session["state"] = merge_scoped_state(session["state"], merged_app, merged_user)
-        return session
-
-    def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Return app-scoped ADK state for ``app_name``."""
-        try:
-            with self._config.provide_session() as driver:
-                row = driver.select_one_or_none(self._select_app_state_sql(), app_name)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return mysql_json_dict(row["state"], deserializer=self._json_deserializer) if row is not None else None
-
-    def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Return user-scoped ADK state for ``(app_name, user_id)``."""
-        try:
-            with self._config.provide_session() as driver:
-                row = driver.select_one_or_none(self._select_user_state_sql(), app_name, user_id)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return mysql_json_dict(row["state"], deserializer=self._json_deserializer) if row is not None else None
 
 
 class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
@@ -820,17 +764,10 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
-    async def _select_app_state_async(self, driver: Any, app_name: str) -> dict[str, Any] | None:
-        row = await driver.select_one_or_none(self._select_app_state_sql(), app_name)
-        return mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-
-    async def _select_user_state_async(self, driver: Any, app_name: str, user_id: str) -> dict[str, Any] | None:
-        row = await driver.select_one_or_none(self._select_user_state_sql(), app_name, user_id)
-        return mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-
-    async def _apply_app_state_delta_async(
-        self, driver: Any, app_name: str, delta: Mapping[str, Any]
+    async def _merge_app_state_delta_async(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
+        _ = now
         await driver.execute(self._ensure_app_state_row_sql(), app_name, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
@@ -838,153 +775,21 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
         await driver.execute(self._update_app_state_sql(), self._json_serializer(merged), app_name)
         return merged
 
-    async def _apply_user_state_delta_async(
+    async def _merge_user_state_delta_async(
         self,
         driver: Any,
         app_name: str,
         user_id: str,
         delta: Mapping[str, Any],
+        now: Any,
     ) -> dict[str, Any]:
+        _ = now
         await driver.execute(self._ensure_user_state_row_sql(), app_name, user_id, self._json_serializer({}))
         row = await driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         current = mysql_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else {}
         merged = {**current, **delta}
         await driver.execute(self._update_user_state_sql(), self._json_serializer(merged), app_name, user_id)
         return merged
-
-    async def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Create a new ADK session row asynchronously and atomically apply/read scoped state."""
-        insert_sql, insert_params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
-        select_sql = self._get_session_select_sql()
-        async with self._config.provide_session() as driver:
-            await driver.begin()
-            try:
-                await driver.execute(insert_sql, *insert_params)
-                row = await driver.select_one_or_none(select_sql, app_name, user_id, session_id)
-                if row is None:
-                    msg = f"Failed to reload newly created MySQL ADK session {session_id}"
-                    raise RuntimeError(msg)
-                resolved_app = (
-                    await self._apply_app_state_delta_async(driver, app_name, app_state_delta)
-                    if app_state_delta
-                    else await self._select_app_state_async(driver, app_name)
-                )
-                resolved_user = (
-                    await self._apply_user_state_delta_async(driver, app_name, user_id, user_state_delta)
-                    if user_state_delta
-                    else await self._select_user_state_async(driver, app_name, user_id)
-                )
-                await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await driver.rollback()
-                raise
-        session = _row_to_session(row, deserializer=self._json_deserializer)
-        session["state"] = merge_scoped_state(session["state"], resolved_app, resolved_user)
-        return session
-
-    async def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Fetch an ADK session asynchronously and optionally renew ``update_time``."""
-        should_renew = self._is_renewal_requested(renew_for)
-        try:
-            async with self._provide_replica_session(primary=should_renew) as driver:
-                if should_renew:
-                    await driver.execute(self._get_session_touch_sql(), app_name, user_id, session_id)
-                    await driver.commit()
-                row = await driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return _row_to_session(row, deserializer=self._json_deserializer) if row is not None else None
-
-    async def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event and merge session, app, and user state deltas asynchronously."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        insert_sql, insert_params = self._insert_event_sql_and_params(event_record)
-        async with self._config.provide_session() as driver:
-            await driver.begin()
-            try:
-                await driver.execute(
-                    self._update_session_state_sql(),
-                    self._json_serializer(state),
-                    app_name,
-                    user_id,
-                    session_id,
-                )
-                row = await driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-                if row is None:
-                    msg = f"Session {session_id} not found during append_event_and_update_state."
-                    raise ValueError(msg)
-                await driver.execute(insert_sql, *insert_params)
-                merged_app = (
-                    await self._apply_app_state_delta_async(driver, app_name, app_state_delta)
-                    if app_state_delta
-                    else None
-                )
-                merged_user = (
-                    await self._apply_user_state_delta_async(driver, app_name, user_id, user_state_delta)
-                    if user_state_delta
-                    else None
-                )
-                await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await driver.rollback()
-                raise
-        session = _row_to_session(row, deserializer=self._json_deserializer)
-        if merged_app is not None or merged_user is not None:
-            session["state"] = merge_scoped_state(session["state"], merged_app, merged_user)
-        return session
-
-    async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Return app-scoped ADK state asynchronously."""
-        try:
-            async with self._config.provide_session() as driver:
-                row = await driver.select_one_or_none(self._select_app_state_sql(), app_name)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return mysql_json_dict(row["state"], deserializer=self._json_deserializer) if row is not None else None
-
-    async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Return user-scoped ADK state asynchronously."""
-        try:
-            async with self._config.provide_session() as driver:
-                row = await driver.select_one_or_none(self._select_user_state_sql(), app_name, user_id)
-        except Exception as exc:
-            if is_mysql_table_missing(exc):
-                return None
-            raise
-        return mysql_json_dict(row["state"], deserializer=self._json_deserializer) if row is not None else None
 
 
 def _resolve_memory_init_state(config: Any, default_use_fts: bool) -> tuple[bool, bool, bool, bool, bool]:

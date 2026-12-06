@@ -23,10 +23,14 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKArtifactStore,
     AdapterSyncADKMemoryStore,
     AdapterSyncADKStore,
+    ReturningStatement,
     StoredArtifact,
     StoredMemory,
+    WriteStatement,
     adk_settings,
     ensure_utc,
+    explicit_write_tx_async,
+    explicit_write_tx_sync,
     merge_scoped_state,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
@@ -41,6 +45,8 @@ from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
     from sqlspec.extensions.adk.converters import merge_scoped_state
@@ -288,11 +294,6 @@ def _row_to_artifact_record(row: Mapping[str, Any]) -> StoredArtifact:
     )
 
 
-def _raise_session_not_found(session_id: str) -> None:
-    msg = f"Session not found: {session_id}"
-    raise ValueError(msg)
-
-
 def _embedding_bind_pair(entry: StoredMemory) -> tuple[str | None, str]:
     raw_emb = entry.get("embedding")
     if raw_emb is None:
@@ -306,6 +307,8 @@ class _DuckDBADKSessionSQLMixin:
 
     __slots__ = ()
 
+    _session_not_found_template: ClassVar[str] = "Session not found: {session_id}"
+
     _session_table: str
     _events_table: str
     _app_state_table: str
@@ -314,6 +317,12 @@ class _DuckDBADKSessionSQLMixin:
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
     _config: Any
+
+    if TYPE_CHECKING:
+
+        def _commit_sync(self, driver: Any) -> None: ...
+
+        async def _commit_async(self, driver: Any) -> None: ...
 
     def _session_index_statements(self) -> list[str]:
         session_ref = format_duckdb_identifier(self._session_table)
@@ -722,6 +731,84 @@ class _DuckDBADKSessionSQLMixin:
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
+    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+        return explicit_write_tx_sync(driver, self._commit_sync)
+
+    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+        return explicit_write_tx_async(driver, self._commit_async)
+
+    def _encode_session_timestamp(self, dt: datetime) -> str:
+        return dt.isoformat()
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> WriteStatement:
+        sql, params = self._create_session_sql_and_params(
+            session_id, app_name, user_id, dict(state), owner_id, str(now)
+        )
+        return WriteStatement(sql=sql, params=params)
+
+    def _synthesize_created_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        stored_time: datetime,
+        app_state: dict[str, Any] | None,
+        user_state: dict[str, Any] | None,
+    ) -> StoredSession:
+        return cast(
+            "StoredSession",
+            {
+                "id": session_id,
+                "app_name": app_name,
+                "user_id": user_id,
+                "state": merge_scoped_state(dict(state), app_state, user_state),
+                "create_time": stored_time,
+                "update_time": stored_time,
+            },
+        )
+
+    def _get_session_sql_and_params(
+        self, app_name: str, user_id: str, session_id: str
+    ) -> tuple[str, tuple[str, str, str]]:
+        return self._get_session_select_sql(), (app_name, user_id, session_id)
+
+    def _get_session_renew_plan(self, app_name: str, user_id: str, session_id: str, now: Any) -> ReturningStatement:
+        return ReturningStatement(sql=self._get_session_renew_sql(), params=(now, app_name, user_id, session_id))
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> ReturningStatement:
+        sql, params = self._update_session_returning_sql_and_params(
+            app_name, user_id, session_id, dict(state), str(now)
+        )
+        return ReturningStatement(sql=sql, params=params)
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, tuple[str]]:
+        return self._select_state_sql(self._app_state_table, ("app_name",)), (app_name,)
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, tuple[str, str]]:
+        return self._select_state_sql(self._user_state_table, ("app_name", "user_id")), (app_name, user_id)
+
+    def _row_field(self, row: Any, name: str, index: int = 0) -> Any:
+        return duckdb_row_value(row, name, index)
+
+    def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
+        return duckdb_json_dict(raw) if raw is not None else None
+
 
 class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
     """Synchronous DuckDB ADK session and event store over Vertebra `DuckDBSyncDriver`."""
@@ -755,175 +842,6 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
             driver.commit()
         self.reconcile_schema(assume_existing=True)
 
-    def _select_state_sync(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_values: tuple[Any, ...],
-    ) -> dict[str, Any] | None:
-        try:
-            raw = driver.select_value_or_none(self._select_state_sql(table_name, key_columns), *key_values)
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-        return duckdb_json_dict(raw) if raw is not None else None
-
-    def _apply_state_delta_sync(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_values: tuple[Any, ...],
-        delta: Mapping[str, Any],
-        now_iso: str,
-    ) -> dict[str, Any]:
-        existing = self._select_state_sync(driver, table_name, key_columns, key_values)
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
-        return merged
-
-    def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Create a new ADK session synchronously and merge optional scoped state deltas."""
-        now = datetime.now(UTC)
-        now_iso = now.isoformat()
-        session_state = dict(state)
-        sql, params = self._create_session_sql_and_params(
-            session_id, app_name, user_id, session_state, owner_id, now_iso
-        )
-        with self._config.provide_session() as driver:
-            driver.begin()
-            try:
-                driver.execute(sql, *params)
-                resolved_app = (
-                    self._apply_state_delta_sync(
-                        driver, self._app_state_table, ("app_name",), (app_name,), app_state_delta, now_iso
-                    )
-                    if app_state_delta
-                    else self._select_state_sync(driver, self._app_state_table, ("app_name",), (app_name,))
-                )
-                resolved_user = (
-                    self._apply_state_delta_sync(
-                        driver,
-                        self._user_state_table,
-                        ("app_name", "user_id"),
-                        (app_name, user_id),
-                        user_state_delta,
-                        now_iso,
-                    )
-                    if user_state_delta
-                    else self._select_state_sync(
-                        driver, self._user_state_table, ("app_name", "user_id"), (app_name, user_id)
-                    )
-                )
-                driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    driver.rollback()
-                raise
-        return cast(
-            "StoredSession",
-            {
-                "id": session_id,
-                "app_name": app_name,
-                "user_id": user_id,
-                "state": merge_scoped_state(session_state, resolved_app, resolved_user),
-                "create_time": now,
-                "update_time": now,
-            },
-        )
-
-    def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Fetch an ADK session synchronously, optionally renewing `update_time`."""
-        should_renew = self._is_renewal_requested(renew_for)
-        try:
-            with self._provide_replica_session(primary=renew_for is not None) as driver:
-                if should_renew:
-                    now_iso = datetime.now(UTC).isoformat()
-                    row = driver.select_one_or_none(
-                        self._get_session_renew_sql(), now_iso, app_name, user_id, session_id
-                    )
-                    driver.commit()
-                else:
-                    row = driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-                return _row_to_session(row, deserializer=from_json) if row is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event, update session state, and apply scoped deltas synchronously."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        now_iso = datetime.now(UTC).isoformat()
-        update_sql, update_params = self._update_session_returning_sql_and_params(
-            app_name, user_id, session_id, state, now_iso
-        )
-        insert_sql, insert_params = self._insert_event_sql_and_params(event_record)
-        with self._config.provide_session() as driver:
-            driver.begin()
-            try:
-                row = driver.select_one_or_none(update_sql, *update_params)
-                if row is None:
-                    _raise_session_not_found(session_id)
-                driver.execute(insert_sql, *insert_params)
-                merged_app = (
-                    self._apply_state_delta_sync(
-                        driver, self._app_state_table, ("app_name",), (app_name,), app_state_delta, now_iso
-                    )
-                    if app_state_delta
-                    else None
-                )
-                merged_user = (
-                    self._apply_state_delta_sync(
-                        driver,
-                        self._user_state_table,
-                        ("app_name", "user_id"),
-                        (app_name, user_id),
-                        user_state_delta,
-                        now_iso,
-                    )
-                    if user_state_delta
-                    else None
-                )
-                driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    driver.rollback()
-                raise
-        session_record = _row_to_session(row, deserializer=from_json)
-        session_record["state"] = merge_scoped_state(session_record["state"], merged_app, merged_user)
-        return session_record
-
     def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
         """Delete sessions (and child events) whose `update_time` predates `updated_before`."""
         delete_events_sql, delete_sessions_sql, params = self._delete_idle_sessions_sqls_and_params(
@@ -946,30 +864,6 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
                 return 0
             raise
 
-    def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Return app-scoped ADK state dictionary synchronously."""
-        sql = self._select_state_sql(self._app_state_table, ("app_name",))
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                raw = driver.select_value_or_none(sql, app_name)
-            return duckdb_json_dict(raw) if raw is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
-    def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Return user-scoped ADK state dictionary synchronously."""
-        sql = self._select_state_sql(self._user_state_table, ("app_name", "user_id"))
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                raw = driver.select_value_or_none(sql, app_name, user_id)
-            return duckdb_json_dict(raw) if raw is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
     def get_metadata(self, key: str) -> str | None:
         """Fetch an internal ADK metadata string synchronously."""
         try:
@@ -980,6 +874,38 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
             if is_duckdb_table_missing(exc):
                 return None
             raise
+
+    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+        return self._provide_replica_session(primary=False)
+
+    def _merge_app_state_delta_sync(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        return self._apply_state_delta_sync(driver, self._app_state_table, ("app_name",), (app_name,), delta, str(now))
+
+    def _merge_user_state_delta_sync(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        return self._apply_state_delta_sync(
+            driver, self._user_state_table, ("app_name", "user_id"), (app_name, user_id), delta, str(now)
+        )
+
+    def _apply_state_delta_sync(
+        self,
+        driver: Any,
+        table_name: str,
+        key_columns: tuple[str, ...],
+        key_values: tuple[Any, ...],
+        delta: Mapping[str, Any],
+        now_iso: str,
+    ) -> dict[str, Any]:
+        existing = self._select_state_with_driver_sync(
+            driver, self._select_state_sql(table_name, key_columns), key_values
+        )
+        merged = dict(existing) if existing else {}
+        merged.update(delta)
+        driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
+        return merged
 
 
 class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
@@ -1014,175 +940,6 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
             await driver.commit()
         await self.reconcile_schema(assume_existing=True)
 
-    async def _select_state_async(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_values: tuple[Any, ...],
-    ) -> dict[str, Any] | None:
-        try:
-            raw = await driver.select_value_or_none(self._select_state_sql(table_name, key_columns), *key_values)
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-        return duckdb_json_dict(raw) if raw is not None else None
-
-    async def _apply_state_delta_async(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_values: tuple[Any, ...],
-        delta: Mapping[str, Any],
-        now_iso: str,
-    ) -> dict[str, Any]:
-        existing = await self._select_state_async(driver, table_name, key_columns, key_values)
-        merged = dict(existing) if existing else {}
-        merged.update(delta)
-        await driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
-        return merged
-
-    async def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Create a new ADK session asynchronously and merge optional scoped state deltas."""
-        now = datetime.now(UTC)
-        now_iso = now.isoformat()
-        session_state = dict(state)
-        sql, params = self._create_session_sql_and_params(
-            session_id, app_name, user_id, session_state, owner_id, now_iso
-        )
-        async with self._config.provide_session() as driver:
-            await driver.begin()
-            try:
-                await driver.execute(sql, *params)
-                resolved_app = (
-                    await self._apply_state_delta_async(
-                        driver, self._app_state_table, ("app_name",), (app_name,), app_state_delta, now_iso
-                    )
-                    if app_state_delta
-                    else await self._select_state_async(driver, self._app_state_table, ("app_name",), (app_name,))
-                )
-                resolved_user = (
-                    await self._apply_state_delta_async(
-                        driver,
-                        self._user_state_table,
-                        ("app_name", "user_id"),
-                        (app_name, user_id),
-                        user_state_delta,
-                        now_iso,
-                    )
-                    if user_state_delta
-                    else await self._select_state_async(
-                        driver, self._user_state_table, ("app_name", "user_id"), (app_name, user_id)
-                    )
-                )
-                await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await driver.rollback()
-                raise
-        return cast(
-            "StoredSession",
-            {
-                "id": session_id,
-                "app_name": app_name,
-                "user_id": user_id,
-                "state": merge_scoped_state(session_state, resolved_app, resolved_user),
-                "create_time": now,
-                "update_time": now,
-            },
-        )
-
-    async def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Fetch an ADK session asynchronously, optionally renewing `update_time`."""
-        should_renew = self._is_renewal_requested(renew_for)
-        try:
-            async with self._provide_replica_session(primary=renew_for is not None) as driver:
-                if should_renew:
-                    now_iso = datetime.now(UTC).isoformat()
-                    row = await driver.select_one_or_none(
-                        self._get_session_renew_sql(), now_iso, app_name, user_id, session_id
-                    )
-                    await driver.commit()
-                else:
-                    row = await driver.select_one_or_none(self._get_session_select_sql(), app_name, user_id, session_id)
-                return _row_to_session(row, deserializer=from_json) if row is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
-    async def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event, update session state, and apply scoped deltas asynchronously."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        now_iso = datetime.now(UTC).isoformat()
-        update_sql, update_params = self._update_session_returning_sql_and_params(
-            app_name, user_id, session_id, state, now_iso
-        )
-        insert_sql, insert_params = self._insert_event_sql_and_params(event_record)
-        async with self._config.provide_session() as driver:
-            await driver.begin()
-            try:
-                row = await driver.select_one_or_none(update_sql, *update_params)
-                if row is None:
-                    _raise_session_not_found(session_id)
-                await driver.execute(insert_sql, *insert_params)
-                merged_app = (
-                    await self._apply_state_delta_async(
-                        driver, self._app_state_table, ("app_name",), (app_name,), app_state_delta, now_iso
-                    )
-                    if app_state_delta
-                    else None
-                )
-                merged_user = (
-                    await self._apply_state_delta_async(
-                        driver,
-                        self._user_state_table,
-                        ("app_name", "user_id"),
-                        (app_name, user_id),
-                        user_state_delta,
-                        now_iso,
-                    )
-                    if user_state_delta
-                    else None
-                )
-                await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await driver.rollback()
-                raise
-        session_record = _row_to_session(row, deserializer=from_json)
-        session_record["state"] = merge_scoped_state(session_record["state"], merged_app, merged_user)
-        return session_record
-
     async def delete_idle_sessions(self, updated_before: datetime, app_name: str | None = None) -> int:
         """Delete sessions (and child events) whose `update_time` predates `updated_before`."""
         delete_events_sql, delete_sessions_sql, params = self._delete_idle_sessions_sqls_and_params(
@@ -1205,30 +962,6 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
                 return 0
             raise
 
-    async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Return app-scoped ADK state dictionary asynchronously."""
-        sql = self._select_state_sql(self._app_state_table, ("app_name",))
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                raw = await driver.select_value_or_none(sql, app_name)
-            return duckdb_json_dict(raw) if raw is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
-    async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Return user-scoped ADK state dictionary asynchronously."""
-        sql = self._select_state_sql(self._user_state_table, ("app_name", "user_id"))
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                raw = await driver.select_value_or_none(sql, app_name, user_id)
-            return duckdb_json_dict(raw) if raw is not None else None
-        except Exception as exc:
-            if is_duckdb_table_missing(exc):
-                return None
-            raise
-
     async def get_metadata(self, key: str) -> str | None:
         """Fetch an internal ADK metadata string asynchronously."""
         try:
@@ -1239,6 +972,40 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
             if is_duckdb_table_missing(exc):
                 return None
             raise
+
+    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+        return self._provide_replica_session(primary=False)
+
+    async def _merge_app_state_delta_async(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        return await self._apply_state_delta_async(
+            driver, self._app_state_table, ("app_name",), (app_name,), delta, str(now)
+        )
+
+    async def _merge_user_state_delta_async(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        return await self._apply_state_delta_async(
+            driver, self._user_state_table, ("app_name", "user_id"), (app_name, user_id), delta, str(now)
+        )
+
+    async def _apply_state_delta_async(
+        self,
+        driver: Any,
+        table_name: str,
+        key_columns: tuple[str, ...],
+        key_values: tuple[Any, ...],
+        delta: Mapping[str, Any],
+        now_iso: str,
+    ) -> dict[str, Any]:
+        existing = await self._select_state_with_driver_async(
+            driver, self._select_state_sql(table_name, key_columns), key_values
+        )
+        merged = dict(existing) if existing else {}
+        merged.update(delta)
+        await driver.execute(self._upsert_state_sql(table_name, key_columns), *key_values, to_json(merged), now_iso)
+        return merged
 
 
 class _DuckDBADKMemorySQLMixin:

@@ -53,6 +53,7 @@ from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
+from vertebra.extensions.sqlspec._adk import AdapterAsyncADKStore, AdapterSyncADKStore
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DUCKDB_COPY_FILENAME_FOLLOWS_QUERY,
     DuckDBAsyncConfig,
@@ -2823,10 +2824,26 @@ async def test_mysql_adk_session_deltas_events_and_transactions(is_async_mode: b
 
         conn.tx_events.clear()
         missing_session_mode = True
+        with pytest.raises(RuntimeError, match=r"^Failed to reload newly created MySQL ADK session sess-1$"):
+            store.create_session("sess-1", "app-1", "user-1", {"local": 1})
+        assert conn.tx_events == ["begin", "rollback"]
+
+        conn.tx_events.clear()
         with pytest.raises(ValueError, match="not found during append_event_and_update_state"):
             store.append_event_and_update_state(ev_record, "app-1", "user-1", "sess-1", {})
         assert conn.tx_events == ["begin", "rollback"]
         missing_session_mode = False
+
+        conn.calls.clear()
+        conn.tx_events.clear()
+        renewed = store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+        assert renewed is not None
+        assert renewed["id"] == "sess-1"
+        assert conn.tx_events == ["commit"]
+        assert any("UPDATE adk_session SET update_time" in c[1] for c in conn.calls)
+        assert any("SELECT id, app_name, user_id, state" in c[1] for c in conn.calls)
+        assert store.get_app_state("app-1") == app_state_store
+        assert store.get_user_state("app-1", "user-1") == user_state_store
 
         with pytest.raises(ValueError, match="event_record scope"):
             store.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
@@ -2894,10 +2911,26 @@ async def test_mysql_adk_session_deltas_events_and_transactions(is_async_mode: b
 
     aconn.tx_events.clear()
     missing_session_mode = True
+    with pytest.raises(RuntimeError, match=r"^Failed to reload newly created MySQL ADK session sess-1$"):
+        await astore.create_session("sess-1", "app-1", "user-1", {"local": 1})
+    assert aconn.tx_events == ["begin", "rollback"]
+
+    aconn.tx_events.clear()
     with pytest.raises(ValueError, match="not found during append_event_and_update_state"):
         await astore.append_event_and_update_state(ev_record, "app-1", "user-1", "sess-1", {})
     assert aconn.tx_events == ["begin", "rollback"]
     missing_session_mode = False
+
+    aconn.calls.clear()
+    aconn.tx_events.clear()
+    renewed_a = await astore.get_session("app-1", "user-1", "sess-1", renew_for=60)
+    assert renewed_a is not None
+    assert renewed_a["id"] == "sess-1"
+    assert aconn.tx_events == ["commit"]
+    assert any("UPDATE adk_session SET update_time" in c[1] for c in aconn.calls)
+    assert any("SELECT id, app_name, user_id, state" in c[1] for c in aconn.calls)
+    assert await astore.get_app_state("app-1") == app_state_store
+    assert await astore.get_user_state("app-1", "user-1") == user_state_store
 
     with pytest.raises(ValueError, match="event_record scope"):
         await astore.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
@@ -4365,10 +4398,26 @@ async def test_mssql_adk_session_deltas_events_and_transactions(is_async_mode: b
 
         conn.tx_events.clear()
         missing_session_mode = True
+        with pytest.raises(RuntimeError, match=r"^Failed to reload newly created MSSQL ADK session sess-1$"):
+            store.create_session("sess-1", "app-1", "user-1", {"local": 1})
+        assert conn.tx_events == ["begin", "rollback"]
+
+        conn.tx_events.clear()
         with pytest.raises(ValueError, match="not found during append_event_and_update_state"):
             store.append_event_and_update_state(ev_record, "app-1", "user-1", "sess-1", {})
         assert conn.tx_events == ["begin", "rollback"]
         missing_session_mode = False
+
+        conn.calls.clear()
+        conn.tx_events.clear()
+        renewed = store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+        assert renewed is not None
+        assert renewed["id"] == "sess-1"
+        assert conn.tx_events == ["commit"]
+        assert any("UPDATE [dbo].[adk_session] SET update_time" in c[1] for c in conn.calls)
+        assert any("SELECT TOP (1) id, app_name, user_id, state" in c[1] for c in conn.calls)
+        assert store.get_app_state("app-1") == app_state_store
+        assert store.get_user_state("app-1", "user-1") == user_state_store
 
         with pytest.raises(ValueError, match="event_record scope"):
             store.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
@@ -4442,10 +4491,26 @@ async def test_mssql_adk_session_deltas_events_and_transactions(is_async_mode: b
 
     aconn.tx_events.clear()
     missing_session_mode = True
+    with pytest.raises(RuntimeError, match=r"^Failed to reload newly created MSSQL ADK session sess-1$"):
+        await astore.create_session("sess-1", "app-1", "user-1", {"local": 1})
+    assert aconn.tx_events == ["begin", "rollback"]
+
+    aconn.tx_events.clear()
     with pytest.raises(ValueError, match="not found during append_event_and_update_state"):
         await astore.append_event_and_update_state(ev_record, "app-1", "user-1", "sess-1", {})
     assert aconn.tx_events == ["begin", "rollback"]
     missing_session_mode = False
+
+    aconn.calls.clear()
+    aconn.tx_events.clear()
+    renewed_a = await astore.get_session("app-1", "user-1", "sess-1", renew_for=60)
+    assert renewed_a is not None
+    assert renewed_a["id"] == "sess-1"
+    assert aconn.tx_events == ["commit"]
+    assert any("UPDATE [dbo].[adk_session] SET update_time" in c[1] for c in aconn.calls)
+    assert any("SELECT TOP (1) id, app_name, user_id, state" in c[1] for c in aconn.calls)
+    assert await astore.get_app_state("app-1") == app_state_store
+    assert await astore.get_user_state("app-1", "user-1") == user_state_store
 
     with pytest.raises(ValueError, match="event_record scope"):
         await astore.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
@@ -5391,6 +5456,8 @@ async def test_duckdb_adk_session_deltas_events_and_missing_tables(is_async_mode
 
         with pytest.raises(ValueError, match="event_record scope"):
             store.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
+        with pytest.raises(ValueError, match=r"^Session not found: missing-sess$"):
+            store.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
         with pytest.raises(ValueError, match="not found"):
             store.append_event(missing_ev)
 
@@ -5456,6 +5523,8 @@ async def test_duckdb_adk_session_deltas_events_and_missing_tables(is_async_mode
 
     with pytest.raises(ValueError, match="event_record scope"):
         await astore.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
+    with pytest.raises(ValueError, match=r"^Session not found: missing-sess$"):
+        await astore.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
     with pytest.raises(ValueError, match="not found"):
         await astore.append_event(missing_ev)
 
@@ -6382,3 +6451,30 @@ def test_mssql_sqlspec_rejects_unsupported_and_entra_params(
             connection_config={"host": "127.0.0.1", "database": "master", **bad_params},
             share_pool=False,
         )
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "base_cls"),
+    [
+        (MySQLSyncADKStore, AdapterSyncADKStore),
+        (MySQLAsyncADKStore, AdapterAsyncADKStore),
+        (MSSQLSyncADKStore, AdapterSyncADKStore),
+        (MSSQLAsyncADKStore, AdapterAsyncADKStore),
+        (DuckDBSyncADKStore, AdapterSyncADKStore),
+        (DuckDBAsyncADKStore, AdapterAsyncADKStore),
+    ],
+)
+def test_mysql_mssql_duckdb_adk_stores_inherit_shared_session_templates(
+    store_cls: type[Any],
+    base_cls: type[Any],
+) -> None:
+    """MySQL, MSSQL, and DuckDB ADK session stores inherit all five session operations from ``_adk.py``."""
+    for method_name in (
+        "create_session",
+        "get_session",
+        "append_event_and_update_state",
+        "get_app_state",
+        "get_user_state",
+    ):
+        assert method_name not in store_cls.__dict__
+        assert getattr(store_cls, method_name) is getattr(base_cls, method_name)
