@@ -17,6 +17,19 @@ from vertebra.storage import AsyncObjectStore, StorageConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 
+if TYPE_CHECKING:
+    from django.core.files.base import File
+    from django.core.files.storage import Storage as _StorageBase
+    from django.db.migrations.serializer import BaseSerializer as _SerializerBase
+
+    _ReadableFile = File[bytes]
+
+__all__ = (
+    "AsyncStorageRegistry",
+    "DjangoStorage",
+    "SyncStorageRegistry",
+)
+
 _storage_module = import_optional("django.core.files.storage")
 _file_module = import_optional("django.core.files.base")
 _deconstruct_module = import_optional("django.utils.deconstruct")
@@ -25,13 +38,7 @@ _exceptions_module = import_optional("django.core.exceptions")
 _serializer_module = import_optional("django.db.migrations.serializer")
 _writer_module = import_optional("django.db.migrations.writer")
 
-if TYPE_CHECKING:
-    from django.core.files.base import File
-    from django.core.files.storage import Storage as _StorageBase
-    from django.db.migrations.serializer import BaseSerializer as _SerializerBase
-
-    _ReadableFile = File[bytes]
-else:
+if not TYPE_CHECKING:
     _StorageBase = _storage_module.Storage if _storage_module is not None else object
     File = _file_module.File if _file_module is not None else None
     _ReadableFile = File if File is not None else object
@@ -40,20 +47,6 @@ else:
 _deconstructible = _deconstruct_module.deconstructible if _deconstruct_module is not None else lambda cls: cls
 _validate_file_name = _utils_module.validate_file_name if _utils_module is not None else None
 _SuspiciousFileOperation = _exceptions_module.SuspiciousFileOperation if _exceptions_module is not None else ValueError
-
-__all__ = (
-    "AsyncStorageRegistry",
-    "DjangoStorage",
-    "SyncStorageRegistry",
-)
-
-
-class _DigestOptions(TypedDict, total=False):
-    """Typed integrity kwargs forwarded to object store upload methods."""
-
-    expected_sha256: str
-    expected_crc32c: str
-    expected_md5: str
 
 
 @_deconstructible
@@ -98,12 +91,12 @@ class DjangoStorage(_StorageBase):
 
     @property
     def store(self) -> SyncObjectStore:
-        """Return the synchronous handle sharing the native storage engine."""
+        """Synchronous handle sharing the native storage engine."""
         return self._store
 
     @property
     def async_store(self) -> AsyncObjectStore:
-        """Return the asynchronous handle sharing the native storage engine."""
+        """Asynchronous handle sharing the native storage engine."""
         return self._async_store
 
     async def aopen(self, name: str, mode: str = "rb") -> _ReadableFile:
@@ -326,6 +319,14 @@ class DjangoStorage(_StorageBase):
             raise ValueError(msg)
 
 
+class _DigestOptions(TypedDict, total=False):
+    """Typed integrity kwargs forwarded to object store upload methods."""
+
+    expected_sha256: str
+    expected_crc32c: str
+    expected_md5: str
+
+
 class _StoredFile(_ReadableFile):
     """Django file whose reopen operation remains bound to its native store."""
 
@@ -345,20 +346,6 @@ class _StoredFile(_ReadableFile):
         handle = self._open_handle(store, key, size=size, mode=mode)
         super().__init__(handle, name=name)
 
-    @staticmethod
-    def _open_handle(
-        store: SyncObjectStore,
-        key: str,
-        *,
-        size: int | None = None,
-        mode: str = "rb",
-    ) -> BinaryIO:
-        """Open a binary native reader or wrap it in UTF-8 ``io.TextIOWrapper`` for text mode."""
-        reader = store.open_reader(key, size=size)
-        if mode == "r":
-            return cast("BinaryIO", io.TextIOWrapper(cast("Any", reader), encoding="utf-8"))
-        return cast("BinaryIO", reader)
-
     def open(self, mode: str | None = None, *args: Any, **kwargs: Any) -> Self:
         """Reset the reader or reopen the native key after the handle closes or mode changes."""
         resolved_mode = mode or self.mode
@@ -375,6 +362,20 @@ class _StoredFile(_ReadableFile):
             self.seek(0)
         self.mode = resolved_mode
         return self
+
+    @staticmethod
+    def _open_handle(
+        store: SyncObjectStore,
+        key: str,
+        *,
+        size: int | None = None,
+        mode: str = "rb",
+    ) -> BinaryIO:
+        """Open a binary native reader or wrap it in UTF-8 ``io.TextIOWrapper`` for text mode."""
+        reader = store.open_reader(key, size=size)
+        if mode == "r":
+            return cast("BinaryIO", io.TextIOWrapper(cast("Any", reader), encoding="utf-8"))
+        return cast("BinaryIO", reader)
 
 
 class _StorageConfigSerializer(_SerializerBase):

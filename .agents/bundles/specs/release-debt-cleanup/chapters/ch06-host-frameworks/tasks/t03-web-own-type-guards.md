@@ -6,7 +6,7 @@ title: "Type shared web offload config and own lookups"
 description: "Replace getattr probes on host VertebraConfig toggles, our own MsgspecJSONResponse classes, ExtractedRoute, and RouteCompiler in _web, FastAPI router, and Flask fastpath."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -37,13 +37,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: edf8d01b
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "OffloadToggles Protocol, direct MsgspecJSONResponse/regex_pattern/_app reads, host_fastpath_dispatch 22.1k ops/s, 119 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: edf8d01b
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

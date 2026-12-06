@@ -944,24 +944,34 @@ def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: s
         "from types import SimpleNamespace\n"
         "from vertebra.typing import MissingDependencyError\n"
         "for mod in (\n"
-        "    'fastapi', 'starlette', 'starlette.routing', 'starlette.responses', 'starlette.requests',\n"
-        "    'litestar', 'litestar_queues', 'vertebra.extensions.starlette', 'vertebra.extensions.litestar'\n"
+        "    'fastapi', 'fastapi.responses', 'starlette', 'starlette.routing', 'starlette.responses',\n"
+        "    'starlette.requests', 'litestar', 'litestar_queues',\n"
+        "    'vertebra.extensions.starlette', 'vertebra.extensions.litestar'\n"
         "):\n"
         "    sys.modules[mod] = None\n"
         "pkg = importlib.import_module('vertebra.extensions.fastapi')\n"
         f"sub = importlib.import_module('vertebra.extensions.fastapi.{submodule}')\n"
         "assert sub is not None\n"
+        "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
+        "assert isinstance(fastpath_base.BUFFERED_RESPONSE_TYPES, frozenset)\n"
         "assert hasattr(pkg, 'SHMQueueBackend')\n"
         "for removed in ('SHMExecutionBackend', 'create_shm_queue_config', 'create_sqlspec_queue_config'):\n"
         "    assert not hasattr(pkg, removed), removed\n"
         "cross = [m for m in sys.modules if m.startswith(('vertebra.extensions.starlette', 'vertebra.extensions.litestar')) and sys.modules[m] is not None]\n"
         "assert not cross, f'Unexpected cross-imports: {cross}'\n"
-        "try:\n"
-        "    pkg.mount_mcp_routes(SimpleNamespace())\n"
-        "except MissingDependencyError:\n"
-        "    pass\n"
-        "else:\n"
-        "    raise AssertionError('Expected MissingDependencyError when fastapi is blocked')\n"
+        "docs_mod = importlib.import_module('vertebra.extensions._web.docs')\n"
+        "for fn in (\n"
+        "    lambda: pkg.mount_mcp_routes(SimpleNamespace()),\n"
+        "    lambda: getattr(pkg, 'MsgspecJSONResponse'),\n"
+        "    lambda: pkg.mount_docs_routes(SimpleNamespace(routes=[])),\n"
+        "    lambda: docs_mod.mount_starlette_health_endpoint(SimpleNamespace(routes=[]), '/health'),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except MissingDependencyError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('Expected MissingDependencyError when fastapi is blocked')\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -1579,3 +1589,35 @@ def test_fastapi_router_inline_partial_segment_parameters(
         assert matched is not None
         assert matched[0].path_template == template
         assert matched[1] == expected_params
+
+
+def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers_msgspec_response() -> None:
+    """Verify importing fastapi.fastpath with Starlette installed never imports vertebra.extensions.starlette."""
+    script = (
+        "import importlib, sys\n"
+        "fastpath_mod = importlib.import_module('vertebra.extensions.fastapi.fastpath')\n"
+        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
+        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
+        "initial_types = fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
+        "assert isinstance(initial_types, frozenset)\n"
+        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
+        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
+        "responses_mod = importlib.import_module('vertebra.extensions.fastapi.responses')\n"
+        "msgspec_cls = responses_mod.MsgspecJSONResponse\n"
+        "resp = msgspec_cls({'fast': True}, status_code=201)\n"
+        "assert msgspec_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
+        "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
+        "serialized = fastpath_base.serialize_buffered_response(resp, default_status=200)\n"
+        "assert serialized is not None\n"
+        "assert serialized[0] == 201\n"
+        "assert serialized[2] is resp.body\n"
+        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
+        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

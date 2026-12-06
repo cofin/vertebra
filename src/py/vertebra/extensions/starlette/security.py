@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     CsrfConfig,
@@ -50,10 +50,6 @@ __all__ = (
     "requires_scope",
     "requires_tenant",
 )
-
-
-_CACHED_BACKEND_LOCK = threading.Lock()
-_CACHED_BACKEND_CLS: type[Any] | None = None
 
 
 class _JWTAuthBackendImpl:
@@ -117,35 +113,16 @@ if TYPE_CHECKING:
         """Starlette authentication backend delegating to neutral JWTAuthGuard or JWKSVerifier."""
 
 
-def _get_jwt_auth_backend_cls() -> type[JWTAuthBackend]:
-    global _CACHED_BACKEND_CLS
-    cached = _CACHED_BACKEND_CLS
-    if cached is not None:
-        return cast("type[JWTAuthBackend]", cached)
-    with _CACHED_BACKEND_LOCK:
-        if _CACHED_BACKEND_CLS is None:
-            auth_mod = ensure_module("starlette.authentication", package="starlette")
-            base_cls = auth_mod.AuthenticationBackend
-            _CACHED_BACKEND_CLS = type(
-                "JWTAuthBackend",
-                (_JWTAuthBackendImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _JWTAuthBackendImpl.__doc__,
-                    "__slots__": (),
-                },
-            )
-        return cast("type[JWTAuthBackend]", _CACHED_BACKEND_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``JWTAuthBackend`` to ``starlette.authentication.AuthenticationBackend``."""
-    if name == "JWTAuthBackend":
-        return _get_jwt_auth_backend_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``JWTAuthBackend``."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "JWTAuthBackend": HostBindingSpec(
+            impl_cls=_JWTAuthBackendImpl,
+            host_module="starlette.authentication",
+            host_attr="AuthenticationBackend",
+            package="starlette",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)

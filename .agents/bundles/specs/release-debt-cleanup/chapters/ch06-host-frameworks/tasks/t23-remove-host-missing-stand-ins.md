@@ -6,7 +6,7 @@ title: "Remove host-not-installed stand-in classes"
 description: "Delete the stand-in classes and SimpleNamespace routes that emulate a missing host framework inside its own extension, so use without the host raises MissingDependencyError."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -52,13 +52,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: a9085be2
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-15 stand-in classes and SimpleNamespace fallback routes removed, host-blocked import + first-use MissingDependencyError verified, 437 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: a9085be2
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

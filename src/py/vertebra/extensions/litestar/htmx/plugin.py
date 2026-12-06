@@ -1,4 +1,4 @@
-"""First-class integration for litestar-htmx."""
+"""Integration for litestar-htmx."""
 
 from __future__ import annotations
 

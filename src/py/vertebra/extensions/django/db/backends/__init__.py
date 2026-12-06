@@ -6,7 +6,7 @@ import contextlib
 import os
 import types
 from collections.abc import Mapping, Sequence
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import msgspec
 
@@ -16,6 +16,12 @@ from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.django.orm import rows_to_structs
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
+
+if TYPE_CHECKING:
+    from django.db.utils import DatabaseErrorWrapper
+    from django.utils.functional import cached_property
+
+    from vertebra.db.dbapi import SyncDBAPIConnection
 
 __all__ = (
     "BackendPoolerConfig",
@@ -57,6 +63,13 @@ class DatabaseWrapperMixin:
     vendor: str = "generic"
     display_name: str = "Generic (Vertebra)"
     driver_scheme: str = "generic"
+    ping_sql: str = "SELECT 1"
+
+    if TYPE_CHECKING:
+        connection: SyncDBAPIConnection | None
+
+        @cached_property
+        def wrap_database_errors(self) -> DatabaseErrorWrapper: ...
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         normalized = dict(settings_dict)
@@ -103,12 +116,12 @@ class DatabaseWrapperMixin:
 
     @property
     def share_pool(self) -> bool:
-        """Return True when this wrapper shares its native driver pool and LeaseBroker via DatabaseRegistry.default()."""
+        """Whether this wrapper shares its native driver pool and ``LeaseBroker`` via ``DatabaseRegistry.default()``."""
         return self._share_pool
 
     @property
     def native_driver(self) -> Any:
-        """Return the synchronous Vertebra native driver instance backing this wrapper."""
+        """Synchronous Vertebra native driver instance backing this wrapper."""
         if self._native_driver is None:
             cfg = self._build_native_config()
             registry = DatabaseRegistry.default() if self._share_pool else DatabaseRegistry(broker=self._broker)
@@ -117,7 +130,7 @@ class DatabaseWrapperMixin:
 
     @property
     def async_native_driver(self) -> Any:
-        """Return the asynchronous Vertebra native driver instance backing this wrapper."""
+        """Asynchronous Vertebra native driver instance backing this wrapper."""
         if self._async_native_driver is None:
             cfg = self._build_native_config()
             registry = DatabaseRegistry.default() if self._share_pool else DatabaseRegistry(broker=self._broker)
@@ -126,27 +139,27 @@ class DatabaseWrapperMixin:
 
     @property
     def engine(self) -> str:
-        """Return the canonical Django backend engine identifier."""
+        """Canonical Django backend engine identifier."""
         return "sqlite3" if self.vendor == "sqlite" else self.vendor
 
     @property
     def wallet_zip(self) -> str | bytes | None:
-        """Return the configured Oracle Autonomous Database wallet archive."""
+        """Configured Oracle Autonomous Database wallet archive."""
         return self.pooler_config.wallet_zip
 
     @property
     def broker(self) -> LeaseBroker:
-        """Return the Rust SHM ``LeaseBroker`` governing this database backend."""
+        """Rust SHM ``LeaseBroker`` governing this database backend."""
         return self._broker
 
     @property
     def cloud_dialer(self) -> CloudSQLDialer | AlloyDBDialer | None:
-        """Return the configured ``CloudSQLDialer`` or ``AlloyDBDialer`` if enabled."""
+        """Configured ``CloudSQLDialer`` or ``AlloyDBDialer`` when enabled."""
         return self._cloud_dialer
 
     @property
     def disables_server_side_cursors(self) -> bool:
-        """Return True when transaction pooling is enabled so Django disables server-side cursors."""
+        """Whether transaction pooling is enabled so Django disables server-side cursors."""
         return self.pooler_config.pgbouncer or self.pooler_config.pooler_mode == "transaction"
 
     def build_cloud_sql_dialer(self) -> CloudSQLDialer | None:
@@ -289,6 +302,17 @@ class DatabaseWrapperMixin:
         tuple_rows, columns = self._execute_select_cursor(sql, params)
         return rows_to_structs(tuple_rows, schema_type, columns=columns or None)
 
+    def is_usable(self) -> bool:
+        """Verify connection liveness with a ping."""
+        if self.connection is None or self.connection.closed:
+            return False
+        try:
+            with self.connection.cursor() as cur:
+                cur.execute(self.ping_sql)
+            return True
+        except Exception:
+            return False
+
     def _build_native_config(self) -> BaseDatabaseConfig:
         """Build native configuration from connection parameters."""
         params = self.get_connection_params()
@@ -329,60 +353,12 @@ class DatabaseWrapperMixin:
         }
         return ports.get(self.vendor, 0)
 
-
-_DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}
-
-
-def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
-    """Return a subclass of `base_cls` that temporarily activates direct DDL settings on enter/exit."""
-    cached = _DIRECT_SCHEMA_EDITOR_CLASSES.get(base_cls)
-    if cached is not None:
-        return cached
-
-    def _enter(self: Any) -> Any:
-        wrapper = getattr(self, "_vtb_wrapper", None)
-        if wrapper is not None:
-            direct_settings = wrapper.derive_direct_settings()
-            self._vtb_saved_state = (
-                wrapper.settings_dict,
-                wrapper.pooler_config,
-                getattr(wrapper, "connection", None),
-            )
-            wrapper.settings_dict = direct_settings
-            wrapper.pooler_config = msgspec.structs.replace(
-                wrapper.pooler_config,
-                pooler_mode="session",
-                pgbouncer=False,
-            )
-            if hasattr(wrapper, "connection"):
-                wrapper.connection = None
-        return base_cls.__enter__(self)
-
-    def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        wrapper = getattr(self, "_vtb_wrapper", None)
-        saved = getattr(self, "_vtb_saved_state", None)
-        try:
-            return base_cls.__exit__(self, exc_type, exc_val, exc_tb)
-        finally:
-            if wrapper is not None and saved is not None:
-                orig_settings, orig_pooler, orig_conn = saved
-                temp_conn = getattr(wrapper, "connection", None)
-                if temp_conn is not None and temp_conn is not orig_conn:
-                    with contextlib.suppress(Exception):
-                        temp_conn.close()
-                wrapper.settings_dict = orig_settings
-                wrapper.pooler_config = orig_pooler
-                if hasattr(wrapper, "connection"):
-                    wrapper.connection = orig_conn
-
-    direct_cls: type[Any] = types.new_class(
-        f"Direct{base_cls.__name__}",
-        (base_cls,),
-        exec_body=lambda ns: ns.update({"__enter__": _enter, "__exit__": _exit}),
-    )
-    direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
-    _DIRECT_SCHEMA_EDITOR_CLASSES[base_cls] = direct_cls
-    return direct_cls
+    def _set_autocommit(self, autocommit: bool) -> None:
+        """Set autocommit on the underlying connection."""
+        if self.connection is None:
+            return
+        with self.wrap_database_errors:
+            self.connection.autocommit = autocommit
 
 
 def translate_format_placeholders(
@@ -485,6 +461,61 @@ def bind_named_args(args: Any, count: int, prefix: str) -> Any:
     return args
 
 
+_DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}
+
+
+def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
+    """Return a subclass of `base_cls` that temporarily activates direct DDL settings on enter/exit."""
+    cached = _DIRECT_SCHEMA_EDITOR_CLASSES.get(base_cls)
+    if cached is not None:
+        return cached
+
+    def _enter(self: Any) -> Any:
+        wrapper = getattr(self, "_vtb_wrapper", None)
+        if wrapper is not None:
+            direct_settings = wrapper.derive_direct_settings()
+            self._vtb_saved_state = (
+                wrapper.settings_dict,
+                wrapper.pooler_config,
+                getattr(wrapper, "connection", None),
+            )
+            wrapper.settings_dict = direct_settings
+            wrapper.pooler_config = msgspec.structs.replace(
+                wrapper.pooler_config,
+                pooler_mode="session",
+                pgbouncer=False,
+            )
+            if hasattr(wrapper, "connection"):
+                wrapper.connection = None
+        return base_cls.__enter__(self)
+
+    def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        wrapper = getattr(self, "_vtb_wrapper", None)
+        saved = getattr(self, "_vtb_saved_state", None)
+        try:
+            return base_cls.__exit__(self, exc_type, exc_val, exc_tb)
+        finally:
+            if wrapper is not None and saved is not None:
+                orig_settings, orig_pooler, orig_conn = saved
+                temp_conn = getattr(wrapper, "connection", None)
+                if temp_conn is not None and temp_conn is not orig_conn:
+                    with contextlib.suppress(Exception):
+                        temp_conn.close()
+                wrapper.settings_dict = orig_settings
+                wrapper.pooler_config = orig_pooler
+                if hasattr(wrapper, "connection"):
+                    wrapper.connection = orig_conn
+
+    direct_cls: type[Any] = types.new_class(
+        f"Direct{base_cls.__name__}",
+        (base_cls,),
+        exec_body=lambda ns: ns.update({"__enter__": _enter, "__exit__": _exit}),
+    )
+    direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
+    _DIRECT_SCHEMA_EDITOR_CLASSES[base_cls] = direct_cls
+    return direct_cls
+
+
 class _FormatCursorWrapper:
     """Base cursor wrapper delegating DBAPI protocol methods to an underlying cursor."""
 
@@ -514,9 +545,6 @@ class _NamedFormatCursorWrapper(_FormatCursorWrapper):
 
     _param_prefix: str
 
-    def _translate_sql(self, query: str) -> tuple[str, int]:
-        raise NotImplementedError
-
     def execute(self, query: str, args: Any = None) -> Any:
         """Execute query with translated named placeholders."""
         if args is None:
@@ -529,3 +557,6 @@ class _NamedFormatCursorWrapper(_FormatCursorWrapper):
         translated, count = self._translate_sql(query)
         bound = [bind_named_args(row, count, self._param_prefix) for row in args] if count > 0 else args
         return self.cursor.executemany(translated, bound)
+
+    def _translate_sql(self, query: str) -> tuple[str, int]:
+        raise NotImplementedError

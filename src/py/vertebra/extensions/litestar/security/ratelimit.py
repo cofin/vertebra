@@ -35,12 +35,12 @@ class RateLimitGuard:
 
     @property
     def capacity(self) -> int:
-        """Return the burst token bucket capacity."""
+        """Burst token bucket capacity."""
         return self._guard.capacity
 
     @property
     def refill_rate_per_sec(self) -> float:
-        """Return the refill rate in tokens per second."""
+        """Refill rate in tokens per second."""
         return self._guard.refill_rate
 
     def __call__(self, connection: ASGIConnection[Any, Any, Any, Any], _: Any) -> None:

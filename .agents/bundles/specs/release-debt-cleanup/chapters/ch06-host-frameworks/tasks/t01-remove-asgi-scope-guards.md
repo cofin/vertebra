@@ -6,7 +6,7 @@ title: "Remove unreachable ASGI scope guards"
 description: "Delete the hasattr(scope, 'get') ternaries on per-request ASGI paths and collapse repeated CORS narrowing in the FastAPI and Starlette offload middlewares."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -41,13 +41,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: eb936650
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "host_fastpath_dispatch 22.0k ops/s (-1.7% median), 297 passed, 0 hasattr(scope, get) outside ingress.py"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: eb936650
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

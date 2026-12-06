@@ -11,21 +11,22 @@ import msgspec
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
 
-_drf_renderers = import_optional("rest_framework.renderers")
-_drf_parsers = import_optional("rest_framework.parsers")
-
 if TYPE_CHECKING:
     _BaseRenderer = object
     _BaseParser = object
-else:
-    _BaseRenderer = getattr(_drf_renderers, "BaseRenderer", object) if _drf_renderers is not None else object
-    _BaseParser = getattr(_drf_parsers, "BaseParser", object) if _drf_parsers is not None else object
 
 __all__ = (
     "MsgspecJSONParser",
     "MsgspecJSONRenderer",
     "apply_drf_acceleration",
 )
+
+_drf_renderers = import_optional("rest_framework.renderers")
+_drf_parsers = import_optional("rest_framework.parsers")
+
+if not TYPE_CHECKING:
+    _BaseRenderer = getattr(_drf_renderers, "BaseRenderer", object) if _drf_renderers is not None else object
+    _BaseParser = getattr(_drf_parsers, "BaseParser", object) if _drf_parsers is not None else object
 
 _RENDERER_IMPORT_PATH = "vertebra.extensions.django.drf.MsgspecJSONRenderer"
 _PARSER_IMPORT_PATH = "vertebra.extensions.django.drf.MsgspecJSONParser"
@@ -34,7 +35,7 @@ _DEFAULT_DRF_JSON_PARSER = "rest_framework.parsers.JSONParser"
 
 
 class MsgspecJSONRenderer(_BaseRenderer):
-    """High-throughput Django REST Framework JSON renderer powered by ``msgspec``."""
+    """Django REST Framework JSON renderer backed by ``msgspec``."""
 
     media_type: str = "application/json"
     format: str = "json"
@@ -58,7 +59,7 @@ class MsgspecJSONRenderer(_BaseRenderer):
 
 
 class MsgspecJSONParser(_BaseParser):
-    """High-throughput Django REST Framework JSON parser powered by ``msgspec``."""
+    """Django REST Framework JSON parser backed by ``msgspec``."""
 
     media_type: str = "application/json"
 

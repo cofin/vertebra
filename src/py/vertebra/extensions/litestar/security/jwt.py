@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.security import JWKSVerifier, JWTAuthGuard
 from vertebra.utils.module_loader import ensure_module
 
@@ -24,9 +24,6 @@ __all__ = (
     "JWTIdentityResolver",
     "create_jwt_authentication_mechanism",
 )
-
-_CACHED_MECHANISM_LOCK = threading.Lock()
-_CACHED_MECHANISM_CLS: type[Any] | None = None
 
 
 class BearerTokenSlot:
@@ -168,6 +165,35 @@ class JWTIdentityResolver:
         )
 
 
+def create_jwt_authentication_mechanism(
+    secret: str | bytes | None = None,
+    *,
+    leeway_secs: int = 60,
+    scheme_name: str = "BearerAuth",
+    security_scheme: SecurityScheme | None = None,
+    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    slot: str = "bearer",
+    session_capable: bool = False,
+    jwks_verifier: JWKSVerifier | None = None,
+    issuer: str | None = None,
+    audience: str | tuple[str, ...] | None = None,
+) -> AuthenticationMechanism[Any, Any, Any]:
+    """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
+    mechanism_cls = cast("type[JWTAuthenticationMechanism]", __getattr__("JWTAuthenticationMechanism"))
+    return mechanism_cls(
+        secret,
+        leeway_secs=leeway_secs,
+        scheme_name=scheme_name,
+        security_scheme=security_scheme,
+        principal_factory=principal_factory,
+        slot=slot,
+        session_capable=session_capable,
+        jwks_verifier=jwks_verifier,
+        issuer=issuer,
+        audience=audience,
+    )
+
+
 class _JWTAuthenticationMechanismImpl:
     """Pair a JWT authenticator with an identity resolver and OpenAPI scheme."""
 
@@ -220,63 +246,15 @@ if TYPE_CHECKING:
         """Pair a JWT authenticator with an identity resolver and OpenAPI scheme."""
 
 
-def _get_mechanism_cls() -> type[JWTAuthenticationMechanism]:
-    global _CACHED_MECHANISM_CLS
-    cached = _CACHED_MECHANISM_CLS
-    if cached is not None:
-        return cast("type[JWTAuthenticationMechanism]", cached)
-    with _CACHED_MECHANISM_LOCK:
-        if _CACHED_MECHANISM_CLS is None:
-            sec_mod = ensure_module("litestar_security", package="litestar-security")
-            base_cls = sec_mod.AuthenticationMechanism
-            _CACHED_MECHANISM_CLS = type(
-                "JWTAuthenticationMechanism",
-                (_JWTAuthenticationMechanismImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _JWTAuthenticationMechanismImpl.__doc__,
-                },
-            )
-        return cast("type[JWTAuthenticationMechanism]", _CACHED_MECHANISM_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``JWTAuthenticationMechanism`` to ``litestar_security.AuthenticationMechanism``."""
-    if name == "JWTAuthenticationMechanism":
-        return _get_mechanism_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``JWTAuthenticationMechanism``."""
-    return sorted(set(globals()) | set(__all__))
-
-
-def create_jwt_authentication_mechanism(
-    secret: str | bytes | None = None,
-    *,
-    leeway_secs: int = 60,
-    scheme_name: str = "BearerAuth",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
-    slot: str = "bearer",
-    session_capable: bool = False,
-    jwks_verifier: JWKSVerifier | None = None,
-    issuer: str | None = None,
-    audience: str | tuple[str, ...] | None = None,
-) -> AuthenticationMechanism[Any, Any, Any]:
-    """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
-    mechanism_cls = _get_mechanism_cls()
-    return mechanism_cls(
-        secret,
-        leeway_secs=leeway_secs,
-        scheme_name=scheme_name,
-        security_scheme=security_scheme,
-        principal_factory=principal_factory,
-        slot=slot,
-        session_capable=session_capable,
-        jwks_verifier=jwks_verifier,
-        issuer=issuer,
-        audience=audience,
-    )
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "JWTAuthenticationMechanism": HostBindingSpec(
+            impl_cls=_JWTAuthenticationMechanismImpl,
+            host_module="litestar_security",
+            host_attr="AuthenticationMechanism",
+            package="litestar-security",
+        ),
+    },
+    exports=__all__,
+)

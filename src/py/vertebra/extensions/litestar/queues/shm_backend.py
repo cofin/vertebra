@@ -12,11 +12,13 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import ShmQueueRing
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from litestar_queues.backends.base import BaseQueueBackend as _BaseQueueBackend
     from litestar_queues.backends.base import DispatchRepairCandidates
@@ -45,8 +47,6 @@ _MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
 _VALID_STATUSES: frozenset[str] = frozenset(
     {"pending", "scheduled", "running", "completed", "failed", "cancelled", "expired"}
 )
-_CACHED_SHM_QUEUE_BACKEND_CLS: type[Any] | None = None
-_CACHED_SHM_EXECUTION_BACKEND_CLS: type[Any] | None = None
 _SHM_QUEUE_SLOTS: tuple[str, ...] = (
     "_adaptive_clamping",
     "_capacity",
@@ -62,134 +62,6 @@ _SHM_QUEUE_SLOTS: tuple[str, ...] = (
     "_terminal_ttl",
 )
 _SHM_EXEC_SLOTS: tuple[str, ...] = ("_warm_contexts",)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _parse_dt(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    return None
-
-
-def _fmt_dt(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    utc_val = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    return utc_val.astimezone(UTC).isoformat()
-
-
-def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
-    payload = {
-        "id": str(record.id),
-        "task_name": record.task_name,
-        "args": list(record.args),
-        "kwargs": dict(record.kwargs),
-        "queue": record.queue,
-        "execution_backend": record.execution_backend,
-        "execution_profile": record.execution_profile,
-        "execution_ref": record.execution_ref,
-        "worker_id": record.worker_id,
-        "status": record.status,
-        "priority": record.priority,
-        "max_retries": record.max_retries,
-        "retry_count": record.retry_count,
-        "scheduled_at": _fmt_dt(record.scheduled_at),
-        "expires_at": _fmt_dt(record.expires_at),
-        "created_at": _fmt_dt(record.created_at),
-        "queued_at": _fmt_dt(record.queued_at),
-        "started_at": _fmt_dt(record.started_at),
-        "completed_at": _fmt_dt(record.completed_at),
-        "heartbeat_at": _fmt_dt(record.heartbeat_at),
-        "result": record.result,
-        "error": record.error,
-        "key": record.key,
-        "metadata": dict(record.metadata),
-        "dispatch_checked_at": _fmt_dt(record.dispatch_checked_at),
-    }
-    return encode_json_bytes(payload)
-
-
-def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-    data = decode_json(raw)
-    if not isinstance(data, dict):
-        msg = "Corrupt SHM queue task payload"
-        raise ValueError(msg)
-    status_raw = str(data.get("status", "pending"))
-    status: TaskStatus = cast("TaskStatus", status_raw if status_raw in _VALID_STATUSES else "pending")
-    return cast(
-        "QueuedTaskRecord",
-        models_mod.QueuedTaskRecord(
-            task_name=str(data["task_name"]),
-            id=UUID(str(data["id"])),
-            args=tuple(data.get("args", ())),
-            kwargs=dict(data.get("kwargs", {})),
-            queue=str(data.get("queue", "default")),
-            execution_backend=str(data.get("execution_backend", "local")),
-            execution_profile=data.get("execution_profile"),
-            execution_ref=data.get("execution_ref"),
-            worker_id=data.get("worker_id"),
-            status=status,
-            priority=int(data.get("priority", 0)),
-            max_retries=int(data.get("max_retries", 0)),
-            retry_count=int(data.get("retry_count", 0)),
-            scheduled_at=_parse_dt(data.get("scheduled_at")),
-            expires_at=_parse_dt(data.get("expires_at")),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
-            queued_at=_parse_dt(data.get("queued_at")) or _utc_now(),
-            started_at=_parse_dt(data.get("started_at")),
-            completed_at=_parse_dt(data.get("completed_at")),
-            heartbeat_at=_parse_dt(data.get("heartbeat_at")),
-            result=data.get("result"),
-            error=data.get("error"),
-            key=data.get("key"),
-            metadata=dict(data.get("metadata", {})),
-            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
-        ),
-    )
-
-
-def _reservation_to_bytes(res: TaskReservation) -> bytes:
-    return encode_json_bytes(
-        {
-            "key": res.key,
-            "task_id": str(res.task_id),
-            "task_name": res.task_name,
-            "created_at": _fmt_dt(res.created_at),
-        }
-    )
-
-
-def _bytes_to_reservation(raw: bytes) -> TaskReservation:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-    data = decode_json(raw)
-    return cast(
-        "TaskReservation",
-        models_mod.TaskReservation(
-            key=str(data["key"]),
-            task_id=UUID(str(data["task_id"])),
-            task_name=str(data["task_name"]),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
-        ),
-    )
-
-
-def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
-    record.status = "expired"
-    record.completed_at = completed_at
-    record.heartbeat_at = None
-
-
-def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
-    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
 
 
 class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
@@ -222,7 +94,7 @@ class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
 
     def create_backend(self, config: QueueConfig | None = None) -> SHMQueueBackend:
         """Create a configured SHMQueueBackend instance."""
-        backend_cls = _get_shm_queue_backend_cls()
+        backend_cls = cast("type[SHMQueueBackend]", __getattr__("SHMQueueBackend"))
         resolved_name = self.ring_name if self.ring_name is not None else self.segment_name
         return backend_cls(
             config=config,
@@ -287,32 +159,32 @@ class _SHMQueueBackendImpl:
 
     @property
     def min_wakeup_timeout(self) -> float:
-        """Return the minimum clamped wakeup timeout in seconds."""
+        """Minimum clamped wakeup timeout in seconds."""
         return self._min_wakeup_timeout
 
     @property
     def max_wakeup_timeout(self) -> float:
-        """Return the maximum clamped wakeup timeout in seconds."""
+        """Maximum clamped wakeup timeout in seconds."""
         return self._max_wakeup_timeout
 
     @property
     def segment_name(self) -> str:
-        """Return the shared memory segment name."""
+        """Shared memory segment name."""
         return self._segment_name
 
     @property
     def ring_name(self) -> str:
-        """Return the shared memory ring name."""
+        """Shared memory ring name."""
         return self._ring_name
 
     @property
     def terminal_ttl(self) -> timedelta | None:
-        """Return the terminal retention duration."""
+        """Terminal retention duration."""
         return self._terminal_ttl
 
     @property
     def ring(self) -> ShmQueueRing:
-        """Return the active ShmQueueRing instance, reopening if closed."""
+        """Active ShmQueueRing instance, reopening if closed."""
         if self._ring is None:
             self._ring = ShmQueueRing(
                 self._segment_name,
@@ -323,7 +195,7 @@ class _SHMQueueBackendImpl:
 
     @property
     def capabilities(self) -> QueueBackendCapabilities:
-        """Return shared-memory backend capabilities."""
+        """Shared-memory backend capabilities."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         return cast(
             "QueueBackendCapabilities",
@@ -346,24 +218,6 @@ class _SHMQueueBackendImpl:
         if self._ring is not None:
             self._ring.close()
             self._ring = None
-
-    def _emit_wakeup(self) -> None:
-        ring = self.ring
-        try:
-            ring.push(b"\x01")
-        except OverflowError:
-            ring.wake(False)
-
-    def _drain_wakeups(self) -> None:
-        ring = self.ring
-        while ring.pop() is not None:
-            pass
-
-    def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
-        items: list[tuple[str, bytes, QueuedTaskRecord]] = []
-        for rec_key, raw in self.ring.list_records("task:"):
-            items.append((rec_key, raw, _bytes_to_record(raw)))
-        return items
 
     async def enqueue(
         self,
@@ -555,19 +409,14 @@ class _SHMQueueBackendImpl:
         expected_retry_count: int,
     ) -> QueuedTaskRecord | None:
         """Persist the active worker owner on a fenced running task attempt."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
             if record.status != "running" or record.retry_count != expected_retry_count:
-                return None
+                return False
             record.worker_id = worker_id
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                return record
-        return None
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4)
 
     async def list_pending(
         self,
@@ -846,19 +695,14 @@ class _SHMQueueBackendImpl:
     ) -> QueuedTaskRecord | None:
         """Return an owned running task interrupted during worker shutdown to pending."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
             if (
                 record.status != "running"
                 or record.retry_count != expected_retry_count
                 or record.worker_id != worker_id
             ):
-                return None
+                return False
             record.status = "pending"
             record.queued_at = queued_at
             record.scheduled_at = None
@@ -869,10 +713,9 @@ class _SHMQueueBackendImpl:
             record.worker_id = None
             record.metadata["interruptions"] = base_mod.interruption_count(record) + 1
             record.retry_count += 1
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                await self.notify_new_task(record)
-                return record
-        return None
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4, notify=True)
 
     async def cancel_tasks(
         self,
@@ -1104,25 +947,21 @@ class _SHMQueueBackendImpl:
         expected_execution_ref: str | None,
     ) -> QueuedTaskRecord | None:
         """Atomically reserve an unexpired pending/scheduled attempt for external dispatch."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        now = _utc_now()
-        if (
-            record.execution_backend != execution_backend
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-            or record.status not in {"pending", "scheduled"}
-            or (record.expires_at is not None and record.expires_at <= now)
-        ):
-            return None
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
+            now = _utc_now()
+            if (
+                record.execution_backend != execution_backend
+                or record.retry_count != expected_retry_count
+                or record.execution_ref != expected_execution_ref
+                or record.status not in {"pending", "scheduled"}
+                or (record.expires_at is not None and record.expires_at <= now)
+            ):
+                return False
+            record.execution_ref = execution_ref
+            return True
+
+        return await self._cas_task_record(task_id, _mutate)
 
     async def reserve_external_dispatch(
         self,
@@ -1166,23 +1005,11 @@ class _SHMQueueBackendImpl:
         expected_execution_ref: str,
     ) -> QueuedTaskRecord | None:
         """Clear a fenced execution_ref on a pending or scheduled task and wake dispatchers."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if (
-            record.status not in {"pending", "scheduled"}
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-        ):
-            return None
-        record.execution_ref = None
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            await self.notify_new_task(record)
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
+            notify=True,
+        )
 
     async def replace_execution_ref(
         self,
@@ -1192,22 +1019,12 @@ class _SHMQueueBackendImpl:
         execution_ref: str,
     ) -> QueuedTaskRecord | None:
         """Atomically rotate a fenced execution_ref on a pending or scheduled task."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if (
-            record.status not in {"pending", "scheduled"}
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-        ):
-            return None
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _mutate_fenced_execution_ref(
+                record, expected_retry_count, expected_execution_ref, execution_ref
+            ),
+        )
 
     async def release_external_dispatch(
         self,
@@ -1218,21 +1035,14 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Release a provisional external-dispatch reservation back to the queue."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if record.execution_ref != reservation_ref:
-            return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = None
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            await self.notify_new_task(record)
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: (
+                record.execution_ref == reservation_ref
+                and _set_execution_fields(record, execution_backend, execution_profile, None)
+            ),
+            notify=True,
+        )
 
     async def finalize_external_dispatch(
         self,
@@ -1244,20 +1054,14 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Commit the concrete provider execution_ref for a dispatch reservation."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if record.execution_ref != reservation_ref or record.status not in {"pending", "scheduled"}:
-            return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: (
+                record.execution_ref == reservation_ref
+                and record.status in {"pending", "scheduled"}
+                and _set_execution_fields(record, execution_backend, execution_profile, execution_ref)
+            ),
+        )
 
     async def set_execution_ref(
         self,
@@ -1268,19 +1072,11 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Persist an external execution reference on a queued task."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _set_execution_fields(record, execution_backend, execution_profile, execution_ref),
+            max_attempts=4,
+        )
 
     async def set_execution_backend(
         self,
@@ -1290,20 +1086,12 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Update a task's execution backend and clear its execution_ref."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                await self.notify_new_task(record)
-                return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _set_execution_fields(record, execution_backend, execution_profile, None),
+            max_attempts=4,
+            notify=True,
+        )
 
     async def list_running_external(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Return non-terminal tasks carrying an external execution_ref."""
@@ -1521,6 +1309,47 @@ class _SHMQueueBackendImpl:
                 slice_ms = 50
             await asyncio.to_thread(ring.wait, slice_ms)
 
+    def _emit_wakeup(self) -> None:
+        ring = self.ring
+        try:
+            ring.push(b"\x01")
+        except OverflowError:
+            ring.wake(False)
+
+    def _drain_wakeups(self) -> None:
+        ring = self.ring
+        while ring.pop() is not None:
+            pass
+
+    def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
+        items: list[tuple[str, bytes, QueuedTaskRecord]] = []
+        for rec_key, raw in self.ring.list_records("task:"):
+            items.append((rec_key, raw, _bytes_to_record(raw)))
+        return items
+
+    async def _cas_task_record(
+        self,
+        task_id: UUID,
+        mutator: Callable[[QueuedTaskRecord], bool],
+        *,
+        max_attempts: int = 1,
+        notify: bool = False,
+    ) -> QueuedTaskRecord | None:
+        ring = self.ring
+        rec_key = f"task:{task_id}"
+        for _ in range(max_attempts):
+            raw = ring.get_record(rec_key)
+            if raw is None:
+                return None
+            record = _bytes_to_record(raw)
+            if not mutator(record):
+                return None
+            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+                if notify:
+                    await self.notify_new_task(record)
+                return record
+        return None
+
 
 class _SHMExecutionBackendImpl:
     """Vertebra shared-memory execution backend with zero-cold-start execution."""
@@ -1542,6 +1371,155 @@ class _SHMExecutionBackendImpl:
         return await service.execute_record(record, worker_id=worker_id)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _fmt_dt(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return _ensure_utc(value).astimezone(UTC).isoformat()
+
+
+def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
+    payload = {
+        "id": str(record.id),
+        "task_name": record.task_name,
+        "args": list(record.args),
+        "kwargs": dict(record.kwargs),
+        "queue": record.queue,
+        "execution_backend": record.execution_backend,
+        "execution_profile": record.execution_profile,
+        "execution_ref": record.execution_ref,
+        "worker_id": record.worker_id,
+        "status": record.status,
+        "priority": record.priority,
+        "max_retries": record.max_retries,
+        "retry_count": record.retry_count,
+        "scheduled_at": _fmt_dt(record.scheduled_at),
+        "expires_at": _fmt_dt(record.expires_at),
+        "created_at": _fmt_dt(record.created_at),
+        "queued_at": _fmt_dt(record.queued_at),
+        "started_at": _fmt_dt(record.started_at),
+        "completed_at": _fmt_dt(record.completed_at),
+        "heartbeat_at": _fmt_dt(record.heartbeat_at),
+        "result": record.result,
+        "error": record.error,
+        "key": record.key,
+        "metadata": dict(record.metadata),
+        "dispatch_checked_at": _fmt_dt(record.dispatch_checked_at),
+    }
+    return encode_json_bytes(payload)
+
+
+def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+    data = decode_json(raw)
+    if not isinstance(data, dict):
+        msg = "Corrupt SHM queue task payload"
+        raise ValueError(msg)
+    status_raw = str(data.get("status", "pending"))
+    status: TaskStatus = cast("TaskStatus", status_raw if status_raw in _VALID_STATUSES else "pending")
+    return cast(
+        "QueuedTaskRecord",
+        models_mod.QueuedTaskRecord(
+            task_name=str(data["task_name"]),
+            id=UUID(str(data["id"])),
+            args=tuple(data.get("args", ())),
+            kwargs=dict(data.get("kwargs", {})),
+            queue=str(data.get("queue", "default")),
+            execution_backend=str(data.get("execution_backend", "local")),
+            execution_profile=data.get("execution_profile"),
+            execution_ref=data.get("execution_ref"),
+            worker_id=data.get("worker_id"),
+            status=status,
+            priority=int(data.get("priority", 0)),
+            max_retries=int(data.get("max_retries", 0)),
+            retry_count=int(data.get("retry_count", 0)),
+            scheduled_at=_parse_dt(data.get("scheduled_at")),
+            expires_at=_parse_dt(data.get("expires_at")),
+            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
+            queued_at=_parse_dt(data.get("queued_at")) or _utc_now(),
+            started_at=_parse_dt(data.get("started_at")),
+            completed_at=_parse_dt(data.get("completed_at")),
+            heartbeat_at=_parse_dt(data.get("heartbeat_at")),
+            result=data.get("result"),
+            error=data.get("error"),
+            key=data.get("key"),
+            metadata=dict(data.get("metadata", {})),
+            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
+        ),
+    )
+
+
+def _reservation_to_bytes(res: TaskReservation) -> bytes:
+    return encode_json_bytes(
+        {
+            "key": res.key,
+            "task_id": str(res.task_id),
+            "task_name": res.task_name,
+            "created_at": _fmt_dt(res.created_at),
+        }
+    )
+
+
+def _bytes_to_reservation(raw: bytes) -> TaskReservation:
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+    data = decode_json(raw)
+    return cast(
+        "TaskReservation",
+        models_mod.TaskReservation(
+            key=str(data["key"]),
+            task_id=UUID(str(data["task_id"])),
+            task_name=str(data["task_name"]),
+            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
+        ),
+    )
+
+
+def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
+    record.status = "expired"
+    record.completed_at = completed_at
+    record.heartbeat_at = None
+
+
+def _set_execution_fields(
+    record: QueuedTaskRecord,
+    execution_backend: str,
+    execution_profile: str | None,
+    execution_ref: str | None,
+) -> bool:
+    record.execution_backend = execution_backend
+    record.execution_profile = execution_profile
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_fenced_execution_ref(
+    record: QueuedTaskRecord,
+    expected_retry_count: int,
+    expected_execution_ref: str,
+    execution_ref: str | None,
+) -> bool:
+    if (
+        record.status not in {"pending", "scheduled"}
+        or record.retry_count != expected_retry_count
+        or record.execution_ref != expected_execution_ref
+    ):
+        return False
+    record.execution_ref = execution_ref
+    return True
+
+
+def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
+    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
+
+
+def _register_shm_queue_backend(cls: type[Any]) -> None:
+    factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
+    factory_mod.queue_backend("vertebra_shm")(cls)
+
+
 if TYPE_CHECKING:
 
     class SHMQueueBackend(_SHMQueueBackendImpl, _BaseQueueBackend):
@@ -1551,55 +1529,28 @@ if TYPE_CHECKING:
         """Vertebra shared-memory execution backend with zero-cold-start execution."""
 
 
-def _get_shm_queue_backend_cls() -> type[SHMQueueBackend]:
-    global _CACHED_SHM_QUEUE_BACKEND_CLS
-    if _CACHED_SHM_QUEUE_BACKEND_CLS is None:
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
-        cls = type(
-            "SHMQueueBackend",
-            (_SHMQueueBackendImpl, base_mod.BaseQueueBackend),
-            {
-                "__module__": __name__,
-                "__doc__": _SHMQueueBackendImpl.__doc__,
-                "__slots__": _SHM_QUEUE_SLOTS,
-            },
-        )
-        factory_mod.queue_backend("vertebra_shm")(cls)
-        _CACHED_SHM_QUEUE_BACKEND_CLS = cls
-    return cast("type[SHMQueueBackend]", _CACHED_SHM_QUEUE_BACKEND_CLS)
-
-
-def _get_shm_execution_backend_cls() -> type[SHMExecutionBackend]:
-    global _CACHED_SHM_EXECUTION_BACKEND_CLS
-    if _CACHED_SHM_EXECUTION_BACKEND_CLS is None:
-        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues")
-        _CACHED_SHM_EXECUTION_BACKEND_CLS = type(
-            "SHMExecutionBackend",
-            (_SHMExecutionBackendImpl, exec_mod.BaseExecutionBackend),
-            {
-                "__module__": __name__,
-                "__doc__": _SHMExecutionBackendImpl.__doc__,
-                "__slots__": _SHM_EXEC_SLOTS,
-            },
-        )
-    return cast("type[SHMExecutionBackend]", _CACHED_SHM_EXECUTION_BACKEND_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve SHMQueueBackend and SHMExecutionBackend against litestar_queues."""
-    if name == "SHMQueueBackend":
-        return _get_shm_queue_backend_cls()
-    if name == "SHMExecutionBackend":
-        return _get_shm_execution_backend_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound SHM queue classes."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "SHMQueueBackend": HostBindingSpec(
+            impl_cls=_SHMQueueBackendImpl,
+            host_module="litestar_queues.backends.base",
+            host_attr="BaseQueueBackend",
+            package="litestar-queues",
+            slots=_SHM_QUEUE_SLOTS,
+            post_bind=_register_shm_queue_backend,
+        ),
+        "SHMExecutionBackend": HostBindingSpec(
+            impl_cls=_SHMExecutionBackendImpl,
+            host_module="litestar_queues.execution.base",
+            host_attr="BaseExecutionBackend",
+            package="litestar-queues",
+            slots=_SHM_EXEC_SLOTS,
+        ),
+    },
+    exports=__all__,
+)
 
 
 if import_optional("litestar_queues") is not None:
-    _get_shm_queue_backend_cls()
+    __getattr__("SHMQueueBackend")

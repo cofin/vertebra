@@ -44,7 +44,7 @@ from vertebra.extensions.litestar import (
     VertebraPlugin,
     enter_litestar_server_lifespan,
 )
-from vertebra.extensions.litestar import plugin as litestar_plugin_mod
+from vertebra.extensions.litestar import cli as litestar_cli_mod
 from vertebra.extensions.litestar.channels import ChannelsBackend, create_channels_plugin
 from vertebra.extensions.litestar.store import RedisStore, ValkeyStore
 from vertebra.server._asgi._runner import AsgiRunner
@@ -322,8 +322,8 @@ def litestar_cli_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
         captured["env"] = dict(env)
         return 0
 
-    monkeypatch.setattr(litestar_plugin_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(litestar_plugin_mod, "run_supervisor", fake_supervisor)
+    monkeypatch.setattr(litestar_cli_mod, "build_server_command", fake_build_cmd)
+    monkeypatch.setattr(litestar_cli_mod, "run_supervisor", fake_supervisor)
     (tmp_path / "ls_cli_app.py").write_text(
         "from litestar import Litestar, get\n"
         "from litestar.config.compression import CompressionConfig\n"
@@ -445,8 +445,8 @@ def litestar_tls_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[c
         captured_env.update(env)
         return 0
 
-    monkeypatch.setattr(litestar_plugin_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(litestar_plugin_mod, "run_supervisor", fake_supervisor)
+    monkeypatch.setattr(litestar_cli_mod, "build_server_command", fake_build_cmd)
+    monkeypatch.setattr(litestar_cli_mod, "run_supervisor", fake_supervisor)
     for key in ("VERTEBRA_TLS_CERT", "VERTEBRA_TLS_KEY", "VERTEBRA_TLS_PROFILE"):
         monkeypatch.delenv(key, raising=False)
     (tmp_path / "present.crt").write_text("CERT", encoding="utf-8")
@@ -1021,8 +1021,12 @@ def test_core_litestar_modules_import_with_litestar_blocked(module_name: str) ->
     """Core Litestar integration modules import cleanly when litestar is blocked in sys.modules."""
     script = (
         "import importlib, sys\n"
-        "for mod in ('litestar', 'litestar.stores', 'litestar.stores.base', 'litestar.channels', "
-        "'litestar.channels.backends', 'litestar.channels.backends.base', 'litestar.response'):\n"
+        "from types import SimpleNamespace\n"
+        "for mod in (\n"
+        "    'litestar', 'litestar.stores', 'litestar.stores.base', 'litestar.channels',\n"
+        "    'litestar.channels.backends', 'litestar.channels.backends.base', 'litestar.response',\n"
+        "    'litestar.response.base', 'litestar.utils', 'litestar.utils.scope', 'litestar.utils.scope.state',\n"
+        "):\n"
         "    sys.modules[mod] = None\n"
         f"imported = importlib.import_module({module_name!r})\n"
         "from vertebra.typing import MissingDependencyError\n"
@@ -1047,6 +1051,30 @@ def test_core_litestar_modules_import_with_litestar_blocked(module_name: str) ->
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for build_docs_route_handlers')\n"
+        f"elif {module_name!r} == 'vertebra.extensions.litestar.fastpath':\n"
+        "    for fn in (\n"
+        "        lambda: getattr(imported, 'ASGIResponse'),\n"
+        "        lambda: getattr(imported, 'ScopeState'),\n"
+        "        lambda: imported.preseed_scope_body({}, b''),\n"
+        "    ):\n"
+        "        try:\n"
+        "            fn()\n"
+        "        except MissingDependencyError:\n"
+        "            pass\n"
+        "        else:\n"
+        "            raise AssertionError('Expected MissingDependencyError for litestar fastpath host types')\n"
+        f"elif {module_name!r} == 'vertebra.extensions.litestar.plugin':\n"
+        "    from vertebra.extensions.litestar.config import VertebraConfig\n"
+        "    app_cfg = SimpleNamespace(\n"
+        "        state={}, route_handlers=[], compression_config=None,\n"
+        "        cors_config=None, before_send=None, plugins=[], lifespan=[],\n"
+        "    )\n"
+        "    try:\n"
+        "        imported.VertebraPlugin(VertebraConfig(enable_health_endpoint=True)).on_app_init(app_cfg)\n"
+        "    except MissingDependencyError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('Expected MissingDependencyError for health endpoint when litestar is blocked')\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],

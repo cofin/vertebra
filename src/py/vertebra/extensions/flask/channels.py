@@ -41,51 +41,6 @@ class ChannelMessage(msgspec.Struct, frozen=True, gc=False):
     """Raw UTF-8 or binary message payload."""
 
 
-class _SubscriberIterator:
-    """Blocking iterator owning a dedicated bounded fan-out queue with eager registration."""
-
-    __slots__ = ("_backend", "_channels", "_closed", "_queue")
-
-    def __init__(
-        self,
-        backend: ChannelsBackend,
-        sub_queue: queue.Queue[ChannelMessage | None],
-        channels: frozenset[str] | None,
-    ) -> None:
-        self._backend = backend
-        self._queue = sub_queue
-        self._channels = channels
-        self._closed = False
-
-    def __iter__(self) -> Iterator[ChannelMessage]:
-        return self
-
-    def __next__(self) -> ChannelMessage:
-        while not self._closed:
-            try:
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                if self._backend._closed:
-                    self.close()
-                    raise StopIteration from None
-                continue
-            if item is None:
-                self.close()
-                raise StopIteration
-            active_filter = self._channels if self._channels is not None else self._backend._subscribed_snapshot()
-            if active_filter and item.channel not in active_filter:
-                continue
-            return item
-        raise StopIteration
-
-    def close(self) -> None:
-        """Unregister this subscriber's queue from the owning ``ChannelsBackend``."""
-        if self._closed:
-            return
-        self._closed = True
-        self._backend._remove_subscriber(self._queue)
-
-
 class ChannelsBackend:
     """Synchronous pub/sub channel backend for Flask with per-subscriber fan-out queues."""
 
@@ -139,41 +94,19 @@ class ChannelsBackend:
             self._sync_notification_source = self._bus.sync_notification_source
         self._bus.add_listener(self._on_bus_message)
 
-    def _on_bus_message(self, ch: str, payload: bytes) -> None:
-        """Fan out incoming messages to every matching subscriber queue."""
-        msg = ChannelMessage(channel=ch, data=payload)
-        with self._sub_lock:
-            delivered = False
-            for sub_queue, sub_channels in self._subscribers:
-                target_filter = sub_channels if sub_channels is not None else self._subscribed_channels
-                if not target_filter or ch in target_filter:
-                    delivered = True
-                    with contextlib.suppress(queue.Full):
-                        sub_queue.put_nowait(msg)
-            if not delivered and self._subscribed_channels and ch in self._subscribed_channels:
-                self._pending.append(msg)
-
-    def _subscribed_snapshot(self) -> frozenset[str]:
-        with self._sub_lock:
-            return frozenset(self._subscribed_channels)
-
-    def _remove_subscriber(self, target_queue: queue.Queue[ChannelMessage | None]) -> None:
-        with self._sub_lock:
-            self._subscribers = [(q, chs) for q, chs in self._subscribers if q is not target_queue]
-
     @property
     def bus(self) -> ChannelBus:
-        """Return the underlying ChannelBus."""
+        """Underlying ``ChannelBus``."""
         return self._bus
 
     @property
     def node_id(self) -> str:
-        """Return the node identifier."""
+        """Node identifier."""
         return self._node_id
 
     @property
     def subscribed_channels(self) -> tuple[str, ...]:
-        """Return the currently subscribed channels."""
+        """Currently subscribed channels."""
         with self._sub_lock:
             return tuple(sorted(self._subscribed_channels))
 
@@ -251,6 +184,28 @@ class ChannelsBackend:
         self._bus.remove_listener(self._on_bus_message)
         self._bus.close()
 
+    def _on_bus_message(self, ch: str, payload: bytes) -> None:
+        """Fan out incoming messages to every matching subscriber queue."""
+        msg = ChannelMessage(channel=ch, data=payload)
+        with self._sub_lock:
+            delivered = False
+            for sub_queue, sub_channels in self._subscribers:
+                target_filter = sub_channels if sub_channels is not None else self._subscribed_channels
+                if not target_filter or ch in target_filter:
+                    delivered = True
+                    with contextlib.suppress(queue.Full):
+                        sub_queue.put_nowait(msg)
+            if not delivered and self._subscribed_channels and ch in self._subscribed_channels:
+                self._pending.append(msg)
+
+    def _subscribed_snapshot(self) -> frozenset[str]:
+        with self._sub_lock:
+            return frozenset(self._subscribed_channels)
+
+    def _remove_subscriber(self, target_queue: queue.Queue[ChannelMessage | None]) -> None:
+        with self._sub_lock:
+            self._subscribers = [(q, chs) for q, chs in self._subscribers if q is not target_queue]
+
     def _ensure_pump_thread(self) -> None:
         """Start background pump forwarding remote SyncNotificationSource events into self._bus."""
         with self._pump_lock:
@@ -294,3 +249,48 @@ def attach_channels(
     if extensions is not None and isinstance(extensions, dict):
         extensions["channels"] = resolved
     return resolved
+
+
+class _SubscriberIterator:
+    """Blocking iterator owning a dedicated bounded fan-out queue with eager registration."""
+
+    __slots__ = ("_backend", "_channels", "_closed", "_queue")
+
+    def __init__(
+        self,
+        backend: ChannelsBackend,
+        sub_queue: queue.Queue[ChannelMessage | None],
+        channels: frozenset[str] | None,
+    ) -> None:
+        self._backend = backend
+        self._queue = sub_queue
+        self._channels = channels
+        self._closed = False
+
+    def __iter__(self) -> Iterator[ChannelMessage]:
+        return self
+
+    def __next__(self) -> ChannelMessage:
+        while not self._closed:
+            try:
+                item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._backend._closed:
+                    self.close()
+                    raise StopIteration from None
+                continue
+            if item is None:
+                self.close()
+                raise StopIteration
+            active_filter = self._channels if self._channels is not None else self._backend._subscribed_snapshot()
+            if active_filter and item.channel not in active_filter:
+                continue
+            return item
+        raise StopIteration
+
+    def close(self) -> None:
+        """Unregister this subscriber's queue from the owning ``ChannelsBackend``."""
+        if self._closed:
+            return
+        self._closed = True
+        self._backend._remove_subscriber(self._queue)

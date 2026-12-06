@@ -6,7 +6,7 @@ title: "Reorder Litestar, Starlette, FastAPI, and _web modules and trim private 
 description: "Apply R5 module and class ordering, fix stale docstrings across Litestar, Starlette, FastAPI, and _web, and drop ten underscore-prefixed private names from litestar/offload.py::__all__ and litestar/router.py::__all__."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: static_validation
 depends_on:
@@ -44,13 +44,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: 07a8a2fc
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "30 ASGI host modules reordered + 10 private __all__ entries trimmed, AWK_OK, 540 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: 07a8a2fc
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

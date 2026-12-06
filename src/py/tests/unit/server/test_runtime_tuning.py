@@ -21,7 +21,7 @@ from vertebra.cli import dev as cli_dev_mod
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.extensions.litestar import VertebraPlugin
-from vertebra.extensions.litestar import plugin as litestar_plugin_mod
+from vertebra.extensions.litestar import cli as litestar_cli_mod
 from vertebra.framework.queues import MemoryQueueBackend, QueueService, task
 from vertebra.server import _loops as loops_mod
 from vertebra.server._gil_audit import GilAuditReport, is_free_threaded
@@ -420,7 +420,7 @@ def test_create_event_loop_zuvloop(
     [
         ("run", cli_run_mod),
         ("dev", cli_dev_mod),
-        ("litestar-run", litestar_plugin_mod),
+        ("litestar-run", litestar_cli_mod),
     ],
     ids=["vtb-run", "vtb-dev", "litestar-run"],
 )

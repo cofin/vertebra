@@ -6,7 +6,7 @@ title: "Sync docs and knowledge for host extensions"
 description: "Update CHANGELOG, docs reference pages, and extension knowledge chapters for the moved modules and removed helpers in this chapter."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: static_validation
 depends_on:
@@ -40,13 +40,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: fe191d6f
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "changelog + 5 OKF knowledge chapters synced to split host-extension paths, validate.py + review_setup validate pass"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: fe191d6f
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

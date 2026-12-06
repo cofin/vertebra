@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec
-from vertebra.extensions._web.asgi_starlette import BaseViteExtension
+from vertebra.extensions._web.vite import BaseViteExtension
 from vertebra.framework.inertia import InertiaConfig, InertiaHttpResponse
 from vertebra.framework.ssr import render_page_shell
 from vertebra.framework.vite import (

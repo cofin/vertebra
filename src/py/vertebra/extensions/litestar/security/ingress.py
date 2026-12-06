@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -24,89 +24,7 @@ __all__ = (
     "create_ingress_identity_mechanism",
 )
 
-_CACHED_MECHANISM_LOCK = threading.Lock()
-_CACHED_MECHANISM_CLS: type[Any] | None = None
-
 type _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
-
-
-def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
-    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
-
-
-def _is_trusted_peer(connection: Any, networks: tuple[_IPNetwork, ...]) -> bool:
-    if not networks:
-        return True
-    client = getattr(connection, "client", None)
-    host = getattr(client, "host", None)
-    if not isinstance(host, str) or not host:
-        scope = getattr(connection, "scope", None)
-        if scope is not None and (isinstance(scope, dict) or hasattr(scope, "get")):
-            raw_client = scope.get("client")
-            if isinstance(raw_client, tuple | list) and raw_client and isinstance(raw_client[0], str):
-                host = raw_client[0]
-    if not isinstance(host, str) or not host:
-        return False
-    try:
-        peer_ip = ipaddress.ip_address(host.strip())
-    except ValueError:
-        return False
-    return any(peer_ip in net for net in networks)
-
-
-def _matches_trusted_san_prefix(identity: str, prefix: str) -> bool:
-    if not prefix:
-        return False
-    if prefix.endswith("/"):
-        return identity.startswith(prefix)
-    return identity == prefix or identity.startswith(f"{prefix}/")
-
-
-def _split_quoted(text: str, delimiter: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            continue
-        if in_quotes and ch == "\\":
-            escaped = True
-            buf.append(ch)
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            buf.append(ch)
-            continue
-        if ch == delimiter and not in_quotes:
-            parts.append("".join(buf))
-            buf = []
-            continue
-        buf.append(ch)
-    parts.append("".join(buf))
-    return parts
-
-
-def _unquote_xfcc_value(raw: str) -> str:
-    stripped = raw.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        inner = stripped[1:-1]
-        out: list[str] = []
-        escaped = False
-        for ch in inner:
-            if escaped:
-                out.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            else:
-                out.append(ch)
-        if escaped:
-            out.append("\\")
-        return "".join(out)
-    return stripped
 
 
 class IngressIdentitySlot:
@@ -251,6 +169,29 @@ class IngressIdentityResolver:
         )
 
 
+def create_ingress_identity_mechanism(
+    *,
+    trusted_san_prefixes: Sequence[str] = (),
+    trusted_proxies: Sequence[str] = (),
+    scheme_name: str = "IngressIdentity",
+    security_scheme: SecurityScheme | None = None,
+    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    slot: str = "ingress_identity",
+    session_capable: bool = False,
+) -> AuthenticationMechanism[Any, Any, Any]:
+    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
+    mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
+    return mechanism_cls(
+        trusted_san_prefixes=trusted_san_prefixes,
+        trusted_proxies=trusted_proxies,
+        scheme_name=scheme_name,
+        security_scheme=security_scheme,
+        principal_factory=principal_factory,
+        slot=slot,
+        session_capable=session_capable,
+    )
+
+
 class _IngressIdentityMechanismImpl:
     """Pair an ingress identity authenticator with an identity resolver and OpenAPI scheme."""
 
@@ -294,63 +235,100 @@ class _IngressIdentityMechanismImpl:
         )
 
 
+def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
+    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
+
+
+def _is_trusted_peer(connection: Any, networks: tuple[_IPNetwork, ...]) -> bool:
+    if not networks:
+        return True
+    client = getattr(connection, "client", None)
+    host = getattr(client, "host", None)
+    if not isinstance(host, str) or not host:
+        scope = getattr(connection, "scope", None)
+        if scope is not None and (isinstance(scope, dict) or hasattr(scope, "get")):
+            raw_client = scope.get("client")
+            if isinstance(raw_client, tuple | list) and raw_client and isinstance(raw_client[0], str):
+                host = raw_client[0]
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        peer_ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    return any(peer_ip in net for net in networks)
+
+
+def _matches_trusted_san_prefix(identity: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    if prefix.endswith("/"):
+        return identity.startswith(prefix)
+    return identity == prefix or identity.startswith(f"{prefix}/")
+
+
+def _split_quoted(text: str, delimiter: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes and ch == "\\":
+            escaped = True
+            buf.append(ch)
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            continue
+        if ch == delimiter and not in_quotes:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _unquote_xfcc_value(raw: str) -> str:
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        inner = stripped[1:-1]
+        out: list[str] = []
+        escaped = False
+        for ch in inner:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            else:
+                out.append(ch)
+        if escaped:
+            out.append("\\")
+        return "".join(out)
+    return stripped
+
+
 if TYPE_CHECKING:
 
     class IngressIdentityMechanism(_IngressIdentityMechanismImpl, AuthenticationMechanism[Any, dict[str, Any], Any]):
         """Pair an ingress identity authenticator with an identity resolver and OpenAPI scheme."""
 
 
-def _get_mechanism_cls() -> type[IngressIdentityMechanism]:
-    global _CACHED_MECHANISM_CLS
-    cached = _CACHED_MECHANISM_CLS
-    if cached is not None:
-        return cast("type[IngressIdentityMechanism]", cached)
-    with _CACHED_MECHANISM_LOCK:
-        if _CACHED_MECHANISM_CLS is None:
-            sec_mod = ensure_module("litestar_security", package="litestar-security")
-            base_cls = sec_mod.AuthenticationMechanism
-            _CACHED_MECHANISM_CLS = type(
-                "IngressIdentityMechanism",
-                (_IngressIdentityMechanismImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _IngressIdentityMechanismImpl.__doc__,
-                },
-            )
-        return cast("type[IngressIdentityMechanism]", _CACHED_MECHANISM_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``IngressIdentityMechanism`` to ``litestar_security.AuthenticationMechanism``."""
-    if name == "IngressIdentityMechanism":
-        return _get_mechanism_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``IngressIdentityMechanism``."""
-    return sorted(set(globals()) | set(__all__))
-
-
-def create_ingress_identity_mechanism(
-    *,
-    trusted_san_prefixes: Sequence[str] = (),
-    trusted_proxies: Sequence[str] = (),
-    scheme_name: str = "IngressIdentity",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
-    slot: str = "ingress_identity",
-    session_capable: bool = False,
-) -> AuthenticationMechanism[Any, Any, Any]:
-    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
-    mechanism_cls = _get_mechanism_cls()
-    return mechanism_cls(
-        trusted_san_prefixes=trusted_san_prefixes,
-        trusted_proxies=trusted_proxies,
-        scheme_name=scheme_name,
-        security_scheme=security_scheme,
-        principal_factory=principal_factory,
-        slot=slot,
-        session_capable=session_capable,
-    )
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "IngressIdentityMechanism": HostBindingSpec(
+            impl_cls=_IngressIdentityMechanismImpl,
+            host_module="litestar_security",
+            host_attr="AuthenticationMechanism",
+            package="litestar-security",
+        ),
+    },
+    exports=__all__,
+)
