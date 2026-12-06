@@ -9,7 +9,6 @@ from collections.abc import AsyncIterator, Awaitable, Buffer, Callable, Iterator
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self
 
-from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.driver import (
     AsyncNotificationSource,
     DatabaseError,
@@ -68,27 +67,26 @@ class PostgresNotifyConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True
         validate_identifier(self.publication_name, "publication_name", allow_dots=False)
 
 
-class AsyncPostgresNotificationSource(AsyncNotificationSource):
-    """Publish PostgreSQL notifications and stream live AsyncPostgresListener frames."""
+class _PostgresNotificationSourceBase[
+    DriverT: AsyncPostgresNotificationDriver | SyncPostgresNotificationDriver,
+    ListenerT,
+]:
+    """Shared no-I/O configuration, SQL builders, and payload codecs for PostgreSQL notification sources."""
 
     __slots__ = (
         "_change_feed",
         "_config",
         "_driver",
-        "_generation",
         "_listener",
         "_listening",
-        "_orphaned_listeners",
-        "_pending_closes",
         "_queue_capacity",
         "_reconnect",
         "_subscribed_channels",
-        "_subscription_lock",
     )
 
     def __init__(
         self,
-        driver: AsyncPostgresNotificationDriver,
+        driver: DriverT,
         config: PostgresNotifyConfig | None = None,
         *,
         change_feed: ChangeFeed | None = None,
@@ -105,18 +103,14 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
         if not isinstance(reconnect, bool):
             msg = "reconnect must be a bool"
             raise TypeError(msg)
-        self._driver = driver
+        self._driver: DriverT = driver
         self._config = config or PostgresNotifyConfig()
         self._change_feed = change_feed
         self._queue_capacity = queue_capacity
         self._reconnect = reconnect
         self._subscribed_channels: dict[str, None] = {}
-        self._subscription_lock = asyncio.Lock()
-        self._listener: AsyncPostgresListener | None = None
+        self._listener: ListenerT | None = None
         self._listening = False
-        self._generation = 0
-        self._pending_closes: set[asyncio.Task[None]] = set()
-        self._orphaned_listeners: list[AsyncPostgresListener] = []
 
     @property
     def change_feed(self) -> ChangeFeed | None:
@@ -145,8 +139,27 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
         validated = _validate_channel(channel)
         return "SELECT pg_notify($1, $2)", (validated, payload)
 
-    async def publish(self, channel: str, payload: bytes | str) -> None:
-        """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
+    @staticmethod
+    def _validate_channel_sequence(channels: Sequence[str]) -> tuple[str, ...]:
+        """Validate a non-string sequence of channels atomically and deduplicate in order."""
+        if isinstance(channels, (str, bytes, bytearray, memoryview)):
+            msg = "channels must be a sequence of channel strings, not str or bytes"
+            raise TypeError(msg)
+        validated = tuple(_validate_channel(channel) for channel in channels)
+        return tuple(dict.fromkeys(validated))
+
+    def _validate_direct_session_config(self) -> None:
+        """Reject non-direct/session pooler modes lacking direct_dsn before listener dial."""
+        direct_cfg = self._driver.config.derive_direct_config()
+        if direct_cfg.pooler_mode not in ("direct", "session") or direct_cfg.pgbouncer:
+            msg = (
+                "PostgreSQL LISTEN/NOTIFY requires a direct or session-mode connection "
+                f"(got pooler_mode={direct_cfg.pooler_mode!r}); configure direct_dsn for pooled deployments"
+            )
+            raise ImproperConfigurationError(msg)
+
+    def _encode_wire_payload(self, channel: str, payload: bytes | str) -> tuple[str, str]:
+        """Validate channel and payload, returning the validated channel and encoded wire string."""
         validated = _validate_channel(channel)
         if not isinstance(payload, (str, Buffer)):
             msg = "payload must be str or bytes-like"
@@ -161,6 +174,57 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
             wire_payload = (
                 payload if isinstance(payload, str) else "b64:" + base64.b64encode(bytes(payload)).decode("ascii")
             )
+        return validated, wire_payload
+
+    def _hydrate_payload(self, raw_payload: bytes) -> bytes:
+        """Decode UTF-8 notification text and hydrate ChangeFeed or b64-prefixed binary payloads."""
+        text = raw_payload.decode("utf-8")
+        if self._change_feed is not None:
+            evt = self._change_feed.hydrate_notification(text)
+            return base64.b64decode(evt.payload["data_b64"])
+        if text.startswith("b64:"):
+            return base64.b64decode(text[4:])
+        return bytes(raw_payload)
+
+
+class AsyncPostgresNotificationSource(
+    _PostgresNotificationSourceBase["AsyncPostgresNotificationDriver", "AsyncPostgresListener"],
+    AsyncNotificationSource,
+):
+    """Publish PostgreSQL notifications and stream live AsyncPostgresListener frames."""
+
+    __slots__ = (
+        "_generation",
+        "_orphaned_listeners",
+        "_pending_closes",
+        "_subscription_lock",
+    )
+
+    def __init__(
+        self,
+        driver: AsyncPostgresNotificationDriver,
+        config: PostgresNotifyConfig | None = None,
+        *,
+        change_feed: ChangeFeed | None = None,
+        queue_capacity: int = 1024,
+        reconnect: bool = False,
+    ) -> None:
+        """Initialize a protocol-typed PostgreSQL notification source without auto-subscribing."""
+        super().__init__(
+            driver,
+            config,
+            change_feed=change_feed,
+            queue_capacity=queue_capacity,
+            reconnect=reconnect,
+        )
+        self._subscription_lock = asyncio.Lock()
+        self._generation = 0
+        self._pending_closes: set[asyncio.Task[None]] = set()
+        self._orphaned_listeners: list[AsyncPostgresListener] = []
+
+    async def publish(self, channel: str, payload: bytes | str) -> None:
+        """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
+        validated, wire_payload = self._encode_wire_payload(channel, payload)
         await self._driver._publish_notification(validated, wire_payload)
 
     async def subscribe(self, channels: Sequence[str]) -> None:
@@ -211,30 +275,7 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
         exc_tb: TracebackType | None = None,
     ) -> None:
         """Close any active notification listener on context exit without suppressing errors."""
-        _ = (exc_type, exc_val, exc_tb)
         await self.aclose()
-
-    @staticmethod
-    def _validate_channel_sequence(channels: Sequence[str]) -> tuple[str, ...]:
-        """Validate a non-string sequence of channels atomically and deduplicate in order."""
-        if isinstance(channels, (str, bytes, bytearray, memoryview)):
-            msg = "channels must be a sequence of channel strings, not str or bytes"
-            raise TypeError(msg)
-        validated = tuple(_validate_channel(channel) for channel in channels)
-        return tuple(dict.fromkeys(validated))
-
-    def _validate_direct_session_config(self) -> None:
-        """Reject non-direct/session pooler modes lacking direct_dsn before listener dial."""
-        cfg = getattr(self._driver, "config", None)
-        if not isinstance(cfg, PostgreSQLConfig):
-            return
-        direct_cfg = cfg.derive_direct_config()
-        if direct_cfg.pooler_mode not in ("direct", "session") or direct_cfg.pgbouncer:
-            msg = (
-                "PostgreSQL LISTEN/NOTIFY requires a direct or session-mode connection "
-                f"(got pooler_mode={direct_cfg.pooler_mode!r}); configure direct_dsn for pooled deployments"
-            )
-            raise ImproperConfigurationError(msg)
 
     def _resolve_open_listener(
         self,
@@ -276,16 +317,6 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
                     return
                 raise
 
-    def _hydrate_payload(self, raw_payload: bytes) -> bytes:
-        """Decode UTF-8 notification text and hydrate ChangeFeed or b64-prefixed binary payloads."""
-        text = raw_payload.decode("utf-8")
-        if self._change_feed is not None:
-            evt = self._change_feed.hydrate_notification(text)
-            return base64.b64decode(evt.payload["data_b64"])
-        if text.startswith("b64:"):
-            return base64.b64decode(text[4:])
-        return bytes(raw_payload)
-
     def _schedule_detached_close(self, listener: AsyncPostgresListener) -> None:
         """Schedule asynchronous listener teardown when an async-for loop exits via break or raise."""
         try:
@@ -314,6 +345,78 @@ class AsyncPostgresNotificationSource(AsyncNotificationSource):
         if self._pending_closes:
             pending = tuple(self._pending_closes)
             await asyncio.gather(*pending, return_exceptions=True)
+
+
+class SyncPostgresNotificationSource(
+    _PostgresNotificationSourceBase["SyncPostgresNotificationDriver", "SyncPostgresListener"],
+    SyncNotificationSource,
+):
+    """Publish PostgreSQL notifications and stream live SyncPostgresListener frames."""
+
+    __slots__ = ()
+
+    def publish(self, channel: str, payload: bytes | str) -> None:
+        """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
+        validated, wire_payload = self._encode_wire_payload(channel, payload)
+        self._driver._publish_notification_sync(validated, wire_payload)
+
+    def subscribe(self, channels: Sequence[str]) -> None:
+        """Atomically validate channels and synchronize both desired and active LISTEN state."""
+        validated = self._validate_channel_sequence(channels)
+        if not validated:
+            return
+        self._subscribed_channels.update(dict.fromkeys(validated))
+        listener = self._listener
+        if listener is not None and not listener.closed:
+            listener.subscribe(validated)
+
+    def unsubscribe(self, channels: Sequence[str]) -> None:
+        """Atomically validate channels and synchronize both desired and active UNLISTEN state."""
+        validated = self._validate_channel_sequence(channels)
+        if not validated:
+            return
+        for channel in validated:
+            self._subscribed_channels.pop(channel, None)
+        listener = self._listener
+        if listener is not None and not listener.closed:
+            listener.unsubscribe(validated)
+
+    def listen(self) -> Iterator[NotificationEvent]:
+        """Return a single-consumer sync iterator streaming hydrated NotificationEvent frames."""
+        return _SyncPostgresNotificationStream(self)
+
+    def close(self) -> None:
+        """Idempotently close any active notification listener handle."""
+        self._listening = False
+        listener = self._listener
+        self._listener = None
+        if listener is not None:
+            listener.close()
+
+    def __enter__(self) -> Self:
+        """Enter a sync context returning this SyncPostgresNotificationSource."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> None:
+        """Close any active notification listener on context exit without suppressing errors."""
+        self.close()
+
+    def _resolve_open_listener(
+        self,
+    ) -> Callable[..., SyncPostgresListener]:
+        """Return the driver's sync listener opener or raise NotSupportedError."""
+        open_listener: Callable[..., SyncPostgresListener] | None = getattr(
+            self._driver, "_open_sync_notification_listener", None
+        )
+        if not callable(open_listener):
+            msg = "Live PostgreSQL LISTEN streaming requires the native Rust PostgreSQL driver"
+            raise NotSupportedError(msg)
+        return open_listener
 
 
 _MAX_CHANNEL_BYTES: Final[int] = 63
@@ -345,8 +448,8 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
                 self._closed = True
                 msg = "AsyncPostgresNotificationSource.listen() is already active on this source"
                 raise InterfaceError(msg)
-            self._source._validate_direct_session_config()
             open_listener = self._source._resolve_open_listener()
+            self._source._validate_direct_session_config()
             self._source._generation += 1
             self._generation = self._source._generation
             self._started = True
@@ -429,174 +532,6 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
         return listener
 
 
-class SyncPostgresNotificationSource(SyncNotificationSource):
-    """Publish PostgreSQL notifications and stream live SyncPostgresListener frames."""
-
-    __slots__ = (
-        "_change_feed",
-        "_config",
-        "_driver",
-        "_listener",
-        "_listening",
-        "_queue_capacity",
-        "_reconnect",
-        "_subscribed_channels",
-    )
-
-    def __init__(
-        self,
-        driver: SyncPostgresNotificationDriver,
-        config: PostgresNotifyConfig | None = None,
-        *,
-        change_feed: ChangeFeed | None = None,
-        queue_capacity: int = 1024,
-        reconnect: bool = False,
-    ) -> None:
-        """Initialize a synchronous protocol-typed PostgreSQL notification source."""
-        if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int):
-            msg = "queue_capacity must be an int, not bool"
-            raise TypeError(msg)
-        if queue_capacity < 1:
-            msg = f"queue_capacity must be >= 1 (got {queue_capacity})"
-            raise ValueError(msg)
-        if not isinstance(reconnect, bool):
-            msg = "reconnect must be a bool"
-            raise TypeError(msg)
-        self._driver = driver
-        self._config = config or PostgresNotifyConfig()
-        self._change_feed = change_feed
-        self._queue_capacity = queue_capacity
-        self._reconnect = reconnect
-        self._subscribed_channels: dict[str, None] = {}
-        self._listener: SyncPostgresListener | None = None
-        self._listening = False
-
-    @property
-    def change_feed(self) -> ChangeFeed | None:
-        """Return the optional feed used to wrap and hydrate notification payloads."""
-        return self._change_feed
-
-    @property
-    def subscribed_channels(self) -> list[str]:
-        """Return an ordered snapshot of explicitly subscribed PostgreSQL channel names."""
-        return list(self._subscribed_channels)
-
-    @staticmethod
-    def build_emit_message_sql(
-        prefix: str,
-        payload: bytes | str,
-        *,
-        transactional: bool = True,
-    ) -> tuple[str, tuple[bool, str, bytes]]:
-        """Build a logical replication message statement with bound payload bytes."""
-        return AsyncPostgresNotificationSource.build_emit_message_sql(prefix, payload, transactional=transactional)
-
-    @staticmethod
-    def build_notify_sql(channel: str, payload: str) -> tuple[str, tuple[str, str]]:
-        """Build a notification statement with a validated 1..63-byte channel and payload."""
-        return AsyncPostgresNotificationSource.build_notify_sql(channel, payload)
-
-    def publish(self, channel: str, payload: bytes | str) -> None:
-        """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
-        validated = _validate_channel(channel)
-        if not isinstance(payload, (str, Buffer)):
-            msg = "payload must be str or bytes-like"
-            raise TypeError(msg)
-        if self._change_feed is not None:
-            raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-            wire_payload, _ = self._change_feed.publish_event(
-                "PUBLISH",
-                {"channel": validated, "data_b64": base64.b64encode(raw_bytes).decode("ascii")},
-            )
-        else:
-            wire_payload = (
-                payload if isinstance(payload, str) else "b64:" + base64.b64encode(bytes(payload)).decode("ascii")
-            )
-        self._driver._publish_notification_sync(validated, wire_payload)
-
-    def subscribe(self, channels: Sequence[str]) -> None:
-        """Atomically validate channels and synchronize both desired and active LISTEN state."""
-        validated = AsyncPostgresNotificationSource._validate_channel_sequence(channels)
-        if not validated:
-            return
-        self._subscribed_channels.update(dict.fromkeys(validated))
-        listener = self._listener
-        if listener is not None and not listener.closed:
-            listener.subscribe(validated)
-
-    def unsubscribe(self, channels: Sequence[str]) -> None:
-        """Atomically validate channels and synchronize both desired and active UNLISTEN state."""
-        validated = AsyncPostgresNotificationSource._validate_channel_sequence(channels)
-        if not validated:
-            return
-        for channel in validated:
-            self._subscribed_channels.pop(channel, None)
-        listener = self._listener
-        if listener is not None and not listener.closed:
-            listener.unsubscribe(validated)
-
-    def listen(self) -> Iterator[NotificationEvent]:
-        """Return a single-consumer sync iterator streaming hydrated NotificationEvent frames."""
-        return _SyncPostgresNotificationStream(self)
-
-    def close(self) -> None:
-        """Idempotently close any active notification listener handle."""
-        self._listening = False
-        listener = self._listener
-        self._listener = None
-        if listener is not None:
-            listener.close()
-
-    def __enter__(self) -> Self:
-        """Enter a sync context returning this SyncPostgresNotificationSource."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None = None,
-        exc_val: BaseException | None = None,
-        exc_tb: TracebackType | None = None,
-    ) -> None:
-        """Close any active notification listener on context exit without suppressing errors."""
-        _ = (exc_type, exc_val, exc_tb)
-        self.close()
-
-    def _validate_direct_session_config(self) -> None:
-        """Reject non-direct/session pooler modes lacking direct_dsn before listener dial."""
-        cfg = getattr(self._driver, "config", None)
-        if not isinstance(cfg, PostgreSQLConfig):
-            return
-        direct_cfg = cfg.derive_direct_config()
-        if direct_cfg.pooler_mode not in ("direct", "session") or direct_cfg.pgbouncer:
-            msg = (
-                "PostgreSQL LISTEN/NOTIFY requires a direct or session-mode connection "
-                f"(got pooler_mode={direct_cfg.pooler_mode!r}); configure direct_dsn for pooled deployments"
-            )
-            raise ImproperConfigurationError(msg)
-
-    def _resolve_open_listener(
-        self,
-    ) -> Callable[..., SyncPostgresListener]:
-        """Return the driver's sync listener opener or raise NotSupportedError."""
-        open_listener: Callable[..., SyncPostgresListener] | None = getattr(
-            self._driver, "_open_sync_notification_listener", None
-        )
-        if not callable(open_listener):
-            msg = "Live PostgreSQL LISTEN streaming requires the native Rust PostgreSQL driver"
-            raise NotSupportedError(msg)
-        return open_listener
-
-    def _hydrate_payload(self, raw_payload: bytes) -> bytes:
-        """Decode UTF-8 notification text and hydrate ChangeFeed or b64-prefixed binary payloads."""
-        text = raw_payload.decode("utf-8")
-        if self._change_feed is not None:
-            evt = self._change_feed.hydrate_notification(text)
-            return base64.b64decode(evt.payload["data_b64"])
-        if text.startswith("b64:"):
-            return base64.b64decode(text[4:])
-        return bytes(raw_payload)
-
-
 class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
     """Synchronous notification iterator closing its native listener on exit."""
 
@@ -622,8 +557,8 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                 self._closed = True
                 msg = "SyncPostgresNotificationSource.listen() is already active on this source"
                 raise InterfaceError(msg)
-            self._source._validate_direct_session_config()
             open_listener = self._source._resolve_open_listener()
+            self._source._validate_direct_session_config()
             self._started = True
             self._source._listening = True
             try:

@@ -147,7 +147,7 @@ class EventSessionRegistry:
         first_error: BaseException | None = None
         for handle, client in reversed(entries):
             try:
-                await _close_entry(handle, client)
+                await self._close_entry(handle, client)
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
@@ -163,40 +163,40 @@ class EventSessionRegistry:
             return closed_attr
         return False
 
+    @staticmethod
+    async def _close_awaitable(fn: Callable[[], Any]) -> None:
+        """Invoke a sync or async close callable and await if needed."""
+        result = fn()
+        if inspect.isawaitable(result):
+            await result
 
-async def _close_awaitable(fn: Callable[[], Any]) -> None:
-    """Invoke a sync or async close callable and await if needed."""
-    result = fn()
-    if inspect.isawaitable(result):
-        await result
-
-
-async def _close_entry(handle: Any, client: Any) -> None:
-    """Close a tracked handle and its owning client cleanly."""
-    handle_error: BaseException | None = None
-    try:
-        aclose = getattr(handle, "aclose", None)
-        if callable(aclose):
-            await _close_awaitable(aclose)
-        else:
-            close = getattr(handle, "close", None)
-            if callable(close):
-                await _close_awaitable(close)
-    except BaseException as exc:
-        handle_error = exc
-    finally:
-        client_error: BaseException | None = None
+    @staticmethod
+    async def _close_entry(handle: Any, client: Any) -> None:
+        """Close a tracked handle and its owning client cleanly."""
+        handle_error: BaseException | None = None
         try:
-            client_close = getattr(client, "close", None)
-            if callable(client_close):
-                await _close_awaitable(client_close)
+            aclose = getattr(handle, "aclose", None)
+            if callable(aclose):
+                await EventSessionRegistry._close_awaitable(aclose)
             else:
-                client_aclose = getattr(client, "aclose", None)
-                if callable(client_aclose):
-                    await _close_awaitable(client_aclose)
+                close = getattr(handle, "close", None)
+                if callable(close):
+                    await EventSessionRegistry._close_awaitable(close)
         except BaseException as exc:
-            client_error = exc
-        if handle_error is not None:
-            raise handle_error
-        if client_error is not None:
-            raise client_error
+            handle_error = exc
+        finally:
+            client_error: BaseException | None = None
+            try:
+                client_close = getattr(client, "close", None)
+                if callable(client_close):
+                    await EventSessionRegistry._close_awaitable(client_close)
+                else:
+                    client_aclose = getattr(client, "aclose", None)
+                    if callable(client_aclose):
+                        await EventSessionRegistry._close_awaitable(client_aclose)
+            except BaseException as exc:
+                client_error = exc
+            if handle_error is not None:
+                raise handle_error
+            if client_error is not None:
+                raise client_error
