@@ -1,0 +1,752 @@
+"""Tool listing, invocation, confirmation, continuation, and output formatting mixin for ``MCPCore``."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import inspect
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Final, NoReturn
+
+import msgspec
+
+from vertebra.agent.core.context import AgentContext, bind_agent_context, current_agent_context, reset_agent_context
+from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
+from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.agent.core.schema import ToolArgumentError, ToolExposure, ToolSpec
+from vertebra.agent.mcp._core.base import (
+    _MAX_STATEFUL_INPUT_ROUNDS,
+    CONFIRMATION_CONTEXT_KEY,
+    CONFIRMATION_REQUIRED,
+    CONFIRMATION_TOKEN_META_KEY,
+    PERMISSION_DENIED,
+    RATE_LIMITED,
+    CoreBase,
+    logger,
+)
+from vertebra.agent.mcp.models import (
+    MCP_PROTOCOL_VERSION,
+    BlobContent,
+    ContentBlock,
+    EmbeddedResourceContent,
+    ResourceLinkContent,
+    TextContent,
+    ToolCallOutput,
+)
+from vertebra.agent.mcp.mrtr import (
+    CONTINUATION_CONTEXT_KEY,
+    MCPInputRequest,
+    MCPInputRequired,
+    MCPStepContinuation,
+    MRTRManager,
+    check_request,
+    check_response,
+)
+from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
+
+if TYPE_CHECKING:
+    from vertebra.agent.mcp.extensions import ExtensionBinding
+
+__all__ = ("ToolHandlers",)
+
+_CONFIRMATION_INPUT_KEY: Final = "confirm"
+_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
+_MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
+
+
+def _validate_base64_blob_size(encoded: str, max_bytes: int) -> None:
+    """Reject an encoded base64 binary payload exceeding ``max_bytes`` before decoding."""
+    max_encoded = 4 * ((max_bytes + 2) // 3)
+    if len(encoded) > max_encoded:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
+            )
+        )
+    if not encoded:
+        return
+    stripped = encoded.rstrip("=")
+    padding = len(encoded) - len(stripped)
+    estimated = (len(encoded) // 4) * 3 - padding if len(encoded) % 4 == 0 else (len(stripped) * 3) // 4
+    if estimated > max_bytes:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
+            )
+        )
+
+
+class ToolHandlers(CoreBase):
+    """Tool listing, invocation, confirmation, MRTR continuation, and output formatting for ``MCPCore``."""
+
+    @staticmethod
+    def _raise_guard_error(
+        tool_name: str,
+        exc: PermissionDeniedError | RateLimitExceededError | BudgetExceededError,
+    ) -> NoReturn:
+        if isinstance(exc, PermissionDeniedError):
+            reason = str(exc) or "Permission denied"
+            raise JSONRPCException(
+                JSONRPCError(
+                    code=PERMISSION_DENIED,
+                    message=reason,
+                    data={"tool": tool_name, "reason": reason},
+                )
+            ) from exc
+        reason = str(exc) or "Rate limit exceeded"
+        raise JSONRPCException(
+            JSONRPCError(
+                code=RATE_LIMITED,
+                message=reason,
+                data={"tool": tool_name, "reason": reason},
+            )
+        ) from exc
+
+    def _mcp_tool_visible(self, spec: ToolSpec, context: AgentContext | None) -> bool:
+        audience = context.metadata.get("mcp_app_audience") if context is not None else None
+        return self.registry.mcp_tool_visible(
+            spec,
+            apps_enabled=self._client_supports_ui(context),
+            hide_app_only=self.config.hide_app_only_tools,
+            audience=audience if audience in ("host", "model", "app") else "host",
+        )
+
+    @staticmethod
+    async def _project_tool_result(
+        bindings: tuple[ExtensionBinding, ...], name: str, result: dict[str, Any], caller: AgentContext
+    ) -> dict[str, Any]:
+        for binding in bindings:
+            if binding.project_tool_result is not None:
+                projection = binding.project_tool_result(name, result, caller)
+                result = await projection if inspect.isawaitable(projection) else projection
+        return result
+
+    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """List registered tools with JSON-RPC cursor pagination and visibility filtering."""
+        cursor = params.get("cursor") if params is not None else None
+        specs = self.registry.list_specs(exposure="mcp")
+        scopes = self._catalog_scopes(params, context)
+        specs = [
+            spec
+            for spec in specs
+            if self._mcp_tool_visible(spec, context) and all(spec.name in scope.tools for scope in scopes)
+        ]
+        page = paginate_sequence(specs, cursor=cursor, page_size=50)
+        supported_ui = self._client_supports_ui(context)
+        bindings = self._active_tool_bindings(context)
+        tool_dicts: list[dict[str, Any]] = []
+        for spec in page.items:
+            item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            if scopes or bindings:
+                item = dict(item)
+            for scoped in scopes:
+                if (description := scoped.tools.get(spec.name)) is not None:
+                    item["description"] = description
+            for binding in bindings:
+                if binding.project_tool is not None:
+                    item = binding.project_tool(item, context)
+            tool_dicts.append(item)
+
+        res: dict[str, Any] = {"tools": tool_dicts}
+        if page.next_cursor is not None:
+            res["nextCursor"] = page.next_cursor
+        return self._with_meta("tools/list", res, cacheable=True, context=context)
+
+    async def _route_tools_call(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Run ``tools/call`` for the router, whose caller stamps stateless results once."""
+        return await self._handle_tools_call(params, context=context, defer_stateless_meta=True)
+
+    async def _handle_tools_call(
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        defer_stateless_meta: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a tool invocation with parameter validation and structured outputs.
+
+        Args:
+            params: ``tools/call`` parameters.
+            context: Caller context; the bound context when omitted.
+            exposure: Surface the tool must be exposed on.
+            defer_stateless_meta: Leave a stateless result unstamped because the caller,
+                ``_dispatch_request``, stamps every stateless result with ``_with_meta``.
+
+        Returns:
+            The ``tools/call`` result.
+        """
+        if not (type(params) is dict or isinstance(params, Mapping)) or "name" not in params:
+            msg = "Missing required 'name' in tools/call parameters"
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+        tool_name = str(params["name"])
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        target_tool = self.registry.get_tool(tool_name)
+        spec = self.registry.get_spec(tool_name)
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        scopes = self._catalog_scopes(params, caller) if exposure == "mcp" else ()
+        if (
+            target_tool is None
+            or spec is None
+            or exposure not in spec.exposure
+            or (exposure == "mcp" and not self._mcp_tool_visible(spec, caller))
+            or (scopes and any(tool_name not in scope.tools for scope in scopes))
+        ):
+            msg = f"Unknown tool: {tool_name}"
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+        try:
+            await target_tool.authorize(caller)
+        except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+            self._raise_guard_error(tool_name, exc)
+
+        stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
+        active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
+        for binding in active_bindings:
+            if binding.before_tool_call is not None and caller is not None:
+                updated = binding.before_tool_call(tool_name, arguments, caller)
+                if inspect.isawaitable(updated):
+                    updated = await updated
+                if updated is not None:
+                    arguments = dict(updated)
+        meta = params.get("_meta", {})
+        call_id = str(params.get("callId", "call_0"))
+
+        consumed_request_state = False
+        allow_background = True
+        allow_continuation = True
+        if caller is not None and exposure == "mcp":
+            for binding in self._bindings.bindings:
+                if binding.prepare_tool_call is None or MCP_PROTOCOL_VERSION not in binding.protocol_versions:
+                    continue
+                preparation = binding.prepare_tool_call(
+                    tool_name, arguments, params, caller, binding in active_bindings
+                )
+                step = await preparation if inspect.isawaitable(preparation) else preparation
+                if step is None:
+                    continue
+                if step.result is not None:
+                    return step.result
+                consumed_request_state |= step.consumed_request_state
+                allow_background &= step.allow_background
+                allow_continuation &= step.allow_continuation
+
+        resumed_continuation: MCPStepContinuation | None = None
+        confirmed_via_continuation = False
+        if not consumed_request_state:
+            continuation_outcome = self._consume_continuation("tools/call", params, caller)
+            if isinstance(continuation_outcome, dict):
+                return continuation_outcome
+            if isinstance(continuation_outcome, MCPStepContinuation):
+                if self._is_confirmation_continuation(continuation_outcome):
+                    self._verify_confirmation_continuation(continuation_outcome, tool_name, arguments, caller)
+                    confirmed_via_continuation = True
+                else:
+                    resumed_continuation = continuation_outcome
+
+        confirmed = confirmed_via_continuation
+        if not confirmed_via_continuation and resumed_continuation is None:
+            confirmed = await target_tool.should_confirm(arguments, caller)
+            if confirmed and not self._consume_confirmation(tool_name, arguments, meta, caller):
+                has_explicit_token = isinstance(meta, Mapping) and CONFIRMATION_TOKEN_META_KEY in meta
+                if has_explicit_token or not self._client_supports_form_elicitation(caller):
+                    self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+                elif stateless or not self._has_stateful_request_channel(caller):
+                    if not allow_continuation:
+                        self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+                    else:
+                        return self._issue_confirmation_continuation("tools/call", params, caller, tool_name, arguments)
+                else:
+                    await self._request_stateful_confirmation(
+                        tool_name,
+                        arguments,
+                        caller,
+                        timeout_s=self.config.confirmation_timeout_seconds,
+                    )
+
+        task_caller = self._context_with_continuation(caller, None, confirmed=confirmed)
+        if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and task_binding.format_task is not None:
+                promote = self.config.task_promoter(spec, arguments, caller)
+                selected = await promote if inspect.isawaitable(promote) else promote
+                if selected and task_binding in active_bindings:
+                    task = await self.start_tool_task(target_tool, arguments, task_caller)
+                    return task_binding.format_task(task)
+                if selected == "required":
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=-32021,
+                            message="Tool requires MCP Tasks support",
+                            data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
+                        )
+                    )
+        elif (
+            not stateless
+            and self._session_tasks_admitted(caller)
+            and isinstance(meta, dict)
+            and meta.get("io.modelcontextprotocol/task")
+        ):
+            task = await self.start_tool_task(target_tool, arguments, task_caller)
+            return self._with_meta(
+                "tools/call",
+                {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
+            )
+
+        exec_ctx = self._context_with_continuation(caller, resumed_continuation, confirmed=confirmed)
+        with self.telemetry.span_tool(tool_name, call_id):
+            try:
+                raw_result = await self._invoke_with_context(
+                    target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+                )
+                rounds = 0
+                while isinstance(raw_result, MCPInputRequired):
+                    if not allow_continuation:
+                        raise JSONRPCException(
+                            JSONRPCError(code=INVALID_PARAMS, message="This tool cannot issue a follow-up request")
+                        )
+                    if not stateless and self._has_stateful_request_channel(caller) and raw_result.input_requests:
+                        rounds += 1
+                        if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                            raise JSONRPCException(
+                                JSONRPCError(
+                                    code=INTERNAL_ERROR,
+                                    message="Exceeded maximum stateful MCP input request rounds",
+                                )
+                            )
+                        fulfilled = await self._fulfill_stateful_input_requests(
+                            caller,
+                            raw_result,
+                            timeout_s=self.config.confirmation_timeout_seconds,
+                        )
+                        exec_ctx = self._context_with_continuation(caller, fulfilled, confirmed=confirmed)
+                        raw_result = await self._invoke_with_context(
+                            target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+                        )
+                        continue
+                    return self._issue_continuation("tools/call", params, caller, raw_result)
+                result = self._format_tool_output(raw_result, is_error=False)
+                output_schema = target_tool.output_schema
+                if (
+                    isinstance(output_schema, Mapping)
+                    and output_schema.get("type") == "object"
+                    and not result.get("isError")
+                    and not isinstance(
+                        raw_result,
+                        (ToolCallOutput, TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent),
+                    )
+                    and not isinstance(result.get("structuredContent"), dict)
+                ):
+                    result = {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Tool '{tool_name}' output does not match declared object outputSchema",
+                            }
+                        ],
+                        "isError": True,
+                    }
+                if caller is not None and active_bindings:
+                    result = await self._project_tool_result(active_bindings, tool_name, result, caller)
+                if defer_stateless_meta and stateless:
+                    return result
+                return self._with_meta("tools/call", result)
+            except JSONRPCException:
+                raise
+            except ToolArgumentError as exc:
+                msg = f"Invalid arguments for tool '{tool_name}': {exc.message}"
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message=msg, data={"pointer": exc.pointer})
+                ) from exc
+            except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                self._raise_guard_error(tool_name, exc)
+            except Exception:
+                logger.exception("Tool '%s' execution raised exception", tool_name)
+                return self._with_meta(
+                    "tools/call",
+                    {
+                        "content": [{"type": "text", "text": "Tool execution failed"}],
+                        "isError": True,
+                    },
+                )
+
+    @staticmethod
+    def _context_with_continuation(
+        context: AgentContext | None,
+        continuation: MCPStepContinuation | None,
+        *,
+        confirmed: bool = False,
+    ) -> AgentContext | None:
+        """Return a request-local context copy carrying call state without mutating ``context``.
+
+        The copy holds ``continuation`` under ``CONTINUATION_CONTEXT_KEY`` when one is resumed and
+        ``CONFIRMATION_CONTEXT_KEY`` when ``confirmed`` is True, so a handler can tell that the
+        call was already confirmed and skip a second confirmation round.
+        """
+        if context is None or (continuation is None and not confirmed):
+            return context
+        forked = context.fork()
+        if continuation is not None:
+            forked.metadata[CONTINUATION_CONTEXT_KEY] = continuation
+        if confirmed:
+            forked.metadata[CONFIRMATION_CONTEXT_KEY] = True
+        return forked
+
+    async def _invoke_with_context(
+        self,
+        fn: Callable[..., Any],
+        exec_ctx: AgentContext | None,
+        caller: AgentContext | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke a resource reader or prompt getter with ``exec_ctx`` bound as the active context."""
+        if exec_ctx is not None and exec_ctx is not caller:
+            token = bind_agent_context(exec_ctx)
+            try:
+                value = fn(*args, **kwargs)
+                if inspect.isawaitable(value):
+                    value = await value
+                return value
+            finally:
+                reset_agent_context(token)
+        value = fn(*args, **kwargs)
+        if inspect.isawaitable(value):
+            value = await value
+        return value
+
+    def _get_continuation_manager(self, *, create_ephemeral: bool = False) -> MRTRManager | None:
+        if self.config.continuation is not None:
+            return self.config.continuation
+        if not create_ephemeral:
+            return self._ephemeral_continuation
+        if self._ephemeral_continuation is None:
+            logger.warning(
+                "Using process-local ephemeral MCP continuation manager; multi-worker deployments "
+                "require MCPConfig.continuation with a shared key and store"
+            )
+            self._ephemeral_continuation = MRTRManager()
+        return self._ephemeral_continuation
+
+    def _client_supports_form_elicitation(self, context: AgentContext | None) -> bool:
+        if context is None:
+            return False
+        support = self._client_capabilities(context).get("elicitation")
+        if not isinstance(support, Mapping):
+            return False
+        return "form" in support or not support
+
+    @staticmethod
+    def _arguments_digest(arguments: Mapping[str, Any]) -> str:
+        raw = encode_json_sorted(dict(arguments))
+        return hashlib.sha256(raw if isinstance(raw, bytes) else raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _build_confirmation_input_request(tool_name: str, arguments: Mapping[str, Any]) -> MCPInputRequest:
+        summary = f"Confirm execution of tool '{tool_name}'"
+        if arguments:
+            encoded_args = encode_json_sorted(dict(arguments))
+            args_text = encoded_args.decode("utf-8") if isinstance(encoded_args, bytes) else str(encoded_args)
+            summary = f"{summary} with arguments {args_text}"
+        return MCPInputRequest(
+            method="elicitation/create",
+            params={
+                "mode": "form",
+                "message": summary,
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": {
+                            "type": "boolean",
+                            "title": "Confirm execution",
+                            "description": f"Approve running '{tool_name}'",
+                        }
+                    },
+                    "required": ["confirm"],
+                },
+            },
+        )
+
+    @staticmethod
+    def _is_confirmation_continuation(continuation: MCPStepContinuation) -> bool:
+        return isinstance(continuation.state, Mapping) and _CONFIRMATION_STATE_KEY in continuation.state
+
+    def _issue_confirmation_continuation(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext | None,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if context is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        manager = self._get_continuation_manager(create_ephemeral=True)
+        assert manager is not None
+        required = MCPInputRequired(
+            input_requests={_CONFIRMATION_INPUT_KEY: self._build_confirmation_input_request(tool_name, arguments)},
+            state={
+                _CONFIRMATION_STATE_KEY: {
+                    "tool": tool_name,
+                    "arguments_digest": self._arguments_digest(arguments),
+                    "owner": self.caller_owner(context),
+                }
+            },
+        )
+        return manager.issue(method, params, context, self._client_capabilities(context), required)
+
+    def _verify_confirmation_continuation(
+        self,
+        continuation: MCPStepContinuation,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        context: AgentContext | None,
+    ) -> None:
+        raw_state = continuation.state.get(_CONFIRMATION_STATE_KEY) if isinstance(continuation.state, Mapping) else None
+        if (
+            not isinstance(raw_state, Mapping)
+            or raw_state.get("tool") != tool_name
+            or raw_state.get("arguments_digest") != self._arguments_digest(arguments)
+            or raw_state.get("owner") != self.caller_owner(context)
+        ):
+            raise JSONRPCException(
+                JSONRPCError(code=INVALID_PARAMS, message="MCP requestState is invalid, expired, or already used")
+            )
+        response = continuation.input_responses.get(_CONFIRMATION_INPUT_KEY)
+        self._assert_confirmation_accepted(tool_name, response)
+
+    @staticmethod
+    def _assert_confirmation_accepted(tool_name: str, response: Any) -> None:
+        action = response.get("action") if isinstance(response, Mapping) else None
+        content = response.get("content") if isinstance(response, Mapping) else None
+        confirmed = isinstance(content, Mapping) and content.get("confirm") is True
+        if action == "accept" and confirmed:
+            return
+        reason_action = "decline" if action == "accept" else str(action or "decline")
+        raise JSONRPCException(
+            JSONRPCError(
+                code=CONFIRMATION_REQUIRED,
+                message=f"Tool '{tool_name}' confirmation was {reason_action}",
+                data={"tool": tool_name, "action": reason_action},
+            )
+        )
+
+    async def _request_stateful_confirmation(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        context: AgentContext | None,
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        if context is None:
+            raise JSONRPCException(
+                JSONRPCError(code=CONFIRMATION_REQUIRED, message=f"Tool '{tool_name}' requires confirmation")
+            )
+        confirm_request = self._build_confirmation_input_request(tool_name, arguments)
+        check_request(confirm_request, self._client_capabilities(context))
+        raw_response = await self._send_server_request(
+            context,
+            method=confirm_request.method,
+            params=confirm_request.params or {},
+            timeout_s=timeout_s,
+        )
+        validated = check_response(confirm_request, raw_response)
+        self._assert_confirmation_accepted(tool_name, validated)
+
+    async def _fulfill_stateful_input_requests(
+        self,
+        context: AgentContext | None,
+        requested: MCPInputRequired,
+        *,
+        timeout_s: float | None = None,
+    ) -> MCPStepContinuation:
+        if context is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        capabilities = self._client_capabilities(context)
+        for input_req in requested.input_requests.values():
+            check_request(input_req, capabilities)
+        received = dict(requested.received_responses)
+        for name, input_req in requested.input_requests.items():
+            raw_response = await self._send_server_request(
+                context,
+                method=input_req.method,
+                params=input_req.params,
+                timeout_s=timeout_s,
+            )
+            received[name] = check_response(input_req, raw_response)
+        return MCPStepContinuation(state=requested.state, input_responses=received)
+
+    def _consume_continuation(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext | None,
+    ) -> MCPStepContinuation | dict[str, Any] | None:
+        if "requestState" not in params and "inputResponses" not in params:
+            return None
+        manager = self._get_continuation_manager(create_ephemeral=False)
+        if context is None or manager is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        continuation = manager.consume(method, params, context, self._client_capabilities(context))
+        if isinstance(continuation, MCPInputRequired):
+            return self._issue_continuation(method, params, context, continuation)
+        return continuation
+
+    def _issue_continuation(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext | None,
+        requested: MCPInputRequired,
+    ) -> dict[str, Any]:
+        if context is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        manager = self._get_continuation_manager(create_ephemeral=True)
+        assert manager is not None
+        return manager.issue(method, params, context, self._client_capabilities(context), requested)
+
+    def _check_raw_content_blob_size(self, block: Mapping[str, Any]) -> None:
+        block_type = block.get("type")
+        if block_type in ("image", "audio"):
+            data = block.get("data")
+            if isinstance(data, str):
+                _validate_base64_blob_size(data, self.config.max_blob_bytes)
+        elif block_type == "resource":
+            resource = block.get("resource")
+            if isinstance(resource, Mapping):
+                blob = resource.get("blob")
+                if isinstance(blob, str):
+                    _validate_base64_blob_size(blob, self.config.max_blob_bytes)
+
+    def _format_content(self, content: ContentBlock) -> dict[str, Any]:
+        if isinstance(content, TextContent):
+            return {"type": "text", "text": content.text}
+        if isinstance(content, BlobContent):
+            _validate_base64_blob_size(content.data, self.config.max_blob_bytes)
+            return {"type": content.type, "data": content.data, "mimeType": content.mimeType}
+        if isinstance(content, EmbeddedResourceContent):
+            if content.blob is not None:
+                _validate_base64_blob_size(content.blob, self.config.max_blob_bytes)
+            return content.to_mcp_dict()
+        link = {"type": "resource_link", "uri": content.uri, "name": content.name or content.uri}
+        if content.description is not None:
+            link["description"] = content.description
+        return link
+
+    @staticmethod
+    def _is_raw_content_block(value: Mapping[str, Any]) -> bool:
+        block_type = value.get("type")
+        return isinstance(block_type, str) and block_type in _MCP_CONTENT_BLOCK_TYPES
+
+    def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]:
+        """Format arbitrary Python tool return values into MCP ToolCallOutput dictionaries."""
+        result_type = type(raw_result)
+        if result_type is str:
+            return {"content": [{"type": "text", "text": raw_result}], "isError": is_error}
+        if result_type is dict:
+            if self._is_raw_content_block(raw_result):
+                self._check_raw_content_blob_size(raw_result)
+            payload_dict: dict[str, Any] = {
+                "content": [{"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")}],
+                "isError": is_error,
+            }
+            if not is_error and not self._is_raw_content_block(raw_result):
+                payload_dict["structuredContent"] = raw_result
+            return payload_dict
+        content: list[dict[str, Any]] = []
+        structured: dict[str, Any] | None = None
+
+        if isinstance(raw_result, ToolCallOutput):
+            effective_error = bool(raw_result.isError or is_error)
+            output: dict[str, Any] = {
+                "content": [self._format_content(entry) for entry in raw_result.content],
+                "isError": effective_error,
+            }
+            if (
+                not effective_error
+                and raw_result.structuredContent is not None
+                and not (
+                    isinstance(raw_result.structuredContent, Mapping)
+                    and self._is_raw_content_block(raw_result.structuredContent)
+                )
+            ):
+                output["structuredContent"] = raw_result.structuredContent
+            return output
+
+        if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
+            return {"content": [self._format_content(raw_result)], "isError": is_error}
+
+        if isinstance(raw_result, msgspec.Struct):
+            encoded = encode_json_bytes(raw_result)
+            structured = decode_json(encoded)
+            content.append({"type": "text", "text": encoded.decode("utf-8")})
+        elif dataclasses.is_dataclass(raw_result) and not isinstance(raw_result, type):
+            structured = dataclasses.asdict(raw_result)
+            content.append({"type": "text", "text": encode_json_bytes(structured).decode("utf-8")})
+        elif isinstance(raw_result, dict):
+            structured = raw_result
+            content.append({"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")})
+        elif isinstance(raw_result, (str, int, float, bool)):
+            content.append({"type": "text", "text": str(raw_result)})
+        elif raw_result is None:
+            content.append({"type": "text", "text": ""})
+        else:
+            content.append({"type": "text", "text": str(raw_result)})
+
+        payload: dict[str, Any] = {"content": content, "isError": is_error}
+        if not is_error and isinstance(structured, dict) and not self._is_raw_content_block(structured):
+            payload["structuredContent"] = structured
+        return payload
+
+    def _consume_confirmation(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        meta: Any,
+        context: Any,
+    ) -> bool:
+        """Return True when the confirmation gate holds an approval for this tool, caller, and arguments.
+
+        The gate is consulted on every call that needs confirmation, with the ``_meta`` ticket token
+        when one is present and ``None`` otherwise, so a ``ConfirmationGate`` subclass that reads
+        approvals from the tool arguments is honored before any elicitation round starts.
+        """
+        token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
+        return self.confirmation_gate.consume_call_approval(
+            token if isinstance(token, str) else None,
+            tool_name=tool_name,
+            arguments=arguments,
+            owner_id=self.caller_owner(context),
+        )
+
+    def _raise_confirmation_required(
+        self,
+        tool_name: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        context: Any,
+    ) -> NoReturn:
+        """Issue a pending confirmation ticket and raise ``CONFIRMATION_REQUIRED`` carrying its token."""
+        owner_id = self.caller_owner(context)
+        issued = self.confirmation_gate.request_confirmation(
+            tool_name,
+            call_id,
+            dict(arguments),
+            owner_id=owner_id,
+            reason=f"Tool '{tool_name}' requires confirmation.",
+        )
+        raise JSONRPCException(
+            JSONRPCError(
+                code=CONFIRMATION_REQUIRED,
+                message=f"Tool '{tool_name}' requires confirmation",
+                data={"confirmationToken": issued.token, "tool": tool_name},
+            )
+        )

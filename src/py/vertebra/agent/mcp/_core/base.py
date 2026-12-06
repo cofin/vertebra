@@ -1,0 +1,415 @@
+"""Shared class-level attribute annotations and constants for ``MCPCore`` mixins."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any, Final, NoReturn
+
+from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCPLogLevel
+
+if TYPE_CHECKING:
+    import asyncio
+    import itertools
+    import threading
+    from collections.abc import Callable, Mapping, Sequence
+
+    from vertebra.agent.core.context import AgentContext, LoweredHeaders
+    from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
+    from vertebra.agent.core.jsonrpc import CallableShape, JSONRPCRouter
+    from vertebra.agent.core.schema import Tool, ToolSpec
+    from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker
+    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache
+    from vertebra.agent.mcp._core.streams import _PendingServerRequest
+    from vertebra.agent.mcp._core.subscriptions import _ListenRegistration
+    from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
+    from vertebra.agent.mcp.models import (
+        ContentBlock,
+        MCPConfig,
+        MCPHttpResponse,
+        NegotiatedProtocol,
+        PromptEntry,
+        ResourceEntry,
+    )
+    from vertebra.agent.mcp.mrtr import MCPInputRequired, MCPStepContinuation, MRTRManager
+    from vertebra.agent.mcp.protocol import MCPParameterHeaders
+    from vertebra.agent.mcp.registry import ToolRegistry
+    from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession, MCPSessionStore
+    from vertebra.agent.mcp.skills import Skill, SkillCatalog
+    from vertebra.agent.mcp.skills_binding import SkillsBinding
+    from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
+    from vertebra.agent.runtime import ConfirmationGate
+    from vertebra.agent.telemetry import AgentTelemetryRecorder
+
+__all__ = (
+    "CACHEABLE_METHODS",
+    "CONFIRMATION_CONTEXT_KEY",
+    "CONFIRMATION_REQUIRED",
+    "CONFIRMATION_TOKEN_META_KEY",
+    "MCP_LOG_LEVEL_INDEX",
+    "PERMISSION_DENIED",
+    "RATE_LIMITED",
+    "CoreBase",
+    "logger",
+)
+
+logger = logging.getLogger("vertebra.agent.mcp.service")
+
+CONFIRMATION_REQUIRED: int = -32003
+PERMISSION_DENIED: int = -32004
+RATE_LIMITED: int = -32005
+CONFIRMATION_TOKEN_META_KEY: str = "vertebra/confirmationToken"
+CONFIRMATION_CONTEXT_KEY: str = "mcp.confirmation_approved"
+"""`AgentContext.metadata` key set to True on the tool's execution context once `MCPCore` has confirmed the call."""
+CACHEABLE_METHODS: frozenset[str] = frozenset(
+    {
+        "server/discover",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+        "skills/list",
+    }
+)
+MCP_LOG_LEVEL_INDEX: dict[MCPLogLevel, int] = {lvl: idx for idx, lvl in enumerate(MCP_LOG_LEVELS)}
+_SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId"
+_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+_MAX_STATEFUL_INPUT_ROUNDS: Final = 8
+_EXTENSION_OWNABLE_METHODS = frozenset(
+    {
+        "skills/list",
+        "skills/get",
+        "resources/directory/read",
+        "tasks/get",
+        "tasks/update",
+        "tasks/cancel",
+        "tasks/list",
+    }
+)
+
+
+class CoreBase:
+    """Attribute annotations shared across ``MCPCore`` handler mixins."""
+
+    config: MCPConfig
+    confirmation_gate: ConfirmationGate
+    registry: ToolRegistry
+    telemetry: AgentTelemetryRecorder
+    task_store: MCPTaskStore
+    skill_catalog: SkillCatalog | None
+    session_store: MCPSessionStore | CacheMCPSessionStore
+    router: JSONRPCRouter
+    _extension_router: JSONRPCRouter
+    _bindings: MCPExtensionRegistry
+    _apps_binding: ExtensionBinding | None
+    _skills_binding: SkillsBinding | None
+    _extensions: dict[str, dict[str, Any]]
+    _parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]]
+    _listen_registrations: dict[str, _ListenRegistration]
+    _session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]]
+    _session_skill_cleanup_at: int
+    _event_ids: SseEventIdSequence
+    _session_streams: set[str]
+    _task_runs: dict[str, tuple[asyncio.Task[None], AgentContext]]
+    _dispatch_runs: dict[str, asyncio.Task[Any]]
+    _task_contexts: dict[str, AgentContext]
+    _ephemeral_continuation: MRTRManager | None
+    _server_request_counter: itertools.count[int]
+    _pending_server_requests_lock: threading.Lock
+    _pending_server_requests: dict[tuple[str, str | int], _PendingServerRequest]
+    _pages: CatalogPageCache
+    _binding_generation: int
+    _prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None
+    _subscription_authorizer_shape: CallableShape | None
+
+    if TYPE_CHECKING:
+
+        @property
+        def stream_broker(self) -> SseStreamBroker: ...
+
+        @stream_broker.setter
+        def stream_broker(self, broker: SseStreamBroker) -> None: ...
+
+        def reject_early(self, method: str, headers: LoweredHeaders) -> MCPHttpResponse | None: ...
+
+        def caller_owner(self, context: Any) -> str | None: ...
+
+        async def open_session_stream(
+            self, stream_id: str, *, owner_id: str | None, last_event_id: str | None = None
+        ) -> StreamBody: ...
+
+        def close_session_stream(self, stream_id: str) -> None: ...
+
+        def submit_client_response(
+            self,
+            session_id: str | None,
+            payload: Mapping[str, Any],
+            *,
+            context: AgentContext | None = None,
+        ) -> bool: ...
+
+        @staticmethod
+        def is_jsonrpc_response(payload: Any) -> bool: ...
+
+        async def start_tool_task(
+            self,
+            tool: Tool,
+            arguments: dict[str, Any],
+            context: AgentContext | None,
+        ) -> TaskRecord: ...
+
+        def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None: ...
+
+        @staticmethod
+        def _jsonrpc_http_error(
+            *,
+            status: int,
+            code: int,
+            message: str,
+            req_id: Any = None,
+            data: Any = None,
+        ) -> MCPHttpResponse: ...
+
+        @staticmethod
+        def _header_error(message: str, req_id: str | int | None) -> MCPHttpResponse: ...
+
+        def _make_sse_frame(
+            self, payload: Mapping[str, Any], *, event: str = "message", stateless: bool = False
+        ) -> SseFrame: ...
+
+        def _stream_capacity_rejection(self, req_id: Any) -> tuple[int, bytes]: ...
+
+        def _open_session_stream_ids(self) -> set[str]: ...
+
+        def _open_post_progress_stream(
+            self,
+            *,
+            decoded_body: Any,
+            context: AgentContext,
+            negotiated: NegotiatedProtocol,
+            progress_token: str | int,
+            session: MCPSession | None,
+            frame_method: str | None,
+            current_etag: str | None,
+        ) -> MCPHttpResponse: ...
+
+        async def _handle_client_response_post(
+            self,
+            decoded_body: Mapping[str, Any],
+            lower_headers: Mapping[str, str],
+            context: AgentContext,
+        ) -> MCPHttpResponse: ...
+
+        async def _dispatch_stateful_post_with_lazy_sse(
+            self,
+            *,
+            decoded_body: Any,
+            context: AgentContext,
+            negotiated: NegotiatedProtocol,
+            session: MCPSession,
+            current_etag: str | None,
+        ) -> MCPHttpResponse: ...
+
+        def _has_stateful_request_channel(self, context: AgentContext | None) -> bool: ...
+
+        async def _send_server_request(
+            self,
+            context: AgentContext,
+            *,
+            method: str,
+            params: Mapping[str, Any] | None = None,
+            timeout_s: float | None = None,
+        ) -> Any: ...
+
+        async def _authorize_subscription(self, uri: str, context: AgentContext) -> None: ...
+
+        async def _handle_subscriptions_listen(
+            self,
+            *,
+            params: Mapping[str, Any],
+            context: AgentContext,
+            frame_id: str | int | None,
+        ) -> MCPHttpResponse: ...
+
+        def _is_method_enabled(self, method: str) -> bool: ...
+
+        def _unsupported_version_response(
+            self,
+            requested_version: str,
+            *,
+            req_id: Any = None,
+        ) -> MCPHttpResponse: ...
+
+        def _negotiate_protocol(
+            self,
+            *,
+            header_version: str | None,
+            meta_version: str | None,
+            session_id: str | None,
+            frame_method: str | None,
+            session_version: str | None = None,
+            req_id: Any = None,
+        ) -> NegotiatedProtocol | MCPHttpResponse: ...
+
+        @staticmethod
+        def _client_capabilities(context: AgentContext) -> Mapping[str, Any]: ...
+
+        def _cached_page(self, method: str, params: Any, context: AgentContext) -> CatalogPage | None: ...
+
+        async def _dispatch_decoded(
+            self,
+            parsed: Any,
+            context: AgentContext,
+            *,
+            stateless: bool,
+        ) -> bytes | None: ...
+
+        def _with_meta(
+            self,
+            method: str,
+            payload: dict[str, Any],
+            *,
+            cacheable: bool = False,
+            context: Any = None,
+        ) -> dict[str, Any]: ...
+
+        def _client_supports_ui(self, context: AgentContext | None) -> bool: ...
+
+        def _active_tool_bindings(self, context: AgentContext | None) -> tuple[ExtensionBinding, ...]: ...
+
+        def _catalog_scopes(self, params: Any, context: AgentContext | None) -> tuple[ExtensionCatalogScope, ...]: ...
+
+        def _session_tasks_admitted(self, context: AgentContext | None) -> bool: ...
+
+        @property
+        def _has_protected_skills(self) -> bool: ...
+
+        async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _route_tools_call(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        @staticmethod
+        async def _project_tool_result(
+            bindings: tuple[ExtensionBinding, ...], name: str, result: dict[str, Any], caller: AgentContext
+        ) -> dict[str, Any]: ...
+
+        def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]: ...
+
+        @staticmethod
+        def _raise_guard_error(
+            tool_name: str,
+            exc: PermissionDeniedError | RateLimitExceededError | BudgetExceededError,
+        ) -> NoReturn: ...
+
+        @staticmethod
+        def _context_with_continuation(
+            context: AgentContext | None,
+            continuation: MCPStepContinuation | None,
+            *,
+            confirmed: bool = False,
+        ) -> AgentContext | None: ...
+
+        async def _invoke_with_context(
+            self,
+            fn: Callable[..., Any],
+            exec_ctx: AgentContext | None,
+            caller: AgentContext | None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any: ...
+
+        async def _fulfill_stateful_input_requests(
+            self,
+            context: AgentContext | None,
+            requested: MCPInputRequired,
+            *,
+            timeout_s: float | None = None,
+        ) -> MCPStepContinuation: ...
+
+        def _consume_continuation(
+            self,
+            method: str,
+            params: Mapping[str, Any],
+            context: AgentContext | None,
+        ) -> MCPStepContinuation | dict[str, Any] | None: ...
+
+        def _issue_continuation(
+            self,
+            method: str,
+            params: Mapping[str, Any],
+            context: AgentContext | None,
+            requested: MCPInputRequired,
+        ) -> dict[str, Any]: ...
+
+        def _check_raw_content_blob_size(self, block: Mapping[str, Any]) -> None: ...
+
+        def _format_content(self, content: ContentBlock) -> dict[str, Any]: ...
+
+        def _is_resolvable_resource_uri(self, uri: str) -> bool: ...
+
+        async def _combined_resources(self, context: AgentContext) -> list[ResourceEntry]: ...
+
+        def _combined_prompts_map(self) -> dict[str, PromptEntry]: ...
+
+        @staticmethod
+        def _is_binary_mime(mime_type: str) -> bool: ...
+
+        async def _handle_resources_list(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_resources_read(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_resources_subscribe(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_resources_unsubscribe(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_resources_templates_list(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_prompts_list(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _handle_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _slug_skills(
+            self,
+            context: AgentContext,
+            *,
+            tags: Sequence[str] | None = None,
+            query: str | None = None,
+        ) -> list[Skill]: ...
+
+        async def _handle_skills_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _handle_skills_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _handle_skills_read_file(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_resources_directory_read(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_tasks_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
+
+        async def _handle_tasks_update(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_tasks_cancel(
+            self, params: dict[str, Any] | None, context: AgentContext
+        ) -> dict[str, Any]: ...
+
+        async def _handle_tasks_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]: ...
