@@ -26,6 +26,8 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
+    item_embedding,
     merge_scoped_state,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
@@ -88,15 +90,6 @@ _SQLITE_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _adk_settings(config: Any) -> dict[str, Any]:
-    """Return ``extension_config['adk']`` as a mutable dictionary."""
-    ext = getattr(config, "extension_config", {})
-    if not isinstance(ext, Mapping):
-        return {}
-    adk_cfg = ext.get("adk", {})
-    return dict(adk_cfg) if isinstance(adk_cfg, Mapping) else {}
-
-
 def _is_missing_table_error(exc: BaseException) -> bool:
     """Return ``True`` when an exception reports a missing SQLite table."""
     return SQLITE_TABLE_NOT_FOUND_TEXT in str(exc).lower()
@@ -104,7 +97,7 @@ def _is_missing_table_error(exc: BaseException) -> bool:
 
 def _adk_pragma_statements(config: Any) -> list[str]:
     """Build validated SQLite PRAGMA statements for ADK connections."""
-    adk_cfg = _adk_settings(config)
+    adk_cfg = adk_settings(config)
     overrides = adk_cfg.get("pragma_overrides")
     if overrides is not None and not isinstance(overrides, Mapping):
         msg = "extension_config['adk']['pragma_overrides'] must be a mapping of PRAGMA names to values"
@@ -210,14 +203,6 @@ def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
     )
 
 
-def _item_embedding(item: Mapping[str, Any]) -> Sequence[float] | None:
-    """Return a memory entry's embedding vector when present."""
-    raw = item.get("embedding")
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-        return raw
-    return None
-
-
 def _rank_by_embedding(
     records: list[StoredMemory],
     embedding: Sequence[float] | None,
@@ -227,7 +212,7 @@ def _rank_by_embedding(
     if embedding is not None and records:
         query_vec = [float(x) for x in embedding]
         records.sort(
-            key=lambda item: cosine_similarity(query_vec, vec) if (vec := _item_embedding(item)) is not None else -1.0,
+            key=lambda item: cosine_similarity(query_vec, vec) if (vec := item_embedding(item)) is not None else -1.0,
             reverse=True,
         )
         return records[:limit]
@@ -1315,7 +1300,7 @@ class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemorySto
     def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
         """Initialize the synchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = _adk_settings(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         self._fts_options = validate_fts_options(config)
@@ -1453,7 +1438,7 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
     def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
         """Initialize the asynchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = _adk_settings(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         self._fts_options = validate_fts_options(config)

@@ -25,6 +25,8 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
+    ensure_utc,
     merge_scoped_state,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
@@ -152,33 +154,15 @@ class DuckDBADKConfig(ADKConfig, total=False):
     """Optional retention window in days for ADK memory entries."""
 
 
-def _ensure_utc(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    if value is None:
-        return datetime.now(UTC)
-    parsed = datetime.fromisoformat(str(value))
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-
-
 def _ensure_optional_utc(value: Any) -> datetime | None:
     if value is None:
         return None
-    return _ensure_utc(value)
+    return ensure_utc(value)
 
 
 def _duckdb_index_name(table_name: str, suffix: str) -> str:
     _, bare_name = split_schema_and_table(table_name)
     return format_duckdb_identifier(f"idx_{bare_name}_{suffix}")
-
-
-def _adk_config(config: Any) -> dict[str, Any]:
-    extension_config = getattr(config, "extension_config", None)
-    if isinstance(extension_config, Mapping):
-        adk_cfg = extension_config.get("adk")
-        if isinstance(adk_cfg, Mapping):
-            return dict(adk_cfg)
-    return {}
 
 
 def _format_duckdb_fts_option(value: object) -> str:
@@ -195,7 +179,7 @@ def _format_duckdb_fts_option(value: object) -> str:
 
 def _render_fts_options(config: Any, *, overwrite: bool) -> str:
     options: dict[str, object] = dict(_DUCKDB_FTS_DEFAULT_OPTIONS)
-    adk_cfg = _adk_config(config)
+    adk_cfg = adk_settings(config)
     configured = adk_cfg.get("memory_fts_options") or adk_cfg.get("fts_options") or {}
     if isinstance(configured, Mapping):
         unknown = sorted(set(configured) - _DUCKDB_FTS_ALLOWED_OPTIONS)
@@ -217,8 +201,8 @@ def _row_to_session(row: Any, *, deserializer: Callable[[Any], Any] = from_json)
             "app_name": str(duckdb_row_value(row, "app_name", 1)),
             "user_id": str(duckdb_row_value(row, "user_id", 2)),
             "state": duckdb_json_dict(duckdb_row_value(row, "state", 3), deserializer=deserializer),
-            "create_time": _ensure_utc(duckdb_row_value(row, "create_time", 4)),
-            "update_time": _ensure_utc(duckdb_row_value(row, "update_time", 5)),
+            "create_time": ensure_utc(duckdb_row_value(row, "create_time", 4)),
+            "update_time": ensure_utc(duckdb_row_value(row, "update_time", 5)),
         },
     )
 
@@ -231,7 +215,7 @@ def _row_to_event(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -
             "id": str(duckdb_row_value(row, "id", 0)),
             "session_id": str(duckdb_row_value(row, "session_id", 1)),
             "invocation_id": str(inv) if inv is not None else None,
-            "timestamp": _ensure_utc(duckdb_row_value(row, "timestamp", 3)),
+            "timestamp": ensure_utc(duckdb_row_value(row, "timestamp", 3)),
             "event_data": duckdb_json_dict(duckdb_row_value(row, "event_data", 4), deserializer=deserializer),
             "app_name": str(duckdb_row_value(row, "app_name", 5)),
             "user_id": str(duckdb_row_value(row, "user_id", 6)),
@@ -263,11 +247,11 @@ def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = from_json) 
             "scope": str(duckdb_row_value(row, "scope", 4)),
             "event_id": str(duckdb_row_value(row, "event_id", 5)),
             "author": str(author) if author is not None else None,
-            "timestamp": _ensure_utc(duckdb_row_value(row, "timestamp", 7)),
+            "timestamp": ensure_utc(duckdb_row_value(row, "timestamp", 7)),
             "content_json": duckdb_json_dict(duckdb_row_value(row, "content_json", 8), deserializer=deserializer),
             "content_text": str(duckdb_row_value(row, "content_text", 9)),
             "metadata_json": duckdb_json_dict(meta_raw, deserializer=deserializer) if meta_raw is not None else None,
-            "inserted_at": _ensure_utc(duckdb_row_value(row, "inserted_at", 12)),
+            "inserted_at": ensure_utc(duckdb_row_value(row, "inserted_at", 12)),
             "embedding": _decode_embedding(emb_raw),
         },
     )
@@ -299,7 +283,7 @@ def _row_to_artifact_record(row: Mapping[str, Any]) -> StoredArtifact:
             "mime_type": str(row["mime_type"]) if row.get("mime_type") is not None else None,
             "canonical_uri": str(row["canonical_uri"]),
             "custom_metadata": duckdb_json_dict(meta_raw) if meta_raw is not None else None,
-            "created_at": _ensure_utc(row.get("created_at")),
+            "created_at": ensure_utc(row.get("created_at")),
         },
     )
 
@@ -339,7 +323,7 @@ class _DuckDBADKSessionSQLMixin:
         ]
 
     def _event_generated_column_index_statements(self) -> list[str]:
-        adk_cfg = _adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         if not (
             adk_cfg.get("enable_event_generated_columns", False)
             and adk_cfg.get("enable_event_generated_column_indexes", False)
@@ -380,7 +364,7 @@ class _DuckDBADKSessionSQLMixin:
 
     def _build_events_ddl(self) -> str:
         events_ref = format_duckdb_identifier(self._events_table)
-        adk_cfg = _adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         gen_cols = ""
         if adk_cfg.get("enable_event_generated_columns", False):
             gen_cols = (
@@ -565,7 +549,7 @@ class _DuckDBADKSessionSQLMixin:
             user_id,
             session_id,
             event_record["invocation_id"],
-            _ensure_utc(event_record["timestamp"]).isoformat(),
+            ensure_utc(event_record["timestamp"]).isoformat(),
             to_json(event_record["event_data"]),
             session_id,
             app_name,
@@ -586,7 +570,7 @@ class _DuckDBADKSessionSQLMixin:
             event_record["user_id"],
             event_record["session_id"],
             event_record["invocation_id"],
-            _ensure_utc(event_record["timestamp"]).isoformat(),
+            ensure_utc(event_record["timestamp"]).isoformat(),
             to_json(event_record["event_data"]),
         )
         return sql, params
@@ -1346,8 +1330,8 @@ class _DuckDBADKMemorySQLMixin:
             emb_null, emb_val = _embedding_bind_pair(entry)
             metadata_json = entry.get("metadata_json")
             meta_str = to_json(metadata_json) if metadata_json is not None else None
-            ts_iso = _ensure_utc(entry["timestamp"]).isoformat()
-            ins_iso = _ensure_utc(entry["inserted_at"]).isoformat()
+            ts_iso = ensure_utc(entry["timestamp"]).isoformat()
+            ins_iso = ensure_utc(entry["inserted_at"]).isoformat()
             content_str = to_json(entry["content_json"])
             if self._owner_id_column_name:
                 rows.append(
@@ -1506,7 +1490,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
     def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
         """Initialize the synchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = _adk_config(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         self._enable_vector = bool(adk_cfg.get("enable_vector", True))
@@ -1666,7 +1650,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
     def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
         """Initialize the asynchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
-        adk_cfg = _adk_config(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         self._enable_vector = bool(adk_cfg.get("enable_vector", True))
@@ -1860,7 +1844,7 @@ class _DuckDBADKArtifactSQLMixin:
             record.get("mime_type"),
             record["canonical_uri"],
             to_json(meta) if meta is not None else None,
-            _ensure_utc(record.get("created_at")).isoformat(),
+            ensure_utc(record.get("created_at")).isoformat(),
         )
         return sql, params
 
@@ -1891,9 +1875,9 @@ class _DuckDBADKArtifactSQLMixin:
             reference.uri,
             to_json(custom_metadata) if custom_metadata is not None else None,
             reference.size,
-            _ensure_utc(reference.updated).isoformat() if reference.updated is not None else None,
+            ensure_utc(reference.updated).isoformat() if reference.updated is not None else None,
             reference.signed_url,
-            _ensure_utc(now_dt).isoformat(),
+            ensure_utc(now_dt).isoformat(),
         )
         return sql, params
 
@@ -1986,7 +1970,7 @@ class _DuckDBADKArtifactSQLMixin:
         app_name: str | None,
     ) -> tuple[str, str, tuple[Any, ...]]:
         table_ref = format_duckdb_identifier(self._artifact_table)
-        cutoff = _ensure_utc(before).isoformat()
+        cutoff = ensure_utc(before).isoformat()
         if app_name is not None:
             select_sql = f"SELECT * FROM {table_ref} WHERE created_at < ? AND app_name = ? ORDER BY created_at ASC"
             delete_sql = f"DELETE FROM {table_ref} WHERE created_at < ? AND app_name = ?"

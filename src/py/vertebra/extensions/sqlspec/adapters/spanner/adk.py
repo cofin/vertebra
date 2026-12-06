@@ -20,7 +20,10 @@ from vertebra.extensions.sqlspec._adk import (
     CloudSyncADKArtifactStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
+    decode_json_dict,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     is_spanner_table_missing,
@@ -146,27 +149,13 @@ def _config_dialect(config: Any) -> Literal["googlesql", "spangres"]:
     )
 
 
-def _adk_settings(config: Any) -> dict[str, Any]:
-    ext = getattr(config, "extension_config", None)
-    if not isinstance(ext, Mapping):
-        return {}
-    adk = ext.get("adk")
-    return dict(adk) if isinstance(adk, Mapping) else {}
-
-
 def _driver_features(config: Any) -> dict[str, Any]:
     features = getattr(config, "driver_features", None)
     return dict(features) if isinstance(features, Mapping) else {}
 
 
 def _resolve_json_codecs(config: Any) -> tuple[Callable[[Any], str], Callable[[str], Any]]:
-    features = _driver_features(config)
-    serializer = features.get("json_serializer")
-    deserializer = features.get("json_deserializer")
-    return (
-        cast("Callable[[Any], str]", serializer if callable(serializer) else to_json),
-        cast("Callable[[str], Any]", deserializer if callable(deserializer) else from_json),
-    )
+    return resolve_json_codecs(config, default_serializer=to_json, default_deserializer=from_json)
 
 
 def _retention_ttl_days(adk: Mapping[str, Any], key: str) -> int | None:
@@ -180,7 +169,7 @@ def _retention_ttl_days(adk: Mapping[str, Any], key: str) -> int | None:
 
 
 def _event_ttl_days(config: Any) -> int:
-    retention_days = _retention_ttl_days(_adk_settings(config), "event_ttl_seconds")
+    retention_days = _retention_ttl_days(adk_settings(config), "event_ttl_seconds")
     if retention_days is not None:
         return retention_days
     features = _driver_features(config)
@@ -202,22 +191,6 @@ def _row_deletion_suffix(
     if dialect == "spangres":
         return f" TTL INTERVAL '{ttl_days} days' ON {column}"
     return f", ROW DELETION POLICY (OLDER_THAN({column}, INTERVAL {ttl_days} DAY))"
-
-
-def _decode_json_dict(value: Any, *, deserializer: Callable[[str], Any] = from_json) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        value = bytes(value).decode("utf-8")
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return {}
-        parsed = deserializer(stripped)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    return dict(value) if hasattr(value, "items") else {}
 
 
 def _encode_json_text(value: Any, *, serializer: Callable[[Any], str] = to_json) -> str:
@@ -416,7 +389,7 @@ def _row_to_stored_session(
     user_state: dict[str, Any] | None = None,
     merge_scopes: bool = False,
 ) -> StoredSession:
-    session_state = _decode_json_dict(row.get("state"), deserializer=deserializer)
+    session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
     if merge_scopes:
         session_state = merge_scoped_state(session_state, app_state, user_state)
     return cast(
@@ -437,9 +410,9 @@ def _row_to_stored_event(
     *,
     deserializer: Callable[[str], Any] = from_json,
 ) -> StoredEvent:
-    event_data = _decode_json_dict(row.get("event_data"), deserializer=deserializer)
+    event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
     if not event_data and row.get("event_json") is not None:
-        event_data = _decode_json_dict(row.get("event_json"), deserializer=deserializer)
+        event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
     return cast(
         "StoredEvent",
         {
@@ -479,10 +452,10 @@ def _row_to_stored_memory(
             "event_id": str(row.get("event_id") or ""),
             "author": row.get("author"),
             "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "content_json": _decode_json_dict(row.get("content_json"), deserializer=deserializer),
+            "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
             "content_text": str(row.get("content_text") or ""),
             "metadata_json": (
-                _decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
+                decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
                 if row.get("metadata_json") is not None
                 else None
             ),
@@ -509,7 +482,7 @@ def _row_to_stored_artifact(
             "mime_type": row.get("mime_type"),
             "canonical_uri": str(row.get("canonical_uri") or ""),
             "custom_metadata": (
-                _decode_json_dict(custom_raw, deserializer=deserializer) if custom_raw is not None else None
+                decode_json_dict(custom_raw, deserializer=deserializer) if custom_raw is not None else None
             ),
             "created_at": parse_utc_timestamp(row.get("created_at")),
         },
@@ -1021,7 +994,7 @@ class _SpannerADKSessionMixin:
 
 
 def _extract_session_store_options(config: Any) -> tuple[int, str | None, str | None, int | None]:
-    adk = _adk_settings(config)
+    adk = adk_settings(config)
     raw_shard = adk.get("shard_count")
     shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
     return (
@@ -1093,7 +1066,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     def _read_user_state_with_driver(self, driver: Any, app_name: str, user_id: str) -> dict[str, Any] | None:
         sql, params = self._build_get_user_state_sql_and_params(app_name, user_id)
@@ -1103,7 +1076,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     def _apply_app_state_delta_with_driver(
         self,
@@ -1287,7 +1260,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
         """Load user-scoped ADK state via a lock-free snapshot."""
@@ -1299,7 +1272,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
 
 class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
@@ -1360,7 +1333,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     async def _read_user_state_with_driver(self, driver: Any, app_name: str, user_id: str) -> dict[str, Any] | None:
         sql, params = self._build_get_user_state_sql_and_params(app_name, user_id)
@@ -1370,7 +1343,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     async def _apply_app_state_delta_with_driver(
         self,
@@ -1554,7 +1527,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
     async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
         """Load user-scoped ADK state asynchronously via a lock-free snapshot."""
@@ -1566,7 +1539,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             if is_spanner_table_missing(exc):
                 return None
             raise
-        return _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
+        return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
 
 
 def _memory_ddl_statements(
@@ -1685,7 +1658,7 @@ def _extract_memory_store_options(
     config: Any,
     memory_table: str,
 ) -> tuple[int, str | None, int | None, str, bool, int, bool, bool, str]:
-    adk = _adk_settings(config)
+    adk = adk_settings(config)
     raw_shard = adk.get("shard_count")
     shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
     raw_distance = str(adk.get("vector_distance_type") or "COSINE").upper()
@@ -2178,7 +2151,7 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterSyncADKMemoryStor
 
     def __init__(self, config: SpannerSyncConfig, *, read_config: SpannerSyncConfig | None = None) -> None:
         super().__init__(config, read_config=read_config)
-        adk = _adk_settings(config)
+        adk = adk_settings(config)
         if "use_fts" in adk and "memory_use_fts" not in adk:
             self._use_fts = bool(adk["use_fts"])
         (
@@ -2271,7 +2244,7 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
 
     def __init__(self, config: SpannerAsyncConfig, *, read_config: SpannerAsyncConfig | None = None) -> None:
         super().__init__(config, read_config=read_config)
-        adk = _adk_settings(config)
+        adk = adk_settings(config)
         if "use_fts" in adk and "memory_use_fts" not in adk:
             self._use_fts = bool(adk["use_fts"])
         (
@@ -2349,7 +2322,7 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
 def _artifact_ddl(config: Any, artifact_table: str) -> str:
     table = validate_spanner_identifier(artifact_table, "artifact_table")
     dialect = _config_dialect(config)
-    ttl_days = _retention_ttl_days(_adk_settings(config), "artifact_ttl_seconds")
+    ttl_days = _retention_ttl_days(adk_settings(config), "artifact_ttl_seconds")
     ttl_clause = _row_deletion_suffix(dialect, ttl_days, "created_at")
     if dialect == "spangres":
         return (
@@ -2411,7 +2384,7 @@ class _SpannerADKArtifactMixin:
     ) -> ObjectStoreBackend | None:
         candidate = storage_backend or getattr(config, "storage_backend", None)
         if candidate is None:
-            adk = _adk_settings(config)
+            adk = adk_settings(config)
             if isinstance(adk.get("artifact_storage_uri"), str):
                 candidate = adk["artifact_storage_uri"]
         return resolve_storage_backend(candidate)

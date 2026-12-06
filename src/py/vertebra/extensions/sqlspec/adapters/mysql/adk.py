@@ -24,7 +24,11 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
+    ensure_utc,
+    item_embedding,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
     build_mysql_scope_where,
@@ -127,23 +131,9 @@ class MySQLADKConfig(ADKConfig, total=False):
     """Optional explicit MySQL or MariaDB version string overriding ``SELECT VERSION()`` probing."""
 
 
-def _extract_adk_config(config: Any) -> dict[str, Any]:
-    """Return ``extension_config['adk']`` as a mutable dictionary."""
-    ext = getattr(config, "extension_config", {})
-    if not isinstance(ext, Mapping):
-        return {}
-    adk = ext.get("adk", {})
-    return dict(adk) if isinstance(adk, Mapping) else {}
-
-
 def _resolve_json_codecs(config: Any) -> tuple[Any, Any]:
     """Resolve optional JSON serializer and deserializer callables from driver features."""
-    features = getattr(config, "driver_features", None)
-    if not isinstance(features, Mapping):
-        return to_json, from_json
-    serializer = features.get("json_serializer")
-    deserializer = features.get("json_deserializer")
-    return (serializer if callable(serializer) else to_json, deserializer if callable(deserializer) else from_json)
+    return resolve_json_codecs(config, default_serializer=to_json, default_deserializer=from_json)
 
 
 def _naive_utc(value: datetime) -> datetime:
@@ -151,16 +141,6 @@ def _naive_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value
     return value.astimezone(UTC).replace(tzinfo=None)
-
-
-def _ensure_utc(value: Any) -> datetime:
-    """Normalize a database datetime or ISO string to an aware UTC datetime."""
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    return datetime.now(UTC)
 
 
 def _split_table(table: str) -> tuple[str | None, str]:
@@ -184,8 +164,8 @@ def _row_to_session(row: Mapping[str, Any], *, deserializer: Any = from_json) ->
         "app_name": str(row["app_name"]),
         "user_id": str(row["user_id"]),
         "state": mysql_json_dict(row.get("state"), deserializer=deserializer),
-        "create_time": _ensure_utc(row["create_time"]),
-        "update_time": _ensure_utc(row["update_time"]),
+        "create_time": ensure_utc(row["create_time"]),
+        "update_time": ensure_utc(row["update_time"]),
     }
 
 
@@ -197,7 +177,7 @@ def _row_to_event(row: Mapping[str, Any], *, deserializer: Any = from_json) -> S
         "user_id": str(row["user_id"]),
         "session_id": str(row["session_id"]),
         "invocation_id": str(row["invocation_id"]),
-        "timestamp": _ensure_utc(row["timestamp"]),
+        "timestamp": ensure_utc(row["timestamp"]),
         "event_data": mysql_json_dict(row.get("event_data"), deserializer=deserializer),
     }
 
@@ -215,13 +195,13 @@ def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = from_js
             "scope": cast("Literal['user', 'app']", str(row.get("scope") or "user")),
             "event_id": str(row["event_id"]),
             "author": str(row["author"]) if row.get("author") is not None else None,
-            "timestamp": _ensure_utc(row["timestamp"]),
+            "timestamp": ensure_utc(row["timestamp"]),
             "content_json": mysql_json_dict(row.get("content_json"), deserializer=deserializer),
             "content_text": str(row["content_text"]),
             "metadata_json": mysql_json_dict(metadata_val, deserializer=deserializer)
             if metadata_val is not None
             else None,
-            "inserted_at": _ensure_utc(row["inserted_at"]),
+            "inserted_at": ensure_utc(row["inserted_at"]),
             "embedding": parse_mysql_vector(row.get("embedding")),
         },
     )
@@ -244,7 +224,7 @@ def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = from_
             "custom_metadata": mysql_json_dict(custom_raw, deserializer=deserializer)
             if custom_raw is not None
             else None,
-            "created_at": _ensure_utc(row["created_at"]),
+            "created_at": ensure_utc(row["created_at"]),
         },
     )
 
@@ -257,17 +237,9 @@ def _row_to_artifact_reference(row: Mapping[str, Any]) -> ArtifactReference:
         version=int(row["version"]),
         content_type=str(row["mime_type"]) if row.get("mime_type") is not None else None,
         size=int(row["size"]) if row.get("size") is not None else None,
-        updated=_ensure_utc(raw_updated) if raw_updated is not None else None,
+        updated=ensure_utc(raw_updated) if raw_updated is not None else None,
         signed_url=str(row["signed_url"]) if row.get("signed_url") is not None else None,
     )
-
-
-def _item_embedding(item: Mapping[str, Any]) -> Sequence[float] | None:
-    """Extract an embedding sequence from a decoded memory entry when present."""
-    raw = item.get("embedding")
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-        return raw
-    return None
 
 
 class _MySQLADKSessionSQLMixin:
@@ -287,7 +259,7 @@ class _MySQLADKSessionSQLMixin:
     _json_deserializer: Any
 
     def _build_sessions_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "session_table_options")
         owner_line = ""
         fk_clause = ""
@@ -312,7 +284,7 @@ class _MySQLADKSessionSQLMixin:
         )
 
     def _build_events_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         generated_cols = ""
         generated_idxs = ""
         if adk_cfg.get("enable_event_generated_columns", False):
@@ -344,7 +316,7 @@ class _MySQLADKSessionSQLMixin:
         )
 
     def _build_app_states_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "app_state_table_options")
         return (
             f"CREATE TABLE IF NOT EXISTS {self._app_state_table} (\n"
@@ -355,7 +327,7 @@ class _MySQLADKSessionSQLMixin:
         )
 
     def _build_user_states_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "user_state_table_options")
         return (
             f"CREATE TABLE IF NOT EXISTS {self._user_state_table} (\n"
@@ -1017,7 +989,7 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
 
 def _resolve_memory_init_state(config: Any, default_use_fts: bool) -> tuple[bool, bool, bool, bool, bool]:
     """Compute initial `(use_fts, vector_requested, vector_resolved, native_vector, is_mariadb)` state."""
-    adk_cfg = _extract_adk_config(config)
+    adk_cfg = adk_settings(config)
     use_fts = bool(adk_cfg["use_fts"]) if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg else default_use_fts
     use_vector_type = adk_cfg.get("use_vector_type")
     enable_vector_index = adk_cfg.get("enable_vector_index")
@@ -1060,7 +1032,7 @@ class _MySQLADKMemorySQLMixin:
     _is_mariadb: bool
 
     def _build_memory_table_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "memory_table_options")
         owner_line = ""
         fk_clause = ""
@@ -1243,7 +1215,7 @@ class _MySQLADKMemorySQLMixin:
             query_vec = [float(x) for x in embedding]
             records.sort(
                 key=lambda item: (
-                    cosine_similarity(query_vec, vec) if (vec := _item_embedding(item)) is not None else -1.0
+                    cosine_similarity(query_vec, vec) if (vec := item_embedding(item)) is not None else -1.0
                 ),
                 reverse=True,
             )
@@ -1499,7 +1471,7 @@ class _MySQLADKArtifactSQLMixin:
     _json_deserializer: Any
 
     def _artifact_table_ddl(self) -> str:
-        adk_cfg = _extract_adk_config(self._config)
+        adk_cfg = adk_settings(self._config)
         table_options = mysql_table_options(adk_cfg, "artifact_table_options")
         return (
             f"CREATE TABLE IF NOT EXISTS {self._artifact_table} (\n"

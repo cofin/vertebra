@@ -22,7 +22,10 @@ from vertebra.extensions.sqlspec._adk import (
     CloudSyncADKArtifactStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
+    decode_json_dict,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
@@ -106,20 +109,8 @@ class BigQueryADKConfig(ADKConfig, total=False):
     """BigQuery vector index algorithm name for memory embeddings."""
 
 
-def _extract_adk_extension(config: Any) -> dict[str, Any]:
-    ext = getattr(config, "extension_config", {})
-    if isinstance(ext, Mapping) and isinstance(ext.get("adk"), Mapping):
-        return dict(ext["adk"])
-    return {}
-
-
-def _resolve_json_codecs(config: Any) -> tuple[Any, Any]:
-    features = getattr(config, "driver_features", {}) or {}
-    return features.get("json_serializer"), features.get("json_deserializer")
-
-
 def _partition_settings(config: Any) -> tuple[bool, int | None, bool, int | None]:
-    adk = _extract_adk_extension(config)
+    adk = adk_settings(config)
     with_partitioning = (
         bool(adk["partition_by_day"]) if "partition_by_day" in adk else bool(adk.get("with_partitioning", True))
     )
@@ -145,23 +136,6 @@ def _partition_filter_clause(column: str, *, require_filter: bool, alias: str | 
         return ""
     qualified = f"{alias}.{column}" if alias else column
     return f" AND {qualified} IS NOT NULL"
-
-
-def _decode_json_dict(value: Any, *, deserializer: Any = None) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        value = bytes(value).decode("utf-8")
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return {}
-        loader = deserializer if callable(deserializer) else from_json
-        parsed = loader(stripped)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    return dict(value) if hasattr(value, "items") else {}
 
 
 def _encode_json_text(value: Any, *, serializer: Any = None) -> str:
@@ -267,7 +241,7 @@ def _row_to_stored_session(
     user_state: dict[str, Any] | None = None,
     merge_scopes: bool = False,
 ) -> StoredSession:
-    session_state = _decode_json_dict(row.get("state"), deserializer=deserializer)
+    session_state = decode_json_dict(row.get("state"), deserializer=deserializer)
     resolved_state = merge_scoped_state(session_state, app_state, user_state) if merge_scopes else session_state
     return cast(
         "StoredSession",
@@ -283,9 +257,9 @@ def _row_to_stored_session(
 
 
 def _row_to_stored_event(row: dict[str, Any], *, deserializer: Any = None) -> StoredEvent:
-    event_data = _decode_json_dict(row.get("event_data"), deserializer=deserializer)
+    event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
     if not event_data and row.get("event_json") is not None:
-        event_data = _decode_json_dict(row.get("event_json"), deserializer=deserializer)
+        event_data = decode_json_dict(row.get("event_json"), deserializer=deserializer)
     return cast(
         "StoredEvent",
         {
@@ -322,9 +296,9 @@ def _row_to_stored_memory(row: dict[str, Any], *, deserializer: Any = None) -> S
             "event_id": str(row.get("event_id") or ""),
             "author": row.get("author"),
             "timestamp": parse_utc_timestamp(row.get("timestamp")),
-            "content_json": _decode_json_dict(row.get("content_json"), deserializer=deserializer),
+            "content_json": decode_json_dict(row.get("content_json"), deserializer=deserializer),
             "content_text": str(row.get("content_text") or ""),
-            "metadata_json": _decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
+            "metadata_json": decode_json_dict(row.get("metadata_json"), deserializer=deserializer)
             if row.get("metadata_json") is not None
             else None,
             "inserted_at": parse_utc_timestamp(row.get("inserted_at")),
@@ -345,7 +319,7 @@ def _row_to_stored_artifact(row: dict[str, Any], *, deserializer: Any = None) ->
             "version": int(row.get("version", 0) or 0),
             "mime_type": row.get("mime_type"),
             "canonical_uri": str(row.get("canonical_uri") or ""),
-            "custom_metadata": _decode_json_dict(custom_raw, deserializer=deserializer)
+            "custom_metadata": decode_json_dict(custom_raw, deserializer=deserializer)
             if custom_raw is not None
             else None,
             "created_at": parse_utc_timestamp(row.get("created_at")),
@@ -794,7 +768,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
     def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
         """Initialize the synchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     def _sessions_table_ddl(self) -> str:
         return self._build_sessions_table_ddl()
@@ -829,9 +803,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         try:
             with self._provide_replica_session(primary=primary) as driver:
                 row = driver.select_one_or_none(sql, params)
-            return (
-                _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-            )
+            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
         except Exception as exc:
             if is_bigquery_table_missing(exc):
                 return None
@@ -842,9 +814,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         try:
             with self._provide_replica_session(primary=primary) as driver:
                 row = driver.select_one_or_none(sql, params)
-            return (
-                _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-            )
+            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
         except Exception as exc:
             if is_bigquery_table_missing(exc):
                 return None
@@ -997,7 +967,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
     def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
         """Initialize the asynchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     async def _sessions_table_ddl(self) -> str:
         return self._build_sessions_table_ddl()
@@ -1032,9 +1002,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         try:
             async with self._provide_replica_session(primary=primary) as driver:
                 row = await driver.select_one_or_none(sql, params)
-            return (
-                _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-            )
+            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
         except Exception as exc:
             if is_bigquery_table_missing(exc):
                 return None
@@ -1045,9 +1013,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         try:
             async with self._provide_replica_session(primary=primary) as driver:
                 row = await driver.select_one_or_none(sql, params)
-            return (
-                _decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-            )
+            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
         except Exception as exc:
             if is_bigquery_table_missing(exc):
                 return None
@@ -1197,7 +1163,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
 def _memory_ddl_statements(config: Any, memory_table: str, owner_id_ddl: str | None, *, use_fts: bool) -> list[str]:
     with_partitioning, expiration_days, require_filter, _ = _partition_settings(config)
     if expiration_days is None:
-        adk = _extract_adk_extension(config)
+        adk = adk_settings(config)
         expiration_days = positive_int_or_none(adk.get("memory_retention_days"), "memory_retention_days")
     part_sql, opt_sql = bigquery_partition_clauses(
         "timestamp",
@@ -1513,7 +1479,7 @@ class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemorySt
     def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
         """Initialize the synchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     def _memory_table_ddl(self) -> list[str]:
         return self._build_memory_table_ddl()
@@ -1540,7 +1506,7 @@ class BigQueryAsyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterAsyncADKMemory
     def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
         """Initialize the asynchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     async def _memory_table_ddl(self) -> list[str]:
         return self._build_memory_table_ddl()
@@ -1618,7 +1584,7 @@ class _BigQueryADKArtifactMixin:
         config: Any,
         storage_backend: ObjectStoreBackend | str | None = None,
     ) -> ObjectStoreBackend | None:
-        adk = _extract_adk_extension(config)
+        adk = adk_settings(config)
         uri = adk.get("artifact_storage_uri")
         return resolve_storage_backend(
             storage_backend,
@@ -1824,7 +1790,7 @@ class BigQuerySyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudSyncADKArtifa
     ) -> None:
         """Initialize the synchronous BigQuery ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
         self._storage_backend = self._init_storage(config, storage_backend)
 
     def create_table(self) -> None:
@@ -1870,7 +1836,7 @@ class BigQueryAsyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudAsyncADKArti
     ) -> None:
         """Initialize the asynchronous BigQuery ADK artifact store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
         self._storage_backend = self._init_storage(config, storage_backend)
 
     async def create_table(self) -> None:

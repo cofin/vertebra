@@ -23,7 +23,9 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
@@ -203,21 +205,6 @@ class OracleADKConfig(ADKConfig, total=False):
 
     memory_table_options: NotRequired[str]
     """Raw Oracle table options for the ADK memory table."""
-
-
-def _adk_settings(config: Any) -> dict[str, Any]:
-    """Extract ``extension_config['adk']`` as a mutable dictionary."""
-    ext = getattr(config, "extension_config", {})
-    if not isinstance(ext, Mapping):
-        return {}
-    adk = ext.get("adk", {})
-    return dict(adk) if isinstance(adk, Mapping) else {}
-
-
-def _resolve_json_codecs(config: Any) -> tuple[Any, Any]:
-    """Resolve optional JSON serializer/deserializer hooks from driver features."""
-    features = getattr(config, "driver_features", {}) or {}
-    return features.get("json_serializer"), features.get("json_deserializer")
 
 
 def _decode_json_dict(raw: Any, *, deserializer: Any = None) -> dict[str, Any]:
@@ -630,16 +617,16 @@ class _OracleADKSessionSQLMixin:
         _user_state_table: str
 
     def _build_sessions_ddl(self, storage_mode: str) -> str:
-        return _sessions_ddl(self._session_table, self._owner_id_column_ddl, storage_mode, _adk_settings(self._config))
+        return _sessions_ddl(self._session_table, self._owner_id_column_ddl, storage_mode, adk_settings(self._config))
 
     def _build_events_ddl(self, storage_mode: str) -> str:
-        return _events_ddl(self._events_table, self._session_table, storage_mode, _adk_settings(self._config))
+        return _events_ddl(self._events_table, self._session_table, storage_mode, adk_settings(self._config))
 
     def _build_app_states_ddl(self, storage_mode: str) -> str:
-        return _app_states_ddl(self._app_state_table, storage_mode, _adk_settings(self._config))
+        return _app_states_ddl(self._app_state_table, storage_mode, adk_settings(self._config))
 
     def _build_user_states_ddl(self, storage_mode: str) -> str:
-        return _user_states_ddl(self._user_state_table, storage_mode, _adk_settings(self._config))
+        return _user_states_ddl(self._user_state_table, storage_mode, adk_settings(self._config))
 
     def _build_metadata_ddl(self) -> str:
         return _metadata_ddl(self._metadata_table)
@@ -920,8 +907,8 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize the synchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._json_storage_override: str | None = _adk_settings(config).get("json_storage")
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     def _storage_mode(self) -> str:
         return _detect_storage_mode_sync(self._config, self._json_storage_override)
@@ -1171,8 +1158,8 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize the asynchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._json_storage_override: str | None = _adk_settings(config).get("json_storage")
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     async def _storage_mode(self) -> str:
         return await _detect_storage_mode_async(self._config, self._json_storage_override)
@@ -1435,7 +1422,7 @@ class _OracleADKMemorySQLMixin:
             self._memory_table,
             self._owner_id_column_ddl,
             storage_mode,
-            _adk_settings(self._config),
+            adk_settings(self._config),
             vector_dimensions=self._vector_dim_override,
             use_fts=self._use_fts,
         )
@@ -1631,8 +1618,8 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize the synchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        adk_cfg = _adk_settings(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        adk_cfg = adk_settings(config)
         if "use_fts" in adk_cfg and "memory_use_fts" not in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         dims = adk_cfg.get("vector_dimensions")
@@ -1715,8 +1702,8 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize the asynchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        adk_cfg = _adk_settings(config)
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        adk_cfg = adk_settings(config)
         if "use_fts" in adk_cfg and "memory_use_fts" not in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
         dims = adk_cfg.get("vector_dimensions")
@@ -2023,8 +2010,8 @@ class OracleSyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterSyncADKArtif
     def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
         """Initialize synchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._json_storage_override: str | None = _adk_settings(config).get("json_storage")
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     def create_table(self) -> None:
         """Create the Oracle artifact metadata table idempotently."""
@@ -2042,8 +2029,8 @@ class OracleAsyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterAsyncADKArt
     def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
         """Initialize asynchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
-        self._json_storage_override: str | None = _adk_settings(config).get("json_storage")
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+        self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
     async def create_table(self) -> None:
         """Asynchronously create Oracle artifact metadata table idempotently."""

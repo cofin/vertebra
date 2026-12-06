@@ -24,7 +24,9 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    adk_settings,
     merge_scoped_state,
+    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     build_mssql_scope_where,
@@ -94,16 +96,8 @@ class MSSQLADKConfig(ADKConfig, total=False):
     """Optional full-text enablement flag aliased to ``memory_use_fts``."""
 
 
-def _adk_settings(config: Any) -> Mapping[str, Any]:
-    ext = getattr(config, "extension_config", {})
-    if not isinstance(ext, Mapping):
-        return {}
-    adk = ext.get("adk", {})
-    return adk if isinstance(adk, Mapping) else {}
-
-
 def _resolve_json_init(config: Any) -> tuple[bool | None, str | None]:
-    adk_cfg = _adk_settings(config)
+    adk_cfg = adk_settings(config)
     raw_native = adk_cfg.get("native_json")
     native_json: bool | None = raw_native if isinstance(raw_native, bool) else None
     raw_json_type = adk_cfg.get("json_type")
@@ -127,20 +121,15 @@ def _configured_json_type(native_json: bool | None) -> str | None:
 
 
 def _resolve_json_codecs(config: Any) -> tuple[Any, Any]:
-    features = getattr(config, "driver_features", None)
-    if isinstance(features, Mapping):
-        serializer = features.get("json_serializer")
-        deserializer = features.get("json_deserializer")
-        if callable(serializer) or callable(deserializer):
-            return (
-                serializer if callable(serializer) else to_json,
-                deserializer if callable(deserializer) else from_json,
-            )
+    serializer, deserializer = resolve_json_codecs(config)
+    if serializer is not None or deserializer is not None:
+        return serializer or to_json, deserializer or from_json
     statement_config = getattr(config, "statement_config", None)
     param_cfg = getattr(statement_config, "parameter_config", None)
-    serializer = getattr(param_cfg, "json_serializer", None) or to_json
-    deserializer = getattr(param_cfg, "json_deserializer", None) or from_json
-    return serializer, deserializer
+    return (
+        getattr(param_cfg, "json_serializer", None) or to_json,
+        getattr(param_cfg, "json_deserializer", None) or from_json,
+    )
 
 
 def _bare_index_name(name: str) -> str:
@@ -1386,7 +1375,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
         self._native_json, self._json_column_type = _resolve_json_init(config)
-        adk_cfg = _adk_settings(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
 
@@ -1481,7 +1470,7 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
         self._native_json, self._json_column_type = _resolve_json_init(config)
-        adk_cfg = _adk_settings(config)
+        adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
 
