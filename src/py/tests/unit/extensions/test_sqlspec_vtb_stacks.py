@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 import pytest
@@ -429,6 +429,8 @@ class _NativeBindConnection:
         self.raw.execute("CREATE TABLE stack_items (id INTEGER)")
         self.calls: list[tuple[str, Any]] = []
         self._in_tx = False
+        self.is_closed = False
+        self.closed = False
 
     @property
     def in_transaction(self) -> bool:
@@ -569,6 +571,8 @@ class _NativeBindConnection:
 
     def close(self) -> None:
         self._in_tx = False
+        self.is_closed = True
+        self.closed = True
         self.raw.close()
 
     def __enter__(self) -> Any:
@@ -585,6 +589,8 @@ class _AsyncNativeBindConnection:
         self._sync = _NativeBindConnection()
         self.raw = self._sync.raw
         self.calls = self._sync.calls
+        self.is_closed = False
+        self.closed = False
 
     @property
     def in_transaction(self) -> bool:
@@ -718,7 +724,7 @@ def test_sqlspec_stack_preserves_native_dbapi_binds_and_rows(engine: str, config
         return
 
     port = _NativeBindConnection()
-    native = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=port)
+    native = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
     config = MySQLSyncConfig(native.config)
     driver = SQLSpecMySQLSyncDriver(native, statement_config=config.statement_config if config_defaults else None)
     try:
@@ -777,7 +783,7 @@ async def test_sqlspec_async_stack_preserves_native_dbapi_binds_and_rows(engine:
         return
 
     port = _AsyncNativeBindConnection()
-    native = AsyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=port)
+    native = AsyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
     config = MySQLAsyncConfig(native.config)
     driver = SQLSpecMySQLAsyncDriver(native, statement_config=config.statement_config if config_defaults else None)
     insert_sql = "INSERT INTO stack_items VALUES (%s)"

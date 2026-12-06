@@ -18,7 +18,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import msgspec
@@ -64,11 +64,18 @@ from vertebra.db.adapters.mysql import (
     build_mysql_connect_kwargs,
     map_mysql_exception,
 )
+from vertebra.db.adapters.mysql._base import _MySQLDriverBase
 from vertebra.db.adapters.mysql.config import build_mysql_client_kwargs
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
 from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, CloudSQLConfig, SyncCloudSQLDialer
-from vertebra.db.driver import AZURE_MYSQL_SCOPE, AwsRdsIamTokenProvider, AzureEntraTokenProvider
+from vertebra.db.driver import (
+    AZURE_MYSQL_SCOPE,
+    AsyncDatabaseDriver,
+    AwsRdsIamTokenProvider,
+    AzureEntraTokenProvider,
+    SyncDatabaseDriver,
+)
 from vertebra.extensions.sqlalchemy import (
     AsyncMySQLDialect,
     SyncMySQLDialect,
@@ -3241,3 +3248,164 @@ def test_mysql_tls_profile_strict_rejected_from_url() -> None:
         MySQLConfig.from_url(url)
     with pytest.raises(ValueError, match="not available for the MySQL and MariaDB driver"):
         SyncMySQLClient(dsn=url)
+
+
+class _SyncDirectCallFakeMySQLClient:
+    """Sync MySQL client double implementing all stub-declared members called by `SyncMySQLDriver`."""
+
+    def __init__(self, *, cache_len: int = 7, connection_id: int | None = 41) -> None:
+        self.in_transaction: bool = False
+        self.is_closed: bool = False
+        self.connection_id: int | None = connection_id
+        self._cache_len = cache_len
+        self.events: list[str] = []
+
+    def statement_cache_len(self) -> int:
+        return self._cache_len
+
+    def release_lease(self) -> None:
+        self.events.append("release_lease")
+
+    def close(self) -> None:
+        self.events.append("close")
+        self.is_closed = True
+
+    def cancel(self) -> bool:
+        self.events.append("cancel")
+        return True
+
+    def cancel_query(self, connection_id: int) -> bool:
+        self.events.append(f"cancel_query:{connection_id}")
+        return True
+
+    def execute_script(self, sql: str) -> int:
+        self.events.append(f"execute_script:{sql}")
+        return 3
+
+
+class _AsyncDirectCallFakeMySQLClient:
+    """Async MySQL client double implementing all stub-declared members called by `AsyncMySQLDriver`."""
+
+    def __init__(self, *, cache_len: int = 9, connection_id: int | None = 84) -> None:
+        self.in_transaction: bool = False
+        self.is_closed: bool = False
+        self.connection_id: int | None = connection_id
+        self._cache_len = cache_len
+        self.events: list[str] = []
+
+    def statement_cache_len(self) -> int:
+        return self._cache_len
+
+    def release_lease(self) -> None:
+        self.events.append("release_lease")
+
+    async def close(self) -> None:
+        self.events.append("close")
+        self.is_closed = True
+
+    async def cancel(self) -> bool:
+        self.events.append("cancel")
+        return True
+
+    async def cancel_query(self, connection_id: int) -> bool:
+        self.events.append(f"cancel_query:{connection_id}")
+        return True
+
+    async def execute_script(self, sql: str) -> int:
+        self.events.append(f"execute_script:{sql}")
+        return 4
+
+
+def test_mysql_driver_base_mro_slots_and_kwargs_merge() -> None:
+    """Verify `_MySQLDriverBase` precedes base drivers in MRO, keeps `__slots__ = ()`, and merges kwargs."""
+    assert _MySQLDriverBase.__slots__ == ()
+    assert "__slots__" not in SyncMySQLDriver.__dict__
+    assert "__slots__" not in AsyncMySQLDriver.__dict__
+    assert SyncMySQLDriver.__mro__.index(_MySQLDriverBase) < SyncMySQLDriver.__mro__.index(SyncDatabaseDriver)
+    assert AsyncMySQLDriver.__mro__.index(_MySQLDriverBase) < AsyncMySQLDriver.__mro__.index(AsyncDatabaseDriver)
+
+    sync_from_kwargs = SyncMySQLDriver(host="db.internal", port=3307, user="app", database="orders")
+    async_from_kwargs = AsyncMySQLDriver(host="db.internal", port=3307, user="app", database="orders")
+    for drv in (sync_from_kwargs, async_from_kwargs):
+        assert drv.dialect == "mysql"
+        assert drv.config.host == "db.internal"
+        assert drv.config.port == 3307
+        assert drv.config.user == "app"
+        assert drv.config.database == "orders"
+
+    base_cfg = MySQLConfig(host="primary.internal", port=3306, user="reader", database="appdb")
+    merged_sync = SyncMySQLDriver(base_cfg, port=3308, database="analytics")
+    merged_async = AsyncMySQLDriver(base_cfg, port=3308, database="analytics")
+    for drv in (merged_sync, merged_async):
+        assert drv.config.host == "primary.internal"
+        assert drv.config.port == 3308
+        assert drv.config.user == "reader"
+        assert drv.config.database == "analytics"
+
+
+def test_mysql_driver_base_azure_token_provider_default_scope() -> None:
+    """Verify both MySQL drivers apply `AZURE_MYSQL_SCOPE` to an unscoped `AzureEntraTokenProvider`."""
+    provider = AzureEntraTokenProvider(
+        tenant_id="contoso.onmicrosoft.com",
+        client_id="mysql-client",
+        client_secret="test-secret-placeholder",
+        fetcher=lambda scope: {"access_token": f"token-{scope}", "expires_in": 600},
+        clock=lambda: 1000.0,
+    )
+    assert provider.scope is None
+
+    sync_drv = SyncMySQLDriver(host="127.0.0.1", token_provider=provider)
+    async_drv = AsyncMySQLDriver(host="127.0.0.1", token_provider=provider)
+    assert isinstance(sync_drv.config.token_provider, AzureEntraTokenProvider)
+    assert isinstance(async_drv.config.token_provider, AzureEntraTokenProvider)
+    assert sync_drv.config.token_provider.scope == AZURE_MYSQL_SCOPE
+    assert async_drv.config.token_provider.scope == AZURE_MYSQL_SCOPE
+
+
+@pytest.mark.anyio
+async def test_mysql_driver_statement_cache_len_and_direct_client_calls() -> None:
+    """Verify `statement_cache_len`, `cancel_query`, and `execute_script` call typed native client members directly."""
+    empty_sync = SyncMySQLDriver()
+    empty_async = AsyncMySQLDriver()
+    assert empty_sync.statement_cache_len() == 0
+    assert empty_async.statement_cache_len() == 0
+    assert empty_sync.in_transaction is False
+    assert empty_async.in_transaction is False
+    assert empty_sync.connection_id is None
+    assert empty_async.connection_id is None
+
+    sync_fake = _SyncDirectCallFakeMySQLClient(cache_len=11, connection_id=55)
+    sync_drv = SyncMySQLDriver(client=cast("SyncMySQLClient", sync_fake))
+    assert sync_drv.statement_cache_len() == 11
+    assert sync_drv.connection_id == 55
+    assert sync_drv.cancel_query(55) is True
+    assert sync_drv.cancel_query() is True
+    assert sync_drv.execute_script("SELECT 1; SELECT 2") == 3
+    assert sync_fake.events == ["cancel_query:55", "cancel", "execute_script:SELECT 1; SELECT 2"]
+
+    async_fake = _AsyncDirectCallFakeMySQLClient(cache_len=13, connection_id=66)
+    async_drv = AsyncMySQLDriver(client=cast("AsyncMySQLClient", async_fake))
+    assert async_drv.statement_cache_len() == 13
+    assert async_drv.connection_id == 66
+    assert await async_drv.cancel_query(66) is True
+    assert await async_drv.cancel_query() is True
+    assert await async_drv.execute_script("SELECT 1; SELECT 2") == 4
+    assert async_fake.events == ["cancel_query:66", "cancel", "execute_script:SELECT 1; SELECT 2"]
+
+
+@pytest.mark.anyio
+async def test_mysql_driver_close_releases_lease_then_closes_directly() -> None:
+    """Verify `close()` invokes `release_lease()` then `close()` once each directly when a broker is attached."""
+    sync_fake = _SyncDirectCallFakeMySQLClient()
+    sync_drv = SyncMySQLDriver(client=cast("SyncMySQLClient", sync_fake), broker=_RecordingBroker())
+    sync_drv.close()
+    sync_drv.close()
+    assert sync_fake.events == ["release_lease", "close"]
+    assert sync_drv.closed is True
+
+    async_fake = _AsyncDirectCallFakeMySQLClient()
+    async_drv = AsyncMySQLDriver(client=cast("AsyncMySQLClient", async_fake), broker=_AsyncRecordingBroker())
+    await async_drv.close()
+    await async_drv.close()
+    assert async_fake.events == ["release_lease", "close"]
+    assert async_drv.closed is True

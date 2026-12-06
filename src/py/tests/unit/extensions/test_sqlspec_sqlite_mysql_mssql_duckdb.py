@@ -1973,6 +1973,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
 
     class _SyncFakeMySQLClient:
         in_transaction: bool = False
+        is_closed: bool = False
 
         def cursor(self, *, lazy_begin: bool = False) -> _SyncCountingMySQLCursor:
             _ = lazy_begin
@@ -2013,6 +2014,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
 
     class _AsyncFakeMySQLClient:
         in_transaction: bool = False
+        is_closed: bool = False
 
         def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMySQLCursor:
             _ = lazy_begin
@@ -2024,7 +2026,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
     aware_ts = datetime(2026, 4, 15, 10, 30, 45, tzinfo=UTC)
 
     if asynchronous:
-        native_async = AsyncMySQLDriver(cfg, client=_AsyncFakeMySQLClient())
+        native_async = AsyncMySQLDriver(cfg, client=cast("Any", _AsyncFakeMySQLClient()))
         adapter_async = MySQLAsyncDriver(native_async, statement_config=MySQLAsyncConfig(cfg).statement_config)
         try:
             assert await adapter_async.select("SELECT 1 AS a") == [{"a": 1}]
@@ -2076,7 +2078,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             await native_async.close()
         return
 
-    native_sync = SyncMySQLDriver(cfg, client=_SyncFakeMySQLClient())
+    native_sync = SyncMySQLDriver(cfg, client=cast("Any", _SyncFakeMySQLClient()))
     adapter_sync = MySQLSyncDriver(native_sync, statement_config=MySQLSyncConfig(cfg).statement_config)
     try:
         assert adapter_sync.select("SELECT 1 AS a") == [{"a": 1}]
@@ -3542,6 +3544,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
     class _SyncFakeMSSQLClient:
         in_transaction: bool = False
+        closed: bool = False
 
         def cursor(self, *, lazy_begin: bool = False) -> _SyncCountingMSSQLCursor:
             _ = lazy_begin
@@ -3582,6 +3585,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
 
     class _AsyncFakeMSSQLClient:
         in_transaction: bool = False
+        closed: bool = False
 
         def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMSSQLCursor:
             _ = lazy_begin
@@ -3591,7 +3595,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             raw.close()
 
     if asynchronous:
-        native_async = AsyncMSSQLDriver(cfg, client=_AsyncFakeMSSQLClient())
+        native_async = AsyncMSSQLDriver(cfg, client=cast("Any", _AsyncFakeMSSQLClient()))
         adapter_async = MSSQLAsyncDriver(native_async, statement_config=MSSQLAsyncConfig(cfg).statement_config)
         try:
             assert await adapter_async.select("SELECT 1 AS a") == [{"a": 1}]
@@ -3635,7 +3639,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             await native_async.close()
         return
 
-    native_sync = SyncMSSQLDriver(cfg, client=_SyncFakeMSSQLClient())
+    native_sync = SyncMSSQLDriver(cfg, client=cast("Any", _SyncFakeMSSQLClient()))
     adapter_sync = MSSQLSyncDriver(native_sync, statement_config=MSSQLSyncConfig(cfg).statement_config)
     try:
         assert adapter_sync.select("SELECT 1 AS a") == [{"a": 1}]

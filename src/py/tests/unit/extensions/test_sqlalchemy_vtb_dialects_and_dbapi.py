@@ -186,7 +186,7 @@ def test_sync_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
     """DBAPI cursors pin MySQL connections and respect commit, rollback, and autocommit."""
     port = _NativeBindConnection()
     port.raw.execute("CREATE TABLE transaction_items (id INTEGER)")
-    driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=port)
+    driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
     conn = SyncDBAPIConnection("mysql+vtb://localhost/db", driver=driver, share_pool=False)
     conn.autocommit = autocommit
     try:

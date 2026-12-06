@@ -6,11 +6,11 @@ import contextlib
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, Self
 
-import msgspec
 from anyio import CancelScope
 
+from vertebra.db.adapters.mysql._base import _MySQLDriverBase
 from vertebra.db.adapters.mysql.config import (
     MySQLConfig,
     build_mysql_client_kwargs,
@@ -20,17 +20,14 @@ from vertebra.db.adapters.mysql.core import MySQLCore
 from vertebra.db.adapters.mysql.pipeline import AsyncMySQLPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver import (
-    AZURE_MYSQL_SCOPE,
     AsyncDatabaseDriver,
-    AzureEntraTokenProvider,
     DatabaseError,
     NotFoundError,
     OperationalError,
 )
-from vertebra.db.driver._common import MYSQL_DIALECT_TAG
 
 if TYPE_CHECKING:
-    from vertebra._mysql import AsyncMySQLCursor
+    from vertebra._mysql import AsyncMySQLClient, AsyncMySQLCursor
 
 __all__ = (
     "AsyncMySQLDriver",
@@ -39,95 +36,15 @@ __all__ = (
 )
 
 
-class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
+class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver[MySQLConfig]):
     """Asynchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql.AsyncMySQLClient`."""
 
-    dialect: ClassVar[str] = "mysql"
-    dialect_tag: ClassVar[int] = MYSQL_DIALECT_TAG
-
-    def __init__(
-        self,
-        config: MySQLConfig | None = None,
-        *,
-        client: Any = None,
-        dialer: Any = None,
-        broker: Any = None,
-        **kwargs: Any,
-    ) -> None:
-        if config is None:
-            config = MySQLConfig(**kwargs) if kwargs else MySQLConfig()
-        elif kwargs:
-            merged = {f: getattr(config, f) for f in config.__struct_fields__}
-            merged.update(kwargs)
-            config = MySQLConfig(**merged)
-
-        if isinstance(config.token_provider, AzureEntraTokenProvider):
-            config = msgspec.structs.replace(
-                config,
-                token_provider=config.token_provider.with_default_scope(AZURE_MYSQL_SCOPE),
-            )
-
-        super().__init__(config, broker=broker)
-        self._client: Any = client
-        self._owns_client: bool = client is None
-        self._client_token: str | None = None
-        self._dialer: Any = dialer
-        self._savepoint_seq: int = 0
-        self._lastrowid: int | None = None
-        self._has_broker: bool = self._broker is not None
-
-    def __repr__(self) -> str:
-        """Return a redacted representation of the driver."""
-        provider_name = type(self.config.token_provider).__name__ if self.config.token_provider is not None else None
-        return (
-            f"AsyncMySQLDriver(host={self.config.host!r}, port={self.config.port}, "
-            f"user={self.config.user!r}, database={self.config.database!r}, "
-            f"ssl_mode={self.config.canonical_ssl_mode!r}, password='***', "
-            f"token_provider={provider_name!r})"
-        )
-
-    @property
-    def dialer(self) -> Any:
-        """Return the optional Cloud SQL dialer attached to this driver."""
-        return self._dialer
-
-    @property
-    def raw_client(self) -> Any:
-        """Return the underlying `vertebra._mysql.AsyncMySQLClient` instance."""
-        return self._get_client()
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether an explicit transaction is active on this client."""
-        if self._client is None:
-            return False
-        return bool(getattr(self._client, "in_transaction", False))
-
-    @property
-    def connection_id(self) -> int | None:
-        """Return the active MySQL server `CONNECTION_ID()` when connected."""
-        if self._client is None:
-            return None
-        cid = getattr(self._client, "connection_id", None)
-        return int(cid) if cid is not None else None
-
-    @property
-    def lastrowid(self) -> int | None:
-        """Return the `AUTO_INCREMENT` ID from the most recent `INSERT` statement."""
-        return self._lastrowid
+    _client: AsyncMySQLClient | None
 
     def cursor(self, *, lazy_begin: bool = False) -> AsyncMySQLCursor:
         """Return a native `AsyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
-        cur: AsyncMySQLCursor = self._get_client().cursor(lazy_begin=lazy_begin)
-        return cur
-
-    def statement_cache_len(self) -> int:
-        """Return the number of binary prepared statements cached in the session LRU."""
-        if self._client is None:
-            return 0
-        fn: Callable[[], Any] | None = getattr(self._client, "statement_cache_len", None)
-        return int(fn()) if callable(fn) else 0
+        return self._get_client().cursor(lazy_begin=lazy_begin)
 
     async def connect(self) -> Self:
         """Initialize the underlying native MySQL client and return `self`."""
@@ -141,19 +58,13 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             return
         self._closed = True
         client = self._client
-        if self._owns_client or (client is not None and bool(getattr(client, "is_closed", False))):
+        if self._owns_client or (client is not None and client.is_closed):
             self._client = None
             self._client_token = None
         if client is not None:
             if self._has_broker:
-                release_fn: Callable[[], Any] | None = getattr(client, "release_lease", None)
-                if callable(release_fn):
-                    release_fn()
-            close_fn: Callable[[], Any] | None = getattr(client, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
+                client.release_lease()
+            await client.close()
 
     async def begin(
         self,
@@ -163,7 +74,7 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
     ) -> None:
         """Start an explicit transaction on a pinned connection."""
 
-        async def _op(client: Any) -> None:
+        async def _op(client: AsyncMySQLClient) -> None:
             try:
                 await client.begin(isolation_level, readonly)
             except TypeError:
@@ -245,7 +156,7 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
         if self._closed or self._client is None:
             return False
         try:
-            if connection_id is not None and hasattr(self._client, "cancel_query"):
+            if connection_id is not None:
                 return bool(await self._client.cancel_query(int(connection_id)))
             return bool(await self._client.cancel())
         except Exception as exc:
@@ -256,20 +167,6 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
     async def cancel(self, connection_id: int | None = None) -> None:
         """Issue an out-of-band `KILL QUERY <conn_id>` on a separate control socket."""
         await self.cancel_query(connection_id=connection_id)
-
-    async def _execute_cursor(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> Any:
-        self._ensure_open()
-        bound = parameters or ()
-        cur = await self._run_with_client(
-            lambda client: client.cursor().execute(sql, bound),
-            map_errors=False,
-        )
-        self._lastrowid = cur.lastrowid
-        return cur
 
     async def execute(
         self,
@@ -300,18 +197,7 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
 
     async def execute_script(self, sql: str) -> int:
         """Execute a semicolon-delimited SQL script via `COM_QUERY` multi-statement mode."""
-        client = await self._get_client_async()
-        if hasattr(client, "execute_script"):
-            return int(await self._run_with_client(lambda c: c.execute_script(sql)))
-        try:
-            total = 0
-            for stmt in (part.strip() for part in sql.split(";") if part.strip()):
-                total += await self.execute(stmt)
-            return total
-        except Exception as exc:
-            if isinstance(exc, DatabaseError):
-                raise
-            raise MySQLCore.map_exception(exc) from exc
+        return int(await self._run_with_client(lambda client: client.execute_script(sql)))
 
     async def execute_tuples(
         self,
@@ -538,26 +424,36 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             )
         )
 
-    def _ensure_open(self) -> None:
-        if self._closed or (self._client is not None and bool(getattr(self._client, "is_closed", False))):
-            msg = "AsyncMySQLDriver is closed"
-            raise OperationalError(msg)
+    async def _execute_cursor(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> AsyncMySQLCursor:
+        self._ensure_open()
+        bound = parameters or ()
+        cur = await self._run_with_client(
+            lambda client: client.cursor().execute(sql, bound),
+            map_errors=False,
+        )
+        self._lastrowid = cur.lastrowid
+        return cur
 
-    def _discard_unleased_client(self, client: Any) -> None:
+    def _discard_unleased_client(self, client: AsyncMySQLClient) -> None:
         """Forget a client whose checkout lease was refused so the next ``connect`` opens a fresh one."""
         if self._client is client:
             self._client = None
             self._client_token = None
 
-    def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> Any:
+    def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> AsyncMySQLClient:
         mod = MySQLCore.require_native_module()
         connect_kwargs = build_mysql_client_kwargs(self.config, token, skip_iam_sync=skip_iam_sync)
-        self._client = mod.AsyncMySQLClient(**connect_kwargs)
+        client: AsyncMySQLClient = mod.AsyncMySQLClient(**connect_kwargs)
+        self._client = client
         self._client_token = token
         self._owns_client = True
-        return self._client
+        return client
 
-    def _get_client(self, *, force_refresh: bool = False) -> Any:
+    def _get_client(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -569,18 +465,12 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
                 self._client = None
                 self._client_token = None
                 if self._has_broker:
-                    release_fn: Callable[[], Any] | None = getattr(stale, "release_lease", None)
-                    if callable(release_fn):
-                        with contextlib.suppress(Exception):
-                            release_fn()
-                close_fn: Callable[[], Any] | None = getattr(stale, "close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        res = close_fn()
-                        if inspect.isawaitable(res):
-                            close_coro: Callable[[], Any] | None = getattr(res, "close", None)
-                            if callable(close_coro):
-                                close_coro()
+                    stale.release_lease()
+                res = stale.close()
+                if inspect.isawaitable(res):
+                    close_coro: Callable[[], Any] | None = getattr(res, "close", None)
+                    if callable(close_coro):
+                        close_coro()
             else:
                 return self._client
         elif self.config.token_provider is not None:
@@ -601,18 +491,11 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             self._client_token = None
         if client is not None:
             if self._has_broker:
-                release_fn: Callable[[], Any] | None = getattr(client, "release_lease", None)
-                if callable(release_fn):
-                    with contextlib.suppress(Exception):
-                        release_fn()
-            close_fn: Callable[[], Any] | None = getattr(client, "close", None)
-            if callable(close_fn):
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                client.release_lease()
+            with CancelScope(shield=True):
+                await client.close()
 
-    async def _get_client_async(self, *, force_refresh: bool = False) -> Any:
+    async def _get_client_async(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -643,17 +526,14 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
         if self._owns_client:
             client = self._client
             if self._has_broker and client is not None:
-                release_fn: Callable[[], Any] | None = getattr(client, "release_lease", None)
-                if callable(release_fn):
-                    with contextlib.suppress(Exception):
-                        release_fn()
+                client.release_lease()
             await self._get_client_async(force_refresh=True)
         else:
             await self.config.resolve_iam_password_async(force_refresh=True)
 
     async def _run_with_client[T](
         self,
-        op: Callable[[Any], Awaitable[T]],
+        op: Callable[[AsyncMySQLClient], Awaitable[T]],
         *,
         map_errors: bool = True,
     ) -> T:
