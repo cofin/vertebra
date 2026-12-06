@@ -164,7 +164,14 @@ class _AsyncRESPClientShape(_RESPClientShape, Protocol):
 class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](CommonDriverMixin[ConfigT]):
     """Shared no-I/O state, broker attachment, and Sentinel helpers for RESP drivers."""
 
-    __slots__ = ()
+    __slots__ = (
+        "_active_listener",
+        "_client",
+        "_client_token",
+        "_invalidation_listeners",
+        "_master_address",
+        "_pubsub_queue",
+    )
 
     _config_cls: ClassVar[type[Any]]
     _engine_label: ClassVar[str] = "RESP"
@@ -189,10 +196,10 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         resolved: ConfigT = config if config is not None else cast("ConfigT", self._config_cls())
         self._validate_url(resolved.url)
         super().__init__(resolved, broker=broker)
-        object.__setattr__(self, "_invalidation_listeners", [])
-        object.__setattr__(self, "_pubsub_queue", collections.deque())
-        object.__setattr__(self, "_active_listener", None)
-        object.__setattr__(self, "_client_token", None)
+        self._invalidation_listeners = []
+        self._pubsub_queue = collections.deque()
+        self._active_listener = None
+        self._client_token = None
 
     @property
     def slot_map(self) -> dict[int, tuple[str, int]]:
@@ -215,7 +222,6 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a scheme supported by this engine."""
-        _ = url
 
     @staticmethod
     def _is_auth_rejection(exc: BaseException) -> bool:
@@ -310,8 +316,8 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         initial_token: str | None = None
         if (provider := self.config.effective_database_token_provider) is not None:
             initial_token = str(provider.resolve_sync())
-        object.__setattr__(self, "_client_token", initial_token)
-        object.__setattr__(self, "_client", self._create_client(self.config, resolved_password=initial_token))
+        self._client_token = initial_token
+        self._client = self._create_client(self.config, resolved_password=initial_token)
 
     def discover_sentinel_master(self) -> tuple[str, int]:
         """Query Sentinel nodes to locate the active primary."""
@@ -349,11 +355,11 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if (provider := client_config.effective_database_token_provider) is not None:
             resolved_password = str(provider.resolve_sync())
         new_client = self._create_client(client_config, resolved_password=resolved_password)
-        object.__setattr__(self, "_master_address", (m_host, m_port))
+        self._master_address = (m_host, m_port)
         self.config = updated_config
-        object.__setattr__(self, "_client_token", resolved_password)
+        self._client_token = resolved_password
         self._client.close()
-        object.__setattr__(self, "_client", new_client)
+        self._client = new_client
         return m_host, m_port
 
     def get(self, key: str) -> bytes | None:
@@ -405,7 +411,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if listener is None:
             self._ensure_token()
             listener = self._client.listener()
-            object.__setattr__(self, "_active_listener", listener)
+            self._active_listener = listener
         listener.subscribe(list(channels))
 
     def psubscribe(self, *patterns: str) -> None:
@@ -414,7 +420,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if listener is None:
             self._ensure_token()
             listener = self._client.listener()
-            object.__setattr__(self, "_active_listener", listener)
+            self._active_listener = listener
         listener.psubscribe(list(patterns))
 
     def ssubscribe(self, *shard_channels: str) -> None:
@@ -423,7 +429,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if listener is None:
             self._ensure_token()
             listener = self._client.listener()
-            object.__setattr__(self, "_active_listener", listener)
+            self._active_listener = listener
         listener.ssubscribe(list(shard_channels))
 
     def unsubscribe(self, *channels: str) -> None:
@@ -445,7 +451,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Close connections and release client resources."""
         if self._active_listener is not None:
             self._active_listener.close()
-            object.__setattr__(self, "_active_listener", None)
+            self._active_listener = None
         self._client.close()
 
     def _apply_token(self, token: str) -> None:
@@ -456,8 +462,8 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         else:
             with contextlib.suppress(Exception):
                 self._client.close()
-            object.__setattr__(self, "_client", self._create_client(self.config, resolved_password=token))
-        object.__setattr__(self, "_client_token", token)
+            self._client = self._create_client(self.config, resolved_password=token)
+        self._client_token = token
 
     def _ensure_token(self, *, force_refresh: bool = False) -> None:
         """Ensure the active synchronous client holds a current bearer token when configured."""
@@ -512,7 +518,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
     ) -> None:
         """Initialize asynchronous RESP driver and construct its native client."""
         super().__init__(config, broker=broker)
-        object.__setattr__(self, "_client", self._create_client(self.config))
+        self._client = self._create_client(self.config)
 
     async def discover_sentinel_master(self) -> tuple[str, int]:
         """Query Sentinel nodes asynchronously to locate the active primary."""
@@ -550,11 +556,11 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         if (provider := client_config.effective_database_token_provider) is not None:
             resolved_password = str(await provider.resolve_async())
         new_client = self._create_client(client_config, resolved_password=resolved_password)
-        object.__setattr__(self, "_master_address", (m_host, m_port))
+        self._master_address = (m_host, m_port)
         self.config = updated_config
-        object.__setattr__(self, "_client_token", resolved_password)
+        self._client_token = resolved_password
         await self._close_client(self._client)
-        object.__setattr__(self, "_client", new_client)
+        self._client = new_client
         return m_host, m_port
 
     async def get(self, key: str) -> bytes | None:
@@ -608,8 +614,8 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         else:
             with contextlib.suppress(Exception):
                 await self._close_client(self._client)
-            object.__setattr__(self, "_client", self._create_client(self.config, resolved_password=token))
-        object.__setattr__(self, "_client_token", token)
+            self._client = self._create_client(self.config, resolved_password=token)
+        self._client_token = token
 
     async def _ensure_token(self, *, force_refresh: bool = False) -> None:
         """Ensure the active asynchronous client holds a current bearer token when configured."""

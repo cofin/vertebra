@@ -125,10 +125,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             self.connector_retry_delay,
             self.connector_retry_max_delay,
         )
-        if self.pgbouncer:
-            msgspec.structs.force_setattr(self, "pgbouncer", True)
-            if self.pooler_mode in ("direct", "session", "auto"):
-                msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
+        if self.pgbouncer and self.pooler_mode in ("direct", "session", "auto"):
+            msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
         msgspec.structs.force_setattr(self, "session_gucs", dict(self.session_gucs))
         msgspec.structs.force_setattr(self, "iam_auth_options", dict(self.iam_auth_options))
         msgspec.structs.force_setattr(self, "tls_profile", normalize_tls_profile(self.tls_profile))

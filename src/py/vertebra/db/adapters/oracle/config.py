@@ -100,11 +100,7 @@ class OracleConnectDescriptor(FrozenBaseStruct, frozen=True, gc=False):
         resolved = OracleCore.resolve_tns_alias_raw(contents, alias)
         if resolved is None:
             return None
-        if isinstance(resolved, str):
-            return cls.from_tns_descriptor(resolved)
-        if isinstance(resolved, dict):
-            return cls(**resolved)
-        return None
+        return cls.from_tns_descriptor(resolved)
 
 
 def parse_tnsnames_ora(contents: str) -> dict[str, str]:

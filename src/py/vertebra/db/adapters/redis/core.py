@@ -9,6 +9,7 @@ from vertebra.db.driver._resp import (
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
+    is_resp_auth_rejection,
 )
 from vertebra.db.driver._resp import (
     crc16_xmodem as _shared_crc16_xmodem,
@@ -61,17 +62,7 @@ class RedisCore:
 
 def is_redis_auth_rejection(exc: BaseException) -> bool:
     """Return True when `exc` represents a Redis authentication rejection."""
-    detail = str(exc).upper()
-    return (
-        "WRONGPASS" in detail
-        or "NOAUTH" in detail
-        or "UNAUTH" in detail
-        or "ERRAUTH" in detail
-        or "AUTHENTICATIONFAILED" in detail
-        or "AUTHENTICATION FAILED" in detail
-        or "INVALID USERNAME-PASSWORD PAIR" in detail
-        or "AUTH FAILED" in detail
-    )
+    return is_resp_auth_rejection(exc)
 
 
 def build_redis_client_kwargs(

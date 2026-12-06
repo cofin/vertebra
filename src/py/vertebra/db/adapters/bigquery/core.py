@@ -14,7 +14,7 @@ from vertebra.db.adapters.bigquery.config import (
     BigQueryDryRunResult,
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, write_arrow_shm
-from vertebra.db.driver._gcp import hydrate_query_rows
+from vertebra.db.driver._gcp import ArrowArrayCapsuleProxy, ArrowStreamCapsuleProxy, hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
@@ -200,7 +200,6 @@ class BigQueryCore:
         raw: Mapping[str, Any],
     ) -> None:
         """Accumulate BigQuery FinOps billing and slot telemetry counters."""
-        _ = (project_id, location)
         bytes_billed = int(raw.get("total_bytes_billed", 0))
         slot_ms = int(raw.get("slot_ms", 0))
         cache_hit = bool(raw.get("cache_hit", False))
@@ -309,7 +308,7 @@ class BigQueryCore:
         if pa is not None:
             if type(data).__name__ == "PyCapsule":
                 return cls._serialize_pyarrow_for_append(
-                    pa, pa.RecordBatchReader.from_stream(_BqArrowStreamCapsuleProxy(data)).read_all()
+                    pa, pa.RecordBatchReader.from_stream(ArrowStreamCapsuleProxy(data)).read_all()
                 )
             if (
                 isinstance(data, tuple)
@@ -317,7 +316,7 @@ class BigQueryCore:
                 and type(data[0]).__name__ == "PyCapsule"
                 and type(data[1]).__name__ == "PyCapsule"
             ):
-                return cls._serialize_pyarrow_for_append(pa, pa.table(_BqArrowArrayCapsuleProxy(data)))
+                return cls._serialize_pyarrow_for_append(pa, pa.table(ArrowArrayCapsuleProxy(data)))
             if hasattr(data, "schema") and (hasattr(data, "to_batches") or isinstance(data, pa.RecordBatch)):
                 return cls._serialize_pyarrow_for_append(pa, data)
             if hasattr(data, "__arrow_c_stream__"):
@@ -697,29 +696,3 @@ _BYTES_PER_TIB: Final[float] = float(1 << 40)
 _STORAGE_API_FALLBACK_CODES: Final[frozenset[int]] = frozenset({7, 9, 12, 14})
 _MAX_APPEND_ROWS_BATCH_BYTES: Final[int] = 9 * 1024 * 1024
 _APPEND_ROWS_FRAME_HEADROOM_BYTES: Final[int] = 64 * 1024
-
-
-class _BqArrowStreamCapsuleProxy:
-    """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
-
-    __slots__ = ("_capsule",)
-
-    def __init__(self, capsule: Any) -> None:
-        self._capsule = capsule
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        _ = requested_schema
-        return self._capsule
-
-
-class _BqArrowArrayCapsuleProxy:
-    """Thin adapter exposing a raw `(arrow_schema, arrow_array)` capsule pair via `__arrow_c_array__`."""
-
-    __slots__ = ("_capsules",)
-
-    def __init__(self, capsules: tuple[Any, Any]) -> None:
-        self._capsules = capsules
-
-    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
-        _ = requested_schema
-        return self._capsules

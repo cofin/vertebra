@@ -778,7 +778,6 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(self._driver.execute(*self._reap_stale_sql()))
 
     def promote_scheduled(self, *, limit: int = 100) -> int:
@@ -1123,7 +1122,6 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(await self._driver.execute(*self._reap_stale_sql()))
 
     async def promote_scheduled(self, *, limit: int = 100) -> int:

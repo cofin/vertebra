@@ -39,14 +39,7 @@ __all__ = ("AsyncValkeyDriver",)
 class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"]):
     """Asynchronous native Valkey driver powered by vertebra._valkey."""
 
-    __slots__ = (
-        "_active_listener",
-        "_client",
-        "_client_token",
-        "_invalidation_listeners",
-        "_master_address",
-        "_pubsub_queue",
-    )
+    __slots__ = ()
 
     dialect: ClassVar[str] = "valkey"
     dialect_tag: ClassVar[int] = VALKEY_DIALECT_TAG

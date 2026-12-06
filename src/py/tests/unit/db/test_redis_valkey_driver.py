@@ -817,6 +817,7 @@ async def test_async_redis_driver_reconnect_awaits_native_client() -> None:
 
     fake_client: Any = _FakeAsyncRedisClient()
     driver = AsyncRedisDriver.__new__(AsyncRedisDriver)
+    driver.config = RedisConfig()
     driver._active_listener = None
     driver._client = fake_client
     await driver.reconnect(password="rotated-token")
@@ -2568,6 +2569,7 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
     assert native_cfg.tls_profile == "strict"
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "expected_exc",
     [
@@ -2576,8 +2578,8 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
         ValueError("invalid fd"),
     ],
 )
-def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expected_exc: Exception) -> None:
-    """AsyncRedisNotificationSource._detach_reader suppresses OSError, RuntimeError, and ValueError from remove_reader."""
+async def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expected_exc: Exception) -> None:
+    """AsyncRedisNotificationSource.aclose suppresses OSError, RuntimeError, and ValueError from remove_reader."""
 
     class _DummyClient:
         def publish(self, channel: str, message: bytes | str) -> Any:
@@ -2594,14 +2596,15 @@ def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expect
     source._reader_registered = True
     source._notifier_fd = 99
     source._loop = cast("Any", _FailingLoop())
-    source._detach_reader()
+    await source.aclose()
     assert source._reader_registered is False
     assert source._notifier_fd == -1
     assert source._loop is None
 
 
-def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
-    """AsyncRedisNotificationSource._detach_reader propagates unexpected errors outside OSError/RuntimeError/ValueError."""
+@pytest.mark.anyio
+async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
+    """AsyncRedisNotificationSource.aclose propagates unexpected errors outside OSError/RuntimeError/ValueError."""
 
     class _DummyClient:
         def publish(self, channel: str, message: bytes | str) -> Any:
@@ -2620,4 +2623,4 @@ def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None
     source._notifier_fd = 99
     source._loop = cast("Any", _BrokenLoop())
     with pytest.raises(TypeError, match="unexpected remove_reader bug"):
-        source._detach_reader()
+        await source.aclose()

@@ -16,6 +16,8 @@ from vertebra.utils.serializers import decode_json
 __all__ = (
     "MUTATING_VERBS",
     "VERTEX_TASK_TYPES",
+    "ArrowArrayCapsuleProxy",
+    "ArrowStreamCapsuleProxy",
     "extract_vector",
     "hydrate_query_rows",
     "leading_verb",
@@ -139,6 +141,30 @@ def leading_verb(sql: str) -> str:
         )
     cleaned = _LEADING_COMMENT_RE.sub("", body).lstrip(" (;\t\r\n")
     return cleaned.split(None, 1)[0].rstrip(";(,").upper() if cleaned else ""
+
+
+class ArrowStreamCapsuleProxy:
+    """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
+
+    __slots__ = ("_capsule",)
+
+    def __init__(self, capsule: Any) -> None:
+        self._capsule = capsule
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        return self._capsule
+
+
+class ArrowArrayCapsuleProxy:
+    """Thin adapter exposing a raw `(arrow_schema, arrow_array)` capsule pair via `__arrow_c_array__`."""
+
+    __slots__ = ("_capsules",)
+
+    def __init__(self, capsules: tuple[Any, Any]) -> None:
+        self._capsules = capsules
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
+        return self._capsules
 
 
 class _SyncSelectPort(Protocol):

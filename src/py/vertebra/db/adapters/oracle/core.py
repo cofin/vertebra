@@ -174,7 +174,7 @@ class OracleCore:
         return {str(k).upper(): str(v) for k, v in res.items()}
 
     @staticmethod
-    def resolve_tns_alias_raw(contents: str, alias: str) -> str | dict[str, Any] | None:
+    def resolve_tns_alias_raw(contents: str, alias: str) -> str | None:
         """Resolve a TNS alias from `tnsnames.ora` contents into a descriptor string."""
         mapping = OracleCore.parse_tnsnames_ora(contents)
         return mapping.get(alias.strip().upper())
@@ -626,8 +626,6 @@ class OracleCore:
                 str(k).lstrip(":"): OracleCore.coerce_bind_parameter(v, features=features)
                 for k, v in parameters.items()
             }
-        if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
-            return [OracleCore.coerce_bind_parameter(v, features=features) for v in parameters]
         return [OracleCore.coerce_bind_parameter(v, features=features) for v in parameters]
 
     @staticmethod

@@ -34,14 +34,7 @@ __all__ = ("SyncRedisDriver",)
 class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     """Synchronous native Redis driver powered by vertebra._redis."""
 
-    __slots__ = (
-        "_active_listener",
-        "_client",
-        "_client_token",
-        "_invalidation_listeners",
-        "_master_address",
-        "_pubsub_queue",
-    )
+    __slots__ = ()
 
     dialect: ClassVar[str] = "redis"
     dialect_tag: ClassVar[int] = REDIS_DIALECT_TAG
@@ -145,11 +138,10 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
 
     def reconnect(self, password: str | None = None) -> None:
         """Reconnect to Redis with an optional updated password."""
-        cfg = getattr(self, "config", None)
-        provider = cfg.effective_database_token_provider if cfg is not None else None
+        provider = self.config.effective_database_token_provider
         if password is not None or provider is None:
             self._client.reconnect(password=password)
-            if password is not None and cfg is not None:
+            if password is not None:
                 self._client_token = password
             return
         for attempt in (0, 1):
