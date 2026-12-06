@@ -56,11 +56,6 @@ __all__ = (
     "AsyncOraclePool",
 )
 
-_ASYNC_PINNED_TX: ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None] = ContextVar(
-    "_ASYNC_PINNED_TX",
-    default=None,
-)
-
 
 class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
     """Asynchronous physical Oracle connection pool backed by `vertebra._oracle.AsyncOraclePool`."""
@@ -236,7 +231,10 @@ class AsyncOracleDriver(
 ):
     """Asynchronous Oracle 26ai Thin driver backed by `vertebra._oracle.AsyncOracleClient`."""
 
-    _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = _ASYNC_PINNED_TX
+    _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = ContextVar(
+        "_ASYNC_PINNED_TX",
+        default=None,
+    )
 
     def __init__(
         self,

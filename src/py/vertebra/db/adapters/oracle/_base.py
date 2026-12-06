@@ -178,11 +178,11 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 ):
     """Shared configuration, state accessors, pinned-lease tracking, and session attribute helpers for Oracle drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "oracle"
     dialect_tag: ClassVar[int] = ORACLE_DIALECT_TAG
     _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]]
-
-    __slots__ = ()
 
     _client: ClientT
     _cursor_opts: dict[str, Any]

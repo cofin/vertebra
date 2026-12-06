@@ -30,19 +30,17 @@ __all__ = (
 
 PGCOPY_BINARY_SIGNATURE: bytes = b"PGCOPY\n\xff\r\n\x00"
 
-_DEFAULT_TENANT_SCOPE = TenantScopeConfig()
-
 
 class PostgreSQLCore:
     """Protocol codecs, validation helpers, and wire primitives for PostgreSQL drivers."""
 
     DEFAULT_ARROW_MAX_RESULT_BYTES: Final[int] = 268_435_456
-    DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = _DEFAULT_TENANT_SCOPE
+    DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = TenantScopeConfig()
 
     @staticmethod
     def build_session_guc_sql(
         tenant_value: str,
-        config: TenantScopeConfig = _DEFAULT_TENANT_SCOPE,
+        config: TenantScopeConfig = DEFAULT_TENANT_SCOPE,
         *,
         is_local: bool = True,
     ) -> tuple[str, tuple[str, str, bool]]:

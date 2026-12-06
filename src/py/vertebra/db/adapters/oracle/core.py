@@ -47,25 +47,12 @@ ORACLE_VECTOR_FMT_I8 = 4
 ORACLE_VECTOR_FMT_BINARY = 5
 OSON_MAGIC = b"\xff\x4a\x5a"
 
-_HOST_RE = re.compile(r"\(\s*HOST\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_PORT_RE = re.compile(r"\(\s*PORT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_PROTOCOL_RE = re.compile(r"\(\s*PROTOCOL\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SERVICE_RE = re.compile(r"\(\s*SERVICE_NAME\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SID_RE = re.compile(r"\(\s*SID\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SERVER_RE = re.compile(r"\(\s*SERVER\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_CERT_DN_RE = re.compile(r'\(\s*SSL_SERVER_CERT_DN\s*=\s*"?([^")]+)"?\s*\)', re.IGNORECASE)
-_RETRY_COUNT_RE = re.compile(r"\(\s*RETRY_COUNT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_RETRY_DELAY_RE = re.compile(r"\(\s*RETRY_DELAY\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_CONNECT_TIMEOUT_RE = re.compile(r"\(\s*(?:TRANSPORT_)?CONNECT_TIMEOUT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-
-
-_DEFAULT_TENANT_SCOPE = TenantScopeConfig()
-
 
 class OracleCore:
     """TNS/TTC wire framing and Oracle 26ai `VECTOR` and `OSON` binary codecs."""
 
     ORACLE_VECTOR_MAGIC: Final[bytes] = b"\xdb\x01"
+    _DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = TenantScopeConfig()
 
     @staticmethod
     def normalize_tls_profile(value: object) -> str:
@@ -894,3 +881,15 @@ class OracleCore:
         if fmt != expected_fmt:
             raise OracleCore._data_error(f"Oracle VECTOR format mismatch: expected {expected_fmt}, got {fmt}")
         return dims, memoryview(buf)[8:]
+
+
+_HOST_RE = re.compile(r"\(\s*HOST\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_PORT_RE = re.compile(r"\(\s*PORT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_PROTOCOL_RE = re.compile(r"\(\s*PROTOCOL\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SERVICE_RE = re.compile(r"\(\s*SERVICE_NAME\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SID_RE = re.compile(r"\(\s*SID\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SERVER_RE = re.compile(r"\(\s*SERVER\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_CERT_DN_RE = re.compile(r'\(\s*SSL_SERVER_CERT_DN\s*=\s*"?([^")]+)"?\s*\)', re.IGNORECASE)
+_RETRY_COUNT_RE = re.compile(r"\(\s*RETRY_COUNT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_RETRY_DELAY_RE = re.compile(r"\(\s*RETRY_DELAY\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_CONNECT_TIMEOUT_RE = re.compile(r"\(\s*(?:TRANSPORT_)?CONNECT_TIMEOUT\s*=\s*(\d+)\s*\)", re.IGNORECASE)

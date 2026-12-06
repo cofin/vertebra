@@ -51,11 +51,6 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncPostgreSQLDriver",)
 
-_FETCH_ROWS = attrgetter("fetch_rows")
-_FETCH_DICTS = attrgetter("fetch_dicts")
-_FETCH_VALUE = attrgetter("fetch_value")
-_EXECUTE_DML = attrgetter("execute_dml")
-
 
 class AsyncPostgreSQLDriver(
     _PostgresDriverBase["AsyncPostgresPool", "AsyncPostgresClient"],
@@ -305,7 +300,7 @@ class AsyncPostgreSQLDriver(
         if lazy_begin:
             msg = "lazy_begin needs a session; this driver is pooled"
             raise InterfaceError(msg)
-        pool_cursor: AsyncPostgresCursor = self._ensure_pool().cursor()
+        pool_cursor: AsyncPostgresCursor = self._ensure_pool_sync().cursor()
         return pool_cursor
 
     async def execute(
@@ -664,7 +659,7 @@ class AsyncPostgreSQLDriver(
             reconnect=reconnect,
         )
 
-    def _ensure_pool(self) -> AsyncPostgresPool:
+    def _ensure_pool_sync(self) -> AsyncPostgresPool:
         """Lazily construct and cache the native ``AsyncPostgresPool`` when not injected."""
         if self._pool is not None:
             if not callable(getattr(self._pool, "acquire", None)):
@@ -860,6 +855,12 @@ class AsyncPostgreSQLDriver(
     async def _publish_notification(self, channel: str, payload: str) -> None:
         """Asynchronously publish a parameterized PostgreSQL ``pg_notify`` message natively."""
         await self.execute("SELECT pg_notify($1, $2)", (channel, payload))
+
+
+_FETCH_ROWS = attrgetter("fetch_rows")
+_FETCH_DICTS = attrgetter("fetch_dicts")
+_FETCH_VALUE = attrgetter("fetch_value")
+_EXECUTE_DML = attrgetter("execute_dml")
 
 
 class _PooledAsyncPipelineLease:

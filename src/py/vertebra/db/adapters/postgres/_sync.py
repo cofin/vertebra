@@ -43,11 +43,6 @@ if TYPE_CHECKING:
 
 __all__ = ("SyncPostgreSQLDriver",)
 
-_FETCH_ROWS = attrgetter("fetch_rows")
-_FETCH_DICTS = attrgetter("fetch_dicts")
-_FETCH_VALUE = attrgetter("fetch_value")
-_EXECUTE_DML = attrgetter("execute_dml")
-
 
 class SyncPostgreSQLDriver(
     _PostgresDriverBase["SyncPostgresPool", "SyncPostgresClient"],
@@ -259,7 +254,7 @@ class SyncPostgreSQLDriver(
                 tx_error = exc
         self._evict_pinned_connections()
         try:
-            self._close_events_sync()
+            self._close_events()
         except BaseException as exc:
             events_error = exc
         pool = self._pool
@@ -724,7 +719,7 @@ class SyncPostgreSQLDriver(
             with contextlib.suppress(Exception):
                 self._release_pooled_client(tenant_conn, evict=True)
 
-    def _close_events_sync(self) -> None:
+    def _close_events(self) -> None:
         """Close all tracked event sessions synchronously without masking driver teardown."""
         if not len(self._events):
             return
@@ -867,6 +862,12 @@ class SyncPostgreSQLDriver(
     async def _publish_notification(self, channel: str, payload: str) -> None:
         """Publish a parameterized PostgreSQL ``pg_notify`` message off the event loop."""
         await asyncio.to_thread(self.execute, "SELECT pg_notify($1, $2)", (channel, payload))
+
+
+_FETCH_ROWS = attrgetter("fetch_rows")
+_FETCH_DICTS = attrgetter("fetch_dicts")
+_FETCH_VALUE = attrgetter("fetch_value")
+_EXECUTE_DML = attrgetter("execute_dml")
 
 
 class _PooledSyncPipelineLease:

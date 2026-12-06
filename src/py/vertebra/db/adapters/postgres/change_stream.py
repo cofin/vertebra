@@ -458,9 +458,6 @@ class PostgresChangeSource(AsyncChangeSource):
     fail-closed ``aclose()``.
     """
 
-    _RETRYABLE_RECONNECT_REASONS = frozenset({"connection_closed", "disconnected", "transport", "transient"})
-    _FAIL_CLOSED_REASONS = frozenset({"wal_unavailable", "identity_mismatch"})
-
     __slots__ = (
         "_ack_lock",
         "_ack_task",
@@ -483,6 +480,9 @@ class PostgresChangeSource(AsyncChangeSource):
         "_terminated",
         "_yield_gate",
     )
+
+    _RETRYABLE_RECONNECT_REASONS = frozenset({"connection_closed", "disconnected", "transport", "transient"})
+    _FAIL_CLOSED_REASONS = frozenset({"wal_unavailable", "identity_mismatch"})
 
     def __init__(
         self,

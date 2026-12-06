@@ -113,7 +113,7 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
     ) -> None:
         """Bind a pipeline context to ``client`` without performing I/O."""
         self._client = client
-        self._prepare: PreparePostgresQuery = _default_prepare_query if prepare is None else prepare
+        self._prepare: PreparePostgresQuery = self._default_prepare_query if prepare is None else prepare
         self._release = release
         self._scope_id: int | None = None
         self._operations: list[PostgresPipelineOperation] = []
@@ -146,7 +146,7 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
             msg = "Cannot enqueue pipeline operations after results() has already been called"
             raise InterfaceError(msg)
         try:
-            op = _build_queued_operation(self._prepare, kind, sql, parameters)
+            op = self._build_queued_operation(self._prepare, kind, sql, parameters)
         except BaseException:
             self._failed = True
             raise
@@ -171,6 +171,43 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
             raise finish_err
         if release_err is not None:
             raise release_err
+
+    @staticmethod
+    def _default_prepare_query(
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> tuple[str, tuple[PostgresValue | PgParameter, ...]]:
+        """Validate positional ``$N`` SQL parameters without rewriting ``%s`` or ``%(name)s``."""
+        if parameters is None:
+            return sql, ()
+        if isinstance(parameters, Mapping):
+            msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
+            raise InterfaceError(msg)
+        if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
+            msg = "Pipeline parameters must be a non-string Sequence or None"
+            raise InterfaceError(msg)
+        return sql, tuple(parameters)
+
+    @staticmethod
+    def _build_queued_operation(
+        prepare: PreparePostgresQuery,
+        kind: Literal["execute", "select"],
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> PostgresPipelineOperation:
+        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
+        prepared_sql, prepared_params = prepare(sql, parameters)
+        if not isinstance(prepared_sql, str):
+            msg = "prepare callback must return (str, tuple[...])"
+            raise InterfaceError(msg)
+        if isinstance(prepared_params, (str, bytes, bytearray, memoryview)) or not isinstance(
+            prepared_params,
+            Sequence,
+        ):
+            msg = "prepare callback parameters must be a non-string Sequence"
+            raise InterfaceError(msg)
+        snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
+        return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 
 
 class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Callable[[], None]]):
@@ -371,22 +408,6 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
         await self._release()
 
 
-def _default_prepare_query(
-    sql: str,
-    parameters: PostgresPipelineParameters,
-) -> tuple[str, tuple[PostgresValue | PgParameter, ...]]:
-    """Validate positional ``$N`` SQL parameters without rewriting ``%s`` or ``%(name)s``."""
-    if parameters is None:
-        return sql, ()
-    if isinstance(parameters, Mapping):
-        msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
-        raise InterfaceError(msg)
-    if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
-        msg = "Pipeline parameters must be a non-string Sequence or None"
-        raise InterfaceError(msg)
-    return sql, tuple(parameters)
-
-
 def _snapshot_json_tree(value: object, ancestors: frozenset[int]) -> PostgresJsonValue:
     """Recursively copy a cycle-free RFC 8259 JSON tree into immutable/unaliased containers."""
     if value is None or isinstance(value, bool):
@@ -514,27 +535,6 @@ def _snapshot_outer_parameter(param: object) -> PostgresValue | PgParameter:
         snap_inner = _snapshot_sql_value(param.value, frozenset({id(param)}))
         return PgParameter(value=snap_inner, type_oid=param.type_oid)
     return _snapshot_sql_value(param, frozenset())
-
-
-def _build_queued_operation(
-    prepare: PreparePostgresQuery,
-    kind: Literal["execute", "select"],
-    sql: str,
-    parameters: PostgresPipelineParameters,
-) -> PostgresPipelineOperation:
-    """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
-    prepared_sql, prepared_params = prepare(sql, parameters)
-    if not isinstance(prepared_sql, str):
-        msg = "prepare callback must return (str, tuple[...])"
-        raise InterfaceError(msg)
-    if isinstance(prepared_params, (str, bytes, bytearray, memoryview)) or not isinstance(
-        prepared_params,
-        Sequence,
-    ):
-        msg = "prepare callback parameters must be a non-string Sequence"
-        raise InterfaceError(msg)
-    snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
-    return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 
 
 def _project_pipeline_outcomes(

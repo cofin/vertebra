@@ -55,11 +55,6 @@ __all__ = (
     "SyncOraclePool",
 )
 
-_SYNC_PINNED_TX: ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None] = ContextVar(
-    "_SYNC_PINNED_TX",
-    default=None,
-)
-
 
 class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
     """Synchronous physical Oracle connection pool backed by `vertebra._oracle.SyncOraclePool`."""
@@ -238,7 +233,10 @@ class SyncOracleDriver(
 ):
     """Synchronous Oracle 26ai Thin driver backed by `vertebra._oracle.SyncOracleClient`."""
 
-    _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = _SYNC_PINNED_TX
+    _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = ContextVar(
+        "_SYNC_PINNED_TX",
+        default=None,
+    )
 
     def __init__(
         self,

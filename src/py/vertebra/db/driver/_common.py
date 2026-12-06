@@ -23,8 +23,6 @@ from vertebra.utils.type_guards import is_coroutine_callable
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
-
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
     "DATAFUSION_DIALECT_TAG",
@@ -44,6 +42,8 @@ __all__ = (
     "build_dialer_driver",
     "normalize_tls_profile",
 )
+
+type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
 
 POSTGRES_DIALECT_TAG: Final[int] = 1
 MYSQL_DIALECT_TAG: Final[int] = 2
@@ -122,14 +122,14 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
     Broker leases are taken at connection checkout and released when the connection or client closes.
     """
 
-    dialect_tag: ClassVar[int] = 0
-
     __slots__ = ("_broker", "_broker_kind", "_closed", "config")
+
+    dialect_tag: ClassVar[int] = 0
 
     def __init__(self, config: ConfigT, *, broker: DriverBroker | None = None) -> None:
         self.config: ConfigT = config
         resolved_broker = broker if broker is not None else getattr(config, "broker", None)
-        self._broker_kind: int = _classify_driver_broker(resolved_broker)
+        self._broker_kind: int = self._classify_driver_broker(resolved_broker)
         self._broker: DriverBroker | None = cast("DriverBroker | None", resolved_broker)
         self._closed: bool = False
 
@@ -308,6 +308,32 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             return f"{sql} /*traceparent='{ctx.format()}'*/"
         return sql
 
+    @staticmethod
+    def _classify_driver_broker(broker: object) -> int:
+        """Validate and classify a driver broker once when bound to a driver."""
+        if broker is None:
+            return _BROKER_NONE
+        if isinstance(broker, LeaseBroker):
+            return _BROKER_NATIVE
+        transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
+        if transport_mod is not None:
+            sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
+            if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
+                return _BROKER_SYNC_TRANSPORT
+            async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
+            if async_transport_cls is not None and isinstance(broker, async_transport_cls):
+                return _BROKER_ASYNC_TRANSPORT
+        if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
+            if is_coroutine_callable(broker.acquire):
+                return _BROKER_ASYNC_SOURCE
+            return _BROKER_SYNC_SOURCE
+        msg = (
+            f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
+            "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+            "or AsyncBrokerLeaseSource"
+        )
+        raise TypeError(msg)
+
 
 def build_dialer_driver(config: BaseDatabaseConfig, registry: Any, *, sync: bool) -> Any:
     """Instantiate a sync or async driver with shared broker and optional cloud dialer.
@@ -446,32 +472,6 @@ class _BrokerLeaseSourceShape(Protocol):
 
     def quarantine(self, lease: Any, /) -> Any:
         """Quarantine a broken lease."""
-
-
-def _classify_driver_broker(broker: object) -> int:
-    """Validate and classify a driver broker once when bound to a driver."""
-    if broker is None:
-        return _BROKER_NONE
-    if isinstance(broker, LeaseBroker):
-        return _BROKER_NATIVE
-    transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
-    if transport_mod is not None:
-        sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
-        if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
-            return _BROKER_SYNC_TRANSPORT
-        async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
-        if async_transport_cls is not None and isinstance(broker, async_transport_cls):
-            return _BROKER_ASYNC_TRANSPORT
-    if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
-        if is_coroutine_callable(broker.acquire):
-            return _BROKER_ASYNC_SOURCE
-        return _BROKER_SYNC_SOURCE
-    msg = (
-        f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-        "or AsyncBrokerLeaseSource"
-    )
-    raise TypeError(msg)
 
 
 def _release_lease(broker: DriverBroker | None, lease: Any) -> None:

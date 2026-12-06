@@ -37,10 +37,10 @@ __all__ = (
 class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     """Shared configuration, codecs, state bookkeeping, and direct async event helpers for PostgreSQL drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "postgres"
     dialect_tag: ClassVar[int] = POSTGRES_DIALECT_TAG
-
-    __slots__ = ()
 
     _active_client: ClientT | None
     _client_factory: Callable[..., Any] | None

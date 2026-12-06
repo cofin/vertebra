@@ -341,7 +341,44 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate JSON value tree for supported types, finite floats, and acyclicity."""
-        _validate_json_tree(self.value)
+        self._validate_json_tree(self.value)
+
+    @staticmethod
+    def _validate_json_tree(root: object) -> None:
+        """Validate that a PgJson value is a cycle-free RFC 8259 JSON tree with finite floats."""
+        stack: list[tuple[object, frozenset[int]]] = [(root, frozenset())]
+        while stack:
+            node, ancestors = stack.pop()
+            if node is None or isinstance(node, (bool, int, str)):
+                continue
+            if isinstance(node, float):
+                if not math.isfinite(node):
+                    msg = "PgJson float values must be finite"
+                    raise ValueError(msg)
+                continue
+            if isinstance(node, list):
+                node_id = id(node)
+                if node_id in ancestors:
+                    msg = "PgJson does not allow cyclic containers"
+                    raise ValueError(msg)
+                next_ancestors = ancestors | {node_id}
+                for item in node:
+                    stack.append((item, next_ancestors))
+                continue
+            if isinstance(node, dict):
+                node_id = id(node)
+                if node_id in ancestors:
+                    msg = "PgJson does not allow cyclic containers"
+                    raise ValueError(msg)
+                next_ancestors = ancestors | {node_id}
+                for key, val in node.items():
+                    if not isinstance(key, str):
+                        msg = "PgJson object keys must be str"
+                        raise TypeError(msg)
+                    stack.append((val, next_ancestors))
+                continue
+            msg = f"Unsupported PgJson value type: {type(node).__name__}"
+            raise TypeError(msg)
 
 
 class PgBitString(msgspec.Struct, frozen=True, gc=False):
@@ -724,40 +761,3 @@ def _reject_nested_parameter(value: object) -> None:
                 continue
             seen.add(obj_id)
             stack.extend(current.values())
-
-
-def _validate_json_tree(root: object) -> None:
-    """Validate that a PgJson value is a cycle-free RFC 8259 JSON tree with finite floats."""
-    stack: list[tuple[object, frozenset[int]]] = [(root, frozenset())]
-    while stack:
-        node, ancestors = stack.pop()
-        if node is None or isinstance(node, (bool, int, str)):
-            continue
-        if isinstance(node, float):
-            if not math.isfinite(node):
-                msg = "PgJson float values must be finite"
-                raise ValueError(msg)
-            continue
-        if isinstance(node, list):
-            node_id = id(node)
-            if node_id in ancestors:
-                msg = "PgJson does not allow cyclic containers"
-                raise ValueError(msg)
-            next_ancestors = ancestors | {node_id}
-            for item in node:
-                stack.append((item, next_ancestors))
-            continue
-        if isinstance(node, dict):
-            node_id = id(node)
-            if node_id in ancestors:
-                msg = "PgJson does not allow cyclic containers"
-                raise ValueError(msg)
-            next_ancestors = ancestors | {node_id}
-            for key, val in node.items():
-                if not isinstance(key, str):
-                    msg = "PgJson object keys must be str"
-                    raise TypeError(msg)
-                stack.append((val, next_ancestors))
-            continue
-        msg = f"Unsupported PgJson value type: {type(node).__name__}"
-        raise TypeError(msg)

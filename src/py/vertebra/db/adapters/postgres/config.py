@@ -168,18 +168,17 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
                     parsed_candidate.params.get("sslmode"),
                 )
 
-    @staticmethod
-    def _redact_dsn(dsn: str) -> str:
-        """Return a DSN representation with embedded userinfo or libpq passwords masked."""
-        redacted = dsn
-        if "://" in redacted:
-            scheme, rest = redacted.split("://", 1)
-            if "@" in rest:
-                userinfo, tail = rest.split("@", 1)
-                if ":" in userinfo:
-                    user, _ = userinfo.split(":", 1)
-                    redacted = f"{scheme}://{user}:***@{tail}"
-        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)", r"\1***", redacted)
+    @property
+    def effective_statement_cache_size(self) -> int:
+        """Return the prepared statement cache capacity safe for the configured pooler mode."""
+        if self.pooler_mode in ("transaction", "statement") and not self.protocol_level_pooler_cache:
+            return 0
+        return 256 if self.max_prepared_statements is None else max(0, self.max_prepared_statements)
+
+    @property
+    def effective_direct_dsn(self) -> str:
+        """Return the direct primary DSN for LISTEN/NOTIFY, logical replication, and migrations."""
+        return self.direct_dsn or self.dsn
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits DSN passwords, IAM options, and token secrets."""
@@ -193,18 +192,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             f"enable_iam_auth={self.enable_iam_auth!r}, iam_auth_option_keys={redacted_iam_keys!r}, "
             f"token_provider={provider_name!r})"
         )
-
-    @property
-    def effective_statement_cache_size(self) -> int:
-        """Return the prepared statement cache capacity safe for the configured pooler mode."""
-        if self.pooler_mode in ("transaction", "statement") and not self.protocol_level_pooler_cache:
-            return 0
-        return 256 if self.max_prepared_statements is None else max(0, self.max_prepared_statements)
-
-    @property
-    def effective_direct_dsn(self) -> str:
-        """Return the direct primary DSN for LISTEN/NOTIFY, logical replication, and migrations."""
-        return self.direct_dsn or self.dsn
 
     def derive_direct_config(self) -> PostgreSQLConfig:
         """Return a session-mode PostgreSQLConfig targeting `effective_direct_dsn` (`sqlspec>=0.68.0`)."""
@@ -419,3 +406,16 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `AsyncPostgreSQLDriver` with shared `LeaseBroker` and optional cloud dialer."""
         return build_dialer_driver(self, registry, sync=False)
+
+    @staticmethod
+    def _redact_dsn(dsn: str) -> str:
+        """Return a DSN representation with embedded userinfo or libpq passwords masked."""
+        redacted = dsn
+        if "://" in redacted:
+            scheme, rest = redacted.split("://", 1)
+            if "@" in rest:
+                userinfo, tail = rest.split("@", 1)
+                if ":" in userinfo:
+                    user, _ = userinfo.split(":", 1)
+                    redacted = f"{scheme}://{user}:***@{tail}"
+        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)", r"\1***", redacted)
