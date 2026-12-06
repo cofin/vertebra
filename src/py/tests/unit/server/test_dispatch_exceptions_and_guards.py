@@ -27,9 +27,10 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch
-from vertebra.server._dispatch import BatchDispatchPlan, HandlerSpec, compile_handler_spec, dispatch_batch
+from vertebra.server import _dispatch, _guards, _handler_spec
+from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.utils.serializers import decode_json
 
@@ -168,7 +169,8 @@ def test_guard_bindings_compile_once_without_per_request_inspection(monkeypatch:
         raise AssertionError(msg)
 
     monkeypatch.setattr(inspect, "signature", _forbidden)
-    monkeypatch.setattr(_dispatch, "inspect_callable_bindings", _forbidden)
+    monkeypatch.setattr(_guards, "inspect_callable_bindings", _forbidden)
+    monkeypatch.setattr(_handler_spec, "inspect_callable_bindings", _forbidden)
 
     plan = BatchDispatchPlan(sync_native=[(i, _req(request_id=i + 1, path="/guarded"), spec) for i in range(5)])
     results = _dispatch_async(plan, use_loop=False)

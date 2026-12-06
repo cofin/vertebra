@@ -28,7 +28,6 @@ from vertebra.framework.problem_details import (
     ProblemDetailsPlugin,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._dispatch import _AsyncErrorStub
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     ExceptionLogMode,
@@ -40,6 +39,7 @@ from vertebra.server._exception_policy import (
     handle_exception_sync,
     log_exception_event,
 )
+from vertebra.server._responses import _AsyncErrorStub
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 

@@ -37,15 +37,17 @@ from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.server._dispatch import (
     BatchDispatchPlan,
-    _await_async_item,
-    _materialize_response,
-    _run_before_send_sync,
-    compile_handler_spec,
     dispatch_batch,
     partition_batch,
 )
 from vertebra.server._exception_policy import apply_before_send_sync
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool, LoopBackend
+from vertebra.server._responses import (
+    _await_async_item,
+    _materialize_response,
+    _run_before_send_sync,
+)
 from vertebra.server.platform import (
     CgroupQuota,
     HealthProbeServer,

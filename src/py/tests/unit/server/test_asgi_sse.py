@@ -21,12 +21,11 @@ from vertebra._vertebra import (
 from vertebra.server._asgi._sse import SseEvent, SseResponse, extract_last_event_id
 from vertebra.server._dispatch import (
     BatchDispatchPlan,
-    _await_async_item,
-    _submit_coerced,
-    compile_handler_spec,
     dispatch_batch,
 )
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._responses import _await_async_item, _submit_coerced
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes

@@ -98,7 +98,7 @@ from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.security import AuthenticatedPrincipal
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

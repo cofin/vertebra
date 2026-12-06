@@ -21,7 +21,7 @@ from tools.benchmarks.targets import _ft_run
 
 from vertebra._vertebra import submit_batch_raw
 from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
-from vertebra.server import _dispatch
+from vertebra.server import _dispatch, _responses
 
 
 def test_ft_run_missing_binary_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,7 +183,7 @@ def test_dispatch_compiled_async_batch_drives_compiled_async_and_await_item(
 ) -> None:
     """Verify dispatch_compiled_async_batch submits 8 async responses through _invoke_compiled_async and _await_async_item."""
     invoked_coro_names: list[str] = []
-    real_await_async_item = _dispatch._await_async_item
+    real_await_async_item = _responses._await_async_item
 
     def spy_await_async_item(coro: Any, *args: Any, **kwargs: Any) -> Any:
         invoked_coro_names.append(getattr(coro, "__qualname__", ""))

@@ -80,7 +80,7 @@ from vertebra.cache import AsyncCacheStore
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
 from vertebra.framework._app import Vertebra
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

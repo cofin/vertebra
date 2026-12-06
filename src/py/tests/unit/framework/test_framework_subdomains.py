@@ -76,7 +76,8 @@ from vertebra.framework.security import (
 from vertebra.framework.ssr import SSRFrame
 from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
 from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore, StoresPlugin
-from vertebra.server._dispatch import _materialize_response, compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server._responses import _materialize_response
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, UnsupportedBackendError
 from vertebra.utils.serializers import encode_json_bytes

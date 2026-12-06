@@ -17,7 +17,7 @@
     options:
       heading_level: 3
 
-::: vertebra.server._dispatch.HandlerSpec
+::: vertebra.server._handler_spec.HandlerSpec
     options:
       heading_level: 4
       members: false

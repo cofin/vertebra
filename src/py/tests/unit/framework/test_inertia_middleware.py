@@ -25,12 +25,9 @@ from vertebra.framework.inertia import (
     inertia,
 )
 from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRPlugin, SSRResult, SyncSSRClient
-from vertebra.server._dispatch import (
-    HandlerSpec,
-    _materialize_response,
-    compile_handler_spec,
-    shutdown_worker_executor,
-)
+from vertebra.server._dispatch import shutdown_worker_executor
+from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
+from vertebra.server._responses import _materialize_response
 from vertebra.utils.serializers import decode_json
 
 

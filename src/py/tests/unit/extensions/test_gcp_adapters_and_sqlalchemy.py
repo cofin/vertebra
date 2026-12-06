@@ -118,12 +118,12 @@ from vertebra.extensions.starlette.fastpath import (
 from vertebra.extensions.starlette.fastpath import (
     dispatch_handler_direct as dispatch_starlette_direct,
 )
-from vertebra.server._dispatch import _coerce_response
 from vertebra.server._fastpath import (
     ARROW_STREAM_MEDIA_TYPE,
     serialize_fastpath_special_result,
 )
 from vertebra.server._fastpath_core import DirectPlan
+from vertebra.server._responses import _coerce_response
 from vertebra.storage import StreamingStorageResponse, SyncObjectStore
 from vertebra.typing import (
     ImproperConfigurationError,

@@ -35,7 +35,7 @@ from vertebra.framework import Vertebra
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_msgpack, encode_json_bytes, encode_msgpack_bytes

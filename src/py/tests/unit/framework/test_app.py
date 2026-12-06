@@ -57,7 +57,8 @@ from vertebra.framework.security import (
     SecurityContext,
 )
 from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import compile_handler_table, dispatch_batch, partition_batch
+from vertebra.server._dispatch import dispatch_batch, partition_batch
+from vertebra.server._handler_spec import compile_handler_table
 from vertebra.utils.serializers import encode_json_bytes
 
 

@@ -41,7 +41,6 @@ from vertebra.server._asgi._wire import (
     compile_guard_pattern,
     is_static_route,
 )
-from vertebra.server._dispatch import compile_handler_spec
 from vertebra.server._fastpath_core import (
     FASTPATH_ATTR,
     CompiledRouteBase,
@@ -49,6 +48,7 @@ from vertebra.server._fastpath_core import (
     has_custom_exception_handlers,
     set_attached_fastpath,
 )
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.server.worker import _AsgiMountRunner
 
