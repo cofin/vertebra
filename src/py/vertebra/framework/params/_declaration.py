@@ -1,0 +1,369 @@
+"""Normalized parameter declarations and annotation inspection helpers."""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import inspect
+import types
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, time
+from decimal import Decimal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAliasType, Union, get_args, get_origin
+from uuid import UUID
+
+import msgspec
+
+from vertebra.framework.di._core import Dependency
+from vertebra.framework.params._markers import (
+    _DEFAULT_BODY_MEDIA_TYPE,
+    BodyKwarg,
+    ParamConflictError,
+    ParameterKwarg,
+    ParameterLocation,
+    RawBody,
+    _ascii_lower,
+    _constraint_signature,
+    _Location,
+    _SkipValidation,
+)
+from vertebra.typing import Empty
+
+if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
+
+    from vertebra.framework.params._markers import ParamKey
+
+__all__ = (
+    "ParamDeclaration",
+    "extract_param_declaration",
+)
+
+
+class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
+    """Normalized request parameter or body declaration for one consumer parameter.
+
+    ``default`` is a static value. ``default_factory`` is set instead when the consumer is a ``msgspec.Struct``
+    field that builds its default per construction; the declaration then reports ``has_default=True`` with
+    ``default=None`` and an absent parameter resolves to a fresh factory result.
+    """
+
+    param_name: str
+    """Local Python parameter name on the consuming callable."""
+    location: ParameterLocation
+    """Wire location where the parameter is read."""
+    wire_name: str
+    """Normalized wire parameter name (ASCII lowercase for headers, ``'body'`` for bodies)."""
+    annotation: Any
+    """Target Python type annotation used for decoding and validation."""
+    constraints: ParameterKwarg | None = None
+    """Optional merged ``ParameterKwarg`` constraint and metadata descriptor."""
+    media_type: str | None = None
+    """Optional explicit body media type."""
+    has_default: bool = False
+    """True when the parameter provides a static default, factory, or ``required=False`` fallback."""
+    default: Any = None
+    """Static default value when ``has_default`` is True and ``default_factory`` is None."""
+    default_factory: Callable[[], Any] | None = None
+    """Zero-argument factory producing fresh mutable defaults per request."""
+    skip_validation: bool = False
+    """True when runtime validation is bypassed via ``SkipValidation``."""
+    multipart_form_part_limit: int | None = None
+    """Optional maximum number of multipart parts forwarded from ``BodyKwarg``."""
+
+    def __post_init__(self) -> None:
+        """Normalize wire_name casing for headers and canonical body key."""
+        if self.location == "header":
+            normalized = _ascii_lower(self.wire_name)
+            if normalized != self.wire_name:
+                msgspec.structs.force_setattr(self, "wire_name", normalized)
+        elif self.location == "body" and self.wire_name != "body":
+            msgspec.structs.force_setattr(self, "wire_name", "body")
+
+    @property
+    def param_key(self) -> ParamKey:
+        """Return the canonical ``(location, wire_name)`` deduplication key."""
+        return (self.location, self.wire_name)
+
+
+def extract_param_declaration(
+    name: str,
+    raw_annotation: Any,
+    *,
+    has_default: bool = False,
+    default: Any = None,
+    default_factory: Callable[[], Any] | None = None,
+    path_param_names: AbstractSet[str] = frozenset(),
+    require_explicit_marker: bool = False,
+) -> ParamDeclaration | None:
+    """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""
+    base_type, metadata = _unwrap_annotated(raw_annotation)
+
+    loc_marker: _Location | None = None
+    param_marker: ParameterKwarg | None = None
+    body_marker: BodyKwarg | None = None
+    skip_validation = False
+
+    for item in metadata:
+        if isinstance(item, Dependency):
+            return None
+        if isinstance(item, _SkipValidation):
+            skip_validation = True
+            continue
+        if isinstance(item, _Location):
+            if loc_marker is not None:
+                if loc_marker.location != item.location:
+                    msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {item.location!r}"
+                    raise ParamConflictError(msg)
+                if (
+                    loc_marker.media_type is not None
+                    and item.media_type is not None
+                    and loc_marker.media_type != item.media_type
+                ):
+                    msg = f"Parameter {name!r} declares conflicting media types {loc_marker.media_type!r} and {item.media_type!r}"
+                    raise ParamConflictError(msg)
+                loc_marker = _Location(loc_marker.location, loc_marker.media_type or item.media_type)
+            else:
+                loc_marker = item
+            continue
+        if isinstance(item, ParameterKwarg):
+            if param_marker is not None:
+                if (
+                    param_marker.param_type is not None
+                    and item.param_type is not None
+                    and param_marker.param_type != item.param_type
+                ):
+                    msg = (
+                        f"Parameter {name!r} declares conflicting locations "
+                        f"{param_marker.param_type!r} and {item.param_type!r}"
+                    )
+                    raise ParamConflictError(msg)
+                if _constraint_signature(param_marker) != _constraint_signature(item):
+                    msg = f"Parameter {name!r} declares conflicting ParameterKwarg constraint markers"
+                    raise ParamConflictError(msg)
+            else:
+                param_marker = item
+            continue
+        if isinstance(item, BodyKwarg):
+            if body_marker is not None and body_marker.media_type != item.media_type:
+                msg = f"Parameter {name!r} declares conflicting Body() media types {body_marker.media_type!r} and {item.media_type!r}"
+                raise ParamConflictError(msg)
+            body_marker = item
+            continue
+
+    is_raw_body = base_type is RawBody
+    has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
+    if require_explicit_marker and not has_explicit_marker:
+        return None
+
+    param_marker_loc = param_marker.param_type if param_marker is not None else None
+    if loc_marker is not None and body_marker is not None and loc_marker.location != "body":
+        msg = f"Parameter {name!r} cannot combine location {loc_marker.location!r} with Body()"
+        raise ParamConflictError(msg)
+    if loc_marker is not None and param_marker_loc is not None and loc_marker.location != param_marker_loc:
+        msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {param_marker_loc!r}"
+        raise ParamConflictError(msg)
+    if body_marker is not None and param_marker is not None:
+        msg = f"Parameter {name!r} cannot combine Body() and ParameterKwarg markers"
+        raise ParamConflictError(msg)
+    if is_raw_body and (param_marker is not None or (loc_marker is not None and loc_marker.location != "body")):
+        msg = f"RawBody parameter {name!r} cannot declare a non-body parameter location"
+        raise ParamConflictError(msg)
+
+    effective_has_default = has_default
+    effective_default = default
+    if param_marker is not None:
+        if param_marker.default is not Empty:
+            if default_factory is not None:
+                msg = f"Parameter {name!r} cannot combine a default factory with ParameterKwarg default {param_marker.default!r}"
+                raise ParamConflictError(msg)
+            if effective_has_default and (
+                effective_default != param_marker.default or type(effective_default) is not type(param_marker.default)
+            ):
+                msg = f"Parameter {name!r} has conflicting signature default {effective_default!r} and ParameterKwarg default {param_marker.default!r}"
+                raise ParamConflictError(msg)
+            effective_has_default = True
+            effective_default = param_marker.default
+        elif param_marker.required is False and not effective_has_default:
+            effective_has_default = True
+            effective_default = None
+
+    explicit_loc = loc_marker.location if loc_marker is not None else param_marker_loc
+    explicit_name = param_marker.name if param_marker is not None and param_marker.name is not None else None
+    location: ParameterLocation
+    wire_name: str
+    constraints: ParameterKwarg | None = None
+    media_type: str | None = None
+    multipart_form_part_limit: int | None = None
+
+    if is_raw_body or body_marker is not None or explicit_loc == "body":
+        loc_mt = loc_marker.media_type if loc_marker is not None else None
+        body_mt = body_marker.media_type if body_marker is not None else None
+        if loc_mt is not None and body_mt is not None and loc_mt != body_mt:
+            msg = f"Body parameter {name!r} declares conflicting media types {loc_mt!r} and {body_mt!r}"
+            raise ParamConflictError(msg)
+        location = "body"
+        wire_name = "body"
+        media_type = loc_mt or body_mt
+        multipart_form_part_limit = body_marker.multipart_form_part_limit if body_marker is not None else None
+    elif explicit_loc == "header":
+        location = "header"
+        wire_name = _ascii_lower(explicit_name if explicit_name is not None else name.replace("_", "-"))
+        constraints = param_marker
+    elif explicit_loc is not None:
+        location = explicit_loc
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif name in path_param_names:
+        location = "path"
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif param_marker is not None:
+        location = "query"
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif _is_structured_body_type(base_type):
+        location = "body"
+        wire_name = "body"
+        media_type = _DEFAULT_BODY_MEDIA_TYPE
+    elif _is_implicit_query_type(base_type):
+        location = "query"
+        wire_name = name
+    else:
+        return None
+
+    return ParamDeclaration(
+        param_name=name,
+        location=location,
+        wire_name=wire_name,
+        annotation=base_type,
+        constraints=constraints,
+        media_type=media_type,
+        has_default=effective_has_default,
+        default=effective_default,
+        default_factory=default_factory,
+        skip_validation=skip_validation,
+        multipart_form_part_limit=multipart_form_part_limit,
+    )
+
+
+_SCALAR_QUERY_TYPES: Final[frozenset[type[Any]]] = frozenset(
+    {
+        str,
+        int,
+        float,
+        bool,
+        UUID,
+        Decimal,
+        date,
+        datetime,
+        time,
+    }
+)
+_SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
+
+
+def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
+    """Unwrap nested Annotated and TypeAliasType wrappers into (base_type, metadata)."""
+    metadata: list[Any] = []
+    cursor = raw_annotation
+    seen: set[int] = set()
+    while True:
+        obj_id = id(cursor)
+        if obj_id in seen:
+            break
+        seen.add(obj_id)
+        if isinstance(cursor, TypeAliasType):
+            cursor = cursor.__value__
+            continue
+        origin = get_origin(cursor)
+        if origin is Annotated:
+            args = get_args(cursor)
+            if not args:
+                break
+            cursor = args[0]
+            metadata.extend(args[1:])
+            continue
+        if isinstance(origin, TypeAliasType):
+            type_params = origin.__type_params__
+            type_args = get_args(cursor)
+            if type_params and len(type_params) == len(type_args):
+                cursor = _substitute_type_params(origin.__value__, dict(zip(type_params, type_args, strict=True)))
+                continue
+        break
+    return cursor, tuple(metadata)
+
+
+def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
+    """Substitute PEP 695 TypeVar parameters inside a generic TypeAliasType value."""
+    if annotation in mapping:
+        return mapping[annotation]
+    origin = get_origin(annotation)
+    if origin is None:
+        return annotation
+    args = get_args(annotation)
+    if not args:
+        return annotation
+    if origin is Annotated:
+        new_base = _substitute_type_params(args[0], mapping)
+        return Annotated[(new_base, *args[1:])]
+    new_args = tuple(_substitute_type_params(arg, mapping) for arg in args)
+    if origin in (Union, types.UnionType):
+        result: Any = new_args[0]
+        for arm in new_args[1:]:
+            result = result | arm
+        return result
+    return origin[new_args]
+
+
+def _allows_none(annotation: Any) -> bool:
+    """Return True when annotation is NoneType, Any, or a union including NoneType."""
+    if annotation is Any or annotation is type(None):
+        return True
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        return any(arg is type(None) for arg in get_args(annotation))
+    return False
+
+
+def _is_sequence_type(annotation: Any) -> bool:
+    """Return True when annotation (or its non-None union arm) is a sequence collection type."""
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        return any(_is_sequence_type(arg) for arg in get_args(annotation) if arg is not type(None))
+    return origin in _SEQUENCE_ORIGINS
+
+
+def _is_structured_body_type(annotation: Any) -> bool:
+    """Return True when annotation is a structured payload type decoded from request body."""
+    if inspect.isclass(annotation):
+        return (
+            issubclass(annotation, msgspec.Struct)
+            or dataclasses.is_dataclass(annotation)
+            or hasattr(annotation, "__pydantic_validator__")
+            or hasattr(annotation, "__attrs_attrs__")
+            or hasattr(annotation, "FromString")
+        )
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return bool(non_none) and all(_is_structured_body_type(arg) for arg in non_none)
+    return False
+
+
+def _is_implicit_query_type(annotation: Any) -> bool:
+    """Return True when an unmarked annotation represents a scalar or query collection type."""
+    if annotation in _SCALAR_QUERY_TYPES:
+        return True
+    if inspect.isclass(annotation) and issubclass(annotation, enum.Enum):
+        return True
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return True
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return bool(non_none) and all(_is_implicit_query_type(arg) for arg in non_none)
+    if origin in _SEQUENCE_ORIGINS:
+        args = get_args(annotation)
+        return bool(args) and all(_is_implicit_query_type(arg) for arg in args if arg is not Ellipsis)
+    return False
