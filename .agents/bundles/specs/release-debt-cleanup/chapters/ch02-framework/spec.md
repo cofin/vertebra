@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Framework Package"
 description: "Remove over-checking, twin code, the test-only queue executor path, and compat names from src/py/vertebra/framework/, optimize params and DI hot paths, and split security.py, params.py, and queues/base.py."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -17,12 +17,15 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 current_task: null
-last_verified_checkpoint: b9e73c65
-last_reviewed_commit: null
+last_verified_checkpoint: ac968dab
+last_reviewed_commit: ac968dab
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T10:42:00Z"
+updated_at: "2026-12-06T10:58:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
-verified: []
+verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T10:58:00Z"
+    commit: ac968dab
 tags:
   - cleanup
   - framework
@@ -57,7 +60,7 @@ sources:
     title: "Parameter markers, declarations, and request extraction"
   - id: queues-base
     resource: src/py/vertebra/framework/queues/base.py
-    title: "Queue structs, memory backend, and QueueService"
+    title: "Queue structs, config, and backend protocols"
 ---
 
 # Framework Package (`ch02-framework`)
@@ -278,7 +281,7 @@ Hot-path tasks also run `make bench-micro` before and after their change. Full M
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 18 tasks in `ch02-framework` are `completed` (`b9e73c65`). `ruff`, `mypy` (68 files), `pyright`, full framework/caller pytest (`1,833 passed, 1 skipped`), and `baseline check --baseline pre-cleanup` pass (`params_extract_invoke` 195.9k ops/s, `di_guard_invoke` 112.6k ops/s); pending independent chapter review stamp.
+All 18 tasks in `ch02-framework` are `completed` and reviewed at `ac968dab`. `ruff`, `mypy` (68 files), `pyright`, full framework/caller pytest (`1,833 passed, 1 skipped`), `baseline check --baseline pre-cleanup`, and dual independent reviews pass.
 
 Provenance: [^product-guidelines], [^workflow], [^queues-base].
 
@@ -290,4 +293,4 @@ Provenance: [^product-guidelines], [^workflow], [^queues-base].
 [^native-stub]: `src/py/vertebra/_vertebra.pyi` — Native Request, Headers, JWTGuard, and RateLimiter stubs.
 [^security-module]: `src/py/vertebra/framework/security/__init__.py` — Guards, CSRF, rate limiting, JWT, JWKS, and SecurityPlugin.
 [^params-module]: `src/py/vertebra/framework/params/__init__.py` — Parameter markers, declarations, and request extraction.
-[^queues-base]: `src/py/vertebra/framework/queues/base.py` — Queue structs, memory backend, and QueueService.
+[^queues-base]: `src/py/vertebra/framework/queues/base.py` — Queue structs, config, and backend protocols.

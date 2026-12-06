@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch02-framework
-current_task: "ch02-framework:t01"
+current_chapter: ch06-host-frameworks
+current_task: "ch06-host-frameworks:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: b9e73c65
-last_reviewed_chapter: ch08-rust-runtime
-last_reviewed_commit: 998b311b
+last_verified_checkpoint: ac968dab
+last_reviewed_chapter: ch02-framework
+last_reviewed_commit: ac968dab
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[4/12 files documented]`
+`[5/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -328,7 +328,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 ## 5. Implementation Plan
 
 - [x] [70fdff55] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
-- [~] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
+- [x] [ac968dab] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
 - [ ] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
 - [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` (`70fdff55`) and `ch08-rust-runtime` (`998b311b`) are `completed` and reviewed (`43` completed tasks, `1` deferred `ch01:t14`). `10` chapters remain (`ch02-framework` next, followed by `ch06`, `ch03`, `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
+`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), and `ch02-framework` (`ac968dab`) are `completed` and reviewed (`61` completed tasks, `1` deferred `ch01:t14`). `9` chapters remain (`ch06-host-frameworks` next, followed by `ch03`, `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
 
 Provenance: [^pyproject], [^makefile].
 
