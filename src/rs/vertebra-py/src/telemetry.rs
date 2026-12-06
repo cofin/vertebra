@@ -431,6 +431,45 @@ impl RateLimiter {
         buckets.insert(key.to_string(), (self.capacity - needed, now));
         true
     }
+
+    /// Return the integer number of tokens currently available for `key` without consuming any.
+    pub fn remaining(&self, key: &str) -> u64 {
+        self.current_tokens(key).max(0.0).floor() as u64
+    }
+
+    /// Return seconds until `tokens` are available for `key`, or `inf` when refill is disabled.
+    #[pyo3(signature = (key, tokens=1))]
+    pub fn reset_after(&self, key: &str, tokens: u64) -> f64 {
+        if tokens == 0 {
+            return 0.0;
+        }
+        let needed = tokens as f64;
+        let current = self.current_tokens(key);
+        let deficit = needed - current;
+        if deficit <= 0.0 {
+            return 0.0;
+        }
+        if self.refill_rate_per_sec <= 0.0 {
+            return f64::INFINITY;
+        }
+        deficit / self.refill_rate_per_sec
+    }
+}
+
+impl RateLimiter {
+    fn current_tokens(&self, key: &str) -> f64 {
+        let buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&(stored_tokens, last_refill)) = buckets.get(key) else {
+            return self.capacity;
+        };
+        let elapsed = Instant::now()
+            .saturating_duration_since(last_refill)
+            .as_secs_f64();
+        (stored_tokens + elapsed * self.refill_rate_per_sec).min(self.capacity)
+    }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -665,5 +704,104 @@ mod tests {
         assert!(limiter.acquire("k2", 1));
         assert!(limiter.acquire("k3", 1));
         assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_rate_limiter_remaining_and_reset_after() {
+        let limiter = RateLimiter::py_new(5, 2.0, DEFAULT_RATE_LIMITER_MAX_KEYS).unwrap();
+
+        // Unknown key reports full capacity and zero wait without creating a bucket entry.
+        assert_eq!(limiter.remaining("new"), 5);
+        assert_eq!(limiter.reset_after("new", 1), 0.0);
+        assert_eq!(limiter.reset_after("new", 5), 0.0);
+        assert_eq!(limiter.reset_after("new", 0), 0.0);
+        assert!(limiter.buckets.lock().unwrap().is_empty());
+
+        // Partially depleted bucket reflects remaining tokens and deficit wait.
+        assert!(limiter.acquire("k1", 3));
+        assert_eq!(limiter.remaining("k1"), 2);
+        assert_eq!(limiter.reset_after("k1", 1), 0.0);
+        assert_eq!(limiter.reset_after("k1", 2), 0.0);
+        let partial_wait = limiter.reset_after("k1", 4);
+        assert!(
+            partial_wait > 0.5 && partial_wait <= 1.0,
+            "expected wait in (0.5, 1.0], got {partial_wait}"
+        );
+
+        // Fully depleted bucket reports 0 remaining, ~0.5s for 1 token, and 0.0 for 0 tokens.
+        assert!(limiter.acquire("k1", 2));
+        assert_eq!(limiter.remaining("k1"), 0);
+        assert_eq!(limiter.reset_after("k1", 0), 0.0);
+        let depleted_wait = limiter.reset_after("k1", 1);
+        assert!(
+            depleted_wait > 0.25 && depleted_wait <= 0.5,
+            "expected wait in (0.25, 0.5], got {depleted_wait}"
+        );
+
+        // Post-refill recovery after 1s at 2.0 tokens/sec restores 2 tokens without consuming.
+        {
+            let mut buckets = limiter.buckets.lock().unwrap();
+            let entry = buckets.get_mut("k1").unwrap();
+            entry.0 = 0.0;
+            entry.1 = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(limiter.remaining("k1"), 2);
+        assert_eq!(limiter.reset_after("k1", 1), 0.0);
+        assert_eq!(limiter.reset_after("k1", 2), 0.0);
+        let recovered_wait = limiter.reset_after("k1", 3);
+        assert!(
+            recovered_wait > 0.0 && recovered_wait <= 0.5,
+            "expected wait in (0.0, 0.5], got {recovered_wait}"
+        );
+
+        // Refill is capped at capacity after extended idle time.
+        {
+            let mut buckets = limiter.buckets.lock().unwrap();
+            let entry = buckets.get_mut("k1").unwrap();
+            entry.0 = 0.0;
+            entry.1 = Instant::now() - Duration::from_secs(10);
+        }
+        assert_eq!(limiter.remaining("k1"), 5);
+        assert_eq!(limiter.reset_after("k1", 5), 0.0);
+    }
+
+    #[test]
+    fn test_rate_limiter_zero_refill_rate_introspection() {
+        let limiter = RateLimiter::py_new(2, 0.0, DEFAULT_RATE_LIMITER_MAX_KEYS).unwrap();
+
+        assert_eq!(limiter.remaining("z"), 2);
+        assert_eq!(limiter.reset_after("z", 1), 0.0);
+
+        assert!(limiter.acquire("z", 1));
+        assert_eq!(limiter.remaining("z"), 1);
+        assert_eq!(limiter.reset_after("z", 1), 0.0);
+        let over_wait = limiter.reset_after("z", 2);
+        assert!(!over_wait.is_nan());
+        assert_eq!(over_wait, f64::INFINITY);
+
+        assert!(limiter.acquire("z", 1));
+        assert_eq!(limiter.remaining("z"), 0);
+        assert_eq!(limiter.reset_after("z", 0), 0.0);
+        let depleted_wait = limiter.reset_after("z", 1);
+        assert!(!depleted_wait.is_nan());
+        assert_eq!(depleted_wait, f64::INFINITY);
+    }
+
+    #[test]
+    fn test_rate_limiter_introspection_recovers_from_poisoned_mutex() {
+        let limiter = Arc::new(RateLimiter::py_new(3, 1.0, DEFAULT_RATE_LIMITER_MAX_KEYS).unwrap());
+        assert!(limiter.acquire("p", 1));
+
+        let poisoned = Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.buckets.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        assert!(limiter.buckets.is_poisoned());
+        assert_eq!(limiter.remaining("p"), 2);
+        assert_eq!(limiter.reset_after("p", 1), 0.0);
+        assert_eq!(limiter.remaining("unknown"), 3);
     }
 }
