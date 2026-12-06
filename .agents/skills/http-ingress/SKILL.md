@@ -15,7 +15,7 @@ description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRP
 
 # HTTP Ingress & Protocol Dispatch (`http-ingress`)
 
-Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::handle` pipeline, `RouteTable`, `RequestBatcher`, `ShmDispatcher`, offload modules, and realtime streams in `src/rs/vertebra-http`.
+Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::handle_with_peer_shard` pipeline, `RouteTable`, `RequestBatcher`, `ShmDispatcher`, offload modules, and realtime streams in `src/rs/vertebra-http`.
 
 ## Architecture & Domain References
 

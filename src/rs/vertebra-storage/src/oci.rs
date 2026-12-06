@@ -25,7 +25,7 @@ use rsa::signature::{SignatureEncoding, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
-use vertebra_core::util::constant_time_eq;
+use vertebra_core::util::{constant_time_eq, url_is_local_endpoint};
 
 use crate::signing::{
     SigningError, parse_rsa_private_key, percent_decode_utf8, rfc3986_encode,
@@ -495,16 +495,6 @@ static OCI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-fn is_oci_loopback_endpoint(endpoint: &str) -> bool {
-    let Ok(parsed) = Url::parse(endpoint) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.ends_with(".localhost")
-}
-
 fn parse_http_timestamp(raw: Option<&str>) -> DateTime<Utc> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Utc::now();
@@ -598,7 +588,7 @@ impl OciObjectStore {
             .unwrap_or_else(|| format!("https://objectstorage.{region}.oraclecloud.com"))
             .trim_end_matches('/')
             .to_string();
-        let client = if is_oci_loopback_endpoint(&resolved_endpoint) {
+        let client = if url_is_local_endpoint(&resolved_endpoint) {
             OCI_LOOPBACK_CLIENT.clone()
         } else {
             OCI_HTTP_CLIENT.clone()

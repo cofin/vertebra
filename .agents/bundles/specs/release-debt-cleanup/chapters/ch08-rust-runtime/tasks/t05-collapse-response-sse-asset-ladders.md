@@ -6,7 +6,7 @@ title: "Collapse response, SSE, asset, and backpressure test-only API"
 description: "Fold the handle and handle_buffered peer ladders in response.rs, and make SSE, asset, and backpressure methods reached only from tests private or delete them."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -43,8 +43,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: cfbb776c
+verification_evidence: "cargo clippy -D warnings pass, vertebra-http 60 IT + 63 lib passed, with_retry_ms/with_comment kept pub(crate)"
+updated_at: "2026-12-06T09:25:00Z"
+commit: cfbb776c
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

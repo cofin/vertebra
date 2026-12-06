@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use vertebra_http::backpressure::{
@@ -11,8 +10,6 @@ fn test_config() -> BackpressureConfig {
         max_queue_depth: 0,
         max_queue_time: Duration::from_millis(25),
         max_active_streams: 4,
-        high_watermark: 4,
-        low_watermark: 2,
         priority_routes: vec!["/healthz".to_string(), "/readyz".to_string()],
         circuit_breaker: CircuitBreakerConfig {
             failure_rate_threshold: 0.5,
@@ -67,38 +64,6 @@ async fn priority_routes_bypass_unary_saturation() {
         .await
         .expect("priority route bypasses saturation");
     drop(health_permit);
-}
-
-#[tokio::test(start_paused = true)]
-async fn watermark_pauses_at_high_and_notifies_on_low_watermark_drain() {
-    let controller = Arc::new(BackpressureController::new(test_config()));
-
-    for _ in 0..3 {
-        assert!(!controller.on_stream_chunk_enqueued());
-    }
-    assert!(controller.on_stream_chunk_enqueued());
-    assert!(controller.is_paused());
-
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let entered_waiter = Arc::clone(&entered);
-    let c_wait = Arc::clone(&controller);
-    let waiter = tokio::spawn(async move {
-        entered_waiter.notify_one();
-        c_wait.wait_until_resumed().await;
-    });
-
-    entered.notified().await;
-    tokio::task::yield_now().await;
-    assert!(controller.on_stream_chunk_dequeued());
-    assert!(controller.is_paused());
-
-    assert!(!controller.on_stream_chunk_dequeued());
-    assert!(!controller.is_paused());
-
-    tokio::time::timeout(Duration::from_millis(100), waiter)
-        .await
-        .expect("resumed notification fired")
-        .expect("task joined");
 }
 
 #[tokio::test]

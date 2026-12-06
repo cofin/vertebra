@@ -1,13 +1,12 @@
 //! Admission control and stream-aware backpressure for the dispatcher ingress path.
 //!
 //! Isolates long-lived SSE and WebSocket stream leases (`active_streams` / `max_active_streams`)
-//! from short-lived unary request permits (`in_flight` / `max_in_flight`), provides
-//! `high_watermark` / `low_watermark` atomic pause/resume notifications (`Notify`),
-//! allows configured `priority_routes` (`/healthz`, `/readyz`, `/__vertebra/health`) to
-//! bypass concurrency shedding, and enforces strict lock-free probe countdown in `HalfOpen`.
+//! from short-lived unary request permits (`in_flight` / `max_in_flight`), allows configured
+//! `priority_routes` (`/healthz`, `/readyz`, `/__vertebra/health`) to bypass concurrency
+//! shedding, and enforces strict lock-free probe countdown in `HalfOpen`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -24,10 +23,6 @@ pub struct BackpressureConfig {
     pub max_queue_time: Duration,
     /// Maximum concurrent long-lived SSE/WebSocket streams.
     pub max_active_streams: usize,
-    /// Buffered stream chunk count at which producers are paused.
-    pub high_watermark: usize,
-    /// Buffered stream chunk count at which paused producers are resumed.
-    pub low_watermark: usize,
     /// Priority route paths or prefixes (e.g. `/healthz`, `/readyz`) that bypass unary shedding.
     pub priority_routes: Vec<String>,
     /// Circuit-breaker thresholds.
@@ -41,8 +36,6 @@ impl Default for BackpressureConfig {
             max_queue_depth: 4096,
             max_queue_time: Duration::from_millis(5000),
             max_active_streams: 65_536,
-            high_watermark: 192,
-            low_watermark: 64,
             priority_routes: vec![
                 "/healthz".to_string(),
                 "/readyz".to_string(),
@@ -98,13 +91,12 @@ impl RejectionReason {
 
 /// Atomic counters exposed via the metrics snapshot.
 #[derive(Debug, Default)]
-pub struct BackpressureMetrics {
-    pub accepted: AtomicU64,
-    pub saturated_rejected: AtomicU64,
-    pub queue_rejected: AtomicU64,
-    pub circuit_rejected: AtomicU64,
-    pub timeout_rejected: AtomicU64,
-    pub stream_rejected: AtomicU64,
+struct BackpressureMetrics {
+    accepted: AtomicU64,
+    saturated_rejected: AtomicU64,
+    queue_rejected: AtomicU64,
+    circuit_rejected: AtomicU64,
+    timeout_rejected: AtomicU64,
 }
 
 /// Plain snapshot of the controller's counters for the health endpoint.
@@ -250,10 +242,7 @@ pub struct BackpressureController {
     priority_in_flight: CacheLine<AtomicUsize>,
     wake_state: QueueWakeState,
     active_streams: Arc<AtomicUsize>,
-    buffered_chunks: AtomicUsize,
-    paused: AtomicBool,
-    resume_notify: Notify,
-    metrics: Arc<BackpressureMetrics>,
+    metrics: BackpressureMetrics,
     clock_origin: Instant,
     #[cfg(target_os = "linux")]
     coarse_origin_ms: Option<u64>,
@@ -294,10 +283,7 @@ impl BackpressureController {
                 slot_notify: Notify::new(),
             },
             active_streams: Arc::new(AtomicUsize::new(0)),
-            buffered_chunks: AtomicUsize::new(0),
-            paused: AtomicBool::new(false),
-            resume_notify: Notify::new(),
-            metrics: Arc::new(BackpressureMetrics::default()),
+            metrics: BackpressureMetrics::default(),
             clock_origin: Instant::now(),
             #[cfg(target_os = "linux")]
             coarse_origin_ms: monotonic_coarse_ms(),
@@ -425,7 +411,6 @@ impl BackpressureController {
         let prev = self.active_streams.fetch_add(1, Ordering::AcqRel);
         if prev >= max_streams {
             self.active_streams.fetch_sub(1, Ordering::AcqRel);
-            self.metrics.stream_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(RejectionReason::StreamLimitExceeded);
         }
         Ok(StreamGuard {
@@ -433,46 +418,9 @@ impl BackpressureController {
         })
     }
 
-    /// Record an enqueued stream chunk; returns `true` if `high_watermark` is reached and flow is paused.
-    pub fn on_stream_chunk_enqueued(&self) -> bool {
-        let count = self.buffered_chunks.fetch_add(1, Ordering::AcqRel) + 1;
-        if count >= self.config.high_watermark.max(1) {
-            self.paused.store(true, Ordering::Release);
-            return true;
-        }
-        self.paused.load(Ordering::Acquire)
-    }
-
-    /// Record a dequeued stream chunk; wakes paused producers via `Notify` when count drops to `<= low_watermark`.
-    pub fn on_stream_chunk_dequeued(&self) -> bool {
-        let prev = self.buffered_chunks.fetch_sub(1, Ordering::AcqRel);
-        let count = prev.saturating_sub(1);
-        if count <= self.config.low_watermark
-            && self
-                .paused
-                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.resume_notify.notify_waiters();
-        }
-        self.paused.load(Ordering::Acquire)
-    }
-
-    /// Return `true` if stream producers are currently paused above `high_watermark`.
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
-    /// Wait asynchronously until buffered chunks drain to `<= low_watermark`.
-    pub async fn wait_until_resumed(&self) {
-        while self.paused.load(Ordering::Acquire) {
-            self.resume_notify.notified().await;
-        }
-    }
-
     /// Return `true` if `path` matches a configured priority route.
     #[inline]
-    pub fn is_priority_route(&self, path: &str) -> bool {
+    fn is_priority_route(&self, path: &str) -> bool {
         self.config.priority_routes.iter().any(|pattern| {
             if let Some(prefix) = pattern.strip_suffix('*') {
                 path.starts_with(prefix)
@@ -794,11 +742,6 @@ impl BackpressureController {
             queue_depth: self.wake_state.queue_depth.0.load(Ordering::Acquire),
             circuit_state: self.check_circuit_state(),
         }
-    }
-
-    /// Shared reference to the metrics counters.
-    pub fn metrics(&self) -> Arc<BackpressureMetrics> {
-        Arc::clone(&self.metrics)
     }
 }
 

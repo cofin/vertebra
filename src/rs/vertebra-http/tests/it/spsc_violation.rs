@@ -4,8 +4,8 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
-use vertebra_http::batcher::{Batch, PendingRequest};
-use vertebra_http::dispatcher::Dispatcher;
+use vertebra_http::batcher::PendingRequest;
+use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher};
 
 #[test]
 fn test_concurrent_dispatch_to_single_worker() {
@@ -20,7 +20,11 @@ fn test_concurrent_dispatch_to_single_worker() {
         ));
     }
 
-    let dispatcher = Arc::new(Dispatcher::new_shm(pairs.clone(), 65536));
+    let dispatcher = Arc::new(Dispatcher::new_shm(
+        pairs.clone(),
+        65536,
+        DEFAULT_STREAM_QUEUE_DEPTH,
+    ));
 
     let thread_count = 4;
     let iterations = 1000;
@@ -66,11 +70,9 @@ fn test_concurrent_dispatch_to_single_worker() {
                         peer_addr: None,
                         reply: tx,
                     };
-                    let batch = Batch {
-                        requests: vec![req],
-                    };
+                    let mut requests = vec![req];
 
-                    if dispatcher.dispatch(batch) > 0 {
+                    if dispatcher.dispatch_requests(&mut requests) > 0 {
                         success = true;
                     } else {
                         thread::yield_now();

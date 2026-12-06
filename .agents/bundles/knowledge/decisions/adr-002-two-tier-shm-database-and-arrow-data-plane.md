@@ -58,8 +58,8 @@ sources:
   resource: src/py/vertebra/server/_channels.py
   title: Engine-neutral channel fan-out and capability bridges
 - id: src-vertebra-core-src-broker-rs
-  resource: src/rs/vertebra-core/src/broker.rs
-  title: Rust implementation module (src/rs/vertebra-core/src/broker.rs)
+  resource: src/rs/vertebra-core/src/broker/mod.rs
+  title: Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)
 - id: src-vertebra-db-src-lib-rs
   resource: src/rs/vertebra-db/src/lib.rs
   title: Rust implementation module (src/rs/vertebra-db/src/lib.rs)
@@ -112,7 +112,7 @@ The registry's declarative config registration and annotation-only driver import
 
 Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-lib-rs], [^src-db-init-py], [^src-extensions-sqlspec-init-py], [^src-extensions-alchemy-init-py], [^src-extensions-sqlalchemy-dialects-py].
 
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker.rs` — Rust implementation module (src/rs/vertebra-core/src/broker.rs).
+[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-db-src-lib-rs]: `src/rs/vertebra-db/src/lib.rs` — Rust implementation module (src/rs/vertebra-db/src/lib.rs).
 [^src-db-init-py]: `src/py/vertebra/db/__init__.py` — Python implementation module (src/py/vertebra/db/__init__.py).
 [^src-extensions-sqlspec-init-py]: `src/py/vertebra/extensions/sqlspec/__init__.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py).

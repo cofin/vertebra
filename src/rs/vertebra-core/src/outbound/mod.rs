@@ -12,9 +12,10 @@ pub mod sigv4;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use crate::sigv4::SigV4Credentials;
 pub use client::{
     AddressPolicy, BodyChunks, BufferedResponse, OutboundClient, OutboundClientConfig,
     OutboundError, OutboundRequest, StreamingResponse, TimeoutPhase,
 };
 pub use lines::{FrameError, SseDecoder};
-pub use sigv4::{SigV4Credentials, sign_headers};
+pub use sigv4::sign_headers;

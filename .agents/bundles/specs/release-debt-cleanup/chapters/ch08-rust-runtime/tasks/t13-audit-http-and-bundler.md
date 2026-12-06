@@ -6,7 +6,7 @@ title: "Audit and cut http assets, SSE, config, and bundler"
 description: "Cut dead SSE/asset helpers and per-request allocations in vertebra-http assets.rs, sse.rs, and config.rs, remove unused allows in vertebra-bundler, and share drain_hmr_events."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -42,8 +42,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: ed78fc5c
+verification_evidence: "cargo clippy -D warnings pass with zero bundler allows, 120 http/bundler tests + _bundler stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: ed78fc5c
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

@@ -3,8 +3,6 @@
 //! This crate provides high-performance JavaScript/TypeScript bundling
 //! using oxc (the foundation of Rolldown) with PyO3 Python bindings.
 
-#![allow(clippy::useless_conversion)]
-
 pub mod bundler;
 pub mod config;
 pub mod css;

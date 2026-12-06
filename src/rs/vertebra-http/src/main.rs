@@ -7,6 +7,8 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(all(feature = "python", unix))]
+use std::sync::PoisonError;
 #[cfg(feature = "python")]
 use std::thread::JoinHandle;
 
@@ -892,11 +894,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 );
 
                 let ring_pairs = factory.all_ring_pairs().to_vec();
-                let shm = ShmDispatcher::new_with_queue_depth(
-                    ring_pairs.clone(),
-                    65536,
-                    config.stream_queue_depth,
-                );
+                let shm = ShmDispatcher::new(ring_pairs.clone(), 65536, config.stream_queue_depth);
                 dispatcher = Arc::new(
                     Dispatcher::from_shm(Arc::clone(&shm))
                         .with_backpressure(config.backpressure.clone()),
@@ -948,7 +946,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
                     .expect("failed to initialize batch bridge");
                 dispatcher = Arc::new(
-                    Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+                    Dispatcher::new(config.stream_queue_depth)
                         .with_backpressure(config.backpressure.clone()),
                 );
                 dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
@@ -961,7 +959,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
             }
         } else {
             dispatcher = Arc::new(
-                Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+                Dispatcher::new(config.stream_queue_depth)
                     .with_backpressure(config.backpressure.clone()),
             );
             dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
@@ -989,7 +987,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 .expect("failed to initialize batch bridge");
         }
         dispatcher = Arc::new(
-            Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+            Dispatcher::new(config.stream_queue_depth)
                 .with_backpressure(config.backpressure.clone()),
         );
         spawn_response_reader(Arc::clone(&dispatcher));
@@ -1004,7 +1002,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 sink_store
                     .upgrade()
                     .map_or(vertebra_core::realtime::GrantPut::Full, |store| {
-                        store.put(record, vertebra_core::realtime::unix_now_ms())
+                        store.put(record, vertebra_core::util::unix_now_ms())
                     })
             }));
         }
@@ -1053,7 +1051,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     if let Some(factory) = shm_factory.as_ref() {
-        let lease_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let lease_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .sse_hub
             .set_detach_sink(Arc::new(move |channel: &str, topic: &str| {
@@ -1068,7 +1071,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
-        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let broker_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .pubsub_broker
             .spawn_shm_channel_forwarder(broker_table, server_shutdown_token.clone())
@@ -1076,7 +1084,12 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
 
     #[cfg(all(feature = "python", unix))]
     let discovery_forwarder = shm_factory.as_ref().map(|factory| {
-        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        let broker_table = Arc::clone(
+            factory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .broker_table(),
+        );
         state
             .discovery_cache
             .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
@@ -1140,7 +1153,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
         use vertebra_http::workers::RingFactory;
 
         info!("shutting down multi-process workers");
-        let mut factory = factory.lock().unwrap();
+        let mut factory = factory.lock().unwrap_or_else(PoisonError::into_inner);
         let lifecycles = factory.lifecycles_mut();
         let mut children: Vec<_> = lifecycles
             .iter_mut()

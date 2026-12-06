@@ -400,7 +400,7 @@ impl ShmRegion {
         let mut init_opt = Some(init);
 
         loop {
-            match Self::try_create_exclusive(&cname, name, req_user_len, page, next_generation) {
+            match Self::try_create_exclusive(&cname, req_user_len, page, next_generation) {
                 Ok(mut region) => {
                     if let Some(init_fn) = init_opt.take()
                         && let Err(err) = init_fn(&mut region)
@@ -452,7 +452,7 @@ impl ShmRegion {
         let page = os_page_size().map_err(CreateOrOpenConflict::Err)?;
         let cname = CString::new(name).map_err(|e| CreateOrOpenConflict::Err(e.into()))?;
 
-        match Self::try_create_exclusive(&cname, name, user_len, page, generation) {
+        match Self::try_create_exclusive(&cname, user_len, page, generation) {
             Ok(mut region) => {
                 if let Some(init_fn) = init_opt.take()
                     && let Err(err) = init_fn(&mut region)
@@ -476,7 +476,6 @@ impl ShmRegion {
     #[cfg(unix)]
     fn try_create_exclusive(
         cname: &CString,
-        name: &str,
         user_len: usize,
         page: usize,
         generation: u64,
@@ -538,7 +537,6 @@ impl ShmRegion {
         region.owns_handle = true;
         region.owns_mapping = true;
         *region.unlink_name.get_mut().expect("unlink_name mutex") = Some(cname.clone());
-        let _ = name;
         Ok(region)
     }
 

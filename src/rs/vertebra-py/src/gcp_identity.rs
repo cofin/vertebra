@@ -3,11 +3,10 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use vertebra_core::gcp_auth::current_unix_ms;
 use vertebra_core::gcp_identity::{
-    GcpIdTokenCache as NativeGcpIdTokenCache, GcpIdTokenSnapshot as NativeGcpIdTokenSnapshot,
-    validate_id_token_audience,
+    GcpIdTokenCache, GcpIdTokenSnapshot, validate_id_token_audience,
 };
+use vertebra_core::util::unix_now_ms;
 
 use crate::async_bridge::{TaskAwaitable, block_on_db, spawn_rust_db_task};
 use crate::errors::auth_error_to_py;
@@ -25,8 +24,8 @@ pub struct PyGcpIdTokenSnapshot {
     pub generation: u64,
 }
 
-impl From<&NativeGcpIdTokenSnapshot> for PyGcpIdTokenSnapshot {
-    fn from(snap: &NativeGcpIdTokenSnapshot) -> Self {
+impl From<&GcpIdTokenSnapshot> for PyGcpIdTokenSnapshot {
+    fn from(snap: &GcpIdTokenSnapshot) -> Self {
         Self {
             id_token: snap.id_token.clone(),
             audience: snap.audience.clone(),
@@ -61,18 +60,18 @@ fn build_id_token_cache(
     py: Python<'_>,
     options: Option<HashMap<String, String>>,
     allow_ambient_adc: bool,
-) -> PyResult<Arc<NativeGcpIdTokenCache>> {
+) -> PyResult<Arc<GcpIdTokenCache>> {
     let mut opts = options.unwrap_or_default();
     if !allow_ambient_adc {
         opts.insert("allow_ambient_adc".to_string(), "false".to_string());
     }
-    py.detach(|| NativeGcpIdTokenCache::from_options(&opts))
+    py.detach(|| GcpIdTokenCache::from_options(&opts))
         .map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "SyncGcpIdTokenCache", frozen, immutable_type)]
 pub struct PySyncGcpIdTokenCache {
-    inner: Arc<NativeGcpIdTokenCache>,
+    inner: Arc<GcpIdTokenCache>,
 }
 
 #[pymethods]
@@ -103,7 +102,7 @@ impl PySyncGcpIdTokenCache {
         validate_id_token_audience(audience).map_err(PyValueError::new_err)?;
         Ok(self
             .inner
-            .needs_refresh(audience, now_unix_ms.unwrap_or_else(current_unix_ms)))
+            .needs_refresh(audience, now_unix_ms.unwrap_or_else(unix_now_ms)))
     }
 
     fn invalidate(&self, audience: &str, failed_generation: u64) {
@@ -126,7 +125,7 @@ impl PySyncGcpIdTokenCache {
         let aud = validate_id_token_audience(audience)
             .map_err(PyValueError::new_err)?
             .to_string();
-        if !force_refresh && let Some(snap) = self.inner.get_cached(&aud, current_unix_ms()) {
+        if !force_refresh && let Some(snap) = self.inner.get_cached(&aud, unix_now_ms()) {
             return Ok(PyGcpIdTokenSnapshot::from(snap.as_ref()));
         }
         let cache = Arc::clone(&self.inner);
@@ -139,7 +138,7 @@ impl PySyncGcpIdTokenCache {
 
 #[pyclass(name = "AsyncGcpIdTokenCache", frozen, immutable_type)]
 pub struct PyAsyncGcpIdTokenCache {
-    inner: Arc<NativeGcpIdTokenCache>,
+    inner: Arc<GcpIdTokenCache>,
 }
 
 #[pymethods]
@@ -170,7 +169,7 @@ impl PyAsyncGcpIdTokenCache {
         validate_id_token_audience(audience).map_err(PyValueError::new_err)?;
         Ok(self
             .inner
-            .needs_refresh(audience, now_unix_ms.unwrap_or_else(current_unix_ms)))
+            .needs_refresh(audience, now_unix_ms.unwrap_or_else(unix_now_ms)))
     }
 
     fn invalidate(&self, audience: &str, failed_generation: u64) {

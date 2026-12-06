@@ -46,14 +46,14 @@ sources:
     resource: src/rs/vertebra-py/src/headers.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/headers.rs)"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/asgi.rs)"
+    resource: src/rs/vertebra-py/src/asgi/mod.rs
+    title: "Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs)"
   - id: src-vertebra-py-src-msgspec-bridge-rs
     resource: src/rs/vertebra-py/src/msgspec_bridge.rs
     title: "Weakref-keyed decoder and validator caches (src/rs/vertebra-py/src/msgspec_bridge.rs)"
   - id: src-vertebra-py-src-db-rs
-    resource: src/rs/vertebra-py/src/db.rs
-    title: "ArrowCursor SHM IPC read GIL detachment (src/rs/vertebra-py/src/db.rs)"
+    resource: src/rs/vertebra-py/src/db/cursor.rs
+    title: "ArrowCursor SHM IPC read GIL detachment (src/rs/vertebra-py/src/db/cursor.rs)"
   - id: src-vertebra-py-src-wsgi-environ-rs
     resource: src/rs/vertebra-py/src/wsgi/environ.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/environ.rs)"
@@ -124,7 +124,7 @@ All 13 PyO3 extensions (`_vertebra`[^src-vertebra-py-src-lib-rs], `_bundler`, `_
 
 ## GIL Release, Inline Writes & Buffer Discipline
 
-- **Detach Around Blocking Work**: Any entrypoint blocking on a ring, condition, filesystem, or SHM mapping must call `py.detach(|| ...)`. [`Response::from_file`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] validates `offset.checked_add(length)` before detaching, and [`ArrowCursor::read_ipc_from_shm`](../../../../../src/rs/vertebra-py/src/db.rs)[^src-vertebra-py-src-db-rs] runs `shm_open`/`mmap`/copy inside `py.detach`.
+- **Detach Around Blocking Work**: Any entrypoint blocking on a ring, condition, filesystem, or SHM mapping must call `py.detach(|| ...)`. [`Response::from_file`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] validates `offset.checked_add(length)` before detaching, and [`ArrowCursor::read_ipc_from_shm`](../../../../../src/rs/vertebra-py/src/db/cursor.rs)[^src-vertebra-py-src-db-rs] runs `shm_open`/`mmap`/copy inside `py.detach`.
 - **Inline Small Non-Blocking Submits**: Small response writes (`<= 64 KiB` in `submit_response_raw` / `submit_batch_raw` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport.rs)[^src-vertebra-py-src-transport-rs]) copy directly into the ring slot or `ResponseSink` without `py.detach` overhead, detaching only on full-ring retry.
 - **Writable `PyBuffer` Copy Rule**: Borrow immutable `PyBytes` or `readonly() && is_c_contiguous()` views only while the GIL is held; copy writable or non-contiguous `PyBuffer<u8>` views via `to_vec(py)?` and drop `PyBuffer` before `py.detach` (`with_buffer_slice` in [`transport.rs`](../../../../../src/rs/vertebra-py/src/transport.rs), `extract_buffer_bytes` in [`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
 - **Exact-Type Bind Extraction**: Database parameter extractors test exact `tuple`, `list`, and `dict` types before falling back to sequence/mapping protocols, returning empty containers without allocating.
@@ -162,11 +162,11 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 
 ## Class Flags, GC, Buffer Anchoring & `.pyi` Parity
 
-- **Conditional `freelist` vs. Cyclic GC**: Hot-path non-GC `#[pyclass]` types gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` because PyO3 guards `freelist` with a global mutex under free-threaded Python. Keep `immutable_type` (`Py_TPFLAGS_IMMUTABLETYPE`) for JIT/inline-cache specialization. Cyclic-GC types ([`SteppedCoroutine`](../../../../../src/rs/vertebra-py/src/asgi.rs)[^src-vertebra-py-src-asgi-rs], [`CachedCallableBox`](../../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs]) implement `__traverse__` and `__clear__` without `freelist`.
+- **Conditional `freelist` vs. Cyclic GC**: Hot-path non-GC `#[pyclass]` types gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` because PyO3 guards `freelist` with a global mutex under free-threaded Python. Keep `immutable_type` (`Py_TPFLAGS_IMMUTABLETYPE`) for JIT/inline-cache specialization. Cyclic-GC types ([`SteppedCoroutine`](../../../../../src/rs/vertebra-py/src/asgi/stepped.rs)[^src-vertebra-py-src-asgi-rs], [`CachedCallableBox`](../../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs]) implement `__traverse__` and `__clear__` without `freelist`.
 - **Weakref Type Caches**: [`msgspec_bridge.rs`](../../../../../src/rs/vertebra-py/src/msgspec_bridge.rs)[^src-vertebra-py-src-msgspec-bridge-rs] stores `WeakCacheEntry` weakref pairs pointing to a `CachedCallableBox` on the target type and verifies pointer identity on lookup so dynamic types collect without ABA reuse.
 - **Anchored Zero-Copy Buffer Protocol**: [`Request`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] passes borrowed `slf.as_ptr()` to `PyBuffer_FillInfo` (which calls `Py_XNewRef` internally to pin `Arc<BatchSnapshot>` until `memoryview` release). [`WsgiInput::from_snapshot`](../../../../../src/rs/vertebra-py/src/wsgi/input.rs)[^src-vertebra-py-src-wsgi-input-rs] similarly pins `Arc<BatchSnapshot>`.
 - **Python 3.15 C-API & Interning**: Use `PyBytes::new_with` (PEP 782 `PyBytesWriter`) to fill bytes in place. [`vertebra-py/build.rs`](../../../../../src/rs/vertebra-py/build.rs)[^src-vertebra-py-build-rs] enables `pyo3_build_config::use_pyo3_cfgs()`, gating `PyFrozenDict::empty` and `PyUnstable_SetImmortal` under `#[cfg(Py_3_15)]`. Use `pyo3::intern!` for fixed header/scope/environ keys ([`headers.rs`](../../../../../src/rs/vertebra-py/src/headers.rs)[^src-vertebra-py-src-headers-rs], [`rsgi/scope.rs`](../../../../../src/rs/vertebra-py/src/rsgi/scope.rs)[^src-vertebra-py-src-rsgi-scope-rs], [`wsgi/environ.rs`](../../../../../src/rs/vertebra-py/src/wsgi/environ.rs)[^src-vertebra-py-src-wsgi-environ-rs]) and `PyOnceLock` for cached exception types ([`errors.rs`](../../../../../src/rs/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs]).
-- **Batch Coroutine & WSGI Drivers**: [`drive_asgi_batch`](../../../../../src/rs/vertebra-py/src/asgi.rs) and [`drive_rsgi_batch`](../../../../../src/rs/vertebra-py/src/rsgi/http.rs)[^src-vertebra-py-src-rsgi-http-rs] step coroutines via `PyIter_Send` (0 `Task` allocations on `PYGEN_RETURN`, `_SteppedCoroutine` promotion on `PYGEN_NEXT`; `RsgiReadyAwaitable` stays `frozen`). [`drive_wsgi_batch`](../../../../../src/rs/vertebra-py/src/wsgi/runner.rs)[^src-vertebra-py-src-wsgi-runner-rs] drives WSGI batches inline over lazy `WsgiEnviron` and `PreparedRawBody::PyBytes`.
+- **Batch Coroutine & WSGI Drivers**: [`drive_asgi_batch`](../../../../../src/rs/vertebra-py/src/asgi/batch.rs) and [`drive_rsgi_batch`](../../../../../src/rs/vertebra-py/src/rsgi/http.rs)[^src-vertebra-py-src-rsgi-http-rs] step coroutines via `PyIter_Send` (0 `Task` allocations on `PYGEN_RETURN`, `_SteppedCoroutine` promotion on `PYGEN_NEXT`; `RsgiReadyAwaitable` stays `frozen`). [`drive_wsgi_batch`](../../../../../src/rs/vertebra-py/src/wsgi/runner.rs)[^src-vertebra-py-src-wsgi-runner-rs] drives WSGI batches inline over lazy `WsgiEnviron` and `PreparedRawBody::PyBytes`.
 - **Stub Parity (`_vertebra.pyi`)**: [`_vertebra.pyi`](../../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi] omits `__new__` on non-instantiable classes, types buffer arguments as `collections.abc.Buffer`, and avoids `Any` where Rust types are concrete so `mypy.stubtest` and `pyright` stay clean.
 
 ## Shared `py_async` Bridge & Cross-Extension Ownership
@@ -185,9 +185,9 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust implementation module (src/rs/vertebra-py/src/request.rs).
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — Rust implementation module (src/rs/vertebra-py/src/response.rs).
 [^src-vertebra-py-src-headers-rs]: `src/rs/vertebra-py/src/headers.rs` — Rust implementation module (src/rs/vertebra-py/src/headers.rs).
-[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi.rs` — Rust implementation module (src/rs/vertebra-py/src/asgi.rs).
+[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/mod.rs` — Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs).
 [^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge.rs` — Weakref-keyed decoder and validator caches (src/rs/vertebra-py/src/msgspec_bridge.rs).
-[^src-vertebra-py-src-db-rs]: `src/rs/vertebra-py/src/db.rs` — ArrowCursor SHM IPC read GIL detachment (src/rs/vertebra-py/src/db.rs).
+[^src-vertebra-py-src-db-rs]: `src/rs/vertebra-py/src/db/cursor.rs` — ArrowCursor SHM IPC read GIL detachment (src/rs/vertebra-py/src/db/cursor.rs).
 [^src-vertebra-py-src-wsgi-environ-rs]: `src/rs/vertebra-py/src/wsgi/environ.rs` — Rust implementation module (src/rs/vertebra-py/src/wsgi/environ.rs).
 [^src-vertebra-py-src-wsgi-input-rs]: `src/rs/vertebra-py/src/wsgi/input.rs` — Rust implementation module (src/rs/vertebra-py/src/wsgi/input.rs).
 [^src-vertebra-py-src-wsgi-runner-rs]: `src/rs/vertebra-py/src/wsgi/runner.rs` — Rust implementation module (src/rs/vertebra-py/src/wsgi/runner.rs).

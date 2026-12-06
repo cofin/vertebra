@@ -1,7 +1,7 @@
 //! Worker process supervisor for crash detection, request failure, ring reclamation, and respawn.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -98,7 +98,7 @@ impl Supervisor {
         )>,
     ) -> bool {
         let exited_workers: Vec<(usize, Option<i32>)> = {
-            let mut factory_lock = factory.lock().unwrap();
+            let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
             let broker_table = Arc::clone(factory_lock.broker_table());
             let lifecycles = factory_lock.lifecycles_mut();
             let mut exited = Vec::new();
@@ -125,7 +125,7 @@ impl Supervisor {
         let mut respawned_workers = Vec::new();
 
         {
-            let mut factory_lock = factory.lock().unwrap();
+            let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
             let lifecycles = factory_lock.lifecycles_mut();
 
             for (worker_id, exit_code) in exited_workers {
@@ -191,7 +191,7 @@ impl Supervisor {
         shm: &Arc<ShmDispatcher>,
         worker_id: usize,
     ) {
-        let mut factory_lock = factory.lock().unwrap();
+        let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
         let broker_table = Arc::clone(factory_lock.broker_table());
         if let Some(lifecycle) = factory_lock.lifecycle_mut(worker_id) {
             let exit_code = lifecycle.last_exit_code();
@@ -216,7 +216,7 @@ impl Supervisor {
         worker_id: usize,
     ) {
         let exited = {
-            let mut factory_lock = factory.lock().unwrap();
+            let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
             let broker_table = Arc::clone(factory_lock.broker_table());
             if let Some(lifecycle) = factory_lock.lifecycle_mut(worker_id) {
                 let exit_code = lifecycle.last_exit_code();
@@ -238,7 +238,7 @@ impl Supervisor {
         }
 
         if let Some(exit_code) = exited {
-            let mut factory_lock = factory.lock().unwrap();
+            let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(lifecycle) = factory_lock.lifecycle_mut(worker_id) {
                 Self::finish_worker_exit(lifecycle, exit_code);
             }
@@ -349,8 +349,12 @@ mod tests {
         assert_eq!(lease2.slot_index, 1);
         assert_eq!(factory.broker_table().stats().active_leases, 2);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64)
-            .with_lease_table(Arc::clone(factory.broker_table()));
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        )
+        .with_lease_table(Arc::clone(factory.broker_table()));
         let factory = Arc::new(Mutex::new(factory));
 
         Supervisor::handle_worker_exit(&factory, &shm, 0);
@@ -377,7 +381,11 @@ mod tests {
             .expect("lease");
         assert_eq!(factory.broker_table().stats().active_leases, 1);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
 
         let aborted = Supervisor::poll_workers(&factory, &shm).await;
@@ -421,7 +429,11 @@ mod tests {
         );
         factory.add_lifecycle(lc_transient);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
 
         let aborted = Supervisor::poll_workers(&factory, &shm).await;
@@ -457,7 +469,11 @@ mod tests {
         );
         factory.add_lifecycle(lifecycle);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
         let shutdown = CancellationToken::new();
         let startup_failed = Arc::new(AtomicBool::new(false));
@@ -510,7 +526,11 @@ mod tests {
         factory.add_lifecycle(lc1);
 
         let ring_pairs = factory.all_ring_pairs().to_vec();
-        let shm = ShmDispatcher::new(ring_pairs.clone(), 64);
+        let shm = ShmDispatcher::new(
+            ring_pairs.clone(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
         let shutdown = CancellationToken::new();
         let readers = ResponseReaderRegistry::spawn_all(

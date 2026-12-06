@@ -23,7 +23,7 @@ verified:
   commit: 05d88d00
 sources:
 - id: asgi-protocol-rs
-  resource: src/rs/vertebra-py/src/asgi.rs::AsgiProtocol
+  resource: src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
   title: Rust ASGI progressive stream flush and mid-stream FLAG_ERROR emission
 - id: rsgi-http-rs
   resource: src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol
@@ -111,7 +111,7 @@ sources:
 
 Current server architecture and streaming transport details live in [ASGI, RSGI & WSGI Runners](../../architecture/worker/asgi-and-wsgi-runners.md), [Python Server, Worker Loop & Protocol Adapters Domain](worker-and-protocols.md), and [Multi-Lane Worker Runner](worker-lanes.md).
 
-[^asgi-protocol-rs]: `src/rs/vertebra-py/src/asgi.rs::AsgiProtocol` — Rust ASGI progressive stream flush and mid-stream `FLAG_ERROR` emission.
+[^asgi-protocol-rs]: `src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol` — Rust ASGI progressive stream flush and mid-stream `FLAG_ERROR` emission.
 [^rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol` — Rust RSGI HTTP progressive `response_stream` flush.
 [^bridge-http-rs]: `src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation` — Embedded bridge correlation completion.
 [^ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair` — SHM unary `VRES` and ordered `VRSF` streaming frames.

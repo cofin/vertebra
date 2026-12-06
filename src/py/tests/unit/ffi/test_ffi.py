@@ -440,18 +440,25 @@ def test_submit_stream_frame_splits_payload_above_max_stream_frame_payload() -> 
         assert b"".join(item[4] for item in delivered) == payload
 
         delivered.clear()
-        encoded_slots = submit_raw_response(
-            89,
-            200,
-            [("x-raw", "stream")],
-            b"abcdef",
-            flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
-            slot_capacity=64,
+        submit_raw: Any = submit_raw_response
+        assert (
+            submit_raw(
+                89,
+                200,
+                [("x-raw", "stream")],
+                b"abcdef",
+                flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+                slot_capacity=64,
+            )
+            is None
         )
-        assert len(encoded_slots) >= 1
+        assert len(delivered) >= 1
         assert delivered[0][0] == 89
+        assert delivered[0][1] == 200
+        assert delivered[0][3] == [(b"x-raw", b"stream")]
         assert (delivered[0][2] & STREAM_FLAG_HEADERS_SENT) != 0
         assert (delivered[-1][2] & STREAM_FLAG_FINAL) != 0
+        assert b"".join(item[4] for item in delivered) == b"abcdef"
     finally:
         _set_stream_sink(None)
 
@@ -543,13 +550,41 @@ def test_response_from_file_checks_range_overflow(
 def test_submit_raw_response_copies_writable_buffer_before_mutation(as_memoryview: bool) -> None:
     """Verify submit_raw_response copies writable bytearray payloads so post-submit edits cannot leak."""
     init_transport()
-    mutable = bytearray(b"initial-mutable-body")
+    original = b"initial-mutable-body" * 6
+    mutated = b"mutated-after-submit" * 6
+    mutable = bytearray(original)
     body_arg: bytearray | memoryview = memoryview(mutable) if as_memoryview else mutable
-    frames = submit_raw_response(901, 200, [("x-mode", "mutable")], body_arg)
-    mutable[:] = b"mutated-after-submit"
-    assert len(frames) == 1
-    assert b"initial-mutable-body" in frames[0]
-    assert b"mutated-after-submit" not in frames[0]
+    delivered: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
+
+    def sink(
+        req_id: int,
+        status: int,
+        flags: int,
+        headers: list[tuple[bytes, bytes]],
+        body: bytes,
+    ) -> bool:
+        delivered.append((req_id, status, flags, headers, body))
+        mutable[:] = mutated
+        return True
+
+    _set_stream_sink(sink)
+    try:
+        submit_raw_response(
+            901,
+            200,
+            [("x-mode", "mutable")],
+            body_arg,
+            flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+            slot_capacity=64,
+        )
+        mutable[:] = mutated
+        assert len(delivered) >= 2
+        assert delivered[0][0] == 901
+        assert delivered[0][1] == 200
+        assert delivered[0][3] == [(b"x-mode", b"mutable")]
+        assert b"".join(item[4] for item in delivered) == original
+    finally:
+        _set_stream_sink(None)
 
 
 @pytest.mark.parametrize(

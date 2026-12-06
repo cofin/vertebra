@@ -6,7 +6,7 @@ title: "Split vertebra-py db.rs into a module directory"
 description: "Pure move of vertebra-py db.rs (4,050 lines) into db/mod.rs, dialers.rs, arrow_ipc.rs, arrow_py.rs, cursor.rs, and codecs.rs with unchanged pyclass names and registrations."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -33,8 +33,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 5c0007fa
+verification_evidence: "vertebra-py/src/db.rs split into 6 submodules <1000 prod LOC, clippy -D warnings + _vertebra stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 5c0007fa
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

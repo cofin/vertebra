@@ -2,7 +2,7 @@
 
 use crate::config::{BundleConfig, BundleDevConfig, BundleOutput, BundleResult};
 use crate::errors::{BundlerError, Result};
-use crate::hmr::{HmrEvent, SourceWatcher};
+use crate::hmr::{HmrEvent, SourceWatcher, drain_hmr_events};
 use crossbeam_channel::Receiver;
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyType;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Main bundler class exposed to Python via PyO3
 #[derive(Default)]
@@ -150,27 +150,10 @@ impl Bundler {
     /// Drain updated file paths from the dev watcher receiver.
     #[pyo3(signature = (timeout_ms=None))]
     pub fn poll_events(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Vec<String>> {
-        let rx = match &self.rx {
-            Some(rx) => rx.clone(),
-            None => return Ok(Vec::new()),
+        let Some(rx) = self.rx.clone() else {
+            return Ok(Vec::new());
         };
-
-        py.detach(|| {
-            let mut paths = Vec::new();
-            if let Some(ms) = timeout_ms
-                && ms > 0
-                && let Ok(HmrEvent::Update { path, .. }) =
-                    rx.recv_timeout(Duration::from_millis(ms))
-            {
-                paths.push(path);
-            }
-            while let Ok(evt) = rx.try_recv() {
-                if let HmrEvent::Update { path, .. } = evt {
-                    paths.push(path);
-                }
-            }
-            Ok(paths)
-        })
+        Ok(py.detach(|| drain_hmr_events(&rx, timeout_ms)))
     }
 
     /// Transform a single TypeScript/JavaScript file

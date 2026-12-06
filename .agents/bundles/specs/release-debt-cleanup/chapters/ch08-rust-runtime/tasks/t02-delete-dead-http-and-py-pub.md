@@ -6,7 +6,7 @@ title: "Delete dead vertebra-http and vertebra-py pub items"
 description: "Remove vertebra-http server builder methods and vertebra-py error converters that have no caller, plus any further zero-reference pub items in the listed files."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -34,8 +34,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 2f7904ce
+verification_evidence: "cargo check/test vertebra-http 204+20 passed + vertebra-py exit 0, stubtest _vertebra pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 2f7904ce
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

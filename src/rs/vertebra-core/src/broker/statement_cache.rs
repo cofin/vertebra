@@ -1,0 +1,535 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+#[cfg(unix)]
+use super::map_shm_error;
+use super::{
+    BrokerError, CLOCK_REF_BIT, MAX_STATEMENT_CAPACITY, checked_aligned_section, stable_hash64,
+};
+use crate::shm::ShmRegion;
+#[cfg(unix)]
+use crate::shm::{NamedAttach, ShmError};
+
+const STMT_SLOT_PAYLOAD_BYTES: usize = 224;
+const MAX_STUCK_SPINS: u32 = 2048;
+
+#[repr(C, align(64))]
+pub struct StatementSlot {
+    pub seq: AtomicU64,
+    pub sql_hash: AtomicU64,
+    pub dialect_and_clock: AtomicU32,
+    pub param_count: AtomicU16,
+    pub sql_len: AtomicU16,
+    pub plan_len: AtomicU16,
+    pub _reserved: [u8; 6],
+    pub payload: [AtomicU64; 28],
+}
+
+const _: () = assert!(std::mem::size_of::<StatementSlot>() == 256);
+const _: () = assert!(std::mem::align_of::<StatementSlot>() == 64);
+
+#[repr(C, align(64))]
+pub struct ShmStatementHeader {
+    pub capacity: u32,
+    pub set_mask: u32,
+    pub _pad0: [u8; 24],
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub inserts: AtomicU64,
+    pub evictions: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<ShmStatementHeader>() == 64);
+const _: () = assert!(std::mem::align_of::<ShmStatementHeader>() == 64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementPlanEntry {
+    pub sql_hash: u64,
+    pub dialect_tag: u8,
+    pub param_count: u16,
+    pub compiled_sql: Vec<u8>,
+    pub param_plan: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatementCacheStats {
+    pub capacity: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+}
+
+pub struct ShmStatementCache {
+    header: *mut ShmStatementHeader,
+    slots: *mut StatementSlot,
+    _region: Option<Arc<ShmRegion>>,
+}
+
+// SAFETY: All StatementSlot and ShmStatementHeader memory is accessed via atomic primitives.
+unsafe impl Send for ShmStatementCache {}
+// SAFETY: Shared references only perform atomic operations or read immutable header metadata.
+unsafe impl Sync for ShmStatementCache {}
+
+impl ShmStatementCache {
+    pub fn compute_sql_hash(dialect_tag: u8, raw_sql: &[u8]) -> u64 {
+        let mut stack_buf = [0u8; 512];
+        if raw_sql.len() < stack_buf.len() {
+            stack_buf[0] = dialect_tag;
+            stack_buf[1..=raw_sql.len()].copy_from_slice(raw_sql);
+            return stable_hash64(&stack_buf[..=raw_sql.len()]);
+        }
+        let mut heap_buf = Vec::with_capacity(raw_sql.len() + 1);
+        heap_buf.push(dialect_tag);
+        heap_buf.extend_from_slice(raw_sql);
+        stable_hash64(&heap_buf)
+    }
+
+    pub const fn required_size(capacity: u32) -> usize {
+        let base = if capacity < 4 { 4 } else { capacity };
+        let cap = if base > MAX_STATEMENT_CAPACITY {
+            MAX_STATEMENT_CAPACITY
+        } else {
+            base.next_power_of_two()
+        };
+        let raw = std::mem::size_of::<ShmStatementHeader>()
+            .saturating_add((cap as usize).saturating_mul(std::mem::size_of::<StatementSlot>()));
+        raw.saturating_add(63) & !63
+    }
+
+    pub fn from_region_at_offset(
+        region: Arc<ShmRegion>,
+        offset: usize,
+        max_entries: u32,
+        create: bool,
+    ) -> Result<Self, BrokerError> {
+        let base = max_entries.max(4);
+        if base > MAX_STATEMENT_CAPACITY {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let cap = base
+            .checked_next_power_of_two()
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let req_size = Self::required_size(cap);
+        let region_len = region.len();
+        let region_base = region.as_ptr() as *const u8;
+        let header_ptr = checked_aligned_section::<ShmStatementHeader>(
+            region_base,
+            offset,
+            req_size,
+            region_len,
+        )?;
+        let slots_offset = offset
+            .checked_add(std::mem::size_of::<ShmStatementHeader>())
+            .ok_or(BrokerError::RegionTooSmall {
+                expected: usize::MAX,
+                actual: region_len,
+            })?;
+        let slots_bytes = (cap as usize)
+            .checked_mul(std::mem::size_of::<StatementSlot>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let slots_ptr = checked_aligned_section::<StatementSlot>(
+            region_base,
+            slots_offset,
+            slots_bytes,
+            region_len,
+        )?;
+
+        if create {
+            // SAFETY: `header_ptr` and `req_size` bytes at `offset` were validated by `checked_aligned_section`.
+            unsafe {
+                std::ptr::write_bytes(header_ptr as *mut u8, 0, req_size);
+                let hdr = &mut *header_ptr;
+                hdr.capacity = cap;
+                hdr.set_mask = (cap / 4) - 1;
+                hdr.hits.store(0, Ordering::Relaxed);
+                hdr.misses.store(0, Ordering::Relaxed);
+                hdr.inserts.store(0, Ordering::Relaxed);
+                hdr.evictions.store(0, Ordering::Relaxed);
+            }
+        }
+
+        Ok(Self {
+            header: header_ptr,
+            slots: slots_ptr,
+            _region: Some(region),
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn open_or_create_named(name: &str, capacity: u32) -> Result<(Self, bool), BrokerError> {
+        let base = capacity.max(4);
+        if base > MAX_STATEMENT_CAPACITY {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let cap = base
+            .checked_next_power_of_two()
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let req_size = Self::required_size(cap);
+        let attach = ShmRegion::open_or_create_named(name, req_size, |region| {
+            let len = region.len();
+            if len < req_size {
+                return Err(ShmError::InvalidSize);
+            }
+            // SAFETY: region slice has exclusive access during initialization.
+            unsafe {
+                let slice = region.as_mut_slice();
+                slice[..req_size].fill(0);
+                let shdr = &mut *(slice.as_mut_ptr() as *mut ShmStatementHeader);
+                shdr.capacity = cap;
+                shdr.set_mask = (cap / 4) - 1;
+            }
+            Ok(())
+        })
+        .map_err(|e| map_shm_error(e, name))?;
+        let (region, created) = match attach {
+            NamedAttach::Created(r) => (r, true),
+            NamedAttach::Attached(r) => (r, false),
+        };
+        let cache = Self::from_region_at_offset(Arc::new(region), 0, cap, false)?;
+        if !created && cache.capacity() != cap {
+            return Err(BrokerError::SegmentInUse {
+                owner_pid: cache.owner_pid().unwrap_or(0),
+            });
+        }
+        Ok((cache, created))
+    }
+
+    #[inline]
+    pub fn owner_pid(&self) -> Option<u32> {
+        self._region.as_ref().and_then(|r| r.owner_pid())
+    }
+
+    #[cfg(unix)]
+    pub fn unlink(&self) -> bool {
+        self._region.as_ref().is_some_and(|r| r.unlink_now())
+    }
+
+    #[cfg(not(unix))]
+    pub fn unlink(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn header(&self) -> &ShmStatementHeader {
+        // SAFETY: `self.header` points to a validated `ShmStatementHeader` kept alive by `self._region` or caller.
+        unsafe { &*self.header }
+    }
+
+    #[inline]
+    fn slot(&self, index: usize) -> &StatementSlot {
+        // SAFETY: `index` is bounded by `set_mask * 4 + 4 <= capacity` and `self.slots` spans `capacity` entries.
+        unsafe { &*self.slots.add(index) }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> u32 {
+        self.header().capacity
+    }
+
+    pub fn invalidate_all(&self) {
+        let cap = self.header().capacity as usize;
+        for idx in 0..cap {
+            let slot = self.slot(idx);
+            slot.sql_hash.store(0, Ordering::Relaxed);
+            slot.seq.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn lookup(&self, dialect_tag: u8, raw_sql: &[u8]) -> Option<StatementPlanEntry> {
+        let hash = Self::compute_sql_hash(dialect_tag, raw_sql);
+        let hdr = self.header();
+        let set_idx = (hash as usize) & (hdr.set_mask as usize);
+        let base = set_idx * 4;
+
+        for way in 0..4 {
+            let slot = self.slot(base + way);
+            let seq1 = slot.seq.load(Ordering::Acquire);
+
+            // Odd sequence means write in progress, 0 means empty
+            if seq1 == 0 || (seq1 & 1) != 0 {
+                continue;
+            }
+
+            if slot.sql_hash.load(Ordering::Relaxed) != hash {
+                continue;
+            }
+
+            let dc = slot.dialect_and_clock.load(Ordering::Relaxed);
+            if (dc as u8) != dialect_tag {
+                continue;
+            }
+
+            let sql_len = slot.sql_len.load(Ordering::Relaxed) as usize;
+            let plan_len = slot.plan_len.load(Ordering::Relaxed) as usize;
+            let param_count = slot.param_count.load(Ordering::Relaxed);
+
+            if sql_len + plan_len > STMT_SLOT_PAYLOAD_BYTES {
+                continue;
+            }
+
+            let total_bytes = sql_len + plan_len;
+            let num_words = total_bytes.div_ceil(8);
+            let mut words = [0u64; 28];
+            for (i, word) in words.iter_mut().enumerate().take(num_words.min(28)) {
+                *word = slot.payload[i].load(Ordering::Relaxed);
+            }
+
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = slot.seq.load(Ordering::Relaxed);
+
+            if seq1 == seq2 {
+                slot.dialect_and_clock
+                    .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                hdr.hits.fetch_add(1, Ordering::Relaxed);
+
+                let byte_ptr = words.as_ptr() as *const u8;
+                // SAFETY: `total_bytes == sql_len + plan_len <= STMT_SLOT_PAYLOAD_BYTES` (224) == `size_of_val(&words)`.
+                let payload_slice = unsafe { std::slice::from_raw_parts(byte_ptr, total_bytes) };
+
+                let compiled_sql = payload_slice[..sql_len].to_vec();
+                let param_plan = payload_slice[sql_len..sql_len + plan_len].to_vec();
+
+                return Some(StatementPlanEntry {
+                    sql_hash: hash,
+                    dialect_tag,
+                    param_count,
+                    compiled_sql,
+                    param_plan,
+                });
+            }
+        }
+
+        hdr.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub fn insert(
+        &self,
+        dialect_tag: u8,
+        raw_sql: &[u8],
+        param_count: u16,
+        compiled_sql: &[u8],
+        param_plan: &[u8],
+    ) -> bool {
+        let total_bytes = compiled_sql.len() + param_plan.len();
+        if total_bytes > STMT_SLOT_PAYLOAD_BYTES {
+            return false;
+        }
+
+        let hash = Self::compute_sql_hash(dialect_tag, raw_sql);
+        let hdr = self.header();
+        let set_idx = (hash as usize) & (hdr.set_mask as usize);
+        let base = set_idx * 4;
+
+        let mut target_way = None;
+
+        for way in 0..4 {
+            let slot = self.slot(base + way);
+            let seq = slot.seq.load(Ordering::Relaxed);
+            if seq == 0 {
+                target_way = Some(way);
+                break;
+            }
+            if (seq & 1) == 0
+                && slot.sql_hash.load(Ordering::Relaxed) == hash
+                && (slot.dialect_and_clock.load(Ordering::Relaxed) as u8) == dialect_tag
+            {
+                target_way = Some(way);
+                break;
+            }
+        }
+
+        if target_way.is_none() {
+            for _ in 0..2 {
+                for way in 0..4 {
+                    let slot = self.slot(base + way);
+                    let dc = slot.dialect_and_clock.load(Ordering::Relaxed);
+                    if (dc & CLOCK_REF_BIT) != 0 {
+                        slot.dialect_and_clock
+                            .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
+                    } else {
+                        target_way = Some(way);
+                        break;
+                    }
+                }
+                if target_way.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let way = target_way.unwrap_or(0);
+        let slot = self.slot(base + way);
+
+        // Claim slot for writing via seqlock odd increment, recovering if a writer crashed mid-update.
+        const MAX_TOTAL_INSERT_SPINS: u32 = MAX_STUCK_SPINS * 16;
+        let mut cur = slot.seq.load(Ordering::Acquire);
+        let mut last_odd_seq = 0u64;
+        let mut stuck_spins = 0u32;
+        let mut total_spins = 0u32;
+        let (claimed_odd, was_eviction) = loop {
+            if (cur & 1) == 0 {
+                match slot.seq.compare_exchange_weak(
+                    cur,
+                    cur.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break (cur.wrapping_add(1), cur > 0),
+                    Err(actual) => {
+                        cur = actual;
+                    }
+                }
+            } else {
+                if cur == last_odd_seq {
+                    stuck_spins += 1;
+                } else {
+                    last_odd_seq = cur;
+                    stuck_spins = 1;
+                }
+                if stuck_spins >= MAX_STUCK_SPINS {
+                    let next_odd = cur.saturating_add(2);
+                    match slot.seq.compare_exchange(
+                        cur,
+                        next_odd,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break (next_odd, true),
+                        Err(actual) => {
+                            cur = actual;
+                            last_odd_seq = 0;
+                            stuck_spins = 0;
+                        }
+                    }
+                } else {
+                    if stuck_spins > 64 {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                    cur = slot.seq.load(Ordering::Acquire);
+                }
+            }
+            total_spins += 1;
+            if total_spins >= MAX_TOTAL_INSERT_SPINS {
+                return false;
+            }
+        };
+
+        let mut payload_buf = [0u8; STMT_SLOT_PAYLOAD_BYTES];
+        payload_buf[..compiled_sql.len()].copy_from_slice(compiled_sql);
+        payload_buf[compiled_sql.len()..compiled_sql.len() + param_plan.len()]
+            .copy_from_slice(param_plan);
+
+        let num_words = total_bytes.div_ceil(8).min(28);
+
+        slot.dialect_and_clock
+            .store((dialect_tag as u32) | CLOCK_REF_BIT, Ordering::Relaxed);
+        slot.param_count.store(param_count, Ordering::Relaxed);
+        slot.sql_len
+            .store(compiled_sql.len() as u16, Ordering::Relaxed);
+        slot.plan_len
+            .store(param_plan.len() as u16, Ordering::Relaxed);
+
+        for (i, chunk) in payload_buf
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(num_words)
+            .enumerate()
+        {
+            slot.payload[i].store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
+        }
+
+        slot.sql_hash.store(hash, Ordering::Relaxed);
+
+        // Commit seqlock: next_odd + 1 (never 0)
+        let next_even = claimed_odd.wrapping_add(1);
+        let pub_seq = if next_even == 0 { 2 } else { next_even };
+        slot.seq.store(pub_seq, Ordering::Release);
+
+        hdr.inserts.fetch_add(1, Ordering::Relaxed);
+        if was_eviction {
+            hdr.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+
+        true
+    }
+
+    pub fn stats(&self) -> StatementCacheStats {
+        let hdr = self.header();
+        StatementCacheStats {
+            capacity: hdr.capacity,
+            hits: hdr.hits.load(Ordering::Relaxed),
+            misses: hdr.misses.load(Ordering::Relaxed),
+            inserts: hdr.inserts.load(Ordering::Relaxed),
+            evictions: hdr.evictions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_statement_cache_lookup_insert() {
+        let req_size = ShmStatementCache::required_size(16);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache =
+            ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 16, true).unwrap();
+
+        let sql = b"SELECT id, name FROM users WHERE id = $1";
+        let compiled = b"SELECT id, name FROM users WHERE id = :p0";
+        let plan = b"\x91\xa2p0";
+
+        assert_eq!(cache.lookup(1, sql), None);
+
+        let ok = cache.insert(1, sql, 1, compiled, plan);
+        assert!(ok);
+
+        let entry = cache.lookup(1, sql).unwrap();
+        assert_eq!(entry.dialect_tag, 1);
+        assert_eq!(entry.param_count, 1);
+        assert_eq!(entry.compiled_sql, compiled);
+        assert_eq!(entry.param_plan, plan);
+
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.inserts, 1);
+    }
+
+    #[test]
+    fn test_statement_cache_recovers_from_stuck_odd_seqlock() {
+        let req_size = ShmStatementCache::required_size(16);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache =
+            ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 16, true).unwrap();
+
+        let raw_sql = b"SELECT * FROM stuck_seqlock WHERE id = $1";
+        let compiled_sql = b"SELECT * FROM stuck_seqlock WHERE id = :p0";
+        let param_plan = b"\x91\xa2p0";
+        let hash = ShmStatementCache::compute_sql_hash(1, raw_sql);
+        let set_idx = (hash as usize) & (cache.header().set_mask as usize);
+        let base = set_idx * 4;
+
+        for way in 0..4 {
+            cache.slot(base + way).seq.store(1, Ordering::Release);
+        }
+
+        assert!(cache.insert(1, raw_sql, 2, compiled_sql, param_plan));
+        let entry = cache
+            .lookup(1, raw_sql)
+            .expect("recovered statement cache slot must be readable");
+        assert_eq!(entry.dialect_tag, 1);
+        assert_eq!(entry.param_count, 2);
+        assert_eq!(&entry.compiled_sql[..], compiled_sql);
+        assert_eq!(&entry.param_plan[..], param_plan);
+        assert_eq!(cache.slot(base).seq.load(Ordering::Acquire), 4);
+        assert_eq!(cache.stats().inserts, 1);
+        assert_eq!(cache.stats().evictions, 1);
+    }
+}

@@ -19,7 +19,6 @@ use vertebra_core::bridge::{BatchBridge, BridgeResponse, ResponseStreamFrame, St
 use vertebra_core::buffer::{ChannelMode, RingLayout};
 use vertebra_core::ipc::{
     FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
-    RESPONSE_SLOT_HEADER_LEN, ResponseSlot,
 };
 use vertebra_core::tiered_ring::TieredRingConfig;
 use vertebra_core::transport::{Backend, Transport, TransportError, encode_headers_compact};
@@ -41,6 +40,9 @@ static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
     cv: Condvar::new(),
 };
 const STREAM_FRAME_WIRE_OVERHEAD: usize = 22;
+const RAW_RESPONSE_SLOT_HEADER_LEN: usize = 16;
+const RAW_RESPONSE_FRAME_OVERHEAD: usize = RAW_RESPONSE_SLOT_HEADER_LEN + 4;
+const RAW_RESPONSE_MIN_SLOT_CAPACITY: usize = RAW_RESPONSE_SLOT_HEADER_LEN + 64;
 
 struct ShmResponseGuard;
 
@@ -1166,7 +1168,7 @@ pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()
     Ok(())
 }
 
-/// Encode and submit a raw buffer-protocol response directly into `ResponseSlot` wire frames.
+/// Submit a raw buffer-protocol response over SHM or the embedded stream bridge.
 #[pyfunction]
 #[pyo3(
     name = "submit_raw_response",
@@ -1180,7 +1182,7 @@ pub fn submit_raw_response(
     body: &Bound<'_, PyAny>,
     flags: u16,
     slot_capacity: usize,
-) -> PyResult<Vec<Vec<u8>>> {
+) -> PyResult<()> {
     let py_buf = PyBuffer::<u8>::get(body)?;
     let (py_buf_guard, owned_fallback): (Option<PyBuffer<u8>>, Option<Vec<u8>>) =
         if py_buf.readonly() && py_buf.is_c_contiguous() {
@@ -1207,29 +1209,14 @@ pub fn submit_raw_response(
         (None, None) => unreachable!(),
     };
 
-    let cap = slot_capacity.max(RESPONSE_SLOT_HEADER_LEN + 64);
-    let single_size = ResponseSlot::encoded_size(&headers, body_slice);
-    let mut encoded_frames: Vec<Vec<u8>> = Vec::new();
+    let cap = slot_capacity.max(RAW_RESPONSE_MIN_SLOT_CAPACITY);
+    let headers_overhead: usize = headers.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
+    let first_overhead = RAW_RESPONSE_FRAME_OVERHEAD.saturating_add(headers_overhead);
+    let single_size = first_overhead.saturating_add(body_slice.len());
 
     if single_size <= cap && (flags & FLAG_STREAMING) == 0 {
-        let mut frame = vec![0u8; single_size];
-        ResponseSlot::encode_raw_parts_into(
-            request_id,
-            status,
-            flags | FLAG_FINAL,
-            &headers,
-            body_slice,
-            &mut frame,
-        )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-
         if let Some(transport) = SHM_TRANSPORT.get() {
-            let headers_raw = encode_headers_compact(
-                &headers
-                    .iter()
-                    .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
-                    .collect::<Vec<_>>(),
-            );
+            let headers_raw = encode_headers_compact(&headers);
             py.detach(|| -> Result<(), (bool, TransportError)> {
                 let _shm_guard = lock_shm_response_detached();
                 let mut pending_notify = false;
@@ -1246,34 +1233,25 @@ pub fn submit_raw_response(
                     .map_err(|e| (true, e))?;
                 Ok(())
             })
-            .map_err(|(is_notify, e)| {
-                if is_notify {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to notify supervisor: {e}"
-                    ))
-                } else {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to send response: {e}"
-                    ))
-                }
-            })?;
+            .map_err(map_shm_submit_err)?;
         }
 
-        encoded_frames.push(frame);
-        return Ok(encoded_frames);
+        return Ok(());
     }
 
-    let first_overhead = ResponseSlot::encoded_size(&headers, &[]);
     let first_max_body = cap.saturating_sub(first_overhead).max(1);
-    let subsequent_overhead = ResponseSlot::encoded_size(&[], &[]);
-    let subsequent_max_body = cap.saturating_sub(subsequent_overhead).max(1);
+    let subsequent_max_body = cap.saturating_sub(RAW_RESPONSE_FRAME_OVERHEAD).max(1);
+    let mut first_headers_raw = if SHM_TRANSPORT.get().is_some() || BatchBridge::get().is_some() {
+        Some(encode_headers_compact(&headers))
+    } else {
+        None
+    };
 
     let mut offset = 0usize;
     let total = body_slice.len();
     let mut is_first = true;
 
     while offset < total || is_first {
-        let chunk_headers: &[(String, String)] = if is_first { &headers } else { &[] };
         let max_chunk = if is_first {
             first_max_body
         } else {
@@ -1294,26 +1272,12 @@ pub fn submit_raw_response(
             chunk_flags |= flags & (FLAG_TRAILERS | FLAG_ERROR);
         }
 
-        let frame_size = ResponseSlot::encoded_size(chunk_headers, chunk);
-        let mut frame = vec![0u8; frame_size];
-        ResponseSlot::encode_raw_parts_into(
-            request_id,
-            status,
-            chunk_flags,
-            chunk_headers,
-            chunk,
-            &mut frame,
-        )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-
-        let headers_raw = encode_headers_compact(
-            &chunk_headers
-                .iter()
-                .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
-                .collect::<Vec<_>>(),
-        );
-
         if let Some(transport) = SHM_TRANSPORT.get() {
+            let headers_vec = if is_first {
+                first_headers_raw.take().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             submit_shm_stream_frames(
                 py,
                 transport,
@@ -1321,20 +1285,24 @@ pub fn submit_raw_response(
                 status,
                 &[StreamFramePart {
                     flags: chunk_flags,
-                    headers_raw: &headers_raw,
+                    headers_raw: &headers_vec,
                     body: chunk,
                 }],
             )?;
         } else if let Some(bridge) = BatchBridge::get() {
+            let headers_raw = if is_first {
+                first_headers_raw
+                    .take()
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(Bytes::new, Bytes::from)
+            } else {
+                Bytes::new()
+            };
             let stream_frame = ResponseStreamFrame {
                 request_id,
                 status,
                 flags: chunk_flags,
-                headers_raw: if headers_raw.is_empty() {
-                    Bytes::new()
-                } else {
-                    Bytes::copy_from_slice(&headers_raw)
-                },
+                headers_raw,
                 body: if chunk.is_empty() {
                     Bytes::new()
                 } else {
@@ -1354,12 +1322,11 @@ pub fn submit_raw_response(
             }
         }
 
-        encoded_frames.push(frame);
         offset = end;
         is_first = false;
     }
 
-    Ok(encoded_frames)
+    Ok(())
 }
 
 fn send_shm_stream_frame_detached(

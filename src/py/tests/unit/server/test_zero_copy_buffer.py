@@ -11,15 +11,19 @@ import pytest
 
 from vertebra._storage import StorageBuffer
 from vertebra._vertebra import (
-    ArrowCursor as RustArrowCursor,
-)
-from vertebra._vertebra import (
+    STREAM_FLAG_FINAL,
+    STREAM_FLAG_HEADERS_SENT,
+    STREAM_FLAG_STREAMING,
     Request,
     Response,
+    _set_stream_sink,
     init_transport,
     submit_batch_raw,
     submit_raw_response,
     submit_response_raw,
+)
+from vertebra._vertebra import (
+    ArrowCursor as RustArrowCursor,
 )
 from vertebra.db.arrow import ArrowCursor
 from vertebra.server._fastpath import (
@@ -80,61 +84,69 @@ def test_response_from_buffer_accepts_bytes_bytearray_and_memoryview() -> None:
 
 
 def test_submit_raw_response_unary_and_auto_chunked_streaming() -> None:
-    """Verify submit_raw_response encodes unary slots and chunks >16 KiB buffers with FLAG_STREAMING."""
-    small_view = memoryview(b"compact-unary-payload")
-    frames = submit_raw_response(
-        request_id=101,
-        status=200,
-        headers=[("content-type", "application/octet-stream")],
-        body=small_view,
-        flags=2,
-        slot_capacity=16384,
-    )
-    assert len(frames) == 1
+    """Verify submit_raw_response returns None and chunks >16 KiB buffers with FLAG_STREAMING."""
+    init_transport()
+    delivered: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
 
-    large_payload = bytearray(i % 251 for i in range(256 * 1024))
-    stream_frames = submit_raw_response(
-        request_id=202,
-        status=200,
-        headers=[("content-type", "application/octet-stream"), ("x-stream", "true")],
-        body=memoryview(large_payload),
-        flags=2,
-        slot_capacity=16384,
-    )
-    assert len(stream_frames) > 16
+    def sink(
+        req_id: int,
+        status: int,
+        flags: int,
+        headers: list[tuple[bytes, bytes]],
+        body: bytes,
+    ) -> bool:
+        delivered.append((req_id, status, flags, headers, body))
+        return True
 
-    reassembled = bytearray()
-    for idx, frame in enumerate(stream_frames):
-        req_id = int.from_bytes(frame[0:8], "little")
-        status = int.from_bytes(frame[8:10], "little")
-        flags = int.from_bytes(frame[10:12], "little")
-        header_count = int.from_bytes(frame[12:14], "little")
-        assert req_id == 202
-        assert status == 200
-        assert (flags & 1) != 0
+    _set_stream_sink(sink)
+    try:
+        submit_raw: Any = submit_raw_response
+        assert submit_raw(1, 200, [], b"x") is None
+        small_view = memoryview(b"compact-unary-payload")
+        submit_raw_response(
+            request_id=101,
+            status=200,
+            headers=[("content-type", "application/octet-stream")],
+            body=small_view,
+            flags=STREAM_FLAG_FINAL,
+            slot_capacity=16384,
+        )
+        assert delivered == []
 
-        if idx == 0:
-            assert (flags & (1 << 4)) != 0
-            assert header_count == 2
-        else:
-            assert header_count == 0
+        large_payload = bytearray(i % 251 for i in range(256 * 1024))
+        submit_raw_response(
+            request_id=202,
+            status=200,
+            headers=[("content-type", "application/octet-stream"), ("x-stream", "true")],
+            body=memoryview(large_payload),
+            flags=STREAM_FLAG_FINAL,
+            slot_capacity=16384,
+        )
+        assert len(delivered) > 16
 
-        if idx == len(stream_frames) - 1:
-            assert (flags & (1 << 1)) != 0
-        else:
-            assert (flags & (1 << 1)) == 0
+        reassembled = bytearray()
+        for idx, (req_id, status, flags, headers, chunk) in enumerate(delivered):
+            assert req_id == 202
+            assert status == 200
+            assert (flags & STREAM_FLAG_STREAMING) != 0
 
-        offset = 16
-        for _ in range(header_count):
-            klen = int.from_bytes(frame[offset : offset + 2], "little")
-            offset += 2 + klen
-            vlen = int.from_bytes(frame[offset : offset + 2], "little")
-            offset += 2 + vlen
-        blen = int.from_bytes(frame[offset : offset + 4], "little")
-        offset += 4
-        reassembled.extend(frame[offset : offset + blen])
+            if idx == 0:
+                assert (flags & STREAM_FLAG_HEADERS_SENT) != 0
+                assert headers == [(b"content-type", b"application/octet-stream"), (b"x-stream", b"true")]
+            else:
+                assert (flags & STREAM_FLAG_HEADERS_SENT) == 0
+                assert headers == []
 
-    assert bytes(reassembled) == bytes(large_payload)
+            if idx == len(delivered) - 1:
+                assert (flags & STREAM_FLAG_FINAL) != 0
+            else:
+                assert (flags & STREAM_FLAG_FINAL) == 0
+
+            reassembled.extend(chunk)
+
+        assert bytes(reassembled) == bytes(large_payload)
+    finally:
+        _set_stream_sink(None)
 
 
 def test_request_buffer_protocol_and_anchored_lifetime() -> None:
@@ -274,24 +286,42 @@ async def test_async_storage_handler_submits_native_fastpath_frames(
     assert native.status == expected_status
     assert native.body == expected_body
     assert dict(native.headers)[b"content-length"] == str(len(expected_body)).encode()
+    init_transport()
+    delivered: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
+
+    def sink(
+        req_id: int,
+        resp_status: int,
+        resp_flags: int,
+        resp_headers: list[tuple[bytes, bytes]],
+        resp_body: bytes,
+    ) -> bool:
+        delivered.append((req_id, resp_status, resp_flags, resp_headers, resp_body))
+        return True
+
     text_headers = [(key.decode("latin-1"), value.decode("latin-1")) for key, value in headers]
-    frames = submit_raw_response(request_id=303, status=status, headers=text_headers, body=body, flags=2)
-    assert len(frames) == 1
-    frame = frames[0]
-    assert int.from_bytes(frame[0:8], "little") == 303
-    assert int.from_bytes(frame[8:10], "little") == expected_status
-    header_count = int.from_bytes(frame[12:14], "little")
-    offset = 16
-    wire_headers: dict[bytes, bytes] = {}
-    for _ in range(header_count):
-        key_length = int.from_bytes(frame[offset : offset + 2], "little")
-        offset += 2
-        key = frame[offset : offset + key_length]
-        offset += key_length
-        value_length = int.from_bytes(frame[offset : offset + 2], "little")
-        offset += 2
-        wire_headers[key] = frame[offset : offset + value_length]
-        offset += value_length
-    body_length = int.from_bytes(frame[offset : offset + 4], "little")
-    assert frame[offset + 4 : offset + 4 + body_length] == expected_body
-    assert wire_headers == dict(headers)
+    _set_stream_sink(sink)
+    try:
+        submit_raw_response(
+            request_id=303,
+            status=status,
+            headers=text_headers,
+            body=body,
+            flags=STREAM_FLAG_FINAL,
+        )
+        submit_raw_response(
+            request_id=303,
+            status=status,
+            headers=text_headers,
+            body=body,
+            flags=STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL,
+        )
+        assert len(delivered) == 1
+        req_id, wire_status, wire_flags, wire_headers, wire_body = delivered[0]
+        assert req_id == 303
+        assert wire_status == expected_status
+        assert wire_flags == (STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL)
+        assert dict(wire_headers) == dict(headers)
+        assert wire_body == expected_body
+    finally:
+        _set_stream_sink(None)

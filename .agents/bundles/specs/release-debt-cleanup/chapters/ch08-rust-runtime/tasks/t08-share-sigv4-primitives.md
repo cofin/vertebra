@@ -6,7 +6,7 @@ title: "Share SigV4 primitives across three signers"
 description: "Move SigV4 signing-key derivation, RFC 3986 encoding, canonical URI and query, and string-to-sign into one ungated vertebra-core module used by outbound header signing, storage presigning, and the GCP AWS subject token."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -40,8 +40,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: b401077d
+verification_evidence: "cargo check --no-default-features pass, 49 SigV4/GCP/signing tests passed, clippy -D warnings pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: b401077d
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

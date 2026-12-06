@@ -1,0 +1,65 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("object already exists at '{path}': {message}")]
+    AlreadyExists { path: String, message: String },
+    #[error("precondition failed for '{path}': {message}")]
+    Precondition { path: String, message: String },
+    #[error("integrity check failed for '{path}' ({algorithm}): expected {expected}, got {actual}")]
+    Integrity {
+        path: String,
+        algorithm: &'static str,
+        expected: String,
+        actual: String,
+    },
+    #[error("invalid argument: {0}")]
+    InvalidInput(String),
+    #[error("object_store error: {0}")]
+    ObjectStore(object_store::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid storage URL '{0}': {1}")]
+    InvalidUrl(String, String),
+    #[error("signing error: {0}")]
+    Signing(String),
+}
+
+pub type ObjectStoreError = StorageError;
+
+impl From<object_store::Error> for StorageError {
+    fn from(err: object_store::Error) -> Self {
+        match err {
+            object_store::Error::AlreadyExists { path, source } => Self::AlreadyExists {
+                path,
+                message: source.to_string(),
+            },
+            object_store::Error::Precondition { path, source } => Self::Precondition {
+                path,
+                message: source.to_string(),
+            },
+            other => Self::ObjectStore(other),
+        }
+    }
+}
+
+impl StorageError {
+    pub fn is_already_exists(&self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyExists { .. }
+                | Self::ObjectStore(object_store::Error::AlreadyExists { .. })
+        )
+    }
+
+    pub fn is_precondition(&self) -> bool {
+        matches!(
+            self,
+            Self::Precondition { .. } | Self::ObjectStore(object_store::Error::Precondition { .. })
+        )
+    }
+
+    pub fn is_integrity(&self) -> bool {
+        matches!(self, Self::Integrity { .. })
+    }
+}

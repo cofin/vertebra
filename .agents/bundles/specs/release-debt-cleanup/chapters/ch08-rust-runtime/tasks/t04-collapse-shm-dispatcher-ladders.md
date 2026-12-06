@@ -6,7 +6,7 @@ title: "Collapse SHM dispatcher wrapper ladders"
 description: "Delete the dead dispatch_shm entry point and fold the dispatch_shm_vec and Dispatcher constructor ladders into single functions."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -37,8 +37,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: a7a55469
+verification_evidence: "cargo clippy -D warnings pass, vertebra-http dispatcher/streaming/collector 92 passed"
+updated_at: "2026-12-06T09:25:00Z"
+commit: a7a55469
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

@@ -48,8 +48,11 @@ sources:
     resource: src/rs/vertebra-core/src/platform/windows.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs)"
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/broker.rs)"
+    resource: src/rs/vertebra-core/src/broker/mod.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)"
+  - id: src-vertebra-core-src-broker-statement-cache-rs
+    resource: src/rs/vertebra-core/src/broker/statement_cache.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs)"
 ---
 
 # Lock-Free Ring Buffers & Shared Memory
@@ -89,7 +92,7 @@ sources:
 [`SpscRing`](../../../../../src/rs/vertebra-core/src/channel.rs)[^src-vertebra-core-src-channel-rs] uses masked cursors (`index & mask`), so one slot always stays empty and usable capacity is `slots - 1`, and caches remote cursors (`cached_read_head` / `cached_write_head` as generation-synchronized `CacheLine<AtomicU64>` snapshots) so producers only reload `read_head` (`Acquire`) when `next == cached_read_head` and consumers reuse `cached_write_head`. `SpscRing::attach`, `SpscRing::from_region`, `MpmcRing::attach`, and `MpmcRing::from_region` run `validate_region_for_layout`, rejecting regions shorter than `layout.total_size`, overflowing layout arithmetic, or misaligned for `ShmHeader` or the MPMC sequence array with `ChannelError::InvalidLayout` or `ChannelError::CorruptedSegment(&'static str)`.
 
 - **Send** (`try_send`, `try_send_with(len, flags, writer)`): rejects `len > payload_capacity()` with `PayloadTooLarge`; checks cached `read_head` before reloading `header.read_head` (`Acquire`); returns `Full` when `(write_head + 1) & mask == read_head`. `try_send_with` lets the closure write directly into the slot, stores `write_head` (`Release`), and only executes the `wait_write` `SeqCst` `fetch_add` + futex wake when `recv_waiters > 0`. Blocking `send_with` spins up to 32 `Backoff` steps before entering `park_send`.
-- **Zero-copy receive** (`try_recv_view`, `recv_view`, `recv_view_timeout`, `drain_with`): `try_recv_view` checks `head == tail` **before** attempting `slot_borrowed.compare_exchange`, avoiding RMW cache-line dirties on empty tiers, validates `header.len <= payload_capacity()` (returning `ChannelError::CorruptedSlot`), and returns a `SlotView` holding `Arc<SpscRing>`, the slot index, and a bounds-clamped slice. `SlotView::release()` (also run on `Drop`) advances `read_head` (`Release`), clears the borrow flag, and wakes a parked sender when `send_waiters > 0`. `drain_with(max_items, f)` visits up to `max_items` slots zero-copy and advances `read_head` once per drained batch.
+- **Zero-copy receive** (`try_recv_view`, `drain_with`): `try_recv_view` checks `head == tail` **before** attempting `slot_borrowed.compare_exchange`, avoiding RMW cache-line dirties on empty tiers, validates `header.len <= payload_capacity()` (returning `ChannelError::CorruptedSlot`), and returns a `SlotView` holding `Arc<SpscRing>`, the slot index, and a bounds-clamped slice. `SlotView::release()` (also run on `Drop`) advances `read_head` (`Release`), clears the borrow flag, and wakes a parked sender when `send_waiters > 0`. `drain_with(max_items, f)` visits up to `max_items` slots zero-copy and advances `read_head` once per drained batch.
 - **Copying receive** (`read_slot_to_vec`, `try_recv`, `recv`, `recv_timeout`, `try_recv_batch`): `read_slot_to_vec` returns `Result<(Vec<u8>, u32), ChannelError>` and rejects `header.len > payload_capacity()` with `ChannelError::CorruptedSlot` without advancing `read_head` (`try_recv_batch` propagates the error); `try_recv` copies into a caller buffer and returns `BufferTooSmall` if it does not fit or `CorruptedSlot` on invalid lengths.
 
 ## `MpmcRing` & `MpmcSlotView` (`channel.rs`)
@@ -97,15 +100,15 @@ sources:
 [`MpmcRing`](../../../../../src/rs/vertebra-core/src/channel.rs) is Vyukov's bounded queue. A `CacheLine<AtomicU64>` sequence array (one cache line per slot to prevent false sharing, seeded with `i`) precedes the slot area. `head()` is `read_head` and `tail()` is `write_head`.
 
 - **Producers** (`try_send`, `try_send_with(flags, f)`): CAS `tail` when `seq - tail == 0`, write the slot, then store `seq = tail + 1` (`Release`). `has_capacity()` checks `(seq as i64 - tail as i64) >= 0`.
-- **Consumers** (`try_recv`, `try_recv_with_flags`, `try_recv_with(reader)`, `try_recv_view`, `recv_timeout_with`): CAS `head` when `seq - (head + 1) == 0`, validate slot length against `payload_capacity()` (`ChannelError::CorruptedSlot`), read or borrow the slot (`MpmcSlotView` releases `seq = head + slots` on `Drop`), and expose zero-copy slices directly to `BatchSnapshot` without heap copying.
+- **Consumers** (`try_recv`, `try_recv_with_flags`, `try_recv_view`): CAS `head` when `seq - (head + 1) == 0`, validate slot length against `payload_capacity()` (`ChannelError::CorruptedSlot`), read or borrow the slot (`MpmcSlotView` releases `seq = head + slots` on `Drop`), and expose zero-copy slices directly to `BatchSnapshot` without heap copying.
 
-## Broker Segment & Seqlock Bounds (`broker.rs`)
+## Broker Segment & Seqlock Bounds (`broker/mod.rs`, `broker/statement_cache.rs`)
 
-[`broker.rs`](../../../../../src/rs/vertebra-core/src/broker.rs)[^src-vertebra-core-src-broker-rs] guards shared lease-table and statement-cache mappings via `checked_aligned_section<T>`, returning `BrokerError::RegionTooSmall` on overflow/short regions and `BrokerError::MisalignedRegion { offset, align }` when either section offset or base-plus-offset fails `align_of::<T>()`. `ShmStatementCache::insert` bounds odd-seqlock recovery spins at `MAX_STUCK_SPINS` (`2048`) before taking over a crashed writer's slot with a CAS to `cur.saturating_add(2)`.
+[`broker/mod.rs`](../../../../../src/rs/vertebra-core/src/broker/mod.rs)[^src-vertebra-core-src-broker-rs] guards shared lease-table and statement-cache mappings via `checked_aligned_section<T>`, returning `BrokerError::RegionTooSmall` on overflow/short regions and `BrokerError::MisalignedRegion { offset, align }` when either section offset or base-plus-offset fails `align_of::<T>()`. `ShmStatementCache::insert` in [`broker/statement_cache.rs`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs)[^src-vertebra-core-src-broker-statement-cache-rs] bounds odd-seqlock recovery spins at `MAX_STUCK_SPINS` (`2048`) before taking over a crashed writer's slot with a CAS to `cur.saturating_add(2)`.
 
 ## Blocking Waits (`sync.rs`, `platform/`)
 
-`SpscRing` blocking paths (`send`, `send_with`, `send_timeout`, `recv`, `recv_timeout`, `recv_view`) increment `send_waiters` / `recv_waiters`, re-check the cursor, and sleep on the matching wait word through [`sync.rs`](../../../../../src/rs/vertebra-core/src/sync.rs)[^src-vertebra-core-src-sync-rs]: `wait_on_address`, `wait_on_address_timeout`, `wake_one`, `wake_all`. `MpmcRing` blocking paths (`send`, `recv`, `recv_timeout`, `recv_timeout_with`) spin with `crossbeam_utils::Backoff::snooze` instead and never touch the wait words.
+`SpscRing` blocking paths (`send`, `send_with`, `send_timeout`, `recv`, `recv_timeout`) increment `send_waiters` / `recv_waiters`, re-check the cursor, and sleep on the matching wait word through [`sync.rs`](../../../../../src/rs/vertebra-core/src/sync.rs)[^src-vertebra-core-src-sync-rs]: `wait_on_address`, `wait_on_address_timeout`, `wake_one`, `wake_all`. `MpmcRing` blocking paths (`send`, `recv`, `recv_timeout`) spin with `crossbeam_utils::Backoff::snooze` instead and never touch the wait words.
 
 | Platform | Implementation |
 |---|---|
@@ -129,4 +132,5 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 [^src-vertebra-core-src-platform-linux-rs]: `src/rs/vertebra-core/src/platform/linux.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/linux.rs).
 [^src-vertebra-core-src-platform-macos-rs]: `src/rs/vertebra-core/src/platform/macos.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/macos.rs).
 [^src-vertebra-core-src-platform-windows-rs]: `src/rs/vertebra-core/src/platform/windows.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs).
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker.rs` — Rust implementation module (src/rs/vertebra-core/src/broker.rs).
+[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
+[^src-vertebra-core-src-broker-statement-cache-rs]: `src/rs/vertebra-core/src/broker/statement_cache.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs).

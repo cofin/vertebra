@@ -3,7 +3,7 @@
 //! direct [`BatchResponseSink`] and [`ResponseSink`] completion outside shard locks.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -80,7 +80,9 @@ impl BridgeCorrelation {
         let start = self.next_batch.fetch_add(1, Ordering::Relaxed) & BRIDGE_SHARD_MASK;
         for attempt in 0..BRIDGE_SHARDS {
             let shard_idx = (start + attempt) & BRIDGE_SHARD_MASK;
-            let mut shard = self.shards[shard_idx].lock().unwrap();
+            let mut shard = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if shard.in_flight() < shard.capacity() {
                 let cid = shard
                     .insert(shard_idx as u8, reply, 0)
@@ -140,7 +142,9 @@ impl BridgeCorrelation {
         let cid = CorrelationId::from_raw(correlation_id);
         let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
         let tx = {
-            let mut slab = self.shards[shard_idx].lock().unwrap();
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             slab.take_completed(cid)
         };
         if let Some(tx) = tx {
@@ -199,7 +203,9 @@ impl BridgeCorrelation {
         let cid = CorrelationId::from_raw(correlation_id);
         let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
         let tx = {
-            let mut slab = self.shards[shard_idx].lock().unwrap();
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             slab.take_completed(cid)
         };
         if let Some(tx) = tx {
@@ -256,7 +262,9 @@ impl BridgeCorrelation {
             let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse)> =
                 Vec::with_capacity(responses.len());
             {
-                let mut slab = self.shards[first_shard].lock().unwrap();
+                let mut slab = self.shards[first_shard]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 for item in responses {
                     let cid = CorrelationId::from_raw(get_id(&item));
                     if let Some(tx) = slab.take_completed(cid) {
@@ -295,7 +303,9 @@ impl BridgeCorrelation {
             }
             ready.clear();
             {
-                let mut slab = self.shards[shard_idx].lock().unwrap();
+                let mut slab = self.shards[shard_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 for (cid, resp) in bucket {
                     if let Some(tx) = slab.take_completed(cid) {
                         ready.push((tx, resp));
@@ -325,7 +335,7 @@ impl BridgeCorrelation {
         let mut total = 0usize;
         for shard in &self.shards {
             let expired = {
-                let mut slab = shard.lock().unwrap();
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 slab.take_expired(timeout)
             };
             if !expired.is_empty() {
@@ -422,8 +432,11 @@ pub(super) fn dispatch_bridge_vec(
             let mut reply = Some(req.reply);
 
             while current_attempt < BRIDGE_SHARDS {
-                let guard = current_guard
-                    .get_or_insert_with(|| bridge_corr.shards[current_shard_idx].lock().unwrap());
+                let guard = current_guard.get_or_insert_with(|| {
+                    bridge_corr.shards[current_shard_idx]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                });
                 if guard.in_flight() < guard.capacity() {
                     let cid = guard
                         .insert_with_now(current_shard_idx as u8, reply.take().unwrap(), 0, now)

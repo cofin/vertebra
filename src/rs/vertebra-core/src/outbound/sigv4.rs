@@ -3,121 +3,10 @@
 use std::fmt::Write as _;
 
 use chrono::{TimeZone, Utc};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 
-use crate::util::sha256_hex;
-
-/// Credentials and scope for one SigV4 signature.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SigV4Credentials {
-    pub service: String,
-    pub region: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: Option<String>,
-}
-
-impl std::fmt::Debug for SigV4Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SigV4Credentials")
-            .field("service", &self.service)
-            .field("region", &self.region)
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &"<redacted>")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).map_err(|e| format!("invalid HMAC key: {e}"))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
-fn encode_rfc3986(input: &[u8], out: &mut String) {
-    for &byte in input {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push((hi * 16 + lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-fn canonical_uri(path: &str, double_encode: bool) -> String {
-    if path.is_empty() || path == "/" {
-        return "/".to_string();
-    }
-    let mut out = String::with_capacity(path.len() + 16);
-    for (index, segment) in path.split('/').enumerate() {
-        if index > 0 {
-            out.push('/');
-        }
-        let mut once = String::with_capacity(segment.len());
-        encode_rfc3986(&percent_decode(segment), &mut once);
-        if double_encode {
-            encode_rfc3986(once.as_bytes(), &mut out);
-        } else {
-            out.push_str(&once);
-        }
-    }
-    out
-}
-
-fn canonical_query(query: Option<&str>) -> String {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return String::new();
-    };
-    let mut pairs: Vec<(String, String)> = query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let mut encoded_name = String::new();
-            let mut encoded_value = String::new();
-            encode_rfc3986(&percent_decode(&name.replace('+', " ")), &mut encoded_name);
-            encode_rfc3986(
-                &percent_decode(&value.replace('+', " ")),
-                &mut encoded_value,
-            );
-            (encoded_name, encoded_value)
-        })
-        .collect();
-    pairs.sort();
-    pairs
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
+pub use crate::sigv4::SigV4Credentials;
+use crate::sigv4::{canonical_query, canonical_uri, derive_signing_key, string_to_sign};
+use crate::util::{hmac_sha256, sha256_hex};
 
 /// Sign one request and return the headers to send, with lowercase names.
 ///
@@ -180,18 +69,14 @@ pub fn sign_headers(
         "{datestamp}/{}/{}/aws4_request",
         credentials.region, credentials.service
     );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        sha256_hex(canonical_request.as_bytes())
+    let sts = string_to_sign(&amz_date, &scope, &canonical_request);
+    let k_signing = derive_signing_key(
+        &credentials.secret_access_key,
+        &datestamp,
+        &credentials.region,
+        &credentials.service,
     );
-    let k_date = hmac_sha256(
-        format!("AWS4{}", credentials.secret_access_key).as_bytes(),
-        datestamp.as_bytes(),
-    )?;
-    let k_region = hmac_sha256(&k_date, credentials.region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, credentials.service.as_bytes())?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    let signature = hex::encode(hmac_sha256(&k_signing, sts.as_bytes()));
     headers.push((
         "authorization".into(),
         format!(

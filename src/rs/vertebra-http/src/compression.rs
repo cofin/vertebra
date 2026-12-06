@@ -15,15 +15,6 @@ pub enum ResponseCodec {
 }
 
 impl ResponseCodec {
-    /// Return the wire `Content-Encoding` header token.
-    pub fn as_header_str(self) -> &'static str {
-        match self {
-            Self::Zstd => "zstd",
-            Self::Brotli => "br",
-            Self::Gzip => "gzip",
-        }
-    }
-
     fn priority(self) -> u8 {
         match self {
             Self::Zstd => 3,
