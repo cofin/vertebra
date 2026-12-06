@@ -488,42 +488,7 @@ class EventLoopPool:
             raise TypeError(msg)
         fut: concurrent.futures.Future[T] = concurrent.futures.Future()
         tasks = self._task_sets[idx]
-
-        def _schedule_named() -> None:
-            if fut.cancelled():
-                coro.close()
-                return
-            try:
-                task = loop.create_task(coro, name=name)
-            except Exception as exc:
-                if not fut.done():
-                    fut.set_exception(exc)
-                return
-
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
-
-            def _on_done(t: asyncio.Task[T]) -> None:
-                try:
-                    if t.cancelled():
-                        fut.cancel()
-                    elif exc := t.exception():
-                        fut.set_exception(exc)
-                    else:
-                        fut.set_result(t.result())
-                except Exception as exc2:
-                    if not fut.done():
-                        fut.set_exception(exc2)
-
-            task.add_done_callback(_on_done)
-
-            def _cancel_task(done: concurrent.futures.Future[T]) -> None:
-                if done.cancelled() and not loop.is_closed():
-                    loop.call_soon_threadsafe(task.cancel)
-
-            fut.add_done_callback(_cancel_task)
-
-        loop.call_soon_threadsafe(_schedule_named)
+        loop.call_soon_threadsafe(_bind_future_task, loop, tasks, coro, fut, name)
         return fut
 
     def schedule_batch[T](
@@ -551,44 +516,8 @@ class EventLoopPool:
                 target_tasks: set[asyncio.Task[Any]] = tasks,
                 shard_entries: list[tuple[Coroutine[Any, Any, T], concurrent.futures.Future[T]]] = entries,
             ) -> None:
-                discard = target_tasks.discard
                 for c, f in shard_entries:
-                    if f.cancelled():
-                        c.close()
-                        continue
-                    try:
-                        task = target_loop.create_task(c)
-                    except Exception as exc:
-                        if not f.done():
-                            f.set_exception(exc)
-                        continue
-
-                    target_tasks.add(task)
-                    task.add_done_callback(discard)
-
-                    def _on_done(t: asyncio.Task[T], fut: concurrent.futures.Future[T] = f) -> None:
-                        try:
-                            if t.cancelled():
-                                fut.cancel()
-                            elif exc := t.exception():
-                                fut.set_exception(exc)
-                            else:
-                                fut.set_result(t.result())
-                        except Exception as exc2:
-                            if not fut.done():
-                                fut.set_exception(exc2)
-
-                    task.add_done_callback(_on_done)
-
-                    def _cancel_task(
-                        done: concurrent.futures.Future[T],
-                        target_task: asyncio.Task[T] = task,
-                        owner_loop: asyncio.AbstractEventLoop = target_loop,
-                    ) -> None:
-                        if done.cancelled() and not owner_loop.is_closed():
-                            owner_loop.call_soon_threadsafe(target_task.cancel)
-
-                    f.add_done_callback(_cancel_task)
+                    _bind_future_task(target_loop, target_tasks, c, f)
 
             loop.call_soon_threadsafe(_schedule_shard)
 
@@ -982,6 +911,48 @@ class EventLoopPool:
         loop.run_forever()
 
 
+def _bind_future_task[T](
+    loop: asyncio.AbstractEventLoop,
+    tasks: set[asyncio.Task[Any]],
+    coro: Coroutine[Any, Any, T],
+    fut: concurrent.futures.Future[T],
+    name: str | None = None,
+) -> None:
+    """Create a tracked task on ``loop`` and bridge completion and cancellation with ``fut``."""
+    if fut.cancelled():
+        coro.close()
+        return
+    try:
+        task = loop.create_task(coro, name=name) if name is not None else loop.create_task(coro)
+    except Exception as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        return
+
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+    def _on_done(t: asyncio.Task[T]) -> None:
+        try:
+            if t.cancelled():
+                fut.cancel()
+            elif exc := t.exception():
+                fut.set_exception(exc)
+            else:
+                fut.set_result(t.result())
+        except Exception as exc2:
+            if not fut.done():
+                fut.set_exception(exc2)
+
+    task.add_done_callback(_on_done)
+
+    def _cancel_task(done: concurrent.futures.Future[T]) -> None:
+        if done.cancelled() and not loop.is_closed():
+            loop.call_soon_threadsafe(task.cancel)
+
+    fut.add_done_callback(_cancel_task)
+
+
 def _collect_quarantined_prefixes(quarantined_modules: frozenset[str] | tuple[str, ...]) -> set[str]:
     """Normalize explicit and ``VERTEBRA_QUARANTINED_LOOPS`` entries into lowercase module prefixes."""
     prefixes: set[str] = {mod.split("==", 1)[0].strip().lower() for mod in quarantined_modules if mod}
@@ -1049,8 +1020,7 @@ def _format_task_call_graph(task: asyncio.Task[Any]) -> str:
 
     lines = [f"* Task(name={task.get_name()!r})"]
     for frame in frames:
-        qualname = getattr(frame.f_code, "co_qualname", frame.f_code.co_name)
-        lines.append(f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {qualname}")
+        lines.append(f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {frame.f_code.co_qualname}")
     return "\n".join(lines)
 
 
