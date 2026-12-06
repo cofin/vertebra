@@ -5,21 +5,18 @@ import contextlib
 import logging
 import math
 import os
-from collections.abc import Awaitable, Buffer, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Buffer, Callable, Iterable, Mapping, Sequence
 from typing import Any, cast
-
-import msgspec
 
 from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_STREAMING,
     STREAM_FLAG_TRAILERS,
     AsgiScope,
+    Headers,
+    Request,
     RequestBatch,
     drive_asgi_batch,
-)
-from vertebra._vertebra import (
-    Request as _NativeRequest,
 )
 from vertebra._vertebra import (
     Response as _NativeResponse,
@@ -64,17 +61,6 @@ logger = logging.getLogger(__name__)
 FLAG_STREAMING: int = STREAM_FLAG_STREAMING
 FLAG_FINAL: int = STREAM_FLAG_FINAL
 FLAG_TRAILERS: int = STREAM_FLAG_TRAILERS
-
-
-class _InlineAsgiRequest(msgspec.Struct, frozen=True, gc=False):
-    """Lightweight request carrier used by AsgiRunner.handle_path."""
-
-    method: str = "GET"
-    path: str = "/"
-    query: str | None = None
-    headers: Any = None
-    body: bytes | None = None
-    request_id: int = 0
 
 
 class AsgiLifespan:
@@ -368,11 +354,11 @@ class AsgiRunner:
         """Return the most recent encoded trailer frames emitted via submit_raw_response."""
         return self._last_trailer_frames
 
-    async def run_single(self, request: Any) -> AsgiResponse:
+    async def run_single(self, request: Request) -> AsgiResponse:
         """Drive ``self._app`` for a single request and return its ``AsgiResponse``."""
         scope = self._build_scope(request)
         body = self._extract_body(request)
-        request_id: int = getattr(request, "request_id", 0)
+        request_id = request.request_id
 
         receive = AsgiReceive(body=body)
         send = AsgiSend(request_id=request_id, on_chunk=self._on_chunk)
@@ -386,7 +372,7 @@ class AsgiRunner:
         except PayloadTooLargeError:
             return self._payload_too_large_response(send, request_id)
         except Exception:
-            logger.exception("Unhandled exception in ASGI application for %s", getattr(request, "path", "/"))
+            logger.exception("Unhandled exception in ASGI application for %s", request.path)
             if not send.started:
                 return AsgiResponse(
                     status=500,
@@ -411,25 +397,40 @@ class AsgiRunner:
         query: str | None = None,
         request_id: int = 0,
     ) -> AsgiResponse:
-        """Convenience helper that builds a request from ``path`` and calls ``run_single``."""
-        req = _InlineAsgiRequest(
-            method=method,
-            path=path,
-            query=query,
-            headers=headers,
-            body=body,
-            request_id=request_id,
+        """Convenience helper that builds a native ``Request`` from ``path`` and calls ``run_single``."""
+        if query:
+            sep = "&" if "?" in path else "?"
+            path_with_query = f"{path}{sep}{query}"
+        else:
+            path_with_query = path
+
+        raw_headers: list[tuple[str, str]] | list[tuple[bytes, bytes]] | None
+        if headers is None:
+            raw_headers = None
+        elif isinstance(headers, Headers):
+            raw_headers = headers.items()
+        elif isinstance(headers, Mapping):
+            raw_headers = cast("list[tuple[str, str]] | list[tuple[bytes, bytes]]", list(headers.items()))
+        else:
+            raw_headers = cast("list[tuple[str, str]] | list[tuple[bytes, bytes]]", list(headers))
+
+        req = Request.from_parts(
+            method,
+            path_with_query,
+            body,
+            request_id or None,
+            headers=raw_headers,
         )
         return await self.run_single(req)
 
-    async def run_batch(self, requests: list[Any]) -> list[AsgiResponse]:
+    async def run_batch(self, requests: Sequence[Request]) -> list[AsgiResponse]:
         """Drive ``self._app`` concurrently across ``requests``."""
         if not requests:
             return []
         tasks = [self.run_single(req) for req in requests]
         return list(await asyncio.gather(*tasks))
 
-    def __call__(self, requests: list[Any]) -> list[AsgiResponse]:
+    def __call__(self, requests: Sequence[Request]) -> list[AsgiResponse]:
         """Run a batch of requests synchronously, returning their ``AsgiResponse`` objects."""
         if not requests:
             return []
@@ -439,14 +440,14 @@ class AsgiRunner:
             return future.result(timeout=10.0)
         return loop.run_until_complete(self.run_batch(requests))
 
-    def spawn_single(self, request: Any) -> Any:
+    def spawn_single(self, request: Request) -> Any:
         """Spawn a single request as a background task on the event loop."""
         loop = self._ensure_loop()
-        req_id: int = getattr(request, "request_id", 0)
+        req_id = request.request_id
         return asyncio.run_coroutine_threadsafe(self._execute_and_submit(request, req_id), loop)
 
-    def spawn_batch(self, requests: RequestBatch | Iterable[Any]) -> list[Any]:
-        """Drive a batch of ASGI requests via Rust drive_asgi_batch or fallback tasks."""
+    def spawn_batch(self, requests: RequestBatch | Iterable[Request]) -> list[Any]:
+        """Drive a batch of ASGI requests via Rust drive_asgi_batch or chunk-callback tasks."""
         if self._on_chunk is None:
             if isinstance(requests, RequestBatch):
                 if len(requests) == 0:
@@ -464,17 +465,15 @@ class AsgiRunner:
             req_list = requests if isinstance(requests, list | tuple) else list(requests)
             if not req_list:
                 return []
-            if isinstance(req_list[0], _NativeRequest):
-                loop = self._ensure_loop()
-                drive_asgi_batch(
-                    self._dispatch_app,
-                    req_list,
-                    loop_obj=loop,
-                    root_path=self._mount_prefix,
-                    lifespan_state=self._lifespan_state or None,
-                )
-                return []
-            return [self.spawn_single(req) for req in req_list]
+            loop = self._ensure_loop()
+            drive_asgi_batch(
+                self._dispatch_app,
+                req_list,
+                loop_obj=loop,
+                root_path=self._mount_prefix,
+                lifespan_state=self._lifespan_state or None,
+            )
+            return []
 
         req_items = requests if isinstance(requests, list | tuple) else list(requests)
         if not req_items:
@@ -497,7 +496,7 @@ class AsgiRunner:
 
     async def run_stream_session(
         self,
-        scope_or_request: Any,
+        scope_or_request: Request | AsgiScope | dict[str, Any],
         queues: AsgiStreamQueuePair | AsgiStreamReceive,
         send: AsgiStreamSend | None = None,
     ) -> None:
@@ -514,13 +513,13 @@ class AsgiRunner:
         if send is None:
             msg = "send queue is required when queues is an AsgiStreamReceive"
             raise ValueError(msg)
-        scope = self._build_scope(scope_or_request)
+        scope = (
+            scope_or_request if isinstance(scope_or_request, dict | AsgiScope) else self._build_scope(scope_or_request)
+        )
         try:
             await self._app(scope, queues, send)
         except Exception:
-            logger.exception(
-                "Unhandled exception in streaming ASGI session for %s", getattr(scope_or_request, "path", "/")
-            )
+            logger.exception("Unhandled exception in streaming ASGI session for %s", scope.get("path", "/"))
             if not send.started:
                 await send(
                     {
@@ -544,78 +543,11 @@ class AsgiRunner:
             self._owned_pool = None
             self._loop = None
 
-    def _build_scope(self, request: Any) -> AsgiScope:
-        """Build a native ``AsgiScope`` from a native ``Request`` or a Python test stub."""
-        if isinstance(request, _NativeRequest):
-            scope = request.asgi_scope(self._mount_prefix or None)
-        else:
-            asgi_scope_fn = getattr(request, "asgi_scope", None)
-            if callable(asgi_scope_fn):
-                scope = cast("Callable[[str | None], AsgiScope]", asgi_scope_fn)(self._mount_prefix or None)
-            else:
-                scope = self._build_scope_from_stub(request)
+    def _build_scope(self, request: Request) -> AsgiScope:
+        """Build a native ``AsgiScope`` from ``request`` and apply lifespan state."""
+        scope = request.asgi_scope(self._mount_prefix or None)
         if self._lifespan_state:
             scope["state"] = self._lifespan_state.copy()
-        return scope
-
-    def _build_scope_from_stub(self, request: Any) -> AsgiScope:
-        """Build an ``AsgiScope`` from a duck-typed request object."""
-        method: str = getattr(request, "method", "GET")
-        full_path: str = getattr(request, "path", "/")
-        prefix = self._mount_prefix
-        if prefix and (full_path == prefix or full_path.startswith(f"{prefix}/")):
-            stripped_path = full_path[len(prefix) :] or "/"
-            root_path = prefix
-        else:
-            stripped_path = full_path
-            root_path = prefix
-
-        query: str = getattr(request, "query", None) or ""
-        http_version: str = getattr(request, "http_version", "1.1")
-        scheme: str = getattr(request, "scheme", "http")
-
-        raw_headers = getattr(request, "headers", None)
-        header_pairs: list[tuple[bytes, bytes]] = []
-        if raw_headers is not None:
-            asgi_items = getattr(raw_headers, "asgi_items", None)
-            if callable(asgi_items):
-                header_pairs = list(cast("Callable[[], Iterable[tuple[bytes, bytes]]]", asgi_items)())
-            else:
-                items = raw_headers.items() if hasattr(raw_headers, "items") else raw_headers
-                for k, v in items:
-                    kb = k.lower().encode("latin-1") if isinstance(k, str) else bytes(k).lower()
-                    vb = v.encode("latin-1") if isinstance(v, str) else bytes(v)
-                    header_pairs.append((kb, vb))
-
-        scope = AsgiScope.from_parts(
-            method=method,
-            path=stripped_path,
-            query_string=query,
-            headers=header_pairs,
-            root_path=root_path,
-            http_version=http_version,
-            scheme=scheme,
-        )
-
-        raw_path_attr = getattr(request, "raw_path", None)
-        if isinstance(raw_path_attr, bytes):
-            prefix_bytes = prefix.encode("latin-1") if prefix else b""
-            if prefix_bytes and (raw_path_attr == prefix_bytes or raw_path_attr.startswith(prefix_bytes + b"/")):
-                rest = raw_path_attr[len(prefix_bytes) :] or b"/"
-                scope["raw_path"] = rest
-            else:
-                scope["raw_path"] = raw_path_attr
-
-        raw_query_attr = getattr(request, "raw_query", None)
-        if isinstance(raw_query_attr, bytes) and not query:
-            scope["query_string"] = raw_query_attr
-
-        client = getattr(request, "client", None)
-        if client is not None:
-            scope["client"] = client
-        server = getattr(request, "server", None)
-        if server is not None:
-            scope["server"] = server
         return scope
 
     @staticmethod
@@ -643,15 +575,12 @@ class AsgiRunner:
         return None
 
     @staticmethod
-    def _extract_body(request: Any) -> Buffer:
+    def _extract_body(request: Request) -> Buffer:
         """Extract a zero-copy slab view when available, otherwise fall back to ``body``."""
-        if isinstance(request, _NativeRequest):
-            try:
-                return request.body_view
-            except BufferError:
-                return request.body or b""
-        body: bytes | memoryview | None = getattr(request, "body", None)
-        return body if body is not None else b""
+        try:
+            return request.body_view
+        except BufferError:
+            return request.body or b""
 
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
         """Encode and submit trailing HTTP headers via ``submit_raw_response``."""
@@ -679,7 +608,7 @@ class AsgiRunner:
 
     async def _execute_and_submit(
         self,
-        request: Any,
+        request: Request,
         request_id: int,
         *,
         stream_submitter: StreamSubmitter | None = None,
@@ -687,7 +616,7 @@ class AsgiRunner:
     ) -> None:
         active_stream = _native_submit_stream_frame if stream_submitter is None else stream_submitter
         active_unary = _native_submit_response if unary_submitter is None else unary_submitter
-        req_id = int(getattr(request, "request_id", 0)) or request_id
+        req_id = request.request_id or request_id
         scope = self._build_scope(request)
         body = self._extract_body(request)
         disconnect_event = asyncio.Event()

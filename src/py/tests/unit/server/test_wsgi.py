@@ -139,26 +139,6 @@ def test_wsgi_environ_from_request() -> None:
     assert cast("Any", env["wsgi.input"]).read() == b"data"
 
 
-class MockRequest:
-    """Minimal request double for WSGI adapter tests."""
-
-    def __init__(
-        self,
-        method: str = "GET",
-        path: str = "/hello",
-        query: str | None = None,
-        headers: Any = None,
-        body: bytes | None = None,
-        request_id: int = 7,
-    ) -> None:
-        self.method = method
-        self.path = path
-        self.query = query
-        self.headers = headers or {}
-        self.body = body
-        self.request_id = request_id
-
-
 def test_wsgi_adapter_200_ok() -> None:
     def simple_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
         body = environ["wsgi.input"].read()
@@ -166,7 +146,7 @@ def test_wsgi_adapter_200_ok() -> None:
         return [b"echo: " + body]
 
     adapter = WsgiAdapter(simple_app)
-    resp = adapter.handle_request(MockRequest(body=b"hello"))
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", body=b"hello", request_id=7))
     assert resp.status == 200
     assert resp.body == b"echo: hello"
     assert resp.request_id == 7
@@ -178,9 +158,43 @@ def test_wsgi_adapter_custom_status_and_headers() -> None:
         return [b"created"]
 
     adapter = WsgiAdapter(created_app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.status == 201
-    assert (b"x-custom", b"val") in resp.headers
+    assert (b"X-Custom", b"val") in resp.headers
+
+
+def test_wsgi_adapter_native_headers_mapped_to_http_environ_keys() -> None:
+    seen_env: dict[str, Any] = {}
+
+    def header_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        seen_env["CONTENT_TYPE"] = environ["CONTENT_TYPE"]
+        seen_env["HTTP_X_CUSTOM_HEADER"] = environ["HTTP_X_CUSTOM_HEADER"]
+        seen_env["HTTP_AUTHORIZATION"] = environ["HTTP_AUTHORIZATION"]
+        seen_env["QUERY_STRING"] = environ["QUERY_STRING"]
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ok"]
+
+    adapter = WsgiAdapter(header_app)
+    req = Request.from_parts(
+        "POST",
+        "/items?active=1",
+        body=b"payload",
+        request_id=19,
+        headers=[
+            ("Content-Type", "application/json"),
+            ("X-Custom-Header", "val"),
+            ("Authorization", "Bearer tok"),
+        ],
+    )
+    resp = adapter.handle_request(req)
+    assert resp.status == 200
+    assert resp.request_id == 19
+    assert seen_env == {
+        "CONTENT_TYPE": "application/json",
+        "HTTP_X_CUSTOM_HEADER": "val",
+        "HTTP_AUTHORIZATION": "Bearer tok",
+        "QUERY_STRING": "active=1",
+    }
 
 
 def test_wsgi_adapter_write_callable() -> None:
@@ -191,7 +205,7 @@ def test_wsgi_adapter_write_callable() -> None:
         return [b"-part3"]
 
     adapter = WsgiAdapter(write_app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.body == b"part1-part2-part3"
 
 
@@ -201,7 +215,7 @@ def test_wsgi_adapter_missing_start_response_raises() -> None:
 
     adapter = WsgiAdapter(broken_app)
     with pytest.raises(WsgiError, match="start_response"):
-        adapter.handle_request(MockRequest())
+        adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
 
 
 def test_wsgi_adapter_invalid_status_string_raises() -> None:
@@ -211,7 +225,7 @@ def test_wsgi_adapter_invalid_status_string_raises() -> None:
 
     adapter = WsgiAdapter(bad_status_app)
     with pytest.raises(WsgiError):
-        adapter.handle_request(MockRequest())
+        adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
 
 
 def test_wsgi_adapter_exc_info_before_headers_sent() -> None:
@@ -224,7 +238,7 @@ def test_wsgi_adapter_exc_info_before_headers_sent() -> None:
         return [b"maintenance"]
 
     adapter = WsgiAdapter(recovery_app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.status == 503
     assert resp.body == b"maintenance"
 
@@ -240,7 +254,7 @@ def test_wsgi_adapter_exc_info_after_headers_sent_reraises() -> None:
 
     adapter = WsgiAdapter(late_error_app)
     with pytest.raises(ValueError, match="too late"):
-        adapter.handle_request(MockRequest())
+        adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
 
 
 def test_wsgi_adapter_iterator_close_called() -> None:
@@ -261,7 +275,7 @@ def test_wsgi_adapter_iterator_close_called() -> None:
         return it
 
     adapter = WsgiAdapter(app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.body == b"body"
     assert it.closed
 
@@ -275,7 +289,7 @@ def test_wsgi_adapter_file_wrapper_fast_path() -> None:
         return cast("Iterable[bytes]", wrapper(f, 16))
 
     adapter = WsgiAdapter(file_app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.body == b"file content here"
     assert f.closed
 
@@ -357,7 +371,7 @@ def test_wsgi_extensions_error_handler_catches_unhandled() -> None:
 
     safe_app = wrap_with_error_handler(crashing_app, debug=True)
     adapter = WsgiAdapter(safe_app)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.status == 500
     assert b"RuntimeError: boom" in resp.body
 
@@ -370,7 +384,7 @@ def test_wsgi_extensions_flask_wrapper() -> None:
 
     wrapped = FlaskWsgiApp(FakeFlask())
     adapter = WsgiAdapter(wrapped)
-    resp = adapter.handle_request(MockRequest())
+    resp = adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert resp.status == 200
     assert resp.body == b"from flask"
 
@@ -385,7 +399,7 @@ def test_wsgi_mount_prefix_stripping() -> None:
         return [b"ok"]
 
     adapter = WsgiAdapter(sub_app, mount_prefix="/legacy")
-    resp = adapter.handle_request(MockRequest(path="/legacy/orders"))
+    resp = adapter.handle_request(Request.from_parts("GET", "/legacy/orders"))
     assert resp.status == 200
     assert seen_env["SCRIPT_NAME"] == "/legacy"
     assert seen_env["PATH_INFO"] == "/orders"
@@ -597,7 +611,7 @@ def test_wsgi_mount_prefix_respects_segment_boundary(
         return [b"ok"]
 
     adapter = WsgiAdapter(sub_app, mount_prefix="/api")
-    resp = adapter.handle_request(MockRequest(path=request_path))
+    resp = adapter.handle_request(Request.from_parts("GET", request_path))
     assert resp.status == 200
     assert seen["SCRIPT_NAME"] == expected_script
     assert seen["PATH_INFO"] == expected_path_info
@@ -653,7 +667,7 @@ def test_wrap_with_error_handler_streams_lazily_closes_and_recovers_before_first
         raise RuntimeError("pre-byte failure")
 
     adapter_recover = WsgiAdapter(wrap_with_error_handler(empty_then_fail, debug=False))
-    recovered = adapter_recover.handle_request(MockRequest())
+    recovered = adapter_recover.handle_request(Request.from_parts("GET", "/hello", request_id=7))
     assert recovered.status == 500
     assert recovered.body == b"Internal Server Error"
 
@@ -664,4 +678,4 @@ def test_wrap_with_error_handler_streams_lazily_closes_and_recovers_before_first
 
     adapter_reraise = WsgiAdapter(wrap_with_error_handler(data_then_fail, debug=False))
     with pytest.raises(RuntimeError, match="mid-stream failure"):
-        adapter_reraise.handle_request(MockRequest())
+        adapter_reraise.handle_request(Request.from_parts("GET", "/hello", request_id=7))

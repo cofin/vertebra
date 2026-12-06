@@ -679,3 +679,34 @@ async def test_drive_rsgi_batch_exception_logs_exc_info_and_request_context(
     assert extra["method"] == method
     assert extra["path"] == path
     assert extra["request_id"] == request_id
+
+
+@pytest.mark.anyio
+async def test_rsgi_adapter_run_single_preserves_native_headers_and_mount_prefix() -> None:
+    """Verify RsgiAdapter.run_single forwards native Request headers and strips mount_prefix."""
+    captured: dict[str, Any] = {}
+
+    async def inspect_app(scope: RsgiScope, protocol: RsgiHttpProtocol) -> None:
+        captured["path"] = scope.path
+        captured["root_path"] = scope.root_path
+        captured["query_string"] = scope.query_string
+        captured["authority"] = scope.authority
+        captured["headers"] = scope.headers.items()
+        protocol.response_str(200, [("x-seen", "1")], "ok")
+
+    adapter = RsgiAdapter(inspect_app, mount_prefix="/api")
+    req = Request.from_parts(
+        "GET",
+        "/api/items?page=2",
+        request_id=404,
+        headers=[("Host", "svc.internal"), ("X-Custom", "alpha"), ("Accept", "application/json")],
+    )
+    resp = await adapter.run_single(req)
+    assert resp.status == 200
+    assert resp.request_id == 404
+    assert captured["path"] == "/items"
+    assert captured["root_path"] == "/api"
+    assert captured["query_string"] == "page=2"
+    assert captured["authority"] == "svc.internal"
+    assert ("x-custom", "alpha") in captured["headers"]
+    assert ("accept", "application/json") in captured["headers"]
