@@ -8,7 +8,7 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from typing import Any
 
 from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
@@ -706,7 +706,7 @@ def _running_pg_server(
     require_cleartext_password: bool = False,
     startup_hook: Callable[[int, socket.socket], bytes | None] | None = None,
     query_hook: Callable[[_ServerSession, str], bool] | None = None,
-) -> Iterator[_ScriptedNotificationServer]:
+) -> Generator[_ScriptedNotificationServer]:
     """Context manager yielding a running _ScriptedNotificationServer and ensuring shutdown."""
     srv = _ScriptedNotificationServer(
         startup_gate=startup_gate,
@@ -721,7 +721,7 @@ def _running_pg_server(
 
 
 @contextlib.contextmanager
-def _running_oauth_server(*, expires_in: int = 1, refresh_window_s: float = 0.2) -> Iterator[_LoopbackOAuthServer]:
+def _running_oauth_server(*, expires_in: int = 1, refresh_window_s: float = 0.2) -> Generator[_LoopbackOAuthServer]:
     """Context manager yielding a running _LoopbackOAuthServer and ensuring shutdown."""
     srv = _LoopbackOAuthServer(expires_in=expires_in, refresh_window_s=refresh_window_s)
     try:

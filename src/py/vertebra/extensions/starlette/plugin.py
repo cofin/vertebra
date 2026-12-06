@@ -39,7 +39,7 @@ from vertebra.server._fastpath_core import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 
 __all__ = (
     "StarletteOffloadMiddleware",
@@ -367,7 +367,7 @@ class VertebraPlugin:
                 set_state_item(state, "vertebra_lifespan_active", False)
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
+    def server_lifespan(self, app: Any) -> Generator[None]:
         """Ensure acceleration state is finalized when entering server lifespan."""
         self.ensure_finalized(app)
         try:
@@ -425,7 +425,7 @@ class VertebraPlugin:
         existing_lifespan = getattr(router, "lifespan_context", None)
 
         @contextlib.asynccontextmanager
-        async def _vertebra_lifespan(target_app: Any) -> AsyncIterator[Any]:
+        async def _vertebra_lifespan(target_app: Any) -> AsyncGenerator[Any]:
             self.ensure_finalized(target_app)
             target_state = ensure_app_state(target_app)
             set_state_item(target_state, "vertebra_lifespan_active", True)
@@ -469,7 +469,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_starlette_server_lifespan(app: Any) -> Iterator[None]:
+def enter_starlette_server_lifespan(app: Any) -> Generator[None]:
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
     plugin = get_state_item(state, "vertebra_plugin")

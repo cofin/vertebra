@@ -19,7 +19,7 @@ import textwrap
 import time
 import urllib.error
 import urllib.request
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator
 from pathlib import Path
 from typing import Any
 
@@ -151,7 +151,7 @@ def _http(url: str, *, body: bytes = b"", headers: dict[str, str] | None = None)
 
 
 @contextlib.contextmanager
-def _embedded_server() -> Iterator[int]:
+def _embedded_server() -> Generator[int]:
     with tempfile.TemporaryDirectory() as app_dir:
         (Path(app_dir) / "vtb_realtime_bench.py").write_text(_SERVER_APP, encoding="utf-8")
         port = _free_port()

@@ -8,7 +8,7 @@ import gc
 import socket
 import struct
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -792,7 +792,7 @@ class _ScriptedReplicationServer:
 @contextlib.contextmanager
 def _running_repl_server(
     spec_factory: Callable[[int, dict[str, str]], _ReplicationPeerSpec] | None = None,
-) -> Iterator[_ScriptedReplicationServer]:
+) -> Generator[_ScriptedReplicationServer]:
     """Context manager guaranteeing scripted server shutdown even on assertion failures."""
     factory = spec_factory or (lambda _idx, _p: _ReplicationPeerSpec())
     srv = _ScriptedReplicationServer(factory)

@@ -10,7 +10,7 @@ import os
 import tempfile
 import threading
 import weakref
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -54,7 +54,7 @@ from vertebra.typing import (
 
 
 @contextlib.contextmanager
-def _s3_multipart_completion_server() -> Iterator[tuple[S3Config, dict[int, bytes], list[bytes]]]:
+def _s3_multipart_completion_server() -> Generator[tuple[S3Config, dict[int, bytes], list[bytes]]]:
     """Enforce S3's non-final part minimum on actual native HTTP uploads."""
     parts: dict[int, bytes] = {}
     completed: list[bytes] = []

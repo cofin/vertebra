@@ -1,6 +1,6 @@
 """Wire-level Responses and Anthropic Messages adapter coverage."""
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -35,7 +35,7 @@ class _Served(msgspec.Struct, gc=False):
 @asynccontextmanager
 async def _served(
     handle: Callable[[WireRequest], WireResponse], client: AsyncHttpClient | None = None
-) -> AsyncIterator[_Served]:
+) -> AsyncGenerator[_Served]:
     async with WireServer(handle) as server:
         yield _Served(server=server, url=server.url, client=client or AsyncHttpClient(trust_env=False))
 

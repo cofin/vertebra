@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1858,7 +1858,7 @@ def test_azure_entra_ambient_validation_errors(
 
 
 @contextlib.contextmanager
-def _loopback_http_server(handler: type[BaseHTTPRequestHandler]) -> Iterator[int]:
+def _loopback_http_server(handler: type[BaseHTTPRequestHandler]) -> Generator[int]:
     """Serve `handler` on an ephemeral 127.0.0.1 port and yield the bound port."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -7,7 +7,7 @@ import importlib
 import sqlite3
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from typing import Any, ClassVar, cast
 
 import pyarrow as pa
@@ -2118,7 +2118,7 @@ class _CountingOracleSyncDriverProxy:
         self._last_out_binds: Any = None
 
     @contextlib.contextmanager
-    def checkout_cursor(self, *, lazy_begin: bool = False) -> Iterator[_CountingOracleSyncCursor]:
+    def checkout_cursor(self, *, lazy_begin: bool = False) -> Generator[_CountingOracleSyncCursor]:
         self.checkout_calls += 1
         with self._inner.checkout_cursor(lazy_begin=lazy_begin) as cur:
             yield _CountingOracleSyncCursor(cur, self.counts)
@@ -2139,7 +2139,7 @@ class _CountingOracleAsyncDriverProxy:
         self._last_out_binds: Any = None
 
     @contextlib.asynccontextmanager
-    async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncIterator[_CountingOracleAsyncCursor]:
+    async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncGenerator[_CountingOracleAsyncCursor]:
         self.checkout_calls += 1
         async with self._inner.checkout_cursor(lazy_begin=lazy_begin) as cur:
             yield _CountingOracleAsyncCursor(cur, self.counts)

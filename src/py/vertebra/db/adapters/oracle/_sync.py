@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -174,7 +174,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> Iterator[SyncOracleDriver]:
+    ) -> Generator[SyncOracleDriver]:
         """Check out a pooled connection wrapped in a `SyncOracleDriver` and release on exit."""
         client = self.acquire_from_pool(
             timeout=timeout,
@@ -270,7 +270,7 @@ class SyncOracleDriver(
         return cur
 
     @contextmanager
-    def checkout_cursor(self, *, lazy_begin: bool = False) -> Iterator[SyncOracleCursor]:
+    def checkout_cursor(self, *, lazy_begin: bool = False) -> Generator[SyncOracleCursor]:
         """Check out a client, yield a native `SyncOracleCursor`, and close the cursor on exit."""
         with self._checkout_client() as active_client:
             cur: SyncOracleCursor = active_client.cursor(**self._cursor_options(), lazy_begin=lazy_begin)
@@ -797,7 +797,7 @@ class SyncOracleDriver(
             self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @contextmanager
-    def _checkout_client(self) -> Iterator[NativeSyncOracleClient]:
+    def _checkout_client(self) -> Generator[NativeSyncOracleClient]:
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)

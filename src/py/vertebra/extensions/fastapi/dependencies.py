@@ -6,7 +6,7 @@ import collections.abc
 import contextlib
 import inspect
 import types
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 import anyio.to_thread
@@ -531,7 +531,7 @@ def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> b
 
 
 @contextlib.asynccontextmanager
-async def _sync_cm_in_threadpool(sync_cm: contextlib.AbstractContextManager[Any]) -> AsyncIterator[Any]:
+async def _sync_cm_in_threadpool(sync_cm: contextlib.AbstractContextManager[Any]) -> AsyncGenerator[Any]:
     value = await anyio.to_thread.run_sync(sync_cm.__enter__)
     try:
         yield value

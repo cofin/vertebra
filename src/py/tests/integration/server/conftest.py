@@ -10,7 +10,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from pathlib import Path
 
 import msgspec
@@ -156,7 +156,7 @@ def launch_vertebra_server(
     tmp_path_factory: pytest.TempPathFactory,
     *,
     extra_env: Mapping[str, str] | None = None,
-) -> Iterator[LiveServerHandle]:
+) -> Generator[LiveServerHandle]:
     """Run ``module_source:app`` on vertebra-server in ``topology`` until the context exits.
 
     Args:

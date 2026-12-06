@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -172,7 +172,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> AsyncIterator[AsyncOracleDriver]:
+    ) -> AsyncGenerator[AsyncOracleDriver]:
         """Check out a pooled connection wrapped in an `AsyncOracleDriver` and release on exit."""
         client = await self.acquire_from_pool(
             timeout=timeout,
@@ -268,7 +268,7 @@ class AsyncOracleDriver(
         return cur
 
     @asynccontextmanager
-    async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncIterator[AsyncOracleCursor]:
+    async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncGenerator[AsyncOracleCursor]:
         """Check out a client, yield a native `AsyncOracleCursor`, and close the cursor on exit."""
         async with self._checkout_client() as active_client:
             cur: AsyncOracleCursor = active_client.cursor(**self._cursor_options(), lazy_begin=lazy_begin)
@@ -813,7 +813,7 @@ class AsyncOracleDriver(
                 await self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @asynccontextmanager
-    async def _checkout_client(self) -> AsyncIterator[NativeAsyncOracleClient]:
+    async def _checkout_client(self) -> AsyncGenerator[NativeAsyncOracleClient]:
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)

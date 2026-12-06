@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
 
@@ -113,7 +113,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         isolation_level: str | None = None,
         *,
         readonly: bool = False,
-    ) -> AsyncIterator[Self]:
+    ) -> AsyncGenerator[Self]:
         """Async context manager for transactions with shielded rollback and nested `SAVEPOINT` support."""
         await self._get_client_async()
         if self.in_transaction:

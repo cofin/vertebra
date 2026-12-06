@@ -11,7 +11,7 @@ from vertebra.framework.queues.service import QueueService
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, LaneConfig, WorkerRunner
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncGenerator, Sequence
 
     from vertebra.framework.di import DIContext, DIRegistry
 
@@ -60,7 +60,7 @@ async def queue_lifespan(
     run_worker: bool = False,
     di_registry: DIRegistry | None = None,
     app_di_context: DIContext | None = None,
-) -> AsyncIterator[QueueService]:
+) -> AsyncGenerator[QueueService]:
     """Manage ``QueueService`` and optional background ``WorkerRunner`` lifespan."""
     service = get_queue_service(app)
     worker_task: asyncio.Task[None] | None = None

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -597,7 +597,7 @@ def test_starlette_plugin_testclient_lifespan_cors_openapi_and_idempotency() -> 
         pass
 
     @contextlib.asynccontextmanager
-    async def custom_lifespan(target_app: Starlette) -> AsyncIterator[dict[str, str]]:
+    async def custom_lifespan(target_app: Starlette) -> AsyncGenerator[dict[str, str]]:
         lifespan_counts["startup"] += 1
         target_app.state.custom_started = True
         try:

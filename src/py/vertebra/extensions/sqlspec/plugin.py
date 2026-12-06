@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
-from collections.abc import AsyncIterator, Awaitable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -459,7 +459,7 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
         if self.provider is not None or self.broker is not None:
 
             @contextmanager
-            def _leased_connection() -> Iterator[Any]:
+            def _leased_connection() -> Generator[Any]:
                 with self.provide_session(*args, **kwargs) as driver:
                     yield getattr(driver, "connection", driver)
 
@@ -544,7 +544,7 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
         if self.provider is not None or self.broker is not None:
 
             @asynccontextmanager
-            async def _leased_connection() -> AsyncIterator[Any]:
+            async def _leased_connection() -> AsyncGenerator[Any]:
                 async with self.provide_session(*args, **kwargs) as driver:
                     yield getattr(driver, "connection", driver)
 

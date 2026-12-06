@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
@@ -543,7 +543,7 @@ class SyncPostgreSQLDriver(
             return inserted
 
     @contextmanager
-    def copy_to(self, sql: str) -> Iterator[SyncPostgresCopyOut]:
+    def copy_to(self, sql: str) -> Generator[SyncPostgresCopyOut]:
         """Open a synchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
         client, owns_client = self._acquire_session_client()

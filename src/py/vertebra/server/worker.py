@@ -10,7 +10,7 @@ import math
 import os
 import signal
 import threading
-from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -1207,7 +1207,7 @@ _SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
 
 
 @contextmanager
-def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
+def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Generator[dict[str, Any]]:
     """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
     app_key = id(app_obj)
     with _SHARED_LIFESPANS_LOCK:

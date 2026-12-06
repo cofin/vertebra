@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import mmap
 import os
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -76,7 +76,6 @@ from vertebra.utils.sync_tools import SyncPool
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from types import TracebackType
 
     from sqlspec.builder import QueryBuilder
@@ -428,7 +427,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         return BaseSyncExceptionHandler()
 
     @contextmanager
-    def with_cursor(self, connection: Any) -> Iterator[Any]:
+    def with_cursor(self, connection: Any) -> Generator[Any]:
         """Yield the active proxy connection as a cursor handle."""
         yield connection
 
@@ -640,7 +639,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         return self._request_seq
 
     @contextmanager
-    def _operation_lease(self) -> Iterator[None]:
+    def _operation_lease(self) -> Generator[None]:
         """Ensure a lease is held for an operation, releasing it afterwards when not context-pinned."""
         auto_acquired = not self._leased
         if auto_acquired:
@@ -1222,7 +1221,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         return BaseAsyncExceptionHandler()
 
     @asynccontextmanager
-    async def with_cursor(self, connection: Any) -> AsyncIterator[Any]:
+    async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield the active async proxy connection as a cursor handle."""
         yield connection
 
@@ -1409,7 +1408,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         return self._request_seq
 
     @asynccontextmanager
-    async def _operation_lease(self) -> AsyncIterator[None]:
+    async def _operation_lease(self) -> AsyncGenerator[None]:
         """Ensure a lease is held for an async operation, releasing it afterwards when not context-pinned."""
         auto_acquired = not self._leased
         if auto_acquired:

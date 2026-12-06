@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 
 import pytest
@@ -399,7 +399,7 @@ def _publish(handle: LiveServerHandle, name: str, event_id: str, data: str, *, t
 
 
 @contextlib.contextmanager
-def _hub_stream(handle: LiveServerHandle, target: str) -> Iterator[socket.socket]:
+def _hub_stream(handle: LiveServerHandle, target: str) -> Generator[socket.socket]:
     sock = socket.create_connection((handle.host, handle.port), timeout=5.0)
     sock.settimeout(5.0)
     sock.sendall(

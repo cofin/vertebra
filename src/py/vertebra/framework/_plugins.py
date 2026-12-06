@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -128,7 +128,7 @@ class CLIPlugin(CLIPluginProtocol):
         _ = cli
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
+    def server_lifespan(self, app: Any) -> Generator[None]:
         """Wrap the supervised server lifecycle around ``app``."""
         _ = app
         yield

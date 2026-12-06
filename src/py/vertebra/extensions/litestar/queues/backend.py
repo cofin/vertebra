@@ -57,7 +57,7 @@ except ImportError as exc:
     ) from exc
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from litestar_queues.config import QueueConfig
 
@@ -898,7 +898,7 @@ class DITaskDependencyProvider:
         task: Any,
         record: Any,
         context: Any,
-    ) -> AsyncIterator[Mapping[str, Any]]:
+    ) -> AsyncGenerator[Mapping[str, Any]]:
         """Enter per-task request and handler DIContext scopes and resolve dependencies."""
         task_registry = self._get_task_registry()
         parent_app_ctx = self._app_di_context

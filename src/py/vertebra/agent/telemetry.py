@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -267,7 +267,7 @@ class AgentTelemetryRecorder:
         system: str = "google_genai",
         operation: str = "chat",
         streaming: bool = False,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any]]:
         """Start inference and collect provider metadata and usage while the span is active."""
         provider = "gcp.gen_ai" if system == "google_genai" else system
         attributes: dict[str, Any] = {

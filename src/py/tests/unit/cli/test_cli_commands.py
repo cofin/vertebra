@@ -8,7 +8,7 @@ import os
 import runpy
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -524,7 +524,7 @@ class _RecordCollector(logging.Handler):
 
 
 @contextmanager
-def _isolated_worker_logging() -> Iterator[list[logging.LogRecord]]:
+def _isolated_worker_logging() -> Generator[list[logging.LogRecord]]:
     """Empty the root logger inside the test call phase and collect ``vertebra.worker.0`` records.
 
     Pytest attaches its capture handlers to the root logger for the call phase, after

@@ -1,6 +1,6 @@
 """Wire tests for Chat Completions and native Ollama model adapters."""
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from typing import Any
@@ -52,7 +52,7 @@ class _Served(msgspec.Struct, gc=False):
 
 
 @asynccontextmanager
-async def _served(handle: Callable[[WireRequest], WireResponse]) -> AsyncIterator[_Served]:
+async def _served(handle: Callable[[WireRequest], WireResponse]) -> AsyncGenerator[_Served]:
     async with WireServer(handle) as server:
         yield _Served(server=server, url=server.url, client=AsyncHttpClient(trust_env=False))
 

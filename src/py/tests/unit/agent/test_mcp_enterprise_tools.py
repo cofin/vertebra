@@ -1,7 +1,7 @@
 """Unit tests for ORDS, Oracle 26ai Duality Views, and Oracle APEX MCP tool synthesis."""
 
 import ast
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -65,7 +65,7 @@ class MockOraclePool:
         self.conn = MockOracleConn()
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[MockOracleConn]:
+    async def acquire(self) -> AsyncGenerator[MockOracleConn]:
         yield self.conn
 
 

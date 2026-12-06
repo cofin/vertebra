@@ -10,7 +10,7 @@ import contextlib
 import functools
 import inspect
 import os
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from typing import Any, Literal, cast
 
 import msgspec
@@ -631,7 +631,7 @@ class Vertebra:
         raise TypeError(msg)
 
     @contextlib.contextmanager
-    def lifespan(self) -> Iterator[None]:
+    def lifespan(self) -> Generator[None]:
         """Enter server_lifespan context managers for all registered CLI/server plugins."""
         with contextlib.ExitStack() as stack:
             for plugin in self._plugins:

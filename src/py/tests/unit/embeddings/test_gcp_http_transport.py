@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -21,7 +21,7 @@ from vertebra._vertebra import (
 
 
 @contextmanager
-def _ephemeral_http_server() -> Iterator[tuple[str, list[tuple[str, str, dict[str, str], bytes]]]]:
+def _ephemeral_http_server() -> Generator[tuple[str, list[tuple[str, str, dict[str, str], bytes]]]]:
     """Run an ephemeral local HTTP/1.1 server recording method, path, headers, and body."""
     recorded: list[tuple[str, str, dict[str, str], bytes]] = []
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -368,7 +368,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
             cursor.close()
 
     @contextmanager
-    def with_cursor(self, connection: Any) -> Iterator[Any]:
+    def with_cursor(self, connection: Any) -> Generator[Any]:
         """Yield a native Spanner cursor configured with session staleness and tags, closing on exit."""
         cursor = connection.cursor(**self._cursor_kwargs())
         try:
@@ -888,7 +888,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             await cursor.close()
 
     @asynccontextmanager
-    async def with_cursor(self, connection: Any) -> AsyncIterator[Any]:
+    async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield an async native Spanner cursor configured with session staleness and tags, closing on exit."""
         cursor_fn = getattr(connection, "cursor", None)
         cursor: Any

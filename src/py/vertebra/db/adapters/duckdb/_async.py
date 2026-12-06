@@ -138,7 +138,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         await self._require_client().release_savepoint(name)
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[Self]:
+    async def transaction(self) -> AsyncGenerator[Self]:
         """Execute a block inside an async transaction or nested savepoint when already in a transaction."""
         if self.in_transaction:
             sp_name = f"_vtb_sp_{next(_TX_SAVEPOINT_COUNTER)}"

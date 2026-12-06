@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import importlib
 import inspect
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -52,7 +52,7 @@ def _load_litestar_worker_test_primitives() -> tuple[Any, Callable[..., Callable
                 self.state: dict[str, Any] = {}
 
             @contextlib.asynccontextmanager
-            async def lifespan(self) -> AsyncIterator[None]:
+            async def lifespan(self) -> AsyncGenerator[None]:
                 for hook in self._on_startup:
                     res = hook()
                     if inspect.isawaitable(res):

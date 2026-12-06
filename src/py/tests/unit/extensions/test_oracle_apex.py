@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -62,7 +62,7 @@ class FakeOraclePool:
         self.conn = FakeOracleConn()
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[FakeOracleConn]:
+    async def acquire(self) -> AsyncGenerator[FakeOracleConn]:
         yield self.conn
 
 
@@ -507,7 +507,7 @@ async def test_oracle_session_manager_trusted_package_and_evict_on_failed_detach
             self.conn = _NativeLikeOracleConn(fail_detach=fail_detach)
 
         @asynccontextmanager
-        async def acquire(self) -> AsyncIterator[_NativeLikeOracleConn]:
+        async def acquire(self) -> AsyncGenerator[_NativeLikeOracleConn]:
             yield self.conn
 
     ctx = ApexSessionContext(

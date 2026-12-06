@@ -1134,7 +1134,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         destination: str | Path | None = None,
         *,
         concurrency: int = 16,
-    ) -> Iterator[list[Path]]:
+    ) -> Generator[list[Path]]:
         """Download objects into a staging directory and remove the staged files when the context exits.
 
         Without `destination`, files stage in a unique directory under `/dev/shm` (when writable) or the
@@ -1732,7 +1732,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         destination: str | Path | None = None,
         *,
         concurrency: int = 16,
-    ) -> AsyncIterator[list[Path]]:
+    ) -> AsyncGenerator[list[Path]]:
         """Asynchronously download objects into a staging directory and remove the staged files on exit.
 
         Without `destination`, files stage in a unique directory under `/dev/shm` (when writable) or the

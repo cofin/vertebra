@@ -28,7 +28,7 @@ from vertebra.utils.sync_tools import AsyncLoopShardedResource
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
     from types import TracebackType
     from urllib.parse import SplitResult
 
@@ -669,7 +669,7 @@ class OAuthClient[T]:
         return provider
 
     @contextmanager
-    def _measure(self, ceremony: Literal["authorize", "callback", "handoff"]) -> Iterator[None]:
+    def _measure(self, ceremony: Literal["authorize", "callback", "handoff"]) -> Generator[None]:
         outcome = "error"
         try:
             yield

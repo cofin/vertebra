@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -289,7 +289,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         return result
 
     @contextmanager
-    def with_cursor(self, connection: Any) -> Iterator[Any]:
+    def with_cursor(self, connection: Any) -> Generator[Any]:
         """Enter `connection.checkout_cursor()` for native Oracle drivers."""
         with connection.checkout_cursor() as cursor:
             yield cursor
@@ -662,7 +662,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         return result
 
     @asynccontextmanager
-    async def with_cursor(self, connection: Any) -> AsyncIterator[Any]:
+    async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Enter `connection.checkout_cursor()` asynchronously for native Oracle drivers."""
         async with connection.checkout_cursor() as cursor:
             yield cursor

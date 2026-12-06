@@ -1460,7 +1460,7 @@ class A2AService:
     @contextlib.asynccontextmanager
     async def _task_updates(
         self, task_id: str, owner_id: str, cursor: str, *, stop_on_interrupt: bool = False
-    ) -> AsyncIterator[AsyncIterator[tuple[SseFrame, A2ATaskUpdate]]]:
+    ) -> AsyncGenerator[AsyncIterator[tuple[SseFrame, A2ATaskUpdate]]]:
         """Subscribe to a task's frames after `cursor` and yield the reader of `(frame, update)` pairs.
 
         The subscription opens on entry, so frames published while the caller yields its snapshot are

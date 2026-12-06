@@ -8,7 +8,7 @@ import io
 import socket
 import zipfile
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from typing import Any, Final
 
 import msgspec
@@ -1829,7 +1829,7 @@ class _FakeSyncOracleDriver:
         return False
 
     @contextlib.contextmanager
-    def transaction(self) -> Iterator[_FakeSyncOracleDriver]:
+    def transaction(self) -> Generator[_FakeSyncOracleDriver]:
         yield self
 
 
@@ -1857,7 +1857,7 @@ class _FakeAsyncOracleDriver:
         return False
 
     @contextlib.asynccontextmanager
-    async def transaction(self) -> AsyncIterator[_FakeAsyncOracleDriver]:
+    async def transaction(self) -> AsyncGenerator[_FakeAsyncOracleDriver]:
         yield self
 
 

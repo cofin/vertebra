@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Self
 
@@ -109,7 +109,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         isolation_level: str | None = None,
         *,
         readonly: bool = False,
-    ) -> Iterator[Self]:
+    ) -> Generator[Self]:
         """Context manager for transactions with automatic nested `SAVEPOINT` support."""
         self._get_client()
         if self.in_transaction:

@@ -140,7 +140,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         self._require_client().release_savepoint(name)
 
     @contextmanager
-    def transaction(self) -> Iterator[Self]:
+    def transaction(self) -> Generator[Self]:
         """Execute a block inside a transaction or nested savepoint when already in a transaction."""
         if self.in_transaction:
             sp_name = f"_vtb_sp_{next(_TX_SAVEPOINT_COUNTER)}"

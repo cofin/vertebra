@@ -26,7 +26,7 @@ from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 __all__ = (
     "AUTODISCOVER_PATHS",
@@ -382,7 +382,7 @@ def enter_app_server_lifespan(
     app_path: str | None = None,
     native: bool = True,
     on_app_resolved: Callable[[Any], None] | None = None,
-) -> Iterator[str | None]:
+) -> Generator[str | None]:
     """Enter registered ``server_lifespan`` context managers and yield ``VERTEBRA_OFFLOAD_CONFIG`` JSON.
 
     ``on_app_resolved`` receives the resolved application once its framework lifespans are entered,

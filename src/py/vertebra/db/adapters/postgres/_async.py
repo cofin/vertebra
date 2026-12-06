@@ -6,7 +6,6 @@ import contextlib
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
-    AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
@@ -568,7 +567,7 @@ class AsyncPostgreSQLDriver(
             return inserted
 
     @asynccontextmanager
-    async def copy_to(self, sql: str) -> AsyncIterator[AsyncPostgresCopyOut]:
+    async def copy_to(self, sql: str) -> AsyncGenerator[AsyncPostgresCopyOut]:
         """Open an asynchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
         client, owns_client = await self._acquire_session_client()
