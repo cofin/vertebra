@@ -15,7 +15,6 @@ pub mod gcp_auth;
 #[cfg(feature = "gcp-auth")]
 pub mod gcp_identity;
 pub mod grpc;
-pub mod guards;
 pub mod id;
 pub mod ipc;
 pub mod layout;
