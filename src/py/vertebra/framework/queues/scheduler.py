@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import msgspec
 
 if TYPE_CHECKING:
-    from vertebra.framework.queues.base import QueueService
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "CronExpression",

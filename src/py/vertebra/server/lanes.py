@@ -25,8 +25,9 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from vertebra.framework.di import DIContext, DIRegistry
-    from vertebra.framework.queues.base import QueueService, TaskEnvelope, TaskLane
+    from vertebra.framework.queues.base import TaskEnvelope, TaskLane
     from vertebra.framework.queues.scheduler import CronScheduler
+    from vertebra.framework.queues.service import QueueService
 
     class _LifespanFactory(Protocol):
         """Callable protocol returning an async lifespan context manager."""
@@ -452,7 +453,7 @@ class WorkerRunner:
     @staticmethod
     def resolve_queue_service(target: Any) -> QueueService:
         """Resolve a configured QueueService directly or from ``target.state['vertebra_queue_service']``."""
-        queue_service_cls: type[QueueService] = ensure_module("vertebra.framework.queues.base").QueueService
+        queue_service_cls: type[QueueService] = ensure_module("vertebra.framework.queues.service").QueueService
         if isinstance(target, queue_service_cls):
             return target
 

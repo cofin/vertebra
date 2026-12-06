@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
 from vertebra.framework.email.base import EmailService
-from vertebra.framework.queues.base import QueueService
+from vertebra.framework.queues.service import QueueService
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 
 if TYPE_CHECKING:

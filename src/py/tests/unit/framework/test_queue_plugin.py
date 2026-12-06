@@ -17,7 +17,7 @@ from vertebra.framework.queues import (
     QueueService,
     task,
 )
-from vertebra.framework.queues import base as queues_base
+from vertebra.framework.queues import service as queues_service
 from vertebra.framework.queues.backends import SHMQueueBackend
 from vertebra.framework.queues.oracle import OracleQueueBackend
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
@@ -257,7 +257,7 @@ def test_queue_service_build_backend_resolves_kind_aliases(
 
         return _factory
 
-    monkeypatch.setattr(queues_base, "import_string", _recording_import)
+    monkeypatch.setattr(queues_service, "import_string", _recording_import)
     config = QueueBackendSettings(kind=cast("Any", kind))
     result = QueueService._build_backend(config)
 
@@ -311,7 +311,7 @@ def test_queue_service_build_backend_resolves_scheme_aliases(
 
         return _factory
 
-    monkeypatch.setattr(queues_base, "import_string", _recording_import)
+    monkeypatch.setattr(queues_service, "import_string", _recording_import)
     config = QueueConfig(backend_url=backend_url)
     result = QueueService._build_backend(config)
 

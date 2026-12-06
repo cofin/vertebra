@@ -19,11 +19,9 @@ from vertebra.framework.queues.base import (
     CronLease,
     CronSchedule,
     DeadLetterEntry,
-    MemoryQueueBackend,
     QueueBackend,
     QueueBackendSettings,
     QueueConfig,
-    QueueService,
     TaskDef,
     TaskEnvelope,
     TaskLane,
@@ -32,6 +30,7 @@ from vertebra.framework.queues.base import (
     TaskRetryPolicy,
     task,
 )
+from vertebra.framework.queues.memory import MemoryQueueBackend
 from vertebra.framework.queues.oracle import (
     OracleQueueBackend,
 )
@@ -46,6 +45,7 @@ from vertebra.framework.queues.scheduler import (
     CronExpression,
     CronScheduler,
 )
+from vertebra.framework.queues.service import QueueService
 from vertebra.framework.queues.spanner import (
     SpannerQueueBackend,
 )

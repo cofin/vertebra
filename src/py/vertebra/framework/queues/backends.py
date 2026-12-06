@@ -12,7 +12,6 @@ from vertebra._vertebra import ShmQueueRing
 from vertebra.framework.queues.base import (
     CronLease,
     DeadLetterEntry,
-    MemoryQueueBackend,
     QueueBackend,
     QueueBackendSettings,
     QueueConfig,
@@ -20,6 +19,7 @@ from vertebra.framework.queues.base import (
     TaskLane,
     TaskResultRecord,
 )
+from vertebra.framework.queues.memory import MemoryQueueBackend
 from vertebra.framework.queues.oracle import OracleQueueBackend
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.redis import RedisQueueBackend

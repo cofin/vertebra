@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig, QueueService
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
+from vertebra.framework.queues.service import QueueService
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, LaneConfig, WorkerRunner
 
 if TYPE_CHECKING:
