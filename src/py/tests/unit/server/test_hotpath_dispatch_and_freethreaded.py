@@ -1055,7 +1055,7 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() 
     try:
         native_req = Request.from_parts("GET", "/rsgi/native", b"", request_id=601, handler_id=_MOUNT_HANDLER_MASK | 0)
         plan = partition_batch([native_req], {}, mounts)
-        dispatch_batch(plan, {}, mounts, Response, pool, async_mode=True)
+        dispatch_batch(plan, mounts, pool)
         assert native_done.wait(timeout=2.0)
         assert rsgi_paths == ["/native"]
 
@@ -1068,7 +1068,7 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() 
 
         custom_req = Request.from_parts("GET", "/rsgi/custom", b"", request_id=602, handler_id=_MOUNT_HANDLER_MASK | 0)
         plan2 = partition_batch([custom_req], {}, mounts)
-        dispatch_batch(plan2, {}, mounts, Response, pool, async_mode=True, submit=on_submit)
+        dispatch_batch(plan2, mounts, pool, submit=on_submit)
         assert done.wait(timeout=2.0)
         assert len(submitted) == 1
         assert submitted[0].request_id == 602

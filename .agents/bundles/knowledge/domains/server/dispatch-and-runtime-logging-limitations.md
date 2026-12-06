@@ -24,7 +24,7 @@ sources:
 # Native Dispatch Guard and Exception Handling Limitations
 
 <!-- truth: start -->
-- `before_send` hooks do not run on streaming, tuple, Arrow cursor, storage, or foreign response-object results in `dispatch_batch(async_mode=True)`. Those results keep their existing submission path.
+- `before_send` hooks do not run on streaming, tuple, Arrow cursor, storage, or foreign response-object results in `dispatch_batch`. Those results keep their existing submission path.
 - `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`. The `security_ctx_di_key` and `principal_di_key` fields on `_GuardPlan` are compiled but not read per request.
 - Callable guards bind their first two unmarked parameters to `request` and `route` even when annotated with an unrecognized type. A third unmarked parameter raises `DIRegistrationError` at compile time.
 - A guard typed `Principal` with no default rejects an unauthenticated request with 403.

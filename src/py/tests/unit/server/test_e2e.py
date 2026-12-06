@@ -1,6 +1,7 @@
 """End-to-end integration tests for the batch runner with mount dispatch."""
 
 import asyncio
+import threading
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from vertebra.server._dispatch import (
     dispatch_batch,
     partition_batch,
 )
+from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import detect_interface
 from vertebra.server.worker import _build_mount_adapters
 
@@ -148,14 +150,21 @@ def _mount_dispatch_dispatch_single(
 ) -> Any:
     """Helper: dispatch a single request through the batch API."""
     compiled = compile_handler_table(handlers)
-    loop = asyncio.new_event_loop()
+    done = threading.Event()
+    submitted: list[Any] = []
+
+    def on_submit(resp: Any) -> None:
+        submitted.append(resp)
+        done.set()
+
+    pool = EventLoopPool(size=1)
     try:
         partitioned = partition_batch([req], compiled, mount_runners)
-        results = dispatch_batch(partitioned, compiled, mount_runners, vr_cls, loop)
-        assert results is not None
-        return results[0]
+        dispatch_batch(partitioned, mount_runners, pool, vr_cls=vr_cls, submit=on_submit)
+        assert done.wait(timeout=2.0)
+        return submitted[0]
     finally:
-        loop.close()
+        pool.stop()
 
 
 def test_mount_dispatch_dispatch_native_handler() -> None:
@@ -181,16 +190,23 @@ def test_mount_dispatch_dispatch_wsgi_mount() -> None:
 
 
 def test_mount_dispatch_dispatch_asgi_mount() -> None:
+    spawned: list[list[Any]] = []
+
     class FakeAsgiRunner:
-        def __call__(self, requests: list[Any]) -> list[AsgiResponse]:
-            return [AsgiResponse(status=200, headers=[], body=b"asgi", request_id=0)]
+        def spawn_batch(self, requests: list[Any]) -> None:
+            spawned.append(requests)
 
     req = Request.from_parts("GET", "/api/items", request_id=30, handler_id=_MOUNT_HANDLER_MASK | 0)
     mount_runners = [("/api", FakeAsgiRunner(), "asgi")]
-    result = _mount_dispatch_dispatch_single(req, {}, mount_runners, MockResponse)
-    assert result.status == 200
-    assert result.body == b"asgi"
-    assert result.request_id == 30
+    pool = EventLoopPool(size=1)
+    try:
+        partitioned = partition_batch([req], {}, mount_runners)
+        dispatch_batch(partitioned, mount_runners, pool, vr_cls=MockResponse, submit=lambda _r: None)
+    finally:
+        pool.stop()
+    assert len(spawned) == 1
+    assert len(spawned[0]) == 1
+    assert spawned[0][0].request_id == 30
 
 
 def test_mount_dispatch_dispatch_no_match_returns_404() -> None:

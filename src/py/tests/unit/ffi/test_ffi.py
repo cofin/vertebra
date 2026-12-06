@@ -286,12 +286,14 @@ def test_non_blocking_dispatch() -> None:
     with pytest.raises(AttributeError):
         untyped_plan.async_native = []
 
-    start = time.monotonic()
-    dispatch_batch(partitioned, {1: spec}, [], Response, scheduler, async_mode=True)
-    elapsed = time.monotonic() - start
+    try:
+        start = time.monotonic()
+        dispatch_batch(partitioned, [], scheduler)
+        elapsed = time.monotonic() - start
 
-    assert elapsed < 0.05
-    scheduler.stop()
+        assert elapsed < 0.05
+    finally:
+        scheduler.stop()
 
 
 def test_dekker_request_sleep_helpers_roundtrip() -> None:

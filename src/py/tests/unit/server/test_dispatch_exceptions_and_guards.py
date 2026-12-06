@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import threading
 import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,7 @@ from vertebra.framework.security import Principal, SecurityContext, SecurityPlug
 from vertebra.server import _dispatch
 from vertebra.server._dispatch import BatchDispatchPlan, HandlerSpec, compile_handler_spec, dispatch_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._loops import EventLoopPool
 from vertebra.utils.serializers import decode_json
 
 EXCEPTION_LOGGER = "vertebra.server.exceptions"
@@ -81,27 +83,40 @@ def _dispatch_async(
     use_loop: bool = True,
 ) -> list[Any]:
     submitted: list[Any] = []
-    loop = asyncio.new_event_loop() if use_loop else None
+    expected = (
+        len(plan.sync_native)
+        + len(plan.sync_thread)
+        + len(plan.async_native)
+        + sum(len(entries) for entries in plan.mounts.values())
+        + len(plan.unmatched)
+    )
+    cond = threading.Condition()
+
+    def on_submit(resp: Any) -> None:
+        with cond:
+            submitted.append(resp)
+            cond.notify_all()
+
+    pool = EventLoopPool(size=1) if use_loop else None
     executor = ThreadPoolExecutor(max_workers=1)
     try:
         dispatch_batch(
             plan,
-            {},
             [],
-            Response,
-            loop,
-            async_mode=True,
-            submit=submitted.append,
+            pool,
+            submit=on_submit,
             executor=executor,
             exception_context=exception_context,
         )
         executor.shutdown(wait=True)
-        if loop is not None:
-            loop.run_until_complete(asyncio.sleep(0))
+        with cond:
+            if not cond.wait_for(lambda: len(submitted) >= expected, timeout=2.0):
+                msg = f"Timed out waiting for {expected} submissions; got {len(submitted)}"
+                raise TimeoutError(msg)
     finally:
         executor.shutdown(wait=True)
-        if loop is not None:
-            loop.close()
+        if pool is not None:
+            pool.stop()
     return submitted
 
 
@@ -154,9 +169,8 @@ def test_guard_bindings_compile_once_without_per_request_inspection(monkeypatch:
     monkeypatch.setattr(_dispatch, "inspect_callable_bindings", _forbidden)
 
     plan = BatchDispatchPlan(sync_native=[(i, _Req(request_id=i + 1, path="/guarded"), spec) for i in range(5)])
-    results = dispatch_batch(plan, {}, [], Response)
+    results = _dispatch_async(plan, use_loop=False)
 
-    assert results is not None
     assert [r.status for r in results] == [200] * 5
     assert seen == ["/guarded"] * 5
 
@@ -179,9 +193,8 @@ def test_guard_receives_request_route_and_shared_header_param() -> None:
 
     spec = _spec_for(Vertebra(route_handlers=[tenants]), "/tenants")
     request = _Req(path="/tenants", headers={"x-tenant": "7"})
-    results = dispatch_batch(BatchDispatchPlan(sync_native=[(0, request, spec)]), {}, [], Response)
+    results = _dispatch_async(BatchDispatchPlan(sync_native=[(0, request, spec)]), use_loop=False)
 
-    assert results is not None
     assert results[0].status == 200
     assert decode_json(results[0].body) == {"tenant": 7}
     assert seen["request"] is request
@@ -256,9 +269,8 @@ def test_guard_and_handler_share_request_scoped_generator(
     app = Vertebra(route_handlers=[use_tx], dependencies={"tx": Provider(provide_tx, scope="request")})
     spec = _spec_for(app, "/tx")
     request = _Req(path="/tx", headers={"x-allow": allow})
-    results = dispatch_batch(BatchDispatchPlan(sync_native=[(0, request, spec)]), {}, [], Response)
+    results = _dispatch_async(BatchDispatchPlan(sync_native=[(0, request, spec)]), use_loop=False)
 
-    assert results is not None
     assert results[0].status == expected_status
     assert events == expected_events
 
@@ -287,7 +299,7 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
 
     plan = BatchDispatchPlan(async_native=[(0, _Req(request_id=41, path="/missing"), spec)])
     with caplog.at_level(logging.DEBUG):
-        dispatch_batch(plan, {}, [], Response, None, async_mode=True)
+        dispatch_batch(plan, [], None)
         assert len(driven) == 1
         req_id, coro, _status = driven[0]
         result = asyncio.run(coro)
@@ -379,7 +391,7 @@ def test_unmapped_crash_submits_500_and_logs_once_with_request_context(
             submitted: list[Any] = []
             monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
             monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
-            dispatch_batch(plan, {}, [], Response, None, async_mode=True)
+            dispatch_batch(plan, [], None)
         else:
             submitted = _dispatch_async(plan)
 
@@ -430,27 +442,18 @@ async def _ok_async() -> dict[str, bool]:
         pytest.param(_ok_async, (_deny_guard,), "async_native", 403, id="async-guard-rejection"),
     ],
 )
-@pytest.mark.parametrize("async_mode", [False, True], ids=["buffered", "async-mode"])
 def test_client_errors_return_json_without_log_records(
     handler: Callable[..., Any],
     guards: tuple[Callable[..., Any], ...],
     bucket: str,
     expected_status: int,
-    async_mode: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     spec = _spec_for(Vertebra(route_handlers=[get("/client", guards=guards)(handler)]), "/client")
     buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=3, path="/client"), spec)]}
     plan = BatchDispatchPlan(**buckets)
     with caplog.at_level(logging.DEBUG):
-        if async_mode:
-            responses = _dispatch_async(plan)
-        else:
-            loop = asyncio.new_event_loop()
-            try:
-                responses = dispatch_batch(plan, {}, [], Response, loop) or []
-            finally:
-                loop.close()
+        responses = _dispatch_async(plan)
 
     assert len(responses) == 1
     assert responses[0].status == expected_status
@@ -491,11 +494,8 @@ def test_hook_free_route_keeps_raw_fast_path() -> None:
     raw_calls: list[tuple[Any, ...]] = []
     dispatch_batch(
         BatchDispatchPlan(sync_native=[(0, _Req(request_id=5, path="/ok"), spec)]),
-        {},
         [],
-        Response,
         None,
-        async_mode=True,
         submit=submitted.append,
         submit_raw=lambda *args: raw_calls.append(args),
     )
@@ -527,25 +527,16 @@ def _problem_details_handlers() -> dict[Any, Any]:
         pytest.param(_problem_details_handlers, "application/problem+json", b'"status":404', id="problem-details"),
     ],
 )
-@pytest.mark.parametrize("async_mode", [False, True], ids=["buffered", "async-mode"])
 def test_unmatched_requests_use_mapped_404_and_before_send(
     build_handlers: Callable[[], dict[Any, Any]],
     expected_content_type: str,
     expected_fragment: bytes,
-    async_mode: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ctx = ExceptionDispatchContext(exception_handlers=build_handlers(), before_send=(_add_hook_header,))
     plan = BatchDispatchPlan(unmatched=[(0, _Req(request_id=77, path="/nowhere"))])
     with caplog.at_level(logging.DEBUG):
-        if async_mode:
-            responses = _dispatch_async(plan, exception_context=ctx)
-        else:
-            loop = asyncio.new_event_loop()
-            try:
-                responses = dispatch_batch(plan, {}, [], Response, loop, exception_context=ctx) or []
-            finally:
-                loop.close()
+        responses = _dispatch_async(plan, exception_context=ctx)
 
     assert len(responses) == 1
     assert responses[0].status == 404
@@ -557,10 +548,9 @@ def test_unmatched_requests_use_mapped_404_and_before_send(
     assert _policy_records(caplog) == []
 
 
-@pytest.mark.parametrize("async_mode", [False, True], ids=["buffered", "async-mode"])
-def test_unmatched_requests_keep_plain_404_without_custom_pipeline(async_mode: bool) -> None:
+def test_unmatched_requests_keep_plain_404_without_custom_pipeline() -> None:
     plan = BatchDispatchPlan(unmatched=[(0, _Req(request_id=78, path="/nowhere"))])
-    responses = _dispatch_async(plan) if async_mode else (dispatch_batch(plan, {}, [], Response) or [])
+    responses = _dispatch_async(plan)
 
     assert len(responses) == 1
     assert responses[0].status == 404
@@ -594,16 +584,25 @@ def test_debug_and_route_exception_handlers_receive_real_request(monkeypatch: py
         raise AssertionError(msg)
 
     submitted: list[Any] = []
+    cond = threading.Condition()
+
+    def on_submit(resp: Any) -> None:
+        with cond:
+            submitted.append(resp)
+            cond.notify_all()
+
     monkeypatch.setattr(_dispatch, "drive_native_batch", _forbidden_drive)
-    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+    monkeypatch.setattr(_dispatch, "submit_response", on_submit)
     monkeypatch.setattr(_dispatch, "submit_response_raw", lambda *_args: None)
     monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
 
-    loop = asyncio.new_event_loop()
+    pool = EventLoopPool(size=1)
     try:
-        dispatch_batch(plan, {}, [], Response, loop, async_mode=True)
+        dispatch_batch(plan, [], pool)
+        with cond:
+            assert cond.wait_for(lambda: len(submitted) >= 2, timeout=2.0)
     finally:
-        loop.close()
+        pool.stop()
 
     by_id = {r.request_id: r for r in submitted}
     assert received == [override_request]
@@ -761,19 +760,13 @@ async def _page_async() -> InertiaResponse:
 
 
 def _dispatch_plan(plan: BatchDispatchPlan, mode: str, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    """Dispatch a plan buffered, through a caller submit callback, or through the native batch submit."""
+    """Dispatch a plan through a caller submit callback or through the native batch submit."""
     if mode == "custom-submit":
         return _dispatch_async(plan)
-    if mode == "native-batch-submit":
-        submitted: list[Any] = []
-        monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
-        dispatch_batch(plan, {}, [], Response, None, async_mode=True)
-        return submitted
-    loop = asyncio.new_event_loop()
-    try:
-        return dispatch_batch(plan, {}, [], Response, loop) or []
-    finally:
-        loop.close()
+    submitted: list[Any] = []
+    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+    dispatch_batch(plan, [], None)
+    return submitted
 
 
 @pytest.mark.parametrize(
@@ -786,7 +779,6 @@ def _dispatch_plan(plan: BatchDispatchPlan, mode: str, monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ("build_plan", "mode", "route_suffix"),
     [
-        pytest.param(lambda entries: BatchDispatchPlan(sync_native=entries), "buffered", "", id="sync-buffered"),
         pytest.param(
             lambda entries: BatchDispatchPlan(sync_native=entries), "custom-submit", "", id="sync-custom-submit"
         ),
@@ -797,9 +789,6 @@ def _dispatch_plan(plan: BatchDispatchPlan, mode: str, monkeypatch: pytest.Monke
             id="sync-native-batch-submit",
         ),
         pytest.param(lambda entries: BatchDispatchPlan(sync_thread=entries), "custom-submit", "", id="sync-thread"),
-        pytest.param(
-            lambda entries: BatchDispatchPlan(async_native=entries), "buffered", "-async", id="async-buffered"
-        ),
         pytest.param(
             lambda entries: BatchDispatchPlan(async_native=entries), "custom-submit", "-async", id="async-scheduled"
         ),

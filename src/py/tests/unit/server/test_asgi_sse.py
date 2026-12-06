@@ -277,7 +277,7 @@ def test_drive_native_batch_streams_async_generator_before_gate_release() -> Non
 
     _set_stream_sink(sink)
     try:
-        dispatch_batch(plan, {1: spec}, [], Response, pool, async_mode=True)
+        dispatch_batch(plan, [], pool)
         assert first_chunk_event.wait(timeout=1.0)
         assert gate is not None
         assert not gate.is_set()

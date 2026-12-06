@@ -26,7 +26,8 @@ from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import EmbeddingPushdown
 from vertebra.embeddings import PushdownEmbedder
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._dispatch import _coerce_response, build_error_response, compile_handler_table
+from vertebra.server._dispatch import _coerce_response, compile_handler_table
+from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -365,7 +366,13 @@ async def _example_response(
         if inspect.isawaitable(result):
             result = await result
     except PermissionDeniedError as exc:
-        response = build_error_response(exc, request, vr_cls=Response)
+        response = handle_exception_sync(
+            exc,
+            request,
+            ExceptionDispatchContext(),
+            vr_cls=Response,
+            coerce_response=_coerce_response,
+        )
     else:
         response = _coerce_response(result, request.request_id, Response, status_code=handler.status_code)
     assert isinstance(response, Response)

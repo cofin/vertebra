@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
+from vertebra._vertebra import Request
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.plugin_registry import ensure_vertebra_integration, enter_app_server_lifespan
 from vertebra.framework._app import Vertebra
-from vertebra.server._dispatch import partition_batch
+from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, partition_batch
 from vertebra.server._mounts import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
@@ -145,25 +145,25 @@ def test_worker_startup_raises_worker_startup_error_on_bad_lazy_mount() -> None:
     assert exc_info.value.phase == "import"
 
 
-def test_partition_batch_matches_longest_prefix_with_path_boundaries() -> None:
-    """Verify fallback prefix matching selects the longest boundary-safe mount regardless of order."""
+def test_partition_batch_routes_mount_ids_and_leaves_unencoded_ids_unmatched() -> None:
+    """Verify partition_batch routes mount-encoded handler IDs directly and sends unencoded IDs to unmatched."""
     mount_runners: list[tuple[str, Any, str]] = [
         ("", object(), "asgi"),
         ("/api", object(), "asgi"),
         ("/api/v2", object(), "wsgi"),
     ]
     batch = [
-        SimpleNamespace(handler_id=0, path="/api/v2/users"),
-        SimpleNamespace(handler_id=0, path="/api/items"),
-        SimpleNamespace(handler_id=0, path="/apiv2/other"),
-        SimpleNamespace(handler_id=0, path="/home"),
+        Request.from_parts("GET", "/api/v2/users", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 2),
+        Request.from_parts("GET", "/api/items", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 1),
+        Request.from_parts("GET", "/home", request_id=3, handler_id=_MOUNT_HANDLER_MASK | 0),
+        Request.from_parts("GET", "/api/v2/unencoded", request_id=4, handler_id=0),
     ]
     plan = partition_batch(batch, {}, mount_runners)
 
     assert [req.path for _idx, req in plan.mounts["/api/v2"]] == ["/api/v2/users"]
     assert [req.path for _idx, req in plan.mounts["/api"]] == ["/api/items"]
-    assert [req.path for _idx, req in plan.mounts[""]] == ["/apiv2/other", "/home"]
-    assert plan.unmatched == []
+    assert [req.path for _idx, req in plan.mounts[""]] == ["/home"]
+    assert [req.path for _idx, req in plan.unmatched] == ["/api/v2/unencoded"]
 
 
 def test_parse_serialize_merge_and_pyproject_mounts(tmp_path: Path) -> None:

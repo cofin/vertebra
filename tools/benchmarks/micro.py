@@ -312,14 +312,7 @@ def benchmark_dispatch_compiled_batch(iterations: int = 2000) -> MicroBenchSampl
 
     def run() -> None:
         plan = partition_batch(requests, compiled_handlers, ())
-        dispatch_batch(
-            plan,
-            compiled_handlers,
-            (),
-            Response,
-            None,
-            async_mode=True,
-        )
+        dispatch_batch(plan, (), None)
 
     median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
     return MicroBenchSample(
@@ -390,11 +383,8 @@ def benchmark_dispatch_compiled_async_batch(iterations: int = 2000) -> MicroBenc
             plan = partition_batch(requests, compiled_handlers, ())
             dispatch_batch(
                 plan,
-                compiled_handlers,
                 (),
-                Response,
                 pool,
-                async_mode=True,
                 submit=on_submit,
                 submit_raw=on_submit_raw,
             )
