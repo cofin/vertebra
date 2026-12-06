@@ -17,22 +17,6 @@ impl From<std::io::Error> for FileRangeError {
     }
 }
 
-pub fn stat_file_range_sync(
-    path: &str,
-    start: u64,
-    end: u64,
-) -> Result<(u64, u64), FileRangeError> {
-    let metadata = std::fs::metadata(path)?;
-    let total_len = metadata.len();
-    let clamped_end = end.min(total_len);
-    if start >= clamped_end {
-        return Err(FileRangeError::InvalidRange(
-            "Invalid file range: start exceeds file length",
-        ));
-    }
-    Ok((clamped_end, total_len))
-}
-
 pub fn read_file_range_sync(
     path: &str,
     start: Option<u64>,

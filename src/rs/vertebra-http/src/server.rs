@@ -385,18 +385,6 @@ impl ServerState {
         self
     }
 
-    /// Set the bound UDP HTTP/3 QUIC port on this `ServerState`.
-    pub fn with_http3_port(mut self, port: Option<u16>) -> Self {
-        self.http3_port = port;
-        self
-    }
-
-    /// Configure default WebSocket settings for `/__vertebra/ws/{topic}`.
-    pub fn with_ws_config(mut self, ws_config: WsConfig) -> Self {
-        self.ws_config = ws_config;
-        self
-    }
-
     /// Configure allowed `Origin` values for `/__vertebra/ws/{topic}`.
     pub fn with_ws_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.ws_allowed_origins = origins;
