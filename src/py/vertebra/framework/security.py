@@ -76,6 +76,7 @@ type _AsgiScope = MutableMapping[str, Any]
 type _AsgiReceive = Callable[[], Awaitable[MutableMapping[str, Any]]]
 type _AsgiSend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 type _AsgiApp = Callable[[_AsgiScope, _AsgiReceive, _AsgiSend], Awaitable[None]]
+type _NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
 
 
 class JWKSUnavailableError(ServiceUnavailableException, RuntimeError):
@@ -793,7 +794,7 @@ class JWTAuthGuard:
             raise ValueError(msg)
         payload_json = self._guard.validate(token.strip())
         try:
-            claims = decode_json(payload_json.encode("utf-8") if isinstance(payload_json, str) else payload_json)
+            claims = decode_json(payload_json)
         except msgspec.DecodeError as exc:
             msg = f"Invalid JWT claims payload: {exc}"
             raise ValueError(msg) from exc
@@ -827,15 +828,9 @@ class JWTAuthGuard:
 
         ``issuer`` and ``audience`` are passed to ``verify_token``.
         """
-        if not header_value or not isinstance(header_value, str):
+        token = _extract_bearer_token(header_value, scheme=self._scheme)
+        if token is None:
             return None
-        parts = header_value.strip().split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != self._scheme:
-            return None
-        token = parts[1].strip()
-        if not token:
-            msg = "Empty Bearer token in Authorization header"
-            raise ValueError(msg)
         return self.verify_token(token, issuer=issuer, audience=audience)
 
 
@@ -919,24 +914,17 @@ class JWKSVerifier:
         default to the verifier's configuration. A token that carries an ``aud``
         claim is rejected when no audience is expected.
         """
-        alg, kid = self._parse_unverified_header(token)
-        now = self._clock()
-        signing_key = self._lookup_cached_key(kid, now) if self._is_cache_valid(now) else None
-
+        alg, kid, signing_key = self._prepare_token_lookup(token)
         if signing_key is None:
             async with self._async_lock:
                 now = self._clock()
-                if self._jwk_set is None or not self._is_cache_valid(now):
+                if not self._is_cache_valid(now):
                     await self._fetch_jwks_async(now)
                 signing_key = self._lookup_key(kid)
                 if signing_key is None and self._can_refresh(now):
                     await self._fetch_jwks_async(now)
                     signing_key = self._lookup_key(kid)
-
-        if signing_key is None:
-            msg = f"Unrecognized JWKS key id: {kid!r}"
-            raise ValueError(msg)
-        return self._decode_with_key(token, signing_key, alg, issuer, audience)
+        return self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
 
     def verify_token_sync(
         self,
@@ -951,24 +939,17 @@ class JWKSVerifier:
         default to the verifier's configuration. A token that carries an ``aud``
         claim is rejected when no audience is expected.
         """
-        alg, kid = self._parse_unverified_header(token)
-        now = self._clock()
-        signing_key = self._lookup_cached_key(kid, now) if self._is_cache_valid(now) else None
-
+        alg, kid, signing_key = self._prepare_token_lookup(token)
         if signing_key is None:
             with self._sync_lock:
                 now = self._clock()
-                if self._jwk_set is None or not self._is_cache_valid(now):
+                if not self._is_cache_valid(now):
                     self._fetch_jwks_sync(now)
                 signing_key = self._lookup_key(kid)
                 if signing_key is None and self._can_refresh(now):
                     self._fetch_jwks_sync(now)
                     signing_key = self._lookup_key(kid)
-
-        if signing_key is None:
-            msg = f"Unrecognized JWKS key id: {kid!r}"
-            raise ValueError(msg)
-        return self._decode_with_key(token, signing_key, alg, issuer, audience)
+        return self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
 
     async def verify_header(
         self,
@@ -981,15 +962,9 @@ class JWKSVerifier:
 
         ``issuer`` and ``audience`` are passed to ``verify_token``.
         """
-        if not header_value or not isinstance(header_value, str):
+        token = _extract_bearer_token(header_value)
+        if token is None:
             return None
-        parts = header_value.strip().split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return None
-        token = parts[1].strip()
-        if not token:
-            msg = "Empty Bearer token in Authorization header"
-            raise ValueError(msg)
         return await self.verify_token(token, issuer=issuer, audience=audience)
 
     async def refresh(self, force: bool = False) -> None:
@@ -1024,10 +999,16 @@ class JWKSVerifier:
             return True
         return (now - self._last_refresh_attempt) >= self._config.min_refresh_interval_seconds
 
-    def _parse_unverified_header(self, token: str) -> tuple[str, str | None]:
+    def _prepare_token_lookup(self, token: str) -> tuple[str, str | None, Any]:
         if not isinstance(token, str) or not token.strip():
             msg = "JWT token must be a non-empty string"
             raise ValueError(msg)
+        alg, kid = self._parse_unverified_header(token)
+        now = self._clock()
+        signing_key = self._lookup_key(kid) if self._is_cache_valid(now) else None
+        return alg, kid, signing_key
+
+    def _parse_unverified_header(self, token: str) -> tuple[str, str | None]:
         if len(token.encode("utf-8")) > self._config.max_token_bytes:
             msg = f"JWT token exceeds maximum size of {self._config.max_token_bytes} bytes"
             raise ValueError(msg)
@@ -1044,19 +1025,14 @@ class JWKSVerifier:
         kid = str(raw_kid) if raw_kid is not None else None
         return alg, kid
 
-    def _lookup_cached_key(self, kid: str | None, now: float) -> Any:
-        if not self._is_cache_valid(now):
-            return None
-        return self._lookup_key(kid)
-
     def _lookup_key(self, kid: str | None) -> Any:
         jwk_set = self._jwk_set
         if jwk_set is None:
             return None
-        keys = list(getattr(jwk_set, "keys", ()))
+        keys = jwk_set.keys
         if kid is not None:
             for key in keys:
-                if getattr(key, "key_id", None) == kid:
+                if key.key_id == kid:
                     return key
             return None
         if len(keys) == 1:
@@ -1124,10 +1100,14 @@ class JWKSVerifier:
         token: str,
         signing_key: Any,
         alg: str,
+        kid: str | None,
         issuer: str | None,
         audience: str | tuple[str, ...] | None,
     ) -> AuthenticatedPrincipal:
-        """Decode a token, checking audience, optional lifetime ceiling, and subject presence."""
+        """Decode a token, checking key presence, audience, optional lifetime ceiling, and subject presence."""
+        if signing_key is None:
+            msg = f"Unrecognized JWKS key id: {kid!r}"
+            raise ValueError(msg)
         expected_issuer = issuer if issuer is not None else self._config.issuer
         expected_audience = audience if audience is not None else self._config.audience
         required_claims: list[str] = []
@@ -1410,7 +1390,9 @@ class SecurityPlugin(InitPlugin):
     __slots__ = (
         "_client_hops",
         "_config",
+        "_csrf_exclude_patterns",
         "_csrf_middleware",
+        "_exclude_patterns",
         "_guards",
         "_hmac_audience",
         "_hmac_issuer",
@@ -1424,6 +1406,7 @@ class SecurityPlugin(InitPlugin):
         "_lowered_headers_type",
         "_owns_iap_sources",
         "_owns_jwks_verifier",
+        "_rate_limit_exclude_patterns",
         "_rate_limiter",
         "_security_context_provider",
         "_state_key",
@@ -1456,6 +1439,17 @@ class SecurityPlugin(InitPlugin):
         self._rate_limiter = RateLimiter(rate_limit) if rate_limit is not None else None
         self._client_hops = rate_limit.trusted_proxy_hops if rate_limit is not None else 1
         self._csrf_middleware = CsrfMiddleware(self._config.csrf) if self._config.csrf is not None else None
+        self._exclude_patterns = _normalize_exclude_patterns(self._config.exclude_paths)
+        self._rate_limit_exclude_patterns = (
+            _normalize_exclude_patterns((*self._config.exclude_paths, *rate_limit.exclude_paths))
+            if rate_limit is not None and rate_limit.exclude_paths
+            else self._exclude_patterns
+        )
+        self._csrf_exclude_patterns = (
+            _normalize_exclude_patterns((*self._config.exclude_paths, *self._config.csrf.exclude_paths))
+            if self._config.csrf is not None and self._config.csrf.exclude_paths
+            else self._exclude_patterns
+        )
 
         guard_has_issuer = jwt_auth is not None and jwt_auth.issuer is not None
         guard_has_audience = jwt_auth is not None and jwt_auth.audience is not None
@@ -1581,7 +1575,7 @@ class SecurityPlugin(InitPlugin):
                 "rate_limiter",
                 Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
             )
-            app_config.guards.append(self._make_rate_limit_guard(self._rate_limiter))
+            app_config.guards.append(self._make_rate_limit_guard(self._rate_limiter, self._rate_limit_exclude_patterns))
 
         if self._csrf_middleware is not None:
             app_config.state["csrf_middleware"] = self._csrf_middleware
@@ -1593,7 +1587,7 @@ class SecurityPlugin(InitPlugin):
                 "csrf_middleware",
                 Provider.value(self._csrf_middleware, key="csrf_middleware", scope="app"),
             )
-            app_config.guards.append(self._make_csrf_guard(self._csrf_middleware))
+            app_config.guards.append(self._make_csrf_guard(self._csrf_middleware, self._csrf_exclude_patterns))
 
         if self._jwt_auth is not None:
             app_config.state["jwt_auth"] = self._jwt_auth
@@ -1660,23 +1654,26 @@ class SecurityPlugin(InitPlugin):
             if callable(close_fn):
                 close_fn()
 
-    def _make_rate_limit_guard(self, limiter: RateLimiter) -> Callable[..., bool]:
+    def _make_rate_limit_guard(
+        self,
+        limiter: RateLimiter,
+        exclude_patterns: _NormalizedExcludePatterns,
+    ) -> Callable[..., bool]:
         """Build a compiled request guard enforcing token-bucket rate limits.
 
         Requests without a usable client key share the empty key, which no
         forwarded hop can produce because empty hops are dropped.
         """
         config = limiter.config
-        exclude_paths = (*self._config.exclude_paths, *config.exclude_paths)
         key_header = config.key_header.lower() if config.key_header else None
         trusted_hops = config.trusted_proxy_hops
         retry_after = str(max(1, math.ceil(config.window_seconds / config.requests_per_window)))
         allow = limiter.allow
-        is_excluded = SecurityPlugin._is_excluded_path
+        matches_excluded = _matches_excluded_path
         forwarded_hop = SecurityPlugin._forwarded_hop
 
         def enforce_rate_limit(request: Request | None = None) -> bool:
-            if request is None or is_excluded(request.path, exclude_paths):
+            if request is None or matches_excluded(request.path, exclude_patterns):
                 return True
             client_key = None
             if key_header is not None:
@@ -1690,25 +1687,28 @@ class SecurityPlugin(InitPlugin):
 
         return enforce_rate_limit
 
-    def _make_csrf_guard(self, middleware: CsrfMiddleware) -> Callable[..., bool]:
+    def _make_csrf_guard(
+        self,
+        middleware: CsrfMiddleware,
+        exclude_patterns: _NormalizedExcludePatterns,
+    ) -> Callable[..., bool]:
         """Build a compiled request guard enforcing signed double-submit CSRF tokens on unsafe methods.
 
         The method is checked before any header is read, and only the token
         header and the ``Cookie`` field lines are read after that.
         """
         config = middleware.config
-        exclude_paths = (*self._config.exclude_paths, *config.exclude_paths)
         safe_methods = config.safe_methods
         header_name = config.header_name.lower()
         cookie_name = config.cookie_name
         verify_tokens = middleware.verify_tokens
-        is_excluded = SecurityPlugin._is_excluded_path
+        matches_excluded = _matches_excluded_path
         find_cookie = SecurityPlugin._find_cookie
 
         def enforce_csrf(request: Request | None = None) -> bool:
             if request is None or request.method in safe_methods:
                 return True
-            if is_excluded(request.path, exclude_paths):
+            if matches_excluded(request.path, exclude_patterns):
                 return True
             headers = request.headers
             cookie_token = find_cookie(headers.get_all("cookie"), cookie_name)
@@ -1720,53 +1720,46 @@ class SecurityPlugin(InitPlugin):
 
     def _make_sync_context_provider(self) -> Callable[..., SecurityContext]:
         """Build a synchronous request SecurityContext provider backed by JWTAuthGuard and/or IAP."""
-        exclude_paths = self._config.exclude_paths
+        read_request = self._read_request_context
         resolve_principal = self._resolve_principal_sync
-        client_address = self._client_address
-        is_excluded = SecurityPlugin._is_excluded_path
-        build_headers = self._request_headers
 
         def resolve_security_context(request: Request | None = None) -> SecurityContext:
             if request is None:
                 return SecurityContext()
-            headers = build_headers(request)
-            raw_path = _decode_request_raw_path(request)
-            principal = resolve_principal(headers, is_excluded(request.path, exclude_paths), raw_path)
-            return SecurityContext(principal=principal, client_ip=client_address(request, headers), headers=headers)
+            headers, client_ip, excluded, raw_path = read_request(request)
+            principal = resolve_principal(headers, excluded, raw_path)
+            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
 
         return resolve_security_context
 
     def _make_async_context_provider(self) -> Callable[..., Any]:
         """Build an asynchronous request SecurityContext provider backed by JWKSVerifier, JWTAuthGuard, or IAP."""
-        exclude_paths = self._config.exclude_paths
+        read_request = self._read_request_context
         resolve_principal = self._resolve_principal_async
-        client_address = self._client_address
-        is_excluded = SecurityPlugin._is_excluded_path
-        build_headers = self._request_headers
 
         async def resolve_security_context_async(request: Request | None = None) -> SecurityContext:
             if request is None:
                 return SecurityContext()
-            headers = build_headers(request)
-            raw_path = _decode_request_raw_path(request)
-            principal = await resolve_principal(headers, is_excluded(request.path, exclude_paths), raw_path)
-            return SecurityContext(principal=principal, client_ip=client_address(request, headers), headers=headers)
+            headers, client_ip, excluded, raw_path = read_request(request)
+            principal = await resolve_principal(headers, excluded, raw_path)
+            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
 
         return resolve_security_context_async
 
-    def _request_headers(self, request: Request) -> dict[str, str]:
-        """Return lowercased request headers, preserving duplicate tracking when IAP sources are active."""
+    def _read_request_context(self, request: Request) -> tuple[dict[str, str], str, bool, str | None]:
+        """Extract lowercased request headers, trusted client IP, exclusion status, and ASCII raw path."""
         if self._lowered_headers_type is not None:
-            lowered: dict[str, str] = self._lowered_headers_type.from_pairs(request.headers.items(), lowered=True)
-            return lowered
-        return request.headers_dict()
-
-    def _client_address(self, request: Request, headers: dict[str, str]) -> str:
-        """Return the trusted ``x-forwarded-for`` hop for a request, or the loopback address when unavailable."""
-        if "x-forwarded-for" not in headers:
-            return "127.0.0.1"
-        hop = SecurityPlugin._forwarded_hop(request.headers.get_all("x-forwarded-for"), self._client_hops)
-        return hop or "127.0.0.1"
+            headers: dict[str, str] = self._lowered_headers_type.from_pairs(request.headers.items(), lowered=True)
+        else:
+            headers = request.headers_dict()
+        if "x-forwarded-for" in headers:
+            hop = SecurityPlugin._forwarded_hop(request.headers.get_all("x-forwarded-for"), self._client_hops)
+            client_ip = hop or "127.0.0.1"
+        else:
+            client_ip = "127.0.0.1"
+        excluded = _matches_excluded_path(request.path, self._exclude_patterns)
+        raw_path = _decode_request_raw_path(request)
+        return headers, client_ip, excluded, raw_path
 
     def _resolve_principal_sync(
         self,
@@ -1883,18 +1876,7 @@ class SecurityPlugin(InitPlugin):
         """Return True when normalized path matches an exclusion or falls under a ``*`` prefix."""
         if not path or not exclude_paths:
             return False
-        canonical = _normalize_request_path(path)
-        trimmed = canonical.rstrip("/") or "/"
-        for pattern in exclude_paths:
-            if pattern.endswith("*"):
-                prefix = _normalize_request_path(pattern[:-1])
-                if canonical.startswith(prefix):
-                    return True
-            else:
-                norm_pattern = _normalize_request_path(pattern).rstrip("/") or "/"
-                if trimmed == norm_pattern:
-                    return True
-        return False
+        return _matches_excluded_path(path, _normalize_exclude_patterns(exclude_paths))
 
     @staticmethod
     def _forwarded_hop(field_lines: list[str], trusted_hops: int) -> str | None:
@@ -1963,6 +1945,43 @@ def requires_capability(*capabilities: str) -> Guard:
     return Guard.requires(capabilities=capabilities)
 
 
+def _extract_bearer_token(header_value: str | None, *, scheme: str = "bearer") -> str | None:
+    """Extract the token from an Authorization header matching ``scheme``, or return None."""
+    if not header_value or not isinstance(header_value, str):
+        return None
+    parts = header_value.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != scheme:
+        return None
+    token = parts[1].strip()
+    if not token:
+        msg = "Empty Bearer token in Authorization header"
+        raise ValueError(msg)
+    return token
+
+
+def _normalize_exclude_patterns(patterns: Iterable[str]) -> _NormalizedExcludePatterns:
+    """Pre-normalize exact and ``*``-wildcard exclude paths into an O(1) lookup set and prefix tuple."""
+    exact: set[str] = set()
+    prefixes: list[str] = []
+    for pattern in patterns:
+        if pattern.endswith("*"):
+            prefixes.append(_normalize_request_path(pattern[:-1]))
+        else:
+            exact.add(_normalize_request_path(pattern).rstrip("/") or "/")
+    return frozenset(exact), tuple(dict.fromkeys(prefixes))
+
+
+def _matches_excluded_path(path: str, patterns: _NormalizedExcludePatterns) -> bool:
+    """Return True when normalized ``path`` matches a pre-normalized exact path or ``*`` prefix."""
+    exact, prefixes = patterns
+    if not path or (not exact and not prefixes):
+        return False
+    canonical = _normalize_request_path(path)
+    if exact and (canonical.rstrip("/") or "/") in exact:
+        return True
+    return bool(prefixes) and canonical.startswith(prefixes)
+
+
 def _principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:
     sub = str(claims.get("sub", ""))
     raw_scopes = claims.get("scope") or claims.get("scopes") or ()
@@ -2019,15 +2038,10 @@ def _normalize_request_path(path: str) -> str:
 
 def _decode_request_raw_path(request: Request) -> str | None:
     """Extract ASCII ``raw_path`` from a native ``Request``, falling back to ``None`` if non-ASCII."""
-    raw = getattr(request, "raw_path", None)
-    if isinstance(raw, bytes):
-        try:
-            return raw.decode("ascii")
-        except UnicodeDecodeError:
-            return None
-    if isinstance(raw, str):
-        return raw
-    return None
+    try:
+        return request.raw_path.decode("ascii")
+    except UnicodeDecodeError:
+        return None
 
 
 def collect_guard_security_keys(providers: Mapping[DependencyKey, Provider]) -> list[DependencyKey]:
