@@ -526,10 +526,8 @@ class ObjectStoreBackend(AAStorageBackend):
         qualified = self._qualify(path)
         self._require_signing()
         if for_upload:
-            res = self._async_store.presign_put(qualified, expires_in_secs=expires_in)
-        else:
-            res = self._async_store.presign_get(qualified, expires_in_secs=expires_in)
-        return await res if inspect.isawaitable(res) else res
+            return await self._async_store.presign_put(qualified, expires_in_secs=expires_in)
+        return await self._async_store.presign_get(qualified, expires_in_secs=expires_in)
 
     def _qualify(self, path: PathLike) -> str:
         """Normalize a PathLike key and prepend any configured namespace prefix."""
@@ -676,7 +674,6 @@ def register_storage_backend(
         resolved_key = str(store_or_key) if key == "default" else key
         resolved_store = store
     elif isinstance(store_or_key, str) and ("://" not in store_or_key and not store_or_key.startswith("/")):
-        resolved_key = store_or_key
         msg = "A backend key requires an explicit object store, storage config, or URI"
         raise ImproperConfigurationError(msg)
     else:
