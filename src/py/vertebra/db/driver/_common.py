@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import os
+import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast, runtime_checkable
 
@@ -14,13 +15,6 @@ from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
     write_arrow_shm,
 )
-from vertebra.extensions.broker._lease import (
-    AsyncBrokerLeaseSource,
-    AsyncConnectionLease,
-    SyncBrokerLeaseSource,
-    SyncConnectionLease,
-)
-from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, SyncSHMBrokerTransport
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
@@ -28,6 +22,12 @@ from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from vertebra.extensions.broker._lease import (
+        AsyncBrokerLeaseSource,
+        SyncBrokerLeaseSource,
+    )
+    from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, SyncSHMBrokerTransport
 
 type DriverBroker = (
     LeaseBroker | SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
@@ -103,18 +103,33 @@ class _ReleasableLease(Protocol):
         """Release the lease."""
 
 
+@runtime_checkable
+class _BrokerLeaseSourceShape(Protocol):
+    """Structural shape shared by ``SyncBrokerLeaseSource`` and ``AsyncBrokerLeaseSource``."""
+
+    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> Any:
+        """Acquire a lease from the source."""
+
+    def quarantine(self, lease: Any, /) -> Any:
+        """Quarantine a broken lease."""
+
+
 def _classify_driver_broker(broker: object) -> int:
     """Validate and classify a driver broker once when bound to a driver."""
     if broker is None:
         return _BROKER_NONE
     if isinstance(broker, LeaseBroker):
         return _BROKER_NATIVE
-    if isinstance(broker, SyncSHMBrokerTransport):
-        return _BROKER_SYNC_TRANSPORT
-    if isinstance(broker, AsyncSHMBrokerTransport):
-        return _BROKER_ASYNC_TRANSPORT
+    transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
+    if transport_mod is not None:
+        sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
+        if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
+            return _BROKER_SYNC_TRANSPORT
+        async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
+        if async_transport_cls is not None and isinstance(broker, async_transport_cls):
+            return _BROKER_ASYNC_TRANSPORT
     if (
-        isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
+        isinstance(broker, _BrokerLeaseSourceShape)
         and callable(broker.acquire)
         and callable(broker.quarantine)
     ):
@@ -382,14 +397,6 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
 def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
     """Return a lease to its broker using the typed broker or lease contract."""
     if broker is None or lease is None:
-        return
-    if isinstance(lease, SyncConnectionLease):
-        with contextlib.suppress(RuntimeError):
-            lease.release()
-        return
-    if isinstance(lease, AsyncConnectionLease):
-        with contextlib.suppress(RuntimeError):
-            lease.release_sync()
         return
     if isinstance(broker, LeaseBroker):
         with contextlib.suppress(RuntimeError):
