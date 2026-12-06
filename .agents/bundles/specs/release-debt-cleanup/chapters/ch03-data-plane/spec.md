@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Broker, Drivers, Dialers, Cache, and Storage"
 description: "Remove internal over-checking, dead lease shapes, native fallbacks, and copies from the Python data plane, and split its oversize modules."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,12 +16,15 @@ plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
 current_task: null
-last_verified_checkpoint: 1ec9c838
-last_reviewed_commit: null
+last_verified_checkpoint: c889d0b1
+last_reviewed_commit: c889d0b1
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T16:20:00Z"
+updated_at: "2026-12-06T16:42:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
-verified: []
+verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T16:42:00Z"
+    commit: c889d0b1
 tags:
   - cleanup
   - broker
@@ -241,7 +244,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/test_shm_lease_broker.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 28 tasks in `ch03-data-plane` are `completed` (`1ec9c838`). `ruff`, `mypy` (74 files), `pyright`, data-plane pytest (`694 passed`), and `baseline check --baseline pre-cleanup` pass (`cache_memory_get_set` ~932k ops/s, `broker_lease_checkout` ~475k ops/s); pending independent chapter review stamp.
+All 28 tasks in `ch03-data-plane` are `completed` and reviewed at `c889d0b1`. `ruff`, `mypy` (74 files), `pyright`, data-plane and purity-gate pytest suites (`694 + 132` passed), micro-benchmarks (`cache_memory_get_set` 931.8k ops/s, `broker_lease_checkout` 465.6k ops/s), and dual independent reviews pass.
 
 Provenance: [^layout-pattern].
 
