@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import ssl
 from collections.abc import Callable
 from typing import Any, Final
 from urllib.parse import quote
@@ -449,32 +448,14 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         return self._username
 
     @property
-    def database(self) -> str:
-        """Return the default database name used in `connection_kwargs()`."""
-        return self._database
-
-    @property
     def ca_pem(self) -> str | None:
         """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
         return self._ca_pem
 
     @property
-    def ssl_context(self) -> ssl.SSLContext:
-        """Return the cached `verify-full` client `ssl.SSLContext`."""
-        return self._ssl_context
-
-    @property
     def token_provider(self) -> DatabaseTokenProvider:
         """Return the `DatabaseTokenProvider` minting Aurora DSQL IAM tokens."""
         return self._token_provider
-
-    def build_tls_context(self, *, ca_pem: str | None = None) -> ssl.SSLContext:
-        """Construct a fresh `verify-full` `ssl.SSLContext` using WebPKI roots or `ca_pem`."""
-        return build_verify_full_tls_context(self._ca_pem if ca_pem is None else ca_pem)
-
-    def invalidate_token(self) -> None:
-        """Clear any cached Aurora DSQL IAM token snapshot."""
-        self._token_provider.invalidate()
 
     def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
         """Return driver-ready `PostgreSQLConfig` keyword arguments for Aurora DSQL."""
