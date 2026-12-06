@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.adapters.mysql.core import MySQLCore
 from vertebra.db.dialer import CloudSQLConfig, CloudSQLInstanceURI, aws_rds_root_ca_pem
 from vertebra.db.dialer._base import (
@@ -24,7 +25,6 @@ from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     from vertebra.db.driver import DatabaseTokenProvider
@@ -298,10 +298,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if not self.enable_iam_auth:
             return None
         opts = self._build_iam_options()
-        token_cache_cls = getattr(_vertebra, "SyncGcpTokenCache", None) if _vertebra is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = SyncGcpTokenCache(opts)
         snap = cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
@@ -313,10 +310,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if not self.enable_iam_auth:
             return None
         opts = self._build_iam_options()
-        token_cache_cls = getattr(_vertebra, "AsyncGcpTokenCache", None) if _vertebra is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = AsyncGcpTokenCache(opts)
         snap = await cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
@@ -708,8 +702,6 @@ class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True, gc=False):
     database: str | None
     query: dict[str, list[str]]
 
-
-_vertebra = import_optional("vertebra._vertebra")
 
 _ALLOWED_SSL_MODES = frozenset(
     {

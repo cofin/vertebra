@@ -604,20 +604,12 @@ def test_mssql_native_module_metadata_and_placeholder_rewriter() -> None:
         ),
     ],
 )
-@pytest.mark.parametrize("use_native", [True, False], ids=["native", "python-fallback"])
 def test_mssql_placeholder_rewriter_counts_existing_at_p_placeholders(
-    monkeypatch: pytest.MonkeyPatch,
     sql: str,
     expected_sql: str,
     expected_count: int,
-    use_native: bool,
 ) -> None:
-    """Verify native and fallback MSSQL placeholder rewriters count `@P<n>` placeholders and honor boundaries."""
-    if not use_native:
-        monkeypatch.setattr(
-            "vertebra.db.adapters.mssql.core.import_optional",
-            lambda _name: None,
-        )
+    """Verify the native MSSQL placeholder rewriter counts `@P<n>` placeholders and honors boundaries."""
     assert MSSQLCore.rewrite_placeholders(sql) == (expected_sql, expected_count)
 
 

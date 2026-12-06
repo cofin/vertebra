@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.adapters.postgres.options import (
     enforce_cloud_token_sslmode,
     merge_postgres_options,
@@ -31,7 +32,6 @@ from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
 from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
 
 __all__ = (
     "PoolerMode",
@@ -222,11 +222,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             "scopes",
             "https://www.googleapis.com/auth/sqlservice.login,https://www.googleapis.com/auth/cloud-platform",
         )
-        native_mod = import_optional("vertebra._vertebra")
-        token_cache_cls = getattr(native_mod, "SyncGcpTokenCache", None) if native_mod is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = SyncGcpTokenCache(opts)
         snap = cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
@@ -243,11 +239,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             "scopes",
             "https://www.googleapis.com/auth/sqlservice.login,https://www.googleapis.com/auth/cloud-platform",
         )
-        native_mod = import_optional("vertebra._vertebra")
-        token_cache_cls = getattr(native_mod, "AsyncGcpTokenCache", None) if native_mod is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = AsyncGcpTokenCache(opts)
         snap = await cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
