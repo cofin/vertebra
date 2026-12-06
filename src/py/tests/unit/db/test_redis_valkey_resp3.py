@@ -57,6 +57,14 @@ class _RecordingBroker:
         self.published: list[tuple[str, bytes]] = []
         self.invalidated: list[list[str]] = []
 
+    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> None:
+        """Satisfy SyncBrokerLeaseSource without issuing a lease."""
+        _ = (bind_key, worker_id)
+
+    def quarantine(self, lease: object, /) -> None:
+        """Satisfy SyncBrokerLeaseSource without quarantining."""
+        _ = lease
+
     def publish(self, channel: str, payload: bytes) -> None:
         """Record a published message on channel."""
         self.published.append((channel, bytes(payload)))
