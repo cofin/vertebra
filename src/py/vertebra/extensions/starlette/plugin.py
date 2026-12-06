@@ -144,14 +144,13 @@ class StarletteOffloadMiddleware:
 
         start_message: dict[str, Any] | None = None
         body_chunks: list[bytes] = []
-        buffering = False
 
         async def _wrapped_send(message: dict[str, Any]) -> None:
-            nonlocal buffering, start_message
+            nonlocal start_message
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 raw_hdrs = [(bytes(k), bytes(v)) for k, v in (message.get("headers") or ())]
-                if needs_cors and active_cors is not None:
+                if active_cors is not None:
                     cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
                     _append_missing_headers(raw_hdrs, _encode_asgi_headers(cors_hdrs))
                 status_code = int(message.get("status", 200))
@@ -165,27 +164,25 @@ class StarletteOffloadMiddleware:
                 )
                 if can_buffer:
                     start_message = {**message, "headers": raw_hdrs}
-                    buffering = True
                     return
                 await send({**message, "headers": raw_hdrs})
                 return
 
             if msg_type == "http.response.pathsend":
-                if buffering and start_message is not None:
-                    await send(start_message)
+                if start_message is not None:
+                    pending_start = start_message
                     start_message = None
-                    buffering = False
+                    await send(pending_start)
                 await send(message)
                 return
 
-            if msg_type == "http.response.body" and buffering:
+            if msg_type == "http.response.body" and start_message is not None:
+                pending_start = start_message
                 chunk = bytes(message.get("body", b""))
                 more_body = bool(message.get("more_body", False))
                 if more_body and not capture_openapi:
-                    assert start_message is not None
-                    await send(start_message)
                     start_message = None
-                    buffering = False
+                    await send(pending_start)
                     await send(message)
                     return
                 if chunk:
@@ -193,10 +190,9 @@ class StarletteOffloadMiddleware:
                 if more_body:
                     return
 
-                assert start_message is not None
                 full_body = b"".join(body_chunks)
-                out_headers = list(start_message["headers"])
-                status_code = int(start_message.get("status", 200))
+                out_headers = list(pending_start["headers"])
+                status_code = int(pending_start.get("status", 200))
 
                 if capture_openapi:
                     ct_bytes = _get_header_value(out_headers, b"content-type")
@@ -234,10 +230,9 @@ class StarletteOffloadMiddleware:
                     )
                 else:
                     out_body = full_body
-                await send({**start_message, "headers": out_headers})
-                await send({"type": "http.response.body", "body": out_body, "more_body": False})
                 start_message = None
-                buffering = False
+                await send({**pending_start, "headers": out_headers})
+                await send({"type": "http.response.body", "body": out_body, "more_body": False})
                 return
 
             await send(message)

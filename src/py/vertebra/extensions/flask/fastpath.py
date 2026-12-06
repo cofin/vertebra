@@ -119,10 +119,10 @@ class FastPath:
     ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
         """Dispatch an ASGI request directly through a compiled opt-in sync or async Flask view."""
         _ = send
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
         matched = self.match(method, path)
         if matched is None:

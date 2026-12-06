@@ -215,10 +215,10 @@ class FastPath:
     ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
         """Dispatch an ASGI request directly through an opt-in sync or async Django view."""
         _ = send
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
         matched = self.match(method, path)
         if matched is None:
@@ -227,7 +227,7 @@ class FastPath:
         if not _is_fastpath_enabled(compiled):
             return None
         raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
-        raw_qs = scope.get("query_string", b"") if hasattr(scope, "get") else b""
+        raw_qs = scope.get("query_string", b"")
         if raw_qs:
             qs_text = (
                 bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray, memoryview)) else str(raw_qs)
@@ -235,7 +235,7 @@ class FastPath:
             full_path = f"{path}?{qs_text}"
         else:
             full_path = path
-        raw_headers = scope.get("headers", ()) if hasattr(scope, "get") else ()
+        raw_headers = scope.get("headers", ())
         req_headers = [
             (
                 bytes(k) if isinstance(k, (bytes, bytearray, memoryview)) else str(k).encode("latin-1"),
@@ -243,7 +243,7 @@ class FastPath:
             )
             for k, v in (raw_headers or ())
         ]
-        scheme = str(scope.get("scheme", "http") if hasattr(scope, "get") else "http").lower()
+        scheme = str(scope.get("scheme", "http")).lower()
         req_obj = Request.from_parts(
             method=method,
             path=full_path,
