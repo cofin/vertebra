@@ -8,8 +8,8 @@ import time
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from vertebra.db.adapters._queue_rows import parse_headers, row_to_reservation, serialize_headers
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 from vertebra.utils.uuids import uuid4
 
@@ -497,7 +497,7 @@ class _BaseSpannerQueueStore:
             enqueued_at=now,
             idempotency_key=idem_key,
             traceparent=entry.headers.get("traceparent"),
-            headers=_serialize_headers(entry.headers),
+            headers=serialize_headers(entry.headers),
             priority=int(entry.priority),
             expires_at_ms=entry.expires_at_ms,
             completed_at_ms=entry.completed_at_ms,
@@ -1088,7 +1088,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             if existing is not None:
                 exp = existing.get("expires_at")
                 if exp is None or float(exp) > now_tx:
-                    return _row_to_reservation(existing)
+                    return row_to_reservation(existing)
                 tx.execute(
                     *_build_update_reservation(
                         key=key,
@@ -1117,7 +1117,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for ``key``, or ``None``."""
         row = self._driver.select_one_or_none(*_build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by ``expected_job_id``."""
@@ -1730,7 +1730,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             if existing is not None:
                 exp = existing.get("expires_at")
                 if exp is None or float(exp) > now_tx:
-                    return _row_to_reservation(existing)
+                    return row_to_reservation(existing)
                 await tx.execute(
                     *_build_update_reservation(
                         key=key,
@@ -1761,7 +1761,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
         row = await self._driver.select_one_or_none(
             *_build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg)
         )
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation asynchronously, optionally fenced by ``expected_job_id``."""
@@ -2054,24 +2054,6 @@ def _decode_payload(raw: Any) -> bytes:
     return text.encode("utf-8")
 
 
-def _serialize_headers(headers: dict[str, str] | None) -> str | None:
-    return encode_json(headers) if headers else None
-
-
-def _parse_headers(val: Any) -> dict[str, str]:
-    if val is None:
-        return {}
-    if isinstance(val, dict):
-        return {str(k): str(v) for k, v in val.items()}
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        parsed = decode_json(bytes(val))
-        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
-    if isinstance(val, str):
-        parsed = decode_json(val)
-        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
-    return {}
-
-
 def _normalize_status_filter(status: str | None) -> str | None:
     if status is None:
         return None
@@ -2085,7 +2067,7 @@ def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
     effective_attempt = max(1, raw_attempt + 1) if raw_status == "pending" else max(1, raw_attempt)
     locked_s = row.get("locked_until")
     sched_s = row.get("scheduled_at")
-    headers = _parse_headers(row.get("headers"))
+    headers = parse_headers(row.get("headers"))
     if row.get("idempotency_key") and "idempotency_key" not in headers:
         headers["idempotency_key"] = str(row["idempotency_key"])
     if row.get("traceparent") and "traceparent" not in headers:
@@ -2114,15 +2096,6 @@ def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
         heartbeat_at_ms=int(row["heartbeat_at_ms"]) if row.get("heartbeat_at_ms") is not None else None,
         result=_decode_payload(raw_result) if raw_result is not None else None,
         error=str(raw_error) if raw_error is not None else None,
-    )
-
-
-def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
-    return QueueReservation(
-        key=str(row["unique_key"]),
-        job_id=str(row.get("job_id") or ""),
-        task_name=str(row.get("task_name") or ""),
-        created_at_ms=int(row.get("created_at_ms") or 0),
     )
 
 

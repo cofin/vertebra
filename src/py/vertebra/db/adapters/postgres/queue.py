@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from vertebra.db.adapters._queue_rows import (
+    parse_headers,
+    parse_table_identifier,
+    row_to_reservation,
+    serialize_headers,
+    to_optional_bytes,
+    to_optional_int,
+)
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -44,42 +50,6 @@ _JOINED_ENTRY_SELECT_COLUMNS = (
 )
 
 
-def _serialize_headers(headers: dict[str, str] | None) -> str | None:
-    """Encode dictionary headers to JSON string."""
-    if not headers:
-        return None
-    return encode_json(headers)
-
-
-def _parse_headers(val: Any) -> dict[str, str]:
-    """Decode raw database headers value into a string-keyed dictionary."""
-    if val is None:
-        return {}
-    if isinstance(val, dict):
-        return {str(k): str(v) for k, v in val.items()}
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return cast("dict[str, str]", decode_json(bytes(val)))
-    if isinstance(val, str):
-        return cast("dict[str, str]", decode_json(val))
-    return {}
-
-
-def _to_optional_bytes(val: Any) -> bytes | None:
-    """Convert raw BYTEA or string value to optional bytes."""
-    if val is None:
-        return None
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return bytes(val)
-    if isinstance(val, str):
-        return val.encode("utf-8")
-    return bytes(val)
-
-
-def _to_optional_int(val: Any) -> int | None:
-    """Convert raw numeric database value to optional int."""
-    return int(val) if val is not None else None
-
-
 def _validate_positive_limit(limit: int | None) -> None:
     """Reject zero or negative limit arguments before issuing SQL."""
     if limit is not None and limit <= 0:
@@ -89,7 +59,7 @@ def _validate_positive_limit(limit: int | None) -> None:
 
 def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
     """Convert a database result dictionary into a QueueEntry."""
-    payload_bytes = _to_optional_bytes(row["payload"])
+    payload_bytes = to_optional_bytes(row["payload"])
     if payload_bytes is None:
         payload_bytes = b""
     error_val = row.get("error")
@@ -103,38 +73,16 @@ def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
         attempt=int(row["attempt"]),
         max_attempts=int(row["max_attempts"]),
         lease_until_ms=int(row.get("lease_until_ms") or 0),
-        scheduled_at_ms=_to_optional_int(row.get("scheduled_at_ms")),
-        headers=_parse_headers(row.get("headers")),
+        scheduled_at_ms=to_optional_int(row.get("scheduled_at_ms")),
+        headers=parse_headers(row.get("headers")),
         priority=int(row.get("priority") or 0),
-        expires_at_ms=_to_optional_int(row.get("expires_at_ms")),
-        completed_at_ms=_to_optional_int(row.get("completed_at_ms")),
+        expires_at_ms=to_optional_int(row.get("expires_at_ms")),
+        completed_at_ms=to_optional_int(row.get("completed_at_ms")),
         worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
-        heartbeat_at_ms=_to_optional_int(row.get("heartbeat_at_ms")),
-        result=_to_optional_bytes(row.get("result")),
+        heartbeat_at_ms=to_optional_int(row.get("heartbeat_at_ms")),
+        result=to_optional_bytes(row.get("result")),
         error=str(error_val) if error_val is not None else None,
     )
-
-
-def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
-    """Convert a database result dictionary into a QueueReservation."""
-    return QueueReservation(
-        key=str(row["unique_key"]),
-        job_id=str(row.get("job_id") or ""),
-        task_name=str(row.get("task_name") or ""),
-        created_at_ms=int(row.get("created_at_ms") or 0),
-    )
-
-
-def _parse_table_identifier(table_name: str, field_name: str) -> tuple[str | None, str]:
-    """Validate a bare or ``schema.table`` identifier and return ``(schema, bare_table)``."""
-    validated = validate_identifier(table_name, field_name)
-    parts = validated.split(".")
-    if len(parts) == 1:
-        return None, parts[0]
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    msg = f"{field_name} must be a bare or schema-qualified 'schema.table' identifier, got {table_name!r}"
-    raise ValueError(msg)
 
 
 def _build_schema_ddl(
@@ -144,7 +92,7 @@ def _build_schema_ddl(
     unique_keys_table_name: str = "vertebra_queue_unique_keys",
 ) -> str:
     """Build idempotent DDL statements creating and migrating PostgreSQL queue tables."""
-    _, bare_table = _parse_table_identifier(table_name, "table_name")
+    _, bare_table = parse_table_identifier(table_name, "table_name")
     return f"""
     CREATE TABLE IF NOT EXISTS {table_name} (
         job_id VARCHAR(64) PRIMARY KEY,
@@ -226,7 +174,7 @@ def _build_enqueue_sql_and_params(
         "ready",
         entry.scheduled_at_ms,
         entry.lease_until_ms,
-        _serialize_headers(entry.headers),
+        serialize_headers(entry.headers),
         entry.priority,
         entry.expires_at_ms,
         entry.completed_at_ms,
@@ -464,17 +412,17 @@ class _BasePostgresQueueStore:
     ) -> None:
         self._driver = driver
         self._notification_source = notification_source
-        schema, bare_table = _parse_table_identifier(table_name, "table_name")
+        schema, bare_table = parse_table_identifier(table_name, "table_name")
         self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
         if lease_table_name is not None:
-            lease_schema, lease_bare = _parse_table_identifier(lease_table_name, "lease_table_name")
+            lease_schema, lease_bare = parse_table_identifier(lease_table_name, "lease_table_name")
             self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
         else:
             self._lease_table_name = (
                 f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
             )
         if unique_keys_table_name is not None:
-            uniq_schema, uniq_bare = _parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
+            uniq_schema, uniq_bare = parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
             self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
         else:
             self._unique_keys_table_name = (
@@ -921,7 +869,7 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, SyncQueueStore):
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         row = self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
@@ -1205,7 +1153,7 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, AsyncQueueStore):
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         row = await self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
