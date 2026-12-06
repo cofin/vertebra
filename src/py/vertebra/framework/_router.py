@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
 from uuid import UUID
 
 import msgspec
@@ -22,6 +22,9 @@ from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_la
 from vertebra.framework.procedures import Procedure
 from vertebra.server._routing import PARAM_CONVERTERS
 from vertebra.server._routing import make_handler_id as _make_handler_id
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import Request
 
 __all__ = (
     "PARAM_CONVERTERS",
@@ -874,7 +877,7 @@ def _param_converter(param_type: str) -> Callable[[str], Any] | None:
     return functools.partial(_coerce_param, param_type)
 
 
-def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[Any], dict[str, Any]]:
+def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[Request], dict[str, Any]]:
     """Return a per-request path parameter extractor for one compiled route template.
 
     A request from the native router carries its matched values on `Request.path_params`; the
@@ -886,8 +889,8 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
         (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
     )
 
-    def extract(request: Any) -> dict[str, Any]:
-        matched = getattr(request, "path_params", None)
+    def extract(request: Request) -> dict[str, Any]:
+        matched = request.path_params
         if matched:
             params: dict[str, Any] = {}
             for name, convert in specs:
@@ -897,7 +900,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
                 params[name] = raw if convert is None else convert(raw)
             else:
                 return params
-        return _extract_params_from_segments(segments, getattr(request, "path", "/"))
+        return _extract_params_from_segments(segments, request.path)
 
     return extract
 

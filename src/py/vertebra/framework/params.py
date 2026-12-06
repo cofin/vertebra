@@ -19,7 +19,7 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra._vertebra import Headers
+from vertebra._vertebra import Headers, Request
 from vertebra.framework.di._core import Dependency
 from vertebra.typing import Empty, VertebraError
 from vertebra.utils.serializers import TypeAdapterPlan, ZeroCopyCodecRegistry
@@ -742,7 +742,7 @@ class RequestParams:
 
     def extract_and_validate(
         self,
-        request: Any,
+        request: Request,
         path_map: Mapping[str, Any] = _EMPTY_MAPPING,
     ) -> dict[ParamKey, Any]:
         """Extract all declared request inputs and validate non-body fields in one msgspec.convert call."""
@@ -755,25 +755,18 @@ class RequestParams:
 
         path_decls = self._path_decls
         if path_decls:
-            resolved_path: Mapping[str, Any]
-            if path_map is _EMPTY_MAPPING:
-                candidate = getattr(request, "path_params", None)
-                resolved_path = candidate if isinstance(candidate, Mapping) else _EMPTY_MAPPING
-            else:
-                resolved_path = path_map
+            resolved_path: Mapping[str, Any] = request.path_params if path_map is _EMPTY_MAPPING else path_map
             _assign_map(path_decls, resolved_path, raw, result)
 
         if self.needs_query:
-            raw_query = getattr(request, "query", None)
-            if raw_query is None:
-                raw_query = getattr(request, "query_params", None)
+            raw_query = request.query
             query_multi_decls = self._query_multi_decls
             if query_multi_decls:
                 query_multi = _parse_query_multi_dict(raw_query)
                 for wire_name, key, field_name, decl, is_seq in query_multi_decls:
                     values = query_multi.get(wire_name)
                     if values is not None:
-                        val = values if is_seq else values[-1]
+                        val: Any = values if is_seq else values[-1]
                         if field_name is None:
                             result[key] = val
                         elif raw is not None:
@@ -785,15 +778,15 @@ class RequestParams:
 
         header_decls = self._header_decls
         if header_decls:
-            headers = getattr(request, "headers", None)
+            headers = request.headers
             if len(header_decls) == 1:
                 wire_name, key, field_name, decl = header_decls[0]
-                val = _lookup_header(headers, wire_name)
-                if val is not None:
+                header_val = _lookup_header(headers, wire_name)
+                if header_val is not None:
                     if field_name is None:
-                        result[key] = val
+                        result[key] = header_val
                     elif raw is not None:
-                        raw[field_name] = val
+                        raw[field_name] = header_val
                 elif field_name is None:
                     result[key] = _resolve_missing_skip_validation(decl)
             else:
@@ -832,7 +825,7 @@ class RequestParams:
                 kwargs[decl.param_name] = decl.default if decl.default_factory is None else decl.default_factory()
         return kwargs
 
-    def _decode_body(self, request: Any) -> Any:
+    def _decode_body(self, request: Request) -> Any:
         """Decode and validate the request body using the precompiled ZeroCopyCodecRegistry plan."""
         decl = self.body_declaration
         plan = self._body_plan
@@ -841,10 +834,9 @@ class RequestParams:
 
         target_type = decl.annotation
         if target_type is RawBody or target_type in _RAW_BUFFER_TYPES:
-            raw_bytes = _extract_raw_body_bytes(request)
             if target_type is memoryview:
-                bv = getattr(request, "body_view", None)
-                return bv if bv is not None else memoryview(raw_bytes)
+                return request.body_view
+            raw_bytes = _extract_raw_body_bytes(request)
             if target_type is bytearray:
                 return bytearray(raw_bytes)
             return raw_bytes
@@ -852,8 +844,7 @@ class RequestParams:
         if plan is None:
             return None
 
-        req_ct = _lookup_header(getattr(request, "headers", None), "content-type")
-        effective_media = decl.media_type or req_ct or _DEFAULT_BODY_MEDIA_TYPE
+        effective_media = decl.media_type or _lookup_request_content_type(request)
 
         if _is_request_body_empty(request):
             if decl.has_default:
@@ -1397,135 +1388,63 @@ def _build_param_validation_error(
     )
 
 
-def _parse_query_dict(raw_query: Any) -> dict[str, Any]:
-    """Parse a raw query string, bytes, or mapping into a single-value dictionary."""
+def _parse_query_dict(raw_query: str | None) -> dict[str, str]:
+    """Parse a raw query string into a single-value dictionary."""
     if not raw_query:
         return {}
-    if isinstance(raw_query, Mapping):
-        return {str(k): v for k, v in raw_query.items()}
-    if isinstance(raw_query, bytes):
-        raw_query = raw_query.decode("utf-8", errors="replace")
-    if isinstance(raw_query, str):
-        qs = raw_query.lstrip("?")
-        if not qs:
-            return {}
-        return dict(parse_qsl(qs, keep_blank_values=True))
-    return {}
+    qs = raw_query.lstrip("?")
+    if not qs:
+        return {}
+    return dict(parse_qsl(qs, keep_blank_values=True))
 
 
-def _parse_query_multi_dict(raw_query: Any) -> dict[str, list[Any]]:
-    """Parse a raw query string, bytes, or mapping into a multi-value dictionary."""
+def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
+    """Parse a raw query string into a multi-value dictionary."""
     if not raw_query:
         return {}
-    if isinstance(raw_query, Mapping):
-        out: dict[str, list[Any]] = {}
-        for k, v in raw_query.items():
-            key = str(k)
-            if isinstance(v, list):
-                out[key] = v
-            elif isinstance(v, tuple):
-                out[key] = list(v)
-            else:
-                out[key] = [v]
-        return out
-    if isinstance(raw_query, bytes):
-        raw_query = raw_query.decode("utf-8", errors="replace")
-    if isinstance(raw_query, str):
-        qs = raw_query.lstrip("?")
-        if not qs:
-            return {}
-        out = {}
-        for k, v in parse_qsl(qs, keep_blank_values=True):
-            out.setdefault(k, []).append(v)
-        return out
-    return {}
-
-
-def _lookup_header(headers: Any, lower_key: str) -> str | None:
-    """Case-insensitively look up a header value from a mapping or tuple sequence."""
-    if headers is None:
-        return None
-    if isinstance(headers, Mapping):
-        if lower_key in headers:
-            return str(headers[lower_key])
-        for k, v in headers.items():
-            if _ascii_lower(str(k)) == lower_key:
-                return str(v)
-        return None
-    getter = getattr(headers, "get", None)
-    if callable(getter):
-        val = getter(lower_key)
-        if val is not None:
-            return str(val)
-    if isinstance(headers, Sequence):
-        for item in headers:
-            if isinstance(item, tuple | list) and len(item) == 2:
-                k, v = item
-                k_str = k.decode("latin1") if isinstance(k, bytes) else str(k)
-                if _ascii_lower(k_str) == lower_key:
-                    return v.decode("latin1") if isinstance(v, bytes) else str(v)
-    return None
-
-
-def _build_header_map(headers: Any) -> dict[str, str]:
-    """Normalize a request header collection into a lowercase-keyed dictionary."""
-    if headers is None:
+    qs = raw_query.lstrip("?")
+    if not qs:
         return {}
-    if isinstance(headers, Mapping):
-        return {_ascii_lower(str(k)): str(v) for k, v in headers.items()}
-    if isinstance(headers, Headers):
-        return headers.as_dict()
-    if isinstance(headers, Sequence):
-        out: dict[str, str] = {}
-        for item in headers:
-            if isinstance(item, tuple | list) and len(item) == 2:
-                k, v = item
-                k_str = k.decode("latin1") if isinstance(k, bytes) else str(k)
-                v_str = v.decode("latin1") if isinstance(v, bytes) else str(v)
-                out[_ascii_lower(k_str)] = v_str
-        return out
-    return {}
+    out: dict[str, list[str]] = {}
+    for k, v in parse_qsl(qs, keep_blank_values=True):
+        out.setdefault(k, []).append(v)
+    return out
 
 
-def _extract_cookies(request: Any) -> dict[str, str]:
-    """Extract cookies from the Cookie request header and optional request.cookies mapping."""
+def _lookup_header(headers: Headers, lower_key: str) -> str | None:
+    """Case-insensitively look up a header value from a native Headers collection."""
+    return headers.get(lower_key)
+
+
+def _lookup_request_content_type(request: Request | None) -> str:
+    """Return the request Content-Type header or the default ``application/json`` media type."""
+    if request is None:
+        return _DEFAULT_BODY_MEDIA_TYPE
+    return request.headers.get("content-type") or _DEFAULT_BODY_MEDIA_TYPE
+
+
+def _build_header_map(headers: Headers) -> dict[str, str]:
+    """Normalize a native Headers collection into a lowercase-keyed dictionary."""
+    return headers.as_dict()
+
+
+def _extract_cookies(request: Request) -> dict[str, str]:
+    """Extract cookies from the native request Cookie header."""
     cookies: dict[str, str] = {}
-    cookie_header = _lookup_header(getattr(request, "headers", None), "cookie")
+    cookie_header = _lookup_header(request.headers, "cookie")
     if cookie_header:
         for part in cookie_header.split(";"):
             if "=" in part:
                 k, v = part.split("=", 1)
                 cookies[k.strip()] = v.strip()
-    req_cookies = getattr(request, "cookies", None)
-    if isinstance(req_cookies, Mapping):
-        for k, v in req_cookies.items():
-            cookies[str(k)] = str(v)
     return cookies
 
 
-def _extract_raw_body_bytes(request: Any) -> bytes:
-    """Read raw body bytes from request.body_view, request.body, or request.read()."""
-    bv = getattr(request, "body_view", None)
-    if bv is not None:
-        return bytes(bv)
-    body = getattr(request, "body", None)
-    if body is None and hasattr(request, "read"):
-        body = request.read()
-    if body is None:
-        return b""
-    if isinstance(body, bytes):
-        return body
-    if isinstance(body, str):
-        return body.encode("utf-8")
-    return bytes(body)
+def _extract_raw_body_bytes(request: Request) -> bytes:
+    """Read raw body bytes from ``request.body_view``."""
+    return bytes(request.body_view)
 
 
-def _is_request_body_empty(request: Any) -> bool:
+def _is_request_body_empty(request: Request) -> bool:
     """Return True when the request carries zero body bytes."""
-    bv = getattr(request, "body_view", None)
-    if bv is not None:
-        return len(bv) == 0
-    body = getattr(request, "body", None)
-    if body is None:
-        return not hasattr(request, "read")
-    return len(body) == 0
+    return len(request.body_view) == 0

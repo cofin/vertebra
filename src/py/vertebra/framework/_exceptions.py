@@ -5,11 +5,14 @@ from __future__ import annotations
 import http
 import traceback
 from collections.abc import Callable, Mapping
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Headers, Request, Response
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
+
+if TYPE_CHECKING:
+    from vertebra.server._responses import _AsyncErrorStub
 
 __all__ = (
     "AfterExceptionHookHandler",
@@ -278,7 +281,7 @@ def get_exception_handler(
 
 
 def create_exception_response(
-    request: Any,
+    request: Request | _AsyncErrorStub | None,
     exc: Exception,
     *,
     debug: bool = False,
@@ -315,16 +318,16 @@ def create_exception_response(
 
 
 def create_debug_response(
-    request: Any,
+    request: Request | _AsyncErrorStub | None,
     exc: Exception,
 ) -> Response:
     """Build a plain-traceback debug response formatted as text/plain or application/json."""
     status = exc.status_code if isinstance(exc, HTTPException) else 500
-    method = str(getattr(request, "method", "-") or "-")
-    path = str(getattr(request, "path", "-") or "-")
+    method = (request.method or "-") if request is not None else "-"
+    path = (request.path or "-") if request is not None else "-"
     req_id = _extract_request_id(request)
     lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-    accept = _extract_header(getattr(request, "headers", None), "accept").lower()
+    accept = _extract_header(request.headers, "accept").lower() if isinstance(request, Request) else ""
 
     if "text/plain" in accept and "application/json" not in accept:
         text_body = f"{method} {path} -> {status} {type(exc).__qualname__}: {exc}\n\n{''.join(lines)}"
@@ -362,27 +365,13 @@ def _default_status_phrase(status_code: int) -> str:
         return ""
 
 
-def _extract_request_id(request: Any) -> int:
+def _extract_request_id(request: Request | _AsyncErrorStub | None) -> int:
     """Extract an integer request identifier from request, defaulting to 0 when absent."""
-    raw_id = getattr(request, "request_id", 0)
-    return int(raw_id) if raw_id is not None else 0
+    return request.request_id if request is not None else 0
 
 
-def _extract_header(headers: Any, name: str) -> str:
-    """Extract a header value case-insensitively from Headers, mappings, or pair sequences."""
-    if headers is None or isinstance(headers, (str, bytes, bytearray)):
+def _extract_header(headers: Headers | None, name: str) -> str:
+    """Extract a header value case-insensitively from a native Headers collection."""
+    if headers is None:
         return ""
-    target = name.lower()
-    items = headers.items() if hasattr(headers, "items") else headers
-    if not hasattr(items, "__iter__"):
-        return ""
-    values: list[str] = []
-    for item in items:
-        if not isinstance(item, tuple) or len(item) != 2:
-            continue
-        key, value = item
-        decoded_key = key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key)
-        if decoded_key.lower() == target:
-            decoded_value = value.decode("latin-1") if isinstance(value, (bytes, bytearray)) else str(value)
-            values.append(decoded_value)
-    return ", ".join(values)
+    return ", ".join(headers.get_all(name))

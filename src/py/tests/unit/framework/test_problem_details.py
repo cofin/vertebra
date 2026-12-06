@@ -29,6 +29,7 @@ from vertebra.framework.problem_details import (
     create_problem_details_response,
 )
 from vertebra.framework.security import PermissionDeniedError
+from vertebra.server._responses import _AsyncErrorStub
 from vertebra.utils.serializers import decode_json
 
 
@@ -62,10 +63,6 @@ class _TenantTag:
 
     def __init__(self, name: str) -> None:
         self.name = name
-
-
-class _StubRequest:
-    """Minimal request stub without request_id."""
 
 
 def _header_map(response: Response) -> dict[str, str]:
@@ -357,13 +354,16 @@ def test_problem_details_type_encoders_and_header_precedence() -> None:
         headers={"Content-Type": "application/vnd.billing.problem+json"},
     )
     custom_ct_resp = create_problem_details_response(
-        _StubRequest(),
+        None,
         custom_ct_exc,
         extra_headers={"X-Service": "billing"},
     )
     assert custom_ct_resp.request_id == 0
     assert _header_list_for(custom_ct_resp, "content-type") == ["application/vnd.billing.problem+json"]
     assert _header_map(custom_ct_resp)["x-service"] == "billing"
+
+    stub_resp = create_problem_details_response(_AsyncErrorStub(request_id=77), custom_ct_exc)
+    assert stub_resp.request_id == 77
 
 
 @pytest.mark.parametrize(

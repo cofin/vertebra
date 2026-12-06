@@ -30,6 +30,7 @@ from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
     RequestParams,
+    _lookup_request_content_type,
     compile_request_params,
     extract_param_declaration,
 )
@@ -454,7 +455,7 @@ class ProcedureRouter:
         name: str,
         payload: Any = None,
         *,
-        request: Any = None,
+        request: Request | None = None,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
     ) -> Any:
@@ -502,7 +503,7 @@ class ProcedureRouter:
             allow_lazy_seeds=True,
         ) as req_ctx:
             if guard_plans:
-                await _enforce_proc_guards(guard_plans, proc, request, req_ctx, guard_validated, active_app_ctx)
+                await _enforce_proc_guards(guard_plans, proc, request, req_ctx, guard_validated)
 
             coerced_payload = _coerce_procedure_payload(payload, proc.input_type, request=request)
 
@@ -898,30 +899,18 @@ def _compile_proc_guard_plans(
     return tuple(plans), param_decls, di_keys
 
 
-def _build_proc_request_seeds(request: Any, registry: DIRegistry) -> dict[DependencyKey, Any]:
-    """Build per-call request DI seeds for Request, Principal, and SecurityContext."""
-    seeds: dict[DependencyKey, Any] = {}
+def _build_proc_request_seeds(request: Request | None, registry: DIRegistry) -> dict[DependencyKey, Any]:
+    """Build per-call request DI seeds for native Request."""
     if request is None:
-        return seeds
-    providers = registry.providers
-    req_prov = providers.get(Request)
+        return {}
+    req_prov = registry.providers.get(Request)
     if req_prov is not None and req_prov.is_seed:
-        seeds[Request] = request
-    prin_prov = providers.get(Principal)
-    if prin_prov is not None and prin_prov.is_seed:
-        principal = getattr(request, "principal", None)
-        if principal is not None:
-            seeds[Principal] = principal
-    sec_prov = providers.get(SecurityContext)
-    if sec_prov is not None and sec_prov.is_seed:
-        sec_ctx = getattr(request, "security_context", None)
-        if sec_ctx is not None:
-            seeds[SecurityContext] = sec_ctx
-    return seeds
+        return {Request: request}
+    return {}
 
 
-async def _resolve_proc_security_context(req_ctx: DIContext, request: Any) -> SecurityContext:
-    """Resolve ``SecurityContext`` for a procedure guard from ``req_ctx`` or request attributes."""
+async def _resolve_proc_security_context(req_ctx: DIContext) -> SecurityContext:
+    """Resolve ``SecurityContext`` for a procedure guard from ``req_ctx``."""
     providers = req_ctx.registry.providers
     sec_provider = providers.get(SecurityContext)
     if sec_provider is not None and (not sec_provider.is_seed or req_ctx.has_seed(SecurityContext)):
@@ -941,29 +930,23 @@ async def _resolve_proc_security_context(req_ctx: DIContext, request: Any) -> Se
             principal = await req_ctx.solve("principal")
             return SecurityContext(principal=principal if isinstance(principal, Principal) else None)
 
-    existing_ctx = getattr(request, "security_context", None) if request is not None else None
-    if isinstance(existing_ctx, SecurityContext):
-        return existing_ctx
-    existing_principal = getattr(request, "principal", None) if request is not None else None
-    return SecurityContext(principal=existing_principal if isinstance(existing_principal, Principal) else None)
+    return SecurityContext(principal=None)
 
 
 async def _enforce_proc_guards(
     plans: tuple[_ProcGuardPlan, ...],
     proc: Procedure,
-    request: Any,
+    request: Request | None,
     req_ctx: DIContext,
     validated: Mapping[ParamKey, Any],
-    app_ctx: DIContext | None,
 ) -> None:
     """Evaluate compiled procedure guard plans inside ``req_ctx``."""
     sec_ctx: SecurityContext | None = None
-    seed_ctx = req_ctx if req_ctx is not None else app_ctx
     for plan in plans:
         guard = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
-                sec_ctx = await _resolve_proc_security_context(req_ctx, request)
+                sec_ctx = await _resolve_proc_security_context(req_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
         if not plan.args:
@@ -997,7 +980,7 @@ async def _enforce_proc_guards(
                         call_args.append(await req_ctx.solve(arg.key))
                 elif kind == "security_context" or kind == "principal":
                     if sec_ctx is None:
-                        sec_ctx = await _resolve_proc_security_context(req_ctx, request)
+                        sec_ctx = await _resolve_proc_security_context(req_ctx)
                     if kind == "security_context":
                         call_args.append(sec_ctx)
                     else:
@@ -1010,8 +993,8 @@ async def _enforce_proc_guards(
                             guard_name = getattr(guard, "__name__", repr(guard))
                             msg = f"Guard {guard_name} rejected procedure {proc.name!r}"
                             raise PermissionDeniedError(msg)
-                elif seed_ctx is not None and seed_ctx.has_seed(arg.key):
-                    call_args.append(seed_ctx.solve_sync(arg.key))
+                elif req_ctx.has_seed(arg.key):
+                    call_args.append(req_ctx.solve_sync(arg.key))
                 elif arg.has_default:
                     call_args.append(arg.default)
                 elif arg.allows_none:
@@ -1067,40 +1050,21 @@ def _infer_procedure_types(
     return inferred_in, inferred_out
 
 
-def _lookup_request_content_type(request: Any) -> str:
-    """Extract the content-type header from a request object."""
-    if request is None:
-        return "application/json"
-    headers = getattr(request, "headers", None)
-    if headers is None:
-        return "application/json"
-    get_fn = getattr(headers, "get", None)
-    if callable(get_fn):
-        val = get_fn("content-type") or get_fn("Content-Type")
-        if val:
-            return str(val)
-    return "application/json"
-
-
 def _coerce_procedure_payload(
     payload: Any,
     input_type: type[Any] | None,
     *,
-    request: Any = None,
+    request: Request | None = None,
 ) -> Any:
     """Coerce raw Request buffer, gRPC LPM frame, JSON/MsgPack bytes, or mapping payload into input_type."""
     content_type = _lookup_request_content_type(request)
     is_grpc = content_type.startswith("application/grpc")
 
     if payload is None and request is not None:
-        bv = getattr(request, "body_view", None)
-        if bv is not None and len(bv) > 0:
+        if len(request.body_view) > 0:
             plan = ZeroCopyCodecRegistry.compile(input_type)
             return plan.decode_request(request, format=content_type)
-        raw_body = getattr(request, "body", None)
-        if not raw_body:
-            return None
-        payload = raw_body
+        return None
 
     if payload is None or input_type is None:
         if payload is not None and is_grpc and isinstance(payload, bytes | bytearray | memoryview):
@@ -1111,7 +1075,7 @@ def _coerce_procedure_payload(
         return payload
 
     plan = ZeroCopyCodecRegistry.compile(input_type)
-    if hasattr(payload, "decode_msgspec") or hasattr(payload, "body_view"):
+    if isinstance(payload, Request):
         return plan.decode_request(payload, format=content_type)
 
     if isinstance(payload, bytes | bytearray | memoryview):

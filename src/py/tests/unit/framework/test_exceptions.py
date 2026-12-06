@@ -43,6 +43,7 @@ from vertebra.framework._exceptions import (
     log_traceback_opt_in,
 )
 from vertebra.framework.security import PermissionDeniedError, SecurityContext
+from vertebra.server._responses import _AsyncErrorStub
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes_with_encoders
 
@@ -56,10 +57,6 @@ class _BaseDomainToken:
 
 class _ExactDomainToken(_BaseDomainToken):
     """Subclass domain value used to verify exact-type encoder precedence."""
-
-
-class _StubRequest:
-    """Minimal synthetic request without method, path, headers, or request_id attributes."""
 
 
 def _header_map(response: Response) -> dict[str, str]:
@@ -352,14 +349,18 @@ def test_create_debug_response_content_negotiation(accept_header: str, expect_pl
         assert not any(ch in joined for ch in box_chars)
 
 
-def test_create_debug_response_stub_request_defaults() -> None:
-    """create_debug_response safely defaults missing attributes on synthetic request objects."""
+def test_create_debug_response_none_and_async_error_stub() -> None:
+    """create_debug_response handles None and _AsyncErrorStub request carriers."""
     exc = _raise_runtime_error("stub-boom")
-    response = create_debug_response(_StubRequest(), exc)
-    assert response.status == 500
-    assert response.request_id == 0
-    payload = decode_json(response.body)
-    assert payload["request"] == {"method": "-", "path": "-", "request_id": 0}
+    none_response = create_debug_response(None, exc)
+    assert none_response.status == 500
+    assert none_response.request_id == 0
+    assert decode_json(none_response.body)["request"] == {"method": "-", "path": "-", "request_id": 0}
+
+    stub_response = create_debug_response(_AsyncErrorStub(request_id=12, method="DELETE", path="/items/1"), exc)
+    assert stub_response.status == 500
+    assert stub_response.request_id == 12
+    assert decode_json(stub_response.body)["request"] == {"method": "DELETE", "path": "/items/1", "request_id": 12}
 
 
 def test_log_traceback_opt_in_marker() -> None:

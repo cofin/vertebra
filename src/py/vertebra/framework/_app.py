@@ -867,7 +867,7 @@ class Vertebra:
                         stack.enter_context(cast("contextlib.AbstractContextManager[Any]", cm))
             yield
 
-    async def call_procedure(self, name: str, payload: Any = None, *, request: Any = None) -> Any:
+    async def call_procedure(self, name: str, payload: Any = None, *, request: Request | None = None) -> Any:
         """Invoke a registered RPC Procedure by name using the application's DI registry and app context."""
         return await self._procedure_router.call(
             name,
@@ -1301,27 +1301,21 @@ class Vertebra:
         proc_name = bound.name
 
         async def _rpc_http_handler(request: Request) -> Any:
-            has_zero_copy = hasattr(request, "decode_msgspec") or hasattr(request, "body_view")
-            payload = None if has_zero_copy else (getattr(request, "body", None) or None)
             result = await self._procedure_router.call(
                 proc_name,
-                payload,
+                None,
                 request=request,
                 di_registry=self._dependency_registry,
                 app_di_context=self._dependency_context,
             )
-            headers_obj = getattr(request, "headers", None)
-            req_ct = (
-                headers_obj.get("content-type") if headers_obj is not None and hasattr(headers_obj, "get") else None
-            )
-            if req_ct and str(req_ct).startswith("application/grpc"):
-                ct_str = str(req_ct)
-                frame_mv = encode_grpc_frame_into(result, format=ct_str)
+            req_ct = request.headers.get("content-type")
+            if req_ct and req_ct.startswith("application/grpc"):
+                frame_mv = encode_grpc_frame_into(result, format=req_ct)
                 return Response.from_buffer(
                     200,
                     frame_mv,
-                    [("content-type", ct_str), ("grpc-status", "0")],
-                    getattr(request, "request_id", 0),
+                    [("content-type", req_ct), ("grpc-status", "0")],
+                    request.request_id,
                 )
             return result
 

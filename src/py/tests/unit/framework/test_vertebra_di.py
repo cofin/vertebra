@@ -67,15 +67,6 @@ class _PluginService:
         self.tag = tag
 
 
-class _FakeRpcRequest:
-    """Minimal request stub for invoking _rpc_http_handler directly."""
-
-    def __init__(self, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
-        self.body = body
-        self.headers = headers or {}
-        self.request_id = 1
-
-
 _EXPECTED_NEW_EXPORTS: tuple[str, ...] = (
     "Body",
     "BodyKwarg",
@@ -585,7 +576,7 @@ def test_rpc_http_handler_typed_request_and_di_v3_resolution() -> None:
         direct_res = await app.call_procedure("fetch_info")
         assert direct_res == {"label": "rpc-1", "has_request": False}
 
-        http_res = await rpc_route.handler(_FakeRpcRequest())
+        http_res = await rpc_route.handler(Request.from_parts("POST", "/_rpc/fetch_info"))
         assert http_res == {"label": "rpc-1", "has_request": True}
 
         assert enters == 1

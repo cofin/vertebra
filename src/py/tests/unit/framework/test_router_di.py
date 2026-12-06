@@ -43,6 +43,7 @@ from vertebra.framework.procedures import (
     subscription,
 )
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, requires_role
+from vertebra.utils.serializers import encode_grpc_frame_into, encode_json_bytes
 
 
 class Repo:
@@ -83,15 +84,19 @@ class CreateItemOutput(msgspec.Struct, frozen=True):
     summary: str
 
 
-class FakeRequest:
-    """Minimal request double carrying headers without a body."""
-
-    def __init__(self, label: str = "req-1") -> None:
-        """Initialize request double with label and empty JSON headers."""
-        self.label = label
-        self.headers: dict[str, str] = {"content-type": "application/json"}
-        self.body: bytes = b""
-        self.body_view: memoryview | None = None
+def _make_rpc_request(
+    label: str = "req-1",
+    *,
+    path: str = "/_rpc/call",
+    body: bytes = b"",
+    headers: list[tuple[str, str]] | None = None,
+) -> Request:
+    """Build a native Request carrying an identifying header for procedure tests."""
+    all_headers: list[tuple[str, str]] = [("content-type", "application/json"), ("x-req-label", label)]
+    if headers:
+        all_headers = [pair for pair in all_headers if pair[0] not in {k.lower() for k, _ in headers}]
+        all_headers.extend(headers)
+    return Request.from_parts("POST", path, body, headers=all_headers)
 
 
 @provide(key="repo", scope="request")
@@ -290,7 +295,7 @@ def test_controller_procedures_resolve_constructor_injection_end_to_end() -> Non
 
         @query(name="items.describe")
         async def describe(self, item: CreateItemInput, req: Request) -> CreateItemOutput:
-            return CreateItemOutput(summary=f"{self.repo.label}:{item.title}:{getattr(req, 'label', '')}")
+            return CreateItemOutput(summary=f"{self.repo.label}:{item.title}:{req.headers.get('x-req-label') or ''}")
 
     router = ProcedureRouter()
     router.register(ItemProcedureController)
@@ -300,8 +305,8 @@ def test_controller_procedures_resolve_constructor_injection_end_to_end() -> Non
     assert proc.output_type is CreateItemOutput
 
     async def _run() -> None:
-        first = await router.call("items.describe", {"title": "alpha"}, request=FakeRequest("r1"))
-        second = await router.call("items.describe", {"title": "beta"}, request=FakeRequest("r2"))
+        first = await router.call("items.describe", {"title": "alpha"}, request=_make_rpc_request("r1"))
+        second = await router.call("items.describe", {"title": "beta"}, request=_make_rpc_request("r2"))
         assert first == CreateItemOutput(summary="req-1:alpha:r1")
         assert second == CreateItemOutput(summary="req-2:beta:r2")
 
@@ -354,13 +359,13 @@ def test_procedure_router_call_generators_request_seed_and_app_scope() -> None:
     ) -> str:
         events.append(f"call-{payload.title}")
         assert not session.closed
-        return f"{app_repo.label}|{session.name}|{audit.tag}|{payload.title}|{getattr(req, 'label', '')}"
+        return f"{app_repo.label}|{session.name}|{audit.tag}|{payload.title}|{req.headers.get('x-req-label') or ''}"
 
     assert router.procedures["create_item"].input_type is CreateItemInput
 
     async def _run() -> None:
-        res1 = await router.call("create_item", {"title": "one"}, request=FakeRequest("r1"))
-        res2 = await router.call("create_item", {"title": "two"}, request=FakeRequest("r2"))
+        res1 = await router.call("create_item", {"title": "one"}, request=_make_rpc_request("r1"))
+        res2 = await router.call("create_item", {"title": "two"}, request=_make_rpc_request("r2"))
 
         assert res1 == "app-1|req-session|handler-audit|one|r1"
         assert res2 == "app-1|req-session|handler-audit|two|r2"
@@ -459,7 +464,7 @@ def test_procedure_router_disables_implicit_name_di_and_reserved_request_kwargs(
     def unannotated_request(request: Any = "z") -> Any:
         return request
 
-    result = asyncio.run(router.call(proc_name, request=FakeRequest("req-ignored")))
+    result = asyncio.run(router.call(proc_name, request=_make_rpc_request("req-ignored")))
     assert result == expected_value
 
 
@@ -531,7 +536,7 @@ def test_procedure_router_teardown_on_exception_and_optional_request_seed() -> N
 
     @router.query()
     async def optional_req(req: Request | None = None) -> str:
-        return "none" if req is None else getattr(req, "label", "present")
+        return "none" if req is None else (req.headers.get("x-req-label") or "present")
 
     async def _run() -> None:
         with pytest.raises(RuntimeError, match="simulated-failure"):
@@ -539,7 +544,7 @@ def test_procedure_router_teardown_on_exception_and_optional_request_seed() -> N
 
         assert events == ["enter-session", "body-s1", "exit-session"]
         assert await router.call("optional_req") == "none"
-        assert await router.call("optional_req", request=FakeRequest("req-opt")) == "req-opt"
+        assert await router.call("optional_req", request=_make_rpc_request("req-opt")) == "req-opt"
 
     asyncio.run(_run())
 
@@ -625,7 +630,16 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
         events.append(f"guard:{audit_flag}:{proc.name}:{proc.opt.get('tier')}:{ctx.scope}")
         return audit_flag == "allowed"
 
-    router = ProcedureRouter(dependencies=[make_flag, make_handler_only], opt={"tier": "gold"})
+    @provide("request", key=SecurityContext)
+    def make_security_context(req: Request) -> SecurityContext:
+        if req.headers.get("x-role") == "admin":
+            return SecurityContext(principal=Principal(subject="alice", roles=frozenset({"admin"})))
+        return SecurityContext(principal=None)
+
+    router = ProcedureRouter(
+        dependencies=[make_flag, make_handler_only, make_security_context],
+        opt={"tier": "gold"},
+    )
 
     @router.mutation(guards=[requires_role("admin"), di_guard])
     async def update_item(payload: CreateItemInput, ctx: DIContext) -> str:
@@ -647,15 +661,12 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
         return "unreachable"
 
     async def _run() -> None:
-        unauth_req = FakeRequest("unauth")
+        unauth_req = _make_rpc_request("unauth")
         with pytest.raises(PermissionDeniedError):
             await router.call("update_item", b"{invalid-json", request=unauth_req)
         assert events == []
 
-        admin_req = FakeRequest("admin")
-        cast("Any", admin_req).security_context = SecurityContext(
-            principal=Principal(subject="alice", roles=frozenset({"admin"}))
-        )
+        admin_req = _make_rpc_request("admin", headers=[("x-role", "admin")])
         result = await router.call("update_item", {"title": "widget"}, request=admin_req)
         assert result == "widget"
         assert events == [
@@ -666,5 +677,36 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
 
         with pytest.raises(DIScopeError):
             await bad_router.call("bad_proc")
+
+    asyncio.run(_run())
+
+
+def test_procedure_router_decodes_json_and_grpc_request_bodies() -> None:
+    """ProcedureRouter decodes JSON and gRPC framed bodies directly from native Request."""
+    router = ProcedureRouter()
+
+    @router.mutation()
+    async def echo_item(payload: CreateItemInput) -> CreateItemOutput:
+        return CreateItemOutput(summary=f"{payload.title}:{payload.count}")
+
+    async def _run() -> None:
+        json_req = Request.from_parts(
+            "POST",
+            "/_rpc/echo_item",
+            encode_json_bytes({"title": "bolt", "count": 4}),
+            headers=[("content-type", "application/json")],
+        )
+        assert await router.call("echo_item", request=json_req) == CreateItemOutput(summary="bolt:4")
+
+        grpc_frame = bytes(
+            encode_grpc_frame_into(CreateItemInput(title="nut", count=9), format="application/grpc+json")
+        )
+        grpc_req = Request.from_parts(
+            "POST",
+            "/vertebra.rpc.ProcedureService/echo_item",
+            grpc_frame,
+            headers=[("content-type", "application/grpc+json")],
+        )
+        assert await router.call("echo_item", request=grpc_req) == CreateItemOutput(summary="nut:9")
 
     asyncio.run(_run())
