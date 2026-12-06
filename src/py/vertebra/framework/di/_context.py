@@ -460,7 +460,7 @@ class DIContext:
             msg = f"Provider {format_dependency_key(key)} has no callable fn"
             raise DIException(msg)
 
-        if not (plan.dep_params or plan.seed_params or plan.request_params or plan.default_params):
+        if not plan.has_params:
             result = dep()
         else:
             cache = local_cache if local_cache is not None else ({} if plan.dep_params else None)
@@ -474,8 +474,8 @@ class DIContext:
                     seed_key,
                     mode,
                     fallback,
-                    parent=parent,
-                    seeds=seeds,
+                    parent,
+                    seeds,
                 )
                 if include_seed:
                     kwargs[param_name] = resolved_seed
@@ -834,7 +834,12 @@ class DIContext:
             msg = f"Cannot resolve async dependency {format_dependency_key(plan.key)} synchronously"
             raise DIScopeError(msg)
 
-        cell = owner._get_or_create_cell(plan.key)
+        cell = owner._cells.get(plan.key)
+        if cell is not None and cell._state == _CELL_READY:
+            return cell._value
+
+        if cell is None:
+            cell = owner._get_or_create_cell(plan.key)
         return cell.get_or_init_sync(lambda: owner._instantiate_sync(plan, registry))
 
     async def _resolve_plan_async(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
@@ -847,70 +852,35 @@ class DIContext:
                 return owner._seeds[plan.key]
             raise MissingSeedError(plan.key, scope=owner._scope)
 
-        cell = owner._get_or_create_cell(plan.key)
+        cell = owner._cells.get(plan.key)
+        if cell is not None and cell._state == _CELL_READY:
+            return cell._value
+
+        if cell is None:
+            cell = owner._get_or_create_cell(plan.key)
 
         async def _factory() -> Any:
             return await owner._instantiate_async(plan, registry)
 
         return await cell.get_or_init_async(_factory)
 
-    def _resolve_seed_param(
-        self,
-        seed_key: DependencyKey,
-        registry: DIRegistry,
-        mode: int,
-        fallback: Any,
-    ) -> tuple[bool, Any]:
-        """Resolve one seed parameter against its owning scope or apply its configured fallback."""
-        seed_plan = registry.get_plan(seed_key)
-        owner = self._find_scope_owner(seed_plan.scope_index, seed_key)
-        if seed_key in owner._seeds:
-            return True, owner._seeds[seed_key]
-        if mode == 1:
-            return True, fallback
-        if mode == 2:
-            return False, None
-        raise MissingSeedError(seed_key, scope=owner._scope)
-
-    def _build_kwargs_sync(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
-        """Collect resolved dependency, seed, request-param, and default kwargs synchronously."""
+    def _build_non_dep_kwargs(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
+        """Collect default, seed, and request-param kwargs shared across sync and async instantiation."""
         kwargs: dict[str, Any] = {}
         for param_name, default_val in plan.default_params:
             kwargs[param_name] = default_val
         for param_name, seed_key, mode, fallback in plan.seed_specs:
-            include_seed, resolved_seed = self._resolve_seed_param(seed_key, registry, mode, fallback)
+            include_seed, resolved_seed = _resolve_seed_fast(
+                registry,
+                self._scope_index,
+                seed_key,
+                mode,
+                fallback,
+                self._parent,
+                self._seeds,
+            )
             if include_seed:
                 kwargs[param_name] = resolved_seed
-        for param_name, dep_key in plan.dep_params:
-            dep_plan = registry.get_plan(dep_key)
-            kwargs[param_name] = self._resolve_plan_sync(dep_plan, registry)
-        for decl in plan.request_params:
-            found = self._lookup_request_param(decl.param_key)
-            if found is not _MISSING:
-                kwargs[decl.param_name] = found
-            elif decl.has_default:
-                if decl.default_factory is None:
-                    kwargs[decl.param_name] = decl.default
-            else:
-                msg = (
-                    f"Missing request parameter {decl.param_key!r} for provider "
-                    f"{format_dependency_key(plan.key)} parameter {decl.param_name!r}"
-                )
-                raise DIScopeError(msg)
-        return kwargs
-
-    async def _build_kwargs_async(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
-        """Collect resolved dependency, seed, request-param, and default kwargs asynchronously."""
-        kwargs: dict[str, Any] = {}
-        for param_name, default_val in plan.default_params:
-            kwargs[param_name] = default_val
-        for param_name, seed_key, mode, fallback in plan.seed_specs:
-            include_seed, resolved_seed = self._resolve_seed_param(seed_key, registry, mode, fallback)
-            if include_seed:
-                kwargs[param_name] = resolved_seed
-        for param_name, dep_key in plan.dep_params:
-            dep_plan = registry.get_plan(dep_key)
-            kwargs[param_name] = await self._resolve_plan_async(dep_plan, registry)
         for decl in plan.request_params:
             found = self._lookup_request_param(decl.param_key)
             if found is not _MISSING:
@@ -934,15 +904,19 @@ class DIContext:
             msg = f"Provider {format_dependency_key(plan.key)} has no callable fn"
             raise DIException(msg)
 
-        has_params = bool(plan.dep_params or plan.seed_params or plan.request_params or plan.default_params)
-        kwargs = self._build_kwargs_sync(plan, registry) if has_params else None
+        kwargs: dict[str, Any] | None = None
+        if plan.has_params:
+            built = self._build_non_dep_kwargs(plan, registry)
+            for param_name, dep_key in plan.dep_params:
+                built[param_name] = self._resolve_plan_sync(registry.get_plan(dep_key), registry)
+            kwargs = built
 
         if provider.is_generator:
             gen, value = _enter_sync_generator(plan.key, dep, kwargs)
             self._append_teardown(_TeardownEntry(generator=gen, is_async=False))
             return value
 
-        return _invoke_callable(dep, kwargs)
+        return dep(**kwargs) if kwargs else dep()
 
     async def _instantiate_async(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Invoke a sync, async, generator, or threaded provider and register any teardown on ``self``."""
@@ -952,11 +926,15 @@ class DIContext:
             msg = f"Provider {format_dependency_key(plan.key)} has no callable fn"
             raise DIException(msg)
 
-        has_params = bool(plan.dep_params or plan.seed_params or plan.request_params or plan.default_params)
-        kwargs = await self._build_kwargs_async(plan, registry) if has_params else None
+        kwargs: dict[str, Any] | None = None
+        if plan.has_params:
+            built = self._build_non_dep_kwargs(plan, registry)
+            for param_name, dep_key in plan.dep_params:
+                built[param_name] = await self._resolve_plan_async(registry.get_plan(dep_key), registry)
+            kwargs = built
 
         if provider.is_async_generator:
-            agen: AsyncGenerator[Any, Any] = _invoke_callable(dep, kwargs)
+            agen: AsyncGenerator[Any, Any] = dep(**kwargs) if kwargs else dep()
             try:
                 value = await anext(agen)
             except StopAsyncIteration as exc:
@@ -966,7 +944,7 @@ class DIContext:
             return value
 
         if provider.is_async:
-            return await _invoke_callable(dep, kwargs)
+            return await (dep(**kwargs) if kwargs else dep())
 
         if provider.is_generator:
             if provider.sync_to_thread:
@@ -991,7 +969,7 @@ class DIContext:
             bound = functools.partial(dep, **kwargs) if kwargs else dep
             return await asyncio.to_thread(call_ctx.run, bound)
 
-        return _invoke_callable(dep, kwargs)
+        return dep(**kwargs) if kwargs else dep()
 
     def _close_sync(self, exc: BaseException | None) -> None:
         """Unwind all entered sync generators independently in LIFO order, grouping multiple errors."""
@@ -1111,11 +1089,10 @@ def _resolve_seed_fast(
     seed_key: DependencyKey,
     mode: int,
     fallback: Any,
-    *,
     parent: DIContext | None,
     seeds: Mapping[DependencyKey, Any] | None,
 ) -> tuple[bool, Any]:
-    """Resolve one seed parameter on the zero-allocation fast path or apply its configured fallback."""
+    """Resolve one seed parameter against its owning scope or apply its configured fallback."""
     seed_plan = registry.get_plan(seed_key)
     if seed_plan.scope_index > scope_index:
         msg = (
@@ -1146,20 +1123,13 @@ def _resolve_seed_fast(
     raise MissingSeedError(seed_key, scope=target_scope_name)
 
 
-def _invoke_callable(fn: Callable[..., Any], kwargs: dict[str, Any] | None) -> Any:
-    """Invoke ``fn`` directly when ``kwargs`` is empty, or unpack ``kwargs``."""
-    if kwargs:
-        return fn(**kwargs)
-    return fn()
-
-
 def _enter_sync_generator(
     key: DependencyKey,
     fn: Callable[..., Any],
     kwargs: dict[str, Any] | None,
 ) -> tuple[Generator[Any, Any, Any], Any]:
     """Instantiate and advance a sync generator provider to its first yielded value."""
-    gen: Generator[Any, Any, Any] = _invoke_callable(fn, kwargs)
+    gen: Generator[Any, Any, Any] = fn(**kwargs) if kwargs else fn()
     try:
         value = next(gen)
     except StopIteration as exc:

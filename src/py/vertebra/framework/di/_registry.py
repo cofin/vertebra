@@ -98,6 +98,8 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     """True when this provider or any transitive dependency opts into ``sync_to_thread``."""
     seed_specs: tuple[tuple[str, DependencyKey, int, Any], ...] = ()
     """Absence fallback policies for each entry in ``seed_params``."""
+    has_params: bool = False
+    """True when the provider requires any dependency, seed, request, or default kwargs."""
 
 
 class DIRegistry:
@@ -431,19 +433,23 @@ class DIRegistry:
             )
             self_requires_thread = bool(provider.sync_to_thread) and not provider.is_async and not provider.is_seed
             requires_thread = self_requires_thread or any(child.requires_thread for child in child_plans)
+            seed_entries = seed_params_by_key[key]
+            request_entries = request_params_by_key[key]
+            default_entries = default_params_by_key[key]
             compiled_plans[key] = ProviderPlan(
                 key=key,
                 provider=provider,
                 scope_index=self._scope_indices[provider.scope],
                 bindings=bindings_by_key[key],
                 dep_params=dep_entries,
-                seed_params=seed_params_by_key[key],
-                request_params=request_params_by_key[key],
-                default_params=default_params_by_key[key],
+                seed_params=seed_entries,
+                request_params=request_entries,
+                default_params=default_entries,
                 is_subgraph_async=is_subgraph_async,
                 is_subgraph_generator=is_subgraph_generator,
                 requires_thread=requires_thread,
                 seed_specs=seed_specs_by_key[key],
+                has_params=bool(dep_entries or seed_entries or request_entries or default_entries),
             )
 
         self._plans.clear()
