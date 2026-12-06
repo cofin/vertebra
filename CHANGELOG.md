@@ -13,6 +13,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 - Removed buffered batch dispatch (`async_mode`, `batch_timeout`, and the unused `handlers` parameter) from `vertebra.server._dispatch.dispatch_batch`, along with the internal test-only helpers `_call_handler`, `_handler_meta`, `_resolve_handler_args`, and `build_error_response`. `dispatch_batch` now always submits responses asynchronously through `submit`, `submit_raw`, or native batch submission.
 - Removed the `vr_cls` parameter from `create_exception_response`, `create_debug_response`, `create_problem_details_response`, `dispatch_batch`, `handle_exception_sync`, `handle_exception_async`, `apply_before_send_sync`, `apply_before_send_async`, and internal response-coercion and dispatch helpers; these paths now construct native `Response` instances directly, and custom `coerce_response` callbacks take `(raw, request_id, *, status_code=...)`.
+- Removed `vertebra.utils.deprecation` (`DeprecatedKind`, `deprecated`, `warn_deprecation`) and unused internal utilities across `vertebra.utils.config_tools` (`parse_pyproject_config`, `normalize_connection_config`, `parse_mysql_dsn`, `resolve_config_sync`, `resolve_config_async`), `vertebra.utils.type_guards` (`DictProtocol`, `has_dict_attribute`, `is_dict_row`, `is_mapping_like`, `is_iterable_parameters`), `vertebra.utils.type_converters` (`should_json_encode_sequence`, `DEFAULT_SPECIAL_CHARS`), and `vertebra.utils.module_loader` (`resolve_optional_attr`) (PA-03).
 
 ## 0.11.0
 
