@@ -40,20 +40,6 @@ __all__ = (
     "validate_cockroach_cluster",
 )
 
-_CLOUD_TLS_TOKEN_PROVIDERS = (
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
-    AzureEntraTokenProvider,
-)
-
-_VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
-_PLAINTEXT_CAPABLE_SSLMODES = frozenset({"disable", "allow", "prefer"})
-_VALID_CHANNEL_BINDINGS = frozenset({"prefer", "require", "disable"})
-_VALID_POOLER_MODES = frozenset({"direct", "transaction", "session", "statement", "auto"})
-_VALID_CLOUD_IP_TYPES = frozenset({"PUBLIC", "PRIVATE", "PSC"})
-_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
-_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
-
 
 class ParsedPostgresDsn(msgspec.Struct, frozen=True):
     """Structured decomposition of either a PostgreSQL URI or libpq conninfo string."""
@@ -422,6 +408,19 @@ def enforce_cloud_token_sslmode(token_provider: object, hosts: Iterable[str], ex
         raise ImproperConfigurationError(msg)
 
 
+def normalize_pem_bytes(value: Any, *, field_name: str = "ca_pem") -> bytes:
+    """Normalize an inline PEM string or byte buffer into validated UTF-8 bytes."""
+    if isinstance(value, bytes):
+        if b"\x00" in value or not value.strip():
+            raise ImproperConfigurationError(f"PostgreSQL {field_name} must be non-empty and free of NUL bytes")
+        return value
+    if isinstance(value, str):
+        if "\x00" in value or not value.strip():
+            raise ImproperConfigurationError(f"PostgreSQL {field_name} must be non-empty and free of NUL bytes")
+        return value.encode("utf-8")
+    raise ImproperConfigurationError(f"PostgreSQL {field_name} must be str or bytes, got {type(value).__name__}")
+
+
 def build_native_client_options(
     config: PostgreSQLConfig,
     *,
@@ -433,497 +432,143 @@ def build_native_client_options(
     active_env = os.environ if env is None else env
     raw_dsn = dsn if dsn is not None else config.dsn
     parsed = parse_postgres_dsn(raw_dsn)
-
     explicit: dict[str, Any] = dict(overrides)
-    if "user" in explicit and explicit["user"] == "":
-        raise ImproperConfigurationError("user cannot be an empty string")
-    if parsed.explicit_empty_user and "user" not in explicit:
-        raise ImproperConfigurationError("DSN user cannot be an empty string")
-    if ("database" in explicit and explicit["database"] == "") or ("dbname" in explicit and explicit["dbname"] == ""):
-        raise ImproperConfigurationError("database cannot be an empty string")
-    if parsed.explicit_empty_database and "database" not in explicit and "dbname" not in explicit:
-        raise ImproperConfigurationError("DSN dbname/database cannot be an empty string")
-
-    user_val = _resolve_scalar(
-        explicit,
-        parsed.params,
-        {},
-        explicit_keys=("user",),
-        dsn_keys=("user",),
-    )
-    if user_val is None:
-        user_val = parsed.user
-    if user_val is None and active_env.get("PGUSER"):
-        user_val = active_env["PGUSER"]
-    if user_val is None:
-        user_val = _resolve_os_username()
-    user_str = str(user_val)
-    if not user_str:
-        raise ImproperConfigurationError("PostgreSQL user cannot be empty")
-
-    db_val = _resolve_scalar(
-        explicit,
-        parsed.params,
-        {},
-        explicit_keys=("database", "dbname"),
-        dsn_keys=("dbname", "database"),
-    )
-    if db_val is None:
-        db_val = parsed.database
-    if db_val is None and active_env.get("PGDATABASE"):
-        db_val = active_env["PGDATABASE"]
-    if db_val is None:
-        db_val = user_str
-    db_str = str(db_val)
-    if not db_str:
-        raise ImproperConfigurationError("PostgreSQL database cannot be empty")
-
-    password_val = _resolve_scalar(
-        explicit,
-        parsed.params,
-        {},
-        explicit_keys=("password",),
-        dsn_keys=("password",),
-    )
-    if password_val is None:
-        password_val = parsed.password
-    if password_val is None and active_env.get("PGPASSWORD"):
-        password_val = active_env["PGPASSWORD"]
-    password_str = None if password_val is None else str(password_val)
-
-    explicit_sslmode = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("sslmode",),
-        dsn_keys=("sslmode",),
-        env_key="PGSSLMODE",
-    )
-    if explicit_sslmode is not None:
-        explicit_sslmode = str(explicit_sslmode).strip().lower()
-        if explicit_sslmode not in _VALID_SSLMODES:
-            raise ImproperConfigurationError(f"Unsupported PostgreSQL sslmode: {explicit_sslmode!r}")
-
-    targets = _resolve_targets(
-        parsed,
-        explicit,
-        active_env,
-        explicit_sslmode=explicit_sslmode,
-    )
 
     token_provider = explicit.get("token_provider", config.token_provider)
     if isinstance(token_provider, AzureEntraTokenProvider):
         token_provider = token_provider.with_default_scope(AZURE_POSTGRES_SCOPE)
 
-    enforce_cloud_token_sslmode(
-        token_provider,
-        (target.host for target in targets if not target.is_unix),
-        explicit_sslmode,
-    )
-    upgrades_remote_default = explicit_sslmode is None and isinstance(token_provider, _CLOUD_TLS_TOKEN_PROVIDERS)
-    has_remote_target = False
-    resolved_targets: list[PostgresTarget] = []
-    for target in targets:
-        if not target.is_unix and not is_loopback_host(target.host):
-            has_remote_target = True
-            if upgrades_remote_default:
-                target = msgspec.structs.replace(target, sslmode="verify-full")
-        resolved_targets.append(target)
-    targets = tuple(resolved_targets)
-    primary = targets[0]
-
-    if password_str is None and token_provider is not None:
-        password_str = str(token_provider.resolve_sync())
-
-    channel_binding_raw = _resolve_scalar(
+    target_opts = _resolve_target_options(config, parsed, explicit, active_env, token_provider=token_provider)
+    auth_opts = _resolve_auth_options(config, parsed, explicit, active_env, token_provider=token_provider)
+    tls_opts = _resolve_tls_options(
+        config,
+        parsed,
         explicit,
-        parsed.params,
         active_env,
-        explicit_keys=("channel_binding",),
-        dsn_keys=("channel_binding",),
-        env_key="PGCHANNELBINDING",
+        target_opts=target_opts,
+        token_provider=token_provider,
     )
-    channel_binding = str(channel_binding_raw).strip().lower() if channel_binding_raw is not None else "prefer"
-    if channel_binding not in _VALID_CHANNEL_BINDINGS:
-        raise ImproperConfigurationError(f"Unsupported PostgreSQL channel_binding policy: {channel_binding!r}")
-    if primary.sslmode == "disable" and channel_binding == "require":
-        raise ImproperConfigurationError("channel_binding='require' is incompatible with sslmode='disable'")
-
-    ca_pem: bytes | None = None
-    if explicit.get("ca_pem") is not None:
-        ca_pem = normalize_pem_bytes(explicit["ca_pem"], field_name="ca_pem")
-    else:
-        ca_path = _resolve_scalar(
-            explicit,
-            parsed.params,
-            {},
-            explicit_keys=("sslrootcert",),
-            dsn_keys=("sslrootcert", "ssl_ca", "sslca"),
-        )
-        if ca_path is not None:
-            ca_pem = _read_pem_file(str(ca_path), field_name="sslrootcert")
-        elif config.ca_pem is not None:
-            ca_pem = normalize_pem_bytes(config.ca_pem, field_name="ca_pem")
-        elif active_env.get("PGSSLROOTCERT"):
-            ca_pem = _read_pem_file(str(active_env["PGSSLROOTCERT"]), field_name="sslrootcert")
-
-    if ca_pem is None and has_remote_target and isinstance(token_provider, AwsRdsIamTokenProvider):
-        ca_pem = aws_rds_root_ca_pem().encode("utf-8")
-
-    client_cert_pem: bytes | None = explicit.get("client_cert_pem")
-    if client_cert_pem is None:
-        cert_path = _resolve_scalar(
-            explicit,
-            parsed.params,
-            active_env,
-            explicit_keys=("sslcert",),
-            dsn_keys=("sslcert", "ssl_cert"),
-            env_key="PGSSLCERT",
-        )
-        if cert_path is not None:
-            client_cert_pem = _read_pem_file(str(cert_path), field_name="sslcert")
-
-    client_key_pem: bytes | None = explicit.get("client_key_pem")
-    if client_key_pem is None:
-        key_path = _resolve_scalar(
-            explicit,
-            parsed.params,
-            active_env,
-            explicit_keys=("sslkey",),
-            dsn_keys=("sslkey", "ssl_key"),
-            env_key="PGSSLKEY",
-        )
-        if key_path is not None:
-            client_key_pem = _read_pem_file(str(key_path), field_name="sslkey")
-
-    server_name_raw = _resolve_scalar(
+    pool_opts = _resolve_pool_options(
+        config,
+        parsed,
         explicit,
-        parsed.params,
         active_env,
-        explicit_keys=("server_name",),
-        dsn_keys=("server_name", "sslservername"),
+        alloydb_instance_uri=target_opts.alloydb_instance_uri,
     )
-    server_name = str(server_name_raw) if server_name_raw is not None else None
-
-    connect_timeout_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("connect_timeout",),
-        dsn_keys=("connect_timeout",),
-        env_key="PGCONNECT_TIMEOUT",
-    )
-    connect_timeout = (
-        _parse_float(connect_timeout_raw, field_name="connect_timeout", positive=True)
-        if connect_timeout_raw is not None
-        else 10.0
-    )
-
-    app_name_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("application_name",),
-        dsn_keys=("application_name",),
-        env_key="PGAPPNAME",
-    )
-    application_name = str(app_name_raw) if app_name_raw is not None else config.application_name
-
-    keepalives_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("keepalives",),
-        dsn_keys=("keepalives",),
-        env_key="PGKEEPALIVES",
-    )
-    keepalives = _parse_bool(keepalives_raw, field_name="keepalives") if keepalives_raw is not None else True
-
-    keepalives_idle_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("keepalives_idle",),
-        dsn_keys=("keepalives_idle",),
-        env_key="PGKEEPALIVES_IDLE",
-    )
-    keepalives_idle = (
-        _parse_int(keepalives_idle_raw, field_name="keepalives_idle", minimum=0)
-        if keepalives_idle_raw is not None
-        else None
-    )
-
-    keepalives_interval_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("keepalives_interval",),
-        dsn_keys=("keepalives_interval",),
-        env_key="PGKEEPALIVES_INTERVAL",
-    )
-    keepalives_interval = (
-        _parse_int(keepalives_interval_raw, field_name="keepalives_interval", minimum=0)
-        if keepalives_interval_raw is not None
-        else None
-    )
-
-    keepalives_count_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("keepalives_count",),
-        dsn_keys=("keepalives_count",),
-        env_key="PGKEEPALIVES_COUNT",
-    )
-    keepalives_count = (
-        _parse_int(keepalives_count_raw, field_name="keepalives_count", minimum=0)
-        if keepalives_count_raw is not None
-        else None
-    )
-
-    pgbouncer_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("pgbouncer",),
-        dsn_keys=("pgbouncer",),
-    )
-    pgbouncer_enabled = (
-        _parse_bool(pgbouncer_raw, field_name="pgbouncer")
-        if pgbouncer_raw is not None
-        else (config.pgbouncer or config.pgbouncer_mode)
-    )
-
-    pooler_mode_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("pooler_mode",),
-        dsn_keys=("pooler_mode",),
-    )
-    pooler_mode = str(pooler_mode_raw or config.pooler_mode).strip().lower()
-    if pooler_mode not in _VALID_POOLER_MODES:
-        raise ImproperConfigurationError(f"Unsupported PostgreSQL pooler_mode: {pooler_mode!r}")
-    if pgbouncer_enabled and pooler_mode in {"direct", "session", "auto"}:
-        pooler_mode = "transaction"
-
-    proto_cache_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("protocol_level_pooler_cache",),
-        dsn_keys=("protocol_level_pooler_cache",),
-    )
-    protocol_level_pooler_cache = (
-        _parse_bool(proto_cache_raw, field_name="protocol_level_pooler_cache")
-        if proto_cache_raw is not None
-        else config.protocol_level_pooler_cache
-    )
-
-    if "statement_cache_size" in explicit and explicit["statement_cache_size"] is not None:
-        statement_cache_size = _parse_int(
-            explicit["statement_cache_size"], field_name="statement_cache_size", minimum=0
-        )
-    elif "statement_cache_size" in parsed.params:
-        statement_cache_size = _parse_int(
-            parsed.params["statement_cache_size"], field_name="statement_cache_size", minimum=0
-        )
-    elif pooler_mode in {"transaction", "statement"} and not protocol_level_pooler_cache:
-        statement_cache_size = 0
-    else:
-        statement_cache_size = config.effective_statement_cache_size
-
-    cloud_sql_instance = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("cloud_sql_instance",),
-        dsn_keys=("cloud_sql_instance",),
-    )
-    if cloud_sql_instance is None:
-        cloud_sql_instance = config.cloud_sql_instance
-
-    alloydb_instance_uri = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("alloydb_instance_uri",),
-        dsn_keys=("alloydb_instance_uri",),
-    )
-    if alloydb_instance_uri is None:
-        alloydb_instance_uri = config.alloydb_instance_uri
-
-    if cloud_sql_instance and alloydb_instance_uri:
-        raise ImproperConfigurationError(
-            "Cannot configure both cloud_sql_instance and alloydb_instance_uri simultaneously"
-        )
-    if primary.is_unix and (cloud_sql_instance or alloydb_instance_uri):
-        raise ImproperConfigurationError(
-            "Unix domain socket transport cannot be used with Cloud SQL or AlloyDB dialers"
-        )
-
-    cloud_sql_ip_type = (
-        str(
-            _resolve_scalar(
-                explicit,
-                parsed.params,
-                active_env,
-                explicit_keys=("cloud_sql_ip_type",),
-                dsn_keys=("cloud_sql_ip_type",),
-            )
-            or config.cloud_sql_ip_type
-        )
-        .strip()
-        .upper()
-    )
-    if cloud_sql_ip_type not in _VALID_CLOUD_IP_TYPES:
-        raise ImproperConfigurationError(f"Unsupported cloud_sql_ip_type: {cloud_sql_ip_type!r}")
-    alloydb_ip_type = (
-        str(
-            _resolve_scalar(
-                explicit,
-                parsed.params,
-                active_env,
-                explicit_keys=("alloydb_ip_type",),
-                dsn_keys=("alloydb_ip_type",),
-            )
-            or config.alloydb_ip_type
-        )
-        .strip()
-        .upper()
-    )
-    if alloydb_ip_type not in _VALID_CLOUD_IP_TYPES:
-        raise ImproperConfigurationError(f"Unsupported alloydb_ip_type: {alloydb_ip_type!r}")
-
-    tls_profile = _resolve_tls_profile(
-        (explicit.get("tls_profile"), parsed.params.get("tls_profile"), config.tls_profile),
-        targets,
-        uses_cloud_connector=bool(cloud_sql_instance or alloydb_instance_uri),
-    )
-
-    enable_iam_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("enable_iam_auth",),
-        dsn_keys=("enable_iam_auth",),
-    )
-    enable_iam_auth = (
-        _parse_bool(enable_iam_raw, field_name="enable_iam_auth")
-        if enable_iam_raw is not None
-        else config.enable_iam_auth
-    )
-
-    enable_columnar_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        active_env,
-        explicit_keys=("enable_alloydb_columnar_engine",),
-        dsn_keys=("enable_alloydb_columnar_engine",),
-    )
-    enable_columnar = (
-        _parse_bool(enable_columnar_raw, field_name="enable_alloydb_columnar_engine")
-        if enable_columnar_raw is not None
-        else config.enable_alloydb_columnar_engine
-    )
-
-    session_gucs = config.build_session_gucs()
-    if enable_columnar or alloydb_instance_uri is not None:
-        session_gucs.setdefault("google_columnar_engine.enabled", "on")
-        session_gucs.setdefault("alloydb.enable_columnar_engine", "on")
-    if application_name:
-        session_gucs["application_name"] = application_name
-    config_options_raw = session_gucs.pop("options", None)
-    extra_options_raw: str | None = None
-    extra_gucs = explicit.get("session_gucs")
-    if isinstance(extra_gucs, Mapping):
-        for guc_key, guc_val in extra_gucs.items():
-            key_str = str(guc_key)
-            if key_str.lower() == "options":
-                extra_options_raw = str(guc_val)
-            else:
-                session_gucs[key_str] = str(guc_val)
-
-    dsn_or_env_options = _resolve_scalar(
-        {},
-        parsed.params,
-        active_env,
-        explicit_keys=(),
-        dsn_keys=("options",),
-        env_key="PGOPTIONS",
-    )
-    explicit_options = explicit.get("options")
-    cockroach_cluster_raw = _resolve_scalar(
-        explicit,
-        parsed.params,
-        {},
-        explicit_keys=("cockroach_cluster",),
-        dsn_keys=("cockroach_cluster",),
-    )
-    cockroach_cluster = (
-        validate_cockroach_cluster(cockroach_cluster_raw)
-        if cockroach_cluster_raw is not None
-        else config.cockroach_cluster
-    )
-    merged_options = merge_postgres_options(
-        str(dsn_or_env_options) if dsn_or_env_options is not None else None,
-        config_options_raw,
-        extra_options_raw,
-        str(explicit_options) if explicit_options is not None else None,
-        cockroach_cluster=cockroach_cluster,
-    )
-    if merged_options is not None:
-        session_gucs["options"] = merged_options
-
-    min_size = _parse_int(explicit.get("min_size", config.min_size), field_name="min_size", minimum=0)
-    max_size = _parse_int(explicit.get("max_size", config.max_size), field_name="max_size", minimum=1)
-    if min_size > max_size:
-        raise ImproperConfigurationError(f"min_size ({min_size}) cannot exceed max_size ({max_size})")
-
-    acquire_timeout = _parse_float(explicit.get("acquire_timeout", 30.0), field_name="acquire_timeout", positive=True)
-    reset_timeout = _parse_float(explicit.get("reset_timeout", 5.0), field_name="reset_timeout", positive=True)
-    close_timeout = _parse_float(explicit.get("close_timeout", 10.0), field_name="close_timeout", positive=True)
+    primary = target_opts.primary
 
     return PostgresClientOptions(
-        user=user_str,
-        database=db_str,
+        user=auth_opts.user,
+        database=auth_opts.database,
         host=primary.host,
         port=primary.port,
-        password=password_str,
+        password=auth_opts.password,
         unix_socket=primary.unix_socket,
         sslmode=primary.sslmode,
-        tls_profile=tls_profile,
-        ca_pem=ca_pem,
-        client_cert_pem=client_cert_pem,
-        client_key_pem=client_key_pem,
-        server_name=server_name,
-        channel_binding=channel_binding,
-        connect_timeout=connect_timeout,
-        application_name=application_name,
-        session_gucs=session_gucs,
-        keepalives=keepalives,
-        keepalives_idle=keepalives_idle,
-        keepalives_interval=keepalives_interval,
-        keepalives_count=keepalives_count,
-        cloud_sql_instance=str(cloud_sql_instance) if cloud_sql_instance else None,
-        cloud_sql_ip_type=cloud_sql_ip_type,
-        alloydb_instance_uri=str(alloydb_instance_uri) if alloydb_instance_uri else None,
-        alloydb_ip_type=alloydb_ip_type,
-        enable_iam_auth=enable_iam_auth,
-        cloud_auth_options=dict(explicit.get("cloud_auth_options") or {}),
-        iam_auth_options={
-            str(k): str(v) for k, v in (explicit.get("iam_auth_options") or config.iam_auth_options).items()
-        },
-        pooler_mode=pooler_mode,
-        protocol_level_pooler_cache=protocol_level_pooler_cache,
-        statement_cache_size=statement_cache_size,
-        min_size=min_size,
-        max_size=max_size,
-        acquire_timeout=acquire_timeout,
-        reset_timeout=reset_timeout,
-        close_timeout=close_timeout,
-        targets=targets,
+        tls_profile=tls_opts.tls_profile,
+        ca_pem=tls_opts.ca_pem,
+        client_cert_pem=tls_opts.client_cert_pem,
+        client_key_pem=tls_opts.client_key_pem,
+        server_name=tls_opts.server_name,
+        channel_binding=tls_opts.channel_binding,
+        connect_timeout=pool_opts.connect_timeout,
+        application_name=pool_opts.application_name,
+        session_gucs=pool_opts.session_gucs,
+        keepalives=pool_opts.keepalives,
+        keepalives_idle=pool_opts.keepalives_idle,
+        keepalives_interval=pool_opts.keepalives_interval,
+        keepalives_count=pool_opts.keepalives_count,
+        cloud_sql_instance=target_opts.cloud_sql_instance,
+        cloud_sql_ip_type=target_opts.cloud_sql_ip_type,
+        alloydb_instance_uri=target_opts.alloydb_instance_uri,
+        alloydb_ip_type=target_opts.alloydb_ip_type,
+        enable_iam_auth=auth_opts.enable_iam_auth,
+        cloud_auth_options=auth_opts.cloud_auth_options,
+        iam_auth_options=auth_opts.iam_auth_options,
+        pooler_mode=pool_opts.pooler_mode,
+        protocol_level_pooler_cache=pool_opts.protocol_level_pooler_cache,
+        statement_cache_size=pool_opts.statement_cache_size,
+        min_size=pool_opts.min_size,
+        max_size=pool_opts.max_size,
+        acquire_timeout=pool_opts.acquire_timeout,
+        reset_timeout=pool_opts.reset_timeout,
+        close_timeout=pool_opts.close_timeout,
+        targets=target_opts.targets,
     )
+
+
+_CLOUD_TLS_TOKEN_PROVIDERS = (
+    AwsAuroraDsqlIamTokenProvider,
+    AwsRdsIamTokenProvider,
+    AzureEntraTokenProvider,
+)
+
+_VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+_PLAINTEXT_CAPABLE_SSLMODES = frozenset({"disable", "allow", "prefer"})
+_VALID_CHANNEL_BINDINGS = frozenset({"prefer", "require", "disable"})
+_VALID_POOLER_MODES = frozenset({"direct", "transaction", "session", "statement", "auto"})
+_VALID_CLOUD_IP_TYPES = frozenset({"PUBLIC", "PRIVATE", "PSC"})
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+class _TargetOptions(msgspec.Struct, frozen=True, gc=False):
+    """Resolved PostgreSQL endpoint targets and cloud connector routing."""
+
+    targets: tuple[PostgresTarget, ...]
+    primary: PostgresTarget
+    has_remote_target: bool
+    cloud_sql_instance: str | None
+    cloud_sql_ip_type: str
+    alloydb_instance_uri: str | None
+    alloydb_ip_type: str
+
+    @property
+    def uses_cloud_connector(self) -> bool:
+        """Return True when Cloud SQL or AlloyDB connector routing is active."""
+        return bool(self.cloud_sql_instance or self.alloydb_instance_uri)
+
+
+class _AuthOptions(msgspec.Struct, frozen=True, gc=False):
+    """Resolved PostgreSQL identity, password or token, and IAM auth options."""
+
+    user: str
+    database: str
+    password: str | None
+    enable_iam_auth: bool
+    cloud_auth_options: dict[str, str]
+    iam_auth_options: dict[str, str]
+
+
+class _TlsOptions(msgspec.Struct, frozen=True, gc=False):
+    """Resolved PostgreSQL TLS profile, PEM material, SNI, and channel binding."""
+
+    tls_profile: str
+    ca_pem: bytes | None
+    client_cert_pem: bytes | None
+    client_key_pem: bytes | None
+    server_name: str | None
+    channel_binding: str
+
+
+class _PoolOptions(msgspec.Struct, frozen=True, gc=False):
+    """Resolved PostgreSQL connection, session GUC, pooler, and pool sizing options."""
+
+    connect_timeout: float
+    application_name: str
+    session_gucs: dict[str, str]
+    keepalives: bool
+    keepalives_idle: int | None
+    keepalives_interval: int | None
+    keepalives_count: int | None
+    pooler_mode: str
+    protocol_level_pooler_cache: bool
+    statement_cache_size: int
+    min_size: int
+    max_size: int
+    acquire_timeout: float
+    reset_timeout: float
+    close_timeout: float
 
 
 def _unquote_strict(raw: str, *, field_name: str) -> str:
@@ -1043,19 +688,6 @@ def _normalize_unix_socket_path(directory_or_socket: str, port: int) -> str:
     return posixpath.join(cleaned, f".s.PGSQL.{port}")
 
 
-def normalize_pem_bytes(value: Any, *, field_name: str = "ca_pem") -> bytes:
-    """Normalize an inline PEM string or byte buffer into validated UTF-8 bytes."""
-    if isinstance(value, bytes):
-        if b"\x00" in value or not value.strip():
-            raise ImproperConfigurationError(f"PostgreSQL {field_name} must be non-empty and free of NUL bytes")
-        return value
-    if isinstance(value, str):
-        if "\x00" in value or not value.strip():
-            raise ImproperConfigurationError(f"PostgreSQL {field_name} must be non-empty and free of NUL bytes")
-        return value.encode("utf-8")
-    raise ImproperConfigurationError(f"PostgreSQL {field_name} must be str or bytes, got {type(value).__name__}")
-
-
 def _read_pem_file(path: str, *, field_name: str) -> bytes:
     """Read a PEM certificate/key file preserving OS errors when the path is missing."""
     if not path:
@@ -1097,6 +729,20 @@ def _resolve_scalar(
     return None
 
 
+def _resolve_optional_int(
+    explicit: Mapping[str, Any],
+    dsn_params: Mapping[str, str],
+    env: Mapping[str, str],
+    *,
+    key: str,
+    env_key: str,
+    minimum: int = 0,
+) -> int | None:
+    """Resolve an optional non-negative integer option across explicit, DSN, and env."""
+    raw = _resolve_scalar(explicit, dsn_params, env, explicit_keys=(key,), dsn_keys=(key,), env_key=env_key)
+    return _parse_int(raw, field_name=key, minimum=minimum) if raw is not None else None
+
+
 def _resolve_tls_profile(
     candidates: Iterable[object],
     targets: Iterable[PostgresTarget],
@@ -1122,47 +768,59 @@ def _resolve_tls_profile(
     return "strict"
 
 
-def _resolve_targets(
+def _build_unix_socket_target(
+    socket_path: str,
+    port: int,
+    *,
+    explicit_sslmode: str | None,
+) -> PostgresTarget:
+    """Validate TLS compatibility and build a normalized Unix socket target."""
+    sslmode = explicit_sslmode or "disable"
+    if sslmode != "disable":
+        raise ImproperConfigurationError(f"sslmode={sslmode!r} is incompatible with Unix socket connections")
+    return PostgresTarget(
+        host="localhost",
+        port=port,
+        unix_socket=_normalize_unix_socket_path(socket_path, port),
+        is_unix=True,
+        sslmode="disable",
+    )
+
+
+def _resolve_explicit_unix_target(
     parsed_dsn: ParsedPostgresDsn,
     explicit: Mapping[str, Any],
     env: Mapping[str, str],
     *,
     explicit_sslmode: str | None,
-) -> tuple[PostgresTarget, ...]:
-    """Build normalized TCP or Unix socket target tuples enforcing port/TLS parity."""
-    raw_hosts: list[str] = []
+) -> PostgresTarget:
+    """Resolve an explicit ``unix_socket`` override into a single Unix socket target."""
+    sock = str(explicit["unix_socket"])
+    if not sock:
+        raise ImproperConfigurationError("unix_socket cannot be empty")
+    port_raw = _resolve_scalar(
+        explicit,
+        parsed_dsn.params,
+        env,
+        explicit_keys=("port",),
+        dsn_keys=("port",),
+        env_key="PGPORT",
+    )
+    port_val = (
+        _parse_int(port_raw, field_name="port", minimum=1, maximum=65535)
+        if port_raw is not None
+        else (parsed_dsn.ports[0] if parsed_dsn.ports and parsed_dsn.ports[0] is not None else 5432)
+    )
+    return _build_unix_socket_target(sock, port_val, explicit_sslmode=explicit_sslmode)
+
+
+def _resolve_host_and_port_lists(
+    parsed_dsn: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    env: Mapping[str, str],
+) -> tuple[list[str], list[int | None], int]:
+    """Resolve candidate host names, aligned explicit ports, and the fallback port."""
     explicit_ports: list[int | None] = []
-
-    if explicit.get("unix_socket") is not None:
-        sock = str(explicit["unix_socket"])
-        if not sock:
-            raise ImproperConfigurationError("unix_socket cannot be empty")
-        port_raw = _resolve_scalar(
-            explicit,
-            parsed_dsn.params,
-            env,
-            explicit_keys=("port",),
-            dsn_keys=("port",),
-            env_key="PGPORT",
-        )
-        port_val = (
-            _parse_int(port_raw, field_name="port", minimum=1, maximum=65535)
-            if port_raw is not None
-            else (parsed_dsn.ports[0] if parsed_dsn.ports and parsed_dsn.ports[0] is not None else 5432)
-        )
-        sslmode = explicit_sslmode or "disable"
-        if sslmode != "disable":
-            raise ImproperConfigurationError(f"sslmode={sslmode!r} is incompatible with Unix socket connections")
-        return (
-            PostgresTarget(
-                host="localhost",
-                port=port_val,
-                unix_socket=_normalize_unix_socket_path(sock, port_val),
-                is_unix=True,
-                sslmode="disable",
-            ),
-        )
-
     if explicit.get("host") is not None:
         host_val = str(explicit["host"])
         if not host_val:
@@ -1220,7 +878,21 @@ def _resolve_targets(
         if default_port_raw is not None
         else 5432
     )
+    return raw_hosts, explicit_ports, fallback_port
 
+
+def _resolve_targets(
+    parsed_dsn: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    env: Mapping[str, str],
+    *,
+    explicit_sslmode: str | None,
+) -> tuple[PostgresTarget, ...]:
+    """Build normalized TCP or Unix socket target tuples enforcing port/TLS parity."""
+    if explicit.get("unix_socket") is not None:
+        return (_resolve_explicit_unix_target(parsed_dsn, explicit, env, explicit_sslmode=explicit_sslmode),)
+
+    raw_hosts, explicit_ports, fallback_port = _resolve_host_and_port_lists(parsed_dsn, explicit, env)
     targets: list[PostgresTarget] = []
     seen_unix: bool | None = None
     for idx, raw_host in enumerate(raw_hosts):
@@ -1234,31 +906,523 @@ def _resolve_targets(
         elif seen_unix != is_unix:
             raise ImproperConfigurationError("Cannot mix TCP hosts and Unix domain sockets in a single DSN")
         if is_unix:
-            target_sslmode = explicit_sslmode or "disable"
-            if target_sslmode != "disable":
-                raise ImproperConfigurationError(
-                    f"sslmode={target_sslmode!r} is incompatible with Unix socket connections"
-                )
-            targets.append(
-                PostgresTarget(
-                    host="localhost",
-                    port=port_val,
-                    unix_socket=_normalize_unix_socket_path(raw_host, port_val),
-                    is_unix=True,
-                    sslmode="disable",
-                )
-            )
+            targets.append(_build_unix_socket_target(raw_host, port_val, explicit_sslmode=explicit_sslmode))
         else:
             if "://" in raw_host or "/" in raw_host:
                 raise ImproperConfigurationError(f"TCP host must not contain '/' or URI scheme: {raw_host!r}")
-            target_sslmode = explicit_sslmode or "prefer"
             targets.append(
                 PostgresTarget(
                     host=raw_host,
                     port=port_val,
                     unix_socket=None,
                     is_unix=False,
-                    sslmode=target_sslmode,
+                    sslmode=explicit_sslmode or "prefer",
                 )
             )
     return tuple(targets)
+
+
+def _resolve_target_options(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+    *,
+    token_provider: Any,
+) -> _TargetOptions:
+    """Resolve endpoint targets, cloud token TLS upgrades, and Cloud SQL or AlloyDB routing."""
+    explicit_sslmode = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("sslmode",),
+        dsn_keys=("sslmode",),
+        env_key="PGSSLMODE",
+    )
+    if explicit_sslmode is not None:
+        explicit_sslmode = str(explicit_sslmode).strip().lower()
+        if explicit_sslmode not in _VALID_SSLMODES:
+            raise ImproperConfigurationError(f"Unsupported PostgreSQL sslmode: {explicit_sslmode!r}")
+
+    targets = _resolve_targets(parsed, explicit, active_env, explicit_sslmode=explicit_sslmode)
+    enforce_cloud_token_sslmode(
+        token_provider,
+        (target.host for target in targets if not target.is_unix),
+        explicit_sslmode,
+    )
+    upgrades_remote_default = explicit_sslmode is None and isinstance(token_provider, _CLOUD_TLS_TOKEN_PROVIDERS)
+    has_remote_target = False
+    resolved_targets: list[PostgresTarget] = []
+    for target in targets:
+        if not target.is_unix and not is_loopback_host(target.host):
+            has_remote_target = True
+            if upgrades_remote_default:
+                target = msgspec.structs.replace(target, sslmode="verify-full")
+        resolved_targets.append(target)
+    final_targets = tuple(resolved_targets)
+    primary = final_targets[0]
+
+    cloud_sql_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("cloud_sql_instance",),
+        dsn_keys=("cloud_sql_instance",),
+    )
+    cloud_sql_val = config.cloud_sql_instance if cloud_sql_raw is None else cloud_sql_raw
+
+    alloydb_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("alloydb_instance_uri",),
+        dsn_keys=("alloydb_instance_uri",),
+    )
+    alloydb_val = config.alloydb_instance_uri if alloydb_raw is None else alloydb_raw
+
+    if cloud_sql_val and alloydb_val:
+        raise ImproperConfigurationError(
+            "Cannot configure both cloud_sql_instance and alloydb_instance_uri simultaneously"
+        )
+    if primary.is_unix and (cloud_sql_val or alloydb_val):
+        raise ImproperConfigurationError(
+            "Unix domain socket transport cannot be used with Cloud SQL or AlloyDB dialers"
+        )
+
+    cloud_sql_ip_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("cloud_sql_ip_type",),
+        dsn_keys=("cloud_sql_ip_type",),
+    )
+    cloud_sql_ip_type = str(cloud_sql_ip_raw or config.cloud_sql_ip_type).strip().upper()
+    if cloud_sql_ip_type not in _VALID_CLOUD_IP_TYPES:
+        raise ImproperConfigurationError(f"Unsupported cloud_sql_ip_type: {cloud_sql_ip_type!r}")
+
+    alloydb_ip_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("alloydb_ip_type",),
+        dsn_keys=("alloydb_ip_type",),
+    )
+    alloydb_ip_type = str(alloydb_ip_raw or config.alloydb_ip_type).strip().upper()
+    if alloydb_ip_type not in _VALID_CLOUD_IP_TYPES:
+        raise ImproperConfigurationError(f"Unsupported alloydb_ip_type: {alloydb_ip_type!r}")
+
+    return _TargetOptions(
+        targets=final_targets,
+        primary=primary,
+        has_remote_target=has_remote_target,
+        cloud_sql_instance=str(cloud_sql_val) if cloud_sql_val else None,
+        cloud_sql_ip_type=cloud_sql_ip_type,
+        alloydb_instance_uri=str(alloydb_val) if alloydb_val else None,
+        alloydb_ip_type=alloydb_ip_type,
+    )
+
+
+def _resolve_auth_options(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+    *,
+    token_provider: Any,
+) -> _AuthOptions:
+    """Resolve PostgreSQL user, database, password or token, and IAM auth options."""
+    if "user" in explicit and explicit["user"] == "":
+        raise ImproperConfigurationError("user cannot be an empty string")
+    if parsed.explicit_empty_user and "user" not in explicit:
+        raise ImproperConfigurationError("DSN user cannot be an empty string")
+    if ("database" in explicit and explicit["database"] == "") or ("dbname" in explicit and explicit["dbname"] == ""):
+        raise ImproperConfigurationError("database cannot be an empty string")
+    if parsed.explicit_empty_database and "database" not in explicit and "dbname" not in explicit:
+        raise ImproperConfigurationError("DSN dbname/database cannot be an empty string")
+
+    user_val = _resolve_scalar(explicit, parsed.params, {}, explicit_keys=("user",), dsn_keys=("user",))
+    if user_val is None:
+        user_val = parsed.user
+    if user_val is None and active_env.get("PGUSER"):
+        user_val = active_env["PGUSER"]
+    if user_val is None:
+        user_val = _resolve_os_username()
+    user_str = str(user_val)
+    if not user_str:
+        raise ImproperConfigurationError("PostgreSQL user cannot be empty")
+
+    db_val = _resolve_scalar(
+        explicit,
+        parsed.params,
+        {},
+        explicit_keys=("database", "dbname"),
+        dsn_keys=("dbname", "database"),
+    )
+    if db_val is None:
+        db_val = parsed.database
+    if db_val is None and active_env.get("PGDATABASE"):
+        db_val = active_env["PGDATABASE"]
+    if db_val is None:
+        db_val = user_str
+    db_str = str(db_val)
+    if not db_str:
+        raise ImproperConfigurationError("PostgreSQL database cannot be empty")
+
+    password_val = _resolve_scalar(explicit, parsed.params, {}, explicit_keys=("password",), dsn_keys=("password",))
+    if password_val is None:
+        password_val = parsed.password
+    if password_val is None and active_env.get("PGPASSWORD"):
+        password_val = active_env["PGPASSWORD"]
+    password_str = None if password_val is None else str(password_val)
+    if password_str is None and token_provider is not None:
+        password_str = str(token_provider.resolve_sync())
+
+    enable_iam_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("enable_iam_auth",),
+        dsn_keys=("enable_iam_auth",),
+    )
+    enable_iam_auth = (
+        _parse_bool(enable_iam_raw, field_name="enable_iam_auth")
+        if enable_iam_raw is not None
+        else config.enable_iam_auth
+    )
+    cloud_auth_options = dict(explicit.get("cloud_auth_options") or {})
+    iam_auth_options = {
+        str(k): str(v) for k, v in (explicit.get("iam_auth_options") or config.iam_auth_options).items()
+    }
+    return _AuthOptions(
+        user=user_str,
+        database=db_str,
+        password=password_str,
+        enable_iam_auth=enable_iam_auth,
+        cloud_auth_options=cloud_auth_options,
+        iam_auth_options=iam_auth_options,
+    )
+
+
+def _resolve_tls_options(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+    *,
+    target_opts: _TargetOptions,
+    token_provider: Any,
+) -> _TlsOptions:
+    """Resolve PostgreSQL channel binding, PEM material, SNI, and TLS profile."""
+    channel_binding_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("channel_binding",),
+        dsn_keys=("channel_binding",),
+        env_key="PGCHANNELBINDING",
+    )
+    channel_binding = str(channel_binding_raw).strip().lower() if channel_binding_raw is not None else "prefer"
+    if channel_binding not in _VALID_CHANNEL_BINDINGS:
+        raise ImproperConfigurationError(f"Unsupported PostgreSQL channel_binding policy: {channel_binding!r}")
+    if target_opts.primary.sslmode == "disable" and channel_binding == "require":
+        raise ImproperConfigurationError("channel_binding='require' is incompatible with sslmode='disable'")
+
+    ca_pem: bytes | None = None
+    if explicit.get("ca_pem") is not None:
+        ca_pem = normalize_pem_bytes(explicit["ca_pem"], field_name="ca_pem")
+    else:
+        ca_path = _resolve_scalar(
+            explicit,
+            parsed.params,
+            {},
+            explicit_keys=("sslrootcert",),
+            dsn_keys=("sslrootcert", "ssl_ca", "sslca"),
+        )
+        if ca_path is not None:
+            ca_pem = _read_pem_file(str(ca_path), field_name="sslrootcert")
+        elif config.ca_pem is not None:
+            ca_pem = normalize_pem_bytes(config.ca_pem, field_name="ca_pem")
+        elif active_env.get("PGSSLROOTCERT"):
+            ca_pem = _read_pem_file(str(active_env["PGSSLROOTCERT"]), field_name="sslrootcert")
+
+    if ca_pem is None and target_opts.has_remote_target and isinstance(token_provider, AwsRdsIamTokenProvider):
+        ca_pem = aws_rds_root_ca_pem().encode("utf-8")
+
+    client_cert_pem: bytes | None = explicit.get("client_cert_pem")
+    if client_cert_pem is None:
+        cert_path = _resolve_scalar(
+            explicit,
+            parsed.params,
+            active_env,
+            explicit_keys=("sslcert",),
+            dsn_keys=("sslcert", "ssl_cert"),
+            env_key="PGSSLCERT",
+        )
+        if cert_path is not None:
+            client_cert_pem = _read_pem_file(str(cert_path), field_name="sslcert")
+
+    client_key_pem: bytes | None = explicit.get("client_key_pem")
+    if client_key_pem is None:
+        key_path = _resolve_scalar(
+            explicit,
+            parsed.params,
+            active_env,
+            explicit_keys=("sslkey",),
+            dsn_keys=("sslkey", "ssl_key"),
+            env_key="PGSSLKEY",
+        )
+        if key_path is not None:
+            client_key_pem = _read_pem_file(str(key_path), field_name="sslkey")
+
+    server_name_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("server_name",),
+        dsn_keys=("server_name", "sslservername"),
+    )
+    server_name = str(server_name_raw) if server_name_raw is not None else None
+
+    tls_profile = _resolve_tls_profile(
+        (explicit.get("tls_profile"), parsed.params.get("tls_profile"), config.tls_profile),
+        target_opts.targets,
+        uses_cloud_connector=target_opts.uses_cloud_connector,
+    )
+    return _TlsOptions(
+        tls_profile=tls_profile,
+        ca_pem=ca_pem,
+        client_cert_pem=client_cert_pem,
+        client_key_pem=client_key_pem,
+        server_name=server_name,
+        channel_binding=channel_binding,
+    )
+
+
+def _resolve_pooler_settings(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+) -> tuple[str, bool, int]:
+    """Resolve pooler mode, protocol-level pooler cache flag, and statement cache size."""
+    pgbouncer_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("pgbouncer",),
+        dsn_keys=("pgbouncer",),
+    )
+    pgbouncer_enabled = (
+        _parse_bool(pgbouncer_raw, field_name="pgbouncer")
+        if pgbouncer_raw is not None
+        else (config.pgbouncer or config.pgbouncer_mode)
+    )
+
+    pooler_mode_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("pooler_mode",),
+        dsn_keys=("pooler_mode",),
+    )
+    pooler_mode = str(pooler_mode_raw or config.pooler_mode).strip().lower()
+    if pooler_mode not in _VALID_POOLER_MODES:
+        raise ImproperConfigurationError(f"Unsupported PostgreSQL pooler_mode: {pooler_mode!r}")
+    if pgbouncer_enabled and pooler_mode in {"direct", "session", "auto"}:
+        pooler_mode = "transaction"
+
+    proto_cache_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("protocol_level_pooler_cache",),
+        dsn_keys=("protocol_level_pooler_cache",),
+    )
+    protocol_level_pooler_cache = (
+        _parse_bool(proto_cache_raw, field_name="protocol_level_pooler_cache")
+        if proto_cache_raw is not None
+        else config.protocol_level_pooler_cache
+    )
+
+    if "statement_cache_size" in explicit and explicit["statement_cache_size"] is not None:
+        statement_cache_size = _parse_int(
+            explicit["statement_cache_size"], field_name="statement_cache_size", minimum=0
+        )
+    elif "statement_cache_size" in parsed.params:
+        statement_cache_size = _parse_int(
+            parsed.params["statement_cache_size"], field_name="statement_cache_size", minimum=0
+        )
+    elif pooler_mode in {"transaction", "statement"} and not protocol_level_pooler_cache:
+        statement_cache_size = 0
+    else:
+        statement_cache_size = config.effective_statement_cache_size
+
+    return pooler_mode, protocol_level_pooler_cache, statement_cache_size
+
+
+def _resolve_session_gucs(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+    *,
+    application_name: str,
+    alloydb_instance_uri: str | None,
+) -> dict[str, str]:
+    """Build startup session GUCs, columnar flags, and merged ``options`` with CockroachDB routing."""
+    enable_columnar_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("enable_alloydb_columnar_engine",),
+        dsn_keys=("enable_alloydb_columnar_engine",),
+    )
+    enable_columnar = (
+        _parse_bool(enable_columnar_raw, field_name="enable_alloydb_columnar_engine")
+        if enable_columnar_raw is not None
+        else config.enable_alloydb_columnar_engine
+    )
+
+    session_gucs = config.build_session_gucs()
+    if enable_columnar or alloydb_instance_uri is not None:
+        session_gucs.setdefault("google_columnar_engine.enabled", "on")
+        session_gucs.setdefault("alloydb.enable_columnar_engine", "on")
+    if application_name:
+        session_gucs["application_name"] = application_name
+    config_options_raw = session_gucs.pop("options", None)
+    extra_options_raw: str | None = None
+    extra_gucs = explicit.get("session_gucs")
+    if isinstance(extra_gucs, Mapping):
+        for guc_key, guc_val in extra_gucs.items():
+            key_str = str(guc_key)
+            if key_str.lower() == "options":
+                extra_options_raw = str(guc_val)
+            else:
+                session_gucs[key_str] = str(guc_val)
+
+    dsn_or_env_options = _resolve_scalar(
+        {},
+        parsed.params,
+        active_env,
+        explicit_keys=(),
+        dsn_keys=("options",),
+        env_key="PGOPTIONS",
+    )
+    explicit_options = explicit.get("options")
+    cockroach_cluster_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        {},
+        explicit_keys=("cockroach_cluster",),
+        dsn_keys=("cockroach_cluster",),
+    )
+    cockroach_cluster = (
+        validate_cockroach_cluster(cockroach_cluster_raw)
+        if cockroach_cluster_raw is not None
+        else config.cockroach_cluster
+    )
+    merged_options = merge_postgres_options(
+        str(dsn_or_env_options) if dsn_or_env_options is not None else None,
+        config_options_raw,
+        extra_options_raw,
+        str(explicit_options) if explicit_options is not None else None,
+        cockroach_cluster=cockroach_cluster,
+    )
+    if merged_options is not None:
+        session_gucs["options"] = merged_options
+    return session_gucs
+
+
+def _resolve_pool_options(
+    config: PostgreSQLConfig,
+    parsed: ParsedPostgresDsn,
+    explicit: Mapping[str, Any],
+    active_env: Mapping[str, str],
+    *,
+    alloydb_instance_uri: str | None,
+) -> _PoolOptions:
+    """Resolve PostgreSQL connection timeouts, keepalives, session GUCs, pooler, and pool sizing."""
+    connect_timeout_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("connect_timeout",),
+        dsn_keys=("connect_timeout",),
+        env_key="PGCONNECT_TIMEOUT",
+    )
+    connect_timeout = (
+        _parse_float(connect_timeout_raw, field_name="connect_timeout", positive=True)
+        if connect_timeout_raw is not None
+        else 10.0
+    )
+
+    app_name_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("application_name",),
+        dsn_keys=("application_name",),
+        env_key="PGAPPNAME",
+    )
+    application_name = str(app_name_raw) if app_name_raw is not None else config.application_name
+
+    keepalives_raw = _resolve_scalar(
+        explicit,
+        parsed.params,
+        active_env,
+        explicit_keys=("keepalives",),
+        dsn_keys=("keepalives",),
+        env_key="PGKEEPALIVES",
+    )
+    keepalives = _parse_bool(keepalives_raw, field_name="keepalives") if keepalives_raw is not None else True
+    keepalives_idle = _resolve_optional_int(
+        explicit, parsed.params, active_env, key="keepalives_idle", env_key="PGKEEPALIVES_IDLE"
+    )
+    keepalives_interval = _resolve_optional_int(
+        explicit, parsed.params, active_env, key="keepalives_interval", env_key="PGKEEPALIVES_INTERVAL"
+    )
+    keepalives_count = _resolve_optional_int(
+        explicit, parsed.params, active_env, key="keepalives_count", env_key="PGKEEPALIVES_COUNT"
+    )
+
+    pooler_mode, protocol_level_pooler_cache, statement_cache_size = _resolve_pooler_settings(
+        config,
+        parsed,
+        explicit,
+        active_env,
+    )
+    session_gucs = _resolve_session_gucs(
+        config,
+        parsed,
+        explicit,
+        active_env,
+        application_name=application_name,
+        alloydb_instance_uri=alloydb_instance_uri,
+    )
+
+    min_size = _parse_int(explicit.get("min_size", config.min_size), field_name="min_size", minimum=0)
+    max_size = _parse_int(explicit.get("max_size", config.max_size), field_name="max_size", minimum=1)
+    if min_size > max_size:
+        raise ImproperConfigurationError(f"min_size ({min_size}) cannot exceed max_size ({max_size})")
+
+    acquire_timeout = _parse_float(explicit.get("acquire_timeout", 30.0), field_name="acquire_timeout", positive=True)
+    reset_timeout = _parse_float(explicit.get("reset_timeout", 5.0), field_name="reset_timeout", positive=True)
+    close_timeout = _parse_float(explicit.get("close_timeout", 10.0), field_name="close_timeout", positive=True)
+
+    return _PoolOptions(
+        connect_timeout=connect_timeout,
+        application_name=application_name,
+        session_gucs=session_gucs,
+        keepalives=keepalives,
+        keepalives_idle=keepalives_idle,
+        keepalives_interval=keepalives_interval,
+        keepalives_count=keepalives_count,
+        pooler_mode=pooler_mode,
+        protocol_level_pooler_cache=protocol_level_pooler_cache,
+        statement_cache_size=statement_cache_size,
+        min_size=min_size,
+        max_size=max_size,
+        acquire_timeout=acquire_timeout,
+        reset_timeout=reset_timeout,
+        close_timeout=close_timeout,
+    )
