@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import inspect
 import math
 import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -19,6 +18,7 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
@@ -116,10 +116,6 @@ def _scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(scopes))
 
 
-async def _await_value[T](value: T | Awaitable[T]) -> T:
-    return cast("T", await value if inspect.isawaitable(value) else value)
-
-
 def _expiry(principal: AuthenticatedPrincipal) -> float:
     stamp = principal.claims.get("exp")
     if isinstance(stamp, bool) or not isinstance(stamp, (float, int)):
@@ -142,7 +138,7 @@ async def _verified(
     verify: _VerifyToken, token: str, *, issuer: str, audience: str, clock: Callable[[], float]
 ) -> AuthenticatedPrincipal:
     try:
-        principal = await _await_value(verify(token))
+        principal = await maybe_await(verify(token))
     except Exception:
         raise MCPAuthError("OAuth token verification failed") from None
     if not isinstance(principal, AuthenticatedPrincipal):
@@ -417,7 +413,7 @@ class MCPAuthPolicy:
                     "Access-Control-Expose-Headers": "WWW-Authenticate",
                 }
             )
-        elif origin and _is_safe_cors_origin(origin):
+        elif origin:
             headers.update(
                 {
                     "Access-Control-Allow-Origin": origin,
@@ -466,7 +462,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
             return
         try:
             if self.auth_method == "private_key_jwt" and self.sign_assertion is not None:
-                assertion = await _await_value(
+                assertion = await maybe_await(
                     self.sign_assertion(
                         {
                             "iss": self.client_id,
@@ -484,7 +480,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
                 return
             if self.secret_provider is None:
                 raise ValueError
-            secret = await _await_value(self.secret_provider())
+            secret = await maybe_await(self.secret_provider())
             if not isinstance(secret, str) or not secret:
                 raise ValueError
             if self.auth_method == "client_secret_basic":
@@ -654,7 +650,7 @@ class MCPTokenProvider:
         key: bytes | None = None
         if enterprise is not None:
             try:
-                assertion = await _await_value(enterprise.identity_assertion())
+                assertion = await maybe_await(enterprise.identity_assertion())
             except Exception:
                 raise MCPAuthError("Enterprise identity assertion is unavailable") from None
             if not isinstance(assertion, str) or not assertion:

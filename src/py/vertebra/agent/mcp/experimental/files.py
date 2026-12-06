@@ -4,7 +4,6 @@ import base64
 import binascii
 import hashlib
 import hmac
-import inspect
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -18,6 +17,7 @@ from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionToolStep
@@ -365,8 +365,7 @@ class FilesBinding:
         principal = identity.user_id or identity.email or identity.client_cert_subject
         if principal is None:
             return _failure("File transfer requires an authorized caller")
-        decision = self._authorize(tool, arguments, context)
-        if not (await decision if inspect.isawaitable(decision) else decision):
+        if not await maybe_await(self._authorize(tool, arguments, context)):
             return _failure("File transfer was denied")
         owner = (identity.tenant_id, principal)
         original = params.get("arguments", {})

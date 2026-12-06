@@ -1,6 +1,5 @@
 """Model Context Protocol Streamable HTTP client and routing header helpers."""
 
-import inspect
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Literal, NotRequired, Self, TypedDict, cast
@@ -9,6 +8,7 @@ import anyio
 import msgspec
 
 from vertebra import __version__
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.core.context import current_agent_context
 from vertebra.agent.mcp._sse_text import sse_events
@@ -168,9 +168,7 @@ async def _result(
                 ):
                     raise MCPClientError("Unexpected MCP server request", status=status)
                 if observer is not None:
-                    observed = observer(frame)
-                    if inspect.isawaitable(observed):
-                        await observed
+                    await maybe_await(observer(frame))
                 continue
             return _response_envelope(frame, status, req_id)
         raise MCPClientError("MCP event stream ended without a response", status=status)
@@ -296,7 +294,7 @@ class MCPStreamableHttpClient:
 
     async def _current_bearer_token(self) -> str | None:
         token = self._token_provider() if self._token_provider is not None else self.bearer_token
-        return await token if inspect.isawaitable(token) else token
+        return await maybe_await(token)
 
     async def _exchange(
         self,
@@ -331,9 +329,7 @@ class MCPStreamableHttpClient:
         headers = self._wire_headers(headers)
         body = encode_json_bytes(payload)
         if self.transport is not None:
-            raw = self.transport(self.base_url, headers, body)
-            if inspect.isawaitable(raw):
-                raw = await raw
+            raw = await maybe_await(self.transport(self.base_url, headers, body))
             status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
             result = await self._read(content, status, response_headers, req_id)
             return result, _header(response_headers, "mcp-session-id")
@@ -508,9 +504,7 @@ class MCPStreamableHttpClient:
             requests[key] = request
         responses = {}
         for key, request in requests.items():
-            reply = self._handlers[request.method](request.params or {})
-            if inspect.isawaitable(reply):
-                reply = await reply
+            reply = await maybe_await(self._handlers[request.method](request.params or {}))
             responses[key] = _check_response(request, dict(reply))
         return responses
 
@@ -722,9 +716,7 @@ class MCPStreamableHttpClient:
             while True:
                 task = await self.get_task(task_id)
                 if on_task is not None:
-                    observed = on_task(task)
-                    if inspect.isawaitable(observed):
-                        await observed
+                    await maybe_await(on_task(task))
                 if task["status"] in {"completed", "failed", "cancelled"}:
                     return task
                 requests = task.get("inputRequests") if task["status"] == "input_required" else None

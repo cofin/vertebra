@@ -1,11 +1,11 @@
 """Opt-in binding for the published 2026-07-28 MCP Tasks schema."""
 
-import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
@@ -135,7 +135,5 @@ class TasksBinding:
         except TaskLookupError:
             raise _missing_task() from None
         if changed and self._cancel_execution is not None:
-            cancelled = self._cancel_execution(task_id, None)
-            if inspect.isawaitable(cancelled):
-                await cancelled
+            await maybe_await(self._cancel_execution(task_id, None))
         return {"resultType": "complete"}

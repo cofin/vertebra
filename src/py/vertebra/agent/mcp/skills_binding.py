@@ -1,7 +1,6 @@
 """Project an on-server SkillCatalog onto the pinned MCP Skills beta protocol."""
 
 import base64
-import inspect
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -9,6 +8,7 @@ from urllib.parse import quote, unquote
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
@@ -248,8 +248,7 @@ class SkillsBinding:
     async def _allowed(self, context: AgentContext, path: _Path) -> bool:
         if self.authorize is None:
             return True
-        allowed = self.authorize(context, _uri(path))
-        return await allowed if inspect.isawaitable(allowed) else allowed
+        return await maybe_await(self.authorize(context, _uri(path)))
 
     def _clear_index(self) -> None:
         self._package_index = None

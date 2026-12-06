@@ -2,7 +2,6 @@
 
 import base64
 import binascii
-import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -13,6 +12,7 @@ from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
@@ -196,8 +196,7 @@ class ResourceOperationsBinding:
         principal = identity.user_id or identity.email or identity.client_cert_subject
         if principal is None:
             raise _resource_error(INVALID_PARAMS, "notFound", uri)
-        decision = self._authorize(operation, uri, context)
-        if not (await decision if inspect.isawaitable(decision) else decision):
+        if not await maybe_await(self._authorize(operation, uri, context)):
             raise _resource_error(INVALID_PARAMS, "notFound", uri)
         return (identity.tenant_id, principal), uri
 

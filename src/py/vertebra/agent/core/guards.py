@@ -13,6 +13,7 @@ from typing import Any, Protocol, cast
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_non_negative_finite, require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
@@ -346,8 +347,7 @@ class GuardChain:
             else:
                 res = target(ctx)
 
-            if inspect.isawaitable(res):
-                await res
+            await maybe_await(res)
 
 
 async def authorize(

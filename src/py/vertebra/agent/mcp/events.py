@@ -3,7 +3,6 @@
 import base64
 import binascii
 import hmac
-import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -14,6 +13,7 @@ from typing import Any, Protocol
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
@@ -295,8 +295,7 @@ class EventsBinding:
     async def _authorized(self, name: str, arguments: Mapping[str, Any] | None, context: AgentContext) -> bool:
         if not context.identity.is_authenticated:
             return False
-        decision = self._authorize(name, arguments, context)
-        return await decision if inspect.isawaitable(decision) else decision
+        return await maybe_await(self._authorize(name, arguments, context))
 
     def _key(self, name: str, arguments: dict[str, Any], context: AgentContext) -> bytes:
         identity = context.identity

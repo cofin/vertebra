@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import hashlib
 import heapq
-import inspect
 import math
 import secrets
 import threading
@@ -21,6 +20,7 @@ from typing import Any, Literal, cast, overload
 import anyio
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_sequence
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
@@ -193,16 +193,15 @@ class MCPTaskStore:
             and task_name not in self.queue_service.registered_tasks
         ):
             self.queue_service.register(TaskDef(name=task_name, fn=runner, lane=cast("TaskLane", lane)))
-        outcome = self.queue_service.enqueue(
-            task_name,
-            task_id=task_id,
-            lane=lane,
-            idempotency_key=task_id,
-            **kwargs,
+        return await maybe_await(
+            self.queue_service.enqueue(
+                task_name,
+                task_id=task_id,
+                lane=lane,
+                idempotency_key=task_id,
+                **kwargs,
+            )
         )
-        if inspect.isawaitable(outcome):
-            return await outcome
-        return outcome
 
     async def create(
         self,

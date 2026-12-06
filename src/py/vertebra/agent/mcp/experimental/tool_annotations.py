@@ -1,11 +1,11 @@
 """Pinned tool action and result trust metadata, projected only for opted-in peers."""
 
-import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.extensions import ExtensionBinding
 
@@ -111,8 +111,7 @@ class TrustAnnotationsBinding:
         classifier = self._tools.get(name)
         if classifier is None:
             return result
-        classified = classifier(result, context)
-        annotation = await classified if inspect.isawaitable(classified) else classified
+        annotation = await maybe_await(classifier(result, context))
         if annotation is None:
             return result
         return {
