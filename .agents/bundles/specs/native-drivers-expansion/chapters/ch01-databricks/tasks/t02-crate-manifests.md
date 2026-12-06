@@ -5,7 +5,7 @@ chapter_id: ch01-databricks
 title: "Create vertebra-databricks crate manifests"
 description: "Add Cargo.toml, pyproject.toml, and build.rs for the isolated vertebra-databricks companion wheel."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: static_validation
@@ -14,15 +14,17 @@ read_set:
   - "src/rs/vertebra-bigquery/Cargo.toml:1-46"
   - "src/rs/vertebra-bigquery/pyproject.toml:1-60"
   - "src/rs/vertebra-bigquery/build.rs:1-8"
-  - "src/rs/Cargo.toml:30-95"
+  - "src/rs/Cargo.toml:30-116"
+  - "pyproject.toml:418-424"
 files:
   - src/rs/vertebra-databricks/Cargo.toml
   - src/rs/vertebra-databricks/pyproject.toml
   - src/rs/vertebra-databricks/build.rs
 tests: []
-estimated_loc: 115
-plan_revision: 2
-plan_commit: 1e737c47
+estimated_loc: 110
+plan_revision: 3
+plan_commit: ca4b96e4
+last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -37,6 +39,9 @@ sources:
   - id: cargo-workspace
     resource: src/rs/Cargo.toml
     title: "Pinned workspace dependencies"
+  - id: root-pyproject
+    resource: pyproject.toml
+    title: "bumpversion current_version used for the vertebra-core pin"
 tags:
   - databricks
   - packaging
@@ -54,9 +59,10 @@ Do not touch `src/rs/Cargo.toml` or write Rust source files in this task.
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-bigquery/Cargo.toml:1-46` — Companion crate library type, features, and dev-dependencies.
-- `src/rs/vertebra-bigquery/pyproject.toml:1-60` — `vertebra-core==0.10.0` pin, classifiers, URLs, and maturin exclusions.
+- `src/rs/vertebra-bigquery/pyproject.toml:1-60` — `vertebra-core` pin, classifiers, URLs, and maturin exclusions.
+- `pyproject.toml:418-424` — `[tool.bumpversion].current_version` (`0.11.0` at `ca4b96e4`).
 - `src/rs/vertebra-bigquery/build.rs:1-8` — Unix `PYO3_PYTHON` rpath helper.
-- `src/rs/Cargo.toml:30-95` — Workspace dependency names and pinned versions.
+- `src/rs/Cargo.toml:30-116` — Workspace dependency names and pinned versions.
 
 ## Contracts & Edge Cases
 
@@ -71,35 +77,36 @@ Do not touch `src/rs/Cargo.toml` or write Rust source files in this task.
   - `[build-dependencies]`: `pyo3-build-config = { workspace = true }`.
   - `[dev-dependencies]`: workspace `http`, `http-body-util`, `hyper`, `hyper-util`, and `pyo3 = { workspace = true, features = ["auto-initialize"] }`.
 - `src/rs/vertebra-databricks/pyproject.toml`:
-  - `name = "vertebra-databricks"`, `version = "0.10.0"`, `dependencies = ["vertebra-core==0.10.0"]`, `readme = "README.md"`, `requires-python = ">=3.12"`, `license = { text = "MIT" }`.
+  - `name = "vertebra-databricks"`, `version = "<current>"`, `dependencies = ["vertebra-core==<current>"]`, where `<current>` is `[tool.bumpversion].current_version` (`0.11.0`), `readme = "README.md"`, `requires-python = ">=3.12"`, `license = { text = "MIT" }`.
   - Declare classifiers matching `vertebra-bigquery/pyproject.toml` and all five `https://` `[project.urls]` (`Homepage`, `Documentation`, `Source`, `Issues`, `Changelog`).
   - `[tool.maturin]`: `python-source = "../../py"`, `module-name = "vertebra._databricks"`, `features = ["extension-module"]`.
   - `include = [{ path = "vertebra/_databricks.pyi", format = ["sdist", "wheel"] }]`.
-  - `exclude`: `**/py/vertebra/**/*.py`, `**/py/vertebra/**/*.so`, `**/py/vertebra/py.typed`, plus all 13 sibling stubs (`_bigquery.pyi`, `_bundler.pyi`, `_duckdb.pyi`, `_mssql.pyi`, `_mysql.pyi`, `_oracle.pyi`, `_postgres.pyi`, `_redis.pyi`, `_spanner.pyi`, `_sqlite.pyi`, `_storage.pyi`, `_valkey.pyi`, `_vertebra.pyi`).
+  - `exclude`, in this exact order: `**/py/vertebra/**/*.py`, `**/py/vertebra/**/*.so`, `**/py/vertebra/py.typed`, then the 13 sibling stubs alphabetically (`_bigquery.pyi`, `_bundler.pyi`, `_duckdb.pyi`, `_mssql.pyi`, `_mysql.pyi`, `_oracle.pyi`, `_postgres.pyi`, `_redis.pyi`, `_spanner.pyi`, `_sqlite.pyi`, `_storage.pyi`, `_valkey.pyi`, `_vertebra.pyi`). `t33` asserts this list with exact equality.
 - `src/rs/vertebra-databricks/build.rs`: copy the 8-line `pyo3_build_config` script from `src/rs/vertebra-bigquery/build.rs`.
 
 ## Test Matrix
 
 | Check | Expected Result |
 | --- | --- |
-| TOML syntax parse on both manifests | Valid TOML with exact package names and version pins |
+| TOML syntax parse on both manifests | Valid TOML; version and pin equal `[tool.bumpversion].current_version` |
 | Sibling stub exclusion set | Contains all 13 sibling stubs and omits `_databricks.pyi` |
 | `Cargo.toml` feature audit | Excludes `gcp`, `google-cloud-*`, and `ring` |
 
 ## Verification
 
-Parse both TOML manifests with Python `tomllib` and assert required fields and exclusions.
+Parse both manifests with `tomllib`, reading the expected version from root `pyproject.toml`.
 
 ```bash
-uv run --no-sync python -c "import tomllib, pathlib; p = tomllib.loads(pathlib.Path('src/rs/vertebra-databricks/pyproject.toml').read_text()); c = tomllib.loads(pathlib.Path('src/rs/vertebra-databricks/Cargo.toml').read_text()); assert p['project']['dependencies'] == ['vertebra-core==0.10.0']; assert '**/py/vertebra/_databricks.pyi' not in p['tool']['maturin']['exclude']; assert len([x for x in p['tool']['maturin']['exclude'] if x.endswith('.pyi')]) == 13; assert c['lib']['name'] == '_databricks'"
+uv run --no-sync python -c "import tomllib, pathlib; v = tomllib.loads(pathlib.Path('pyproject.toml').read_text())['tool']['bumpversion']['current_version']; p = tomllib.loads(pathlib.Path('src/rs/vertebra-databricks/pyproject.toml').read_text()); c = tomllib.loads(pathlib.Path('src/rs/vertebra-databricks/Cargo.toml').read_text()); assert p['project']['version'] == v; assert p['project']['dependencies'] == [f'vertebra-core=={v}']; ex = p['tool']['maturin']['exclude']; assert '**/py/vertebra/_databricks.pyi' not in ex; assert len([x for x in ex if x.endswith('.pyi')]) == 13; assert c['lib']['name'] == '_databricks'"
 ```
 
 ## Acceptance Criteria
 
 - All three files exist under `src/rs/vertebra-databricks/`.
-- `pyproject.toml` pins `vertebra-core==0.10.0`, includes only `vertebra/_databricks.pyi`, and excludes `.py`, `.so`, `py.typed`, and all 13 sibling `.pyi` stubs.
+- `pyproject.toml` version and `vertebra-core` pin equal `[tool.bumpversion].current_version`; the wheel includes only `vertebra/_databricks.pyi`, and excludes `.py`, `.so`, `py.typed`, and all 13 sibling `.pyi` stubs.
 - `Cargo.toml` references only workspace crates plus `vertebra-core` and `vertebra-db` without `gcp` or `ring`.
 
 [^bigquery-crate]: `src/rs/vertebra-bigquery/Cargo.toml` — Reference companion Cargo manifest.
 [^bigquery-pyproject]: `src/rs/vertebra-bigquery/pyproject.toml` — Reference companion maturin manifest.
 [^cargo-workspace]: `src/rs/Cargo.toml` — Workspace dependency pins.
+[^root-pyproject]: `pyproject.toml` — `[tool.bumpversion].current_version`.

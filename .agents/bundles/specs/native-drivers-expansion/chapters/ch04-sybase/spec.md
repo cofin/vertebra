@@ -2,9 +2,9 @@
 type: Chapter
 flow_id: native-drivers-expansion
 chapter_id: ch04-sybase
-title: "Native SAP ASE Driver Wheel"
-description: "Add the optional pure-Rust vertebra-sybase companion wheel speaking clean-room TDS 5.0 with RSA password encryption, TLS, Arrow IPC output, and PEP 249 cursors."
-status: draft
+title: "Native Sybase Driver Wheel"
+description: "Add the optional pure-Rust vertebra-sybase companion wheel speaking clean-room TDS 5.0 with ENCRYPT4 password encryption, TLS, Arrow IPC output, and PEP 249 cursors."
+status: stable
 state: planned
 planning_status: complete
 planning_quality: standard
@@ -12,14 +12,14 @@ planning_degraded_reason: null
 depends_on_chapters:
   - ch03-db2
 replan_trigger: null
-plan_revision: 2
-plan_commit: 1e737c47
+plan_revision: 3
+plan_commit: ca4b96e4
 state_revision: 1
 current_task: ch04-sybase:t01
 last_verified_checkpoint: null
-last_reviewed_commit: 1e737c47
+last_reviewed_commit: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T19:45:00Z"
+updated_at: "2026-12-05T22:30:00Z"
 tags:
   - feature
   - database
@@ -29,7 +29,7 @@ tags:
   - tds5
 sources:
   - id: research-dossier
-    resource: .agents/bundles/research/native-drivers-for-remaining-engines_20261205.md
+    resource: .agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md
     title: "Feasibility dossier for pure-Rust companion driver wheels"
   - id: root-spec
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
@@ -48,13 +48,13 @@ sources:
     title: "Reference companion wheel maturin isolation rules"
   - id: mysql-crate
     resource: src/rs/vertebra-mysql/Cargo.toml
-    title: "Existing rsa and sha1 dependency pins used for OAEP auth"
+    title: "Existing rsa and sha1 dependency pins"
   - id: db-lib
     resource: src/rs/vertebra-db/src/lib.rs
-    title: "Shared transport, rustls aws-lc-rs installer, and PyO3 helpers"
-  - id: db-connection
-    resource: src/rs/vertebra-db/src/connection.rs
-    title: "TransportStream, TlsMode, TlsProfile, and ConnectOptions"
+    title: "Feature-gated vertebra-db modules and install_rustls_provider"
+  - id: core-tls
+    resource: src/rs/vertebra-core/src/tls.rs::TlsProfile
+    title: "TlsProfile crypto provider and protocol versions"
   - id: db-py-cursor
     resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Shared BufferedCursorState and PlanLruCache"
@@ -67,231 +67,288 @@ sources:
   - id: wheel-builder
     resource: tools/scripts/build_ci_wheels.py
     title: "CI wheel build and standalone archive isolation verifier"
+  - id: packaging-test
+    resource: src/py/tests/unit/build/test_packaging_and_pgo.py::test_optional_extension_pyproject_isolation_and_bundler_extra
+    title: "Exact companion exclude-list assertion"
   - id: conformance
     resource: src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec
     title: "Cross-driver SQL conformance specification registry"
   - id: conftest
     resource: src/py/tests/conftest.py
     title: "Pytest database container fixture plugin list"
+  - id: pytest-databases-sybase
+    resource: pytest_databases.docker.sybase::provide_sybase_service
+    title: "Sybase container service (datagrip/sybase:16.0, port 5000)"
+  - id: go-dblib-login
+    resource: https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go
+    title: "Apache-2.0 TDS 5.0 login record field order and widths"
+  - id: go-dblib-auth
+    resource: https://github.com/SAP/go-dblib/blob/main/tds/login.go
+    title: "Apache-2.0 ENCRYPT4 negotiation and LOGPWD3, REMPWD3, SYMKEY replies"
+  - id: go-dblib-crypto
+    resource: https://github.com/SAP/go-dblib/blob/main/tds/crypto.go
+    title: "Apache-2.0 RSA-OAEP-SHA1 and symmetric key generation"
 ---
 
-# Native SAP ASE Driver Wheel (`ch04-sybase`)
+# Native Sybase Driver Wheel (`ch04-sybase`)
 
 <!-- truth: start -->
-- Users install `vertebra-core[sybase]` to connect to SAP ASE over pure-Rust TDS `5.0` without FreeTDS or ODBC libraries [^research-dossier] [^adr-004].
-- `vertebra-sybase` builds `vertebra._sybase` with `gil_used = false`, pins `vertebra-core==0.10.0`, and ships only `vertebra/_sybase.pyi` [^adr-004] [^mssql-pyproject].
-- The client is clean-room Rust TDS `5.0` over direct `tokio::net::TcpStream` and `tokio_rustls::TlsConnector` using `vertebra_core::tls::TlsProfile` (`aws_lc_rs`), omitting `vertebra-db/transport` so normal dependencies have zero `ring` or `tiberius` edges [^db-lib] [^research-dossier].
-- Dialect tag `SYBASE_DIALECT_TAG = 16` registers `sybase` and `sybases` URL schemes on default port `5000` [^driver-common] [^registry].
-- Session bootstrap sends `SET CHAINED OFF; SET QUOTED_IDENTIFIER ON; SET ANSINULL ON; SET TEXTSIZE 2147483647;` so autocommit prevents ASE Error `2762` on DDL.
-- RSA password encryption supports `TDS_MSG_SEC_ENCRYPT2` (`14` / `0x0E`), `TDS_MSG_SEC_ENCRYPT3` (`30` / `0x1E`), and `TDS_MSG_SEC_ENCRYPT4` (`35` / `0x23`) via workspace `rsa` `0.9` [^mysql-crate].
-- `SyncSybaseCursor`, `AsyncSybaseCursor`, and single-call methods (`fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml`) share one statement runner [^adr-006].
-- Arrow IPC output uses `vertebra.ShmCapsule` (`/vtb-sy-<pid>-<seq>`) and preserves explicit column schemas on zero-row results [^adr-004].
-- Shared files update in sequential final tasks (`t26` through `t32`) after `ch03-db2` closes [^root-spec].
+- Users install `vertebra-core[sybase]` to connect to Sybase over pure-Rust TDS 5.0 without FreeTDS or ODBC libraries [^research-dossier] [^adr-004].
+- `vertebra-sybase` builds `vertebra._sybase` with `gil_used = false`, pins `vertebra-core==<current>` (root `[tool.bumpversion].current_version`, `0.11.0` at HEAD), and ships only `vertebra/_sybase.pyi` [^adr-004] [^mssql-pyproject].
+- The client dials `tokio::net::TcpStream` and `tokio_rustls` with `vertebra_core::tls::TlsProfile` (`aws_lc_rs`); it omits `vertebra-db/transport`, so no `vertebra_db::connection` symbol and no normal `ring` edge exists [^db-lib] [^core-tls].
+- The TDS 5.0 login record is 568 bytes, laid out field by field from go-dblib and cross-checked by a golden capture [^go-dblib-login].
+- Password encryption supports ENCRYPT4 only: RSA-OAEP-SHA1, empty label, `nonce || password`, PKCS#1 keys, `LOGPWD3`, `REMPWD3` (empty server name), and `SYMKEY` replies in that order, cipher suite `1` [^go-dblib-auth] [^go-dblib-crypto].
+- Golden byte fixtures captured from `datagrip/sybase:16.0` back the login, token, codec, and loopback tests [^pytest-databases-sybase].
+- Dialect tag `SYBASE_DIALECT_TAG = 16` registers `sybase` and `sybases` on default port `5000` [^driver-common] [^registry].
+- Session bootstrap sends `SET CHAINED OFF; SET QUOTED_IDENTIFIER ON; SET ANSINULL ON; SET TEXTSIZE 2147483647;`, so DDL never hits Sybase error 2762.
+- Cursors and single-call methods share `SybaseClient::execute_statement` [^adr-006].
+- Zero-row Arrow results keep their explicit schema through `vertebra.ShmCapsule` (`/vtb-sy-<pid>-<seq>`) [^adr-004].
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
 
-### 1.1 Chapter Scope & Non-Goals
+### 1.1 Chapter Scope
 
-Python applications gain a standalone optional wheel (`vertebra-sybase`) for SAP Adaptive Server Enterprise (ASE) over the TDS `5.0` wire protocol [^research-dossier]. Installing `vertebra-core[sybase]` removes C-library dependencies such as FreeTDS and ODBC drivers. The extension supports Python `3.12` through `3.15`, including free-threaded `3.14t` and `3.15t` builds [^adr-004].
+Python applications gain an optional wheel, `vertebra-sybase`, for Sybase Adaptive Server over TDS 5.0 [^research-dossier]. It supports Python `3.12` through `3.15`, including free-threaded `3.14t` and `3.15t` [^adr-004]. The chapter runs after `ch03-db2` closes, because every companion wheel edits the same shared files [^root-spec].
 
-This chapter depends on `ch03-db2` because every companion wheel updates the same 14 shared files in sequence [^root-spec]. This chapter delivers:
+The chapter delivers:
 
-- A clean-room Rust crate under `src/rs/vertebra-sybase/` compiling to `vertebra._sybase`.
-- A fail-loud PEP 561 stub at `src/py/vertebra/_sybase.pyi`.
+- A clean-room Rust crate under `src/rs/vertebra-sybase/` compiled to `vertebra._sybase`.
+- Golden TDS byte fixtures captured from the real container by `tools/scripts/capture_sybase_fixtures.py`.
+- A fail-loud stub at `src/py/vertebra/_sybase.pyi`.
 - A Python adapter package under `src/py/vertebra/db/adapters/sybase/`.
-- Offline Tokio loopback TDS `5.0` wire tests plus live `pytest_databases.docker.sybase` (`datagrip/sybase:16.0`) conformance wiring [^conftest] [^conformance].
-
-**Non-Goals / Out-of-Scope:**
-
-- Copying LGPL-licensed protocol source code for TDS `5.0`.
-- Reusing `tiberius`, which targets SQL Server TDS `7.x` only [^research-dossier].
-- Bulk copy protocol (`bcp`) streaming ingestion and textptr `WRITETEXT` updates.
-- Full SQLSpec, ADK, Litestar, and events store integrations (tracked in a follow-up spec) [^root-spec].
-- Cloud SQL or Azure Entra dialers, which SAP ASE does not expose.
+- An offline Tokio loopback test target and live `pytest_databases.docker.sybase` conformance wiring [^conftest] [^conformance].
 
 ### 1.2 Code Analysis & Seam Summary
 
-All seams were verified at commit `1e737c47` without connecting to a live SAP ASE server. TDS `5.0` numeric message IDs, tokens, datatype bytes, and `bigdatetime` epoch were verified against Apache-2.0 `SAP/go-dblib`.
+Seams are verified at commit `ca4b96e4`. Protocol constants come from Apache-2.0 `SAP/go-dblib` source; the golden capture confirms them against a live server.
 
-| Area | Files Examined | Public Seam and Dependency Category |
+| Area | Files Examined | Seam |
 | --- | --- | --- |
-| Companion layout | `src/rs/vertebra-mssql/Cargo.toml`, `src/rs/vertebra-mssql/pyproject.toml` | Internal reference crate layout and maturin isolation rules [^mssql-crate] [^mssql-pyproject] |
-| Shared transport & TLS | `src/rs/vertebra-db/src/connection.rs::TransportStream`, `src/rs/vertebra-db/src/lib.rs::install_rustls_provider` | Internal workspace TCP and `rustls` (`aws_lc_rs`) stream API [^db-connection] [^db-lib] |
-| Shared PyO3 cursor & async | `src/rs/vertebra-db/src/py_cursor.rs::BufferedCursorState`, `src/rs/vertebra-db/src/py_async.rs` | Internal cursor buffer, LRU plan cache, completion queue, `ShmCapsule` handoff [^db-py-cursor] |
-| OAEP RSA crypto | `src/rs/vertebra-mysql/Cargo.toml` | Existing lockfile dependencies `rsa` `0.9` (`pem`, `sha2`) and `sha1` `0.10` [^mysql-crate] |
-| Registry & tags | `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig`, `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` | Internal dialect tag table (`SYBASE_DIALECT_TAG = 16`) and scheme map [^driver-common] [^registry] |
-| Packaging & CI | `tools/scripts/build_ci_wheels.py::STANDALONE_CHECKS`, `src/py/tests/unit/db/test_optional_driver_wheels.py` | Internal archive isolation verifier and sibling stub exclusion check [^wheel-builder] |
-| Conformance | `src/py/tests/conftest.py`, `src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec` | Internal test plugin list and SQL conformance matrix [^conftest] [^conformance] |
+| Companion layout | `src/rs/vertebra-mssql/Cargo.toml`, `src/rs/vertebra-mssql/pyproject.toml` | Crate layout and maturin isolation [^mssql-crate] [^mssql-pyproject] |
+| TLS without `transport` | `src/rs/vertebra-db/src/lib.rs`, `src/rs/vertebra-core/src/tls.rs` | `connection.rs` compiles only with `transport`; `install_rustls_provider` needs only `rustls-provider` [^db-lib] [^core-tls] |
+| PyO3 cursor and async | `src/rs/vertebra-db/src/py_cursor.rs`, `src/rs/vertebra-db/src/py_async.rs` | Cursor buffer, plan cache, completion queue [^db-py-cursor] |
+| RSA | `src/rs/vertebra-mysql/Cargo.toml` | `rsa` `0.9` and `sha1` `0.10` already in the lockfile [^mysql-crate] |
+| Registry | `_common.py`, `registry.py` | Dialect tag table and scheme map [^driver-common] [^registry] |
+| Packaging | `build_ci_wheels.py`, `test_packaging_and_pgo.py` | Archive verifier and exact exclude-list equality [^wheel-builder] [^packaging-test] |
+| Container | `pytest_databases.docker.sybase` | `datagrip/sybase:16.0`, port `5000`, startup timeout `300` [^pytest-databases-sybase] |
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
 ### 2.1 Requirements
 
-- **REQ-01 (Companion Wheel Isolation):** `src/rs/vertebra-sybase/pyproject.toml` pins `vertebra-core==0.10.0`, ships only `vertebra/_sybase.pyi`, and excludes `.py`, `.so`, `py.typed`, `_vertebra.pyi`, and all 15 sibling `.pyi` stubs. All 15 sibling companion manifests exclude `**/py/vertebra/_sybase.pyi` [^adr-004] [^mssql-pyproject].
-- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)] pub fn _sybase` releases the GIL during network and codec work via `py.detach` and uses `_vertebra_sybase_completion_drainer` [^adr-004].
-- **REQ-03 (Canonical Exceptions & Arrow Capsules):** `_sybase` resolves canonical exceptions and `ArrowCursor` from `vertebra._vertebra` at runtime and transfers Arrow buffers through `vertebra.ShmCapsule` cleanup callbacks [^adr-004].
-- **REQ-04 (Registry & Dialect Tag):** `SybaseConfig` sets `SYBASE_DIALECT_TAG = 16`, handles `sybase` and `sybases` URL schemes (default port `5000`), exports `from_url()` and `pool_key()`, and joins `REGISTERED_CONFIG_TYPES` [^driver-common] [^registry].
-- **REQ-05 (Fail-Loud Stubs & Metadata Parity):** `src/py/vertebra/_sybase.pyi` and `src/rs/vertebra-sybase/README.md` pass `mypy.stubtest`, `check_extras.py`, `check_package_metadata.py`, and `make sybase-wheel-check` [^wheel-builder].
-- **REQ-06 (TLS Provider Policy):** `vertebra-sybase` uses `rustls` with `aws_lc_rs` via `vertebra_core::tls::TlsProfile` (omitting `vertebra-db/transport` and `dialer`) and introduces zero normal-dependency `ring` edges in `cargo tree -e normal -i ring` [^db-lib].
-- **REQ-40 (TDS 5.0 Framing, Login & RSA Encryption):** Implement 8-byte big-endian TDS `5.0` packet framing, 512-byte `TDS_LOGIN`, and `TDS_CAPABILITY` (`0xE2`) negotiation. Support direct TLS `1.2` or `1.3` via `tokio-rustls` (`TlsProfile::Strict` supported) plus RSA `TDS_MSG_SEC_ENCRYPT2` (`0x0E` / `14`, reply `0x0F` / `15`), `TDS_MSG_SEC_ENCRYPT3` (`0x1E` / `30`, reply `0x1F` / `31`), and `TDS_MSG_SEC_ENCRYPT4` (`0x23` / `35`).
-- **REQ-41 (Session Bootstrap & Transactions):** Default to autocommit by sending `SET CHAINED OFF; SET QUOTED_IDENTIFIER ON; SET ANSINULL ON; SET TEXTSIZE 2147483647;` immediately after login. Open explicit transactions with `BEGIN TRANSACTION` to avoid ASE Error `2762` on DDL.
-- **REQ-42 (Batches, Dynamic SQL & Token Parser):** Encode `TDS_LANGUAGE` (`0x21`) batches and `TDS_DYNAMIC` (`0xE7`) / `TDS_DYNAMIC2` (`0x62`) prepared statements. Decode `TDS_ROWFMT` (`0xEE`), `TDS_ROWFMT2` (`0x61`), `TDS_ROW` (`0xD1`, including `TDS_ROW_COLUMNSTATUS` `0x08` prefix), `TDS_DONE` (`0xFD`), `TDS_DONEPROC` (`0xFE`), `TDS_DONEINPROC` (`0xFF`), `TDS_EED` (`0xE5`), `TDS_ERROR` (`0xAA`), `TDS_INFO` (`0xAB`), `TDS_MSG` (`0x65`), `TDS_ENVCHANGE` (`0xE3`), `TDS_RETURNSTATUS` (`0x79`), `TDS_LOGINACK` (`0xAD`), `TDS_CAPABILITY` (`0xE2`), and parameter tokens.
-- **REQ-43 (ASE Type Codecs & Zero-Row Arrow Schema):** Decode signed and unsigned integers, `bit`, `float`, `real`, exact `numeric`/`decimal` (ASE sign byte `0` positive, `1` negative, big-endian magnitude), and `money`/`smallmoney`. Decode `char`/`varchar`/`longchar`, `unichar`/`univarchar` (`LONGBINARY` `0xE1` with `usertype` `34`/`35` UTF-16LE), `text`/`unitext`/`image`, and binary types. Decode `date`, `time`, `datetime`, `smalldatetime`, `bigdatetime`, and `bigtime`. Stream Arrow IPC through `ShmCapsule` while emitting the explicit `Schema` on zero-row results.
-- **REQ-44 (Cancel, Leases, Helper & Cursors):** Expose `SyncSybaseDriver`, `AsyncSybaseDriver`, `SyncSybaseCursor`, `AsyncSybaseCursor`, and single-call methods (`fetch_rows`, `fetch_dicts`, `fetch_value`, `execute_dml`) sharing one statement runner [^adr-006]. Provide out-of-band `ATTENTION` (`0x06`) cancel, connection-scoped broker leases (`DIALECT_TAG_SYBASE = 16`), and per-database connection helper `connect_database(database)`.
-- **REQ-45 (Loopback Wire & Container Conformance):** Provide an offline Tokio loopback TDS `5.0` wire harness and register `pytest_databases.docker.sybase` (`datagrip/sybase:16.0`, `300` s startup timeout) in conformance fixtures [^conftest] [^conformance].
+- **REQ-01 (Wheel Isolation):** `src/rs/vertebra-sybase/pyproject.toml` pins `vertebra-core==<current>`, ships only `vertebra/_sybase.pyi`, and excludes `.py`, `.so`, `py.typed`, `_vertebra.pyi`, and the 15 sibling stubs. All 15 sibling manifests exclude `**/py/vertebra/_sybase.pyi` [^adr-004] [^packaging-test].
+- **REQ-02 (Free-Threaded Safety):** `#[pymodule(gil_used = false)]` releases the GIL around network and codec work and uses `_vertebra_sybase_completion_drainer` [^adr-004].
+- **REQ-03 (Canonical Exceptions and Capsules):** `_sybase` resolves exceptions and `ArrowCursor` from `vertebra._vertebra` and hands Arrow buffers to `vertebra.ShmCapsule` [^adr-004].
+- **REQ-04 (Registry):** `SybaseConfig` uses `SYBASE_DIALECT_TAG = 16`, schemes `sybase` and `sybases`, port `5000`, `from_url()`, and `pool_key()`, and joins `REGISTERED_CONFIG_TYPES` [^driver-common] [^registry].
+- **REQ-05 (Stubs and Metadata):** `_sybase.pyi` and the crate README pass `mypy.stubtest`, `check_extras.py`, `check_package_metadata.py`, and `make sybase-wheel-check` [^wheel-builder].
+- **REQ-06 (TLS Provider):** TLS uses `rustls` with `aws_lc_rs` through `TlsProfile`; `cargo tree -e normal -i ring` prints no `ring v` line [^db-lib].
+- **REQ-40 (Framing, Login, Encryption):** 8-byte big-endian packet framing, the 568-byte TDS 5.0 login record, the `TDS_CAPABILITY` token, direct TLS 1.2 or 1.3 (`Strict` supported), and ENCRYPT4 password encryption [^go-dblib-login] [^go-dblib-auth].
+- **REQ-41 (Bootstrap and Transactions):** Autocommit through the bootstrap batch after login; explicit transactions through `BEGIN TRANSACTION`.
+- **REQ-42 (Batches, Dynamic SQL, Tokens):** `TDS_LANGUAGE` and `TDS_DYNAMIC`/`TDS_DYNAMIC2` requests; decoding of `ROWFMT`, `ROWFMT2`, `ROW`, `PARAMFMT`, `PARAMS`, `DONE`, `DONEPROC`, `DONEINPROC`, `EED`, `MSG`, `ENVCHANGE`, `RETURNSTATUS`, `LOGINACK`, and `CAPABILITY`.
+- **REQ-43 (Sybase Type Codecs and Zero-Row Schema):** Integer, unsigned, `bit`, float, exact `numeric`/`decimal`, `money`, character, `unichar`, `univarchar`, `text`, `unitext`, `image`, binary, `date`, `time`, `datetime`, `smalldatetime`, `bigdatetime`, and `bigtime`; zero-row results keep their Arrow schema.
+- **REQ-44 (Cancel, Leases, Helper, Cursors):** `SyncSybaseDriver`, `AsyncSybaseDriver`, both cursors, and single-call methods on one runner; out-of-band `ATTENTION` cancel; connection-scoped leases (`DIALECT_TAG_SYBASE = 16`); `connect_database(database)` [^adr-006].
+- **REQ-45 (Golden, Loopback, Container Verification):** Golden fixtures from the real container, an offline loopback target, and `pytest_databases.docker.sybase` conformance with one amd64 `make db-conformance ENGINE=sybase` run at `/flow:finish` [^pytest-databases-sybase] [^conformance].
 
-### 2.2 Concrete Module & Symbol Contracts
+### 2.2 Module & Symbol Contracts
 
-**Rust crate layout (`src/rs/vertebra-sybase/src/`):**
+Rust modules under `src/rs/vertebra-sybase/src/`:
 
-- `errors.rs`: `SybaseErrorKind`, `SybaseError`, `sybase_error_to_py`. Maps `TDS_EED` severity `<= 10` as non-fatal warning and `>= 11` as exception.
-- `config.rs`: `SybaseClientConfig`, `SybasePasswordEncryption` (`Auto`, `Required`, `Disabled`), `SybaseIsolationLevel`, `SybaseClientConfig::from_dsn`, `with_database`.
-- `tds/packet.rs`: `PacketType` (`Query=0x01`, `Login=0x02`, `Rpc=0x03`, `Reply=0x04`, `Attention=0x06`, `Bulk=0x07`, `Normal=0x0F`), `PacketHeader`, `PacketReader`, `PacketWriter`. Default packet size `512` pre-login, negotiated up to `4096` (configurable `512..=65535`). Max single control message cap `64 MiB`.
-- `tds/login.rs` & `tds/auth.rs`: `encode_login_packet`, `encode_capability_token`, `RsaChallenge`, `encrypt_rsa_password`, `encode_encrypted_login_reply`. Encrypts `nonce || password_utf8` and clears the temporary plaintext buffer before returning.
-- `codecs/mod.rs` & `codecs/numeric.rs`: `SybaseTypeId`, `SybaseColumnMeta`, `SybaseDecimal`, `SybaseCellValue`, integer, float, bit, exact decimal, and money codecs.
-- `codecs/text_and_temporal.rs`: Character, UTF-16LE unicode, LOB (`text`/`unitext`/`image`), binary, date/time/datetime/bigdatetime/bigtime codecs, and `cell_to_py`.
-- `params.rs`: `SybaseParam`, `rewrite_sybase_placeholders`, `prepare_sql_and_params`, `py_any_to_sybase_param`. Rewrites `?`, `:name`, and `@name` to positional `?` while skipping string literals, quoted identifiers, `--` comments, and `/* */` comments.
-- `tds/tokens.rs` & `tds/requests.rs`: `TdsToken`, `TokenStreamReader`, `DoneStatus`, `EnvChange`, `EedMessage`, `encode_language_request`, `encode_dynamic_prepare`, `encode_dynamic_exec`, `encode_dynamic_dealloc`, `encode_attention_packet`.
-- `transport.rs`: `SybaseCancelState`, `SybaseCancelHandle`, `SybaseSession` (`connect`, `execute_language`, `prepare_dynamic`, `execute_dynamic`, `dealloc_dynamic`, `begin`, `commit`, `rollback`, `savepoint`, `rollback_to_savepoint`, `send_attention`, `close`).
-- `arrow_export.rs`: `next_sybase_shm_name` (`/vtb-sy-<pid>-<seq>`), `column_to_arrow_data_type`, `build_arrow_schema`, `rows_to_record_batch`, `write_sybase_arrow_shm`, `stream_sybase_arrow_shm`. Maps exact `numeric`/`decimal` and `money`/`smallmoney` to `DataType::Decimal128(precision, scale)`.
-- `client.rs`: `SybaseClient` with single `execute_statement` runner, LRU prepared statement cache (`vtb_d1`, `vtb_d2`, ...), `select_to_arrow`, `stream_arrow_batches`, `use_database`, `cancel`, `close`.
-- `broker.rs`: `DIALECT_TAG_SYBASE: u16 = 16`, `SybaseBrokerBackend` implementing `BrokerEngineBackend`.
-- `cursor.rs`: `SyncSybaseCursor`, `AsyncSybaseCursor` wrapping `BufferedCursorState` and calling `SybaseClient::execute_statement`.
-- `lib.rs`: `#[pymodule(gil_used = false)] pub fn _sybase`, `SYBASE_COMPLETION_DRAINER_ATTR = "_vertebra_sybase_completion_drainer"`, `PySyncSybaseClient`, `PyAsyncSybaseClient`, `broker_engine_capsule`, `rewrite_sybase_placeholders`.
+| Module | Owns |
+| --- | --- |
+| `errors.rs` | `SybaseErrorKind`, `SybaseError`, `sybase_error_to_py`, `is_fatal_severity` |
+| `config.rs` | `SybaseClientConfig`, `SybaseTlsMode`, `SybasePasswordEncryption`, `SybaseIsolationLevel` |
+| `tls.rs` | `build_rustls_client_config`, `server_name` |
+| `tds/packet.rs` | `PacketType`, `PacketHeader`, `write_tds_message`, `TdsPacketStream`, `encode_attention_packet` |
+| `tds/login.rs` | `TDS_LOGIN_RECORD_LEN = 568`, `encode_login_packet`, `encode_capability_token` |
+| `tds/rowfmt.rs` | `decode_rowfmt`, `decode_rowfmt2`, `decode_paramfmt`, `decode_row` |
+| `tds/tokens.rs` | `TdsToken`, `DoneStatus`, `EedToken`, `EnvChange`, `TokenStreamReader` |
+| `tds/requests.rs` | `encode_language_request`, `encode_param_block`, `encode_dynamic_prepare`, `encode_dynamic_exec`, `encode_dynamic_dealloc` |
+| `tds/auth.rs` | `Encrypt4Challenge`, `check_negotiation_msg`, `parse_encrypt4_params`, `rsa_encrypt`, `encode_encrypt4_reply` |
+| `codecs/{mod,numeric,text,temporal}.rs` | `SybaseTypeId`, `SybaseColumnMeta`, `SybaseDecimal`, `SybaseCellValue`, `SybaseQueryResult`, `decode_column_value`, `cell_to_py` |
+| `params.rs`, `py_params.rs` | `SybaseParam`, `rewrite_sybase_sql`, `rewrite_sybase_placeholders`, `prepare_sql_and_params` |
+| `transport.rs` | `SybaseStream`, `dial`, `SybaseCancelState`, `SybaseCancelHandle` |
+| `session.rs`, `exec.rs` | `SybaseSession`, `SESSION_BOOTSTRAP_SQL`, execution, transactions, `ATTENTION` |
+| `arrow_export.rs` | `next_sybase_shm_name`, `build_arrow_schema`, `rows_to_record_batch`, `chunk_rows_to_shm` |
+| `stmt_cache.rs`, `client.rs` | `PreparedStmtCache`, `SybaseClient::execute_statement` |
+| `broker.rs` | `DIALECT_TAG_SYBASE`, `SybaseBrokerBackend` |
+| `runtime.rs`, `cursor_common.rs`, `cursor_sync.rs`, `cursor_async.rs` | Drainer constant, `run_sync_with_completion_queue`, `SyncSybaseCursor`, `AsyncSybaseCursor` |
+| `py_sync.rs`, `py_async.rs`, `lib.rs` | `SyncSybaseClient`, `AsyncSybaseClient`, `#[pymodule(gil_used = false)] _sybase` |
 
-**Python adapter layout (`src/py/vertebra/db/adapters/sybase/`):**
+Python modules under `src/py/vertebra/db/adapters/sybase/`: `config.py` (`SybaseConfig`), `core.py` (`SybaseCore`), `_sync.py` (`SyncSybaseDriver`), `_async.py` (`AsyncSybaseDriver`), `driver.py`, and `__init__.py`.
 
-- `config.py`: `SybaseConfig(BaseDatabaseConfig, frozen=True, gc=False)` with `from_url`, `pool_key`, and `for_database(database: str) -> SybaseConfig`.
-- `core.py`: `SYBASE_DIALECT_TAG`, `SybaseCore` (`require_native_module`, `create_sync_rust_client`, `create_async_rust_client`, `normalize_tls_profile`, `rewrite_sybase_placeholders`).
-- `_sync.py`: `SyncSybaseDriver(SyncDatabaseDriver[SybaseConfig])` with `connect_database(database: str) -> SyncSybaseDriver` helper and checkout broker lease attachment.
-- `_async.py`: `AsyncSybaseDriver(AsyncDatabaseDriver[SybaseConfig])` with `connect_database(database: str) -> AsyncSybaseDriver` helper and shielded rollback on `BaseException`.
-- `driver.py` & `__init__.py`: Barrel re-export and `lazy_exports` module map.
+ENCRYPT4 exchange [^go-dblib-auth] [^go-dblib-crypto]:
 
-### 2.3 Non-Goals & Failure Modes / Invariants
+1. The client sends the login record with an empty `lpw` and `lseclogin = 0xA1`, followed by the capability token.
+2. The server answers `LOGINACK` status `7`, `TDS_MSG` id `35`, `PARAMFMT`/`PARAMS` with cipher suite (`INT4`, must be `1`), PKCS#1 public key, and nonce.
+3. The client sends `TDS_MSG` id `31` (`LOGPWD3`) with the RSA-OAEP-SHA1 encryption of `nonce || password`, then `TDS_MSG` id `32` (`REMPWD3`) with one entry (empty `VARCHAR` server name plus `LONGBINARY` encryption of `nonce || password`), then `TDS_MSG` id `34` (`SYMKEY`) with the encryption of `nonce || 32-byte session key`.
+4. The server answers `LOGINACK` status `5`, `CAPABILITY`, and the final `DONE`.
 
-**Non-Goals / Out-of-Scope:** See Section 1.1.
+go-dblib sends the `REMPWD3` entry on every ENCRYPT4 login as the current-server credential. ENCRYPT, ENCRYPT2, ENCRYPT3, and any cipher suite other than `1` fail with `OperationalError`. Where go-dblib details were not confirmed against a server (session key generation and wrapping), the golden capture verifies them.
 
-**Failure Modes / Invariants:**
+### 2.3 Non-Goals / Out-of-Scope
 
-- **ASE Error `2762` (DDL inside chained transaction):** Session bootstrap sends `SET CHAINED OFF` before user SQL runs. Explicit transactions begin only on `BEGIN TRANSACTION`.
-- **ASE decimal sign reversal:** Unlike SQL Server TDS `7.x`, SAP ASE stores `0` for positive and `1` for negative with big-endian unsigned magnitude bytes. Codecs reject precision outside `1..=38` or scale greater than precision with `DataError`.
-- **Plaintext password downgrade:** When `password_encryption = "required"`, client login sends an empty `lpassword` and aborts with `OperationalError` if the server does not return `TDS_LOG_NEGOTIATE` with RSA challenge parameters.
-- **Unverified TLS in strict profile:** `sybases://` defaults `tls_mode` to `verify-full`. `tls_profile = "strict"` enforces `vertebra_db::validate_tls_profile_mode` before dialing.
-- **Zero-row Arrow schema loss:** Empty results construct a `RecordBatch::new_empty(schema)` from `TDS_ROWFMT` or `TDS_ROWFMT2` metadata and write a valid `VTBARROW` IPC stream.
-- **SHM capsule & lease leaks:** Dropping `ArrowCursor` or cancelling a task triggers producer cleanup callbacks and drops `LeaseGuard`.
-- **Attention desynchronization:** Sending `ATTENTION` drains reply tokens until `TDS_DONE` carries `ATTN` (`0x0020`). On read timeout or malformed framing, the session marks itself `broken = true` and closes.
-- **Mixed TLS crypto provider:** `cargo tree -p vertebra-sybase -e normal -i ring` must return zero matches.
+- Copying LGPL TDS 5.0 source code.
+- Reusing `tiberius`, which targets SQL Server TDS `7.x` [^research-dossier].
+- ENCRYPT, ENCRYPT2, and ENCRYPT3 password encryption and remote-server password lists.
+- Bulk copy (`bcp`) and textptr `WRITETEXT` updates.
+- SQLSpec, ADK, Litestar, and events store integrations (follow-up spec) [^root-spec].
+- A new pytest-databases extension; the existing `pytest_databases.docker.sybase` fixture is used.
 
-### 2.4 Open Decisions
+### 2.4 Failure Modes / Invariants
+
+- **Sybase error 2762:** The bootstrap sends `SET CHAINED OFF` before user SQL; explicit transactions begin only on `BEGIN TRANSACTION`.
+- **Decimal sign:** Sybase stores `0` for positive and `1` for negative with a big-endian magnitude; precision outside `1..=38` or scale above precision is `DataError`.
+- **Password downgrade:** `password_encryption = "required"` fails with `OperationalError` when the server skips negotiation; `auto` retries once in plaintext only after `TDS_LOG_FAIL` without negotiation.
+- **Strict TLS:** `sybases://` defaults to `verify-full`; `tls_profile = "strict"` with `disable` or `prefer` fails with `InterfaceError` from the local check.
+- **Zero-row schema loss:** Empty results build `RecordBatch::new_empty(schema)` and still write a valid `VTBARROW` stream.
+- **Leaks:** Dropping `ArrowCursor` or cancelling a task runs producer cleanup and drops `LeaseGuard`.
+- **Attention desync:** After `ATTENTION`, the session drains until `DONE` carries `ATTN` (`0x0020`); a drain timeout marks it broken.
+- **Crypto provider:** `cargo tree -p vertebra-sybase -e normal -i ring` prints no `ring v` line.
+
+### 2.5 Open Decisions
 
 | Topic | Options |
 | --- | --- |
-| SAP ASE CI container image policy | `(Recommended)` Run `datagrip/sybase:16.0` (`300` s startup timeout) in opt-in or nightly CI pending license review. Alternative: run on every full-CI pull request. |
-| Default `password_encryption` mode | `(Recommended)` Default to `auto` so servers with `net password encryption reqd` negotiate RSA while local plain containers still connect. Alternative: default to `required`. |
+| Sybase CI container policy | `(Recommended)` Run `datagrip/sybase:16.0` (`300` s startup) in the full CI lane only. Alternative: every pull request. |
+| Default `password_encryption` | `(Recommended)` `auto`, so servers requiring encryption negotiate ENCRYPT4 and plain containers still connect. Alternative: `required`. |
 
 ## 3. Documentation & OKF Knowledge Plan
 
-- `[0/4 files documented]` Update `docs/reference/native-stubs/index.md` and `docs/reference/native-stubs/data.md` to add `vertebra._sybase` (`t32`).
-- Update `AGENTS.md` crate list, extension count (`17` total), `make sybase-test`, `make sybase-wheel-check`, and `db-conformance` engines (`t32`).
-- Update `.agents/skills/review-core/references/areas.toml` to route `src/rs/vertebra-sybase/**` and `src/py/vertebra/_sybase.pyi` under `pyo3-bridge` (`t32`).
-- Add `src/rs/vertebra-sybase/README.md` with PyPI package metadata passing `check_package_metadata.py` (`t16`).
-- Defer refreshing `.agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md` to spec closeout unless requested earlier.
+- `t46` adds `vertebra._sybase` to `docs/reference/native-stubs/index.md` and `data.md`, updates `AGENTS.md`, and routes Sybase paths in `areas.toml`.
+- `t02` adds `src/rs/vertebra-sybase/README.md`; `t04` adds the fixture README with regeneration steps.
+- Spec closeout refreshes `.agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md` with the ENCRYPT4 and golden-fixture findings.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
-| Requirement | Owning Tasks | Verification Strategy | Canonical Test / Check |
+| Requirement | Owning Tasks | Strategy | Canonical Check |
 | --- | --- | --- | --- |
-| REQ-01 | `t01`, `t21`–`t25`, `t26`, `t27`, `t31` | `static_validation` | `make sybase-wheel-check`, `test_optional_driver_wheels.py` |
-| REQ-02 | `t14`, `t15`, `t20` | `behavior_tdd` | `GIL_USED is False` check and `test_sybase_async_driver.py` |
-| REQ-03 | `t02`, `t11`, `t15`, `t19`, `t20` | `behavior_tdd` | Exception class identity and `ShmCapsule` drop unit tests |
-| REQ-04 | `t03`, `t18`, `t29` | `behavior_tdd` | `test_sybase_config.py`, `DatabaseRegistry.parse_url` |
-| REQ-05 | `t16`, `t26`, `t27`, `t28`, `t32` | `static_validation` | `mypy.stubtest vertebra._sybase`, `check_extras.py`, `check_package_metadata.py` |
-| REQ-06 | `t01`, `t03`, `t10`, `t26` | `static_validation` | `cargo tree -p vertebra-sybase -i ring` (zero matches) |
-| REQ-40 | `t01`, `t03`, `t04`, `t08`, `t10`, `t17` | `behavior_tdd` | `tds/packet.rs`, `tds/auth.rs`, `tests/loopback_wire.rs` |
-| REQ-41 | `t10`, `t17`, `t19`, `t20` | `behavior_tdd` | Bootstrap ordering and Error `2762` loopback tests |
-| REQ-42 | `t02`, `t07`, `t09`, `t12`, `t17` | `behavior_tdd` | `tds/tokens.rs`, `params.rs`, `tests/loopback_wire.rs` |
-| REQ-43 | `t05`, `t06`, `t07`, `t11`, `t17`, `t19`, `t20` | `behavior_tdd` | `codecs/`, `arrow_export.rs` zero-row schema test |
-| REQ-44 | `t03`, `t10`, `t12`–`t15`, `t18`–`t20` | `behavior_tdd` | `cursor.rs`, `broker.rs`, `test_sybase_{sync,async}_driver.py` |
-| REQ-45 | `t17`, `t28`, `t30`, `t31` | `integration_acceptance` | `loopback_wire.rs`, `test_sybase_native.py`, `test_driver_conformance.py` |
+| REQ-01 | `t01`, `t02`, `t03`, `t33`, `t41` | `static_validation` | `test_packaging_and_pgo.py`, `test_optional_driver_wheels.py`, `make sybase-wheel-check` |
+| REQ-02 | `t26`–`t31`, `t45` | `behavior_tdd` | `GIL_USED is False`, `test_freethreaded_gil.py` |
+| REQ-03 | `t05`, `t22`, `t29`, `t30` | `behavior_tdd` | Exception identity and `ShmCapsule` tests |
+| REQ-04 | `t06`, `t37`, `t43` | `behavior_tdd` | `test_sybase_config.py`, `DatabaseRegistry.parse_url` |
+| REQ-05 | `t02`, `t03`, `t32`, `t38`, `t41`, `t42`, `t46` | `static_validation` | `mypy.stubtest vertebra._sybase`, `check_extras.py`, `check_package_metadata.py` |
+| REQ-06 | `t01`, `t07`, `t19` | `static_validation` | `cargo tree -e normal -i ring` has no `ring v` line |
+| REQ-40 | `t04`, `t08`, `t14`, `t18`, `t19`, `t20`, `t35` | `behavior_tdd` | `tds::login::`, `tds::auth::`, `session::`, `loopback_wire` |
+| REQ-41 | `t20`, `t21`, `t36`, `t39`, `t40` | `behavior_tdd` | Bootstrap and 2762 loopback tests |
+| REQ-42 | `t12`, `t13`, `t15`, `t16`, `t17`, `t21`, `t24` | `behavior_tdd` | `tds::rowfmt::`, `tds::tokens::`, `tds::requests::` |
+| REQ-43 | `t09`, `t10`, `t11`, `t15`, `t22`, `t36` | `behavior_tdd` | `codecs::`, golden SELECT decode, zero-row Arrow test |
+| REQ-44 | `t19`, `t21`, `t23`–`t30`, `t38`–`t40` | `behavior_tdd` | `client::`, `broker::`, cursor tests, `test_sybase_{sync,async}_driver.py` |
+| REQ-45 | `t04`, `t34`–`t36`, `t44`, `t45` | `integration_acceptance` | Golden fixtures, `loopback_wire`, `test_sybase_native.py`, amd64 `make db-conformance ENGINE=sybase` |
 
 ## 5. Implementation Plan
 
-Tasks `t01` through `t25` edit separate files wherever dependency edges allow parallel workers. `t01` registers `"vertebra-sybase"` in `src/rs/Cargo.toml` and `src/rs/Cargo.lock` with a minimal `src/lib.rs`, so full Rust compilation and tests run in `t15` and `t17`. `t18` registers `SYBASE_DIALECT_TAG = 16` in `_common.py` and `driver/__init__.py` so Python adapter tasks (`t18`–`t20`) run live `pytest`. Tasks `t26` through `t32` run sequentially at the end to update remaining shared repository files.
+`t01` registers the workspace member so every Rust task runs its own `cargo test --lib <module>::`; each Rust task adds its own `mod` line to `lib.rs`. `t03` declares the `sybase` extra before `t38` names it in Python. `t33` changes all sibling exclude lists and both isolation tests together. Shared files re-anchor on symbols because `ch01`–`ch03` edit them first (15 sibling stubs, tag `16`).
 
-### Crate Scaffold & Core TDS 5.0 Wire Modules
+Ready in parallel after `t01`: `t02`, `t04`, `t05`. Rust chain: the `src/lib.rs` writers (`t05` -> `t06` -> `t07` -> `t08` -> `t09` -> `t12` -> `t13` -> `t19` -> ... -> `t31`) run one task at a time because each task adds its own `mod` line; `t08` also waits for `t04`. The `codecs/mod.rs` writers (`t09` -> `t10` -> `t11`) and the `tds/mod.rs` writers (`t08` -> `t14` -> `t15` -> `t16` -> `t17` -> `t18`) chain the same way and interleave with the `lib.rs` chain where their files differ. After `t03`: `t37`. After `t34`: `t35` -> `t36`, because both add a `mod` line to `tests/loopback_wire/main.rs`.
 
-- [ ] `t01` — Scaffold `vertebra-sybase` manifest, wheel metadata, and build script (`tasks/t01-crate-manifest-and-build-scaffold.md`)
-- [ ] `t02` — Implement `SybaseError` classification and PyO3 exception mapping (`tasks/t02-sybase-errors-and-mapping.md`)
-- [ ] `t03` — Implement `SybaseClientConfig` and `sybase://` / `sybases://` DSN parser (`tasks/t03-sybase-rust-config.md`)
-- [ ] `t04` — Implement clean-room TDS `5.0` packet framing (`tasks/t04-tds5-packet-framing.md`)
-- [ ] `t05` — Implement numeric, integer, bit, float, decimal, and money codecs (`tasks/t05-ase-numeric-codecs.md`)
-- [ ] `t06` — Implement text, unicode, LOB, binary, and temporal codecs (`tasks/t06-ase-text-and-temporal-codecs.md`)
-- [ ] `t07` — Implement placeholder rewriter and Python parameter encoder (`tasks/t07-placeholder-rewriter-and-params.md`)
-- [ ] `t08` — Implement TDS `5.0` login, capabilities, and RSA password encryption (`tasks/t08-tds5-login-and-rsa-auth.md`)
-- [ ] `t09` — Implement TDS `5.0` token stream parser and request encoders (`tasks/t09-tds5-token-parser-and-requests.md`)
-- [ ] `t10` — Implement `SybaseSession` transport, bootstrap, and `ATTENTION` cancel (`tasks/t10-session-transport-and-cancel.md`)
-- [ ] `t11` — Implement `VTBARROW` Arrow IPC exporter with zero-row schemas (`tasks/t11-arrow-shm-exporter.md`)
-- [ ] `t12` — Implement `SybaseClient` shared statement runner and prepared cache (`tasks/t12-sybase-client-runner.md`)
-- [ ] `t13` — Implement `SybaseBrokerBackend` with `DIALECT_TAG_SYBASE = 16` (`tasks/t13-sybase-broker-backend.md`)
-- [ ] `t14` — Implement PyO3 `SyncSybaseCursor` and `AsyncSybaseCursor` (`tasks/t14-pyo3-cursors.md`)
-- [ ] `t15` — Implement `vertebra._sybase` PyO3 module (`gil_used = false`) (`tasks/t15-pyo3-module-exports.md`)
-- [ ] `t16` — Author fail-loud `vertebra/_sybase.pyi` stub and crate `README.md` (`tasks/t16-pyi-stub-and-readme.md`)
-- [ ] `t17` — Build offline loopback TDS `5.0` wire server and Rust tests (`tasks/t17-loopback-wire-test-suite.md`)
+### Scaffold, Packaging, and Golden Fixtures
 
-### Python Adapter Package
+- [ ] `t01` — Scaffold vertebra-sybase crate manifest, build script, and workspace member (`tasks/t01-crate-manifest-and-build-scaffold.md`)
+- [ ] `t02` — Author vertebra-sybase wheel manifest and PyPI README (`tasks/t02-wheel-manifest-and-readme.md`)
+- [ ] `t03` — Wire the sybase extra into root pyproject.toml and uv.lock (`tasks/t03-wire-root-pyproject-extra.md`)
+- [ ] `t04` — Capture golden Sybase wire fixtures from the real container (`tasks/t04-capture-golden-wire-fixtures.md`)
 
-- [ ] `t18` — Implement `SybaseConfig`, `SybaseCore`, and config unit tests (`tasks/t18-python-config-and-core.md`)
-- [ ] `t19` — Implement `SyncSybaseDriver` and sync unit tests (`tasks/t19-python-sync-driver.md`)
-- [ ] `t20` — Implement `AsyncSybaseDriver`, package exports, and async unit tests (`tasks/t20-python-async-driver-and-exports.md`)
+### Core Types, Config, and Codecs
 
-### Sibling Wheel Stub Exclusions (Parallel)
+- [ ] `t05` — Implement SybaseError classification and PyO3 exception mapping (`tasks/t05-sybase-errors-and-mapping.md`)
+- [ ] `t06` — Implement SybaseClientConfig and sybase/sybases DSN parser (`tasks/t06-sybase-rust-config.md`)
+- [ ] `t07` — Build the rustls client config from TlsProfile (`tasks/t07-sybase-tls-client-config.md`)
+- [ ] `t08` — Implement clean-room TDS 5.0 packet framing (`tasks/t08-tds5-packet-framing.md`)
+- [ ] `t09` — Implement Sybase numeric, integer, bit, float, decimal, and money codecs (`tasks/t09-sybase-numeric-codecs.md`)
+- [ ] `t10` — Implement Sybase character, unicode, LOB, and binary codecs (`tasks/t10-sybase-text-and-binary-codecs.md`)
+- [ ] `t11` — Implement temporal codecs, value dispatch, and cell_to_py (`tasks/t11-sybase-temporal-codecs-and-dispatch.md`)
+- [ ] `t12` — Implement the Sybase placeholder rewriter and SybaseParam (`tasks/t12-placeholder-rewriter.md`)
+- [ ] `t13` — Convert Python parameters into SybaseParam values (`tasks/t13-python-parameter-conversion.md`)
 
-- [ ] `t21` — Exclude `_sybase.pyi` from `bigquery`, `bundler`, and `duckdb` manifests (`tasks/t21-exclude-stub-group-a.md`)
-- [ ] `t22` — Exclude `_sybase.pyi` from `mssql`, `mysql`, and `oracle` manifests (`tasks/t22-exclude-stub-group-b.md`)
-- [ ] `t23` — Exclude `_sybase.pyi` from `postgres`, `redis`, and `spanner` manifests (`tasks/t23-exclude-stub-group-c.md`)
-- [ ] `t24` — Exclude `_sybase.pyi` from `sqlite`, `storage`, and `valkey` manifests (`tasks/t24-exclude-stub-group-d.md`)
-- [ ] `t25` — Exclude `_sybase.pyi` from `databricks`, `mongodb`, and `db2` manifests (`tasks/t25-exclude-stub-group-e.md`)
+### TDS 5.0 Protocol
 
-### Sequential Shared-File Wiring Chain
+- [ ] `t14` — Encode the TDS 5.0 login record and capability token (`tasks/t14-tds5-login-record-and-capability.md`)
+- [ ] `t15` — Decode ROWFMT, ROWFMT2, ROW, PARAMFMT, and PARAMS tokens (`tasks/t15-tds5-row-and-param-formats.md`)
+- [ ] `t16` — Decode control tokens and dispatch the token stream (`tasks/t16-tds5-control-tokens-and-reader.md`)
+- [ ] `t17` — Encode language, dynamic, and parameter requests (`tasks/t17-tds5-request-encoders.md`)
+- [ ] `t18` — Implement ENCRYPT4 RSA password encryption (`tasks/t18-encrypt4-password-auth.md`)
 
-- [ ] `t26` — Wire Cargo workspace, lockfile, and root `pyproject.toml` extra (`tasks/t26-wire-cargo-and-pyproject.md`)
-- [ ] `t27` — Wire `build_ci_wheels.py` and `Makefile` sybase targets (`tasks/t27-wire-wheel-builder-and-makefile.md`)
-- [ ] `t28` — Wire GitHub Actions `ci.yml` and `release.yaml` rows (`tasks/t28-wire-ci-and-release-workflows.md`)
-- [ ] `t29` — Wire `SYBASE_DIALECT_TAG = 16` in `_common.py` and `registry.py` (`tasks/t29-wire-dialect-tag-and-registry.md`)
-- [ ] `t30` — Wire Sybase container fixture, `ConformanceGate`, and native tests (`tasks/t30-wire-container-fixture-and-native-tests.md`)
-- [ ] `t31` — Wire wheel isolation and cross-driver conformance specs (`tasks/t31-wire-wheel-and-conformance-tests.md`)
-- [ ] `t32` — Update `areas.toml`, native stub index, and `AGENTS.md` (`tasks/t32-wire-areas-docs-and-agents.md`)
+### Session, Client, and Broker
 
-- **Chapter Recovery Checkpoint:** Run targeted engine tests, wheel isolation, and lint checks:
+- [ ] `t19` — Implement the TCP/TLS stream and SybaseCancelHandle (`tasks/t19-transport-stream-and-cancel-handle.md`)
+- [ ] `t20` — Connect a SybaseSession with ENCRYPT4 login and autocommit bootstrap (`tasks/t20-session-connect-and-bootstrap.md`)
+- [ ] `t21` — Execute batches, dynamic statements, transactions, and ATTENTION cancel (`tasks/t21-session-execution-and-attention.md`)
+- [ ] `t22` — Implement the VTBARROW Arrow exporter with zero-row schemas (`tasks/t22-arrow-shm-exporter.md`)
+- [ ] `t23` — Implement the bounded prepared statement cache (`tasks/t23-prepared-statement-cache.md`)
+- [ ] `t24` — Implement SybaseClient with the shared statement runner (`tasks/t24-sybase-client-runner.md`)
+- [ ] `t25` — Implement SybaseBrokerBackend with DIALECT_TAG_SYBASE = 16 (`tasks/t25-sybase-broker-backend.md`)
+
+### PyO3 Surface and Stub
+
+- [ ] `t26` — Implement cursor helpers and the sync completion runtime (`tasks/t26-cursor-shared-helpers.md`)
+- [ ] `t27` — Implement the PyO3 SyncSybaseCursor (`tasks/t27-pyo3-sync-cursor.md`)
+- [ ] `t28` — Implement the PyO3 AsyncSybaseCursor (`tasks/t28-pyo3-async-cursor.md`)
+- [ ] `t29` — Implement the PyO3 SyncSybaseClient (`tasks/t29-pyo3-sync-client.md`)
+- [ ] `t30` — Implement the PyO3 AsyncSybaseClient (`tasks/t30-pyo3-async-client.md`)
+- [ ] `t31` — Assemble the vertebra._sybase module (gil_used = false) (`tasks/t31-pymodule-exports.md`)
+- [ ] `t32` — Author the fail-loud vertebra/_sybase.pyi stub (`tasks/t32-pyi-stub.md`)
+- [ ] `t33` — Exclude _sybase.pyi from all sibling wheels and update isolation tests (`tasks/t33-exclude-stub-from-sibling-wheels.md`)
+
+### Loopback Tests
+
+- [ ] `t34` — Build the offline loopback TDS 5.0 server harness (`tasks/t34-loopback-server-harness.md`)
+- [ ] `t35` — Add loopback login, ENCRYPT4, and TLS scenarios (`tasks/t35-loopback-auth-and-tls-scenarios.md`)
+- [ ] `t36` — Add loopback query, dynamic SQL, Arrow, and cancel scenarios (`tasks/t36-loopback-query-and-cancel-scenarios.md`)
+
+### Python Adapter
+
+- [ ] `t37` — Register SYBASE_DIALECT_TAG and implement SybaseConfig (`tasks/t37-python-dialect-tag-and-config.md`)
+- [ ] `t38` — Implement SybaseCore and its unit tests (`tasks/t38-python-core.md`)
+- [ ] `t39` — Implement SyncSybaseDriver and sync unit tests (`tasks/t39-python-sync-driver.md`)
+- [ ] `t40` — Implement AsyncSybaseDriver, package exports, and async unit tests (`tasks/t40-python-async-driver-and-exports.md`)
+
+### Shared-File Wiring
+
+- [ ] `t41` — Wire build_ci_wheels.py and Makefile sybase targets (`tasks/t41-wire-wheel-builder-and-makefile.md`)
+- [ ] `t42` — Wire GitHub Actions ci.yml and release.yaml rows (`tasks/t42-wire-ci-and-release-workflows.md`)
+- [ ] `t43` — Wire SybaseConfig into registry.py and the dialect tag contract test (`tasks/t43-wire-registry-and-dialect-contract.md`)
+- [ ] `t44` — Wire the Sybase container fixture, ConformanceGate, and native tests (`tasks/t44-wire-container-fixture-and-native-tests.md`)
+- [ ] `t45` — Wire free-threaded GIL checks and the Sybase conformance spec (`tasks/t45-wire-gil-and-conformance-specs.md`)
+- [ ] `t46` — Update areas.toml, native stub docs, and AGENTS.md (`tasks/t46-wire-areas-docs-and-agents.md`)
+
+### Fast Chapter Gate (< 60s)
+
+Run once per `/flow:implement` batch. Each command applies once its target exists: `--test loopback_wire` after `t34`, stubtest after `t32`, and the pytest glob after `t37`.
 
 ```bash
-make dev-ext EXT=sybase
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --quiet
-cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-sybase -e normal -i ring
-make sybase-test && make sybase-wheel-check && make lint-all
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib --test loopback_wire --quiet
+! cargo tree --manifest-path src/rs/Cargo.toml -p vertebra-sybase -e normal -i ring 2>/dev/null | grep -q '^ring v'
+uv run --no-sync python -m mypy.stubtest vertebra._sybase
+uv run --no-sync pytest src/py/tests/unit/db/test_sybase_*.py -q
 ```
+
+The `cargo tree` gate passes when no `ring v` line appears (`cargo tree -i` exits non-zero when `ring` is absent, so the gate inverts `grep`). `make lint-all`, `make sybase-wheel-check`, and one `make db-conformance ENGINE=sybase` run on amd64 belong to `/flow:finish`.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter state:** `planned` (`status: draft`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: 1e737c47`).
-- **Completed tasks:** `0` of `32`.
-- **Current task:** `ch04-sybase:t01` (blocked until `ch03-db2` closes and passes review).
-- **Last reviewed commit:** `1e737c47`.
-- **Note on Rust checks:** `t01` registers `"vertebra-sybase"` in `src/rs/Cargo.toml` with a minimal `src/lib.rs`; full `cargo test -p vertebra-sybase` runs in `t15` and loopback tests run in `t17`.
+- **Chapter state:** `planned` (`status: stable`, `planning_status: complete`, `plan_revision: 3`, `plan_commit: ca4b96e4`).
+- **Completed tasks:** `0` of `46`.
+- **Current task:** `ch04-sybase:t01`, blocked until `ch03-db2` closes.
+- **Last reviewed commit:** none for this revision.
 
-[^research-dossier]: `.agents/bundles/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility dossier for Databricks SQL, MongoDB, IBM Db2 LUW, and SAP ASE.
+[^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility dossier for pure-Rust companion driver wheels.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Root multi-chapter specification and shared wiring contract.
-[^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Companion wheel boundaries and `ShmCapsule` ownership rules.
-[^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native PEP 249 cursors and connection-scoped broker leases.
-[^mssql-crate]: `src/rs/vertebra-mssql/Cargo.toml` — Reference wire-protocol companion crate layout.
-[^mssql-pyproject]: `src/rs/vertebra-mssql/pyproject.toml` — Reference companion wheel maturin include and exclude patterns.
-[^mysql-crate]: `src/rs/vertebra-mysql/Cargo.toml` — Existing `rsa` `0.9` and `sha1` `0.10` dependency pins for OAEP auth.
-[^db-lib]: `src/rs/vertebra-db/src/lib.rs` — Process-default `aws-lc-rs` crypto provider installer and shared exports.
-[^db-connection]: `src/rs/vertebra-db/src/connection.rs` — Shared `TransportStream`, `TlsMode`, `TlsProfile`, and `ConnectOptions`.
+[^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Companion wheel boundaries and `ShmCapsule` ownership.
+[^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native PEP 249 cursors and connection-scoped leases.
+[^mssql-crate]: `src/rs/vertebra-mssql/Cargo.toml` — Reference wire-protocol companion crate manifest.
+[^mssql-pyproject]: `src/rs/vertebra-mssql/pyproject.toml` — Reference maturin include and exclude patterns.
+[^mysql-crate]: `src/rs/vertebra-mysql/Cargo.toml` — Existing `rsa` `0.9` and `sha1` `0.10` pins.
+[^db-lib]: `src/rs/vertebra-db/src/lib.rs` — Feature-gated modules; `connection` requires `transport`.
+[^core-tls]: `src/rs/vertebra-core/src/tls.rs::TlsProfile` — `aws-lc-rs` provider and protocol versions per profile.
 [^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared `BufferedCursorState` and `PlanLruCache`.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tags and base config contract.
-[^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — Configuration class tuple feeding URL scheme dispatch.
-[^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel packaging and standalone archive isolation verifier.
-[^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec` — Cross-driver SQL conformance specification.
-[^conftest]: `src/py/tests/conftest.py` — Pytest database container fixture plugin registry.
+[^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — Configuration tuple feeding URL scheme dispatch.
+[^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel packaging and standalone archive verifier.
+[^packaging-test]: `src/py/tests/unit/build/test_packaging_and_pgo.py::test_optional_extension_pyproject_isolation_and_bundler_extra` — Exact exclude-list equality per companion manifest.
+[^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec` — Cross-driver SQL conformance registry.
+[^conftest]: `src/py/tests/conftest.py` — Pytest database container plugin list.
+[^pytest-databases-sybase]: `pytest_databases.docker.sybase::provide_sybase_service` — Sybase container service on port `5000` with a `300` s startup timeout.
+[^go-dblib-login]: https://github.com/SAP/go-dblib/blob/main/tds/loginConfig.go — Apache-2.0 login record `pack()` field order and widths.
+[^go-dblib-auth]: https://github.com/SAP/go-dblib/blob/main/tds/login.go — Apache-2.0 ENCRYPT4 negotiation and reply messages.
+[^go-dblib-crypto]: https://github.com/SAP/go-dblib/blob/main/tds/crypto.go — Apache-2.0 RSA-OAEP-SHA1 encryption and session key generation.
