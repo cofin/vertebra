@@ -6,7 +6,7 @@ title: "Split security.py into package security/"
 description: "Move the cleaned security.py into a security/ package along principal, config, csrf, rate_limit, jwt, oidc, and plugin seams, with every public name re-exported from security/__init__.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -37,13 +37,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: f8fcdac8
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "security.py split into 9 modules all <=580 LOC, 498 tests passed, mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: f8fcdac8
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

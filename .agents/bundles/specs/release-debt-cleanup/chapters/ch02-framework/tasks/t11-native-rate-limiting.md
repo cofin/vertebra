@@ -6,7 +6,7 @@ title: "Keep only the native rate limiter with native remaining/reset_after (PA-
 description: "Delete the pure-Python OrderedDict + threading.Lock shadow bucket in RateLimitGuard and the pure-Python RateLimiter class while keeping RateLimitGuard.remaining() and reset_after() backed by native Rust methods from ch08-rust-runtime:t25."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -48,13 +48,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 9105c898
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-07 native-only RateLimitGuard with Rust remaining/reset_after, di_guard_invoke 115.1k ops/s, 471 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 9105c898
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

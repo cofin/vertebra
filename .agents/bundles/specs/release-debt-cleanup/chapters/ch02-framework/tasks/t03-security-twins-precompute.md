@@ -6,7 +6,7 @@ title: "Share security twins and precompute per-request data"
 description: "Remove the redundant private str check and cache re-check, share Bearer parsing, JWKS sync and async preludes, and context-provider bodies, and precompute normalized exclude patterns in security.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -29,13 +29,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 04d70ecb
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "di_guard_invoke 114.0k ops/s, shared JWKS/Bearer/exclude helpers, 269 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 04d70ecb
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

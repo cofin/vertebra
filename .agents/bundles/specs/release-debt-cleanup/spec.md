@@ -26,7 +26,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: 998b311b
+last_verified_checkpoint: b9e73c65
 last_reviewed_chapter: ch08-rust-runtime
 last_reviewed_commit: 998b311b
 created_at: "2026-12-06T02:05:00Z"
@@ -328,7 +328,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 ## 5. Implementation Plan
 
 - [x] [70fdff55] ch01-server-runtime — Server Dispatch, CLI, Build, and Utilities ([chapters/ch01-server-runtime/spec.md](chapters/ch01-server-runtime/spec.md))
-- [ ] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
+- [~] ch02-framework — Framework Package ([chapters/ch02-framework/spec.md](chapters/ch02-framework/spec.md))
 - [ ] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
 - [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))

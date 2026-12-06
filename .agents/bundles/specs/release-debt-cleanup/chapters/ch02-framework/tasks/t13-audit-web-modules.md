@@ -6,7 +6,7 @@ title: "Cut R1, R2, and R3 sites in stores, dev, and inertia"
 description: "Apply concrete R1, R2, and R3 cuts in framework/stores.py, framework/dev.py, and framework/inertia/__init__.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -30,13 +30,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 09b847c5
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "typed stores drivers, narrowed dev catches, shared _BaseInertiaMiddleware helpers, 82 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 09b847c5
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

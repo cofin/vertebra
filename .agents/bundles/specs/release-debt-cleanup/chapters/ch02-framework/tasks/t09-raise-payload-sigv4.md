@@ -6,7 +6,7 @@ title: "Raise on corrupt queue payloads and SigV4 failures (PA-08)"
 description: "Make decode_entry_envelope raise on a payload that fails to decode instead of returning an empty-args envelope, and stop swallowing native SigV4 signing errors in SESEmailTransport."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -31,13 +31,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: a3b57741
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-08 corrupt payload & native SigV4 propagate, 70 tests passed, 0 except Exception in targets"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: a3b57741
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
