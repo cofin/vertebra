@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
@@ -140,9 +139,6 @@ class BigQuerySyncConnectionContext(_SyncConnectionBase):
         self._ensure_connected_sync(conn)
         return super()._on_acquire(conn)
 
-    def _rollback_conn(self, conn: Any) -> None:
-        self._rollback_connection_sync(conn)
-
     def _reset_conn(self, conn: Any) -> None:
         self._reset_session_sync(conn)
 
@@ -156,30 +152,18 @@ class BigQuerySyncConnectionContext(_SyncConnectionBase):
             connect_fn()
 
     @staticmethod
-    def _rollback_connection_sync(conn: Any) -> None:
-        """Roll back any active BigQuery session transaction synchronously."""
-        if not getattr(conn, "in_transaction", False):
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with contextlib.suppress(Exception):
-                rollback_fn()
-
-    @staticmethod
     def _reset_session_sync(conn: Any) -> None:
-        """Reset active BigQuery session state safely; no-op on stateless REST connections without a session."""
+        """Reset active BigQuery session state; no-op on stateless REST connections without a session."""
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with contextlib.suppress(Exception):
-                reset_fn()
+            reset_fn()
             return
         session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
         if not session_id:
             return
         try:
             if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-                with contextlib.suppress(Exception):
-                    conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+                conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
         finally:
             if hasattr(conn, "_session_id"):
                 conn._session_id = None
@@ -197,9 +181,6 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
         await self._ensure_connected_async(conn)
         return await super()._on_acquire(conn)
 
-    async def _rollback_conn(self, conn: Any) -> None:
-        await self._rollback_connection_async(conn)
-
     async def _reset_conn(self, conn: Any) -> None:
         await self._reset_session_async(conn)
 
@@ -215,23 +196,11 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
                 await res
 
     @staticmethod
-    async def _rollback_connection_async(conn: Any) -> None:
-        """Roll back any active BigQuery session transaction asynchronously under cancellation shielding."""
-        if not getattr(conn, "in_transaction", False):
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
-
-    @staticmethod
     async def _reset_session_async(conn: Any) -> None:
-        """Asynchronously reset active BigQuery session state safely; no-op on stateless REST connections."""
+        """Asynchronously reset active BigQuery session state; no-op on stateless REST connections."""
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
+            with CancelScope(shield=True):
                 res = reset_fn()
                 if inspect.isawaitable(res):
                     await res
@@ -241,7 +210,7 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
             return
         try:
             if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-                with CancelScope(shield=True), contextlib.suppress(Exception):
+                with CancelScope(shield=True):
                     res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
                     if inspect.isawaitable(res):
                         await res

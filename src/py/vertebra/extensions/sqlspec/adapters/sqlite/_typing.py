@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
@@ -15,6 +14,8 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _is_unopened_native_driver,
+    _record_exit_exception,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     apply_pragmas_async,
@@ -150,42 +151,49 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
 
     @staticmethod
     def _reset_sqlite_connection_sync(conn: Any, config: Any) -> None:
-        """Roll back open transactions, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
-        if getattr(conn, "in_transaction", False):
-            rollback_fn = getattr(conn, "rollback", None)
-            if callable(rollback_fn):
-                with contextlib.suppress(Exception):
-                    rollback_fn()
+        """Drop temp objects, detach extra DBs, optimize, and restore PRAGMAs synchronously."""
+        primary_exc: BaseException | None = None
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with contextlib.suppress(Exception):
+            try:
                 reset_fn()
-        if not callable(getattr(conn, "execute", None)):
-            return
-        if callable(getattr(conn, "select", None)):
-            with contextlib.suppress(Exception):
-                for row in conn.select("PRAGMA database_list"):
-                    db_name = row.get("name") if isinstance(row, Mapping) else None
-                    if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                        escaped = db_name.replace('"', '""')
-                        conn.execute(f'DETACH DATABASE "{escaped}"')
-            with contextlib.suppress(Exception):
-                temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-                for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                    for row in temp_rows:
-                        if not isinstance(row, Mapping):
-                            continue
-                        if str(row.get("type", "")).lower() != obj_type:
-                            continue
-                        obj_name = row.get("name")
-                        if isinstance(obj_name, str) and obj_name:
-                            escaped = obj_name.replace('"', '""')
-                            conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
-        with contextlib.suppress(Exception):
-            conn.execute("PRAGMA optimize")
-        for stmt in _build_baseline_reset_pragmas(config):
-            with contextlib.suppress(Exception):
-                conn.execute(stmt)
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+            if callable(getattr(conn, "select", None)):
+                try:
+                    for row in conn.select("PRAGMA database_list"):
+                        db_name = row.get("name") if isinstance(row, Mapping) else None
+                        if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+                            escaped = db_name.replace('"', '""')
+                            conn.execute(f'DETACH DATABASE "{escaped}"')
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite database detach failed")
+                try:
+                    temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+                    for obj_type in _TEMP_OBJECT_DROP_ORDER:
+                        for row in temp_rows:
+                            if not isinstance(row, Mapping):
+                                continue
+                            if str(row.get("type", "")).lower() != obj_type:
+                                continue
+                            obj_name = row.get("name")
+                            if isinstance(obj_name, str) and obj_name:
+                                escaped = obj_name.replace('"', '""')
+                                conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
+            try:
+                conn.execute("PRAGMA optimize")
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite PRAGMA optimize failed")
+            for stmt in _build_baseline_reset_pragmas(config):
+                try:
+                    conn.execute(stmt)
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite reset PRAGMA failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
@@ -204,59 +212,71 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
 
     @staticmethod
     async def _reset_sqlite_connection_async(conn: Any, config: Any) -> None:
-        """Asynchronously roll back, drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
-        if getattr(conn, "in_transaction", False):
-            rollback_fn = getattr(conn, "rollback", None)
-            if callable(rollback_fn):
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    res = rollback_fn()
-                    if inspect.isawaitable(res):
-                        await res
+        """Asynchronously drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
+        primary_exc: BaseException | None = None
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
-        if not callable(getattr(conn, "execute", None)):
-            return
-        if callable(getattr(conn, "select", None)):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                db_rows = conn.select("PRAGMA database_list")
-                if inspect.isawaitable(db_rows):
-                    db_rows = await db_rows
-                for row in db_rows:
-                    db_name = row.get("name") if isinstance(row, Mapping) else None
-                    if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                        escaped = db_name.replace('"', '""')
-                        exec_res = conn.execute(f'DETACH DATABASE "{escaped}"')
-                        if inspect.isawaitable(exec_res):
-                            await exec_res
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-                if inspect.isawaitable(temp_rows):
-                    temp_rows = await temp_rows
-                for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                    for row in temp_rows:
-                        if not isinstance(row, Mapping):
-                            continue
-                        if str(row.get("type", "")).lower() != obj_type:
-                            continue
-                        obj_name = row.get("name")
-                        if isinstance(obj_name, str) and obj_name:
-                            escaped = obj_name.replace('"', '""')
-                            exec_res = conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
-                            if inspect.isawaitable(exec_res):
-                                await exec_res
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            opt_res = conn.execute("PRAGMA optimize")
-            if inspect.isawaitable(opt_res):
-                await opt_res
-        for stmt in _build_baseline_reset_pragmas(config):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                stmt_res = conn.execute(stmt)
-                if inspect.isawaitable(stmt_res):
-                    await stmt_res
+            try:
+                with CancelScope(shield=True):
+                    res = reset_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+            if callable(getattr(conn, "select", None)):
+                try:
+                    with CancelScope(shield=True):
+                        db_rows = conn.select("PRAGMA database_list")
+                        if inspect.isawaitable(db_rows):
+                            db_rows = await db_rows
+                        for row in db_rows:
+                            db_name = row.get("name") if isinstance(row, Mapping) else None
+                            if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+                                escaped = db_name.replace('"', '""')
+                                exec_res = conn.execute(f'DETACH DATABASE "{escaped}"')
+                                if inspect.isawaitable(exec_res):
+                                    await exec_res
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
+                try:
+                    with CancelScope(shield=True):
+                        temp_rows = conn.select(
+                            "SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+                        )
+                        if inspect.isawaitable(temp_rows):
+                            temp_rows = await temp_rows
+                        for obj_type in _TEMP_OBJECT_DROP_ORDER:
+                            for row in temp_rows:
+                                if not isinstance(row, Mapping):
+                                    continue
+                                if str(row.get("type", "")).lower() != obj_type:
+                                    continue
+                                obj_name = row.get("name")
+                                if isinstance(obj_name, str) and obj_name:
+                                    escaped = obj_name.replace('"', '""')
+                                    exec_res = conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+                                    if inspect.isawaitable(exec_res):
+                                        await exec_res
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
+            try:
+                with CancelScope(shield=True):
+                    opt_res = conn.execute("PRAGMA optimize")
+                    if inspect.isawaitable(opt_res):
+                        await opt_res
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async PRAGMA optimize failed")
+            for stmt in _build_baseline_reset_pragmas(config):
+                try:
+                    with CancelScope(shield=True):
+                        stmt_res = conn.execute(stmt)
+                        if inspect.isawaitable(stmt_res):
+                            await stmt_res
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite async reset PRAGMA failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class SQLiteSyncSessionContext(_SyncSessionBase):

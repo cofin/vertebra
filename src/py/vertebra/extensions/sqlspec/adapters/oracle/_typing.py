@@ -18,6 +18,7 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _record_exit_exception,
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     OracleSessionContextConfig,
@@ -297,9 +298,6 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
     def _should_reset(self, reset_on_release: bool) -> bool:
         return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
 
-    def _rollback_conn(self, conn: Any) -> None:
-        self._rollback_connection_sync(conn)
-
     def _reset_conn(self, conn: Any) -> None:
         self._apply_release_sync(conn, self._config)
 
@@ -313,16 +311,6 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
             execute_fn(sql, params)
         else:
             execute_fn(sql)
-
-    @staticmethod
-    def _rollback_connection_sync(conn: Any) -> None:
-        """Roll back any active synchronous transaction on a native Oracle connection."""
-        if not getattr(conn, "in_transaction", False):
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with contextlib.suppress(Exception):
-                rollback_fn()
 
     @staticmethod
     def _apply_checkout_sync(conn: Any, config: OracleSyncConfig, kwargs: Mapping[str, Any]) -> None:
@@ -354,13 +342,20 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
         if clear_attr:
             with contextlib.suppress(AttributeError):
                 conn.client_identifier = None
+        primary_exc: BaseException | None = None
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if reset_on_release and callable(reset_fn):
-            with contextlib.suppress(Exception):
+            try:
                 reset_fn()
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle session reset failed")
         for sql, params in sql_ops:
-            with contextlib.suppress(Exception):
+            try:
                 OracleSyncConnectionContext._exec_sync(conn, sql, params)
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle release operation failed")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class OracleAsyncConnectionContext(_AsyncConnectionBase):
@@ -403,9 +398,6 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
     def _should_reset(self, reset_on_release: bool) -> bool:
         return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
 
-    async def _rollback_conn(self, conn: Any) -> None:
-        await self._rollback_connection_async(conn)
-
     async def _reset_conn(self, conn: Any) -> None:
         await self._apply_release_async(conn, self._config)
 
@@ -418,18 +410,6 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
         res = execute_fn(sql, params) if params is not None else execute_fn(sql)
         if inspect.isawaitable(res):
             await res
-
-    @staticmethod
-    async def _rollback_connection_async(conn: Any) -> None:
-        """Roll back any active asynchronous transaction on a native Oracle connection."""
-        if not getattr(conn, "in_transaction", False):
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
 
     @staticmethod
     async def _apply_checkout_async(conn: Any, config: OracleAsyncConfig, kwargs: Mapping[str, Any]) -> None:
@@ -463,15 +443,24 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
         if clear_attr:
             with contextlib.suppress(AttributeError):
                 conn.client_identifier = None
+        primary_exc: BaseException | None = None
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if reset_on_release and callable(reset_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
+            try:
+                with CancelScope(shield=True):
+                    res = reset_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async session reset failed")
         for sql, params in sql_ops:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await OracleAsyncConnectionContext._exec_async(conn, sql, params)
+            try:
+                with CancelScope(shield=True):
+                    await OracleAsyncConnectionContext._exec_async(conn, sql, params)
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async release operation failed")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class OracleSyncSessionContext(_SyncSessionBase):

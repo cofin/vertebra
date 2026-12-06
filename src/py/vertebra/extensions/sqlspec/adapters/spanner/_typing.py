@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
@@ -10,7 +9,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
-from vertebra.extensions.sqlspec._driver import _AdapterAsyncConnectionContext, _AdapterSyncConnectionContext
+from vertebra.extensions.sqlspec._driver import (
+    _AdapterAsyncConnectionContext,
+    _AdapterSyncConnectionContext,
+    _record_exit_exception,
+)
 from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnectionShim
 
 if TYPE_CHECKING:
@@ -180,14 +183,15 @@ class SpannerSyncConnectionContext(_SyncConnectionBase):
         """Reset session state synchronously on pool release."""
         if conn is None:
             return
-        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-        if callable(reset_fn):
-            with contextlib.suppress(Exception):
+        try:
+            reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+            if callable(reset_fn):
                 reset_fn()
-        if hasattr(conn, "_active_transaction"):
-            conn._active_transaction = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
+        finally:
+            if hasattr(conn, "_active_transaction"):
+                conn._active_transaction = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
 
 
 class SpannerAsyncConnectionContext(_AsyncConnectionBase):
@@ -226,16 +230,18 @@ class SpannerAsyncConnectionContext(_AsyncConnectionBase):
         """Reset session state asynchronously on pool release under cancellation shielding."""
         if conn is None:
             return
-        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-        if callable(reset_fn):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
-        if hasattr(conn, "_active_transaction"):
-            conn._active_transaction = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
+        try:
+            reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+            if callable(reset_fn):
+                with CancelScope(shield=True):
+                    res = reset_fn()
+                    if inspect.isawaitable(res):
+                        await res
+        finally:
+            if hasattr(conn, "_active_transaction"):
+                conn._active_transaction = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
 
 
 class SpannerSyncSessionContext:
@@ -330,7 +336,11 @@ class SpannerSyncSessionContext:
             self._driver = self._config._prepare_driver(driver)
             return self._driver
         except BaseException as exc:
-            self.__exit__(type(exc), exc, exc.__traceback__)
+            try:
+                self.__exit__(type(exc), exc, exc.__traceback__)
+            except BaseException as cleanup_exc:
+                if cleanup_exc is not exc:
+                    exc.add_note(f"Spanner session enter cleanup failed: {cleanup_exc!r}")
             raise
 
     def __exit__(
@@ -344,61 +354,82 @@ class SpannerSyncSessionContext:
         conn_ctx = self._conn_ctx
         conn = self._connection
         snap_ctx = self._snapshot_ctx
+        primary_exc: BaseException | None = exc_val
+        suppressed: bool | None = None
         try:
             if driver is not None:
                 close_streams_fn = getattr(driver, "_close_open_streams", None)
                 if callable(close_streams_fn):
-                    close_streams_fn(error=exc_type is not None)
-        except BaseException as close_exc:
-            if exc_type is None:
-                exc_type, exc_val, exc_tb = type(close_exc), close_exc, close_exc.__traceback__
-                raise
-        finally:
-            try:
-                reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-                pooled_state = bool(
-                    self._config.share_pool
-                    or (conn_ctx is not None and (conn_ctx._tenant_lease is not None or conn_ctx._conn_ctx is not None))
-                )
-                if driver is not None and driver.in_transaction:
-                    if self._transaction:
-                        try:
-                            if exc_type is not None:
-                                _rollback_connection_sync(conn, force=True)
-                            else:
-                                commit_fn = getattr(conn, "commit", None)
-                                if callable(commit_fn):
-                                    commit_fn()
-                        finally:
-                            _clear_driver_tx_state(driver)
-                    elif exc_type is not None or pooled_state or reset_on_release:
-                        try:
-                            with contextlib.suppress(Exception):
-                                driver.rollback()
-                        finally:
-                            _clear_driver_tx_state(driver)
-            except BaseException as tx_exc:
-                if exc_type is None:
-                    exc_type, exc_val, exc_tb = type(tx_exc), tx_exc, tx_exc.__traceback__
-                    raise
-            finally:
-                try:
-                    if snap_ctx is not None:
-                        snap_ctx.__exit__(exc_type, exc_val, exc_tb)
-                finally:
                     try:
-                        if conn_ctx is not None:
-                            conn_ctx.__exit__(exc_type, exc_val, exc_tb)
+                        close_streams_fn(error=exc_type is not None)
+                    except BaseException as close_exc:
+                        primary_exc = _record_exit_exception(primary_exc, close_exc, "Spanner stream close failed")
+            reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
+            pooled_state = bool(
+                self._config.share_pool
+                or (
+                    conn_ctx is not None
+                    and (
+                        conn_ctx._tenant_lease is not None
+                        or conn_ctx._conn_ctx is not None
+                        or conn_ctx._acquired_pool is not None
+                    )
+                )
+            )
+            if driver is not None and driver.in_transaction:
+                if self._transaction:
+                    is_error_exit = exc_type is not None or primary_exc is not None
+                    try:
+                        if is_error_exit:
+                            _rollback_connection_sync(conn, force=True)
+                        else:
+                            commit_fn = getattr(conn, "commit", None)
+                            if callable(commit_fn):
+                                commit_fn()
+                    except BaseException as tx_exc:
+                        label = (
+                            "Spanner transaction rollback failed"
+                            if is_error_exit
+                            else "Spanner transaction commit failed"
+                        )
+                        primary_exc = _record_exit_exception(primary_exc, tx_exc, label)
                     finally:
-                        self._snapshot_ctx = None
-                        self._connection = None
-                        self._conn_ctx = None
-                        self._driver = None
-                        if driver is not None:
-                            mark_closed_fn = getattr(driver, "_mark_closed", None)
-                            if callable(mark_closed_fn):
-                                mark_closed_fn()
-        return None
+                        _clear_driver_tx_state(driver)
+                elif exc_type is not None or primary_exc is not None or pooled_state or reset_on_release:
+                    try:
+                        driver.rollback()
+                    except BaseException as rb_exc:
+                        primary_exc = _record_exit_exception(primary_exc, rb_exc, "Spanner session rollback failed")
+                    finally:
+                        _clear_driver_tx_state(driver)
+            rel_type = type(primary_exc) if primary_exc is not None else exc_type
+            rel_val = primary_exc if primary_exc is not None else exc_val
+            rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+            if snap_ctx is not None:
+                try:
+                    snap_ctx.__exit__(rel_type, rel_val, rel_tb)
+                except BaseException as snap_exc:
+                    primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner snapshot close failed")
+            if conn_ctx is not None:
+                rel_type = type(primary_exc) if primary_exc is not None else exc_type
+                rel_val = primary_exc if primary_exc is not None else exc_val
+                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                try:
+                    suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(primary_exc, rel_exc, "Spanner connection context exit failed")
+        finally:
+            self._snapshot_ctx = None
+            self._connection = None
+            self._conn_ctx = None
+            self._driver = None
+            if driver is not None:
+                mark_closed_fn = getattr(driver, "_mark_closed", None)
+                if callable(mark_closed_fn):
+                    mark_closed_fn()
+        if primary_exc is not None and primary_exc is not exc_val:
+            raise primary_exc
+        return suppressed
 
 
 class SpannerAsyncSessionContext:
@@ -502,7 +533,11 @@ class SpannerAsyncSessionContext:
             self._driver = self._config._prepare_driver(driver)
             return self._driver
         except BaseException as exc:
-            await self.__aexit__(type(exc), exc, exc.__traceback__)
+            try:
+                await self.__aexit__(type(exc), exc, exc.__traceback__)
+            except BaseException as cleanup_exc:
+                if cleanup_exc is not exc:
+                    exc.add_note(f"Spanner async session enter cleanup failed: {cleanup_exc!r}")
             raise
 
     async def __aexit__(
@@ -517,69 +552,98 @@ class SpannerAsyncSessionContext:
         conn = self._connection
         snap_ctx = self._snapshot_ctx
         snap_is_async = self._snapshot_is_async
+        primary_exc: BaseException | None = exc_val
+        suppressed: bool | None = None
         try:
             if driver is not None:
                 close_streams_fn = getattr(driver, "_close_open_streams", None)
                 if callable(close_streams_fn):
-                    res = close_streams_fn(error=exc_type is not None)
-                    if inspect.isawaitable(res):
-                        await res
-        except BaseException as close_exc:
-            if exc_type is None:
-                exc_type, exc_val, exc_tb = type(close_exc), close_exc, close_exc.__traceback__
-                raise
-        finally:
-            try:
-                reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-                pooled_state = bool(
-                    self._config.share_pool
-                    or (conn_ctx is not None and (conn_ctx._tenant_lease is not None or conn_ctx._conn_ctx is not None))
-                )
-                if driver is not None and driver.in_transaction:
-                    if self._transaction:
-                        try:
-                            if exc_type is not None:
-                                await _rollback_connection_async(conn, force=True)
-                            else:
-                                commit_fn = getattr(conn, "commit", None)
-                                if callable(commit_fn):
-                                    cm_res = commit_fn()
-                                    if inspect.isawaitable(cm_res):
-                                        await cm_res
-                        finally:
-                            _clear_driver_tx_state(driver)
-                    elif exc_type is not None or pooled_state or reset_on_release:
-                        try:
-                            with CancelScope(shield=True), contextlib.suppress(Exception):
-                                await driver.rollback()
-                        finally:
-                            _clear_driver_tx_state(driver)
-            except BaseException as tx_exc:
-                if exc_type is None:
-                    exc_type, exc_val, exc_tb = type(tx_exc), tx_exc, tx_exc.__traceback__
-                    raise
-            finally:
-                try:
-                    if snap_ctx is not None:
-                        if snap_is_async:
-                            await snap_ctx.__aexit__(exc_type, exc_val, exc_tb)
-                        else:
-                            snap_ctx.__exit__(exc_type, exc_val, exc_tb)
-                finally:
                     try:
-                        if conn_ctx is not None:
-                            await conn_ctx.__aexit__(exc_type, exc_val, exc_tb)
+                        res = close_streams_fn(error=exc_type is not None)
+                        if inspect.isawaitable(res):
+                            await res
+                    except BaseException as close_exc:
+                        primary_exc = _record_exit_exception(
+                            primary_exc, close_exc, "Spanner async stream close failed"
+                        )
+            reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
+            pooled_state = bool(
+                self._config.share_pool
+                or (
+                    conn_ctx is not None
+                    and (
+                        conn_ctx._tenant_lease is not None
+                        or conn_ctx._conn_ctx is not None
+                        or conn_ctx._acquired_pool is not None
+                    )
+                )
+            )
+            if driver is not None and driver.in_transaction:
+                if self._transaction:
+                    is_error_exit = exc_type is not None or primary_exc is not None
+                    try:
+                        if is_error_exit:
+                            await _rollback_connection_async(conn, force=True)
+                        else:
+                            commit_fn = getattr(conn, "commit", None)
+                            if callable(commit_fn):
+                                cm_res = commit_fn()
+                                if inspect.isawaitable(cm_res):
+                                    await cm_res
+                    except BaseException as tx_exc:
+                        label = (
+                            "Spanner async transaction rollback failed"
+                            if is_error_exit
+                            else "Spanner async transaction commit failed"
+                        )
+                        primary_exc = _record_exit_exception(primary_exc, tx_exc, label)
                     finally:
-                        self._snapshot_ctx = None
-                        self._snapshot_is_async = False
-                        self._connection = None
-                        self._conn_ctx = None
-                        self._driver = None
-                        if driver is not None:
-                            mark_closed_fn = getattr(driver, "_mark_closed", None)
-                            if callable(mark_closed_fn):
-                                mark_closed_fn()
-        return None
+                        _clear_driver_tx_state(driver)
+                elif exc_type is not None or primary_exc is not None or pooled_state or reset_on_release:
+                    try:
+                        with CancelScope(shield=True):
+                            await driver.rollback()
+                    except BaseException as rb_exc:
+                        primary_exc = _record_exit_exception(
+                            primary_exc, rb_exc, "Spanner async session rollback failed"
+                        )
+                    finally:
+                        _clear_driver_tx_state(driver)
+            rel_type = type(primary_exc) if primary_exc is not None else exc_type
+            rel_val = primary_exc if primary_exc is not None else exc_val
+            rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+            if snap_ctx is not None:
+                try:
+                    if snap_is_async:
+                        with CancelScope(shield=True):
+                            await snap_ctx.__aexit__(rel_type, rel_val, rel_tb)
+                    else:
+                        snap_ctx.__exit__(rel_type, rel_val, rel_tb)
+                except BaseException as snap_exc:
+                    primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
+            if conn_ctx is not None:
+                rel_type = type(primary_exc) if primary_exc is not None else exc_type
+                rel_val = primary_exc if primary_exc is not None else exc_val
+                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                try:
+                    suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rel_exc, "Spanner async connection context exit failed"
+                    )
+        finally:
+            self._snapshot_ctx = None
+            self._snapshot_is_async = False
+            self._connection = None
+            self._conn_ctx = None
+            self._driver = None
+            if driver is not None:
+                mark_closed_fn = getattr(driver, "_mark_closed", None)
+                if callable(mark_closed_fn):
+                    mark_closed_fn()
+        if primary_exc is not None and primary_exc is not exc_val:
+            raise primary_exc
+        return suppressed
 
 
 def _needs_connect(conn: Any) -> bool:
@@ -598,15 +662,14 @@ def _has_active_tx(conn: Any) -> bool:
 
 
 def _rollback_connection_sync(conn: Any, *, force: bool = False) -> None:
-    """Roll back an active Spanner write transaction synchronously without raising."""
+    """Roll back an active Spanner write transaction synchronously."""
     if conn is None:
         return
     if not force and not _has_active_tx(conn):
         return
     rollback_fn = getattr(conn, "rollback", None)
     if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
+        rollback_fn()
 
 
 async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
@@ -617,7 +680,7 @@ async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
         return
     rollback_fn = getattr(conn, "rollback", None)
     if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
+        with CancelScope(shield=True):
             res = rollback_fn()
             if inspect.isawaitable(res):
                 await res
