@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vertebra.extensions._web.asgi_starlette import mount_starlette_docs_routes
+from vertebra.extensions._web.docs import mount_starlette_docs_routes
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     DocsBackendType,

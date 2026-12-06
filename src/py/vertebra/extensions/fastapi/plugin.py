@@ -15,7 +15,7 @@ from vertebra.extensions._web.asgi_headers import (
     encode_str_headers,
     set_content_length,
 )
-from vertebra.extensions._web.asgi_starlette import ensure_app_state, get_state_item, set_state_item
+from vertebra.extensions._web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.fastapi.config import VertebraConfig
 from vertebra.extensions.fastapi.fastpath import (
     CompiledRoute,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.asgi_starlette import attach_state_channels
+from vertebra.extensions._web.state import attach_state_channels
 from vertebra.framework.channels import ChannelsBackend as FrameworkChannelsBackend
 from vertebra.server._channels import ChannelBus
 
