@@ -66,13 +66,6 @@ class PlanNode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Custom planning metadata attached to the node."""
 
 
-class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
-    """Wire document for a serialized PlanTree."""
-
-    root_id: str = "root"
-    nodes: tuple[PlanNode, ...] = ()
-
-
 class PlanTree:
     """Hierarchical task planner managing parent-child goals and checkpoint snapshots."""
 
@@ -313,3 +306,10 @@ class WorkflowPlanner:
         plan = WorkflowPlan(name=name, steps=msgspec.convert(payload["steps"], tuple[WorkflowPlanStep, ...]))
         plan.validate(visible, context)
         return plan
+
+
+class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
+    """Wire document for a serialized PlanTree."""
+
+    root_id: str = "root"
+    nodes: tuple[PlanNode, ...] = ()

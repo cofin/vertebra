@@ -77,17 +77,6 @@ _UNKNOWN_PROVIDER: Final = object()
 _RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "mcp": {}}
 
 
-def _remote_parent(headers: Mapping[str, str] | None, params: Mapping[str, Any] | None) -> TraceContext | None:
-    """Return the validated remote parent with `parse_w3c_trace_context` semantics.
-
-    The native `has_trace_header` scans a header `dict` for a trace parent key ignoring case, so
-    headers without one are neither lowercased nor copied.
-    """
-    if headers and has_trace_header(headers):
-        return parse_w3c_trace_context(headers, params)
-    return parse_w3c_trace_context(None, params) if params else None
-
-
 class AgentAuditEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Structured audit event emitted to LogSink for every completed span."""
 
@@ -168,44 +157,6 @@ class AgentTelemetryRecorder:
             self._audit_backlog = None
         if backlog is not None:
             self._flush_backlog(backlog, sink)
-
-    def _record_span_data(self, record: tuple[str, str, str, str | None, int, int, int, dict[str, Any]]) -> None:
-        """Hand a `SpanData` to an exporter subclass that overrides `record_span`."""
-        name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
-        self.span_exporter.record_span(
-            SpanData(
-                name=name,
-                trace_id=trace_id,
-                span_id=span_id,
-                parent_span_id=parent_span_id,
-                start_ns=start_ns,
-                duration_ns=duration_ns,
-                status_code=status_code,
-                attributes=attributes,
-            )
-        )
-
-    @staticmethod
-    def _flush_backlog(backlog: deque[_AuditRecord], sink: LogSink) -> None:
-        while True:
-            try:
-                name, trace_id, span_id, parent_span_id, duration_ns, status, timestamp, attributes = backlog.popleft()
-            except IndexError:
-                return
-            sink.write_bytes(
-                encode_json_bytes(
-                    AgentAuditEvent(
-                        event_type=name,
-                        trace_id=trace_id,
-                        span_id=span_id,
-                        parent_span_id=parent_span_id,
-                        duration_ns=duration_ns,
-                        status=status,
-                        timestamp=timestamp,
-                        attributes=attributes,
-                    )
-                )
-            )
 
     def span_rpc(
         self,
@@ -366,6 +317,44 @@ class AgentTelemetryRecorder:
         """Start an A2A task lifecycle span."""
         return self._span("a2a.task.transition", {A2A_TASK_ID: task_id, A2A_TASK_STATE: state})
 
+    def _record_span_data(self, record: tuple[str, str, str, str | None, int, int, int, dict[str, Any]]) -> None:
+        """Hand a `SpanData` to an exporter subclass that overrides `record_span`."""
+        name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
+        self.span_exporter.record_span(
+            SpanData(
+                name=name,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                start_ns=start_ns,
+                duration_ns=duration_ns,
+                status_code=status_code,
+                attributes=attributes,
+            )
+        )
+
+    @staticmethod
+    def _flush_backlog(backlog: deque[_AuditRecord], sink: LogSink) -> None:
+        while True:
+            try:
+                name, trace_id, span_id, parent_span_id, duration_ns, status, timestamp, attributes = backlog.popleft()
+            except IndexError:
+                return
+            sink.write_bytes(
+                encode_json_bytes(
+                    AgentAuditEvent(
+                        event_type=name,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        duration_ns=duration_ns,
+                        status=status,
+                        timestamp=timestamp,
+                        attributes=attributes,
+                    )
+                )
+            )
+
     def _record_model(self, sample: GenAiMetricSample, attributes: dict[str, Any]) -> None:
         billed_output = (
             sample.output_tokens + (sample.thought_tokens or 0) if sample.output_tokens is not None else None
@@ -412,6 +401,17 @@ class AgentTelemetryRecorder:
         if isinstance(error, GeneratorExit) or type(error).__name__ in ("CancelledError", "_TurnCancelled"):
             return "cancelled"
         return "error"
+
+
+def _remote_parent(headers: Mapping[str, str] | None, params: Mapping[str, Any] | None) -> TraceContext | None:
+    """Return the validated remote parent with `parse_w3c_trace_context` semantics.
+
+    The native `has_trace_header` scans a header `dict` for a trace parent key ignoring case, so
+    headers without one are neither lowercased nor copied.
+    """
+    if headers and has_trace_header(headers):
+        return parse_w3c_trace_context(headers, params)
+    return parse_w3c_trace_context(None, params) if params else None
 
 
 class _OpenTelemetry:

@@ -38,21 +38,6 @@ class AwsCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 type CredentialsProvider = Callable[[], AwsCredentials | Awaitable[AwsCredentials]]
 
 
-async def _default_chain_credentials(session: Any) -> AwsCredentials | None:
-    """Resolve credentials through the botocore chain off the event loop."""
-
-    def resolve() -> AwsCredentials | None:
-        credentials = session.get_credentials()
-        if credentials is None:
-            return None
-        frozen = credentials.get_frozen_credentials()
-        return AwsCredentials(
-            access_key_id=frozen.access_key, secret_access_key=frozen.secret_key, session_token=frozen.token
-        )
-
-    return await asyncio.to_thread(resolve)
-
-
 class BedrockProvider(BatchStreamMixin):
     """Stream Bedrock ConverseStream with SigV4 or a Bedrock API key."""
 
@@ -247,3 +232,18 @@ class BedrockProvider(BatchStreamMixin):
             return []
         content: list[dict[str, Any]] = list(replay.state.get("content", []))
         return content
+
+
+async def _default_chain_credentials(session: Any) -> AwsCredentials | None:
+    """Resolve credentials through the botocore chain off the event loop."""
+
+    def resolve() -> AwsCredentials | None:
+        credentials = session.get_credentials()
+        if credentials is None:
+            return None
+        frozen = credentials.get_frozen_credentials()
+        return AwsCredentials(
+            access_key_id=frozen.access_key, secret_access_key=frozen.secret_key, session_token=frozen.token
+        )
+
+    return await asyncio.to_thread(resolve)

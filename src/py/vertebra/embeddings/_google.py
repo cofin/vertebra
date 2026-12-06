@@ -55,25 +55,6 @@ GrpcTransportCallable = Callable[
     Awaitable[tuple[int, dict[str, str], bytes]],
 ]
 
-_VERTEX_TASK_MAP: dict[str, str] = {
-    "query": "RETRIEVAL_QUERY",
-    "search_query": "RETRIEVAL_QUERY",
-    "retrieval_query": "RETRIEVAL_QUERY",
-    "document": "RETRIEVAL_DOCUMENT",
-    "search_document": "RETRIEVAL_DOCUMENT",
-    "retrieval_document": "RETRIEVAL_DOCUMENT",
-    "qa": "QUESTION_ANSWERING",
-    "question_answering": "QUESTION_ANSWERING",
-    "fact": "FACT_VERIFICATION",
-    "fact_verification": "FACT_VERIFICATION",
-    "classification": "CLASSIFICATION",
-    "clustering": "CLUSTERING",
-    "semantic_similarity": "SEMANTIC_SIMILARITY",
-    "code_retrieval": "CODE_RETRIEVAL_QUERY",
-}
-
-_PREDICT_MAX_ESTIMATED_TOKENS = 20_000
-
 
 class _GoogleEmbedder(Embedder):
     """Shared base for Google Cloud Vertex AI and Gemini embedders."""
@@ -813,3 +794,23 @@ class _LoopMicroBatchQueue(msgspec.Struct):
 
     pending: list[_PendingMicroBatchItem] = msgspec.field(default_factory=list)
     flush_task: asyncio.Task[None] | None = None
+
+
+_VERTEX_TASK_MAP: dict[str, str] = {
+    "query": "RETRIEVAL_QUERY",
+    "search_query": "RETRIEVAL_QUERY",
+    "retrieval_query": "RETRIEVAL_QUERY",
+    "document": "RETRIEVAL_DOCUMENT",
+    "search_document": "RETRIEVAL_DOCUMENT",
+    "retrieval_document": "RETRIEVAL_DOCUMENT",
+    "qa": "QUESTION_ANSWERING",
+    "question_answering": "QUESTION_ANSWERING",
+    "fact": "FACT_VERIFICATION",
+    "fact_verification": "FACT_VERIFICATION",
+    "classification": "CLASSIFICATION",
+    "clustering": "CLUSTERING",
+    "semantic_similarity": "SEMANTIC_SIMILARITY",
+    "code_retrieval": "CODE_RETRIEVAL_QUERY",
+}
+
+_PREDICT_MAX_ESTIMATED_TOKENS = 20_000

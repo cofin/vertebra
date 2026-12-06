@@ -25,58 +25,6 @@ __all__ = ("OpenAICompatibleProvider", "OpenRouterProvider")
 type ChatProfile = Literal["openai", "groq", "deepseek", "mistral", "xai", "vllm", "openrouter"]
 
 
-class _Profile(msgspec.Struct, frozen=True, gc=False):
-    base_url: str
-    key_env: str
-    include_usage: bool = False
-    reasoning_field: str | None = None
-
-
-_PROFILES: dict[ChatProfile, _Profile] = {
-    "openai": _Profile("https://api.openai.com/v1", "OPENAI_API_KEY", True),
-    "groq": _Profile("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-    "deepseek": _Profile("https://api.deepseek.com", "DEEPSEEK_API_KEY", True, "reasoning_content"),
-    "mistral": _Profile("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
-    "xai": _Profile("https://api.x.ai/v1", "XAI_API_KEY"),
-    "vllm": _Profile("http://localhost:8000/v1", "VLLM_API_KEY", True),
-    "openrouter": _Profile("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", False, "reasoning"),
-}
-_REQUEST_FIELDS = {"model", "messages", "stream", "n", "tools", "functions", "function_call", "provider"}
-_OPENROUTER_ROUTING_FIELDS = ("models", "plugins", "preset", "provider", "route", "service_tier", "session_id")
-
-
-def _tool_schema(tool: Tool) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema},
-    }
-
-
-def _tool_result_content(message: AgentMessage) -> str:
-    result = message.tool_result
-    if result is None:
-        return message.content
-    if result.is_error:
-        return encode_json({"error": result.error})
-    return result.output if isinstance(result.output, str) else encode_json(result.output)
-
-
-def _scoped_replay(message: AgentMessage, replay_key: str, model: str) -> Mapping[str, Any]:
-    replay = message.provider_replay
-    if replay is not None and replay.provider_key == replay_key and replay.model == model:
-        return replay.state
-    return {}
-
-
-def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, ...]:
-    """Return the wire IDs a message's fragment depends on."""
-    if message.role == "assistant":
-        return tuple(aliases.get(call.id, call.id) for call in message.tool_calls)
-    if message.role == "tool" and (call_id := message.tool_call_id) is not None:
-        return (aliases.get(call_id, call_id),)
-    return ()
-
-
 class OpenAICompatibleProvider(BatchStreamMixin):
     """Configure one Chat Completions endpoint and its supported wire fields."""
 
@@ -248,3 +196,55 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             provider_policy=provider_policy,
             replay_scope=replay_scope,
         )
+
+
+class _Profile(msgspec.Struct, frozen=True, gc=False):
+    base_url: str
+    key_env: str
+    include_usage: bool = False
+    reasoning_field: str | None = None
+
+
+_PROFILES: dict[ChatProfile, _Profile] = {
+    "openai": _Profile("https://api.openai.com/v1", "OPENAI_API_KEY", True),
+    "groq": _Profile("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "deepseek": _Profile("https://api.deepseek.com", "DEEPSEEK_API_KEY", True, "reasoning_content"),
+    "mistral": _Profile("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "xai": _Profile("https://api.x.ai/v1", "XAI_API_KEY"),
+    "vllm": _Profile("http://localhost:8000/v1", "VLLM_API_KEY", True),
+    "openrouter": _Profile("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", False, "reasoning"),
+}
+_REQUEST_FIELDS = {"model", "messages", "stream", "n", "tools", "functions", "function_call", "provider"}
+_OPENROUTER_ROUTING_FIELDS = ("models", "plugins", "preset", "provider", "route", "service_tier", "session_id")
+
+
+def _tool_schema(tool: Tool) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema},
+    }
+
+
+def _tool_result_content(message: AgentMessage) -> str:
+    result = message.tool_result
+    if result is None:
+        return message.content
+    if result.is_error:
+        return encode_json({"error": result.error})
+    return result.output if isinstance(result.output, str) else encode_json(result.output)
+
+
+def _scoped_replay(message: AgentMessage, replay_key: str, model: str) -> Mapping[str, Any]:
+    replay = message.provider_replay
+    if replay is not None and replay.provider_key == replay_key and replay.model == model:
+        return replay.state
+    return {}
+
+
+def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the wire IDs a message's fragment depends on."""
+    if message.role == "assistant":
+        return tuple(aliases.get(call.id, call.id) for call in message.tool_calls)
+    if message.role == "tool" and (call_id := message.tool_call_id) is not None:
+        return (aliases.get(call_id, call_id),)
+    return ()

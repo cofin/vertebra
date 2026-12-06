@@ -116,14 +116,6 @@ class SessionHistory(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     messages: tuple[AgentMessage, ...] = ()
 
 
-class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
-    """Owner and lifecycle state for a process-local turn stream."""
-
-    owner: str
-    terminal: SseFrame | None = None
-    expires_at: float | None = None
-
-
 class AgentChatController(StreamHostMixin):
     """Controller providing unified HTTP, SSE, and session operations for AgentRuntime.
 
@@ -533,3 +525,11 @@ class AgentChatController(StreamHostMixin):
             if owner:
                 return owner
         return ANONYMOUS_OWNER
+
+
+class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
+    """Owner and lifecycle state for a process-local turn stream."""
+
+    owner: str
+    terminal: SseFrame | None = None
+    expires_at: float | None = None

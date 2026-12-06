@@ -13,6 +13,13 @@ import msgspec
 
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 
+__all__ = [
+    "CursorPage",
+    "decode_cursor",
+    "encode_cursor",
+    "paginate_sequence",
+]
+
 MAX_CURSOR_LENGTH: int = 64
 
 
@@ -114,11 +121,3 @@ def paginate_sequence[T](
     next_cursor = encode_cursor(end) if end < total else None
 
     return CursorPage(items=tuple(sliced), next_cursor=next_cursor, total_count=total)
-
-
-__all__ = [
-    "CursorPage",
-    "decode_cursor",
-    "encode_cursor",
-    "paginate_sequence",
-]

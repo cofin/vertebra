@@ -20,6 +20,20 @@ from vertebra.utils.validation import FrozenDict
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
 
+__all__ = [
+    "AgentContext",
+    "CallerIdentity",
+    "CancellationToken",
+    "LoweredHeaders",
+    "ProgressCallback",
+    "ProgressReporter",
+    "bind_agent_context",
+    "current_agent_context",
+    "enter_request_task",
+    "reset_agent_context",
+    "sanitize_user_snapshot",
+]
+
 
 class LoweredHeaders(dict[str, str]):
     """Header mapping whose names are lower case, built once at the request edge.
@@ -106,14 +120,6 @@ class CallerIdentity(msgspec.Struct, frozen=True, kw_only=True):
     additional_claims: dict[str, Any] = msgspec.field(default_factory=FrozenDict)
     """Immutable mapping of configured additional claims extracted from the token."""
 
-    @staticmethod
-    def _non_blank(value: str | None) -> str | None:
-        if isinstance(value, str):
-            stripped = value.strip()
-            if stripped:
-                return stripped
-        return None
-
     @property
     def is_authenticated(self) -> bool:
         """Return True when the caller identity carries a non-blank authenticated principal."""
@@ -137,6 +143,14 @@ class CallerIdentity(msgspec.Struct, frozen=True, kw_only=True):
         tenant = self._non_blank(self.tenant_id) or "default"
         return f"{quote(tenant, safe='')}:{quote(principal, safe='')}"
 
+    @staticmethod
+    def _non_blank(value: str | None) -> str | None:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+        return None
+
 
 class CancellationToken:
     """Cooperative cancellation token backed by an anyio Event.
@@ -150,14 +164,6 @@ class CancellationToken:
         self._cancelled = False
         self._reason: str = ""
 
-    def cancel(self, reason: str = "") -> None:
-        """Signal cancellation to all listeners."""
-        self._reason = reason
-        self._cancelled = True
-        event = self._event
-        if event is not None:
-            event.set()
-
     @property
     def is_cancelled(self) -> bool:
         """Return True if cancellation has been signalled."""
@@ -167,6 +173,14 @@ class CancellationToken:
     def reason(self) -> str:
         """Return the cancellation reason message."""
         return self._reason
+
+    def cancel(self, reason: str = "") -> None:
+        """Signal cancellation to all listeners."""
+        self._reason = reason
+        self._cancelled = True
+        event = self._event
+        if event is not None:
+            event.set()
 
     def raise_if_cancelled(self) -> None:
         """Raise an anyio cancellation exception if cancellation was requested."""
@@ -224,10 +238,6 @@ class ProgressReporter:
             payload["message"] = message
 
         await self.callback(payload)
-
-
-_ANONYMOUS_IDENTITY: Final = CallerIdentity()
-_BEARER_IDENTITY: Final = CallerIdentity(auth_scheme="jwt")
 
 
 class AgentContext:
@@ -445,12 +455,6 @@ class AgentContext:
         return None
 
 
-_CURRENT_AGENT_CONTEXT: contextvars.ContextVar[AgentContext | None] = contextvars.ContextVar(
-    "current_agent_context",
-    default=None,
-)
-
-
 def current_agent_context() -> AgentContext | None:
     """Return the currently bound AgentContext for this task, or None."""
     return _CURRENT_AGENT_CONTEXT.get()
@@ -464,6 +468,19 @@ def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | No
 def sanitize_user_snapshot(mapping: Mapping[str, Any]) -> dict[str, Any]:
     """Return a shallow mapping copy with ``__``-prefixed keys removed."""
     return {str(key): value for key, value in mapping.items() if not (isinstance(key, str) and key.startswith("__"))}
+
+
+def reset_agent_context(token: contextvars.Token[AgentContext | None]) -> None:
+    """Restore the context value preceding a binding."""
+    _CURRENT_AGENT_CONTEXT.reset(token)
+
+
+_ANONYMOUS_IDENTITY: Final = CallerIdentity()
+_BEARER_IDENTITY: Final = CallerIdentity(auth_scheme="jwt")
+_CURRENT_AGENT_CONTEXT: contextvars.ContextVar[AgentContext | None] = contextvars.ContextVar(
+    "current_agent_context",
+    default=None,
+)
 
 
 def _coerce_str_items(raw: Any) -> tuple[str, ...]:
@@ -483,23 +500,3 @@ def _coerce_str_items(raw: Any) -> tuple[str, ...]:
         if text:
             items.append(text)
     return tuple(items)
-
-
-def reset_agent_context(token: contextvars.Token[AgentContext | None]) -> None:
-    """Restore the context value preceding a binding."""
-    _CURRENT_AGENT_CONTEXT.reset(token)
-
-
-__all__ = [
-    "AgentContext",
-    "CallerIdentity",
-    "CancellationToken",
-    "LoweredHeaders",
-    "ProgressCallback",
-    "ProgressReporter",
-    "bind_agent_context",
-    "current_agent_context",
-    "enter_request_task",
-    "reset_agent_context",
-    "sanitize_user_snapshot",
-]

@@ -23,6 +23,16 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
 
+__all__ = [
+    "ANONYMOUS_OWNER",
+    "AgentSessionStore",
+    "AlchemySessionStore",
+    "CacheSessionStore",
+    "MemorySessionStore",
+    "ObjectStoreSessionStore",
+    "SQLSpecSessionStore",
+]
+
 ANONYMOUS_OWNER = "anonymous"
 
 
@@ -467,14 +477,3 @@ def _sql_text(statement: str) -> Any:
     if sa is not None and hasattr(sa, "text"):
         return sa.text(statement)
     return statement
-
-
-__all__ = [
-    "ANONYMOUS_OWNER",
-    "AgentSessionStore",
-    "AlchemySessionStore",
-    "CacheSessionStore",
-    "MemorySessionStore",
-    "ObjectStoreSessionStore",
-    "SQLSpecSessionStore",
-]

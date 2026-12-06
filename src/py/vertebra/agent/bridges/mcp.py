@@ -29,6 +29,115 @@ __all__ = ["MCPToolBridge", "a2a_card_to_mcp_tools"]
 
 type _Dialect = Literal["1.0", "0.3"]
 type _Transport = Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
+
+
+class MCPToolBridge:
+    """Translate local or remote A2A skills into callable MCP tools.
+
+    An instance exposes the remote skills of ``card`` as ``tools``. Without ``transport`` or
+    ``client`` it owns one native pooled HTTP client, created on the first tool call and shared by
+    every event loop.
+    Call ``aclose`` or use the instance as an asynchronous context manager to release it.
+    """
+
+    def __init__(
+        self,
+        card: AgentCard,
+        *,
+        transport: _Transport | None = None,
+        prefix: str | None = None,
+        endpoint: str | None = None,
+        client: AsyncHttpRequester | None = None,
+        dialect: _Dialect = "1.0",
+        tenant: str = "",
+    ) -> None:
+        self._client = client
+        self._owned_client: AsyncHttpClient | None = None
+        self.tools: list[Tool] = _remote_tools(card, transport, self._http_client, prefix, endpoint, dialect, tenant)
+
+    async def aclose(self) -> None:
+        """Close the native client this bridge created.
+
+        An injected client is never closed. A later tool call creates a new owned client, and a
+        second ``aclose`` does nothing.
+        """
+        owned, self._owned_client = self._owned_client, None
+        if owned is not None:
+            owned.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    @classmethod
+    def from_a2a_service(cls, service: A2AService, *, prefix: str | None = None) -> list[Tool]:
+        """Convert skills on an in-process service into MCP tools with local task results."""
+        card = service.config.agent_card
+        if card is None:
+            return []
+
+        async def send(message: Message, context: AgentContext | None) -> dict[str, Any]:
+            with service.telemetry.span_rpc("a2a", "SendMessage", headers=_trace_headers(context)):
+                task = await service.send_message(message, context, options=A2ASendOptions(history_length=0))
+            return _serialize_struct(task)
+
+        return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
+
+    @classmethod
+    def from_agent_card(
+        cls,
+        card: AgentCard,
+        transport: _Transport | None = None,
+        *,
+        prefix: str | None = None,
+        endpoint: str | None = None,
+        client: AsyncHttpRequester | None = None,
+        dialect: _Dialect = "1.0",
+        tenant: str = "",
+    ) -> list[Tool]:
+        """Build remote skill tools that send through a caller-supplied transport or client.
+
+        Raises:
+            ValueError: When neither ``transport`` nor ``client`` is passed. ``MCPToolBridge(card)``
+                owns a pooled client and closes it in ``aclose``.
+        """
+        if transport is None and client is None:
+            raise ValueError("Pass transport= or client=, or use MCPToolBridge(card) to own a pooled client")
+        return _remote_tools(
+            card, transport, lambda: cast("AsyncHttpRequester", client), prefix, endpoint, dialect, tenant
+        )
+
+    def _http_client(self) -> AsyncHttpRequester:
+        """Return the injected client or the one native client this bridge owns."""
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None:
+            self._owned_client = AsyncHttpClient(follow_redirects=False)
+        return self._owned_client
+
+
+def a2a_card_to_mcp_tools(
+    card: AgentCard,
+    transport: _Transport | None = None,
+    *,
+    prefix: str | None = None,
+    endpoint: str | None = None,
+    client: AsyncHttpRequester | None = None,
+    dialect: _Dialect = "1.0",
+    tenant: str = "",
+) -> list[Tool]:
+    """Convert AgentCard skills into MCP tools using the requested A2A interface.
+
+    Raises:
+        ValueError: When neither ``transport`` nor ``client`` is passed.
+    """
+    return MCPToolBridge.from_agent_card(
+        card, transport, prefix=prefix, endpoint=endpoint, client=client, dialect=dialect, tenant=tenant
+    )
+
+
 type _SendSkill = Callable[[Message, AgentContext | None], Awaitable[dict[str, Any]]]
 _VERSIONS = {"1.0": re.compile(r"1\.0(?:\.[0-9]+)?"), "0.3": re.compile(r"0\.3(?:\.[0-9]+)?")}
 
@@ -191,110 +300,3 @@ def _remote_tools(
 
     send = send_official if dialect == "1.0" else send_v03
     return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
-
-
-class MCPToolBridge:
-    """Translate local or remote A2A skills into callable MCP tools.
-
-    An instance exposes the remote skills of ``card`` as ``tools``. Without ``transport`` or
-    ``client`` it owns one native pooled HTTP client, created on the first tool call and shared by
-    every event loop.
-    Call ``aclose`` or use the instance as an asynchronous context manager to release it.
-    """
-
-    def __init__(
-        self,
-        card: AgentCard,
-        *,
-        transport: _Transport | None = None,
-        prefix: str | None = None,
-        endpoint: str | None = None,
-        client: AsyncHttpRequester | None = None,
-        dialect: _Dialect = "1.0",
-        tenant: str = "",
-    ) -> None:
-        self._client = client
-        self._owned_client: AsyncHttpClient | None = None
-        self.tools: list[Tool] = _remote_tools(card, transport, self._http_client, prefix, endpoint, dialect, tenant)
-
-    def _http_client(self) -> AsyncHttpRequester:
-        """Return the injected client or the one native client this bridge owns."""
-        if self._client is not None:
-            return self._client
-        if self._owned_client is None:
-            self._owned_client = AsyncHttpClient(follow_redirects=False)
-        return self._owned_client
-
-    async def aclose(self) -> None:
-        """Close the native client this bridge created.
-
-        An injected client is never closed. A later tool call creates a new owned client, and a
-        second ``aclose`` does nothing.
-        """
-        owned, self._owned_client = self._owned_client, None
-        if owned is not None:
-            owned.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        await self.aclose()
-
-    @classmethod
-    def from_a2a_service(cls, service: A2AService, *, prefix: str | None = None) -> list[Tool]:
-        """Convert skills on an in-process service into MCP tools with local task results."""
-        card = service.config.agent_card
-        if card is None:
-            return []
-
-        async def send(message: Message, context: AgentContext | None) -> dict[str, Any]:
-            with service.telemetry.span_rpc("a2a", "SendMessage", headers=_trace_headers(context)):
-                task = await service.send_message(message, context, options=A2ASendOptions(history_length=0))
-            return _serialize_struct(task)
-
-        return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
-
-    @classmethod
-    def from_agent_card(
-        cls,
-        card: AgentCard,
-        transport: _Transport | None = None,
-        *,
-        prefix: str | None = None,
-        endpoint: str | None = None,
-        client: AsyncHttpRequester | None = None,
-        dialect: _Dialect = "1.0",
-        tenant: str = "",
-    ) -> list[Tool]:
-        """Build remote skill tools that send through a caller-supplied transport or client.
-
-        Raises:
-            ValueError: When neither ``transport`` nor ``client`` is passed. ``MCPToolBridge(card)``
-                owns a pooled client and closes it in ``aclose``.
-        """
-        if transport is None and client is None:
-            raise ValueError("Pass transport= or client=, or use MCPToolBridge(card) to own a pooled client")
-        return _remote_tools(
-            card, transport, lambda: cast("AsyncHttpRequester", client), prefix, endpoint, dialect, tenant
-        )
-
-
-def a2a_card_to_mcp_tools(
-    card: AgentCard,
-    transport: _Transport | None = None,
-    *,
-    prefix: str | None = None,
-    endpoint: str | None = None,
-    client: AsyncHttpRequester | None = None,
-    dialect: _Dialect = "1.0",
-    tenant: str = "",
-) -> list[Tool]:
-    """Convert AgentCard skills into MCP tools using the requested A2A interface.
-
-    Raises:
-        ValueError: When neither ``transport`` nor ``client`` is passed.
-    """
-    return MCPToolBridge.from_agent_card(
-        card, transport, prefix=prefix, endpoint=endpoint, client=client, dialect=dialect, tenant=tenant
-    )

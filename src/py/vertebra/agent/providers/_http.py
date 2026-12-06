@@ -66,44 +66,6 @@ class ProviderTransport:
             client.close()
 
 
-type _UsageTuple = tuple[int, int, int, int, int | None]
-
-
-def _sum_usage(hops: list[_UsageTuple | None]) -> _UsageTuple | None:
-    if any(usage is None for usage in hops):
-        return None
-    totals = [usage for usage in hops if usage is not None]
-    writes = [usage[4] for usage in totals if usage[4] is not None]
-    return (
-        sum(usage[0] for usage in totals),
-        sum(usage[1] for usage in totals),
-        sum(usage[2] for usage in totals),
-        sum(usage[3] for usage in totals),
-        sum(writes) if writes else None,
-    )
-
-
-def _usage_delta(
-    delta: type[ModelDelta], summary: ProviderStreamSummary, usage: _UsageTuple | None, replay: dict[str, Any] | None
-) -> ModelDelta:
-    return delta(
-        event_type="usage",
-        usage=GenAiUsage(
-            input_tokens=usage[0],
-            output_tokens=usage[1],
-            thought_tokens=usage[2],
-            cached_input_tokens=usage[3],
-            cache_write_input_tokens=usage[4],
-        )
-        if usage is not None
-        else None,
-        response_model=summary.response_model,
-        finish_reason=summary.finish_reason,
-        cost_usd=summary.cost_usd,
-        provider_metadata=replay,
-    )
-
-
 async def stream_batches(
     stream: ProviderStream,
     incomplete: str,
@@ -169,3 +131,41 @@ async def stream_batches(
             return
     finally:
         stream.close()
+
+
+type _UsageTuple = tuple[int, int, int, int, int | None]
+
+
+def _sum_usage(hops: list[_UsageTuple | None]) -> _UsageTuple | None:
+    if any(usage is None for usage in hops):
+        return None
+    totals = [usage for usage in hops if usage is not None]
+    writes = [usage[4] for usage in totals if usage[4] is not None]
+    return (
+        sum(usage[0] for usage in totals),
+        sum(usage[1] for usage in totals),
+        sum(usage[2] for usage in totals),
+        sum(usage[3] for usage in totals),
+        sum(writes) if writes else None,
+    )
+
+
+def _usage_delta(
+    delta: type[ModelDelta], summary: ProviderStreamSummary, usage: _UsageTuple | None, replay: dict[str, Any] | None
+) -> ModelDelta:
+    return delta(
+        event_type="usage",
+        usage=GenAiUsage(
+            input_tokens=usage[0],
+            output_tokens=usage[1],
+            thought_tokens=usage[2],
+            cached_input_tokens=usage[3],
+            cache_write_input_tokens=usage[4],
+        )
+        if usage is not None
+        else None,
+        response_model=summary.response_model,
+        finish_reason=summary.finish_reason,
+        cost_usd=summary.cost_usd,
+        provider_metadata=replay,
+    )

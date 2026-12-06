@@ -32,17 +32,12 @@ class AnthropicThinking(TypedDict, total=False):
     """Display mode for any reasoning summary returned by the API."""
 
 
-class _OutputFormat(TypedDict):
-    type: Literal["json_schema"]
-    schema: dict[str, Any]
-
-
 class AnthropicOutputConfig(TypedDict, total=False):
     """Provider-specific effort and JSON output options."""
 
     effort: Literal["low", "medium", "high", "xhigh", "max"]
     """Reasoning effort supported by the selected model."""
-    format: _OutputFormat
+    format: "_OutputFormat"
     """JSON Schema for structured output."""
 
 
@@ -178,3 +173,8 @@ class AnthropicProvider(BatchStreamMixin):
                 return {**block, "content": result.error or "Tool failed", "is_error": True}
             block["content"] = encode_json(result.output)
         return block
+
+
+class _OutputFormat(TypedDict):
+    type: Literal["json_schema"]
+    schema: dict[str, Any]
