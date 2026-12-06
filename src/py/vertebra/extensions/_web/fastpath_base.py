@@ -35,15 +35,11 @@ def _build_buffered_response_types() -> frozenset[type]:
                 candidates.append(cls)
     vertebra_fastapi_mod = import_optional("vertebra.extensions.fastapi.responses")
     if vertebra_fastapi_mod is not None:
-        cls = getattr(vertebra_fastapi_mod, "MsgspecJSONResponse", None)
-        if isinstance(cls, type):
-            candidates.append(cls)
+        candidates.append(vertebra_fastapi_mod.MsgspecJSONResponse)
     if starlette_mod is not None:
         vertebra_starlette_mod = import_optional("vertebra.extensions.starlette.responses")
         if vertebra_starlette_mod is not None:
-            cls = getattr(vertebra_starlette_mod, "MsgspecJSONResponse", None)
-            if isinstance(cls, type):
-                candidates.append(cls)
+            candidates.append(vertebra_starlette_mod.MsgspecJSONResponse)
     return frozenset(candidates)
 
 

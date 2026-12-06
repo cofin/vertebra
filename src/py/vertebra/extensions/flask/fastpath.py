@@ -179,7 +179,7 @@ class FastPath:
 
     def wrap_wsgi(self, wsgi_app: Callable[..., Any] | None = None) -> Callable[..., Any]:
         """Wrap a WSGI callable so eligible routes execute via the zero-copy fastpath."""
-        target = wsgi_app or getattr(getattr(self._compiler, "_app", None), "wsgi_app", None)
+        target = wsgi_app or getattr(self._compiler._app, "wsgi_app", None)
 
         def _wrapped_wsgi(environ: WsgiEnviron | dict[str, Any], start_response: Callable[..., Any]) -> Any:
             chunks = self.dispatch_wsgi(environ, start_response)
