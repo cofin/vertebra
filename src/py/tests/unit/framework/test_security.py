@@ -38,6 +38,7 @@ from vertebra.framework.security import (
     SecurityConfig,
     SecurityPlugin,
 )
+from vertebra.framework.security import _surface as security_surface_mod
 from vertebra.framework.stores import MemoryStore
 from vertebra.utils.serializers import encode_json, encode_json_bytes
 from vertebra.utils.validation import (
@@ -544,8 +545,9 @@ def test_rate_limit_guard_evicts_oldest_key_at_max_keys() -> None:
 @pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
 def test_rate_limit_config_rejects_values_below_one(field_name: str) -> None:
     """RateLimitConfig.__post_init__ rejects non-positive limits, windows, hop counts, and key bounds."""
+    kwargs: dict[str, Any] = {field_name: 0}
     with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
-        RateLimitConfig(**{field_name: 0})
+        RateLimitConfig(**kwargs)
 
 
 def test_rate_limit_guard_rejects_non_positive_max_keys() -> None:
@@ -765,13 +767,13 @@ async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once(monkeypa
 def test_security_plugin_precomputes_exclude_patterns_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """SecurityPlugin normalizes exclude patterns once at construction, not on every request."""
     normalized_inputs: list[str] = []
-    orig_normalize = security_mod._normalize_request_path
+    orig_normalize = security_surface_mod._normalize_request_path
 
     def tracked_normalize(path: str) -> str:
         normalized_inputs.append(path)
         return orig_normalize(path)
 
-    monkeypatch.setattr(security_mod, "_normalize_request_path", tracked_normalize)
+    monkeypatch.setattr(security_surface_mod, "_normalize_request_path", tracked_normalize)
 
     cfg = SecurityConfig(
         exclude_paths=("/healthz", "/public/*"),
@@ -798,3 +800,42 @@ def test_security_plugin_precomputes_exclude_patterns_once(monkeypatch: pytest.M
     assert csrf_guard(req) is True
     assert ctx_provider(req).principal is None
     assert normalized_inputs == ["//public/docs/", "//public/docs/", "//public/docs/"]
+
+
+_EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
+    "AuthenticatedPrincipal",
+    "CsrfConfig",
+    "CsrfMiddleware",
+    "Guard",
+    "IapConfig",
+    "JWTAuthGuard",
+    "JWKSConfig",
+    "JWKSUnavailableError",
+    "JWKSVerifier",
+    "MCPSurfaceMiddleware",
+    "NoCredentials",
+    "OidcInvokerGuard",
+    "PermissionDeniedError",
+    "Principal",
+    "RateLimitConfig",
+    "RateLimitGuard",
+    "RequestPathAudience",
+    "SecurityConfig",
+    "SecurityContext",
+    "SecurityPlugin",
+    "collect_guard_security_keys",
+    "requires_capability",
+    "requires_role",
+    "requires_scope",
+    "requires_tenant",
+)
+
+
+@pytest.mark.parametrize("name", _EXPECTED_SECURITY_EXPORTS)
+def test_security_package_exports_public_surface(name: str) -> None:
+    """Every public security symbol imports directly from the vertebra.framework.security package."""
+    assert security_mod.__all__ == _EXPECTED_SECURITY_EXPORTS
+    assert getattr(security_mod, name) is not None
+    assert not hasattr(security_mod, "_normalize_request_path")
+    assert not hasattr(security_mod, "_principal_from_claims")
+    assert not hasattr(security_mod, "_extract_bearer_token")
