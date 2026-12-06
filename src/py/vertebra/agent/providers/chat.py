@@ -2,7 +2,7 @@
 
 import os
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from hashlib import sha256
@@ -16,6 +16,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.serializers import encode_json, encode_json_bytes
 
@@ -76,7 +77,7 @@ def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, 
     return ()
 
 
-class OpenAICompatibleProvider:
+class OpenAICompatibleProvider(BatchStreamMixin):
     """Configure one Chat Completions endpoint and its supported wire fields."""
 
     operation = "chat"
@@ -133,7 +134,7 @@ class OpenAICompatibleProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake and release tool calls after complete accounting."""
+        """Stream visible output as ready deltas per wake and release tool calls after complete accounting."""
         history = self._history(messages, system_instruction)
         payload = {**self._options, "model": self.model, "messages": history, "stream": True}
         if tools:
@@ -147,21 +148,6 @@ class OpenAICompatibleProvider:
         ) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream visible output and release tool calls after complete accounting."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

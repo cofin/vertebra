@@ -2,7 +2,7 @@
 
 import os
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from typing import Any, Literal, Required, TypedDict
 
@@ -12,6 +12,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.serializers import encode_json
 
@@ -45,7 +46,7 @@ class AnthropicOutputConfig(TypedDict, total=False):
     """JSON Schema for structured output."""
 
 
-class AnthropicProvider:
+class AnthropicProvider(BatchStreamMixin):
     """Stream the Messages API and retain provider-signed content for tool replay."""
 
     provider_name = "anthropic"
@@ -91,7 +92,7 @@ class AnthropicProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake and release calls only after message_stop."""
+        """Stream every ready delta per wake for one Messages request and release calls only after message_stop."""
         if not self.api_key and not self._client_supplies_auth:
             raise ValueError("Anthropic requires an API key")
         system = [message.content for message in messages if message.role == "system" and message.content]
@@ -122,21 +123,6 @@ class AnthropicProvider:
         async with aclosing(stream_batches(stream, "Anthropic did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream one Messages request and release calls only after message_stop."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

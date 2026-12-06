@@ -43,6 +43,7 @@ from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
 from vertebra.agent.core.sse import SseFrame
 from vertebra.agent.providers._http import ProviderHTTPError, ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.typing import VertebraError
@@ -125,7 +126,7 @@ class BatchedModelProvider(Protocol):
         ...
 
 
-class GoogleGenAIProvider:
+class GoogleGenAIProvider(BatchStreamMixin):
     """Stream Gemini responses from the Developer or Vertex AI REST API on the native provider stream."""
 
     def __init__(
@@ -222,21 +223,6 @@ class GoogleGenAIProvider:
             if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
                 self._token_cache.invalidate(snapshot.generation)
             raise
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text, complete tool calls, and measured usage with opaque replay."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

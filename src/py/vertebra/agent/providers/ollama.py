@@ -1,7 +1,7 @@
 """Streaming Ollama adapter using the native NDJSON chat API."""
 
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from functools import partial
 from typing import Any, Literal
@@ -12,13 +12,14 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import _scoped_replay, _tool_result_content, _tool_schema
 from vertebra.agent.runtime import ModelDelta
 
 __all__ = ("OllamaProvider",)
 
 
-class OllamaProvider:
+class OllamaProvider(BatchStreamMixin):
     """Stream a local or remote Ollama endpoint and replay native tool state."""
 
     provider_name = "ollama"
@@ -52,7 +53,7 @@ class OllamaProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake and release tool calls after the done frame."""
+        """Stream every ready delta per wake and hold tool calls until the native done frame arrives."""
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._history(messages, system_instruction),
@@ -67,21 +68,6 @@ class OllamaProvider:
         async with aclosing(stream_batches(stream, "Ollama did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and hold tool calls until the native done frame arrives."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

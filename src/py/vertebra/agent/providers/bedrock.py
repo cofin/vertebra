@@ -3,7 +3,7 @@
 import asyncio
 import os
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from inspect import isawaitable
 from typing import Any
@@ -17,6 +17,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.module_loader import import_optional
 
@@ -52,7 +53,7 @@ async def _default_chain_credentials(session: Any) -> AwsCredentials | None:
     return await asyncio.to_thread(resolve)
 
 
-class BedrockProvider:
+class BedrockProvider(BatchStreamMixin):
     """Stream Bedrock ConverseStream with SigV4 or a Bedrock API key."""
 
     provider_name = "aws.bedrock"
@@ -106,7 +107,7 @@ class BedrockProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake and retain exact signed assistant blocks for replay."""
+        """Stream every ready delta per wake and retain exact signed assistant blocks for replay in subsequent turns."""
         payload: dict[str, Any] = {"messages": self._transcript(messages)}
         system = [system_instruction, *(item.content for item in messages if item.role == "system")]
         if instructions := [{"text": text} for text in system if text]:
@@ -135,21 +136,6 @@ class BedrockProvider:
         ) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and retain exact signed assistant blocks for subsequent turns."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
