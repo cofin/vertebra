@@ -44,66 +44,6 @@ __all__ = (
 )
 
 
-def _reject_valkey_url(url: str) -> None:
-    """Validate that the given URL is a supported Valkey scheme.
-
-    Args:
-        url: URL string to inspect.
-
-    Raises:
-        ImproperConfigurationError: When the URL begins with an unsupported scheme.
-    """
-    lower = url.lower()
-    if lower.startswith("memory://"):
-        msg = "Valkey driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if lower.startswith("redis://") or lower.startswith("rediss://"):
-        msg = "redis:// URLs are not supported by the Valkey driver; use vertebra.db.adapters.redis instead."
-        raise ImproperConfigurationError(msg)
-
-
-def _build_valkey_client_config(mod: Any, config: ValkeyConfig) -> Any:
-    """Construct a native ValkeyClientConfig from a ValkeyConfig instance."""
-    sentinel_nodes_list = [
-        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.sentinel_nodes
-    ]
-    cluster_nodes_list = [
-        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.cluster_nodes
-    ]
-    return mod.ValkeyClientConfig(
-        url=config.url,
-        username=config.username,
-        password=config.password,
-        client_name=config.client_name,
-        max_redirections=config.max_redirections,
-        client_tracking_enabled=(config.enable_client_side_caching or config.enable_client_tracking),
-        client_tracking_prefixes=list(config.client_tracking_prefixes),
-        client_tracking_capacity=config.effective_cache_capacity,
-        client_tracking_ttl_ms=int(config.client_cache_ttl_seconds * 1000) if config.client_cache_ttl_seconds else None,
-        enable_gcp_memorystore_iam=config.effective_iam_enabled,
-        token_provider=config.token_provider or config.iam_token_provider,
-        cluster_enabled=(config.topology == "cluster" or config.cluster_enabled),
-        cluster_nodes=cluster_nodes_list if cluster_nodes_list else None,
-        sentinel_service_name=config.effective_sentinel_master_name,
-        sentinel_nodes=sentinel_nodes_list if sentinel_nodes_list else None,
-        pool_max_size=config.max_connections,
-        tls_profile=config.tls_profile,
-        protocol_resp3=(config.protocol == 3),
-        enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
-    )
-
-
-def _decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
-    """Convert a native listener message dictionary into a PubSubMessage struct."""
-    kind = str(item.get("type", "message"))
-    ch = str(item.get("channel", ""))
-    raw_payload = item.get("data", b"")
-    payload = raw_payload if isinstance(raw_payload, bytes) else str(raw_payload).encode("utf-8")
-    pat = item.get("pattern")
-    pat_str = str(pat) if pat is not None else None
-    return PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat_str)
-
-
 class Resp3Parser:
     """Zero-copy and low-overhead parser for the Valkey Serialization Protocol (RESP3)."""
 
@@ -368,3 +308,63 @@ valkey_hash_slot = ValkeyCore.valkey_hash_slot
 encode_resp_command = ValkeyCore.encode_resp_command
 encode_hello3_handshake = ValkeyCore.encode_hello3_handshake
 parse_cluster_redirect = ValkeyCore.parse_cluster_redirect
+
+
+def _reject_valkey_url(url: str) -> None:
+    """Validate that the given URL is a supported Valkey scheme.
+
+    Args:
+        url: URL string to inspect.
+
+    Raises:
+        ImproperConfigurationError: When the URL begins with an unsupported scheme.
+    """
+    lower = url.lower()
+    if lower.startswith("memory://"):
+        msg = "Valkey driver does not support memory:// URLs"
+        raise ImproperConfigurationError(msg)
+    if lower.startswith("redis://") or lower.startswith("rediss://"):
+        msg = "redis:// URLs are not supported by the Valkey driver; use vertebra.db.adapters.redis instead."
+        raise ImproperConfigurationError(msg)
+
+
+def _build_valkey_client_config(mod: Any, config: ValkeyConfig) -> Any:
+    """Construct a native ValkeyClientConfig from a ValkeyConfig instance."""
+    sentinel_nodes_list = [
+        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.sentinel_nodes
+    ]
+    cluster_nodes_list = [
+        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.cluster_nodes
+    ]
+    return mod.ValkeyClientConfig(
+        url=config.url,
+        username=config.username,
+        password=config.password,
+        client_name=config.client_name,
+        max_redirections=config.max_redirections,
+        client_tracking_enabled=(config.enable_client_side_caching or config.enable_client_tracking),
+        client_tracking_prefixes=list(config.client_tracking_prefixes),
+        client_tracking_capacity=config.effective_cache_capacity,
+        client_tracking_ttl_ms=int(config.client_cache_ttl_seconds * 1000) if config.client_cache_ttl_seconds else None,
+        enable_gcp_memorystore_iam=config.effective_iam_enabled,
+        token_provider=config.token_provider or config.iam_token_provider,
+        cluster_enabled=(config.topology == "cluster" or config.cluster_enabled),
+        cluster_nodes=cluster_nodes_list if cluster_nodes_list else None,
+        sentinel_service_name=config.effective_sentinel_master_name,
+        sentinel_nodes=sentinel_nodes_list if sentinel_nodes_list else None,
+        pool_max_size=config.max_connections,
+        tls_profile=config.tls_profile,
+        protocol_resp3=(config.protocol == 3),
+        enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
+    )
+
+
+def _decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
+    """Convert a native listener message dictionary into a PubSubMessage struct."""
+    kind = str(item.get("type", "message"))
+    ch = str(item.get("channel", ""))
+    raw_payload = item.get("data", b"")
+    payload = raw_payload if isinstance(raw_payload, bytes) else str(raw_payload).encode("utf-8")
+    pat = item.get("pattern")
+    pat_str = str(pat) if pat is not None else None
+    return PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat_str)

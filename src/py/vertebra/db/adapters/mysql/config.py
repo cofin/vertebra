@@ -37,58 +37,6 @@ __all__ = (
     "is_mysql_auth_rejection",
 )
 
-_vertebra = import_optional("vertebra._vertebra")
-
-_ALLOWED_SSL_MODES = frozenset(
-    {
-        "disable",
-        "disabled",
-        "false",
-        "0",
-        "off",
-        "none",
-        "prefer",
-        "preferred",
-        "require",
-        "required",
-        "true",
-        "1",
-        "on",
-        "verify-ca",
-        "verify_ca",
-        "verify-full",
-        "verify_full",
-        "verify-identity",
-        "verify_identity",
-    }
-)
-
-_CANONICAL_SSL_MODE_MAP: dict[str, str] = {
-    "disable": "disable",
-    "disabled": "disable",
-    "false": "disable",
-    "0": "disable",
-    "off": "disable",
-    "none": "disable",
-    "prefer": "prefer",
-    "preferred": "prefer",
-    "require": "require",
-    "required": "require",
-    "true": "require",
-    "1": "require",
-    "on": "require",
-    "verify-ca": "verify-ca",
-    "verify_ca": "verify-ca",
-    "verify-full": "verify-full",
-    "verify_full": "verify-full",
-    "verify-identity": "verify-full",
-    "verify_identity": "verify-full",
-}
-
-_DEFAULT_DSN = "mysql://localhost:3306/vertebra"
-_DSN_SSL_MODE_PARAMS: tuple[str, ...] = ("ssl_mode", "ssl-mode", "sslmode", "ssl")
-_PLAINTEXT_FALLBACK_SSL_MODES = frozenset({"disable", "prefer"})
-
 
 class MySQLPoolConfig(FrozenBaseStruct, frozen=True, gc=False):
     """Pool configuration for MySQL and MariaDB connections."""
@@ -133,7 +81,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
     sync_driver_name: ClassVar[str] = "SyncMySQLDriver"
     async_driver_name: ClassVar[str] = "AsyncMySQLDriver"
 
-    dsn: str = _DEFAULT_DSN
+    dsn: str = "mysql://localhost:3306/vertebra"
     host: str = "localhost"
     port: int = 3306
     user: str = "root"
@@ -181,16 +129,6 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         has_dsn_ssl_ca = self._resolve_dsn(trimmed_dsn)
         self._validate_auth(has_dsn_ssl_ca=has_dsn_ssl_ca)
 
-    def __repr__(self) -> str:
-        """Return a redacted representation that omits credentials and tokens."""
-        provider_name = type(self.token_provider).__name__ if self.token_provider is not None else None
-        return (
-            f"MySQLConfig(host={self.host!r}, port={self.port}, "
-            f"user={self.user!r}, database={self.database!r}, "
-            f"ssl_mode={self.canonical_ssl_mode!r}, password='***', "
-            f"token_provider={provider_name!r})"
-        )
-
     @property
     def effective_direct_dsn(self) -> str:
         """Return the direct migration DSN, converting plain mysql:// to mysql+vtb://."""
@@ -223,6 +161,16 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if self._is_remote_cloud_iam_target():
             return "verify-full"
         return "require"
+
+    def __repr__(self) -> str:
+        """Return a redacted representation that omits credentials and tokens."""
+        provider_name = type(self.token_provider).__name__ if self.token_provider is not None else None
+        return (
+            f"MySQLConfig(host={self.host!r}, port={self.port}, "
+            f"user={self.user!r}, database={self.database!r}, "
+            f"ssl_mode={self.canonical_ssl_mode!r}, password='***', "
+            f"token_provider={provider_name!r})"
+        )
 
     @classmethod
     def from_url(cls, url: str, **overrides: Any) -> Self:
@@ -759,3 +707,56 @@ class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True, gc=False):
     password: str | None
     database: str | None
     query: dict[str, list[str]]
+
+
+_vertebra = import_optional("vertebra._vertebra")
+
+_ALLOWED_SSL_MODES = frozenset(
+    {
+        "disable",
+        "disabled",
+        "false",
+        "0",
+        "off",
+        "none",
+        "prefer",
+        "preferred",
+        "require",
+        "required",
+        "true",
+        "1",
+        "on",
+        "verify-ca",
+        "verify_ca",
+        "verify-full",
+        "verify_full",
+        "verify-identity",
+        "verify_identity",
+    }
+)
+
+_CANONICAL_SSL_MODE_MAP: dict[str, str] = {
+    "disable": "disable",
+    "disabled": "disable",
+    "false": "disable",
+    "0": "disable",
+    "off": "disable",
+    "none": "disable",
+    "prefer": "prefer",
+    "preferred": "prefer",
+    "require": "require",
+    "required": "require",
+    "true": "require",
+    "1": "require",
+    "on": "require",
+    "verify-ca": "verify-ca",
+    "verify_ca": "verify-ca",
+    "verify-full": "verify-full",
+    "verify_full": "verify-full",
+    "verify-identity": "verify-full",
+    "verify_identity": "verify-full",
+}
+
+_DEFAULT_DSN = "mysql://localhost:3306/vertebra"
+_DSN_SSL_MODE_PARAMS: tuple[str, ...] = ("ssl_mode", "ssl-mode", "sslmode", "ssl")
+_PLAINTEXT_FALLBACK_SSL_MODES = frozenset({"disable", "prefer"})

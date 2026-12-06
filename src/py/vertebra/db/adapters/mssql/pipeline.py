@@ -18,19 +18,6 @@ __all__ = (
 )
 
 
-class _QueuedMSSQLOperation(FrozenBaseStruct, frozen=True, gc=True):
-    """Single queued statement inside a SQL Server query pipeline."""
-
-    kind: str
-    """Operation type (`execute` or `select`)."""
-
-    sql: str
-    """SQL statement text."""
-
-    parameters: Sequence[Any] | Mapping[str, Any] | None = None
-    """Optional bound parameters."""
-
-
 class _MSSQLPipelineBase[DriverT]:
     """Shared no-I/O state and operation queueing for SQL Server pipelines."""
 
@@ -248,3 +235,16 @@ class AsyncMSSQLPipeline(_MSSQLPipelineBase["AsyncMSSQLDriver"]):
             self._tx_active = False
             self._owns_outer_tx = False
             self._savepoint_name = None
+
+
+class _QueuedMSSQLOperation(FrozenBaseStruct, frozen=True, gc=True):
+    """Single queued statement inside a SQL Server query pipeline."""
+
+    kind: str
+    """Operation type (`execute` or `select`)."""
+
+    sql: str
+    """SQL statement text."""
+
+    parameters: Sequence[Any] | Mapping[str, Any] | None = None
+    """Optional bound parameters."""

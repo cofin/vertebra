@@ -365,7 +365,7 @@ class _AsyncValkeySubscriptionStream:
 
     async def _execute_subscribe(self) -> _AsyncValkeySubscriptionStream:
         if self._driver._active_listener is None:
-            await self._driver._ensure_token_async()
+            await self._driver._ensure_token()
             self._driver._active_listener = self._driver._client.listener()
         if self._channels:
             if self._command == "SUBSCRIBE":

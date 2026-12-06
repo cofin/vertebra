@@ -66,7 +66,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         """Return a native `SyncMSSQLCursor` bound to this driver's client."""
         client = self._ensure_open()
         if self.config.token_provider is not None and not self.in_transaction:
-            self._refresh_aad_token_sync()
+            self._refresh_aad_token()
         return client.cursor(lazy_begin=lazy_begin)
 
     def pipeline(self) -> SyncMSSQLPipeline:
@@ -86,7 +86,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             self._client = MSSQLCore.create_sync_rust_client(self.config, dialer=self._dialer, aad_token=token)
             self._client_token = token
         else:
-            self._refresh_aad_token_sync()
+            self._refresh_aad_token()
         if self._broker is not None:
             try:
                 self._attach_checkout_lease(self._client)
@@ -348,7 +348,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         bound = parameters or ()
         return self._run_with_client(lambda client: client.cursor().execute(sql, bound))
 
-    def _refresh_aad_token_sync(self, *, force_refresh: bool = False) -> None:
+    def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:
             return
         token = self.config.resolve_aad_token_sync(force_refresh=force_refresh)
@@ -363,7 +363,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             raise OperationalError(msg)
         for attempt in (0, 1):
             if self.config.token_provider is not None and not self.in_transaction:
-                self._refresh_aad_token_sync()
+                self._refresh_aad_token()
             try:
                 return op(client)
             except Exception as exc:
@@ -376,7 +376,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
                     invalidate_fn = getattr(self.config.token_provider, "invalidate", None)
                     if callable(invalidate_fn):
                         invalidate_fn()
-                    self._refresh_aad_token_sync(force_refresh=True)
+                    self._refresh_aad_token(force_refresh=True)
                     continue
                 raise
         msg = "MSSQL authentication retry exhausted"

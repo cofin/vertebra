@@ -41,10 +41,15 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
 
     _client: AsyncMySQLClient | None
 
+    @property
+    def raw_client(self) -> AsyncMySQLClient:
+        """Return the underlying native MySQL client instance."""
+        return self._get_client_sync()
+
     def cursor(self, *, lazy_begin: bool = False) -> AsyncMySQLCursor:
         """Return a native `AsyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
-        return self._get_client().cursor(lazy_begin=lazy_begin)
+        return self._get_client_sync().cursor(lazy_begin=lazy_begin)
 
     async def connect(self) -> Self:
         """Initialize the underlying native MySQL client and return `self`."""
@@ -142,7 +147,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         """Return an `AsyncMySQLPipeline` context manager for batched transaction execution."""
         self._ensure_open()
         if self.config.token_provider is None:
-            self._get_client()
+            self._get_client_sync()
         return AsyncMySQLPipeline(self)
 
     async def ping(self) -> bool:
@@ -453,7 +458,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._owns_client = True
         return client
 
-    def _get_client(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
+    def _get_client_sync(self, *, force_refresh: bool = False) -> AsyncMySQLClient:
         self._ensure_open()
         token: str | None = None
         if self._client is not None:
@@ -484,7 +489,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
                 raise
         return client
 
-    async def _close_owned_client_async(self) -> None:
+    async def _close_owned_client(self) -> None:
         client = self._client
         if self._owns_client:
             self._client = None
@@ -503,7 +508,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
                 token = await self.config.resolve_iam_password_async(force_refresh=force_refresh)
                 if not force_refresh and token == self._client_token:
                     return self._client
-                await self._close_owned_client_async()
+                await self._close_owned_client()
             else:
                 return self._client
         elif self.config.token_provider is not None or self.config.enable_iam_auth:

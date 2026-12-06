@@ -41,24 +41,6 @@ __all__ = (
 )
 
 
-def _reject_memory_url(url: str) -> None:
-    """Validate that the given URL is a supported Redis scheme."""
-    if url.startswith("memory://"):
-        msg = "Redis driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if url.startswith("valkey://") or url.startswith("valkeys://"):
-        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
-        raise ImproperConfigurationError(msg)
-
-
-def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:
-    """Normalize (host, port) or 'host:port' node descriptors into (host, port) pairs."""
-    return [
-        (node[0], int(node[1])) if isinstance(node, (tuple, list)) else (node.split(":")[0], int(node.split(":")[1]))
-        for node in nodes
-    ]
-
-
 class RedisCore:
     """Redis Cluster hash slots and redirection parsing backed by vertebra._redis."""
 
@@ -132,3 +114,21 @@ crc16_xmodem = RedisCore.crc16_xmodem
 hash_slot = RedisCore.hash_slot
 redis_hash_slot = RedisCore.redis_hash_slot
 parse_cluster_redirect = RedisCore.parse_cluster_redirect
+
+
+def _reject_memory_url(url: str) -> None:
+    """Validate that the given URL is a supported Redis scheme."""
+    if url.startswith("memory://"):
+        msg = "Redis driver does not support memory:// URLs"
+        raise ImproperConfigurationError(msg)
+    if url.startswith("valkey://") or url.startswith("valkeys://"):
+        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
+        raise ImproperConfigurationError(msg)
+
+
+def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:
+    """Normalize (host, port) or 'host:port' node descriptors into (host, port) pairs."""
+    return [
+        (node[0], int(node[1])) if isinstance(node, (tuple, list)) else (node.split(":")[0], int(node.split(":")[1]))
+        for node in nodes
+    ]

@@ -95,7 +95,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
             )
             self._client_token = token
         else:
-            await self._refresh_aad_token_async()
+            await self._refresh_aad_token()
         if self._broker is not None:
             try:
                 await self._attach_checkout_lease_async(self._client)
@@ -357,7 +357,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         bound = parameters or ()
         return await self._run_with_client(lambda client: client.cursor().execute(sql, bound))
 
-    async def _refresh_aad_token_async(self, *, force_refresh: bool = False) -> None:
+    async def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:
             return
         token = await self.config.resolve_aad_token_async(force_refresh=force_refresh)
@@ -372,7 +372,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
             raise OperationalError(msg)
         for attempt in (0, 1):
             if self.config.token_provider is not None and not self.in_transaction:
-                await self._refresh_aad_token_async()
+                await self._refresh_aad_token()
             try:
                 return await op(client)
             except Exception as exc:
@@ -385,7 +385,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
                     invalidate_fn = getattr(self.config.token_provider, "invalidate", None)
                     if callable(invalidate_fn):
                         invalidate_fn()
-                    await self._refresh_aad_token_async(force_refresh=True)
+                    await self._refresh_aad_token(force_refresh=True)
                     continue
                 raise
         msg = "MSSQL authentication retry exhausted"
@@ -470,7 +470,7 @@ class _AsyncMSSQLTokenCursor:
     async def __aenter__(self) -> Self:
         """Ensure the initial Entra token is resolved on async context entry."""
         if self._driver.config.token_provider is not None and not self._driver.in_transaction:
-            await self._driver._refresh_aad_token_async()
+            await self._driver._refresh_aad_token()
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

@@ -42,10 +42,10 @@ class _MSSQLClientShape(Protocol):
 class _MSSQLDriverBase[ClientT: _MSSQLClientShape, DialerT](CommonDriverMixin[MSSQLConfig]):
     """Shared dialect metadata, state properties, and telemetry accessors for MSSQL drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "mssql"
     dialect_tag: ClassVar[int] = MSSQL_DIALECT_TAG
-
-    __slots__ = ()
 
     _client: ClientT | None
     _client_token: str | None

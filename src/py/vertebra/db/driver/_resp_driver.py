@@ -403,7 +403,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Subscribe to channels."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token_sync()
+            self._ensure_token()
             listener = self._client.listener()
             object.__setattr__(self, "_active_listener", listener)
         listener.subscribe(list(channels))
@@ -412,7 +412,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Subscribe to channel patterns."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token_sync()
+            self._ensure_token()
             listener = self._client.listener()
             object.__setattr__(self, "_active_listener", listener)
         listener.psubscribe(list(patterns))
@@ -421,7 +421,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Subscribe to cluster shard channels."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token_sync()
+            self._ensure_token()
             listener = self._client.listener()
             object.__setattr__(self, "_active_listener", listener)
         listener.ssubscribe(list(shard_channels))
@@ -448,7 +448,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             object.__setattr__(self, "_active_listener", None)
         self._client.close()
 
-    def _apply_token_sync(self, token: str) -> None:
+    def _apply_token(self, token: str) -> None:
         """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
         reconnect_fn = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
@@ -459,7 +459,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             object.__setattr__(self, "_client", self._create_client(self.config, resolved_password=token))
         object.__setattr__(self, "_client_token", token)
 
-    def _ensure_token_sync(self, *, force_refresh: bool = False) -> None:
+    def _ensure_token(self, *, force_refresh: bool = False) -> None:
         """Ensure the active synchronous client holds a current bearer token when configured."""
         provider = self.config.effective_database_token_provider
         if provider is None:
@@ -471,7 +471,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         token = str(provider.resolve_sync(force_refresh=force_refresh))
         if not force_refresh and token == self._client_token:
             return
-        self._apply_token_sync(token)
+        self._apply_token(token)
 
     def _run_with_client[T](self, op: Callable[[ClientT], T]) -> T:
         """Execute a synchronous client operation with single-retry token refresh on auth rejection."""
@@ -479,12 +479,12 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if provider is None:
             return op(self._client)
         for attempt in (0, 1):
-            self._ensure_token_sync()
+            self._ensure_token()
             try:
                 return op(self._client)
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
-                    self._ensure_token_sync(force_refresh=True)
+                    self._ensure_token(force_refresh=True)
                     continue
                 raise
         msg = f"{self._engine_label} authentication retry exhausted"
@@ -600,7 +600,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         """Publish a message to channel."""
         return await self._run_with_client(lambda client: client.publish(channel, message))
 
-    async def _apply_token_async(self, token: str) -> None:
+    async def _apply_token(self, token: str) -> None:
         """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
         reconnect_fn: Callable[..., Awaitable[None]] | None = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
@@ -611,7 +611,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
             object.__setattr__(self, "_client", self._create_client(self.config, resolved_password=token))
         object.__setattr__(self, "_client_token", token)
 
-    async def _ensure_token_async(self, *, force_refresh: bool = False) -> None:
+    async def _ensure_token(self, *, force_refresh: bool = False) -> None:
         """Ensure the active asynchronous client holds a current bearer token when configured."""
         provider = self.config.effective_database_token_provider
         if provider is None:
@@ -623,7 +623,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         token = str(await provider.resolve_async(force_refresh=force_refresh))
         if not force_refresh and token == self._client_token:
             return
-        await self._apply_token_async(token)
+        await self._apply_token(token)
 
     async def _run_with_client[T](self, op: Callable[[ClientT], Awaitable[T]]) -> T:
         """Execute an asynchronous client operation with single-retry token refresh on auth rejection."""
@@ -631,12 +631,12 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         if provider is None:
             return await op(self._client)
         for attempt in (0, 1):
-            await self._ensure_token_async()
+            await self._ensure_token()
             try:
                 return await op(self._client)
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
-                    await self._ensure_token_async(force_refresh=True)
+                    await self._ensure_token(force_refresh=True)
                     continue
                 raise
         msg = f"{self._engine_label} authentication retry exhausted"

@@ -110,7 +110,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
 
     def pipeline(self, atomic: bool = False) -> SyncRedisPipeline:
         """Create a new command pipeline."""
-        self._ensure_token_sync()
+        self._ensure_token()
         return self._client.pipeline(atomic=atomic)
 
     def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:

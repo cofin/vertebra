@@ -121,7 +121,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
 
     def pipeline(self, atomic: bool = False) -> SyncValkeyPipeline:
         """Create a new command pipeline."""
-        self._ensure_token_sync()
+        self._ensure_token()
         return self._client.pipeline(transaction=atomic)
 
     def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:

@@ -56,49 +56,6 @@ MYSQL_TRANSIENT_ERRNOS: frozenset[int] = frozenset(
     }
 )
 
-_INTEGRITY_ERRNOS: frozenset[int] = frozenset({1048, 1062, 1216, 1217, 1364, 1451, 1452, 3819, 4025})
-_SERIALIZATION_ERRNOS: frozenset[int] = frozenset({1205, 1213})
-_CANCELLED_ERRNOS: frozenset[int] = frozenset({1317, 1969, 3024})
-_CONNECTION_ERRNOS: frozenset[int] = frozenset(
-    {
-        1040,
-        1042,
-        1043,
-        1047,
-        1053,
-        1152,
-        1153,
-        1154,
-        1155,
-        1156,
-        1157,
-        1158,
-        1159,
-        1160,
-        1161,
-        2002,
-        2003,
-        2006,
-        2013,
-    }
-)
-_DATA_ERRNOS: frozenset[int] = frozenset({1264, 1265, 1292, 1366, 1406, 1690})
-_PROGRAMMING_ERRNOS: frozenset[int] = frozenset(
-    {
-        1044,
-        1045,
-        1049,
-        1050,
-        1051,
-        1054,
-        1064,
-        1142,
-        1146,
-        1305,
-    }
-)
-_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
-
 
 class MySQLCore:
     """Core statement compilation, parameter coercion, row normalization, and error mapping for MySQL."""
@@ -283,3 +240,47 @@ def build_mysql_connect_kwargs(config: Any) -> dict[str, Any]:
 def map_mysql_exception(exc: BaseException) -> DatabaseError:
     """Map an exception into the canonical DatabaseError hierarchy."""
     return MySQLCore.map_exception(exc)
+
+
+_INTEGRITY_ERRNOS: frozenset[int] = frozenset({1048, 1062, 1216, 1217, 1364, 1451, 1452, 3819, 4025})
+_SERIALIZATION_ERRNOS: frozenset[int] = frozenset({1205, 1213})
+_CANCELLED_ERRNOS: frozenset[int] = frozenset({1317, 1969, 3024})
+_CONNECTION_ERRNOS: frozenset[int] = frozenset(
+    {
+        1040,
+        1042,
+        1043,
+        1047,
+        1053,
+        1152,
+        1153,
+        1154,
+        1155,
+        1156,
+        1157,
+        1158,
+        1159,
+        1160,
+        1161,
+        2002,
+        2003,
+        2006,
+        2013,
+    }
+)
+_DATA_ERRNOS: frozenset[int] = frozenset({1264, 1265, 1292, 1366, 1406, 1690})
+_PROGRAMMING_ERRNOS: frozenset[int] = frozenset(
+    {
+        1044,
+        1045,
+        1049,
+        1050,
+        1051,
+        1054,
+        1064,
+        1142,
+        1146,
+        1305,
+    }
+)
+_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")

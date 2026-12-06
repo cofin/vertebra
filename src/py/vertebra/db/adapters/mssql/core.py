@@ -75,50 +75,6 @@ class MSSQLCore:
         client: AsyncMSSQLClient = mssql_mod.AsyncMSSQLClient(config.dsn, **kwargs)
         return client
 
-    @classmethod
-    def _build_rust_client_kwargs(
-        cls,
-        config: MSSQLConfig,
-        *,
-        dialer: Any = None,
-        aad_token: str | None = None,
-    ) -> dict[str, Any]:
-        max_overflow = max(0, int(config.pool_max_size) - max(1, int(config.pool_min_size)))
-        (
-            cloudsql_instance,
-            cloudsql_ip_type,
-            cloudsql_auth_type,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-        ) = cls._resolve_dialer_fields(config, dialer)
-        return {
-            "host": config.host,
-            "port": int(config.port),
-            "database": config.database,
-            "user": config.user,
-            "password": config.password,
-            "application_name": config.application_name,
-            "encryption": config.encryption,
-            "trust_server_certificate": config.trust_server_certificate,
-            "tls_profile": config.tls_profile,
-            "ca_pem": ca_pem,
-            "client_cert_pem": client_cert_pem,
-            "client_key_pem": client_key_pem,
-            "server_name": config.server_name,
-            "connect_timeout_ms": max(1, int(config.connect_timeout_ms)),
-            "query_timeout_ms": max(1, int(config.query_timeout_ms)),
-            "pool_size": max(1, int(config.pool_min_size)),
-            "max_overflow": max_overflow,
-            "statement_cache_capacity": max(0, int(config.statement_cache_size)),
-            "read_only_intent": bool(config.read_only_intent),
-            "cloudsql_instance": cloudsql_instance,
-            "cloudsql_ip_type": cloudsql_ip_type,
-            "cloudsql_auth_type": cloudsql_auth_type,
-            "cloudsql_proxy_addr": config.cloudsql_proxy_addr,
-            "aad_token": aad_token,
-        }
-
     @staticmethod
     def is_auth_rejection(exc: BaseException) -> bool:
         """Return True when `exc` represents a SQL Server login or FEDAUTH rejection."""
@@ -316,6 +272,50 @@ class MSSQLCore:
                     i += 1
 
         return "".join(out), max_param
+
+    @classmethod
+    def _build_rust_client_kwargs(
+        cls,
+        config: MSSQLConfig,
+        *,
+        dialer: Any = None,
+        aad_token: str | None = None,
+    ) -> dict[str, Any]:
+        max_overflow = max(0, int(config.pool_max_size) - max(1, int(config.pool_min_size)))
+        (
+            cloudsql_instance,
+            cloudsql_ip_type,
+            cloudsql_auth_type,
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+        ) = cls._resolve_dialer_fields(config, dialer)
+        return {
+            "host": config.host,
+            "port": int(config.port),
+            "database": config.database,
+            "user": config.user,
+            "password": config.password,
+            "application_name": config.application_name,
+            "encryption": config.encryption,
+            "trust_server_certificate": config.trust_server_certificate,
+            "tls_profile": config.tls_profile,
+            "ca_pem": ca_pem,
+            "client_cert_pem": client_cert_pem,
+            "client_key_pem": client_key_pem,
+            "server_name": config.server_name,
+            "connect_timeout_ms": max(1, int(config.connect_timeout_ms)),
+            "query_timeout_ms": max(1, int(config.query_timeout_ms)),
+            "pool_size": max(1, int(config.pool_min_size)),
+            "max_overflow": max_overflow,
+            "statement_cache_capacity": max(0, int(config.statement_cache_size)),
+            "read_only_intent": bool(config.read_only_intent),
+            "cloudsql_instance": cloudsql_instance,
+            "cloudsql_ip_type": cloudsql_ip_type,
+            "cloudsql_auth_type": cloudsql_auth_type,
+            "cloudsql_proxy_addr": config.cloudsql_proxy_addr,
+            "aad_token": aad_token,
+        }
 
     @staticmethod
     def _resolve_dialer_fields(

@@ -38,6 +38,11 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
 
     _client: SyncMySQLClient | None
 
+    @property
+    def raw_client(self) -> SyncMySQLClient:
+        """Return the underlying native MySQL client instance."""
+        return self._get_client()
+
     def cursor(self, *, lazy_begin: bool = False) -> SyncMySQLCursor:
         """Return a native `SyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
