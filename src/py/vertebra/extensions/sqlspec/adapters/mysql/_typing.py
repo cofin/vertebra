@@ -148,7 +148,6 @@ class MySQLSyncConnectionContext(_SyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
 
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn)
@@ -162,7 +161,6 @@ class MySQLAsyncConnectionContext(_AsyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
 
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn)
@@ -177,7 +175,6 @@ class MySQLSyncSessionContext(_SyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MySQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
 
 
 class MySQLAsyncSessionContext(_AsyncSessionBase):
@@ -186,4 +183,3 @@ class MySQLAsyncSessionContext(_AsyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MySQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True

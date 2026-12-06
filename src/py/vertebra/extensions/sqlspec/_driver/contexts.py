@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import threading
 import weakref
@@ -91,7 +90,6 @@ class _AdapterSyncConnectionContext[ConnectionT]:
     )
 
     _engine_label: ClassVar[str] = "Adapter"
-    _strict_cleanup: ClassVar[bool] = False
     _run_on_connection_create: ClassVar[bool] = True
 
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
@@ -141,10 +139,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
             self._connection = self._on_acquire(self._connection)
             return cast("ConnectionT", self._connection)
         except BaseException as exc:
-            if self._strict_cleanup:
-                self._cleanup_enter_failure(exc)
-            else:
-                self.__exit__(type(exc), exc, exc.__traceback__)
+            self._cleanup_enter_failure(exc)
             raise
 
     def __exit__(
@@ -160,51 +155,43 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         suppressed: bool | None = None
         try:
             if conn is not None and self._needs_cleanup(exc_type, reset_on_release):
-                if self._strict_cleanup:
+                try:
+                    self._rollback_conn(conn)
+                except BaseException as rb_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rb_exc, f"{self._engine_label} connection rollback failed"
+                    )
+                if self._should_reset(reset_on_release):
                     try:
-                        self._rollback_conn(conn)
-                    except BaseException as rb_exc:
+                        self._reset_conn(conn)
+                    except BaseException as reset_exc:
                         primary_exc = _record_exit_exception(
-                            primary_exc, rb_exc, f"{self._engine_label} connection rollback failed"
+                            primary_exc, reset_exc, f"{self._engine_label} session reset failed"
                         )
-                    if self._should_reset(reset_on_release):
-                        try:
-                            self._reset_conn(conn)
-                        except BaseException as reset_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, reset_exc, f"{self._engine_label} session reset failed"
-                            )
-                else:
-                    with contextlib.suppress(Exception):
-                        self._rollback_conn(conn)
-                    if self._should_reset(reset_on_release):
-                        with contextlib.suppress(Exception):
-                            self._reset_conn(conn)
             rel_type = type(primary_exc) if primary_exc is not None else exc_type
             rel_val = primary_exc if primary_exc is not None else exc_val
             rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if self._tenant_lease is not None:
-                if self._strict_cleanup:
-                    try:
-                        self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
-                    except BaseException as rel_exc:
-                        primary_exc = _record_exit_exception(
-                            primary_exc, rel_exc, f"{self._engine_label} tenant lease release failed"
-                        )
-                else:
+                try:
                     self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rel_exc, f"{self._engine_label} tenant lease release failed"
+                    )
             elif self._conn_ctx is not None:
-                if self._strict_cleanup:
-                    try:
-                        suppressed = cast("bool | None", self._conn_ctx.__exit__(rel_type, rel_val, rel_tb))
-                    except BaseException as ctx_exc:
-                        primary_exc = _record_exit_exception(
-                            primary_exc, ctx_exc, f"{self._engine_label} connection release failed"
-                        )
-                else:
+                try:
                     suppressed = cast("bool | None", self._conn_ctx.__exit__(rel_type, rel_val, rel_tb))
+                except BaseException as ctx_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, ctx_exc, f"{self._engine_label} connection release failed"
+                    )
             elif self._acquired_pool is not None and conn is not None:
-                self._acquired_pool.release(conn)
+                try:
+                    self._acquired_pool.release(conn)
+                except BaseException as pool_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, pool_exc, f"{self._engine_label} pool connection release failed"
+                    )
         finally:
             self._acquired_pool = None
             self._connection = None
@@ -275,8 +262,11 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         if created_unshared and conn is not None:
             close_fn = getattr(conn, "close", None)
             if callable(close_fn):
-                with contextlib.suppress(Exception):
+                try:
                     close_fn()
+                except BaseException as close_exc:
+                    if close_exc is not exc:
+                        exc.add_note(f"{self._engine_label} connection close failed: {close_exc!r}")
             if self._config.connection_instance is conn:
                 self._config.connection_instance = None
 
@@ -288,7 +278,6 @@ class _AdapterSyncSessionContext[DriverT]:
 
     _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = _AdapterSyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
-    _strict_cleanup: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -323,14 +312,11 @@ class _AdapterSyncSessionContext[DriverT]:
             self._driver = self._config._prepare_driver(driver)
             return cast("DriverT", self._driver)
         except BaseException as exc:
-            if self._strict_cleanup:
-                try:
-                    self.__exit__(type(exc), exc, exc.__traceback__)
-                except BaseException as cleanup_exc:
-                    if cleanup_exc is not exc:
-                        exc.add_note(f"{self._engine_label} session enter cleanup failed: {cleanup_exc!r}")
-            else:
+            try:
                 self.__exit__(type(exc), exc, exc.__traceback__)
+            except BaseException as cleanup_exc:
+                if cleanup_exc is not exc:
+                    exc.add_note(f"{self._engine_label} session enter cleanup failed: {cleanup_exc!r}")
             raise
 
     def __exit__(
@@ -348,70 +334,53 @@ class _AdapterSyncSessionContext[DriverT]:
             if driver is not None:
                 close_streams_fn = getattr(driver, "_close_open_streams", None)
                 if callable(close_streams_fn):
-                    if self._strict_cleanup:
-                        try:
-                            close_streams_fn(error=exc_type is not None)
-                        except BaseException as close_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, close_exc, f"{self._engine_label} stream close failed"
-                            )
-                    else:
+                    try:
                         close_streams_fn(error=exc_type is not None)
-        except BaseException as close_exc:
-            if exc_type is None:
-                exc_type, exc_val, exc_tb = type(close_exc), close_exc, close_exc.__traceback__
-                primary_exc = close_exc
-            raise
-        finally:
-            try:
-                reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-                pooled_state = bool(
-                    self._config.share_pool
-                    or (
-                        conn_ctx is not None
-                        and (
-                            conn_ctx._tenant_lease is not None
-                            or conn_ctx._conn_ctx is not None
-                            or conn_ctx._acquired_pool is not None
+                    except BaseException as close_exc:
+                        primary_exc = _record_exit_exception(
+                            primary_exc, close_exc, f"{self._engine_label} stream close failed"
                         )
+            reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
+            pooled_state = bool(
+                self._config.share_pool
+                or (
+                    conn_ctx is not None
+                    and (
+                        conn_ctx._tenant_lease is not None
+                        or conn_ctx._conn_ctx is not None
+                        or conn_ctx._acquired_pool is not None
                     )
                 )
-                if (
-                    driver is not None
-                    and self._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
-                    and self._driver_in_transaction(driver)
-                ):
-                    if self._strict_cleanup:
-                        try:
-                            driver.rollback()
-                        except BaseException as rb_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, rb_exc, f"{self._engine_label} session rollback failed"
-                            )
-                    else:
-                        with contextlib.suppress(Exception):
-                            driver.rollback()
-                if conn_ctx is not None:
-                    rel_type = type(primary_exc) if primary_exc is not None else exc_type
-                    rel_val = primary_exc if primary_exc is not None else exc_val
-                    rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
-                    if self._strict_cleanup:
-                        try:
-                            suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
-                        except BaseException as rel_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, rel_exc, f"{self._engine_label} connection context exit failed"
-                            )
-                    else:
-                        suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
-            finally:
-                self._connection = None
-                self._conn_ctx = None
-                self._driver = None
-                if driver is not None:
-                    mark_closed_fn = getattr(driver, "_mark_closed", None)
-                    if callable(mark_closed_fn):
-                        mark_closed_fn()
+            )
+            if (
+                driver is not None
+                and self._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
+                and self._driver_in_transaction(driver)
+            ):
+                try:
+                    driver.rollback()
+                except BaseException as rb_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rb_exc, f"{self._engine_label} session rollback failed"
+                    )
+            if conn_ctx is not None:
+                rel_type = type(primary_exc) if primary_exc is not None else exc_type
+                rel_val = primary_exc if primary_exc is not None else exc_val
+                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                try:
+                    suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rel_exc, f"{self._engine_label} connection context exit failed"
+                    )
+        finally:
+            self._connection = None
+            self._conn_ctx = None
+            self._driver = None
+            if driver is not None:
+                mark_closed_fn = getattr(driver, "_mark_closed", None)
+                if callable(mark_closed_fn):
+                    mark_closed_fn()
         if primary_exc is not None and primary_exc is not exc_val:
             raise primary_exc
         return suppressed
@@ -447,7 +416,6 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
     )
 
     _engine_label: ClassVar[str] = "Adapter"
-    _strict_cleanup: ClassVar[bool] = False
     _run_on_connection_create: ClassVar[bool] = True
 
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
@@ -498,10 +466,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             self._connection = await self._on_acquire(self._connection)
             return cast("ConnectionT", self._connection)
         except BaseException as exc:
-            if self._strict_cleanup:
-                await self._cleanup_aenter_failure(exc)
-            else:
-                await self.__aexit__(type(exc), exc, exc.__traceback__)
+            await self._cleanup_aenter_failure(exc)
             raise
 
     async def __aexit__(
@@ -517,55 +482,48 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         suppressed: bool | None = None
         try:
             if conn is not None and self._needs_cleanup(exc_type, reset_on_release):
-                if self._strict_cleanup:
+                try:
+                    await self._rollback_conn(conn)
+                except BaseException as rb_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rb_exc, f"{self._engine_label} async connection rollback failed"
+                    )
+                if self._should_reset(reset_on_release):
                     try:
-                        await self._rollback_conn(conn)
-                    except BaseException as rb_exc:
+                        await self._reset_conn(conn)
+                    except BaseException as reset_exc:
                         primary_exc = _record_exit_exception(
-                            primary_exc, rb_exc, f"{self._engine_label} async connection rollback failed"
+                            primary_exc, reset_exc, f"{self._engine_label} async session reset failed"
                         )
-                    if self._should_reset(reset_on_release):
-                        try:
-                            await self._reset_conn(conn)
-                        except BaseException as reset_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, reset_exc, f"{self._engine_label} async session reset failed"
-                            )
-                else:
-                    with contextlib.suppress(Exception):
-                        await self._rollback_conn(conn)
-                    if self._should_reset(reset_on_release):
-                        with contextlib.suppress(Exception):
-                            await self._reset_conn(conn)
             rel_type = type(primary_exc) if primary_exc is not None else exc_type
             rel_val = primary_exc if primary_exc is not None else exc_val
             rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if self._tenant_lease is not None:
-                if self._strict_cleanup:
-                    try:
-                        with CancelScope(shield=True):
-                            await self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
-                    except BaseException as rel_exc:
-                        primary_exc = _record_exit_exception(
-                            primary_exc, rel_exc, f"{self._engine_label} async tenant lease release failed"
-                        )
-                else:
-                    await self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
+                try:
+                    with CancelScope(shield=True):
+                        await self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rel_exc, f"{self._engine_label} async tenant lease release failed"
+                    )
             elif self._conn_ctx is not None:
-                if self._strict_cleanup:
-                    try:
-                        with CancelScope(shield=True):
-                            suppressed = cast("bool | None", await self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb))
-                    except BaseException as ctx_exc:
-                        primary_exc = _record_exit_exception(
-                            primary_exc, ctx_exc, f"{self._engine_label} async connection release failed"
-                        )
-                else:
-                    suppressed = cast("bool | None", await self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb))
+                try:
+                    with CancelScope(shield=True):
+                        suppressed = cast("bool | None", await self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb))
+                except BaseException as ctx_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, ctx_exc, f"{self._engine_label} async connection release failed"
+                    )
             elif self._acquired_pool is not None and conn is not None:
-                rel_res = self._acquired_pool.release(conn)
-                if inspect.isawaitable(rel_res):
-                    await rel_res
+                try:
+                    with CancelScope(shield=True):
+                        rel_res = self._acquired_pool.release(conn)
+                        if inspect.isawaitable(rel_res):
+                            await rel_res
+                except BaseException as pool_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, pool_exc, f"{self._engine_label} async pool connection release failed"
+                    )
         finally:
             self._acquired_pool = None
             self._connection = None
@@ -644,10 +602,14 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         if created_unshared and conn is not None:
             close_fn = getattr(conn, "close", None)
             if callable(close_fn):
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                try:
+                    with CancelScope(shield=True):
+                        res = close_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                except BaseException as close_exc:
+                    if close_exc is not exc:
+                        exc.add_note(f"{self._engine_label} async connection close failed: {close_exc!r}")
             if self._config.connection_instance is conn:
                 self._config.connection_instance = None
 
@@ -659,7 +621,6 @@ class _AdapterAsyncSessionContext[DriverT]:
 
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = _AdapterAsyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
-    _strict_cleanup: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -694,14 +655,11 @@ class _AdapterAsyncSessionContext[DriverT]:
             self._driver = self._config._prepare_driver(driver)
             return cast("DriverT", self._driver)
         except BaseException as exc:
-            if self._strict_cleanup:
-                try:
-                    await self.__aexit__(type(exc), exc, exc.__traceback__)
-                except BaseException as cleanup_exc:
-                    if cleanup_exc is not exc:
-                        exc.add_note(f"{self._engine_label} async session enter cleanup failed: {cleanup_exc!r}")
-            else:
+            try:
                 await self.__aexit__(type(exc), exc, exc.__traceback__)
+            except BaseException as cleanup_exc:
+                if cleanup_exc is not exc:
+                    exc.add_note(f"{self._engine_label} async session enter cleanup failed: {cleanup_exc!r}")
             raise
 
     async def __aexit__(
@@ -719,79 +677,58 @@ class _AdapterAsyncSessionContext[DriverT]:
             if driver is not None:
                 close_streams_fn = getattr(driver, "_close_open_streams", None)
                 if callable(close_streams_fn):
-                    if self._strict_cleanup:
-                        try:
-                            res = close_streams_fn(error=exc_type is not None)
-                            if inspect.isawaitable(res):
-                                await res
-                        except BaseException as close_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, close_exc, f"{self._engine_label} async stream close failed"
-                            )
-                    else:
+                    try:
                         res = close_streams_fn(error=exc_type is not None)
                         if inspect.isawaitable(res):
                             await res
-        except BaseException as close_exc:
-            if exc_type is None:
-                exc_type, exc_val, exc_tb = type(close_exc), close_exc, close_exc.__traceback__
-                primary_exc = close_exc
-            raise
-        finally:
-            try:
-                reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-                pooled_state = bool(
-                    self._config.share_pool
-                    or (
-                        conn_ctx is not None
-                        and (
-                            conn_ctx._tenant_lease is not None
-                            or conn_ctx._conn_ctx is not None
-                            or conn_ctx._acquired_pool is not None
+                    except BaseException as close_exc:
+                        primary_exc = _record_exit_exception(
+                            primary_exc, close_exc, f"{self._engine_label} async stream close failed"
                         )
+            reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
+            pooled_state = bool(
+                self._config.share_pool
+                or (
+                    conn_ctx is not None
+                    and (
+                        conn_ctx._tenant_lease is not None
+                        or conn_ctx._conn_ctx is not None
+                        or conn_ctx._acquired_pool is not None
                     )
                 )
-                if (
-                    driver is not None
-                    and self._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
-                    and self._driver_in_transaction(driver)
-                ):
-                    if self._strict_cleanup:
-                        try:
-                            with CancelScope(shield=True):
-                                res = driver.rollback()
-                                if inspect.isawaitable(res):
-                                    await res
-                        except BaseException as rb_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, rb_exc, f"{self._engine_label} async session rollback failed"
-                            )
-                    else:
-                        with CancelScope(shield=True), contextlib.suppress(Exception):
-                            res = driver.rollback()
-                            if inspect.isawaitable(res):
-                                await res
-                if conn_ctx is not None:
-                    rel_type = type(primary_exc) if primary_exc is not None else exc_type
-                    rel_val = primary_exc if primary_exc is not None else exc_val
-                    rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
-                    if self._strict_cleanup:
-                        try:
-                            suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
-                        except BaseException as rel_exc:
-                            primary_exc = _record_exit_exception(
-                                primary_exc, rel_exc, f"{self._engine_label} async connection context exit failed"
-                            )
-                    else:
-                        suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
-            finally:
-                self._connection = None
-                self._conn_ctx = None
-                self._driver = None
-                if driver is not None:
-                    mark_closed_fn = getattr(driver, "_mark_closed", None)
-                    if callable(mark_closed_fn):
-                        mark_closed_fn()
+            )
+            if (
+                driver is not None
+                and self._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
+                and self._driver_in_transaction(driver)
+            ):
+                try:
+                    with CancelScope(shield=True):
+                        res = driver.rollback()
+                        if inspect.isawaitable(res):
+                            await res
+                except BaseException as rb_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rb_exc, f"{self._engine_label} async session rollback failed"
+                    )
+            if conn_ctx is not None:
+                rel_type = type(primary_exc) if primary_exc is not None else exc_type
+                rel_val = primary_exc if primary_exc is not None else exc_val
+                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                try:
+                    suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
+                except BaseException as rel_exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, rel_exc, f"{self._engine_label} async connection context exit failed"
+                    )
+        finally:
+            self._connection = None
+            self._conn_ctx = None
+            self._driver = None
+            if driver is not None:
+                mark_closed_fn = getattr(driver, "_mark_closed", None)
+                if callable(mark_closed_fn):
+                    mark_closed_fn()
         if primary_exc is not None and primary_exc is not exc_val:
             raise primary_exc
         return suppressed
@@ -868,6 +805,7 @@ _MISSING: Any = object()
 def _record_exit_exception(primary: BaseException | None, secondary: BaseException, label: str) -> BaseException:
     """Promote `secondary` or chain it onto `primary` via `add_note`."""
     if primary is None:
+        secondary.add_note(label)
         return secondary
     primary.add_note(f"{label}: {secondary!r}")
     return primary

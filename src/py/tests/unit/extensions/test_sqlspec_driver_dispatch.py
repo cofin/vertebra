@@ -136,7 +136,9 @@ from vertebra.extensions.sqlspec._driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
     BigQueryAsyncConnectionContext,
@@ -4869,3 +4871,186 @@ async def test_generic_connection_and_session_contexts_infer_concrete_types_with
     async with MSSQLAsyncSessionContext(mssql_async_cfg) as entered_async_mssql_session:
         assert_type(entered_async_mssql_session, MSSQLAsyncDriver)
         assert isinstance(entered_async_mssql_session, MSSQLAsyncDriver)
+
+
+@pytest.mark.anyio
+async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_failures() -> None:
+    """SQLite and base adapter contexts surface rollback, reset, and release failures with engine labels."""
+
+    class _SyncConnDouble:
+        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
+            self.in_transaction = True
+            self._fail_rollback = fail_rollback
+            self._fail_reset = fail_reset
+            self.rollbacks = 0
+            self.resets = 0
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError("sync rollback failed")
+            self.in_transaction = False
+
+        def reset_session(self) -> None:
+            self.resets += 1
+            if self._fail_reset:
+                raise RuntimeError("sync reset failed")
+
+    class _AsyncConnDouble:
+        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
+            self.in_transaction = True
+            self._fail_rollback = fail_rollback
+            self._fail_reset = fail_reset
+            self.rollbacks = 0
+            self.resets = 0
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError("async rollback failed")
+            self.in_transaction = False
+
+        async def reset_session(self) -> None:
+            self.resets += 1
+            if self._fail_reset:
+                raise RuntimeError("async reset failed")
+
+    class _SyncPoolDouble:
+        def __init__(self, conn: _SyncConnDouble, *, fail_release: bool = False) -> None:
+            self._conn = conn
+            self._fail_release = fail_release
+            self.released = 0
+
+        def acquire(self) -> _SyncConnDouble:
+            return self._conn
+
+        def release(self, conn: _SyncConnDouble) -> None:
+            _ = conn
+            self.released += 1
+            if self._fail_release:
+                raise RuntimeError("sync pool release failed")
+
+    class _AsyncPoolDouble:
+        def __init__(self, conn: _AsyncConnDouble, *, fail_release: bool = False) -> None:
+            self._conn = conn
+            self._fail_release = fail_release
+            self.released = 0
+
+        async def acquire(self) -> _AsyncConnDouble:
+            return self._conn
+
+        async def release(self, conn: _AsyncConnDouble) -> None:
+            _ = conn
+            self.released += 1
+            if self._fail_release:
+                raise RuntimeError("async pool release failed")
+
+    class _MinimalSyncConfig:
+        def __init__(self, pool: Any, *, reset_on_release: bool = True) -> None:
+            self._pool = pool
+            self.connection_instance = None
+            self.share_pool = False
+            self.driver_features = {"reset_session_on_release": reset_on_release}
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        def provide_pool(self) -> Any:
+            return self._pool
+
+    class _MinimalAsyncConfig:
+        def __init__(self, pool: Any, *, reset_on_release: bool = True) -> None:
+            self._pool = pool
+            self.connection_instance = None
+            self.share_pool = False
+            self.driver_features = {"reset_session_on_release": reset_on_release}
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        async def provide_pool(self) -> Any:
+            return self._pool
+
+    def _sqlite_sync_cfg(conn: Any) -> SQLiteSyncConfig:
+        cfg = SQLiteSyncConfig(
+            connection_config={"database": ":memory:"},
+            share_pool=False,
+            driver_features={"reset_session_on_release": True},
+        )
+        cfg.connection_instance = conn
+        return cfg
+
+    def _sqlite_async_cfg(conn: Any) -> SQLiteAsyncConfig:
+        cfg = SQLiteAsyncConfig(
+            connection_config={"database": ":memory:"},
+            share_pool=False,
+            driver_features={"reset_session_on_release": True},
+        )
+        cfg.connection_instance = conn
+        return cfg
+
+    sqlite_clean_sync = _SyncConnDouble(fail_rollback=False)
+    with SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_clean_sync)) as conn:
+        assert cast("Any", conn) is sqlite_clean_sync
+    assert sqlite_clean_sync.rollbacks == 1
+    assert sqlite_clean_sync.resets == 1
+
+    sqlite_fail_sync = _SyncConnDouble(fail_rollback=True)
+    with (
+        pytest.raises(RuntimeError, match="sync rollback failed") as sync_rb_exc,
+        SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_fail_sync)),
+    ):
+        pass
+    assert any("SQLite connection rollback failed" in note for note in (sync_rb_exc.value.__notes__ or []))
+
+    sqlite_both_sync = _SyncConnDouble(fail_rollback=True)
+    with (
+        pytest.raises(ValueError, match="sqlite body boom") as sync_both_exc,
+        SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_both_sync)),
+    ):
+        raise ValueError("sqlite body boom")
+    assert any(
+        "SQLite connection rollback failed" in note and "sync rollback failed" in note
+        for note in (sync_both_exc.value.__notes__ or [])
+    )
+
+    sqlite_clean_async = _AsyncConnDouble(fail_rollback=False)
+    async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_clean_async)) as aconn:
+        assert cast("Any", aconn) is sqlite_clean_async
+    assert sqlite_clean_async.rollbacks == 1
+    assert sqlite_clean_async.resets == 1
+
+    sqlite_fail_async = _AsyncConnDouble(fail_rollback=True)
+    with pytest.raises(RuntimeError, match="async rollback failed") as async_rb_exc:
+        async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_fail_async)):
+            pass
+    assert any("SQLite async connection rollback failed" in note for note in (async_rb_exc.value.__notes__ or []))
+
+    sqlite_both_async = _AsyncConnDouble(fail_rollback=True)
+    with pytest.raises(ValueError, match="async sqlite body boom") as async_both_exc:
+        async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_both_async)):
+            raise ValueError("async sqlite body boom")
+    assert any(
+        "SQLite async connection rollback failed" in note and "async rollback failed" in note
+        for note in (async_both_exc.value.__notes__ or [])
+    )
+
+    sync_pool = _SyncPoolDouble(_SyncConnDouble(fail_reset=True), fail_release=True)
+    with (
+        pytest.raises(RuntimeError, match="sync reset failed") as sync_reset_exc,
+        _AdapterSyncConnectionContext(_MinimalSyncConfig(sync_pool)),
+    ):
+        pass
+    sync_reset_notes = sync_reset_exc.value.__notes__ or []
+    assert any("Adapter session reset failed" in note for note in sync_reset_notes)
+    assert any("Adapter pool connection release failed" in note for note in sync_reset_notes)
+    assert sync_pool.released == 1
+
+    async_pool = _AsyncPoolDouble(_AsyncConnDouble(fail_reset=True), fail_release=True)
+    with pytest.raises(RuntimeError, match="async reset failed") as async_reset_exc:
+        async with _AdapterAsyncConnectionContext(_MinimalAsyncConfig(async_pool)):
+            pass
+    async_reset_notes = async_reset_exc.value.__notes__ or []
+    assert any("Adapter async session reset failed" in note for note in async_reset_notes)
+    assert any("Adapter async pool connection release failed" in note for note in async_reset_notes)
+    assert async_pool.released == 1

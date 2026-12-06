@@ -185,7 +185,6 @@ class MSSQLSyncConnectionContext(_SyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
 
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)
@@ -199,7 +198,6 @@ class MSSQLAsyncConnectionContext(_AsyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
 
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)
@@ -214,7 +212,6 @@ class MSSQLSyncSessionContext(_SyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MSSQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
 
 
 class MSSQLAsyncSessionContext(_AsyncSessionBase):
@@ -223,4 +220,3 @@ class MSSQLAsyncSessionContext(_AsyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MSSQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True

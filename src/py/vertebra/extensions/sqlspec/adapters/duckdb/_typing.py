@@ -139,7 +139,6 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "DuckDB"
-    _strict_cleanup: ClassVar[bool] = True
 
     def _on_first_acquire(self, conn: Any) -> None:
         self._capture_baseline_databases_sync(conn, self._config)
@@ -283,7 +282,6 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "DuckDB"
-    _strict_cleanup: ClassVar[bool] = True
 
     async def _on_first_acquire(self, conn: Any) -> None:
         await self._capture_baseline_databases_async(conn, self._config)
@@ -470,7 +468,6 @@ class DuckDBSyncSessionContext(_SyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DuckDBSyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
-    _strict_cleanup: ClassVar[bool] = True
 
 
 class DuckDBAsyncSessionContext(_AsyncSessionBase):
@@ -479,7 +476,6 @@ class DuckDBAsyncSessionContext(_AsyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DuckDBAsyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
-    _strict_cleanup: ClassVar[bool] = True
 
 
 _MISSING = object()

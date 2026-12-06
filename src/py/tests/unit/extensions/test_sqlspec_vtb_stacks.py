@@ -1251,7 +1251,7 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
         with spy_sync.provide_session("read-only", timeout=12) as sess_val:
             assert str(sess_val) == "forwarded-sync"
         with spy_sync.provide_connection("direct", isolation="REPEATABLE READ") as conn_val:
-            assert conn_val == "forwarded-sync"
+            assert str(conn_val) == "forwarded-sync"
         assert _PostgresForwardingSpySyncContext.recorded[0][0] == ("read-only",)
         assert _PostgresForwardingSpySyncContext.recorded[0][1]["timeout"] == 12
         assert _PostgresForwardingSpySyncContext.recorded[1][0] == ("direct",)
@@ -1323,7 +1323,7 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
     async with spy_async.provide_session("read-only", timeout=12) as async_sess_val:
         assert str(async_sess_val) == "forwarded-async"
     async with spy_async.provide_connection("direct", isolation="SERIALIZABLE") as async_conn_val:
-        assert async_conn_val == "forwarded-async"
+        assert str(async_conn_val) == "forwarded-async"
     assert _PostgresForwardingSpyAsyncContext.recorded[0][0] == ("read-only",)
     assert _PostgresForwardingSpyAsyncContext.recorded[0][1]["timeout"] == 12
     assert _PostgresForwardingSpyAsyncContext.recorded[1][0] == ("direct",)
@@ -1805,7 +1805,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         assert any("DBMS_SESSION.RESET_PACKAGE" in sql for sql in sql_log)
 
         with cfg.provide_connection() as leased:
-            assert leased is conn
+            assert cast("Any", leased) is conn
             leased.begin()
         assert conn.in_transaction is False
         assert conn.client_identifier is None
@@ -1851,7 +1851,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
     assert any("DBMS_SESSION.RESET_PACKAGE" in sql for sql in async_sql_log)
 
     async with async_cfg.provide_connection() as async_leased:
-        assert async_leased is async_conn
+        assert cast("Any", async_leased) is async_conn
         await async_leased.begin()
     assert async_conn.in_transaction is False
     assert async_conn.client_identifier is None
@@ -2628,3 +2628,141 @@ def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: str, ho
     adapter = sub_cls(proxy)
     assert adapter._cache_hit_executor is None
     assert adapter._cache_hit_state is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["postgres", "oracle"])
+@pytest.mark.parametrize("is_async_mode", [False, True])
+async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_notes(
+    engine: str,
+    is_async_mode: bool,
+) -> None:
+    """Postgres and Oracle session contexts surface rollback failures with engine labels and keep body errors primary."""
+    expected_label = "PostgreSQL" if engine == "postgres" else "Oracle"
+
+    class _SyncRollbackConn:
+        def __init__(self, *, fail_rollback: bool) -> None:
+            self.in_transaction = False
+            self._fail_rollback = fail_rollback
+            self.rollbacks = 0
+
+        def begin(self) -> None:
+            self.in_transaction = True
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} sync rollback boom")
+            self.in_transaction = False
+
+        def close(self) -> None:
+            return None
+
+    class _AsyncRollbackConn:
+        def __init__(self, *, fail_rollback: bool) -> None:
+            self.in_transaction = False
+            self._fail_rollback = fail_rollback
+            self.rollbacks = 0
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} async rollback boom")
+            self.in_transaction = False
+
+        async def close(self) -> None:
+            return None
+
+    def _build_config(conn: Any) -> Any:
+        if engine == "postgres":
+            pg_params: PostgresConnectionParams = {"dsn": "postgresql://localhost:5432/app"}
+            pg_features: PostgresDriverFeatures = {"reset_session_on_release": True}
+            if is_async_mode:
+                return PostgresAsyncConfig(
+                    pg_params,
+                    connection_instance=conn,
+                    share_pool=False,
+                    driver_features=pg_features,
+                )
+            return PostgresSyncConfig(
+                pg_params,
+                connection_instance=conn,
+                share_pool=False,
+                driver_features=pg_features,
+            )
+        ora_params: OracleConnectionParams = {
+            "host": "ora.internal",
+            "port": 1521,
+            "service_name": "FREEPDB1",
+            "user": "app_user",
+            "password": "test-token-placeholder",
+        }
+        ora_features: OracleDriverFeatures = {"reset_session_on_release": True}
+        if is_async_mode:
+            return OracleAsyncConfig(
+                ora_params,
+                connection_instance=conn,
+                share_pool=False,
+                driver_features=ora_features,
+            )
+        return OracleSyncConfig(
+            ora_params,
+            connection_instance=conn,
+            share_pool=False,
+            driver_features=ora_features,
+        )
+
+    if not is_async_mode:
+        clean_conn = _SyncRollbackConn(fail_rollback=False)
+        clean_cfg = _build_config(clean_conn)
+        with clean_cfg.provide_session() as clean_drv:
+            clean_drv.begin()
+        assert clean_conn.rollbacks == 1
+        assert clean_conn.in_transaction is False
+
+        fail_only_conn = _SyncRollbackConn(fail_rollback=True)
+        fail_only_cfg = _build_config(fail_only_conn)
+        with (
+            pytest.raises(RuntimeError, match=f"{engine} sync rollback boom") as rb_exc_info,
+            fail_only_cfg.provide_session() as fail_drv,
+        ):
+            fail_drv.begin()
+        assert any(expected_label in note for note in (rb_exc_info.value.__notes__ or []))
+
+        body_and_rb_conn = _SyncRollbackConn(fail_rollback=True)
+        body_and_rb_cfg = _build_config(body_and_rb_conn)
+        with (
+            pytest.raises(ValueError, match="body boom") as body_exc_info,
+            body_and_rb_cfg.provide_session() as body_drv,
+        ):
+            body_drv.begin()
+            raise ValueError("body boom")
+        notes = body_exc_info.value.__notes__ or []
+        assert any(expected_label in note and f"{engine} sync rollback boom" in note for note in notes)
+        return
+
+    clean_async_conn = _AsyncRollbackConn(fail_rollback=False)
+    clean_async_cfg = _build_config(clean_async_conn)
+    async with clean_async_cfg.provide_session() as clean_async_drv:
+        await clean_async_drv.begin()
+    assert clean_async_conn.rollbacks == 1
+    assert clean_async_conn.in_transaction is False
+
+    fail_async_conn = _AsyncRollbackConn(fail_rollback=True)
+    fail_async_cfg = _build_config(fail_async_conn)
+    with pytest.raises(RuntimeError, match=f"{engine} async rollback boom") as async_rb_exc_info:
+        async with fail_async_cfg.provide_session() as fail_async_drv:
+            await fail_async_drv.begin()
+    assert any(expected_label in note for note in (async_rb_exc_info.value.__notes__ or []))
+
+    body_async_conn = _AsyncRollbackConn(fail_rollback=True)
+    body_async_cfg = _build_config(body_async_conn)
+    with pytest.raises(ValueError, match="async body boom") as async_body_exc_info:
+        async with body_async_cfg.provide_session() as body_async_drv:
+            await body_async_drv.begin()
+            raise ValueError("async body boom")
+    async_notes = async_body_exc_info.value.__notes__ or []
+    assert any(expected_label in note and f"{engine} async rollback boom" in note for note in async_notes)
