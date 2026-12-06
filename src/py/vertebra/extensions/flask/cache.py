@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
@@ -37,7 +38,6 @@ _MSGPACK_PREFIX = b"vtb:fc:\x01"
 _JSON_PREFIX = b"vtb:fc:\x02"
 _PICKLE_PREFIX = b"vtb:fc:\x03"
 _RESPONSE_PREFIX = b"vtb:fc:\x04"
-_CACHED_BACKEND_CLS: type[Any] | None = None
 
 
 def _validate_serializer(serializer: str) -> CacheSerializer:
@@ -529,7 +529,7 @@ class CacheBackend:
 
 
 class _FlaskCachingBackendImpl:
-    """Implementation mixin backing ``FlaskCachingBackend`` over ``SyncCacheStore``."""
+    """Drop-in ``CACHE_TYPE`` backend class compatible with ``Flask-Caching``."""
 
     default_timeout: int
     ignore_delete_many_errors: bool
@@ -820,26 +820,15 @@ if TYPE_CHECKING:
         """Drop-in ``CACHE_TYPE`` backend class compatible with ``Flask-Caching``."""
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``FlaskCachingBackend`` to ``flask_caching.backends.base.BaseCache``."""
-    global _CACHED_BACKEND_CLS
-    if name == "FlaskCachingBackend":
-        if _CACHED_BACKEND_CLS is None:
-            base_mod = ensure_module("flask_caching.backends.base", package="flask-caching")
-            base_cls = base_mod.BaseCache
-            _CACHED_BACKEND_CLS = type(
-                "FlaskCachingBackend",
-                (_FlaskCachingBackendImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": "Drop-in ``CACHE_TYPE`` backend class compatible with ``Flask-Caching``.",
-                },
-            )
-        return _CACHED_BACKEND_CLS
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``FlaskCachingBackend``."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "FlaskCachingBackend": HostBindingSpec(
+            impl_cls=_FlaskCachingBackendImpl,
+            host_module="flask_caching.backends.base",
+            host_attr="BaseCache",
+            package="flask-caching",
+        ),
+    },
+    exports=__all__,
+)
