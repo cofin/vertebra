@@ -297,6 +297,24 @@ class _BaseProxyConfig:
         ext_cfg["litestar"] = litestar_cfg
         return ext_cfg
 
+    @staticmethod
+    def _validate_broker(broker: object) -> SyncBrokerTransport | AsyncBrokerTransport:
+        """Validate that a configured proxy broker satisfies the broker lease protocols."""
+        if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+            return broker
+        if (
+            isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
+            and callable(broker.acquire)
+            and callable(broker.quarantine)
+        ):
+            return broker
+        msg = (
+            f"Unsupported broker type {type(broker).__name__!r}: expected "
+            "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+            "or AsyncBrokerLeaseSource"
+        )
+        raise TypeError(msg)
+
     def _create_pool(self) -> Any:
         """Delegate pool creation to wrapped configuration."""
         fn = getattr(self.config, "_create_pool", None) or getattr(self.config, "create_pool", None)
@@ -318,10 +336,11 @@ class _BaseProxyConfig:
         self.config = config
         if isinstance(broker, _BaseSQLSpecProvider):
             self.provider = provider or broker
-            self.broker = broker.broker
+            resolved_broker = broker.broker
         else:
             self.provider = provider
-            self.broker = broker
+            resolved_broker = broker
+        self.broker = self._validate_broker(resolved_broker) if resolved_broker is not None else None
         resolved_bind_key = bind_key or getattr(config, "bind_key", "default")
         stmt_cfg = statement_config or getattr(config, "statement_config", None)
         driver_feats = extra_kwargs.pop("driver_features", None)

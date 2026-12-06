@@ -6,9 +6,11 @@ import ast
 import inspect
 import sqlite3
 import warnings
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -28,7 +30,8 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from tests.unit.shm_test_support import read_shm_bytes, shm_exists
+from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
+from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
@@ -41,7 +44,9 @@ from vertebra.extensions.alchemy import (
     create_alchemy_plugin,
     create_sync_alchemy_config,
 )
+from vertebra.extensions.broker import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._leases import quarantine_lease
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
     SQLiteAsyncDriver,
@@ -577,8 +582,10 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
             assert async_broker.metrics().active_leases == 0
 
             bad_lease = await async_broker.acquire(bind_key="sync_quarantine")
-            with pytest.raises(InterfaceError):
+            with pytest.raises(InterfaceError, match="AsyncSHMBrokerTransport cannot quarantine leases synchronously"):
                 driver._quarantine_broker_lease(bad_lease)
+            with pytest.raises(InterfaceError, match="AsyncSHMBrokerTransport cannot quarantine leases synchronously"):
+                quarantine_lease(async_broker, bad_lease)
             await async_broker.quarantine(bad_lease)
             assert bad_lease.quarantined is True
             assert async_broker.quarantined_count() == 1
@@ -1524,3 +1531,129 @@ async def test_provider_accepts_sqlspec_configs_and_drivers_end_to_end() -> None
             assert await adriver.select_value("SELECT 20 + 22") == 42
     finally:
         await async_provider.close()
+
+
+def test_proxy_sync_config_real_lease_broker_release_and_quarantine() -> None:
+    """Verify a real named LeaseBroker behind ProxySyncConfig releases healthy leases and quarantines failed ones."""
+    fail_rollback = False
+
+    class _FlakyRollbackDriver(SQLiteSyncDriver):
+        def rollback(self) -> None:
+            if fail_rollback:
+                raise RuntimeError("dirty rollback on named broker")
+            super().rollback()
+
+    class _FlakyRollbackConfig(SQLiteSyncConfig):
+        @contextmanager
+        def provide_session(self, *args: Any, **kwargs: Any) -> Generator[SQLiteSyncDriver]:
+            with super().provide_session(*args, **kwargs) as driver:
+                yield _FlakyRollbackDriver(driver.connection, statement_config=driver.statement_config)
+
+    shm_name = unique_shm_name("sqlspec")
+    native_broker = LeaseBroker.create_named(shm_name, 2, 0)
+    transport = SyncSHMBrokerTransport(
+        BrokerConfig(pool_size=2, max_overflow=0, shm_name=shm_name), native=native_broker
+    )
+    inner_cfg = _FlakyRollbackConfig(path=":memory:", bind_key="named_pool", share_pool=False)
+    proxy_cfg = ProxySyncConfig(inner_cfg, broker=transport)
+    try:
+        with proxy_cfg.provide_session() as driver:
+            assert transport.metrics().active_leases == 1
+            assert driver.select_value("SELECT 7") == 7
+        assert transport.metrics().active_leases == 0
+        assert transport.metrics().total_acquired == 1
+        assert transport.metrics().total_released == 1
+        assert transport.quarantined_count() == 0
+
+        fail_rollback = True
+        with pytest.raises(LeaseQuarantinedError) as exc_info, proxy_cfg.provide_session() as bad_driver:
+            bad_driver.begin()
+        assert transport.quarantined_count() == 1
+        assert transport.metrics().total_quarantined == 1
+        assert transport.metrics().total_released == 1
+        transport.dispose_quarantined(exc_info.value.slot_index, exc_info.value.generation)
+        assert transport.quarantined_count() == 0
+    finally:
+        if proxy_cfg.provider is not None:
+            proxy_cfg.provider.close()
+        inner_cfg.close_pool()
+        transport.close()
+        native_broker.unlink()
+
+
+@pytest.mark.anyio
+async def test_proxy_configs_reject_duck_typed_brokers_without_quarantine_and_accept_protocol_sources() -> None:
+    """Verify ProxySyncConfig and ProxyAsyncConfig reject non-conforming brokers with TypeError."""
+
+    class _NoQuarantineBroker:
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
+            _ = (bind_key, worker_id)
+            return (0, 1)
+
+        def release(self, lease_id: str) -> bool:
+            _ = lease_id
+            return True
+
+    class _ProtocolSyncBroker:
+        def __init__(self) -> None:
+            self.acquired: int = 0
+            self.quarantined: int = 0
+
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
+            _ = (bind_key, worker_id)
+            self.acquired += 1
+            return (0, self.acquired)
+
+        def quarantine(self, lease: Any, /) -> None:
+            _ = lease
+            self.quarantined += 1
+
+    class _ProtocolAsyncBroker:
+        def __init__(self) -> None:
+            self.acquired: int = 0
+            self.quarantined: int = 0
+
+        async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
+            _ = (bind_key, worker_id)
+            self.acquired += 1
+            return (0, self.acquired)
+
+        async def quarantine(self, lease: Any, /) -> None:
+            _ = lease
+            self.quarantined += 1
+
+    sync_inner = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    async_inner = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    bad_broker: Any = _NoQuarantineBroker()
+    pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
+    try:
+        with pytest.raises(TypeError, match=pattern):
+            ProxySyncConfig(sync_inner, broker=bad_broker)
+        with pytest.raises(TypeError, match=pattern):
+            ProxyAsyncConfig(async_inner, broker=bad_broker)
+        with pytest.raises(TypeError, match=pattern):
+            ProxySyncConfig(sync_inner, broker=cast("Any", object()))
+
+        sync_source = _ProtocolSyncBroker()
+        async_source = _ProtocolAsyncBroker()
+        assert isinstance(sync_source, SyncBrokerLeaseSource)
+        assert isinstance(async_source, AsyncBrokerLeaseSource)
+
+        sync_proxy = ProxySyncConfig(sync_inner, broker=sync_source)
+        async_proxy = ProxyAsyncConfig(async_inner, broker=async_source)
+        try:
+            with sync_proxy.provide_session() as sync_driver:
+                assert sync_driver.select_value("SELECT 11") == 11
+            assert sync_source.acquired == 1
+
+            async with async_proxy.provide_session() as async_driver:
+                assert await async_driver.select_value("SELECT 13") == 13
+            assert async_source.acquired == 1
+        finally:
+            if sync_proxy.provider is not None:
+                sync_proxy.provider.close()
+            if async_proxy.provider is not None:
+                await async_proxy.provider.close()
+    finally:
+        sync_inner.close_pool()
+        await async_inner.close_pool()
