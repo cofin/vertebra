@@ -177,7 +177,7 @@ def _remote_tools(
     async def send_official(message: Message, context: AgentContext | None) -> dict[str, Any]:
         sdk, json_format = _official_codec()
         request_id = str(uuid4())
-        request = sdk.proto.SendMessageRequest(tenant=tenant, message=sdk._message_to_wire(message))
+        request = sdk.proto.SendMessageRequest(tenant=tenant, message=sdk.message_to_wire(message))
         response = await post(
             {
                 "jsonrpc": "2.0",

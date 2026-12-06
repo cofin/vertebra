@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.mcp.registry import ToolRegistry
     from vertebra.framework import Vertebra
 
 __all__ = ("A2AHttpHandler",)
@@ -319,12 +320,12 @@ class A2AHttpHandler:
         self,
         service: A2AService,
         *,
-        registry: Any | None = None,
+        registry: "ToolRegistry | None" = None,
         bindings: "A2ABindingsConfig | None" = None,
     ) -> None:
         self.service = service
         self.config: A2AConfig = service.config
-        self.registry = registry if registry is not None else getattr(service, "tool_registry", None)
+        self.registry = registry if registry is not None else service.tool_registry
         self.bindings = bindings
         self.request_handler: A2ARequestHandler | None = None
         self._http_sdk: _HttpSdk | None = None
@@ -346,9 +347,7 @@ class A2AHttpHandler:
         self._card_generation = 0
         registries = {id(source): source for source in (self.registry, service.tool_registry) if source is not None}
         for source in registries.values():
-            add_listener = getattr(source, "add_listener", None)
-            if callable(add_listener):
-                add_listener(self._refresh_card)
+            source.add_listener(self._refresh_card)
         v03_card = self.config.agent_card
         if (
             bindings is None
@@ -804,7 +803,7 @@ class A2AHttpHandler:
     ) -> HttpResponse:
         try:
             parsed = decode_json(body)
-        except Exception:
+        except msgspec.DecodeError:
             resp_bytes = await self.service.handle_payload(body, context)
             return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
 
@@ -1002,15 +1001,15 @@ class A2AHttpHandler:
         match name:
             case "SendMessage":
                 if isinstance(result, models.Message):
-                    return cast("ProtobufMessage", proto.SendMessageResponse(message=adapter._message_to_wire(result)))
-                return cast("ProtobufMessage", proto.SendMessageResponse(task=adapter._event_to_wire(result)))
+                    return cast("ProtobufMessage", proto.SendMessageResponse(message=adapter.message_to_wire(result)))
+                return cast("ProtobufMessage", proto.SendMessageResponse(task=adapter.event_to_wire(result)))
             case "GetTask" | "CancelTask":
-                return cast("ProtobufMessage", adapter._event_to_wire(result))
+                return cast("ProtobufMessage", adapter.event_to_wire(result))
             case "ListTasks":
                 return cast(
                     "ProtobufMessage",
                     proto.ListTasksResponse(
-                        tasks=[adapter._event_to_wire(task) for task in result.tasks],
+                        tasks=[adapter.event_to_wire(task) for task in result.tasks],
                         page_size=result.page_size,
                         next_page_token=result.next_page_token or "",
                         total_size=result.total_size,
@@ -1020,12 +1019,12 @@ class A2AHttpHandler:
                 return cast(
                     "ProtobufMessage",
                     proto.ListTaskPushNotificationConfigsResponse(
-                        configs=[adapter._push_to_wire(config, tenant) for config in result.configs],
+                        configs=[adapter.push_to_wire(config, tenant) for config in result.configs],
                         next_page_token=result.next_page_token or "",
                     ),
                 )
             case _:
-                return cast("ProtobufMessage", adapter._push_to_wire(result, tenant))
+                return cast("ProtobufMessage", adapter.push_to_wire(result, tenant))
 
     def _stream_payload(self, event: "models.Message | models.A2ATaskEvent") -> bytes:
         try:
@@ -1033,7 +1032,7 @@ class A2AHttpHandler:
         except wire.WireShapeError:
             sdk = self._sdk
             return encode_json_bytes(
-                sdk.json.MessageToDict(sdk.proto_utils.to_stream_response(sdk.adapter._event_or_message_to_wire(event)))
+                sdk.json.MessageToDict(sdk.proto_utils.to_stream_response(sdk.adapter.event_or_message_to_wire(event)))
             )
 
     async def _respond(

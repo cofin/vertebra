@@ -100,6 +100,7 @@ from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.registry import ToolRegistry
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (
@@ -165,11 +166,11 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Time-to-live in seconds (`24 hours` default) for retained task records."""
     cache_url: str | None = None
     """Optional `vertebra.cache` backend URL for distributed A2A tasks, push configs, and SSE replay."""
-    task_store: Any | None = None
+    task_store: A2ATaskStore | None = None
     """Optional pre-configured A2A task store overriding `cache_url` and in-memory defaults."""
-    push_dispatcher: Any | None = None
+    push_dispatcher: PushNotificationDispatcher | None = None
     """Optional pre-configured push notification dispatcher overriding `cache_url` and defaults."""
-    stream_broker: Any | None = None
+    stream_broker: SseStreamBroker | None = None
     """Optional pre-configured SSE stream broker overriding `cache_url` and in-memory defaults."""
 
     def __post_init__(self) -> None:
@@ -261,7 +262,15 @@ class CacheA2ATaskStore(A2ATaskStore):
         return tuple(page[:limit]), len(keyed)
 
     def _find(self, task_id: str) -> tuple[Task, str] | None:
-        return self._load_entry(task_id)
+        raw = self._store.get(self._item_key(task_id))
+        if raw is None:
+            return None
+        parsed = decode_json(raw)
+        if not isinstance(parsed, dict) or "task" not in parsed:
+            return None
+        task = msgspec.convert(parsed["task"], Task)
+        stored_owner = str(parsed.get("owner_id", ""))
+        return task, stored_owner
 
     def _store_task(self, task: Task, owner_id: str) -> None:
         """Write the task record, and add it to the owner index the first time this process sees it."""
@@ -289,17 +298,6 @@ class CacheA2ATaskStore(A2ATaskStore):
 
     def _owner_key(self, owner_id: str) -> str:
         return f"{self._relative_prefix}owner:{owner_id}"
-
-    def _load_entry(self, task_id: str) -> tuple[Task, str] | None:
-        raw = self._store.get(self._item_key(task_id))
-        if raw is None:
-            return None
-        parsed = decode_json(raw)
-        if not isinstance(parsed, dict) or "task" not in parsed:
-            return None
-        task = msgspec.convert(parsed["task"], Task)
-        stored_owner = str(parsed.get("owner_id", ""))
-        return task, stored_owner
 
     def _load_id_list(self, key: str) -> builtins.list[str]:
         raw = self._store.get(key)
@@ -821,9 +819,12 @@ class PushNotificationDispatcher:
                 )
         return client
 
+    async def _ensure_target(self, url: str) -> None:
+        if self._cached_target(url) is None:
+            await anyio.to_thread.run_sync(self._resolve_target, url)
+
     async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, v1: bool) -> None:
-        if self._cached_target(config.url) is None:
-            await anyio.to_thread.run_sync(self._resolve_target, config.url)
+        await self._ensure_target(config.url)
         serializer = self.event_serializer if v1 else None
         payload, media_type = (
             serializer(event) if serializer is not None else (encode_json_bytes(event), "application/json")
@@ -881,7 +882,7 @@ class A2AService:
         executor: A2AExecutorCallable | None = None,
         *,
         message_responder: A2AMessageResponder | None = None,
-        tool_registry: Any | None = None,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self.config = config if config is not None else A2AConfig()
         self._owned_sync_cache: SyncCacheStore | None = None
@@ -942,7 +943,7 @@ class A2AService:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.executor = executor
         self.message_responder = message_responder
-        self.tool_registry: Any | None = tool_registry
+        self.tool_registry: ToolRegistry | None = tool_registry
         self.router = JSONRPCRouter()
         self._running: dict[MessageKey, asyncio.Task[Task]] = {}
         self._running_contexts: dict[asyncio.Task[Task], AgentContext] = {}
@@ -1805,6 +1806,17 @@ class A2AService:
             (),
         )
 
+    @staticmethod
+    def _require_task_id(params: dict[str, Any], *, allow_id: bool = True) -> str:
+        task_id = params.get("taskId") or (params.get("id") if allow_id else None)
+        if not task_id:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+        return str(task_id)
+
+    async def _get_task_view(self, task_id: str, context: AgentContext | None) -> dict[str, Any]:
+        task = await self._store(self.task_store.get, task_id, get_owner_key(context))
+        return _serialize_struct(_task_view(task, 0))
+
     async def handle_tasks_get(
         self,
         params: dict[str, Any],
@@ -1812,12 +1824,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/get RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/get", params=params):
-            task_id = params.get("taskId") or params.get("id")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
-            owner_id = get_owner_key(context)
-            task = await self._store(self.task_store.get, task_id, owner_id)
-            return _serialize_struct(_task_view(task, 0))
+            return await self._get_task_view(self._require_task_id(params), context)
 
     async def handle_tasks_list(
         self,
@@ -1844,9 +1851,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/cancel RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/cancel", params=params):
-            task_id = params.get("taskId") or params.get("id")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+            task_id = self._require_task_id(params)
             updated = await self._cancel_task(task_id, get_owner_key(context))
             return _serialize_struct(_task_view(updated, 0))
 
@@ -1857,12 +1862,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/resubscribe RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/resubscribe", params=params):
-            task_id = params.get("taskId") or params.get("id")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
-            owner_id = get_owner_key(context)
-            task = await self._store(self.task_store.get, task_id, owner_id)
-            return _serialize_struct(_task_view(task, 0))
+            return await self._get_task_view(self._require_task_id(params), context)
 
     async def stream_resubscribe(
         self,
@@ -1870,9 +1870,7 @@ class A2AService:
         context: AgentContext | None = None,
     ) -> AsyncGenerator[SseFrame]:
         """Replay history then follow 0.3 task updates with scoped cleanup."""
-        task_id = params.get("taskId") or params.get("id")
-        if not task_id:
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+        task_id = self._require_task_id(params)
         owner_id = get_owner_key(context)
         task = await self._store(self.task_store.get, task_id, owner_id)
         replay, cursor = await self._replay_from(task_id, params.get("lastEventId") or "")
@@ -1970,8 +1968,7 @@ class A2AService:
             if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
                 msg = "Invalid webhook token"
                 raise ValueError(msg)
-            if self.push_dispatcher._cached_target(config.url) is None:
-                await anyio.to_thread.run_sync(self.push_dispatcher._resolve_target, config.url)
+            await self.push_dispatcher._ensure_target(config.url)
         except ValueError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
 
@@ -1982,19 +1979,11 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/pushNotificationConfig/set RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/pushNotificationConfig/set", params=params):
-            if not self.config.enable_push_notifications:
-                raise JSONRPCException(
-                    JSONRPCError(
-                        code=PUSH_NOTIFICATION_NOT_SUPPORTED,
-                        message="Push notifications are disabled",
-                    )
-                )
-            task_id = params.get("taskId")
+            self._require_push()
+            task_id = self._require_task_id(params, allow_id=False)
             config_data = params.get("config")
-            if not task_id or not config_data:
-                raise JSONRPCException(
-                    JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' or 'config' in params")
-                )
+            if not config_data:
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'config' in params"))
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
 
@@ -2015,9 +2004,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/pushNotificationConfig/get RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/pushNotificationConfig/get", params=params):
-            task_id = params.get("taskId")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+            task_id = self._require_task_id(params, allow_id=False)
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
             config = self.push_dispatcher.get_config(task_id, owner_id)
@@ -2030,9 +2017,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/pushNotificationConfig/list RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/pushNotificationConfig/list", params=params):
-            task_id = params.get("taskId")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+            task_id = self._require_task_id(params, allow_id=False)
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
             configs = self.push_dispatcher.list_configs(task_id, owner_id)
@@ -2045,9 +2030,7 @@ class A2AService:
     ) -> dict[str, Any]:
         """A2A 1.0 tasks/pushNotificationConfig/delete RPC handler."""
         with self.telemetry.span_rpc("a2a", "tasks/pushNotificationConfig/delete", params=params):
-            task_id = params.get("taskId")
-            if not task_id:
-                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+            task_id = self._require_task_id(params, allow_id=False)
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
             deleted = self.push_dispatcher.delete_config(task_id, owner_id)
@@ -2059,7 +2042,7 @@ class A2AService:
         *,
         base_url: str | None = None,
         extended: bool = False,
-        registry: Any | None = None,
+        registry: ToolRegistry | None = None,
     ) -> AgentCard | None:
         """Resolve the public or extended AgentCard with auto-populated interface, URL, and ToolSpec skills."""
         card = self.config.extended_card if extended else self.config.agent_card
@@ -2077,7 +2060,7 @@ class A2AService:
                 existing_ids.add(skill.id)
                 deduped_skills.append(skill)
         effective_registry = registry if registry is not None else self.tool_registry
-        if effective_registry is not None and hasattr(effective_registry, "list_specs"):
+        if effective_registry is not None:
             for spec in effective_registry.list_specs(exposure="a2a"):
                 if spec.name not in existing_ids:
                     existing_ids.add(spec.name)

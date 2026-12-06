@@ -28,6 +28,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
 )
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes
@@ -182,7 +183,8 @@ def _message_from_wire(message: proto.Message) -> models.Message:
     )
 
 
-def _message_to_wire(message: models.Message) -> proto.Message:
+def message_to_wire(message: models.Message) -> proto.Message:
+    """Convert a Vertebra A2A message into its protobuf wire representation."""
     result = proto.Message(
         message_id=message.message_id,
         role=proto.ROLE_USER if message.role == "user" else proto.ROLE_AGENT,
@@ -213,13 +215,14 @@ def _artifact_to_wire(artifact: models.Artifact) -> proto.Artifact:
 def _status_to_wire(status: models.TaskStatus) -> proto.TaskStatus:
     result = proto.TaskStatus(state=_STATES[status.state])
     if status.message is not None:
-        result.message.CopyFrom(_message_to_wire(status.message))
+        result.message.CopyFrom(message_to_wire(status.message))
     if status.timestamp is not None:
         result.timestamp.FromJsonString(status.timestamp)
     return result
 
 
-def _event_to_wire(event: TaskEvent) -> WireEvent:
+def event_to_wire(event: TaskEvent) -> WireEvent:
+    """Convert a Vertebra A2A task or task update event into its protobuf wire form."""
     context_id = event.context_id or ""
     match event:
         case models.Task():
@@ -228,7 +231,7 @@ def _event_to_wire(event: TaskEvent) -> WireEvent:
                 context_id=context_id,
                 status=_status_to_wire(event.status),
                 artifacts=[_artifact_to_wire(artifact) for artifact in event.artifacts],
-                history=[_message_to_wire(message) for message in event.history],
+                history=[message_to_wire(message) for message in event.history],
             )
         case models.TaskStatusUpdateEvent():
             result = proto.TaskStatusUpdateEvent(
@@ -263,7 +266,8 @@ def _push_from_wire(config: proto.TaskPushNotificationConfig) -> models.PushNoti
     )
 
 
-def _push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> proto.TaskPushNotificationConfig:
+def push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> proto.TaskPushNotificationConfig:
+    """Convert a Vertebra push notification config into its protobuf wire representation."""
     native = config.config
     result = proto.TaskPushNotificationConfig(
         id=native.id or "",
@@ -384,7 +388,7 @@ def serialize_push_event(event: models.TaskStatusUpdateEvent | models.TaskArtifa
     try:
         return wire.encode_stream_event(event), "application/a2a+json"
     except wire.WireShapeError:
-        return encode_json_bytes(MessageToDict(to_stream_response(_event_to_wire(event)))), "application/a2a+json"
+        return encode_json_bytes(MessageToDict(to_stream_response(event_to_wire(event)))), "application/a2a+json"
 
 
 class A2ACall(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -411,8 +415,9 @@ def _call_from_server_context(context: ServerCallContext) -> A2ACall:
     )
 
 
-def _event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
-    return _message_to_wire(event) if isinstance(event, models.Message) else _event_to_wire(event)
+def event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
+    """Convert a Vertebra A2A message or task event into its protobuf wire form."""
+    return message_to_wire(event) if isinstance(event, models.Message) else event_to_wire(event)
 
 
 type _StreamSetup = Callable[
@@ -548,8 +553,7 @@ class A2ARequestHandler(RequestHandler):
             authorizer = self.options.authorize_tenant
             if authorizer is None or caller is None or not identity.is_authenticated:
                 raise errors.InvalidParamsError("Tenant is unavailable to this caller")
-            allowed = authorizer(caller, tenant)
-            if not (allowed if isinstance(allowed, bool) else await allowed):
+            if not await maybe_await(authorizer(caller, tenant)):
                 raise errors.InvalidParamsError("Tenant is unavailable to this caller")
         return caller, tenant
 
@@ -769,8 +773,8 @@ class A2ARequestHandler(RequestHandler):
         message, options = _message_from_wire(params.message), _send_options(params)
         result = await self.send(_call_from_server_context(context), message, options, field_tenant=params.tenant)
         if isinstance(result, models.Message):
-            return _message_to_wire(result)
-        wire_task = _event_to_wire(result)
+            return message_to_wire(result)
+        wire_task = event_to_wire(result)
         assert isinstance(wire_task, proto.Task)
         return wire_task
 
@@ -787,7 +791,7 @@ class A2ARequestHandler(RequestHandler):
         )
         try:
             async for event in stream:
-                yield _event_or_message_to_wire(event)
+                yield event_or_message_to_wire(event)
         finally:
             await stream.aclose()
 
@@ -800,7 +804,7 @@ class A2ARequestHandler(RequestHandler):
             history_length=params.history_length if params.HasField("history_length") else None,
             field_tenant=params.tenant,
         )
-        wire_task = _event_to_wire(task)
+        wire_task = event_to_wire(task)
         assert isinstance(wire_task, proto.Task)
         return wire_task
 
@@ -826,7 +830,7 @@ class A2ARequestHandler(RequestHandler):
             field_tenant=params.tenant,
         )
         return proto.ListTasksResponse(
-            tasks=[cast("proto.Task", _event_to_wire(task)) for task in page.tasks],
+            tasks=[cast("proto.Task", event_to_wire(task)) for task in page.tasks],
             page_size=page.page_size,
             next_page_token=page.next_page_token or "",
             total_size=page.total_size,
@@ -836,7 +840,7 @@ class A2ARequestHandler(RequestHandler):
         """Cancel a caller-owned task and return its persisted terminal state."""
         validate_proto_required_fields(params)
         task = await self.cancel(_call_from_server_context(context), params.id, field_tenant=params.tenant)
-        wire_task = _event_to_wire(task)
+        wire_task = event_to_wire(task)
         assert isinstance(wire_task, proto.Task)
         return wire_task
 
@@ -850,7 +854,7 @@ class A2ARequestHandler(RequestHandler):
         stream = await self.open_task_stream(_call_from_server_context(context), params.id, field_tenant=params.tenant)
         try:
             async for event in stream:
-                yield _event_or_message_to_wire(event)
+                yield event_or_message_to_wire(event)
         finally:
             await stream.aclose()
 
@@ -865,7 +869,7 @@ class A2ARequestHandler(RequestHandler):
         config = await self.create_push_config(
             call, params.task_id, _push_from_wire(params), config_id=params.id or None, field_tenant=params.tenant
         )
-        return _push_to_wire(config, call.tenant or params.tenant)
+        return push_to_wire(config, call.tenant or params.tenant)
 
     async def on_get_task_push_notification_config(
         self,
@@ -876,7 +880,7 @@ class A2ARequestHandler(RequestHandler):
         validate_proto_required_fields(params)
         call = _call_from_server_context(context)
         config = await self.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
-        return _push_to_wire(config, call.tenant or params.tenant)
+        return push_to_wire(config, call.tenant or params.tenant)
 
     async def on_list_task_push_notification_configs(
         self,
@@ -895,7 +899,7 @@ class A2ARequestHandler(RequestHandler):
         )
         tenant = call.tenant or params.tenant
         return proto.ListTaskPushNotificationConfigsResponse(
-            configs=[_push_to_wire(config, tenant) for config in page.configs],
+            configs=[push_to_wire(config, tenant) for config in page.configs],
             next_page_token=page.next_page_token or "",
         )
 

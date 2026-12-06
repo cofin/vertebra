@@ -316,4 +316,4 @@ def test_push_event_bytes_equal_the_protobuf_form(event: TaskStatusUpdateEvent |
     """Serialize push events to the same JSON value the protobuf path produces."""
     payload, media_type = serialize_push_event(event)
     assert media_type == "application/a2a+json"
-    assert decode_json(payload) == MessageToDict(to_stream_response(sdk_module._event_to_wire(event)))
+    assert decode_json(payload) == MessageToDict(to_stream_response(sdk_module.event_to_wire(event)))
