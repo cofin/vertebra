@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pyarrow as pa
@@ -33,11 +33,13 @@ from vertebra._vertebra import (
 from vertebra.db import (
     ArrowCursor,
     AsyncCloudSQLDialer,
+    AsyncDatabaseDriver,
     AsyncPipeline,
     AsyncPipelineCapable,
     CloudSQLConfig,
     DatabaseRegistry,
     SyncCloudSQLDialer,
+    SyncDatabaseDriver,
     SyncPipeline,
     SyncPipelineCapable,
 )
@@ -54,6 +56,7 @@ from vertebra.db.adapters.mssql import (
 from vertebra.db.adapters.mssql import (
     AzureEntraTokenProvider as MSSQLAzureEntraTokenProvider,
 )
+from vertebra.db.adapters.mssql._base import _MSSQLDriverBase
 from vertebra.db.driver import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
@@ -1257,13 +1260,13 @@ async def test_mssql_driver_azure_entra_token_wire_and_reconnect_refresh(mode: s
             async_driver = AsyncMSSQLDriver(cfg)
             try:
                 assert async_driver.config.token_provider.scope == AZURE_MSSQL_SCOPE
-                initial_client = async_driver._client
+                initial_async_client = async_driver._client
                 await async_driver.connect()
                 assert len(issued) == 1
 
                 now[0] = 1485.0
                 assert await async_driver.select_value("SELECT 1", value_type=int) == 1
-                assert async_driver._client is initial_client
+                assert async_driver._client is initial_async_client
                 assert len(issued) == 2
                 assert issued[1].encode("utf-16-le") in server.received_logins[0]
             finally:
@@ -1274,10 +1277,10 @@ async def test_mssql_driver_azure_entra_token_wire_and_reconnect_refresh(mode: s
             cfg.token_provider.invalidate()
             async_driver2 = AsyncMSSQLDriver(cfg)
             try:
-                initial_client2 = async_driver2._client
+                initial_async_client2 = async_driver2._client
                 reject_stale["active"] = True
                 assert await async_driver2.select_value("SELECT 1", value_type=int) == 1
-                assert async_driver2._client is initial_client2
+                assert async_driver2._client is initial_async_client2
                 assert len(issued) == 2
                 assert issued[0].encode("utf-16-le") in server.received_logins[1]
                 assert issued[1].encode("utf-16-le") in server.received_logins[2]
@@ -2188,7 +2191,7 @@ async def test_async_mssql_driver_cursor_resolves_initial_entra_token_without_co
 
     provider = AzureEntraTokenProvider(fetcher=_fetch_token)
     cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master", token_provider=provider)
-    driver = AsyncMSSQLDriver(cfg, client=_FakeAsyncClient())
+    driver = AsyncMSSQLDriver(cfg, client=cast("Any", _FakeAsyncClient()))
     try:
         cur = driver.cursor()
         assert weakref.ref(cur)() is cur
@@ -2271,3 +2274,252 @@ def test_mssql_tls_profile_from_url_and_dsn_parameter() -> None:
         client.close()
     with pytest.raises(InterfaceError, match="encryption mode `strict`"):
         mssql_native.SyncMSSQLClient("mssql://sa:pw@sql.internal:1433/master?encrypt=required&tls_profile=strict")
+
+
+def test_mssql_driver_base_mro_slots_and_shared_members() -> None:
+    """`_MSSQLDriverBase` precedes base driver classes, declares empty slots, and owns shared no-I/O members."""
+    assert SyncMSSQLDriver.__mro__.index(_MSSQLDriverBase) < SyncMSSQLDriver.__mro__.index(SyncDatabaseDriver)
+    assert AsyncMSSQLDriver.__mro__.index(_MSSQLDriverBase) < AsyncMSSQLDriver.__mro__.index(AsyncDatabaseDriver)
+    assert _MSSQLDriverBase.__slots__ == ()
+
+    for member in (
+        "dialect",
+        "dialect_tag",
+        "dialer",
+        "in_transaction",
+        "routing_destination",
+        "lease_stats",
+        "statement_cache_stats",
+        "_ensure_open",
+        "_require_client",
+    ):
+        assert member in _MSSQLDriverBase.__dict__
+        assert member not in SyncMSSQLDriver.__dict__
+        assert member not in AsyncMSSQLDriver.__dict__
+
+    cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master")
+    sync_drv = SyncMSSQLDriver(cfg)
+    async_drv = AsyncMSSQLDriver(cfg)
+    try:
+        assert not hasattr(sync_drv, "__dict__")
+        assert not hasattr(async_drv, "__dict__")
+        assert sync_drv.dialect == "mssql"
+        assert async_drv.dialect == "mssql"
+        assert sync_drv.routing_destination is None
+        assert async_drv.routing_destination is None
+    finally:
+        sync_drv.close()
+        asyncio.run(async_drv.close())
+
+
+@pytest.mark.anyio
+async def test_mssql_driver_close_calls_release_lease_and_close_directly() -> None:
+    """Sync and async MSSQL drivers invoke `release_lease` and `close` directly on the native client."""
+    sync_events: list[str] = []
+    async_events: list[str] = []
+
+    class _RecordingSyncClient:
+        closed = False
+        in_transaction = False
+        routing_destination: tuple[str, int] | None = ("routed.internal", 1435)
+
+        def release_lease(self) -> None:
+            sync_events.append("release_lease")
+
+        def close(self) -> None:
+            self.closed = True
+            sync_events.append("close")
+
+        def lease_stats(self) -> dict[str, int]:
+            return {"active_leases": 0}
+
+        def statement_cache_stats(self) -> dict[str, int] | None:
+            return {"capacity": 16}
+
+    class _RecordingAsyncClient:
+        closed = False
+        in_transaction = False
+        routing_destination: tuple[str, int] | None = ("routed-async.internal", 1436)
+
+        def release_lease(self) -> None:
+            async_events.append("release_lease")
+
+        async def close(self) -> None:
+            self.closed = True
+            async_events.append("close")
+
+        def lease_stats(self) -> dict[str, int]:
+            return {"active_leases": 1}
+
+        def statement_cache_stats(self) -> dict[str, int] | None:
+            return None
+
+    cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master")
+    sync_driver = SyncMSSQLDriver(
+        cfg,
+        broker=_RecordingBroker(),
+        client=cast("Any", _RecordingSyncClient()),
+    )
+    assert sync_driver.routing_destination == ("routed.internal", 1435)
+    assert sync_driver.lease_stats() == {"active_leases": 0}
+    assert sync_driver.statement_cache_stats() == {"capacity": 16}
+    sync_driver.close()
+    assert sync_events == ["release_lease", "close"]
+
+    sync_driver._client = None
+    sync_driver.close()
+    assert sync_events == ["release_lease", "close"]
+
+    async_driver = AsyncMSSQLDriver(
+        cfg,
+        broker=_AsyncRecordingBroker(),
+        client=cast("Any", _RecordingAsyncClient()),
+    )
+    assert async_driver.routing_destination == ("routed-async.internal", 1436)
+    assert async_driver.lease_stats() == {"active_leases": 1}
+    assert async_driver.statement_cache_stats() is None
+    await async_driver.close()
+    assert async_events == ["release_lease", "close"]
+
+    async_driver._client = None
+    await async_driver.close()
+    assert async_events == ["release_lease", "close"]
+
+
+@pytest.mark.anyio
+async def test_mssql_driver_aad_token_refresh_and_invalidate_probe_parity() -> None:
+    """Expired AAD tokens refresh via direct `set_aad_token` and optional `token_provider.invalidate` on both drivers."""
+    sync_tokens: list[str | None] = []
+    async_tokens: list[str | None] = []
+    invalidations: list[str] = []
+
+    class _ProviderWithInvalidate:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+            self._seq = 0
+            self._cached: str | None = None
+
+        def invalidate(self) -> None:
+            invalidations.append(self._tag)
+            self._cached = None
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            if force_refresh or self._cached is None:
+                self._seq += 1
+                self._cached = f"{self._tag}-tok-{self._seq}"
+            return self._cached
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            return self.resolve_sync(force_refresh=force_refresh)
+
+    class _ProviderWithoutInvalidate:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+            self._seq = 0
+            self._cached: str | None = None
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            if force_refresh or self._cached is None:
+                self._seq += 1
+                self._cached = f"{self._tag}-tok-{self._seq}"
+            return self._cached
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            return self.resolve_sync(force_refresh=force_refresh)
+
+    class _AuthRetrySyncClient:
+        closed = False
+        in_transaction = False
+        routing_destination: tuple[str, int] | None = None
+
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def set_aad_token(self, token: str | None = None) -> None:
+            sync_tokens.append(token)
+
+        def ping(self) -> bool:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OperationalError("Login failed for user 'entra_user' (18456)")
+            return True
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _AuthRetryAsyncClient:
+        closed = False
+        in_transaction = False
+        routing_destination: tuple[str, int] | None = None
+
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def set_aad_token(self, token: str | None = None) -> None:
+            async_tokens.append(token)
+
+        async def ping(self) -> bool:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OperationalError("Login failed for user 'entra_user' (18456)")
+            return True
+
+        async def close(self) -> None:
+            self.closed = True
+
+    sync_cfg = MSSQLConfig(
+        host="127.0.0.1",
+        port=1433,
+        database="master",
+        token_provider=_ProviderWithInvalidate("sync"),
+    )
+    sync_driver = SyncMSSQLDriver(sync_cfg, client=cast("Any", _AuthRetrySyncClient()))
+    try:
+        assert sync_driver.ping() is True
+    finally:
+        sync_driver.close()
+
+    async_cfg = MSSQLConfig(
+        host="127.0.0.1",
+        port=1433,
+        database="master",
+        token_provider=_ProviderWithInvalidate("async"),
+    )
+    async_driver = AsyncMSSQLDriver(async_cfg, client=cast("Any", _AuthRetryAsyncClient()))
+    try:
+        assert await async_driver.ping() is True
+    finally:
+        await async_driver.close()
+
+    assert sync_tokens == ["sync-tok-1", "sync-tok-2"]
+    assert async_tokens == ["async-tok-1", "async-tok-2"]
+    assert invalidations == ["sync", "async"]
+
+    sync_tokens.clear()
+    async_tokens.clear()
+    sync_no_inv_cfg = MSSQLConfig(
+        host="127.0.0.1",
+        port=1433,
+        database="master",
+        token_provider=_ProviderWithoutInvalidate("sync-no-inv"),
+    )
+    sync_no_inv_driver = SyncMSSQLDriver(sync_no_inv_cfg, client=cast("Any", _AuthRetrySyncClient()))
+    try:
+        assert sync_no_inv_driver.ping() is True
+    finally:
+        sync_no_inv_driver.close()
+
+    async_no_inv_cfg = MSSQLConfig(
+        host="127.0.0.1",
+        port=1433,
+        database="master",
+        token_provider=_ProviderWithoutInvalidate("async-no-inv"),
+    )
+    async_no_inv_driver = AsyncMSSQLDriver(async_no_inv_cfg, client=cast("Any", _AuthRetryAsyncClient()))
+    try:
+        assert await async_no_inv_driver.ping() is True
+    finally:
+        await async_no_inv_driver.close()
+
+    assert sync_tokens == ["sync-no-inv-tok-1", "sync-no-inv-tok-2"]
+    assert async_tokens == ["async-no-inv-tok-1", "async-no-inv-tok-2"]
