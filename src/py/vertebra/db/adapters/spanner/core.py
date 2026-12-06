@@ -8,18 +8,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final
 
-import msgspec
-
-from vertebra._vertebra import (
-    SpannerError,
-    hydrate_rows_vectorcall,
-)
+from vertebra._vertebra import SpannerError
+from vertebra.db.adapters._gcp import hydrate_query_rows
 from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.module_loader import ensure_module, import_optional
-from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.type_converters import time_iso_convert
 
@@ -146,23 +141,12 @@ class SpannerCore:
         normalize_nested: bool = True,
     ) -> list[Any]:
         """Hydrate query rows into dictionaries or `schema_type` instances via C-API vectorcall or `to_schema`."""
-        if not rows:
-            return []
-        col_tuple = tuple(columns)
-        if schema_type is None or schema_type is dict:
-            return [dict(zip(col_tuple, row, strict=False)) for row in rows]
-        if can_vectorcall_hydrate_schema(schema_type):
-            try:
-                return hydrate_rows_vectorcall(schema_type, list(rows), col_tuple)
-            except Exception:
-                pass
-        dicts = [dict(zip(col_tuple, row, strict=False)) for row in rows]
-        try:
-            return list(to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
-        except Exception:
-            if issubclass(schema_type, msgspec.Struct):
-                return [msgspec.convert(d, type=schema_type) for d in dicts]
-            return [schema_type(**d) for d in dicts]
+        return hydrate_query_rows(
+            columns,
+            rows,
+            schema_type=schema_type,
+            normalize_nested=normalize_nested,
+        )
 
     @staticmethod
     def annotate_sql_with_trace(sql: str, propagator: SqlTracePropagator) -> str:

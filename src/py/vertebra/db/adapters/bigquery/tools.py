@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.db.adapters._gcp import MUTATING_VERBS, leading_verb
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
 from vertebra.db.adapters.bigquery.object_tables import ObjectTableConfig
 from vertebra.db.driver import AsyncDatabaseDriver
@@ -19,26 +19,6 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
 
 __all__ = ("BigQueryToolProvider",)
-
-_MUTATING_VERBS = frozenset(
-    {
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "MERGE",
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "TRUNCATE",
-        "EXECUTE",
-        "CALL",
-        "GRANT",
-        "REVOKE",
-        "EXPORT",
-        "LOAD",
-    }
-)
-_LEADING_COMMENT_RE = re.compile(r"^\s*(?:--[^\n]*(?:\n|$)\s*|#[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*)+", re.DOTALL)
 
 
 class BigQueryToolProvider(ToolProvider):
@@ -75,7 +55,7 @@ class BigQueryToolProvider(ToolProvider):
             sql = arguments.get("sql")
             if not isinstance(sql, str) or not sql.strip():
                 return None
-            verb = self._leading_verb(sql)
+            verb = leading_verb(sql)
             if operation_name == "bigquery_query" and verb and verb != "SELECT":
                 return f"{verb} statement requires human confirmation."
         return None
@@ -98,7 +78,7 @@ class BigQueryToolProvider(ToolProvider):
             "total_bytes_processed": total_processed,
             "total_bytes_billed": total_billed,
             "cache_hit": bool(getattr(res, "cache_hit", False)),
-            "statement_type": str(getattr(res, "statement_type", self._leading_verb(sql) or "SELECT")),
+            "statement_type": str(getattr(res, "statement_type", leading_verb(sql) or "SELECT")),
             "referenced_tables": list(getattr(res, "referenced_tables", ())),
             "schema_fields": list(getattr(res, "schema", getattr(res, "schema_fields", ()))),
             "maximum_bytes_billed": self._maximum_bytes_billed,
@@ -115,7 +95,7 @@ class BigQueryToolProvider(ToolProvider):
         drv = self._resolve_driver()
         effective_ceiling = self._effective_cap(max_bytes_billed, drv.config.maximum_bytes_billed)
 
-        if self._leading_verb(sql) in _MUTATING_VERBS:
+        if leading_verb(sql) in MUTATING_VERBS:
             affected = (
                 await drv.execute(sql, params, maximum_bytes_billed=effective_ceiling)
                 if isinstance(drv, AsyncDatabaseDriver)
@@ -211,14 +191,3 @@ class BigQueryToolProvider(ToolProvider):
         if effective <= 0:
             raise ToolPolicyError("maximum_bytes_billed must be a positive integer")
         return effective
-
-    @staticmethod
-    def _leading_verb(sql: str) -> str:
-        body = sql.rstrip().rstrip(";").rstrip()
-        if ";" in body:
-            raise ToolPolicyError(
-                "Multi-statement SQL is not allowed; submit one statement per call and pass values "
-                "containing ';' as query parameters"
-            )
-        cleaned = _LEADING_COMMENT_RE.sub("", body).lstrip(" (;\t\r\n")
-        return cleaned.split(None, 1)[0].rstrip(";(,").upper() if cleaned else ""

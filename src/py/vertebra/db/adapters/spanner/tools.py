@@ -3,41 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.db.adapters._gcp import MUTATING_VERBS, leading_verb
 from vertebra.db.adapters.spanner.mutations import StalenessBound
 from vertebra.db.driver import AsyncDatabaseDriver
 from vertebra.db.registry import DatabaseRegistry, provide_driver
-from vertebra.typing import ToolPolicyError, ToolProvider
+from vertebra.typing import ToolProvider
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.spanner.config import SpannerConfig
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
 
 __all__ = ("SpannerToolProvider",)
-
-_MUTATING_VERBS = frozenset(
-    {
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "MERGE",
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "TRUNCATE",
-        "EXECUTE",
-        "CALL",
-        "GRANT",
-        "REVOKE",
-        "EXPORT",
-        "LOAD",
-    }
-)
-_DDL_VERBS = frozenset({"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE"})
-_LEADING_COMMENT_RE = re.compile(r"^\s*(?:--[^\n]*(?:\n|$)\s*|#[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*)+", re.DOTALL)
 
 
 class SpannerToolProvider(ToolProvider):
@@ -69,7 +48,7 @@ class SpannerToolProvider(ToolProvider):
             sql = arguments.get("sql")
             if not isinstance(sql, str) or not sql.strip():
                 return None
-            verb = self._leading_verb(sql)
+            verb = leading_verb(sql)
             if verb and verb != "SELECT":
                 return f"{verb} statement requires human confirmation."
         return None
@@ -82,8 +61,8 @@ class SpannerToolProvider(ToolProvider):
     ) -> dict[str, Any]:
         """Execute a governed Cloud Spanner query using lock-free ReadOnly snapshots for SELECTs."""
         drv = self._resolve_driver()
-        verb = self._leading_verb(sql)
-        if verb in _MUTATING_VERBS:
+        verb = leading_verb(sql)
+        if verb in MUTATING_VERBS:
             if verb in _DDL_VERBS:
                 op_meta = (
                     await drv.update_ddl([sql])
@@ -204,13 +183,5 @@ class SpannerToolProvider(ToolProvider):
             "AsyncSpannerDriver | SyncSpannerDriver", provide_driver(self._config or "default", registry=self._registry)
         )
 
-    @staticmethod
-    def _leading_verb(sql: str) -> str:
-        body = sql.rstrip().rstrip(";").rstrip()
-        if ";" in body:
-            raise ToolPolicyError(
-                "Multi-statement SQL is not allowed; submit one statement per call and pass values "
-                "containing ';' as query parameters"
-            )
-        cleaned = _LEADING_COMMENT_RE.sub("", body).lstrip(" (;\t\r\n")
-        return cleaned.split(None, 1)[0].rstrip(";(,").upper() if cleaned else ""
+
+_DDL_VERBS = frozenset({"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE"})
