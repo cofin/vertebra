@@ -304,6 +304,10 @@ class SyncSQLDriverProtocol(Protocol):
     dialect: str
     closed: bool
 
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Create a PEP 249 cursor for this driver."""
+        ...
+
     def execute(
         self,
         sql: str,
@@ -603,21 +607,21 @@ def _build_driver(
     broker: Any,
     share_pool: bool,
     lease_managed: bool,
-) -> tuple[SyncSQLDriverProtocol, bool]:
+) -> tuple[Any, bool]:
     """Construct or acquire a synchronous driver for config inside PEP 249 error translation."""
     try:
         has_shared_key = config.pool_key() is not None
         has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
         if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-            driver = DatabaseRegistry.default().get_shared_sync_driver(cast("Any", config))
-            return cast("SyncSQLDriverProtocol", driver), False
+            driver = DatabaseRegistry.default().get_shared_sync_driver(config)
+            return driver, False
         target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
         build_fn = getattr(config, "build_sync_driver", None)
         if not callable(build_fn):
             msg = f"{type(config).__name__} does not support synchronous DBAPI connections"
             raise InterfaceError(msg)
         driver = build_fn(target_registry)
-        return cast("SyncSQLDriverProtocol", driver), True
+        return driver, True
     except Exception as exc:
         mapped = _connect_error(exc)
         if mapped is None:
@@ -643,7 +647,7 @@ def _apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
 _POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})
 
 
-class _BaseDBAPIConnection:
+class _BaseDBAPIConnection[TDriver]:
     """Shared PEP 249 connection state, property accessors, and lazy cursor binding."""
 
     __slots__ = (
@@ -659,7 +663,7 @@ class _BaseDBAPIConnection:
         "closed",
     )
 
-    _driver: Any
+    _driver: TDriver | None
     cursor: Callable[..., Any]
 
     def _init_connection(
@@ -791,7 +795,7 @@ class _BaseDBAPIConnection:
             raise InterfaceError("Cannot operate on a closed connection.")
 
 
-class SyncDBAPIConnection(_BaseDBAPIConnection):
+class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
     """Standalone synchronous PEP 249 connection backed by Vertebra native drivers."""
 
     __slots__ = ("_aggregates", "_collations", "_functions", "cursor")
@@ -825,7 +829,7 @@ class SyncDBAPIConnection(_BaseDBAPIConnection):
     @property
     def driver(self) -> SyncSQLDriverProtocol | None:
         """Return the active underlying driver instance."""
-        return cast("SyncSQLDriverProtocol | None", self._driver)
+        return self._driver
 
     def _set_autocommit_value(self, value: bool) -> None:
         if value and self._transaction_open():

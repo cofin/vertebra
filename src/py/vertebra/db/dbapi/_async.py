@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from vertebra.db.dbapi._sync import (
     InterfaceError,
@@ -27,6 +27,10 @@ class AsyncSQLDriverProtocol(Protocol):
 
     dialect: str
     closed: bool
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Create an asynchronous PEP 249 cursor for this driver."""
+        ...
 
     async def execute(
         self,
@@ -67,21 +71,21 @@ def _build_async_driver(
     broker: Any,
     share_pool: bool,
     lease_managed: bool,
-) -> tuple[AsyncSQLDriverProtocol, bool]:
+) -> tuple[Any, bool]:
     """Construct or acquire an asynchronous driver for config inside PEP 249 error translation."""
     try:
         has_shared_key = config.pool_key() is not None
         has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
         if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-            driver = DatabaseRegistry.default().get_shared_driver(cast("Any", config))
-            return cast("AsyncSQLDriverProtocol", driver), False
+            driver = DatabaseRegistry.default().get_shared_driver(config)
+            return driver, False
         target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
         build_fn = getattr(config, "build_async_driver", None)
         if not callable(build_fn):
             msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
             raise InterfaceError(msg)
         driver = build_fn(target_registry)
-        return cast("AsyncSQLDriverProtocol", driver), True
+        return driver, True
     except Exception as exc:
         mapped = _connect_error(exc)
         if mapped is None:
@@ -89,7 +93,7 @@ def _build_async_driver(
         raise mapped from exc
 
 
-class AsyncDBAPIConnection(_BaseDBAPIConnection):
+class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
     """Standalone asynchronous PEP 249 connection backed by Vertebra async drivers."""
 
     __slots__ = ("cursor",)
@@ -120,7 +124,7 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection):
     @property
     def driver(self) -> AsyncSQLDriverProtocol | None:
         """Return the active asynchronous driver."""
-        return cast("AsyncSQLDriverProtocol | None", self._driver)
+        return self._driver
 
     def __getattr__(self, name: str) -> Any:
         if self._driver is not None and hasattr(self._driver, name):
