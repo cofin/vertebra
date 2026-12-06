@@ -426,13 +426,12 @@ def test_arrow_cursor_propagates_real_named_allocation_failure(monkeypatch: pyte
         ArrowCursor.from_rows([{"id": 1}], threshold_rows=1)
 
 
-@pytest.mark.parametrize("missing", ["pyarrow", "vertebra._vertebra"])
-def test_arrow_cursor_requires_optional_dependencies(missing: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """IPC requires its codec and threshold-selected SHM requires the native cursor."""
+def test_arrow_cursor_requires_optional_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """IPC serialization from rows requires optional pyarrow."""
     arrow_mod_any: Any = arrow_module
     original = arrow_mod_any.import_optional
-    monkeypatch.setattr(arrow_module, "import_optional", lambda name: None if name == missing else original(name))
-    with pytest.raises(MissingDependencyError, match=missing):
+    monkeypatch.setattr(arrow_module, "import_optional", lambda name: None if name == "pyarrow" else original(name))
+    with pytest.raises(MissingDependencyError, match="pyarrow"):
         ArrowCursor.from_rows([{"id": 1}], threshold_rows=1)
 
 
@@ -441,9 +440,7 @@ def test_arrow_cursor_requires_optional_dependencies(missing: str, monkeypatch: 
     [
         ("to_arrow_table", ("pyarrow",), "pyarrow"),
         ("to_polars", ("polars",), "polars"),
-        ("to_polars", ("pyarrow", "vertebra._vertebra"), "vertebra._vertebra"),
         ("write_arrow_shm", ("pyarrow",), "pyarrow"),
-        ("read_arrow_shm", ("pyarrow", "vertebra._vertebra"), "vertebra._vertebra"),
     ],
 )
 def test_arrow_helpers_require_optional_dependencies(
@@ -452,7 +449,7 @@ def test_arrow_helpers_require_optional_dependencies(
     expected_match: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Arrow conversion and SHM helpers fail loudly with MissingDependencyError when required backends are absent."""
+    """Arrow conversion helpers fail loudly with MissingDependencyError when optional codecs are absent."""
     table = pa.Table.from_pydict({"id": [1], "name": ["alpha"]})
     ipc_bytes = arrow_module.write_arrow_shm(table)
     cursor = arrow_module.read_arrow_shm(ipc_bytes)
@@ -475,10 +472,8 @@ def test_arrow_helpers_require_optional_dependencies(
             cursor.to_arrow_table()
         elif operation == "to_polars":
             cursor.to_polars()
-        elif operation == "write_arrow_shm":
-            arrow_module.write_arrow_shm(table)
         else:
-            arrow_module.read_arrow_shm(ipc_bytes)
+            arrow_module.write_arrow_shm(table)
 
 
 @pytest.mark.parametrize("source_kind", ["raw_ipc_cursor", "read_arrow_shm"])
