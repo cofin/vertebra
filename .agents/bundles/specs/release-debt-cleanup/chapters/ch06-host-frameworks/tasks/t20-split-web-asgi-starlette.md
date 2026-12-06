@@ -6,7 +6,7 @@ title: "Split _web/asgi_starlette.py by concern"
 description: "Pure move of the shared Starlette and FastAPI helpers into _web/state.py, _web/offload.py, _web/vite.py, and _web/docs.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -38,13 +38,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: d4440eeb
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "_web/asgi_starlette.py split into state/offload/vite/docs and deleted (0 refs), 281 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: d4440eeb
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

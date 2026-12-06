@@ -6,7 +6,7 @@ title: "Move Django wrapper ping into the mixin"
 description: "Pin each Django engine's is_usable ping with a test, then move the five copies of is_usable and _set_autocommit into DatabaseWrapperMixin with a per-engine ping_sql attribute."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: f00c8803
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "is_usable/_set_autocommit on DatabaseWrapperMixin, Oracle SELECT 1 FROM DUAL pinned before/after, 157 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: f00c8803
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

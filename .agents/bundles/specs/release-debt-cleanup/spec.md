@@ -20,13 +20,13 @@ chapters:
   - ch11-tests-core
   - ch12-tooling-enforcement
 current_chapter: ch06-host-frameworks
-current_task: "ch06-host-frameworks:t01"
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: ac968dab
+last_verified_checkpoint: 3e47ca0c
 last_reviewed_chapter: ch02-framework
 last_reviewed_commit: ac968dab
 created_at: "2026-12-06T02:05:00Z"
@@ -332,7 +332,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [ ] ch03-data-plane — Broker, Drivers, Dialers, Cache, and Storage ([chapters/ch03-data-plane/spec.md](chapters/ch03-data-plane/spec.md))
 - [ ] ch04-db-adapters — Database Adapters ([chapters/ch04-db-adapters/spec.md](chapters/ch04-db-adapters/spec.md))
 - [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
-- [ ] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
+- [~] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
 - [ ] ch07-agent — Agent and Embeddings ([chapters/ch07-agent/spec.md](chapters/ch07-agent/spec.md))
 - [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
 - [ ] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))

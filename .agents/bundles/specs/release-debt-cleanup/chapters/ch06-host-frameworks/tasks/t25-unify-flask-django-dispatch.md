@@ -6,7 +6,7 @@ title: "Unify Flask fast-path dispatch with Django"
 description: "Move dispatch_wsgi and dispatch_async onto the shared WSGI base so Flask uses http_status_line and passes query string and headers, as approved under PA-17."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -38,13 +38,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: 3e47ca0c
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-17 Flask/Django WSGI+ASGI dispatch unified on WsgiFastPathBase, wsgi_environ_items 24.5k ops/s, 183 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: 3e47ca0c
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md
