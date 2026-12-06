@@ -782,7 +782,7 @@ def submit_raw_response(
     body: Buffer,
     flags: int = ...,
     slot_capacity: int = 16384,
-) -> list[bytes]: ...
+) -> None: ...
 def submit_response_raw(
     request_id: int,
     status: int,

@@ -281,7 +281,6 @@ class AsgiRunner:
         "_app",
         "_dispatch_app",
         "_fastpath",
-        "_last_trailer_frames",
         "_lifespan_state",
         "_loop",
         "_mount_prefix",
@@ -323,7 +322,6 @@ class AsgiRunner:
         self._owned_pool: EventLoopPool | None = None
         self._lifespan_state: dict[str, Any] = lifespan_state if lifespan_state is not None else {}
         self._on_chunk = on_chunk
-        self._last_trailer_frames: list[bytes] = []
 
     @property
     def __vertebra_fastpath_attached__(self) -> bool:
@@ -348,11 +346,6 @@ class AsgiRunner:
     def mount_prefix(self) -> str:
         """Return the normalized mount prefix."""
         return self._mount_prefix
-
-    @property
-    def last_trailer_frames(self) -> list[bytes]:
-        """Return the most recent encoded trailer frames emitted via submit_raw_response."""
-        return self._last_trailer_frames
 
     async def run_single(self, request: Request) -> AsgiResponse:
         """Drive ``self._app`` for a single request and return its ``AsgiResponse``."""
@@ -583,7 +576,7 @@ class AsgiRunner:
             return request.body or b""
 
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
-        """Encode and submit trailing HTTP headers via ``submit_raw_response``."""
+        """Submit trailing HTTP headers via ``submit_raw_response``."""
         req_id = resp.request_id or request_id
         trailer_pairs = [
             (
@@ -592,7 +585,7 @@ class AsgiRunner:
             )
             for k, v in resp.trailers
         ]
-        self._last_trailer_frames = _native_submit_raw_response(
+        _native_submit_raw_response(
             req_id,
             resp.status,
             trailer_pairs,
