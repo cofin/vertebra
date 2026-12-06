@@ -42,7 +42,7 @@ All SQL and analytical drivers pair a configuration struct with sync and async d
 
 - **Statements and tuples**: Execute DML statements, batch parameter sets, or fetch raw tuple rows with optional column metadata.
 - **PEP 249 cursors**: Calling `driver.cursor()` returns a standard database cursor returning tuple rows; async drivers expose awaitable cursor methods.
-- **Typed rows and scalars**: Query methods decode rows directly into a target `schema_type` model. Single-row queries raise `NotFoundError` when zero rows match; scalar queries return None for a single SQL NULL.
+- **Typed rows and scalars**: Query methods decode rows directly into a target `schema_type` model and propagate schema or payload decode errors directly. Single-row queries raise `NotFoundError` when zero rows match; scalar queries return None for a single SQL NULL.
 - **Transactions, cancellation, and Arrow**: Use `driver.transaction()` as a context manager, cancel running queries with `cancel()`, and move bulk data with Arrow streaming methods.
 - **Capability protocols**: Use `isinstance` with runtime-checkable protocols on `vertebra.db` (such as `SyncPipelineCapable` and `AsyncPipelineCapable`) to detect optional features like pipelining, notifications, change streams, queue stores, and embedding pushdown.
 - **TLS profile**: PostgreSQL, SQL Server, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768` or `secp384r1`); MySQL/MariaDB and Oracle reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
@@ -295,7 +295,7 @@ Install the `oracle` extra to connect to Oracle without Instant Client:
 - **Target resolution and auth**: `OracleConfig` checks explicit connect descriptors, Cloud Wallet aliases, RAC/Data Guard topology, explicit DSNs, and host/port/service settings in order. Wallet zip archives extract in memory without temporary files. Set `auth_mode="token"` for IAM or OAuth2 bearer authentication.
 - **Reset relay**: Enabled by default (`enable_reset_relay=True`) as a break fallback path. Set it to False to connect directly to the resolved address.
 - **Pooling and DRCP**: Native pools run each physical connection on a dedicated worker thread, support out-of-band cancellation (`QueryCancelledError`), configure DRCP pooling, and piggyback client identifier, module, action, and ECID session metadata without extra round trips.
-- **26ai types and Arrow**: Decodes binary OSON JSON and VECTOR embeddings (FLOAT32, FLOAT64, INT8, BINARY), supports single-round-trip DML RETURNING out-binds, and streams Arrow batches directly.
+- **26ai types and Arrow**: Decodes binary OSON JSON and VECTOR embeddings (FLOAT32, FLOAT64, INT8, BINARY), supports single-round-trip DML RETURNING out-binds (`AsyncOracleDriver.exec_returning`), and streams Arrow batches directly.
 - **Pipelines, VPD tenancy, and notifications**: Pipelines hold an ambient transaction or nested savepoint and commit only when the block exits cleanly. Tenant scopes apply trusted VPD procedures or client identifiers and evict the pooled session if reset fails. Notification sources stream TxEventQ and AQ events with reconnect backoff and liveness probes.
 
 ```python
@@ -405,7 +405,7 @@ async with AsyncSQLiteDriver(config) as driver:
 
 ### Redis and Valkey
 
-Install the `redis` or `valkey` extra for native RESP3 drivers with pipelining, client-side cache tracking invalidation, Sentinel, and Cluster routing.
+Install the `redis` or `valkey` extra for native RESP3 drivers with pipelining, client-side cache tracking invalidation, Sentinel, and Cluster routing (using `hash_slot` for CRC16 slot calculation).
 
 Redis example:
 

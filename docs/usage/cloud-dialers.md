@@ -139,4 +139,4 @@ When a config carries an AWS or Azure token provider and targets a remote server
 | `MySQLConfig` | `ssl_mode=verify-full` | `disable`, `prefer` | `require`, `verify-ca`, `verify-full` |
 | `MSSQLConfig` | `encryption="required"` | unencrypted or login-only encryption, `trust_server_certificate=True` | `required`, `strict` |
 
-Rejected settings raise `ImproperConfigurationError`. Loopback hosts, Unix sockets, and Cloud SQL targets keep their normal defaults so local test servers work. RDS uses the bundled RDS root CAs unless you provide a custom CA; Aurora DSQL and Azure use public roots. On MySQL, `ssl_mode` stores only what you set, while `canonical_ssl_mode` reports the effective mode.
+Rejected settings raise `ImproperConfigurationError`. Loopback hosts, Unix sockets, and Cloud SQL targets keep their normal defaults so local test servers work. RDS uses the bundled RDS root CAs unless you provide a custom CA; Aurora DSQL and Azure use public roots. On MySQL, `ssl_mode` stores only what you set, `canonical_ssl_mode` reports the effective mode, and `parse_dsn_params_sync` / `parse_dsn_params_async` resolve normalized DSN parameters with IAM token refresh.
