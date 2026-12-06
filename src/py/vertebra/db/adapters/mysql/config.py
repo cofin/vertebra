@@ -91,16 +91,6 @@ _DSN_SSL_MODE_PARAMS: tuple[str, ...] = ("ssl_mode", "ssl-mode", "sslmode", "ssl
 _PLAINTEXT_FALLBACK_SSL_MODES = frozenset({"disable", "prefer"})
 
 
-class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True, gc=False):
-    """Parsed components of a `cloudsql://` MySQL DSN."""
-
-    instance: str
-    user: str | None
-    password: str | None
-    database: str | None
-    query: dict[str, list[str]]
-
-
 class MySQLPoolConfig(FrozenBaseStruct, frozen=True, gc=False):
     """Pool configuration for MySQL and MariaDB connections."""
 
@@ -181,162 +171,16 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
     tls_profile: str = "compatible"
     """TLS profile; only `compatible` is available for MySQL and MariaDB connections and `strict` is rejected."""
 
-    @property
-    def effective_direct_dsn(self) -> str:
-        """Return the direct migration DSN, converting plain mysql:// to mysql+vtb://."""
-        if self.dsn.startswith("mysql://"):
-            return "mysql+vtb://" + self.dsn[len("mysql://") :]
-        return self.dsn
-
     def __post_init__(self) -> None:
         """Validate MySQL connection parameters, port bounds, NUL bytes, and TLS settings."""
-        for field_name, val in (
-            ("dsn", self.dsn),
-            ("host", self.host),
-            ("user", self.user),
-            ("database", self.database),
-            ("unix_socket", self.unix_socket),
-            ("ssl_ca", self.ssl_ca),
-            ("ssl_cert", self.ssl_cert),
-            ("ssl_key", self.ssl_key),
-            ("init_command", self.init_command),
-            ("cloud_sql_instance", self.cloud_sql_instance),
-        ):
-            if val is not None and "\x00" in val:
-                msg = f"MySQL {field_name} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
-
-        trimmed_dsn = self.dsn.strip()
-        lower_dsn = trimmed_dsn.lower()
-        if not trimmed_dsn:
-            msg = "MySQL dsn must not be empty"
-            raise ImproperConfigurationError(msg)
-
-        if (
-            lower_dsn in {"memory", ":memory:"}
-            or lower_dsn.startswith("memory://")
-            or "://memory" in lower_dsn
-            or "/:memory:" in lower_dsn
-            or self.database.strip().lower() in {"memory", ":memory:"}
-        ):
-            msg = (
-                "MySQL does not support in-memory ('memory://') execution; configure a MySQL or MariaDB server endpoint"
-            )
-            raise ImproperConfigurationError(msg)
-
-        if not (1 <= self.port <= 65535):
-            msg = f"MySQL port must be in 1..65535, got {self.port}"
-            raise ImproperConfigurationError(msg)
-
-        if self.ssl_mode is not None and self.ssl_mode.strip().lower() not in _ALLOWED_SSL_MODES:
-            msg = (
-                f"Unsupported MySQL ssl_mode '{self.ssl_mode}'; "
-                "expected disable, prefer, require, verify-ca, or verify-full"
-            )
-            raise ImproperConfigurationError(msg)
-
-        msgspec.structs.force_setattr(self, "tls_profile", MySQLCore.normalize_tls_profile(self.tls_profile))
-
-        if self.connect_timeout <= 0 or self.read_timeout <= 0 or self.write_timeout <= 0:
-            msg = "MySQL timeouts must be positive"
-            raise ImproperConfigurationError(msg)
-
-        if self.min_size < 1 or self.max_size < self.min_size:
-            msg = f"Invalid MySQL pool bounds: min_size={self.min_size}, max_size={self.max_size}"
-            raise ImproperConfigurationError(msg)
-
-        if self.statement_cache_size < 0:
-            msg = "MySQL statement_cache_size must be non-negative"
-            raise ImproperConfigurationError(msg)
-
-        ip_upper = self.cloud_sql_ip_type.strip().upper()
-        if ip_upper not in {"PUBLIC", "PRIVATE", "PSC"}:
-            msg = f"Unsupported MySQL cloud_sql_ip_type '{self.cloud_sql_ip_type}'"
-            raise ImproperConfigurationError(msg)
-
-        validate_connector_retry_config(
-            self.connector_retry_count,
-            self.connector_retry_delay,
-            self.connector_retry_max_delay,
-        )
-
-        if self.cloud_sql_instance is not None:
-            stripped_instance = self.cloud_sql_instance.strip()
-            try:
-                CloudSQLInstanceURI.parse(stripped_instance)
-            except ValueError as exc:
-                msg = f"Invalid Cloud SQL instance '{self.cloud_sql_instance}'; expected 'project:region:instance'"
-                raise ImproperConfigurationError(msg) from exc
-            if stripped_instance != self.cloud_sql_instance:
-                msgspec.structs.force_setattr(self, "cloud_sql_instance", stripped_instance)
-
-        if isinstance(self.token_provider, AzureEntraTokenProvider):
-            msgspec.structs.force_setattr(
-                self,
-                "token_provider",
-                self.token_provider.with_default_scope(AZURE_MYSQL_SCOPE),
-            )
-
-        has_dsn_ssl_ca = False
-        if self._is_cloudsql_dsn(trimmed_dsn):
-            parsed_cloudsql = self._parse_cloudsql_dsn(trimmed_dsn)
-            if self.cloud_sql_instance is None:
-                msgspec.structs.force_setattr(self, "cloud_sql_instance", parsed_cloudsql.instance)
-            elif self.cloud_sql_instance != parsed_cloudsql.instance:
-                msg = (
-                    f"Conflicting Cloud SQL instance '{self.cloud_sql_instance}' "
-                    f"does not match DSN instance '{parsed_cloudsql.instance}'"
-                )
-                raise ImproperConfigurationError(msg)
-            query_params = parsed_cloudsql.query
-            for csql_key in ("cloud_sql_instance", "cloudsql_instance"):
-                for raw_query_instance in query_params.get(csql_key, ()):
-                    query_instance = raw_query_instance.strip()
-                    if query_instance != parsed_cloudsql.instance:
-                        msg = (
-                            f"Conflicting Cloud SQL instance '{query_instance}' in query parameter '{csql_key}' "
-                            f"does not match DSN instance '{parsed_cloudsql.instance}'"
-                        )
-                        raise ImproperConfigurationError(msg)
-            has_dsn_ssl_ca = any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
-            for ssl_param in _DSN_SSL_MODE_PARAMS:
-                for raw_ssl_mode in query_params.get(ssl_param, ()):
-                    if raw_ssl_mode.strip().lower() not in _ALLOWED_SSL_MODES:
-                        msg = f"Unsupported MySQL {ssl_param} '{raw_ssl_mode}'"
-                        raise ImproperConfigurationError(msg)
-        elif "://" in trimmed_dsn:
-            parsed = urlsplit(trimmed_dsn)
-            try:
-                dsn_port = parsed.port
-            except ValueError as exc:
-                msg = f"Invalid port in MySQL DSN '{trimmed_dsn}': {exc}"
-                raise ImproperConfigurationError(msg) from exc
-            if dsn_port is not None and not (1 <= dsn_port <= 65535):
-                msg = f"MySQL DSN port must be in 1..65535, got {dsn_port}"
-                raise ImproperConfigurationError(msg)
-            query_params = parse_qs(parsed.query)
-            has_dsn_ssl_ca = any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
-            for ssl_param in _DSN_SSL_MODE_PARAMS:
-                if ssl_param in query_params and query_params[ssl_param][0].strip().lower() not in _ALLOWED_SSL_MODES:
-                    msg = f"Unsupported MySQL {ssl_param} '{query_params[ssl_param][0]}'"
-                    raise ImproperConfigurationError(msg)
-
-        if not self._is_remote_cloud_iam_target():
-            return
-
-        explicit_modes = self._dsn_ssl_modes()
-        if self.ssl_mode is not None:
-            explicit_modes.append(_CANONICAL_SSL_MODE_MAP[self.ssl_mode.strip().lower()])
-        for explicit_mode in explicit_modes:
-            if explicit_mode in _PLAINTEXT_FALLBACK_SSL_MODES:
-                msg = (
-                    f"{type(self.token_provider).__name__} requires TLS on remote hosts "
-                    f"and cannot be used with ssl_mode='{explicit_mode}'"
-                )
-                raise ImproperConfigurationError(msg)
-
-        if isinstance(self.token_provider, AwsRdsIamTokenProvider) and self.ssl_ca is None and not has_dsn_ssl_ca:
-            msgspec.structs.force_setattr(self, "ssl_ca", aws_rds_root_ca_pem())
+        self._validate_nul_bytes()
+        trimmed_dsn = self._validate_dsn_and_port()
+        self._validate_ssl()
+        self._validate_pool()
+        self._validate_cloud_sql()
+        self._normalize_token_provider()
+        has_dsn_ssl_ca = self._resolve_dsn(trimmed_dsn)
+        self._validate_auth(has_dsn_ssl_ca=has_dsn_ssl_ca)
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits credentials and tokens."""
@@ -347,6 +191,13 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
             f"ssl_mode={self.canonical_ssl_mode!r}, password='***', "
             f"token_provider={provider_name!r})"
         )
+
+    @property
+    def effective_direct_dsn(self) -> str:
+        """Return the direct migration DSN, converting plain mysql:// to mysql+vtb://."""
+        if self.dsn.startswith("mysql://"):
+            return "mysql+vtb://" + self.dsn[len("mysql://") :]
+        return self.dsn
 
     @property
     def explicit_ssl_mode(self) -> str | None:
@@ -373,92 +224,6 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if self._is_remote_cloud_iam_target():
             return "verify-full"
         return "require"
-
-    @staticmethod
-    def _is_cloudsql_dsn(dsn: str) -> bool:
-        """Return True when `dsn` uses the `cloudsql://` scheme (case-insensitive)."""
-        return dsn.strip()[:11].lower() == "cloudsql://"
-
-    @staticmethod
-    def _parse_cloudsql_dsn(dsn: str) -> _ParsedCloudSQLDSN:
-        """Parse `cloudsql://[user[:password]@]project:region:instance[/database][?query]`."""
-        trimmed = dsn.strip()
-        if trimmed[:11].lower() != "cloudsql://":
-            msg = f"Invalid Cloud SQL MySQL DSN '{dsn}'; expected 'cloudsql://' scheme"
-            raise ImproperConfigurationError(msg)
-        rest = trimmed[11:]
-        without_fragment, _, _ = rest.partition("#")
-        target, _, raw_query = without_fragment.partition("?")
-        query = parse_qs(raw_query) if raw_query else {}
-        authority, path_sep, raw_path = target.partition("/")
-        userinfo, at_sep, raw_instance = authority.rpartition("@")
-        if at_sep:
-            raw_user, colon_sep, raw_password = userinfo.partition(":")
-            decoded_user = unquote(raw_user)
-            user: str | None = decoded_user or None
-            password: str | None = unquote(raw_password) if colon_sep else None
-        else:
-            user = None
-            password = None
-            raw_instance = authority
-        decoded_db = unquote(raw_path.lstrip("/")) if path_sep else ""
-        database: str | None = decoded_db or None
-        for field_name, val in (("user", user), ("password", password), ("database", database)):
-            if val is not None and "\x00" in val:
-                msg = f"MySQL {field_name} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
-        if database is not None and database.strip().lower() in {"memory", ":memory:"}:
-            msg = (
-                "MySQL does not support in-memory ('memory://') execution; configure a MySQL or MariaDB server endpoint"
-            )
-            raise ImproperConfigurationError(msg)
-        instance = raw_instance.strip()
-        try:
-            CloudSQLInstanceURI.parse(instance)
-        except ValueError as exc:
-            msg = f"Invalid Cloud SQL instance '{instance}'; expected 'project:region:instance'"
-            raise ImproperConfigurationError(msg) from exc
-        return _ParsedCloudSQLDSN(
-            instance=instance,
-            user=user,
-            password=password,
-            database=database,
-            query=query,
-        )
-
-    def _dsn_query(self) -> dict[str, list[str]]:
-        dsn = self.dsn.strip()
-        if self._is_cloudsql_dsn(dsn):
-            return self._parse_cloudsql_dsn(dsn).query
-        if "://" not in dsn or dsn == _DEFAULT_DSN:
-            return {}
-        return parse_qs(urlsplit(dsn).query)
-
-    def _dsn_ssl_modes(self) -> list[str]:
-        """Return every recognized DSN SSL mode in `ssl_mode`, `ssl-mode`, `sslmode`, `ssl` precedence order."""
-        query = self._dsn_query()
-        modes: list[str] = []
-        for ssl_param in _DSN_SSL_MODE_PARAMS:
-            if ssl_param in query:
-                canonical = _CANONICAL_SSL_MODE_MAP.get(query[ssl_param][0].strip().lower())
-                if canonical is not None:
-                    modes.append(canonical)
-        return modes
-
-    def _is_remote_cloud_iam_target(self) -> bool:
-        """Return True for an AWS RDS or Azure Entra token provider on a non-loopback TCP endpoint."""
-        if not isinstance(self.token_provider, AwsRdsIamTokenProvider | AzureEntraTokenProvider):
-            return False
-        dsn = self.dsn.strip()
-        if self.cloud_sql_instance is not None or self._is_cloudsql_dsn(dsn):
-            return False
-        if self.unix_socket is not None:
-            return False
-        query = self._dsn_query()
-        if "unix_socket" in query or "socket" in query:
-            return False
-        dsn_host = urlsplit(dsn).hostname if "://" in dsn and dsn != _DEFAULT_DSN else None
-        return not is_loopback_host(dsn_host or self.host)
 
     @classmethod
     def from_url(cls, url: str, **overrides: Any) -> Self:
@@ -565,51 +330,6 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
                 params["password"] = iam_token
         return params
 
-    def _parse_dsn_fields(self) -> dict[str, Any]:
-        if self._is_cloudsql_dsn(self.dsn):
-            parsed_cloudsql = self._parse_cloudsql_dsn(self.dsn)
-            query = parsed_cloudsql.query
-            host = self.host
-            port = self.port
-            user = parsed_cloudsql.user if parsed_cloudsql.user is not None else self.user
-            password = parsed_cloudsql.password if parsed_cloudsql.password is not None else self.password
-            database = parsed_cloudsql.database if parsed_cloudsql.database is not None else self.database
-        else:
-            parsed = urlparse(self.dsn)
-            has_dsn = bool(self.dsn and self.dsn != _DEFAULT_DSN)
-            query = parse_qs(parsed.query)
-            host = (parsed.hostname or self.host) if has_dsn else self.host
-            port = (parsed.port or self.port) if has_dsn else self.port
-            user = (unquote(parsed.username) if parsed.username else self.user) if has_dsn else self.user
-            password = (
-                (unquote(parsed.password) if parsed.password is not None else self.password)
-                if has_dsn
-                else self.password
-            )
-            database = (parsed.path.lstrip("/") or self.database) if has_dsn else self.database
-        ssl_mode = self.canonical_ssl_mode
-        unix_socket = self.unix_socket
-        if unix_socket is None and "unix_socket" in query:
-            unix_socket = query["unix_socket"][0]
-        elif unix_socket is None and "socket" in query:
-            unix_socket = query["socket"][0]
-        return {
-            "host": host,
-            "port": int(port),
-            "user": user,
-            "password": password,
-            "database": database,
-            "charset": query.get("charset", [self.charset])[0],
-            "autocommit": self.autocommit,
-            "connect_timeout": self.connect_timeout,
-            "read_timeout": self.read_timeout,
-            "write_timeout": self.write_timeout,
-            "ssl_mode": ssl_mode,
-            "unix_socket": unix_socket,
-            "cloud_sql_instance": self.cloud_sql_instance,
-            "statement_cache_size": self.statement_cache_size,
-        }
-
     def to_cloud_dialer_config(self) -> CloudSQLConfig | None:
         """Return a `CloudSQLConfig` when `cloud_sql_instance` is set, else `None`."""
         if not self.cloud_sql_instance:
@@ -661,7 +381,315 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         """Instantiate `AsyncMySQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
         return build_dialer_driver(self, registry, sync=False)
 
+    def _validate_nul_bytes(self) -> None:
+        """Reject NUL bytes in string connection fields."""
+        for field_name, val in (
+            ("dsn", self.dsn),
+            ("host", self.host),
+            ("user", self.user),
+            ("database", self.database),
+            ("unix_socket", self.unix_socket),
+            ("ssl_ca", self.ssl_ca),
+            ("ssl_cert", self.ssl_cert),
+            ("ssl_key", self.ssl_key),
+            ("init_command", self.init_command),
+            ("cloud_sql_instance", self.cloud_sql_instance),
+        ):
+            if val is not None and "\x00" in val:
+                msg = f"MySQL {field_name} must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+
+    def _validate_dsn_and_port(self) -> str:
+        """Validate non-empty, non-in-memory DSN and TCP port bounds, returning the stripped DSN."""
+        trimmed_dsn = self.dsn.strip()
+        lower_dsn = trimmed_dsn.lower()
+        if not trimmed_dsn:
+            msg = "MySQL dsn must not be empty"
+            raise ImproperConfigurationError(msg)
+
+        if (
+            lower_dsn in {"memory", ":memory:"}
+            or lower_dsn.startswith("memory://")
+            or "://memory" in lower_dsn
+            or "/:memory:" in lower_dsn
+            or self.database.strip().lower() in {"memory", ":memory:"}
+        ):
+            msg = (
+                "MySQL does not support in-memory ('memory://') execution; configure a MySQL or MariaDB server endpoint"
+            )
+            raise ImproperConfigurationError(msg)
+
+        if not (1 <= self.port <= 65535):
+            msg = f"MySQL port must be in 1..65535, got {self.port}"
+            raise ImproperConfigurationError(msg)
+
+        return trimmed_dsn
+
+    def _validate_ssl(self) -> None:
+        """Validate `ssl_mode` and normalize `tls_profile`."""
+        if self.ssl_mode is not None and self.ssl_mode.strip().lower() not in _ALLOWED_SSL_MODES:
+            msg = (
+                f"Unsupported MySQL ssl_mode '{self.ssl_mode}'; "
+                "expected disable, prefer, require, verify-ca, or verify-full"
+            )
+            raise ImproperConfigurationError(msg)
+
+        msgspec.structs.force_setattr(self, "tls_profile", MySQLCore.normalize_tls_profile(self.tls_profile))
+
+    def _validate_pool(self) -> None:
+        """Validate timeouts, pool sizing bounds, and statement cache capacity."""
+        if self.connect_timeout <= 0 or self.read_timeout <= 0 or self.write_timeout <= 0:
+            msg = "MySQL timeouts must be positive"
+            raise ImproperConfigurationError(msg)
+
+        if self.min_size < 1 or self.max_size < self.min_size:
+            msg = f"Invalid MySQL pool bounds: min_size={self.min_size}, max_size={self.max_size}"
+            raise ImproperConfigurationError(msg)
+
+        if self.statement_cache_size < 0:
+            msg = "MySQL statement_cache_size must be non-negative"
+            raise ImproperConfigurationError(msg)
+
+    def _validate_cloud_sql(self) -> None:
+        """Validate Cloud SQL IP type, connector retry parameters, and instance URI."""
+        ip_upper = self.cloud_sql_ip_type.strip().upper()
+        if ip_upper not in {"PUBLIC", "PRIVATE", "PSC"}:
+            msg = f"Unsupported MySQL cloud_sql_ip_type '{self.cloud_sql_ip_type}'"
+            raise ImproperConfigurationError(msg)
+
+        validate_connector_retry_config(
+            self.connector_retry_count,
+            self.connector_retry_delay,
+            self.connector_retry_max_delay,
+        )
+
+        if self.cloud_sql_instance is not None:
+            stripped_instance = self.cloud_sql_instance.strip()
+            try:
+                CloudSQLInstanceURI.parse(stripped_instance)
+            except ValueError as exc:
+                msg = f"Invalid Cloud SQL instance '{self.cloud_sql_instance}'; expected 'project:region:instance'"
+                raise ImproperConfigurationError(msg) from exc
+            if stripped_instance != self.cloud_sql_instance:
+                msgspec.structs.force_setattr(self, "cloud_sql_instance", stripped_instance)
+
+    def _normalize_token_provider(self) -> None:
+        """Attach the default Azure MySQL scope when `token_provider` is an Azure Entra provider."""
+        if isinstance(self.token_provider, AzureEntraTokenProvider):
+            msgspec.structs.force_setattr(
+                self,
+                "token_provider",
+                self.token_provider.with_default_scope(AZURE_MYSQL_SCOPE),
+            )
+
+    def _resolve_dsn(self, trimmed_dsn: str) -> bool:
+        """Validate DSN URI and query parameters, returning whether the DSN sets an SSL CA."""
+        if self._is_cloudsql_dsn(trimmed_dsn):
+            return self._resolve_cloud_sql_dsn(trimmed_dsn)
+        if "://" in trimmed_dsn:
+            return self._validate_url_dsn(trimmed_dsn)
+        return False
+
+    def _resolve_cloud_sql_dsn(self, trimmed_dsn: str) -> bool:
+        """Resolve `cloudsql://` DSN instance and validate its query parameters."""
+        parsed_cloudsql = self._parse_cloudsql_dsn(trimmed_dsn)
+        if self.cloud_sql_instance is None:
+            msgspec.structs.force_setattr(self, "cloud_sql_instance", parsed_cloudsql.instance)
+        elif self.cloud_sql_instance != parsed_cloudsql.instance:
+            msg = (
+                f"Conflicting Cloud SQL instance '{self.cloud_sql_instance}' "
+                f"does not match DSN instance '{parsed_cloudsql.instance}'"
+            )
+            raise ImproperConfigurationError(msg)
+        query_params = parsed_cloudsql.query
+        for csql_key in ("cloud_sql_instance", "cloudsql_instance"):
+            for raw_query_instance in query_params.get(csql_key, ()):
+                query_instance = raw_query_instance.strip()
+                if query_instance != parsed_cloudsql.instance:
+                    msg = (
+                        f"Conflicting Cloud SQL instance '{query_instance}' in query parameter '{csql_key}' "
+                        f"does not match DSN instance '{parsed_cloudsql.instance}'"
+                    )
+                    raise ImproperConfigurationError(msg)
+        for ssl_param in _DSN_SSL_MODE_PARAMS:
+            for raw_ssl_mode in query_params.get(ssl_param, ()):
+                if raw_ssl_mode.strip().lower() not in _ALLOWED_SSL_MODES:
+                    msg = f"Unsupported MySQL {ssl_param} '{raw_ssl_mode}'"
+                    raise ImproperConfigurationError(msg)
+        return any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
+
+    def _validate_url_dsn(self, trimmed_dsn: str) -> bool:
+        """Validate standard `scheme://` DSN port and SSL query parameters."""
+        parsed = urlsplit(trimmed_dsn)
+        try:
+            dsn_port = parsed.port
+        except ValueError as exc:
+            msg = f"Invalid port in MySQL DSN '{trimmed_dsn}': {exc}"
+            raise ImproperConfigurationError(msg) from exc
+        if dsn_port is not None and not (1 <= dsn_port <= 65535):
+            msg = f"MySQL DSN port must be in 1..65535, got {dsn_port}"
+            raise ImproperConfigurationError(msg)
+        query_params = parse_qs(parsed.query)
+        for ssl_param in _DSN_SSL_MODE_PARAMS:
+            if ssl_param in query_params and query_params[ssl_param][0].strip().lower() not in _ALLOWED_SSL_MODES:
+                msg = f"Unsupported MySQL {ssl_param} '{query_params[ssl_param][0]}'"
+                raise ImproperConfigurationError(msg)
+        return any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
+
+    def _validate_auth(self, *, has_dsn_ssl_ca: bool) -> None:
+        """Enforce TLS and default AWS RDS CA bundle for remote cloud IAM token providers."""
+        if not self._is_remote_cloud_iam_target():
+            return
+
+        explicit_modes = self._dsn_ssl_modes()
+        if self.ssl_mode is not None:
+            explicit_modes.append(_CANONICAL_SSL_MODE_MAP[self.ssl_mode.strip().lower()])
+        for explicit_mode in explicit_modes:
+            if explicit_mode in _PLAINTEXT_FALLBACK_SSL_MODES:
+                msg = (
+                    f"{type(self.token_provider).__name__} requires TLS on remote hosts "
+                    f"and cannot be used with ssl_mode='{explicit_mode}'"
+                )
+                raise ImproperConfigurationError(msg)
+
+        if isinstance(self.token_provider, AwsRdsIamTokenProvider) and self.ssl_ca is None and not has_dsn_ssl_ca:
+            msgspec.structs.force_setattr(self, "ssl_ca", aws_rds_root_ca_pem())
+
+    @staticmethod
+    def _is_cloudsql_dsn(dsn: str) -> bool:
+        """Return True when `dsn` uses the `cloudsql://` scheme (case-insensitive)."""
+        return dsn.strip()[:11].lower() == "cloudsql://"
+
+    @staticmethod
+    def _parse_cloudsql_dsn(dsn: str) -> _ParsedCloudSQLDSN:
+        """Parse `cloudsql://[user[:password]@]project:region:instance[/database][?query]`."""
+        trimmed = dsn.strip()
+        if trimmed[:11].lower() != "cloudsql://":
+            msg = f"Invalid Cloud SQL MySQL DSN '{dsn}'; expected 'cloudsql://' scheme"
+            raise ImproperConfigurationError(msg)
+        rest = trimmed[11:]
+        without_fragment, _, _ = rest.partition("#")
+        target, _, raw_query = without_fragment.partition("?")
+        query = parse_qs(raw_query) if raw_query else {}
+        authority, path_sep, raw_path = target.partition("/")
+        userinfo, at_sep, raw_instance = authority.rpartition("@")
+        if at_sep:
+            raw_user, colon_sep, raw_password = userinfo.partition(":")
+            decoded_user = unquote(raw_user)
+            user: str | None = decoded_user or None
+            password: str | None = unquote(raw_password) if colon_sep else None
+        else:
+            user = None
+            password = None
+            raw_instance = authority
+        decoded_db = unquote(raw_path.lstrip("/")) if path_sep else ""
+        database: str | None = decoded_db or None
+        for field_name, val in (("user", user), ("password", password), ("database", database)):
+            if val is not None and "\x00" in val:
+                msg = f"MySQL {field_name} must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+        if database is not None and database.strip().lower() in {"memory", ":memory:"}:
+            msg = (
+                "MySQL does not support in-memory ('memory://') execution; configure a MySQL or MariaDB server endpoint"
+            )
+            raise ImproperConfigurationError(msg)
+        instance = raw_instance.strip()
+        try:
+            CloudSQLInstanceURI.parse(instance)
+        except ValueError as exc:
+            msg = f"Invalid Cloud SQL instance '{instance}'; expected 'project:region:instance'"
+            raise ImproperConfigurationError(msg) from exc
+        return _ParsedCloudSQLDSN(
+            instance=instance,
+            user=user,
+            password=password,
+            database=database,
+            query=query,
+        )
+
+    def _dsn_query(self) -> dict[str, list[str]]:
+        """Return parsed query parameters from `dsn` when it carries a URI scheme."""
+        dsn = self.dsn.strip()
+        if self._is_cloudsql_dsn(dsn):
+            return self._parse_cloudsql_dsn(dsn).query
+        if "://" not in dsn or dsn == _DEFAULT_DSN:
+            return {}
+        return parse_qs(urlsplit(dsn).query)
+
+    def _dsn_ssl_modes(self) -> list[str]:
+        """Return every recognized DSN SSL mode in `ssl_mode`, `ssl-mode`, `sslmode`, `ssl` precedence order."""
+        query = self._dsn_query()
+        modes: list[str] = []
+        for ssl_param in _DSN_SSL_MODE_PARAMS:
+            if ssl_param in query:
+                canonical = _CANONICAL_SSL_MODE_MAP.get(query[ssl_param][0].strip().lower())
+                if canonical is not None:
+                    modes.append(canonical)
+        return modes
+
+    def _is_remote_cloud_iam_target(self) -> bool:
+        """Return True for an AWS RDS or Azure Entra token provider on a non-loopback TCP endpoint."""
+        if not isinstance(self.token_provider, AwsRdsIamTokenProvider | AzureEntraTokenProvider):
+            return False
+        dsn = self.dsn.strip()
+        if self.cloud_sql_instance is not None or self._is_cloudsql_dsn(dsn):
+            return False
+        if self.unix_socket is not None:
+            return False
+        query = self._dsn_query()
+        if "unix_socket" in query or "socket" in query:
+            return False
+        dsn_host = urlsplit(dsn).hostname if "://" in dsn and dsn != _DEFAULT_DSN else None
+        return not is_loopback_host(dsn_host or self.host)
+
+    def _parse_dsn_fields(self) -> dict[str, Any]:
+        """Extract normalized host, port, credential, and option fields from `dsn` and struct attributes."""
+        if self._is_cloudsql_dsn(self.dsn):
+            parsed_cloudsql = self._parse_cloudsql_dsn(self.dsn)
+            query = parsed_cloudsql.query
+            host = self.host
+            port = self.port
+            user = parsed_cloudsql.user if parsed_cloudsql.user is not None else self.user
+            password = parsed_cloudsql.password if parsed_cloudsql.password is not None else self.password
+            database = parsed_cloudsql.database if parsed_cloudsql.database is not None else self.database
+        else:
+            parsed = urlparse(self.dsn)
+            has_dsn = bool(self.dsn and self.dsn != _DEFAULT_DSN)
+            query = parse_qs(parsed.query)
+            host = (parsed.hostname or self.host) if has_dsn else self.host
+            port = (parsed.port or self.port) if has_dsn else self.port
+            user = (unquote(parsed.username) if parsed.username else self.user) if has_dsn else self.user
+            password = (
+                (unquote(parsed.password) if parsed.password is not None else self.password)
+                if has_dsn
+                else self.password
+            )
+            database = (parsed.path.lstrip("/") or self.database) if has_dsn else self.database
+        ssl_mode = self.canonical_ssl_mode
+        unix_socket = self.unix_socket
+        if unix_socket is None and "unix_socket" in query:
+            unix_socket = query["unix_socket"][0]
+        elif unix_socket is None and "socket" in query:
+            unix_socket = query["socket"][0]
+        return {
+            "host": host,
+            "port": int(port),
+            "user": user,
+            "password": password,
+            "database": database,
+            "charset": query.get("charset", [self.charset])[0],
+            "autocommit": self.autocommit,
+            "connect_timeout": self.connect_timeout,
+            "read_timeout": self.read_timeout,
+            "write_timeout": self.write_timeout,
+            "ssl_mode": ssl_mode,
+            "unix_socket": unix_socket,
+            "cloud_sql_instance": self.cloud_sql_instance,
+            "statement_cache_size": self.statement_cache_size,
+        }
+
     def _build_iam_options(self) -> dict[str, str]:
+        """Build GCP IAM token cache options from struct fields and `iam_auth_options`."""
         opts = dict(self.iam_auth_options)
         if self.credentials_path and "credentials_path" not in opts:
             opts["credentials_path"] = self.credentials_path
@@ -722,3 +750,13 @@ def is_mysql_auth_rejection(exc: BaseException) -> bool:
         or "rsa full authentication failed" in detail
         or "authentication failed" in detail
     )
+
+
+class _ParsedCloudSQLDSN(msgspec.Struct, frozen=True, gc=False):
+    """Parsed components of a `cloudsql://` MySQL DSN."""
+
+    instance: str
+    user: str | None
+    password: str | None
+    database: str | None
+    query: dict[str, list[str]]
