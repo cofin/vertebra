@@ -115,9 +115,53 @@ _ERROR_CODE_MAP: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     20047: (DatabaseConnectionError, "connection closed or broken"),
 }
 
+_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "access_token",
+        "authentication",
+        "authority_host",
+        "client_id",
+        "client_secret",
+        "fedauth",
+        "federated_token_file",
+        "imds_endpoint",
+        "tenant_id",
+        "token_endpoint",
+    }
+)
 
-def _identity(value: Any) -> Any:
-    return value
+_ODBC_KEY_MAP: Final[tuple[tuple[str, str], ...]] = (
+    ("database", "database"),
+    ("db", "database"),
+    ("uid", "user"),
+    ("user", "user"),
+    ("username", "user"),
+    ("pwd", "password"),
+    ("password", "password"),
+    ("hostnameincertificate", "server_name"),
+    ("hostname_in_certificate", "server_name"),
+    ("encrypt", "encryption"),
+    ("encryption", "encryption"),
+    ("app", "application_name"),
+    ("appname", "application_name"),
+    ("applicationname", "application_name"),
+    ("application name", "application_name"),
+)
+
+_MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
+    ("db", "database"),
+    ("uid", "user"),
+    ("username", "user"),
+    ("pwd", "password"),
+    ("encrypt", "encryption"),
+    ("hostname_in_certificate", "server_name"),
+    ("hostnameincertificate", "server_name"),
+    ("appname", "application_name"),
+    ("trust", "trust_server_certificate"),
+    ("trustservercertificate", "trust_server_certificate"),
+    ("min_size", "pool_min_size"),
+    ("max_size", "pool_max_size"),
+)
 
 
 def driver_profile() -> DriverParameterProfile:
@@ -380,6 +424,61 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     return dot / denom if denom > 0.0 else 0.0
 
 
+def build_connection_config(
+    connection_config: Mapping[str, Any] | None = None,
+    driver_features: Mapping[str, Any] | None = None,
+    broker: Any = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> MSSQLConfig:
+    """Build an immutable `MSSQLConfig` from SQLSpec connection settings, URLs, and ODBC strings."""
+    merged: dict[str, Any] = {}
+    if isinstance(connection_config, Mapping):
+        merged.update(connection_config)
+    if isinstance(overrides, Mapping):
+        merged.update(overrides)
+
+    if "extra" in merged:
+        raw_extra = merged.pop("extra")
+        if raw_extra is not None:
+            if not isinstance(raw_extra, Mapping):
+                msg = "MSSQL 'extra' parameter must be a mapping"
+                raise ImproperConfigurationError(msg)
+            for extra_key, extra_val in raw_extra.items():
+                merged.setdefault(str(extra_key), extra_val)
+
+    _merge_odbc_connection_string(merged)
+    _reject_entra_auth_params(merged)
+
+    raw_url = merged.pop("url", None)
+    raw_dsn = merged.pop("dsn", None)
+    url = raw_url or raw_dsn
+
+    _normalize_mssql_aliases_and_timeouts(merged)
+    _apply_mssql_driver_features(merged, driver_features)
+
+    merged.pop("driver", None)
+    merged.pop("share_pool", None)
+
+    allowed_fields = set(MSSQLConfig.__struct_fields__)
+    unknown_keys = sorted(k for k in merged if k not in allowed_fields)
+    if unknown_keys:
+        joined = ", ".join(unknown_keys)
+        msg = f"Unsupported MSSQL pool/connection parameter(s): {joined}"
+        raise ImproperConfigurationError(msg)
+
+    cfg_kwargs = dict(merged)
+    if broker is not None and "broker" not in cfg_kwargs:
+        cfg_kwargs["broker"] = broker
+
+    if isinstance(url, str) and url.strip():
+        return MSSQLConfig.from_url(url.strip(), **cfg_kwargs)
+    return MSSQLConfig(**cfg_kwargs)
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
 def _parse_bool_option(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
@@ -416,77 +515,39 @@ def _parse_server_host_port(server_value: str) -> tuple[str, int | None]:
     return raw, None
 
 
-def build_connection_config(
-    connection_config: Mapping[str, Any] | None = None,
-    driver_features: Mapping[str, Any] | None = None,
-    broker: Any = None,
-    overrides: Mapping[str, Any] | None = None,
-) -> MSSQLConfig:
-    """Build an immutable `MSSQLConfig` from SQLSpec connection settings, URLs, and ODBC strings."""
-    merged: dict[str, Any] = {}
-    if isinstance(connection_config, Mapping):
-        merged.update(connection_config)
-    if isinstance(overrides, Mapping):
-        merged.update(overrides)
-
-    if "extra" in merged:
-        raw_extra = merged.pop("extra")
-        if raw_extra is not None:
-            if not isinstance(raw_extra, Mapping):
-                msg = "MSSQL 'extra' parameter must be a mapping"
-                raise ImproperConfigurationError(msg)
-            for extra_key, extra_val in raw_extra.items():
-                merged.setdefault(str(extra_key), extra_val)
-
+def _merge_odbc_connection_string(merged: dict[str, Any]) -> None:
+    """Parse an optional ODBC `connection_string` entry and merge defaults into `merged`."""
     odbc_str = merged.pop("connection_string", None)
-    if isinstance(odbc_str, str) and odbc_str.strip():
-        odbc_parsed: dict[str, str] = {}
-        for raw_key, raw_val in parse_odbc_connection_string(odbc_str):
-            odbc_parsed[raw_key.strip().lower()] = raw_val
-        _reject_entra_auth_params(odbc_parsed)
-        server_raw = odbc_parsed.get("server") or odbc_parsed.get("address") or odbc_parsed.get("addr")
-        if server_raw:
-            parsed_host, parsed_port = _parse_server_host_port(server_raw)
-            if parsed_host and "host" not in merged:
-                merged["host"] = parsed_host
-            if parsed_port is not None and "port" not in merged:
-                merged["port"] = parsed_port
-        for odbc_key, target in (
-            ("database", "database"),
-            ("db", "database"),
-            ("uid", "user"),
-            ("user", "user"),
-            ("username", "user"),
-            ("pwd", "password"),
-            ("password", "password"),
-            ("hostnameincertificate", "server_name"),
-            ("hostname_in_certificate", "server_name"),
-            ("encrypt", "encryption"),
-            ("encryption", "encryption"),
-            ("app", "application_name"),
-            ("appname", "application_name"),
-            ("applicationname", "application_name"),
-            ("application name", "application_name"),
-        ):
-            if odbc_key in odbc_parsed and target not in merged:
-                merged[target] = odbc_parsed[odbc_key]
-        trust_val = odbc_parsed.get("trustservercertificate") or odbc_parsed.get("trust")
-        if trust_val is not None and "trust_server_certificate" not in merged:
-            parsed_trust = _parse_bool_option(trust_val)
-            if parsed_trust is None:
-                msg = f"Unsupported MSSQL trust_server_certificate value: {trust_val!r}"
-                raise ImproperConfigurationError(msg)
-            merged["trust_server_certificate"] = parsed_trust
-        intent_val = odbc_parsed.get("applicationintent") or odbc_parsed.get("application_intent")
-        if intent_val is not None and "read_only_intent" not in merged:
-            merged["read_only_intent"] = _parse_application_intent(intent_val)
+    if not isinstance(odbc_str, str) or not odbc_str.strip():
+        return
+    odbc_parsed: dict[str, str] = {}
+    for raw_key, raw_val in parse_odbc_connection_string(odbc_str):
+        odbc_parsed[raw_key.strip().lower()] = raw_val
+    _reject_entra_auth_params(odbc_parsed)
+    server_raw = odbc_parsed.get("server") or odbc_parsed.get("address") or odbc_parsed.get("addr")
+    if server_raw:
+        parsed_host, parsed_port = _parse_server_host_port(server_raw)
+        if parsed_host and "host" not in merged:
+            merged["host"] = parsed_host
+        if parsed_port is not None and "port" not in merged:
+            merged["port"] = parsed_port
+    for odbc_key, target in _ODBC_KEY_MAP:
+        if odbc_key in odbc_parsed and target not in merged:
+            merged[target] = odbc_parsed[odbc_key]
+    trust_val = odbc_parsed.get("trustservercertificate") or odbc_parsed.get("trust")
+    if trust_val is not None and "trust_server_certificate" not in merged:
+        parsed_trust = _parse_bool_option(trust_val)
+        if parsed_trust is None:
+            msg = f"Unsupported MSSQL trust_server_certificate value: {trust_val!r}"
+            raise ImproperConfigurationError(msg)
+        merged["trust_server_certificate"] = parsed_trust
+    intent_val = odbc_parsed.get("applicationintent") or odbc_parsed.get("application_intent")
+    if intent_val is not None and "read_only_intent" not in merged:
+        merged["read_only_intent"] = _parse_application_intent(intent_val)
 
-    _reject_entra_auth_params(merged)
 
-    raw_url = merged.pop("url", None)
-    raw_dsn = merged.pop("dsn", None)
-    url = raw_url or raw_dsn
-
+def _normalize_mssql_aliases_and_timeouts(merged: dict[str, Any]) -> None:
+    """Normalize MSSQL parameter aliases, TLS/pool options, and timeout seconds to milliseconds."""
     raw_server = merged.pop("server", None)
     raw_address = merged.pop("address", None)
     raw_addr = merged.pop("addr", None)
@@ -498,20 +559,7 @@ def build_connection_config(
         if parsed_port is not None and "port" not in merged:
             merged["port"] = parsed_port
 
-    for alias, target in (
-        ("db", "database"),
-        ("uid", "user"),
-        ("username", "user"),
-        ("pwd", "password"),
-        ("encrypt", "encryption"),
-        ("hostname_in_certificate", "server_name"),
-        ("hostnameincertificate", "server_name"),
-        ("appname", "application_name"),
-        ("trust", "trust_server_certificate"),
-        ("trustservercertificate", "trust_server_certificate"),
-        ("min_size", "pool_min_size"),
-        ("max_size", "pool_max_size"),
-    ):
+    for alias, target in _MSSQL_ALIAS_MAP:
         if alias in merged:
             alias_val = merged.pop(alias)
             if target not in merged:
@@ -559,53 +607,23 @@ def build_connection_config(
     merged.pop("command_timeout", None)
     merged.pop("timeout", None)
 
-    if isinstance(driver_features, Mapping):
-        if "cloud_sql_instance" not in merged:
-            if driver_features.get("cloud_sql_instance"):
-                merged["cloud_sql_instance"] = driver_features["cloud_sql_instance"]
-            if driver_features.get("cloudsql_ip_type") and "cloudsql_ip_type" not in merged:
-                merged["cloudsql_ip_type"] = str(driver_features["cloudsql_ip_type"])
-            if driver_features.get("cloudsql_auth_type") and "cloudsql_auth_type" not in merged:
-                merged["cloudsql_auth_type"] = str(driver_features["cloudsql_auth_type"])
-            if driver_features.get("enable_iam_auth") and "cloudsql_auth_type" not in merged:
-                merged["cloudsql_auth_type"] = "IAM"
-        for retry_key in ("connector_retry_count", "connector_retry_delay", "connector_retry_max_delay"):
-            if retry_key in driver_features and retry_key not in merged:
-                merged[retry_key] = driver_features[retry_key]
 
-    merged.pop("driver", None)
-    merged.pop("share_pool", None)
-
-    allowed_fields = set(MSSQLConfig.__struct_fields__)
-    unknown_keys = sorted(k for k in merged if k not in allowed_fields)
-    if unknown_keys:
-        joined = ", ".join(unknown_keys)
-        msg = f"Unsupported MSSQL pool/connection parameter(s): {joined}"
-        raise ImproperConfigurationError(msg)
-
-    cfg_kwargs = dict(merged)
-    if broker is not None and "broker" not in cfg_kwargs:
-        cfg_kwargs["broker"] = broker
-
-    if isinstance(url, str) and url.strip():
-        return MSSQLConfig.from_url(url.strip(), **cfg_kwargs)
-    return MSSQLConfig(**cfg_kwargs)
-
-
-_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "access_token",
-        "authentication",
-        "authority_host",
-        "client_id",
-        "client_secret",
-        "fedauth",
-        "federated_token_file",
-        "imds_endpoint",
-        "tenant_id",
-        "token_endpoint",
-    }
-)
+def _apply_mssql_driver_features(merged: dict[str, Any], driver_features: Mapping[str, Any] | None) -> None:
+    """Apply Cloud SQL and connector retry defaults from `driver_features` into `merged`."""
+    if not isinstance(driver_features, Mapping):
+        return
+    if "cloud_sql_instance" not in merged:
+        if driver_features.get("cloud_sql_instance"):
+            merged["cloud_sql_instance"] = driver_features["cloud_sql_instance"]
+        if driver_features.get("cloudsql_ip_type") and "cloudsql_ip_type" not in merged:
+            merged["cloudsql_ip_type"] = str(driver_features["cloudsql_ip_type"])
+        if driver_features.get("cloudsql_auth_type") and "cloudsql_auth_type" not in merged:
+            merged["cloudsql_auth_type"] = str(driver_features["cloudsql_auth_type"])
+        if driver_features.get("enable_iam_auth") and "cloudsql_auth_type" not in merged:
+            merged["cloudsql_auth_type"] = "IAM"
+    for retry_key in ("connector_retry_count", "connector_retry_delay", "connector_retry_max_delay"):
+        if retry_key in driver_features and retry_key not in merged:
+            merged[retry_key] = driver_features[retry_key]
 
 
 def _reject_entra_auth_params(params: Mapping[str, Any]) -> None:
