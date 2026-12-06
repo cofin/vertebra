@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from vertebra import Vertebra
@@ -15,8 +17,16 @@ from vertebra.framework.queues import (
     QueueService,
     task,
 )
+from vertebra.framework.queues import base as queues_base
+from vertebra.framework.queues.backends import SHMQueueBackend
+from vertebra.framework.queues.oracle import OracleQueueBackend
+from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
+from vertebra.framework.queues.redis import RedisQueueBackend
+from vertebra.framework.queues.spanner import SpannerQueueBackend
+from vertebra.framework.queues.valkey import ValkeyQueueBackend
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError, UnsupportedBackendError
+from vertebra.utils.module_loader import import_string as real_import_string
 
 
 class _RecordingMemoryQueueBackend(MemoryQueueBackend):
@@ -190,3 +200,148 @@ def test_queue_plugin_keeps_a_caller_bound_service() -> None:
     service.bind_di(owner.dependency_registry, owner.dependency_context)
     Vertebra(plugins=[QueuePlugin(queue_service=service)])
     assert service.di_registry is owner.dependency_registry
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueBackendSettings(kind="memory"),
+        QueueBackendSettings(kind=cast("Any", "MEMORY")),
+        QueueConfig(backend_url=""),
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend_url="MEMORY://"),
+    ],
+)
+def test_queue_service_build_backend_memory_variants(
+    config: QueueConfig | QueueBackendSettings,
+) -> None:
+    """QueueService._build_backend constructs MemoryQueueBackend for memory kind and empty or memory URLs."""
+    backend = QueueService._build_backend(config)
+    assert type(backend) is MemoryQueueBackend
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_cls", "expects_kwarg"),
+    [
+        ("shm", SHMQueueBackend, True),
+        ("SHM", SHMQueueBackend, True),
+        ("redis", RedisQueueBackend, False),
+        ("valkey", ValkeyQueueBackend, False),
+        ("postgres", PostgreSQLQueueBackend, False),
+        ("postgresql", PostgreSQLQueueBackend, False),
+        ("PostgreSQL", PostgreSQLQueueBackend, False),
+        ("oracle", OracleQueueBackend, False),
+        ("spanner", SpannerQueueBackend, False),
+        ("spanner+googlesql", SpannerQueueBackend, False),
+        ("spangres", SpannerQueueBackend, False),
+        ("spanner+spangres", SpannerQueueBackend, False),
+        ("Spanner+Spangres", SpannerQueueBackend, False),
+    ],
+)
+def test_queue_service_build_backend_resolves_kind_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected_cls: type[Any],
+    expects_kwarg: bool,
+) -> None:
+    """QueueService._build_backend resolves every QueueBackendSettings.kind alias case-insensitively."""
+    captured: list[tuple[type[Any], tuple[Any, ...], dict[str, Any]]] = []
+    sentinel = object()
+
+    def _recording_import(dotted_path: str) -> Any:
+        resolved = real_import_string(dotted_path)
+
+        def _factory(*args: Any, **kwargs: Any) -> Any:
+            captured.append((resolved, args, kwargs))
+            return sentinel
+
+        return _factory
+
+    monkeypatch.setattr(queues_base, "import_string", _recording_import)
+    config = QueueBackendSettings(kind=cast("Any", kind))
+    result = QueueService._build_backend(config)
+
+    assert result is sentinel
+    assert len(captured) == 1
+    resolved_cls, args, kwargs = captured[0]
+    assert resolved_cls is expected_cls
+    if expects_kwarg:
+        assert args == ()
+        assert kwargs == {"config": config}
+    else:
+        assert args == (config,)
+        assert kwargs == {}
+
+
+@pytest.mark.parametrize(
+    ("backend_url", "expected_cls", "expects_kwarg"),
+    [
+        ("shm://test-ring", SHMQueueBackend, True),
+        ("SHM://test-ring", SHMQueueBackend, True),
+        ("redis://localhost:6379/0", RedisQueueBackend, False),
+        ("rediss://localhost:6379/0", RedisQueueBackend, False),
+        ("valkey://localhost:6379/0", ValkeyQueueBackend, False),
+        ("valkeys://localhost:6379/0", ValkeyQueueBackend, False),
+        ("postgres://user:pass@localhost/db", PostgreSQLQueueBackend, False),
+        ("postgresql://user:pass@localhost/db", PostgreSQLQueueBackend, False),
+        ("POSTGRESQL://user:pass@localhost/db", PostgreSQLQueueBackend, False),
+        ("oracle://user:pass@localhost:1521/orcl", OracleQueueBackend, False),
+        ("spanner://projects/p/instances/i/databases/d", SpannerQueueBackend, False),
+        ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerQueueBackend, False),
+        ("spangres://projects/p/instances/i/databases/d", SpannerQueueBackend, False),
+        ("spanner+spangres://projects/p/instances/i/databases/d", SpannerQueueBackend, False),
+    ],
+)
+def test_queue_service_build_backend_resolves_scheme_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_url: str,
+    expected_cls: type[Any],
+    expects_kwarg: bool,
+) -> None:
+    """QueueService._build_backend resolves every QueueConfig URL scheme alias."""
+    captured: list[tuple[type[Any], tuple[Any, ...], dict[str, Any]]] = []
+    sentinel = object()
+
+    def _recording_import(dotted_path: str) -> Any:
+        resolved = real_import_string(dotted_path)
+
+        def _factory(*args: Any, **kwargs: Any) -> Any:
+            captured.append((resolved, args, kwargs))
+            return sentinel
+
+        return _factory
+
+    monkeypatch.setattr(queues_base, "import_string", _recording_import)
+    config = QueueConfig(backend_url=backend_url)
+    result = QueueService._build_backend(config)
+
+    assert result is sentinel
+    assert len(captured) == 1
+    resolved_cls, args, kwargs = captured[0]
+    assert resolved_cls is expected_cls
+    if expects_kwarg:
+        assert args == ()
+        assert kwargs == {"config": config}
+    else:
+        assert args == (config,)
+        assert kwargs == {}
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_message"),
+    [
+        (QueueBackendSettings(kind=cast("Any", "kafka")), "Unsupported queue backend kind: 'kafka'"),
+        (QueueBackendSettings(kind=cast("Any", "KAFKA")), "Unsupported queue backend kind: 'kafka'"),
+        (QueueBackendSettings(kind=cast("Any", "rediss")), "Unsupported queue backend kind: 'rediss'"),
+        (QueueConfig(backend_url="kafka://localhost:9092"), "Unsupported queue backend URL scheme: 'kafka'"),
+        (QueueConfig(backend_url="KAFKA://localhost:9092"), "Unsupported queue backend URL scheme: 'kafka'"),
+    ],
+)
+def test_queue_service_build_backend_rejects_unknown_kind_and_scheme(
+    config: QueueConfig | QueueBackendSettings,
+    expected_message: str,
+) -> None:
+    """QueueService._build_backend raises UnsupportedBackendError with exact text for unknown kinds and schemes."""
+    with pytest.raises(UnsupportedBackendError) as exc_info:
+        QueueService._build_backend(config)
+    assert str(exc_info.value) == expected_message

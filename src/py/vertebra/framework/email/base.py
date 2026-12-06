@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -138,6 +138,16 @@ class EmailTransport(Protocol):
         ...
 
 
+_EMAIL_TRANSPORT_PATHS: Final[dict[str, str]] = {
+    "memory": "vertebra.framework.email.memory.MemoryEmailTransport",
+    "smtp": "vertebra.framework.email.smtp.SMTPEmailTransport",
+    "resend": "vertebra.framework.email.providers.ResendEmailTransport",
+    "sendgrid": "vertebra.framework.email.providers.SendGridEmailTransport",
+    "mailgun": "vertebra.framework.email.providers.MailgunEmailTransport",
+    "ses": "vertebra.framework.email.ses.SESEmailTransport",
+}
+
+
 class EmailService:
     """Transactional email dispatcher supporting direct and background queue-backed delivery."""
 
@@ -266,23 +276,9 @@ class EmailService:
     @staticmethod
     def _build_transport(config: EmailConfig) -> EmailTransport:
         """Construct matching EmailTransport based on config.backend."""
-        if config.backend == "memory":
-            transport_cls = import_string("vertebra.framework.email.memory.MemoryEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend == "smtp":
-            transport_cls = import_string("vertebra.framework.email.smtp.SMTPEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend in ("resend", "sendgrid", "mailgun"):
-            if config.backend == "resend":
-                mod_path = "vertebra.framework.email.providers.ResendEmailTransport"
-            elif config.backend == "sendgrid":
-                mod_path = "vertebra.framework.email.providers.SendGridEmailTransport"
-            else:
-                mod_path = "vertebra.framework.email.providers.MailgunEmailTransport"
-            transport_cls = import_string(mod_path)
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend == "ses":
-            transport_cls = import_string("vertebra.framework.email.ses.SESEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        msg = f"Unsupported email backend: {config.backend!r}"
-        raise UnsupportedBackendError(msg)
+        import_path = _EMAIL_TRANSPORT_PATHS.get(config.backend)
+        if import_path is None:
+            msg = f"Unsupported email backend: {config.backend!r}"
+            raise UnsupportedBackendError(msg)
+        transport_cls = import_string(import_path)
+        return cast("EmailTransport", transport_cls(config))

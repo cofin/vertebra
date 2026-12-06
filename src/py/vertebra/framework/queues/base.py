@@ -654,6 +654,26 @@ class MemoryQueueBackend:
         self._leases.clear()
 
 
+_QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
+    "shm": "vertebra.framework.queues.backends.SHMQueueBackend",
+    "redis": "vertebra.framework.queues.redis.RedisQueueBackend",
+    "valkey": "vertebra.framework.queues.valkey.ValkeyQueueBackend",
+    "postgres": "vertebra.framework.queues.postgres.PostgreSQLQueueBackend",
+    "postgresql": "vertebra.framework.queues.postgres.PostgreSQLQueueBackend",
+    "oracle": "vertebra.framework.queues.oracle.OracleQueueBackend",
+    "spanner": "vertebra.framework.queues.spanner.SpannerQueueBackend",
+    "spanner+googlesql": "vertebra.framework.queues.spanner.SpannerQueueBackend",
+    "spangres": "vertebra.framework.queues.spanner.SpannerQueueBackend",
+    "spanner+spangres": "vertebra.framework.queues.spanner.SpannerQueueBackend",
+}
+
+_QUEUE_BACKEND_SCHEME_PATHS: Final[dict[str, str]] = {
+    **_QUEUE_BACKEND_KIND_PATHS,
+    "rediss": "vertebra.framework.queues.redis.RedisQueueBackend",
+    "valkeys": "vertebra.framework.queues.valkey.ValkeyQueueBackend",
+}
+
+
 class QueueService:
     """Multi-lane background task queue service supporting pluggable distributed backends."""
 
@@ -1167,54 +1187,25 @@ class QueueService:
     def _build_backend(config: QueueConfig | QueueBackendSettings) -> QueueBackend:
         """Construct matching QueueBackend based on QueueBackendSettings or QueueConfig."""
         if isinstance(config, QueueBackendSettings):
-            kind = config.kind.lower()
-            if kind == "shm":
-                shm_cls = import_string("vertebra.framework.queues.backends.SHMQueueBackend")
-                return cast("QueueBackend", shm_cls(config=config))
-            if kind == "memory":
+            key = config.kind.lower()
+            if key == "memory":
                 return MemoryQueueBackend(QueueConfig(backend_url="memory://"))
-            if kind in ("redis",):
-                backend_cls = import_string("vertebra.framework.queues.redis.RedisQueueBackend")
-                return cast("QueueBackend", backend_cls(config))
-            if kind in ("valkey",):
-                backend_cls = import_string("vertebra.framework.queues.valkey.ValkeyQueueBackend")
-                return cast("QueueBackend", backend_cls(config))
-            if kind in ("postgres", "postgresql"):
-                backend_cls = import_string("vertebra.framework.queues.postgres.PostgreSQLQueueBackend")
-                return cast("QueueBackend", backend_cls(config))
-            if kind in ("oracle",):
-                backend_cls = import_string("vertebra.framework.queues.oracle.OracleQueueBackend")
-                return cast("QueueBackend", backend_cls(config))
-            if kind in ("spanner", "spanner+googlesql", "spangres", "spanner+spangres"):
-                backend_cls = import_string("vertebra.framework.queues.spanner.SpannerQueueBackend")
-                return cast("QueueBackend", backend_cls(config))
-            msg = f"Unsupported queue backend kind: {kind!r}"
-            raise UnsupportedBackendError(msg)
+            import_path = _QUEUE_BACKEND_KIND_PATHS.get(key)
+            if import_path is None:
+                msg = f"Unsupported queue backend kind: {key!r}"
+                raise UnsupportedBackendError(msg)
+        else:
+            key = urllib.parse.urlparse(config.backend_url).scheme.lower()
+            if key in ("", "memory"):
+                return MemoryQueueBackend(config)
+            import_path = _QUEUE_BACKEND_SCHEME_PATHS.get(key)
+            if import_path is None:
+                msg = f"Unsupported queue backend URL scheme: {key!r}"
+                raise UnsupportedBackendError(msg)
 
-        parsed = urllib.parse.urlparse(config.backend_url)
-        scheme = parsed.scheme.lower()
-        if scheme in ("", "memory"):
-            return MemoryQueueBackend(config)
-        if scheme in ("shm",):
-            shm_cls = import_string("vertebra.framework.queues.backends.SHMQueueBackend")
-            return cast("QueueBackend", shm_cls(config=config))
-        if scheme in ("redis", "rediss"):
-            backend_cls = import_string("vertebra.framework.queues.redis.RedisQueueBackend")
-            return cast("QueueBackend", backend_cls(config))
-        if scheme in ("valkey", "valkeys"):
-            backend_cls = import_string("vertebra.framework.queues.valkey.ValkeyQueueBackend")
-            return cast("QueueBackend", backend_cls(config))
-        if scheme in ("postgresql", "postgres"):
-            backend_cls = import_string("vertebra.framework.queues.postgres.PostgreSQLQueueBackend")
-            return cast("QueueBackend", backend_cls(config))
-        if scheme in ("oracle",):
-            backend_cls = import_string("vertebra.framework.queues.oracle.OracleQueueBackend")
-            return cast("QueueBackend", backend_cls(config))
-        if scheme in ("spanner", "spanner+googlesql", "spangres", "spanner+spangres"):
-            backend_cls = import_string("vertebra.framework.queues.spanner.SpannerQueueBackend")
-            return cast("QueueBackend", backend_cls(config))
-        msg = f"Unsupported queue backend URL scheme: {scheme!r}"
-        raise UnsupportedBackendError(msg)
+        backend_cls = import_string(import_path)
+        backend = backend_cls(config=config) if key == "shm" else backend_cls(config)
+        return cast("QueueBackend", backend)
 
 
 @overload

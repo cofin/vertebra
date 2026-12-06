@@ -40,6 +40,7 @@ from vertebra.framework.queues import (
     RedisQueueBackend,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.serializers import decode_json
 
 
@@ -719,3 +720,34 @@ async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> 
     await app.shutdown()
     assert queue_backend.close_calls == 1
     assert email_transport.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_cls"),
+    [
+        (EmailConfig(backend="memory"), MemoryEmailTransport),
+        (EmailConfig(backend="smtp"), SMTPEmailTransport),
+        (EmailConfig(backend="resend", api_key="re_test_key"), ResendEmailTransport),
+        (EmailConfig(backend="sendgrid", api_key="sg_test_key"), SendGridEmailTransport),
+        (
+            EmailConfig(backend="mailgun", api_key="mg_test_key", mailgun_domain="mg.example.com"),
+            MailgunEmailTransport,
+        ),
+        (EmailConfig(backend="ses"), SESEmailTransport),
+    ],
+)
+def test_email_service_build_transport_resolves_all_backends(
+    config: EmailConfig,
+    expected_cls: type[Any],
+) -> None:
+    """EmailService._build_transport resolves every supported backend to its transport class."""
+    service = EmailService(config)
+    assert type(service.transport) is expected_cls
+
+
+def test_email_service_build_transport_rejects_unknown_backend() -> None:
+    """EmailService._build_transport raises UnsupportedBackendError for an unknown backend."""
+    config = EmailConfig(backend=cast("Any", "postmark"))
+    with pytest.raises(UnsupportedBackendError) as exc_info:
+        EmailService(config)
+    assert str(exc_info.value) == "Unsupported email backend: 'postmark'"
