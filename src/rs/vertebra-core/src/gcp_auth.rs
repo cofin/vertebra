@@ -10,6 +10,7 @@ use std::time::Duration;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
+use crate::sigv4::{canonical_query, canonical_uri, derive_signing_key, string_to_sign};
 use crate::util::{hmac_sha256, sha256_hex, unix_now_ms, url_is_loopback};
 
 pub const DEFAULT_REFRESH_SKEW_MS: u64 = 300_000;
@@ -1240,19 +1241,6 @@ fn parse_aws_region_from_az(raw: &str) -> Result<String, String> {
     Ok(region.to_string())
 }
 
-fn aws_sigv4_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 fn build_aws_sigv4_subject_token(
     regional_cred_verification_url: &str,
     region: &str,
@@ -1285,26 +1273,8 @@ fn build_aws_sigv4_subject_token(
     let amz_date = dt.format("%Y%m%dT%H%M%SZ").to_string();
     let datestamp = dt.format("%Y%m%d").to_string();
 
-    let canonical_uri = if parsed.path().is_empty() {
-        "/"
-    } else {
-        parsed.path()
-    };
-    let mut query_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            (
-                aws_sigv4_encode_component(&k),
-                aws_sigv4_encode_component(&v),
-            )
-        })
-        .collect();
-    query_pairs.sort();
-    let canonical_querystring = query_pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_uri = canonical_uri(parsed.path(), false);
+    let canonical_querystring = canonical_query(parsed.query());
 
     let mut signed_header_map = std::collections::BTreeMap::new();
     signed_header_map.insert("host", host_header);
@@ -1328,19 +1298,9 @@ fn build_aws_sigv4_subject_token(
     );
 
     let credential_scope = format!("{datestamp}/{region}/sts/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-        sha256_hex(canonical_request.as_bytes())
-    );
-
-    let k_date = hmac_sha256(
-        format!("AWS4{secret_access_key}").as_bytes(),
-        datestamp.as_bytes(),
-    );
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"sts");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let sts = string_to_sign(&amz_date, &credential_scope, &canonical_request);
+    let k_signing = derive_signing_key(secret_access_key, &datestamp, region, "sts");
+    let signature = hex::encode(hmac_sha256(&k_signing, sts.as_bytes()));
     let auth_header = format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );

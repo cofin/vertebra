@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
@@ -20,7 +19,8 @@ use url::Url;
 use vertebra_core::gcp_auth::{
     GcpTokenCache, SharedGcpTokenCacheHandle, extract_adc_service_account_key,
 };
-use vertebra_core::outbound::{SigV4Credentials, sign_headers};
+use vertebra_core::outbound::sign_headers;
+use vertebra_core::sigv4::{self, SigV4Credentials};
 use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex, url_is_loopback};
 
 use crate::store::StorageError;
@@ -85,18 +85,15 @@ pub fn validate_expires_in_secs(expires_in_secs: u64) -> Result<u64, SigningErro
 /// Percent-encode `input` per RFC 3986 (`%20` for spaces, uppercase hex, preserving `-._~` and optionally `/`).
 pub(crate) fn rfc3986_encode(input: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char);
-            }
-            b'/' if !encode_slash => {
-                out.push('/');
-            }
-            _ => {
-                let _ = write!(&mut out, "%{b:02X}");
-            }
+    if encode_slash {
+        sigv4::encode_rfc3986(input.as_bytes(), &mut out);
+        return out;
+    }
+    for (index, segment) in input.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
         }
+        sigv4::encode_rfc3986(segment.as_bytes(), &mut out);
     }
     out
 }
@@ -324,7 +321,7 @@ impl S3SignConfig {
             _ => effective_host_only,
         };
 
-        let canonical_uri = if self.virtual_hosted_style {
+        let raw_path = if self.virtual_hosted_style {
             if endpoint_prefix.is_empty() {
                 format!("/{encoded_object}")
             } else {
@@ -341,6 +338,7 @@ impl S3SignConfig {
                 rfc3986_encode(endpoint_prefix, false)
             )
         };
+        let canonical_uri = sigv4::canonical_uri(&raw_path, false);
         let full_url = format!("{}://{host}{canonical_uri}", base_url.scheme());
 
         let credential_scope = format!("{datestamp}/{region}/s3/aws4_request");
@@ -371,20 +369,10 @@ impl S3SignConfig {
             canonical_querystring,
             host
         );
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            credential_scope,
-            sha256_hex(canonical_request.as_bytes())
-        );
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.secret_access_key).as_bytes(),
-            datestamp.as_bytes(),
-        );
-        let k_region = hmac_sha256(&k_date, region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let string_to_sign =
+            sigv4::string_to_sign(&amz_date, &credential_scope, &canonical_request);
+        let k_signing =
+            sigv4::derive_signing_key(&self.secret_access_key, &datestamp, region, "s3");
         let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
         Ok(format!(
