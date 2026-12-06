@@ -61,7 +61,7 @@ class QueuePlugin(InitPlugin):
 
     @property
     def service(self) -> QueueService:
-        """Return the managed QueueService instance."""
+        """Managed QueueService instance."""
         return self._service
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

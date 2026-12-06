@@ -38,6 +38,40 @@ __all__ = (
 )
 
 
+class ValkeyQueueBackend(RESPStreamQueueBackend):
+    """Distributed task queue backend powered by Valkey Streams and Sorted Sets."""
+
+    __slots__ = ()
+
+    _DIALECT: ClassVar[RESPQueueDialect] = VALKEY_QUEUE_DIALECT
+
+    def __init__(
+        self,
+        config: QueueConfig | QueueBackendSettings | None = None,
+        *,
+        client: AsyncRESPStreamClient | None = None,
+        sync_client: SyncRESPStreamClient | None = None,
+        notification_source: AsyncValkeyNotificationSource | None = None,
+        sync_notification_source: SyncValkeyNotificationSource | None = None,
+    ) -> None:
+        """Bind the queue backend to Valkey Streams clients and notification sources."""
+        super().__init__(
+            config,
+            client=client,
+            sync_client=sync_client,
+            notification_source=notification_source,
+            sync_notification_source=sync_notification_source,
+        )
+
+    @classmethod
+    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
+        return _ValkeyStreamAdapter(client)
+
+    @classmethod
+    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
+        return _SyncValkeyStreamAdapter(client)
+
+
 class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncValkeyClient to the AsyncRESPStreamClient protocol."""
 
@@ -96,37 +130,3 @@ class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
         """Add members to sorted set."""
         member_seq: list[tuple[bytes | str, float]] = [(_decode_str(k), float(v)) for k, v in mapping.items()]
         return int(self._client.zadd(key, member_seq))
-
-
-class ValkeyQueueBackend(RESPStreamQueueBackend):
-    """Distributed task queue backend powered by Valkey Streams and Sorted Sets."""
-
-    _DIALECT: ClassVar[RESPQueueDialect] = VALKEY_QUEUE_DIALECT
-
-    __slots__ = ()
-
-    def __init__(
-        self,
-        config: QueueConfig | QueueBackendSettings | None = None,
-        *,
-        client: AsyncRESPStreamClient | None = None,
-        sync_client: SyncRESPStreamClient | None = None,
-        notification_source: AsyncValkeyNotificationSource | None = None,
-        sync_notification_source: SyncValkeyNotificationSource | None = None,
-    ) -> None:
-        """Bind the queue backend to Valkey Streams clients and notification sources."""
-        super().__init__(
-            config,
-            client=client,
-            sync_client=sync_client,
-            notification_source=notification_source,
-            sync_notification_source=sync_notification_source,
-        )
-
-    @classmethod
-    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _ValkeyStreamAdapter(client)
-
-    @classmethod
-    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
-        return _SyncValkeyStreamAdapter(client)

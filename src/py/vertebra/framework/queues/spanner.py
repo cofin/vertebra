@@ -109,8 +109,6 @@ WHERE shard_id = $5 AND task_id = $6
 RETURNING *
 """
 
-_SPANNER_SCHEMES: Final[frozenset[str]] = frozenset({"spanner", "spanner+googlesql", "spangres", "spanner+spangres"})
-
 
 class SpannerQueueBackend(_SqlQueueBackendBase):
     """Google Cloud Spanner queue backend over ``SyncSpannerQueueStore`` and ``AsyncSpannerQueueStore``."""
@@ -225,22 +223,22 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
 
     @property
     def dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the active Spanner SQL dialect."""
+        """Active Spanner SQL dialect (``googlesql`` or ``spangres``)."""
         return self._dialect
 
     @property
     def shard_count(self) -> int:
-        """Return the number of hash shards used for primary keys."""
+        """Number of hash shards partitioning queue primary keys."""
         return self._shard_count
 
     @property
     def store(self) -> AsyncSpannerQueueStore | None:
-        """Return the bound asynchronous Spanner queue store, if configured."""
+        """Bound asynchronous Spanner queue store, or ``None`` if unset."""
         return self._store
 
     @property
     def sync_store(self) -> SyncSpannerQueueStore | None:
-        """Return the bound synchronous Spanner queue store, if configured."""
+        """Bound synchronous Spanner queue store, or ``None`` if unset."""
         return self._sync_store
 
     @staticmethod
@@ -304,7 +302,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 worker_id=self._claim_id,
                 lease_seconds=vis_timeout,
             )
-        return [_entry_to_envelope(e, self._shard_count) for e in entries]
+        return [self._entry_to_envelope(e, self._shard_count) for e in entries]
 
     async def ack(self, envelope: TaskEnvelope | str) -> bool:
         """Delete or mark acknowledged a claimed job row with attempt and worker fencing."""
@@ -482,8 +480,11 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             return parsed
         return 0, "", 1
 
+    @staticmethod
+    def _entry_to_envelope(entry: QueueEntry, shard_count: int) -> TaskEnvelope:
+        shard_id = compute_spanner_shard_id(entry.job_id, shard_count)
+        handle = format_spanner_receipt_handle(shard_id, entry.job_id, entry.attempt)
+        return decode_entry_envelope(entry, receipt_handle=handle)
 
-def _entry_to_envelope(entry: QueueEntry, shard_count: int) -> TaskEnvelope:
-    shard_id = compute_spanner_shard_id(entry.job_id, shard_count)
-    handle = format_spanner_receipt_handle(shard_id, entry.job_id, entry.attempt)
-    return decode_entry_envelope(entry, receipt_handle=handle)
+
+_SPANNER_SCHEMES: Final[frozenset[str]] = frozenset({"spanner", "spanner+googlesql", "spangres", "spanner+spangres"})

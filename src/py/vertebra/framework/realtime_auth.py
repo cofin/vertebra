@@ -44,19 +44,6 @@ __all__ = (
 logger = logging.getLogger(__name__)
 
 LIVE_STATE_PROTOCOL = "vertebra.livestate.v1"
-_TICKET_PREFIX = "vertebra.ticket."
-_TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
-_TOPIC = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
-_PROTOCOL = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
-_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
-_DIRECT_OPCODE_BYTES: frozenset[int] = frozenset({StateOpcode.SYNC_RESPONSE, StateOpcode.ACTION_RESULT})
-_PRIVATE_TOPIC_PREFIX = "\x00rt:"
-
-type _Message = MutableMapping[str, Any]
-type _Receive = Callable[[], Awaitable[_Message]]
-type _Send = Callable[[_Message], Awaitable[None]]
-type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
-type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
 
 
 class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -73,15 +60,15 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate explicitly configured browser and loopback development origins."""
         for origin in self.browser_origins:
-            _validate_web_origin(origin, allow_loopback=False)
+            self._validate_web_origin(origin, allow_loopback=False)
         for origin in self.dev_origins:
-            _validate_web_origin(origin, allow_loopback=True)
+            self._validate_web_origin(origin, allow_loopback=True)
         if len(set(self.origins)) != len(self.origins):
             raise ValueError("WebView origins must be unique")
 
     @property
     def origins(self) -> tuple[str, ...]:
-        """Return enabled serialized origins as seen by HTTP and WebSocket clients."""
+        """Enabled serialized origins accepted by HTTP CORS and WebSocket admission."""
         selected = (
             (self.tauri, "tauri://localhost"),
             (self.tauri_http, "http://tauri.localhost"),
@@ -106,6 +93,22 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         ):
             raise ValueError("WebView CORS requires explicit methods and headers")
         return CorsOffloadSpec(self.origins, methods, headers, self.allow_credentials, expose_headers, max_age)
+
+    @staticmethod
+    def _validate_web_origin(origin: str, *, allow_loopback: bool) -> None:
+        parts = urlsplit(origin)
+        host = parts.hostname
+        canonical = f"[{host}]" if host and ":" in host else host
+        if parts.port is not None:
+            canonical = f"{canonical}:{parts.port}"
+        if (
+            not host
+            or "*" in host
+            or origin != f"{parts.scheme}://{canonical}"
+            or (allow_loopback and host not in _LOOPBACK)
+            or (parts.scheme != "https" and not (allow_loopback and parts.scheme == "http"))
+        ):
+            raise ValueError("WebView browser origins must be exact HTTPS or explicit loopback origins")
 
 
 class RealtimeSession(msgspec.Struct, frozen=True, gc=False):
@@ -185,50 +188,6 @@ class RoomSocket(msgspec.Struct, frozen=True, gc=False):
     def __repr__(self) -> str:
         """Omit the principal and request headers from diagnostics."""
         return f"RoomSocket(topic={self.topic!r})"
-
-
-class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_fields=True):
-    topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
-
-
-class _UpgradeHeaders(msgspec.Struct, frozen=True, gc=False):
-    """Request headers split once into credentials and the fields a room policy may read."""
-
-    origin: str | None
-    authorization: str
-    cookie: str | None
-    fields: dict[str, str]
-
-
-class _CredentialView(Mapping[str, str]):
-    """Read-only headers for an authenticate callback: policy fields plus the allowed credentials."""
-
-    __slots__ = ("_cookie", "_headers")
-
-    def __init__(self, headers: _UpgradeHeaders, *, allow_cookie: bool) -> None:
-        self._headers = headers
-        self._cookie = headers.cookie if allow_cookie else None
-
-    def __getitem__(self, name: str) -> str:
-        if name == "authorization":
-            if self._headers.authorization:
-                return self._headers.authorization
-            raise KeyError(name)
-        if name == "cookie":
-            if self._cookie is not None:
-                return self._cookie
-            raise KeyError(name)
-        return self._headers.fields[name]
-
-    def __iter__(self) -> Iterator[str]:
-        yield from self._headers.fields
-        if self._headers.authorization:
-            yield "authorization"
-        if self._cookie is not None:
-            yield "cookie"
-
-    def __len__(self) -> int:
-        return len(self._headers.fields) + bool(self._headers.authorization) + (self._cookie is not None)
 
 
 class LiveStateTicketMount:
@@ -326,6 +285,120 @@ class LiveStateTicketMount:
                     await send({"type": "lifespan.shutdown.complete"})
                     return
 
+    def ingress_config(self, prefix: str) -> dict[str, Any]:
+        """Return the `realtime_mounts` offload entry for this mount at `prefix`.
+
+        Raises:
+            ValueError: When `prefix` is the application root.
+        """
+        return {
+            "path_prefix": _ingress_prefix(prefix),
+            "audience": self._audience,
+            "origins": list(self._origin_list),
+            "protocols": list(self._protocols),
+            "socket_credentials": self._socket_authenticate is not None,
+            "cookie_credentials": self._cors.allow_credentials,
+            "recheck_ms": math.ceil(self._recheck_seconds * 1000),
+            "max_pending": self._max_pending,
+            "allow_insecure_loopback": self._allow_insecure_loopback,
+        }
+
+    def attach_ingress(self, prefix: str) -> None:
+        """Serve this mount's sockets and ticket grants through the Vertebra ingress at `prefix`.
+
+        Raises:
+            ValueError: When the mount is attached at another prefix or at the application root.
+        """
+        normalized = _ingress_prefix(prefix)
+        if self._ingress_prefix not in {None, normalized}:
+            raise ValueError("A LiveState mount is attached to the ingress at one prefix only")
+        self._ingress_prefix = normalized
+
+    async def publish(self, channel: str, payload: bytes) -> None:
+        """Publish a room frame to every ingress socket of `channel`; use as a room `publish_fn`.
+
+        Raises:
+            RuntimeError: When the mount is not attached to a Vertebra ingress.
+        """
+        pubsub_publish(self._room_topic(channel), payload)
+
+    async def open_socket(
+        self,
+        *,
+        topic: str,
+        origin: str | None,
+        client_ip: str,
+        headers: Mapping[str, str],
+        session: bytes | None,
+    ) -> RoomSocket | int:
+        """Authorize a socket the ingress admitted and return it, or the HTTP status that denies it.
+
+        Args:
+            topic: Room topic from the request path.
+            origin: The request `Origin`, when present.
+            client_ip: Peer address of the connection.
+            headers: Request headers the ingress forwarded.
+            session: MessagePack session from a ticket grant, or `None` for socket credentials.
+
+        Returns:
+            The connected room socket, or 401 without an active session and 403 when the room
+            is denied.
+        """
+        upgrade = _split_headers(headers.items())
+        if session is not None:
+            try:
+                realtime_session: RealtimeSession | None = decode_msgpack(session, type=RealtimeSession)
+            except (msgspec.DecodeError, msgspec.ValidationError):
+                return 401
+        elif self._socket_authenticate is None:
+            return 401
+        else:
+            realtime_session = await _authenticate_session(
+                self._socket_authenticate,
+                _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
+            )
+        if realtime_session is None or not _active(realtime_session, self._clock()):
+            return 401
+        context = SecurityContext(principal=realtime_session.principal, client_ip=client_ip, headers=upgrade.fields)
+        room = await self._authorized_room(context, topic)
+        if room is None or not _active(realtime_session, self._clock()):
+            return 403
+        return RoomSocket(room=room, context=context, session=realtime_session, topic=topic)
+
+    async def socket_frame(self, socket: RoomSocket, payload: bytes) -> tuple[list[bytes], list[bytes]]:
+        """Handle one client frame and split the replies into direct sends and room publications.
+
+        A room with a publish function has already published its frames, so only rooms without
+        one return publications.
+
+        Raises:
+            ValueError: When the frame is malformed.
+        """
+        frames = await socket.room.handle_client_frame(payload)
+        direct: list[bytes] = []
+        publications: list[bytes] = []
+        publish = not socket.room.has_publisher
+        for frame in frames:
+            if _is_direct_frame(frame):
+                direct.append(frame)
+            elif publish:
+                publications.append(frame)
+        return direct, publications
+
+    async def recheck_socket(self, socket: RoomSocket) -> bool:
+        """Return whether the session is active and the resolver still grants a room with the same channel."""
+        return _active(socket.session, self._clock()) and _same_room(
+            socket.room, await self._authorized_room(socket.context, socket.topic)
+        )
+
+    def room_topic(self, socket: RoomSocket) -> str:
+        """Return the private ingress pub/sub topic of the socket's room.
+
+        Raises:
+            RuntimeError: When the mount is not attached to a Vertebra ingress.
+        """
+        return self._room_topic(socket.room.channel)
+
     async def _http(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
         upgrade = _upgrade_headers(scope)
         headers = upgrade.fields
@@ -417,124 +490,10 @@ class LiveStateTicketMount:
                 logger.warning("LiveState ticket grant rejected by the ingress store: %s", exc)
             return False
 
-    def ingress_config(self, prefix: str) -> dict[str, Any]:
-        """Return the `realtime_mounts` offload entry for this mount at `prefix`.
-
-        Raises:
-            ValueError: When `prefix` is the application root.
-        """
-        return {
-            "path_prefix": _ingress_prefix(prefix),
-            "audience": self._audience,
-            "origins": list(self._origin_list),
-            "protocols": list(self._protocols),
-            "socket_credentials": self._socket_authenticate is not None,
-            "cookie_credentials": self._cors.allow_credentials,
-            "recheck_ms": math.ceil(self._recheck_seconds * 1000),
-            "max_pending": self._max_pending,
-            "allow_insecure_loopback": self._allow_insecure_loopback,
-        }
-
-    def attach_ingress(self, prefix: str) -> None:
-        """Serve this mount's sockets and ticket grants through the Vertebra ingress at `prefix`.
-
-        Raises:
-            ValueError: When the mount is attached at another prefix or at the application root.
-        """
-        normalized = _ingress_prefix(prefix)
-        if self._ingress_prefix not in {None, normalized}:
-            raise ValueError("A LiveState mount is attached to the ingress at one prefix only")
-        self._ingress_prefix = normalized
-
     def _room_topic(self, channel: str) -> str:
         if self._ingress_prefix is None:
             raise RuntimeError("LiveState mount is not attached to a Vertebra ingress")
         return f"{_PRIVATE_TOPIC_PREFIX}{self._ingress_prefix}:{channel}"
-
-    async def publish(self, channel: str, payload: bytes) -> None:
-        """Publish a room frame to every ingress socket of `channel`; use as a room `publish_fn`.
-
-        Raises:
-            RuntimeError: When the mount is not attached to a Vertebra ingress.
-        """
-        pubsub_publish(self._room_topic(channel), payload)
-
-    async def open_socket(
-        self,
-        *,
-        topic: str,
-        origin: str | None,
-        client_ip: str,
-        headers: Mapping[str, str],
-        session: bytes | None,
-    ) -> RoomSocket | int:
-        """Authorize a socket the ingress admitted and return it, or the HTTP status that denies it.
-
-        Args:
-            topic: Room topic from the request path.
-            origin: The request `Origin`, when present.
-            client_ip: Peer address of the connection.
-            headers: Request headers the ingress forwarded.
-            session: MessagePack session from a ticket grant, or `None` for socket credentials.
-
-        Returns:
-            The connected room socket, or 401 without an active session and 403 when the room
-            is denied.
-        """
-        upgrade = _split_headers(headers.items())
-        if session is not None:
-            try:
-                realtime_session: RealtimeSession | None = decode_msgpack(session, type=RealtimeSession)
-            except (msgspec.DecodeError, msgspec.ValidationError):
-                return 401
-        elif self._socket_authenticate is None:
-            return 401
-        else:
-            realtime_session = await _authenticate_session(
-                self._socket_authenticate,
-                _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
-            )
-        if realtime_session is None or not _active(realtime_session, self._clock()):
-            return 401
-        context = SecurityContext(principal=realtime_session.principal, client_ip=client_ip, headers=upgrade.fields)
-        room = await self._authorized_room(context, topic)
-        if room is None or not _active(realtime_session, self._clock()):
-            return 403
-        return RoomSocket(room=room, context=context, session=realtime_session, topic=topic)
-
-    async def socket_frame(self, socket: RoomSocket, payload: bytes) -> tuple[list[bytes], list[bytes]]:
-        """Handle one client frame and split the replies into direct sends and room publications.
-
-        A room with a publish function has already published its frames, so only rooms without
-        one return publications.
-
-        Raises:
-            ValueError: When the frame is malformed.
-        """
-        frames = await socket.room.handle_client_frame(payload)
-        direct: list[bytes] = []
-        publications: list[bytes] = []
-        publish = not socket.room.has_publisher
-        for frame in frames:
-            if _is_direct_frame(frame):
-                direct.append(frame)
-            elif publish:
-                publications.append(frame)
-        return direct, publications
-
-    async def recheck_socket(self, socket: RoomSocket) -> bool:
-        """Return whether the session is active and the resolver still grants a room with the same channel."""
-        return _active(socket.session, self._clock()) and _same_room(
-            socket.room, await self._authorized_room(socket.context, socket.topic)
-        )
-
-    def room_topic(self, socket: RoomSocket) -> str:
-        """Return the private ingress pub/sub topic of the socket's room.
-
-        Raises:
-            RuntimeError: When the mount is not attached to a Vertebra ingress.
-        """
-        return self._room_topic(socket.room.channel)
 
     async def _websocket(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
         if (await receive())["type"] != "websocket.connect":
@@ -661,17 +620,17 @@ class LiveStatePlugin(InitPlugin):
 
     @property
     def mount(self) -> LiveStateTicketMount:
-        """Return the configured LiveStateTicketMount."""
+        """Configured LiveStateTicketMount serving ticket and room endpoints."""
         return self._mount
 
     @property
     def prefix(self) -> str:
-        """Return the normalized non-root mount prefix."""
+        """Normalized non-root mount prefix starting with ``/``."""
         return self._prefix
 
     @property
     def rooms(self) -> dict[str, LiveStateRoom]:
-        """Return a shallow copy of registered LiveStateRoom instances keyed by channel."""
+        """Shallow copy of registered LiveStateRoom instances keyed by channel."""
         return dict(self._rooms)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -696,20 +655,63 @@ class LiveStatePlugin(InitPlugin):
         app.mount(self._prefix, self._mount)
 
 
-def _validate_web_origin(origin: str, *, allow_loopback: bool) -> None:
-    parts = urlsplit(origin)
-    host = parts.hostname
-    canonical = f"[{host}]" if host and ":" in host else host
-    if parts.port is not None:
-        canonical = f"{canonical}:{parts.port}"
-    if (
-        not host
-        or "*" in host
-        or origin != f"{parts.scheme}://{canonical}"
-        or (allow_loopback and host not in _LOOPBACK)
-        or (parts.scheme != "https" and not (allow_loopback and parts.scheme == "http"))
-    ):
-        raise ValueError("WebView browser origins must be exact HTTPS or explicit loopback origins")
+_TICKET_PREFIX = "vertebra.ticket."
+_TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
+_TOPIC = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+_PROTOCOL = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+_DIRECT_OPCODE_BYTES: frozenset[int] = frozenset({StateOpcode.SYNC_RESPONSE, StateOpcode.ACTION_RESULT})
+_PRIVATE_TOPIC_PREFIX = "\x00rt:"
+
+type _Message = MutableMapping[str, Any]
+type _Receive = Callable[[], Awaitable[_Message]]
+type _Send = Callable[[_Message], Awaitable[None]]
+type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
+type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
+
+
+class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_fields=True):
+    topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+
+
+class _UpgradeHeaders(msgspec.Struct, frozen=True, gc=False):
+    """Request headers split once into credentials and the fields a room policy may read."""
+
+    origin: str | None
+    authorization: str
+    cookie: str | None
+    fields: dict[str, str]
+
+
+class _CredentialView(Mapping[str, str]):
+    """Read-only headers for an authenticate callback: policy fields plus the allowed credentials."""
+
+    __slots__ = ("_cookie", "_headers")
+
+    def __init__(self, headers: _UpgradeHeaders, *, allow_cookie: bool) -> None:
+        self._headers = headers
+        self._cookie = headers.cookie if allow_cookie else None
+
+    def __getitem__(self, name: str) -> str:
+        if name == "authorization":
+            if self._headers.authorization:
+                return self._headers.authorization
+            raise KeyError(name)
+        if name == "cookie":
+            if self._cookie is not None:
+                return self._cookie
+            raise KeyError(name)
+        return self._headers.fields[name]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._headers.fields
+        if self._headers.authorization:
+            yield "authorization"
+        if self._cookie is not None:
+            yield "cookie"
+
+    def __len__(self) -> int:
+        return len(self._headers.fields) + bool(self._headers.authorization) + (self._cookie is not None)
 
 
 def _ingress_prefix(prefix: str) -> str:

@@ -139,16 +139,6 @@ class EmailTransport(Protocol):
         ...
 
 
-_EMAIL_TRANSPORT_PATHS: Final[dict[str, str]] = {
-    "memory": "vertebra.framework.email.memory.MemoryEmailTransport",
-    "smtp": "vertebra.framework.email.smtp.SMTPEmailTransport",
-    "resend": "vertebra.framework.email.providers.ResendEmailTransport",
-    "sendgrid": "vertebra.framework.email.providers.SendGridEmailTransport",
-    "mailgun": "vertebra.framework.email.providers.MailgunEmailTransport",
-    "ses": "vertebra.framework.email.ses.SESEmailTransport",
-}
-
-
 class EmailService:
     """Transactional email dispatcher supporting direct and background queue-backed delivery."""
 
@@ -169,22 +159,22 @@ class EmailService:
 
     @property
     def config(self) -> EmailConfig:
-        """Return the active EmailConfig."""
+        """Active email transport and retry configuration."""
         return self._config
 
     @property
     def transport(self) -> EmailTransport:
-        """Return the active EmailTransport."""
+        """Active outbound email transport instance."""
         return self._transport
 
     @property
     def queue_service(self) -> QueueService | None:
-        """Return the bound QueueService if configured."""
+        """Bound background queue service when configured, otherwise ``None``."""
         return self._queue_service
 
     @property
     def outbox(self) -> tuple[EmailMessage, ...]:
-        """Return captured messages if the transport supports outbox recording."""
+        """Captured messages recorded by outbox-capable transports."""
         outbox_attr = getattr(self._transport, "outbox", ())
         if isinstance(outbox_attr, tuple):
             return outbox_attr
@@ -283,3 +273,13 @@ class EmailService:
             raise UnsupportedBackendError(msg)
         transport_cls = import_string(import_path)
         return cast("EmailTransport", transport_cls(config))
+
+
+_EMAIL_TRANSPORT_PATHS: Final[dict[str, str]] = {
+    "memory": "vertebra.framework.email.memory.MemoryEmailTransport",
+    "smtp": "vertebra.framework.email.smtp.SMTPEmailTransport",
+    "resend": "vertebra.framework.email.providers.ResendEmailTransport",
+    "sendgrid": "vertebra.framework.email.providers.SendGridEmailTransport",
+    "mailgun": "vertebra.framework.email.providers.MailgunEmailTransport",
+    "ses": "vertebra.framework.email.ses.SESEmailTransport",
+}

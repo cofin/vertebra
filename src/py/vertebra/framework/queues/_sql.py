@@ -27,15 +27,6 @@ if TYPE_CHECKING:
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
 
-@runtime_checkable
-class _DeadLetterPopCapable(Protocol):
-    """Protocol for queue stores providing atomic dead-letter pop operations."""
-
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
-        """Atomically remove and return a dead-lettered queue entry."""
-        ...
-
-
 def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
     """Convert a ``TaskEnvelope`` into a driver-level ``QueueEntry``."""
     headers: dict[str, str] = {}
@@ -114,6 +105,15 @@ async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEnt
     return await store.get_entry(dlq_id)
 
 
+@runtime_checkable
+class _DeadLetterPopCapable(Protocol):
+    """Protocol for queue stores providing atomic dead-letter pop operations."""
+
+    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
+        """Atomically remove and return a dead-lettered queue entry."""
+        ...
+
+
 class _SqlQueueBackendBase:
     """Shared store-backed operations across SQL task queue backends."""
 
@@ -128,14 +128,8 @@ class _SqlQueueBackendBase:
 
     @property
     def claim_id(self) -> str:
-        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        """Unique per-instance worker claim identifier used for lease fencing."""
         return self._claim_id
-
-    def _require_store(self) -> Any:
-        if self._store is None:
-            msg = f"Asynchronous queue operations require a configured {self._async_store_label}"
-            raise ImproperConfigurationError(msg)
-        return self._store
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue a task envelope synchronously via the bound `SyncQueueStore`."""
@@ -313,3 +307,9 @@ class _SqlQueueBackendBase:
             await self._store.aclose()
         if self._sync_store is not None:
             self._sync_store.close()
+
+    def _require_store(self) -> Any:
+        if self._store is None:
+            msg = f"Asynchronous queue operations require a configured {self._async_store_label}"
+            raise ImproperConfigurationError(msg)
+        return self._store

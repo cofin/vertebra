@@ -45,14 +45,6 @@ __all__ = (
     "PasskeyStore",
 )
 
-_RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
-
-type _Operation = Literal["registration", "authentication"]
-_ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
-_CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
-
 
 class PasskeyError(ValueError):
     """Raised when a WebAuthn ceremony cannot be completed."""
@@ -122,45 +114,6 @@ class PasskeyAssertion(msgspec.Struct, frozen=True, gc=False, kw_only=True, rena
     raw_id: _CredentialID
     response: PasskeyAssertionResponse
     type: Literal["public-key"] = "public-key"
-
-
-class _RelyingParty(msgspec.Struct, frozen=True, gc=False):
-    id: str
-    name: str
-
-
-class _User(msgspec.Struct, frozen=True, gc=False, rename="camel"):
-    id: str
-    name: str
-    display_name: str
-
-
-class _Algorithm(msgspec.Struct, frozen=True, gc=False):
-    type: Literal["public-key"]
-    alg: int
-
-
-class _Selection(msgspec.Struct, frozen=True, gc=False, rename="camel"):
-    resident_key: Literal["required"]
-    require_resident_key: Literal[True]
-    user_verification: Literal["required"]
-
-
-class _CreationOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
-    rp: _RelyingParty
-    user: _User
-    challenge: str
-    pub_key_cred_params: tuple[_Algorithm, ...]
-    timeout: int
-    authenticator_selection: _Selection
-    attestation: Literal["none"]
-
-
-class _RequestOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
-    challenge: str
-    timeout: int
-    rp_id: str
-    user_verification: Literal["required"]
 
 
 class PasskeyRegistrationStart(msgspec.Struct, frozen=True, gc=False, rename="camel"):
@@ -316,6 +269,70 @@ class PasskeyMemoryStore:
             return True
 
 
+class PasskeyPlugin(InitPlugin):
+    """Init plugin registering PasskeyService in application state and dependency injection.
+
+    The plugin never closes the store. A caller that passes a store with a close method closes it
+    after the applications that share it have shut down.
+    """
+
+    __slots__ = ("_dependency_key", "_service", "_state_key")
+
+    def __init__(
+        self,
+        service_or_config: PasskeyService | PasskeyConfig,
+        store: PasskeyStore | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+        dependency_key: str = "passkeys",
+        state_key: str = "passkeys",
+    ) -> None:
+        """Initialize the passkey plugin from a PasskeyService or PasskeyConfig and optional store."""
+        if isinstance(service_or_config, PasskeyService):
+            if store is not None:
+                msg = "PasskeyPlugin accepts either a PasskeyService instance or (PasskeyConfig, store), not both"
+                raise ValueError(msg)
+            self._service = service_or_config
+        else:
+            resolved_store = store if store is not None else PasskeyMemoryStore()
+            self._service = PasskeyService(service_or_config, resolved_store, clock=clock)
+        self._dependency_key = dependency_key
+        self._state_key = state_key
+
+    @property
+    def service(self) -> PasskeyService:
+        """Managed PasskeyService instance."""
+        return self._service
+
+    @property
+    def config(self) -> PasskeyConfig:
+        """Relying party and origin configuration bound to the service."""
+        return self._service.config
+
+    @property
+    def store(self) -> PasskeyStore:
+        """Backing passkey challenge and credential store."""
+        return self._service.store
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register PasskeyService and PasskeyConfig in application state and DI."""
+        app_config.state[self._state_key] = self._service
+        app_config.state[f"{self._state_key}_config"] = self._service.config
+        app_config.dependencies.setdefault(
+            PasskeyService,
+            Provider.value(self._service, key=PasskeyService, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            PasskeyConfig,
+            Provider.value(self._service.config, key=PasskeyConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider.value(self._service, key=self._dependency_key, scope="app"),
+        )
+        return app_config
+
+
 def _record_ceremony[**P, T](
     name: str,
 ) -> Callable[
@@ -366,12 +383,12 @@ class PasskeyService:
 
     @property
     def config(self) -> PasskeyConfig:
-        """Return the relying party and origin configuration."""
+        """Relying party, origin, and challenge lifetime configuration."""
         return self._config
 
     @property
     def store(self) -> PasskeyStore:
-        """Return the backing passkey challenge and credential store."""
+        """Backing passkey challenge and credential persistence store."""
         return self._store
 
     @_record_ceremony("registration_options")
@@ -398,7 +415,7 @@ class PasskeyService:
                 user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
             ),
         )
-        result = _creation_options(options)
+        result = self._creation_options(options)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyRegistrationStart(grant.challenge_id, result)
 
@@ -411,8 +428,8 @@ class PasskeyService:
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
         try:
-            _validate_client_data(credential.response.client_data_json)
-            credential_id = _decode_base64url(credential.raw_id, max_length=1364)
+            self._validate_client_data(credential.response.client_data_json)
+            credential_id = self._decode_base64url(credential.raw_id, max_length=1364)
             verified = await to_thread.run_sync(
                 partial(
                     self._webauthn.verify_registration_response,
@@ -454,7 +471,7 @@ class PasskeyService:
             timeout=self._config.challenge_ttl_seconds * 1000,
             user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
         )
-        result = _request_options(options)
+        result = self._request_options(options)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyAuthenticationStart(grant.challenge_id, result)
 
@@ -471,9 +488,9 @@ class PasskeyService:
         """Verify a single-use assertion and return the stored subject and tenant."""
         grant = await self._consume(challenge_id, "authentication", binding, tenant_id, subject)
         try:
-            _validate_client_data(assertion.response.client_data_json)
-            credential_id = _decode_base64url(assertion.raw_id, max_length=1364)
-            user_handle = _decode_base64url(assertion.response.user_handle, max_length=86)
+            self._validate_client_data(assertion.response.client_data_json)
+            credential_id = self._decode_base64url(assertion.raw_id, max_length=1364)
+            user_handle = self._decode_base64url(assertion.response.user_handle, max_length=86)
         except (ValueError, TypeError):
             raise PasskeyError("Passkey assertion is invalid") from None
         saved = await self._store.get_credential(grant.rp_id, credential_id)
@@ -527,7 +544,7 @@ class PasskeyService:
             challenge=secrets.token_bytes(32),
             origin=origin,
             rp_id=self._config.rp_id,
-            binding_digest=_binding_digest(binding),
+            binding_digest=self._binding_digest(binding),
             tenant_id=tenant_id,
             subject=subject,
             expires_at=self._clock() + self._config.challenge_ttl_seconds,
@@ -540,7 +557,7 @@ class PasskeyService:
             challenge_id,
             operation=operation,
             rp_id=self._config.rp_id,
-            binding_digest=_binding_digest(binding),
+            binding_digest=self._binding_digest(binding),
             tenant_id=tenant_id,
             subject=subject,
             now=self._clock(),
@@ -549,150 +566,134 @@ class PasskeyService:
             raise PasskeyError("Passkey challenge is invalid or expired")
         return grant
 
+    @staticmethod
+    def _binding_digest(binding: str) -> bytes:
+        if not binding:
+            raise PasskeyError("Passkey ceremonies require a session binding")
+        return hashlib.sha256(binding.encode()).digest()
 
-class PasskeyPlugin(InitPlugin):
-    """Init plugin registering PasskeyService in application state and dependency injection.
+    @staticmethod
+    def _encode_base64url(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
-    The plugin never closes the store. A caller that passes a store with a close method closes it
-    after the applications that share it have shut down.
-    """
+    @staticmethod
+    def _decode_base64url(value: str | None, *, max_length: int) -> bytes:
+        if value is None or len(value) > max_length or not _BASE64URL.fullmatch(value):
+            raise ValueError("Invalid base64url field")
+        data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        if PasskeyService._encode_base64url(data) != value:
+            raise ValueError("Invalid base64url field")
+        return data
 
-    __slots__ = ("_dependency_key", "_service", "_state_key")
+    @staticmethod
+    def _creation_options(options: Any) -> _CreationOptions:
+        """Build browser creation options from the WebAuthn library's registration options.
 
-    def __init__(
-        self,
-        service_or_config: PasskeyService | PasskeyConfig,
-        store: PasskeyStore | None = None,
-        *,
-        clock: Callable[[], float] = time.time,
-        dependency_key: str = "passkeys",
-        state_key: str = "passkeys",
-    ) -> None:
-        """Initialize the passkey plugin from a PasskeyService or PasskeyConfig and optional store."""
-        if isinstance(service_or_config, PasskeyService):
-            if store is not None:
-                msg = "PasskeyPlugin accepts either a PasskeyService instance or (PasskeyConfig, store), not both"
-                raise ValueError(msg)
-            self._service = service_or_config
-        else:
-            resolved_store = store if store is not None else PasskeyMemoryStore()
-            self._service = PasskeyService(service_or_config, resolved_store, clock=clock)
-        self._dependency_key = dependency_key
-        self._state_key = state_key
+        Args:
+            options: Object returned by ``webauthn.generate_registration_options``.
 
-    @property
-    def service(self) -> PasskeyService:
-        """Return the managed PasskeyService instance."""
-        return self._service
+        Returns:
+            Creation options with byte fields encoded as unpadded URL-safe base64.
 
-    @property
-    def config(self) -> PasskeyConfig:
-        """Return the relying party configuration."""
-        return self._service.config
-
-    @property
-    def store(self) -> PasskeyStore:
-        """Return the backing PasskeyStore."""
-        return self._service.store
-
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register PasskeyService and PasskeyConfig in application state and DI."""
-        app_config.state[self._state_key] = self._service
-        app_config.state[f"{self._state_key}_config"] = self._service.config
-        app_config.dependencies.setdefault(
-            PasskeyService,
-            Provider.value(self._service, key=PasskeyService, scope="app"),
+        Raises:
+            PasskeyError: If a field holds a value outside the discoverable, user-verified ceremony.
+        """
+        selection = options.authenticator_selection
+        parameters = options.pub_key_cred_params
+        if (
+            selection is None
+            or selection.resident_key is None
+            or selection.resident_key.value != "required"
+            or selection.require_resident_key is not True
+            or selection.user_verification is None
+            or selection.user_verification.value != "required"
+            or options.attestation is None
+            or options.attestation.value != "none"
+            or any(parameter.type != "public-key" for parameter in parameters)
+        ):
+            raise PasskeyError("Passkey options are unsupported")
+        return _CreationOptions(
+            rp=_RelyingParty(options.rp.id, options.rp.name),
+            user=_User(PasskeyService._encode_base64url(options.user.id), options.user.name, options.user.display_name),
+            challenge=PasskeyService._encode_base64url(options.challenge),
+            pub_key_cred_params=tuple(_Algorithm("public-key", int(parameter.alg)) for parameter in parameters),
+            timeout=options.timeout,
+            authenticator_selection=_Selection("required", True, "required"),
+            attestation="none",
         )
-        app_config.dependencies.setdefault(
-            PasskeyConfig,
-            Provider.value(self._service.config, key=PasskeyConfig, scope="app"),
+
+    @staticmethod
+    def _request_options(options: Any) -> _RequestOptions:
+        """Build browser assertion options from the WebAuthn library's authentication options.
+
+        Args:
+            options: Object returned by ``webauthn.generate_authentication_options``.
+
+        Returns:
+            Assertion options with the challenge encoded as unpadded URL-safe base64.
+
+        Raises:
+            PasskeyError: If the options do not require user verification.
+        """
+        if options.user_verification is None or options.user_verification.value != "required":
+            raise PasskeyError("Passkey options are unsupported")
+        return _RequestOptions(
+            challenge=PasskeyService._encode_base64url(options.challenge),
+            timeout=options.timeout,
+            rp_id=options.rp_id,
+            user_verification="required",
         )
-        app_config.dependencies.setdefault(
-            self._dependency_key,
-            Provider.value(self._service, key=self._dependency_key, scope="app"),
-        )
-        return app_config
+
+    @staticmethod
+    def _validate_client_data(value: str) -> None:
+        client_data = decode_json(PasskeyService._decode_base64url(value, max_length=8192), type=dict[str, object])
+        if client_data.get("crossOrigin", False) is not False:
+            raise ValueError("Cross-origin frames are not eligible for this passkey ceremony")
 
 
-def _binding_digest(binding: str) -> bytes:
-    if not binding:
-        raise PasskeyError("Passkey ceremonies require a session binding")
-    return hashlib.sha256(binding.encode()).digest()
+_RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
+
+type _Operation = Literal["registration", "authentication"]
+_ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
+_CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
 
 
-def _encode_base64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+class _RelyingParty(msgspec.Struct, frozen=True, gc=False):
+    id: str
+    name: str
 
 
-def _decode_base64url(value: str | None, *, max_length: int) -> bytes:
-    if value is None or len(value) > max_length or not _BASE64URL.fullmatch(value):
-        raise ValueError("Invalid base64url field")
-    data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    if _encode_base64url(data) != value:
-        raise ValueError("Invalid base64url field")
-    return data
+class _User(msgspec.Struct, frozen=True, gc=False, rename="camel"):
+    id: str
+    name: str
+    display_name: str
 
 
-def _creation_options(options: Any) -> _CreationOptions:
-    """Build browser creation options from the WebAuthn library's registration options.
-
-    Args:
-        options: Object returned by ``webauthn.generate_registration_options``.
-
-    Returns:
-        Creation options with byte fields encoded as unpadded URL-safe base64.
-
-    Raises:
-        PasskeyError: If a field holds a value outside the discoverable, user-verified ceremony.
-    """
-    selection = options.authenticator_selection
-    parameters = options.pub_key_cred_params
-    if (
-        selection is None
-        or selection.resident_key is None
-        or selection.resident_key.value != "required"
-        or selection.require_resident_key is not True
-        or selection.user_verification is None
-        or selection.user_verification.value != "required"
-        or options.attestation is None
-        or options.attestation.value != "none"
-        or any(parameter.type != "public-key" for parameter in parameters)
-    ):
-        raise PasskeyError("Passkey options are unsupported")
-    return _CreationOptions(
-        rp=_RelyingParty(options.rp.id, options.rp.name),
-        user=_User(_encode_base64url(options.user.id), options.user.name, options.user.display_name),
-        challenge=_encode_base64url(options.challenge),
-        pub_key_cred_params=tuple(_Algorithm("public-key", int(parameter.alg)) for parameter in parameters),
-        timeout=options.timeout,
-        authenticator_selection=_Selection("required", True, "required"),
-        attestation="none",
-    )
+class _Algorithm(msgspec.Struct, frozen=True, gc=False):
+    type: Literal["public-key"]
+    alg: int
 
 
-def _request_options(options: Any) -> _RequestOptions:
-    """Build browser assertion options from the WebAuthn library's authentication options.
-
-    Args:
-        options: Object returned by ``webauthn.generate_authentication_options``.
-
-    Returns:
-        Assertion options with the challenge encoded as unpadded URL-safe base64.
-
-    Raises:
-        PasskeyError: If the options do not require user verification.
-    """
-    if options.user_verification is None or options.user_verification.value != "required":
-        raise PasskeyError("Passkey options are unsupported")
-    return _RequestOptions(
-        challenge=_encode_base64url(options.challenge),
-        timeout=options.timeout,
-        rp_id=options.rp_id,
-        user_verification="required",
-    )
+class _Selection(msgspec.Struct, frozen=True, gc=False, rename="camel"):
+    resident_key: Literal["required"]
+    require_resident_key: Literal[True]
+    user_verification: Literal["required"]
 
 
-def _validate_client_data(value: str) -> None:
-    client_data = decode_json(_decode_base64url(value, max_length=8192), type=dict[str, object])
-    if client_data.get("crossOrigin", False) is not False:
-        raise ValueError("Cross-origin frames are not eligible for this passkey ceremony")
+class _CreationOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
+    rp: _RelyingParty
+    user: _User
+    challenge: str
+    pub_key_cred_params: tuple[_Algorithm, ...]
+    timeout: int
+    authenticator_selection: _Selection
+    attestation: Literal["none"]
+
+
+class _RequestOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
+    challenge: str
+    timeout: int
+    rp_id: str
+    user_verification: Literal["required"]

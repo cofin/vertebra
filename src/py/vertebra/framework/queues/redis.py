@@ -38,6 +38,40 @@ __all__ = (
 )
 
 
+class RedisQueueBackend(RESPStreamQueueBackend):
+    """Distributed task queue backend powered by Redis Streams and Sorted Sets."""
+
+    __slots__ = ()
+
+    _DIALECT: ClassVar[RESPQueueDialect] = REDIS_QUEUE_DIALECT
+
+    def __init__(
+        self,
+        config: QueueConfig | QueueBackendSettings | None = None,
+        *,
+        client: AsyncRESPStreamClient | None = None,
+        sync_client: SyncRESPStreamClient | None = None,
+        notification_source: AsyncRedisNotificationSource | None = None,
+        sync_notification_source: SyncRedisNotificationSource | None = None,
+    ) -> None:
+        """Bind the queue backend to Redis Streams clients and notification sources."""
+        super().__init__(
+            config,
+            client=client,
+            sync_client=sync_client,
+            notification_source=notification_source,
+            sync_notification_source=sync_notification_source,
+        )
+
+    @classmethod
+    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
+        return _RedisStreamAdapter(client)
+
+    @classmethod
+    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
+        return _SyncRedisStreamAdapter(client)
+
+
 class _RedisStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncRedisClient to the AsyncRESPStreamClient protocol."""
 
@@ -90,37 +124,3 @@ class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
     def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
         """Add members to sorted set."""
         return int(self._client.zadd(key, dict(mapping)))
-
-
-class RedisQueueBackend(RESPStreamQueueBackend):
-    """Distributed task queue backend powered by Redis Streams and Sorted Sets."""
-
-    _DIALECT: ClassVar[RESPQueueDialect] = REDIS_QUEUE_DIALECT
-
-    __slots__ = ()
-
-    def __init__(
-        self,
-        config: QueueConfig | QueueBackendSettings | None = None,
-        *,
-        client: AsyncRESPStreamClient | None = None,
-        sync_client: SyncRESPStreamClient | None = None,
-        notification_source: AsyncRedisNotificationSource | None = None,
-        sync_notification_source: SyncRedisNotificationSource | None = None,
-    ) -> None:
-        """Bind the queue backend to Redis Streams clients and notification sources."""
-        super().__init__(
-            config,
-            client=client,
-            sync_client=sync_client,
-            notification_source=notification_source,
-            sync_notification_source=sync_notification_source,
-        )
-
-    @classmethod
-    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _RedisStreamAdapter(client)
-
-    @classmethod
-    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
-        return _SyncRedisStreamAdapter(client)

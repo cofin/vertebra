@@ -41,74 +41,6 @@ __all__ = (
     "ValkeyQueueBackend",
 )
 
-_VALID_LANES: frozenset[str] = frozenset({"cpu", "io", "agent"})
-
-
-def _resolve_ring_name(config: QueueConfig | QueueBackendSettings, ring_name: str | None) -> str:
-    if ring_name:
-        return ring_name
-    if isinstance(config, QueueBackendSettings):
-        if config.dsn:
-            parsed = urllib.parse.urlparse(config.dsn)
-            segment = f"{parsed.netloc}{parsed.path}".strip("/").replace("/", "-")
-            if segment:
-                return segment
-        return "vertebra-framework-queue"
-    if config.backend_url.startswith("shm://"):
-        segment = config.backend_url.removeprefix("shm://").strip("/").replace("/", "-")
-        if segment:
-            return segment
-    return config.stream_prefix or "vertebra-framework-queue"
-
-
-def _envelope_to_dict(
-    envelope: TaskEnvelope,
-    *,
-    status: str,
-    seq: int,
-    locked_until: float | None = None,
-    expires_at: float | None = None,
-) -> dict[str, Any]:
-    return {
-        "task_id": envelope.task_id,
-        "task_name": envelope.task_name,
-        "lane": envelope.lane,
-        "args": list(envelope.args),
-        "kwargs": dict(envelope.kwargs),
-        "attempt": envelope.attempt,
-        "max_retries": envelope.max_retries,
-        "enqueued_at": envelope.enqueued_at,
-        "scheduled_at": envelope.scheduled_at,
-        "idempotency_key": envelope.idempotency_key,
-        "traceparent": envelope.traceparent,
-        "receipt_handle": envelope.receipt_handle,
-        "status": status,
-        "seq": seq,
-        "locked_until": locked_until,
-        "expires_at": expires_at,
-    }
-
-
-def _dict_to_envelope(
-    data: dict[str, Any], *, receipt_handle: str | None = None, attempt: int | None = None
-) -> TaskEnvelope:
-    lane_raw = str(data.get("lane", "io"))
-    lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
-    return TaskEnvelope(
-        task_id=str(data["task_id"]),
-        task_name=str(data["task_name"]),
-        lane=lane,
-        args=tuple(data.get("args", ())),
-        kwargs=dict(data.get("kwargs", {})),
-        attempt=int(data.get("attempt", 1) if attempt is None else attempt),
-        max_retries=int(data.get("max_retries", 3)),
-        enqueued_at=float(data.get("enqueued_at", 0.0)),
-        scheduled_at=data.get("scheduled_at"),
-        idempotency_key=data.get("idempotency_key"),
-        traceparent=data.get("traceparent"),
-        receipt_handle=data.get("receipt_handle") if receipt_handle is None else receipt_handle,
-    )
-
 
 class SHMQueueBackend:
     """First-party shared-memory queue backend backed by Rust ShmQueueRing."""
@@ -132,7 +64,7 @@ class SHMQueueBackend:
     ) -> None:
         """Initialize the shared-memory queue backend with cross-process ring storage."""
         self._config = config or QueueBackendSettings(kind="shm")
-        self._ring_name = _resolve_ring_name(self._config, ring_name)
+        self._ring_name = self._resolve_ring_name(self._config, ring_name)
         self._capacity = capacity
         self._slot_bytes = slot_bytes
         self._ring: ShmQueueRing | None = ShmQueueRing(
@@ -144,12 +76,12 @@ class SHMQueueBackend:
 
     @property
     def ring_name(self) -> str:
-        """Return the logical shared-memory ring name."""
+        """Logical shared-memory ring name."""
         return self._ring_name
 
     @property
     def ring(self) -> ShmQueueRing:
-        """Return the active ShmQueueRing instance, reopening if closed."""
+        """Active ShmQueueRing handle, reopening automatically if closed."""
         if self._ring is None:
             self._ring = ShmQueueRing(
                 self._ring_name,
@@ -160,20 +92,8 @@ class SHMQueueBackend:
 
     @property
     def visibility_timeout_seconds(self) -> float:
-        """Return the visibility timeout in seconds."""
+        """Claimed task visibility lease duration in seconds."""
         return self._visibility_timeout_seconds
-
-    def _emit_wakeup(self) -> None:
-        ring = self.ring
-        try:
-            ring.push(b"\x01")
-        except OverflowError:
-            ring.wake(False)
-
-    def _drain_wakeups(self) -> None:
-        ring = self.ring
-        while ring.pop() is not None:
-            pass
 
     async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue an envelope into cross-process SHM storage, waking waiters when due."""
@@ -190,7 +110,7 @@ class SHMQueueBackend:
         now = time.time()
         is_scheduled = envelope.scheduled_at is not None and envelope.scheduled_at > now
         status = "scheduled" if is_scheduled else "ready"
-        payload = _envelope_to_dict(envelope, status=status, seq=time.time_ns())
+        payload = self._envelope_to_dict(envelope, status=status, seq=time.time_ns())
         ring.put_record(f"task:{envelope.task_id}", encode_json_bytes(payload))
         if not is_scheduled:
             self._emit_wakeup()
@@ -232,8 +152,8 @@ class SHMQueueBackend:
                 break
             new_handle = uuid.uuid4().hex
             new_attempt = int(data.get("attempt", 1)) + 1
-            reclaimed_env = _dict_to_envelope(data, receipt_handle=new_handle, attempt=new_attempt)
-            updated = _envelope_to_dict(
+            reclaimed_env = self._dict_to_envelope(data, receipt_handle=new_handle, attempt=new_attempt)
+            updated = self._envelope_to_dict(
                 reclaimed_env,
                 status="in_flight",
                 seq=int(data.get("seq") or 0),
@@ -256,8 +176,8 @@ class SHMQueueBackend:
                 if len(claimed) >= batch_size:
                     break
                 handle = uuid.uuid4().hex
-                active_env = _dict_to_envelope(data, receipt_handle=handle)
-                updated = _envelope_to_dict(
+                active_env = self._dict_to_envelope(data, receipt_handle=handle)
+                updated = self._envelope_to_dict(
                     active_env,
                     status="in_flight",
                     seq=int(data.get("seq") or 0),
@@ -364,7 +284,7 @@ class SHMQueueBackend:
             receipt_handle=None,
         )
         new_status = "scheduled" if has_delay else "ready"
-        new_payload = _envelope_to_dict(
+        new_payload = self._envelope_to_dict(
             released_env,
             status=new_status,
             seq=int(data.get("seq") or time.time_ns()),
@@ -410,7 +330,7 @@ class SHMQueueBackend:
             )
             dlq_payload = {
                 "dlq_id": dlq_id,
-                "envelope": _envelope_to_dict(envelope, status="dlq", seq=0),
+                "envelope": self._envelope_to_dict(envelope, status="dlq", seq=0),
                 "error_type": err_type,
                 "error_message": err_msg,
                 "failed_at": entry.failed_at,
@@ -437,7 +357,7 @@ class SHMQueueBackend:
             receipt_handle=None,
         )
         new_status = "scheduled" if has_delay else "ready"
-        new_payload = _envelope_to_dict(rescheduled_env, status=new_status, seq=time.time_ns())
+        new_payload = self._envelope_to_dict(rescheduled_env, status=new_status, seq=time.time_ns())
         new_bytes = encode_json_bytes(new_payload)
         if raw is not None:
             if not ring.cas_record(rec_key, raw, new_bytes):
@@ -502,7 +422,7 @@ class SHMQueueBackend:
             entries.append(
                 DeadLetterEntry(
                     dlq_id=str(data["dlq_id"]),
-                    envelope=_dict_to_envelope(env_dict),
+                    envelope=self._dict_to_envelope(env_dict),
                     error_type=str(data.get("error_type", "TaskExecutionError")),
                     error_message=str(data.get("error_message", "")),
                     failed_at=float(data.get("failed_at", 0.0)),
@@ -526,7 +446,7 @@ class SHMQueueBackend:
         replayed_env = TaskEnvelope(
             task_id=str(env_dict["task_id"]),
             task_name=str(env_dict["task_name"]),
-            lane=_dict_to_envelope(env_dict).lane,
+            lane=self._dict_to_envelope(env_dict).lane,
             args=tuple(env_dict.get("args", ())),
             kwargs=dict(env_dict.get("kwargs", {})),
             attempt=1,
@@ -537,7 +457,7 @@ class SHMQueueBackend:
             traceparent=env_dict.get("traceparent"),
             receipt_handle=None,
         )
-        payload = _envelope_to_dict(replayed_env, status="ready", seq=time.time_ns())
+        payload = self._envelope_to_dict(replayed_env, status="ready", seq=time.time_ns())
         ring.put_record(f"task:{replayed_env.task_id}", encode_json_bytes(payload))
         self._emit_wakeup()
         return replayed_env
@@ -712,3 +632,84 @@ class SHMQueueBackend:
         if self._ring is not None:
             self._ring.close()
             self._ring = None
+
+    def _emit_wakeup(self) -> None:
+        ring = self.ring
+        try:
+            ring.push(b"\x01")
+        except OverflowError:
+            ring.wake(False)
+
+    def _drain_wakeups(self) -> None:
+        ring = self.ring
+        while ring.pop() is not None:
+            pass
+
+    @staticmethod
+    def _resolve_ring_name(config: QueueConfig | QueueBackendSettings, ring_name: str | None) -> str:
+        if ring_name:
+            return ring_name
+        if isinstance(config, QueueBackendSettings):
+            if config.dsn:
+                parsed = urllib.parse.urlparse(config.dsn)
+                segment = f"{parsed.netloc}{parsed.path}".strip("/").replace("/", "-")
+                if segment:
+                    return segment
+            return "vertebra-framework-queue"
+        if config.backend_url.startswith("shm://"):
+            segment = config.backend_url.removeprefix("shm://").strip("/").replace("/", "-")
+            if segment:
+                return segment
+        return config.stream_prefix or "vertebra-framework-queue"
+
+    @staticmethod
+    def _envelope_to_dict(
+        envelope: TaskEnvelope,
+        *,
+        status: str,
+        seq: int,
+        locked_until: float | None = None,
+        expires_at: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "task_id": envelope.task_id,
+            "task_name": envelope.task_name,
+            "lane": envelope.lane,
+            "args": list(envelope.args),
+            "kwargs": dict(envelope.kwargs),
+            "attempt": envelope.attempt,
+            "max_retries": envelope.max_retries,
+            "enqueued_at": envelope.enqueued_at,
+            "scheduled_at": envelope.scheduled_at,
+            "idempotency_key": envelope.idempotency_key,
+            "traceparent": envelope.traceparent,
+            "receipt_handle": envelope.receipt_handle,
+            "status": status,
+            "seq": seq,
+            "locked_until": locked_until,
+            "expires_at": expires_at,
+        }
+
+    @staticmethod
+    def _dict_to_envelope(
+        data: dict[str, Any], *, receipt_handle: str | None = None, attempt: int | None = None
+    ) -> TaskEnvelope:
+        lane_raw = str(data.get("lane", "io"))
+        lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
+        return TaskEnvelope(
+            task_id=str(data["task_id"]),
+            task_name=str(data["task_name"]),
+            lane=lane,
+            args=tuple(data.get("args", ())),
+            kwargs=dict(data.get("kwargs", {})),
+            attempt=int(data.get("attempt", 1) if attempt is None else attempt),
+            max_retries=int(data.get("max_retries", 3)),
+            enqueued_at=float(data.get("enqueued_at", 0.0)),
+            scheduled_at=data.get("scheduled_at"),
+            idempotency_key=data.get("idempotency_key"),
+            traceparent=data.get("traceparent"),
+            receipt_handle=data.get("receipt_handle") if receipt_handle is None else receipt_handle,
+        )
+
+
+_VALID_LANES: frozenset[str] = frozenset({"cpu", "io", "agent"})

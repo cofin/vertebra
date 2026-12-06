@@ -75,32 +75,32 @@ class QueueService:
 
     @property
     def config(self) -> QueueConfig | QueueBackendSettings:
-        """Return the active QueueConfig or QueueBackendSettings."""
+        """Active queue configuration or declarative backend settings."""
         return self._config
 
     @property
     def backend(self) -> QueueBackend:
-        """Return the underlying active QueueBackend instance."""
+        """Underlying active QueueBackend implementation."""
         return self._backend
 
     @property
     def registered_tasks(self) -> dict[str, TaskDef]:
-        """Return registered task definitions keyed by name."""
+        """Shallow copy of registered task definitions keyed by task name."""
         return dict(self._tasks)
 
     @property
     def di_registry(self) -> DIRegistry | None:
-        """Return the bound DIRegistry if configured."""
+        """Bound dependency injection registry, or ``None`` if unset."""
         return self._di_registry
 
     @property
     def app_di_context(self) -> DIContext | None:
-        """Return the bound app-scoped DIContext if configured."""
+        """Bound application-scoped DIContext, or ``None`` if unset."""
         return self._app_di_context
 
     @property
     def scheduler(self) -> CronScheduler | None:
-        """Return the bound CronScheduler if configured."""
+        """Bound CronScheduler instance, or ``None`` if unset."""
         return self._scheduler
 
     def register(self, task_def: TaskDef) -> TaskDef:

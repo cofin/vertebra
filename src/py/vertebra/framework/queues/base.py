@@ -353,7 +353,7 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
 
     @property
     def backend_url(self) -> str:
-        """Return the equivalent connection URL string."""
+        """Equivalent connection URL string derived from ``dsn`` or ``kind``."""
         if self.dsn:
             return self.dsn
         return f"{self.kind}://"
