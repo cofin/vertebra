@@ -6,7 +6,7 @@ title: "Sync knowledge chapter paths and symbols"
 description: "Repoint knowledge chapter sources and links from split Rust files to their new module paths, remove deleted symbols, and confirm CHANGELOG coverage for the chapter."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -67,8 +67,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: e7a6b570
+verification_evidence: "30 knowledge/skill files repointed to split Rust paths, 0 stale paths, review_setup validate + catalog lint pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: e7a6b570
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

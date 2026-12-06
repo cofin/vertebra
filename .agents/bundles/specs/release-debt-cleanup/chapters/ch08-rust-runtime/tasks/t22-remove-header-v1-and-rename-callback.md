@@ -6,7 +6,7 @@ title: "Remove header-v1 branch and rename batch loop callback"
 description: "PA-23: delete the ShmCache header-version-1 detection branch so old headers fail with InvalidMagic, and rename the _NativeBatchLoopCallback pyclass and its Rust struct."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: regression_tdd
 depends_on:
@@ -33,8 +33,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 31f7ebc5
+verification_evidence: "PA-23 header-v1 branch removed + BatchLoopCallback renamed, 2/2 shm_cache_attach pass, 0 UnsupportedAbi(1)/NativeBatchLoopCallback hits"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 31f7ebc5
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

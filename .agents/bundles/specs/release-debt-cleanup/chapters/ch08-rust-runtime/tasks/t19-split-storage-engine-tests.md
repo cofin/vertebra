@@ -6,7 +6,7 @@ title: "Split storage_engine_tests.rs by subject"
 description: "Pure move of the 5,970-line vertebra-storage integration test file into a tests/it/ binary with one file per subject: engine, multipart, signing, oci, gcs, and checksums."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -37,8 +37,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: e42ded59
+verification_evidence: "storage_engine_tests.rs split into 7 tests/it/ files <1500 LOC, 49/49 IT pass, 0 storage_engine_tests hits"
+updated_at: "2026-12-06T09:25:00Z"
+commit: e42ded59
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

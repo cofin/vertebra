@@ -6,7 +6,7 @@ title: "Collapse storage signing wrapper ladders"
 description: "Fold the HmacSigner sign/verify pairs and the sign_gcs_v4 option, cache, and IAM-endpoint ladders in vertebra-storage signing.rs into one function per behavior."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -35,8 +35,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 3226a2c4
+verification_evidence: "cargo clippy -D warnings pass, vertebra-storage 16 lib + 13 IT passed, _storage stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 3226a2c4
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md
