@@ -4,32 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self
 
-from vertebra.cache._sync import (
-    _APPEND_CAPPED_SCRIPT,
-    _CAPPED_PROBES,
-    _OBJECT_SCHEMES,
-    _READ_CAPPED_SCRIPT,
-    _REDIS_SCHEMES,
-    _SHM_MAX_KEY_BYTES,
-    _VALKEY_SCHEMES,
-    SyncCacheStore,
-    _BaseCacheStore,
-    _capped_driver_keys,
-    _capped_head_key,
-    _capped_slot_key,
-    _decode_capped_head,
-    _decode_capped_reply,
-    _decode_envelope,
-    _encode_envelope,
-    _encode_shm_key,
-    _escape_redis_glob,
-    _is_redis_int_error,
-    _MemoryState,
-    _object_store_item_hex,
-    _object_store_key,
-    _parse_int_bytes,
-    _resolve_px_ms,
-)
+from vertebra.cache import _keys
+from vertebra.cache._memory import _MemoryState
+from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.cache._types import CacheStats
 from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
@@ -167,7 +144,7 @@ class AsyncCacheStore(_BaseCacheStore):
             self._state.set(key, value, effective_ttl)
             return
         if self._shm is not None:
-            shm_key = _encode_shm_key(self._key_prefix, key)
+            shm_key = _keys._encode_shm_key(self._key_prefix, key)
             if len(value) > self._shm_max_value_bytes:
                 self._shm.delete(shm_key)
             else:
@@ -176,7 +153,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._driver is not None:
             dkey = self._driver_key(key)
             if effective_ttl is not None:
-                await self._driver.set(dkey, value, px=_resolve_px_ms(effective_ttl))
+                await self._driver.set(dkey, value, px=_keys._resolve_px_ms(effective_ttl))
             else:
                 await self._driver.set(dkey, value)
             return
@@ -212,7 +189,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.has(key)
         if self._shm is not None:
-            return bool(self._shm.has_key(_encode_shm_key(self._key_prefix, key)))
+            return bool(self._shm.has_key(_keys._encode_shm_key(self._key_prefix, key)))
         if self._driver is not None:
             return bool(await self._driver.execute_command("EXISTS", self._driver_key(key)))
         if self._store is not None:
@@ -227,7 +204,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.touch(key, effective_ttl)
         if self._shm is not None:
-            shm_key = _encode_shm_key(self._key_prefix, key)
+            shm_key = _keys._encode_shm_key(self._key_prefix, key)
             if effective_ttl is not None and effective_ttl <= 0:
                 return bool(self._shm.delete(shm_key))
             return bool(self._shm.touch(shm_key, ttl=effective_ttl))
@@ -236,7 +213,7 @@ class AsyncCacheStore(_BaseCacheStore):
             if effective_ttl is not None and effective_ttl <= 0:
                 return bool(await self._driver.delete(dkey))
             if effective_ttl is not None:
-                return bool(await self._driver.execute_command("PEXPIRE", dkey, _resolve_px_ms(effective_ttl)))
+                return bool(await self._driver.execute_command("PEXPIRE", dkey, _keys._resolve_px_ms(effective_ttl)))
             if not await self._driver.execute_command("EXISTS", dkey):
                 return False
             await self._driver.execute_command("PERSIST", dkey)
@@ -247,7 +224,7 @@ class AsyncCacheStore(_BaseCacheStore):
                 return False
             _, payload = found
             if effective_ttl is not None and effective_ttl <= 0:
-                await self._store.delete(_object_store_key(self._ns_dir, key))
+                await self._store.delete(_keys._object_store_key(self._ns_dir, key))
                 return True
             await self._store_put(key, payload, effective_ttl)
             return True
@@ -305,12 +282,12 @@ class AsyncCacheStore(_BaseCacheStore):
             return self._state.delete_prefix(prefix)
         if self._shm is not None:
             pattern = self._shm_ns_prefix + prefix.encode("utf-8")
-            if len(pattern) > _SHM_MAX_KEY_BYTES:
+            if len(pattern) > _keys._SHM_MAX_KEY_BYTES:
                 return 0
             return int(self._shm.invalidate_prefix(pattern))
         if self._driver is not None:
             full_prefix = self._driver_key(prefix)
-            match = f"{_escape_redis_glob(full_prefix)}*"
+            match = f"{_keys._escape_redis_glob(full_prefix)}*"
             cursor = 0
             removed = 0
             while True:
@@ -356,11 +333,11 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.append_capped(key, value, maxlen, effective_ttl)
         if self._driver is not None:
-            px = _resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
+            px = _keys._resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
             return int(
                 await self._driver.eval_script(
-                    _APPEND_CAPPED_SCRIPT,
-                    _capped_driver_keys(self._driver_key(key)),
+                    _keys._APPEND_CAPPED_SCRIPT,
+                    _keys._capped_driver_keys(self._driver_key(key)),
                     (value, maxlen, px, channel or ""),
                 )
             )
@@ -376,8 +353,10 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.read_capped(key)
         if self._driver is not None:
-            reply = await self._driver.eval_script(_READ_CAPPED_SCRIPT, _capped_driver_keys(self._driver_key(key)), ())
-            return _decode_capped_reply(reply)
+            reply = await self._driver.eval_script(
+                _keys._READ_CAPPED_SCRIPT, _keys._capped_driver_keys(self._driver_key(key)), ()
+            )
+            return _keys._decode_capped_reply(reply)
         return await self._store_read_capped(key)
 
     async def delete_capped(self, key: str) -> bool:
@@ -390,7 +369,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.delete_capped(key)
         if self._driver is not None:
-            log_key, seq_key = _capped_driver_keys(self._driver_key(key))
+            log_key, seq_key = _keys._capped_driver_keys(self._driver_key(key))
             return bool(await self._driver.execute_command("DEL", log_key, seq_key))
         return await self._store_delete_capped(key)
 
@@ -406,7 +385,7 @@ class AsyncCacheStore(_BaseCacheStore):
         """
         if self._driver is None:
             raise ValueError("relay_listener requires a redis or valkey cache URL")
-        if self._scheme in _VALKEY_SCHEMES:
+        if self._scheme in _keys._VALKEY_SCHEMES:
             notify = ensure_module(
                 "vertebra.db.adapters.valkey.notify", package="vertebra-core[valkey]", extra="valkey"
             )
@@ -465,17 +444,17 @@ class AsyncCacheStore(_BaseCacheStore):
             shared_state=shared_state,
             l1_store=l1_store,
         )
-        if scheme in _VALKEY_SCHEMES:
+        if scheme in _keys._VALKEY_SCHEMES:
             ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
             from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 
             self._driver = AsyncValkeyDriver(ValkeyConfig(url=url))
-        elif scheme in _REDIS_SCHEMES:
+        elif scheme in _keys._REDIS_SCHEMES:
             ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
             from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 
             self._driver = AsyncRedisDriver(RedisConfig(url=url))
-        elif scheme in _OBJECT_SCHEMES:
+        elif scheme in _keys._OBJECT_SCHEMES:
             ensure_module("vertebra._storage", package="vertebra-core[storage]", extra="storage")
             from vertebra.storage import AsyncObjectStore
 
@@ -501,7 +480,7 @@ class AsyncCacheStore(_BaseCacheStore):
             remaining = max(0.0, expires_at - self._clock()) if expires_at is not None else None
             return value, remaining
         if self._shm is not None:
-            raw = self._shm.get(_encode_shm_key(self._key_prefix, key))
+            raw = self._shm.get(_keys._encode_shm_key(self._key_prefix, key))
             return (raw, None) if raw is not None else None
         if self._driver is not None:
             dkey = self._driver_key(key)
@@ -527,7 +506,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._state is not None:
             return self._state.add(key, value, effective_ttl)
         if self._shm is not None:
-            shm_key = _encode_shm_key(self._key_prefix, key)
+            shm_key = _keys._encode_shm_key(self._key_prefix, key)
             if effective_ttl is not None and effective_ttl <= 0:
                 return not self._shm.has_key(shm_key)
             if len(value) > self._shm_max_value_bytes:
@@ -538,7 +517,9 @@ class AsyncCacheStore(_BaseCacheStore):
             if effective_ttl is not None and effective_ttl <= 0:
                 return not bool(await self._driver.execute_command("EXISTS", dkey))
             if effective_ttl is not None:
-                res = await self._driver.execute_command("SET", dkey, value, "PX", _resolve_px_ms(effective_ttl), "NX")
+                res = await self._driver.execute_command(
+                    "SET", dkey, value, "PX", _keys._resolve_px_ms(effective_ttl), "NX"
+                )
             else:
                 res = await self._driver.execute_command("SET", dkey, value, "NX")
             return res is not None and res is not False
@@ -546,20 +527,20 @@ class AsyncCacheStore(_BaseCacheStore):
             if effective_ttl is not None and effective_ttl <= 0:
                 return await self._store_get(key) is None
             deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
-            return await self._store_create(key, _encode_envelope(value, deadline))
+            return await self._store_create(key, _keys._encode_envelope(value, deadline))
         return False
 
     async def _delete_l2(self, key: str) -> bool:
         if self._state is not None:
             return self._state.delete(key)
         if self._shm is not None:
-            return bool(self._shm.delete(_encode_shm_key(self._key_prefix, key)))
+            return bool(self._shm.delete(_keys._encode_shm_key(self._key_prefix, key)))
         if self._driver is not None:
             return bool(await self._driver.delete(self._driver_key(key)))
         if self._store is not None:
             existed = await self._store_get(key) is not None
             if existed:
-                await self._store.delete(_object_store_key(self._ns_dir, key))
+                await self._store.delete(_keys._object_store_key(self._ns_dir, key))
             return existed
         return False
 
@@ -581,7 +562,7 @@ class AsyncCacheStore(_BaseCacheStore):
         dkey = self._driver_key(key)
         if self._default_ttl is not None and self._default_ttl > 0:
             created = await self._driver.execute_command(
-                "SET", dkey, str(delta).encode("utf-8"), "PX", _resolve_px_ms(self._default_ttl), "NX"
+                "SET", dkey, str(delta).encode("utf-8"), "PX", _keys._resolve_px_ms(self._default_ttl), "NX"
             )
             if created is not None and created is not False:
                 return delta
@@ -589,11 +570,11 @@ class AsyncCacheStore(_BaseCacheStore):
             existing = await self._driver.get(dkey)
             if existing is None:
                 return delta
-            _parse_int_bytes(existing, key)
+            _keys._parse_int_bytes(existing, key)
         try:
             return int(await self._driver.execute_command("INCRBY", dkey, delta))
         except Exception as exc:
-            if _is_redis_int_error(exc):
+            if _keys._is_redis_int_error(exc):
                 msg = f"Cache value for key {key!r} is not a valid integer"
                 raise ValueError(msg) from exc
             raise
@@ -607,7 +588,7 @@ class AsyncCacheStore(_BaseCacheStore):
             await self._store_put(key, str(delta).encode("utf-8"), self._default_ttl)
             return delta, self._default_ttl
         deadline, payload = found
-        cur = _parse_int_bytes(payload, key)
+        cur = _keys._parse_int_bytes(payload, key)
         new_val = cur + delta
         await self._store_put_deadline(key, str(new_val).encode("utf-8"), deadline)
         remaining = max(0.0, deadline - self._clock()) if deadline is not None else None
@@ -632,10 +613,10 @@ class AsyncCacheStore(_BaseCacheStore):
         """Return ``(deadline, payload)`` for ``key`` whether or not its deadline has passed."""
         assert self._store is not None
         try:
-            raw = await self._store.get(_object_store_key(self._ns_dir, key))
+            raw = await self._store.get(_keys._object_store_key(self._ns_dir, key))
         except FileNotFoundError:
             return None
-        return _decode_envelope(raw)
+        return _keys._decode_envelope(raw)
 
     async def _store_put(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
@@ -643,8 +624,8 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def _store_put_deadline(self, key: str, value: bytes, deadline: float | None) -> None:
         assert self._store is not None
-        store_key = _object_store_key(self._ns_dir, key)
-        await self._store.put(store_key, _encode_envelope(value, deadline))
+        store_key = _keys._object_store_key(self._ns_dir, key)
+        await self._store.put(store_key, _keys._encode_envelope(value, deadline))
 
     async def _store_create(self, key: str, envelope: bytes) -> bool:
         """Create ``key`` only when absent or expired, returning whether this call created it.
@@ -654,7 +635,7 @@ class AsyncCacheStore(_BaseCacheStore):
         exactly one succeeds and the other's fresh object is never overwritten or deleted.
         """
         assert self._store is not None
-        store_key = _object_store_key(self._ns_dir, key)
+        store_key = _keys._object_store_key(self._ns_dir, key)
         for _ in range(2):
             try:
                 await self._store.put(store_key, envelope, if_not_exists=True)
@@ -667,7 +648,7 @@ class AsyncCacheStore(_BaseCacheStore):
                 raw = await self._store.get(store_key)
             except FileNotFoundError:
                 continue
-            deadline, _ = _decode_envelope(raw)
+            deadline, _ = _keys._decode_envelope(raw)
             if etag is None or deadline is None or self._clock() < deadline:
                 return False
             try:
@@ -678,13 +659,13 @@ class AsyncCacheStore(_BaseCacheStore):
         return False
 
     async def _store_capped_head(self, key: str) -> tuple[int, int] | None:
-        found = await self._store_get(_capped_head_key(key))
-        return None if found is None else _decode_capped_head(found[1])
+        found = await self._store_get(_keys._capped_head_key(key))
+        return None if found is None else _keys._decode_capped_head(found[1])
 
     async def _store_capped_top(self, key: str, head_seq: int) -> int:
         top = head_seq
-        for _ in range(_CAPPED_PROBES):
-            if await self._store_get(_capped_slot_key(key, top + 1)) is None:
+        for _ in range(_keys._CAPPED_PROBES):
+            if await self._store_get(_keys._capped_slot_key(key, top + 1)) is None:
                 break
             top += 1
         return top
@@ -693,16 +674,16 @@ class AsyncCacheStore(_BaseCacheStore):
         deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
         head = await self._store_capped_head(key)
         seq = head[0] + 1 if head is not None else 1
-        envelope = _encode_envelope(value, deadline)
-        for _ in range(_CAPPED_PROBES):
-            if await self._store_create(_capped_slot_key(key, seq), envelope):
+        envelope = _keys._encode_envelope(value, deadline)
+        for _ in range(_keys._CAPPED_PROBES):
+            if await self._store_create(_keys._capped_slot_key(key, seq), envelope):
                 break
             seq += 1
         else:
-            raise RuntimeError(f"capped log {key!r} found no free slot after {_CAPPED_PROBES} probes")
-        await self._store_put_deadline(_capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
+            raise RuntimeError(f"capped log {key!r} found no free slot after {_keys._CAPPED_PROBES} probes")
+        await self._store_put_deadline(_keys._capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
         if seq > maxlen:
-            await self._store_delete(_capped_slot_key(key, seq - maxlen))
+            await self._store_delete(_keys._capped_slot_key(key, seq - maxlen))
         return seq
 
     async def _store_read_capped(self, key: str) -> tuple[int, list[bytes]]:
@@ -712,7 +693,7 @@ class AsyncCacheStore(_BaseCacheStore):
         last = await self._store_capped_top(key, head[0])
         entries: list[bytes] = []
         for seq in range(last, max(0, last - head[1]), -1):
-            found = await self._store_get_any(_capped_slot_key(key, seq))
+            found = await self._store_get_any(_keys._capped_slot_key(key, seq))
             if found is None:
                 break
             entries.append(found[1])
@@ -725,14 +706,14 @@ class AsyncCacheStore(_BaseCacheStore):
             return False
         last = await self._store_capped_top(key, head[0])
         for seq in range(max(1, last - head[1] + 1), last + 1):
-            await self._store_delete(_capped_slot_key(key, seq))
-        await self._store_delete(_capped_head_key(key))
+            await self._store_delete(_keys._capped_slot_key(key, seq))
+        await self._store_delete(_keys._capped_head_key(key))
         return True
 
     async def _store_delete(self, key: str) -> None:
         """Delete the object behind ``key`` regardless of its deadline."""
         assert self._store is not None
-        await self._store.delete(_object_store_key(self._ns_dir, key))
+        await self._store.delete(_keys._object_store_key(self._ns_dir, key))
 
     async def _store_delete_prefix(self, prefix: str) -> int:
         assert self._store is not None
@@ -742,7 +723,7 @@ class AsyncCacheStore(_BaseCacheStore):
         while True:
             items, cursor = await self._store.list_page(f"{self._ns_dir}/", cursor=cursor, limit=1000)
             for item in items:
-                item_hex = _object_store_item_hex(self._ns_dir, item.path)
+                item_hex = _keys._object_store_item_hex(self._ns_dir, item.path)
                 if item_hex is not None and item_hex.startswith(prefix_hex):
                     await self._store.delete(item.path)
                     removed += 1
