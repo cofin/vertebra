@@ -10,7 +10,8 @@
     "model_routing": "auto",
     "sha_tracking": "strict",
     "chapter_gate": "targeted",
-    "stop_check": "enforce"
+    "stop_check": "enforce",
+    "spec_branch": "flow-specs"
   },
   "schema_version": "0.2"
 }

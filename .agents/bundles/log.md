@@ -1,5 +1,7 @@
 # Bundle Activity Log
 
+- 2026-12-05 **plan**: `native-drivers-expansion` — Approved revision 3 at `ca4b96e4` (152 tasks: `ch01-databricks` 36, `ch02-mongodb` 36, `ch03-db2` 34, `ch04-sybase` 46) after two independent review rounds. Companion wheels pin the current `vertebra-core` version; chapter gates are fast targeted checks with lint, wheel checks, and live conformance at finish. Db2 installs the `aws_lc_rs` rustls provider before connecting; Sybase builds the 568-byte TDS 5.0 login record, supports `ENCRYPT4` only, avoids `vertebra-db/transport`, and tests against byte recordings from the real `pytest_databases` Sybase container.
+- 2026-12-05 **setup**: Align & Sync. The root index now links four knowledge chapters it was missing (outbound HTTP client, dispatch guard limitations, logging limitations, ADR-007) and the active `native-drivers-expansion` spec. The feasibility brief `native-drivers-for-remaining-engines_20261205.md` moved to `specs/native-drivers-expansion/research/` (`state: promoted`), and its eight references were updated. `setup-state.json` records `spec_branch: flow-specs`. `flow setup audit` reports no issues.
 - 2026-11-30 **archive**: `litestar-parity-plugins-di-logging` — Litestar 3.0 parity across the app, plugins, CLI, DI, exceptions, and runtime logging (verified at `8443ffaf`). Four chapters, 46 tasks, `a62dae6c..8443ffaf`. `App` is renamed to `Vertebra` with `AppConfig`, six plugin protocols, `PluginRegistry`, built-in plugins, and `vtb info` / `routes` / `schema`. `vertebra.framework.di` provides `Provider`, `DIRegistry`, and `DIContext` with explicit markers and unified request parameter markers. `HTTPException` subclasses, hierarchical `exception_handlers`, `ProblemDetailsPlugin`, `after_exception` / `before_send` hooks, and guard plans route through one exception policy. `vtb run` and `vtb dev` take `--log-format` and access-log flags, workers bootstrap logging, and the Rust access logger writes a terminal format to `stderr`. The framework, server, HTTP, CLI, and telemetry domains and two limitations chapters record the contracts and open caveats. The full check passes at `8443ffaf`: 14,622 Python tests, the Rust workspace tests, Clippy, Ruff, Mypy, and stubtest.
 - 2026-11-30 `sync`: Closed 0 task(s), recorded 12 commit(s), freed 0 claim(s), updated 3 file(s).
 
@@ -1165,3 +1167,7 @@ All 5 chapters and 15 tasks are complete; correctness and fresh quality reviews 
 ## [2026-11-12T21:09:21.836151+00:00] chapter-closeout | PostgreSQL session
 
 - Correctness and fresh quality reviews approve `f58aa695..6e4e6bfc`; chapter 34 is completed at reviewed checkpoint `6e4e6bfc`. All 49 canonical wire tests and focused native checks pass. The next chapter is ch35; 41 tasks across 12 chapters remain.
+
+## [2026-12-05T00:00:00+00:00] plan-approved | release-debt-cleanup
+
+- The owner approved the plan at `83450587`: 12 chapters and 355 task worksheets. 32 register rows are approved, 3 are declined (PA-14, PA-20, PA-37), and the PA-11 renames, PA-16, and PA-27 stay open. Four independent reviews returned 62 findings, all adopted. Execution has not started.
