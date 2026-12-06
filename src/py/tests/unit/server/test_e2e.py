@@ -16,8 +16,8 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
+from vertebra.server._mounts import _build_mount_adapters
 from vertebra.server._protocol import detect_interface
-from vertebra.server.worker import _build_mount_adapters
 
 
 def test_asgi_response_request_id_default_request_id_is_zero() -> None:

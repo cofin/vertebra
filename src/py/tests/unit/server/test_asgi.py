@@ -50,7 +50,7 @@ from vertebra.server._fastpath_core import (
 )
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
-from vertebra.server.worker import _AsgiMountRunner
+from vertebra.server._mounts import _AsgiMountRunner
 
 
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
@@ -1146,8 +1146,8 @@ async def test_python_asgi_execute_and_submit_streaming_and_errors(
 
     monkeypatch.setattr("vertebra.server._asgi._runner._native_submit_stream_frame", fake_stream_submit)
     monkeypatch.setattr("vertebra.server._asgi._runner._native_submit_response", unary_calls.append)
-    monkeypatch.setattr("vertebra.server.worker.submit_stream_frame", fake_stream_submit)
-    monkeypatch.setattr("vertebra.server.worker.submit_response", unary_calls.append)
+    monkeypatch.setattr("vertebra.server._mounts.submit_stream_frame", fake_stream_submit)
+    monkeypatch.setattr("vertebra.server._mounts.submit_response", unary_calls.append)
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         del scope

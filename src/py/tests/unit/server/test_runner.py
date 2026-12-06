@@ -52,9 +52,10 @@ from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._gil_audit import is_free_threaded
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.platform import ZPagesRegistry
-from vertebra.server.worker import Worker, WorkerStartupError, _AsgiMountRunner, _instantiate_mount_runners, run_worker
+from vertebra.server.worker import Worker, WorkerStartupError, run_worker
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes

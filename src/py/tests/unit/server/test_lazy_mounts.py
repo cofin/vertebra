@@ -18,6 +18,7 @@ from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, partition_batch
 from vertebra.server._mounts import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
+    _instantiate_mount_runners,
     build_mounted_app_from_env,
     deserialize_mount_specs,
     load_mounts_pyproject_config,
@@ -26,7 +27,7 @@ from vertebra.server._mounts import (
     resolve_mount_target,
     serialize_mount_specs,
 )
-from vertebra.server.worker import Worker, WorkerStartupError, _instantiate_mount_runners
+from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.utils.module_loader import import_app
 
 
