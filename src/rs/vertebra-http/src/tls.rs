@@ -164,6 +164,19 @@ const PROXY_HDR_XFCC: HeaderName = HeaderName::from_static("x-forwarded-client-c
 const PROXY_HDR_SUBJECT_DN: HeaderName = HeaderName::from_static("ssl-client-subject-dn");
 const PROXY_HDR_SAN_URI: HeaderName = HeaderName::from_static("x-client-ssl-san-uri");
 const PROXY_HDR_MTLS_SUBJECT: HeaderName = HeaderName::from_static("x-vertebra-mtls-subject");
+static PROXY_IDENTITY_HEADERS: [HeaderName; 5] = [
+    PROXY_HDR_IAP_JWT,
+    PROXY_HDR_XFCC,
+    PROXY_HDR_SUBJECT_DN,
+    PROXY_HDR_SAN_URI,
+    PROXY_HDR_MTLS_SUBJECT,
+];
+
+fn remove_proxy_identity_headers(headers: &mut HeaderMap) {
+    for name in &PROXY_IDENTITY_HEADERS {
+        headers.remove(name);
+    }
+}
 
 /// Strip proxy-only identity headers whenever `peer` is outside `proxy_config.trusted_cidrs`.
 ///
@@ -176,11 +189,7 @@ pub fn strip_untrusted_proxy_headers(
     if proxy_config.is_trusted(peer) || headers.is_empty() {
         return;
     }
-    headers.remove(&PROXY_HDR_IAP_JWT);
-    headers.remove(&PROXY_HDR_XFCC);
-    headers.remove(&PROXY_HDR_SUBJECT_DN);
-    headers.remove(&PROXY_HDR_SAN_URI);
-    headers.remove(&PROXY_HDR_MTLS_SUBJECT);
+    remove_proxy_identity_headers(headers);
 }
 
 /// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
@@ -204,11 +213,7 @@ pub fn normalize_trusted_proxy_headers(
         .map(|s| s.trim().to_string());
 
     if !proxy_config.is_trusted(peer) {
-        headers.remove(&PROXY_HDR_IAP_JWT);
-        headers.remove(&PROXY_HDR_XFCC);
-        headers.remove(&PROXY_HDR_SUBJECT_DN);
-        headers.remove(&PROXY_HDR_SAN_URI);
-        headers.remove(&PROXY_HDR_MTLS_SUBJECT);
+        remove_proxy_identity_headers(headers);
         return ProxyAuthMetadata {
             bearer_token,
             ..Default::default()
