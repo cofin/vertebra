@@ -7,12 +7,12 @@ from collections.abc import Callable
 from typing import Any, Self, cast, get_type_hints
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
+from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase
 from vertebra.extensions.flask.router import RouteCompiler
 from vertebra.server._fastpath import (
     extract_scope_body_fast,
     resolve_relative_path,
     serialize_fastpath_special_result,
-    wrap_asgi_fastpath,
 )
 from vertebra.server._fastpath_core import (
     CompiledRouteBase,
@@ -66,36 +66,15 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
 
 
-class FastPath:
+class FastPath(WsgiFastPathBase[RouteCompiler, CompiledRoute]):
     """Fastpath route table and dispatcher for opt-in Flask applications."""
 
-    __slots__ = ("_compiler", "_mount_prefix", "_routes")
-
-    def __init__(self, compiler: RouteCompiler, *, mount_prefix: str = "") -> None:
-        self._compiler = compiler
-        self._mount_prefix = mount_prefix
-        self._routes = compile_fastpath_routes(compiler)
-
-    @property
-    def routes(self) -> dict[int, CompiledRoute]:
-        """Return mapping from ``handler_id`` to ``CompiledRoute``."""
-        return self._routes
+    __slots__ = ()
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self:
         """Construct a bound ``FastPath`` directly from a Flask application."""
         return cls(RouteCompiler(app), mount_prefix=mount_prefix)
-
-    def match(self, method: str, path: str) -> tuple[CompiledRoute, dict[str, str]] | None:
-        """Match ``(method, path)`` in the compiled router and return ``(CompiledRoute, params)``."""
-        matched = self._compiler.router.match_route(method, path)
-        if matched is None:
-            return None
-        handler_id, params = matched
-        route = self._routes.get(handler_id)
-        if route is None:
-            return None
-        return route, params
 
     def dispatch(self, request: Request) -> Response | None:
         """Dispatch ``request`` directly if it matches an opt-in synchronous fastpath route."""
@@ -177,32 +156,14 @@ class FastPath:
         start_response(status_line, hdrs)
         return [bytes(resp.body)]
 
-    def wrap_wsgi(self, wsgi_app: Callable[..., Any] | None = None) -> Callable[..., Any]:
-        """Wrap a WSGI callable so eligible routes execute via the zero-copy fastpath."""
-        target = wsgi_app or getattr(self._compiler._app, "wsgi_app", None)
+    def _compile_routes(self, compiler: RouteCompiler) -> dict[int, CompiledRoute]:
+        """Compile all Flask routes registered in ``compiler``."""
+        return compile_fastpath_routes(compiler)
 
-        def _wrapped_wsgi(environ: WsgiEnviron | dict[str, Any], start_response: Callable[..., Any]) -> Any:
-            chunks = self.dispatch_wsgi(environ, start_response)
-            if chunks is not None:
-                return chunks
-            if callable(target):
-                return target(environ, start_response)
-            start_response("404 Not Found", [("content-type", "text/plain")])
-            return [b"Not Found"]
-
-        dyn_wsgi = cast("Any", _wrapped_wsgi)
-        dyn_wsgi.__vertebra_fastpath__ = self
-        dyn_wsgi.__vertebra_fastpath_attached__ = True
-        return _wrapped_wsgi
-
-    def wrap_asgi(self, fallback_app: Callable[..., Any] | None = None) -> Callable[..., Any]:
-        """Wrap an ASGI callable so eligible sync and async Flask views execute via the fastpath."""
-
-        async def _default_fallback(_scope: Any, _receive: Any, send: Any) -> None:
-            await send({"type": "http.response.start", "status": 404, "headers": [(b"content-type", b"text/plain")]})
-            await send({"type": "http.response.body", "body": b"Not Found", "more_body": False})
-
-        return wrap_asgi_fastpath(self, fallback_app or _default_fallback)
+    def _resolve_wsgi_fallback(self, compiler: RouteCompiler) -> Callable[..., Any] | None:
+        """Resolve the bound Flask ``app.wsgi_app`` callable once during initialization."""
+        fallback = getattr(compiler._app, "wsgi_app", None)
+        return fallback if callable(fallback) else None
 
 
 def vertebra_route(
