@@ -18,12 +18,21 @@ from vertebra.agent.a2a.models import TERMINAL_A2A_STATES, Message, Task, TaskSt
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 
+__all__ = (
+    "TASK_NOT_CANCELABLE",
+    "TASK_NOT_FOUND",
+    "UNSUPPORTED_OPERATION",
+    "A2ATaskStore",
+    "CancellationListener",
+    "MessageKey",
+    "SettlementListener",
+    "TaskReservation",
+    "task_not_found",
+)
+
 TASK_NOT_FOUND = -32001
 TASK_NOT_CANCELABLE = -32002
 UNSUPPORTED_OPERATION = -32004
-
-_LOGGER = logging.getLogger(__name__)
-_EARLIEST = datetime.min.replace(tzinfo=UTC)
 
 type MessageKey = tuple[str, str | None, str]
 type CancellationListener = Callable[[Task, object | None], None]
@@ -39,15 +48,6 @@ class TaskReservation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     task: Task
     expires_at: float
     settled: bool = False
-
-
-class _TaskRecord(msgspec.Struct, gc=False):
-    """A stored task with its owner, last write time, and listing position."""
-
-    task: Task
-    owner_id: str
-    updated: float
-    order: tuple[datetime, str]
 
 
 def task_not_found(task_id: str) -> JSONRPCException:
@@ -480,6 +480,19 @@ class A2ATaskStore:
                     listener(task_id)
                 except Exception:
                     _LOGGER.exception("A2A eviction listener failed for task %s", task_id)
+
+
+_LOGGER = logging.getLogger(__name__)
+_EARLIEST = datetime.min.replace(tzinfo=UTC)
+
+
+class _TaskRecord(msgspec.Struct, gc=False):
+    """A stored task with its owner, last write time, and listing position."""
+
+    task: Task
+    owner_id: str
+    updated: float
+    order: tuple[datetime, str]
 
 
 def _announce_settlement(task: Task, listeners: Sequence[SettlementListener]) -> None:

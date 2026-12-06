@@ -11,28 +11,30 @@ from vertebra.typing import FrozenCamelizedStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace
 
-_EXPLICIT_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_HTTP_SCHEMES = frozenset({"http", "https"})
-
-
-def _validate_http_url(url: str, *, field_name: str, allow_relative: bool = False) -> None:
-    """Validate that an explicit URL uses ``http`` or ``https`` with a non-empty host."""
-    if not url:
-        return
-    if contains_control_or_whitespace(url):
-        msg = f"{field_name} must not contain control or whitespace characters"
-        raise ValueError(msg)
-    has_scheme = "://" in url or (_EXPLICIT_SCHEME.match(url) is not None and not url.split(":", 1)[1][:1].isdigit())
-    if not has_scheme:
-        if allow_relative:
-            return
-        msg = f"{field_name} must use an http or https URL scheme"
-        raise ValueError(msg)
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.netloc:
-        msg = f"{field_name} must use an http or https URL scheme with a valid host"
-        raise ValueError(msg)
-
+__all__ = (
+    "TERMINAL_A2A_STATES",
+    "AgentCapabilities",
+    "AgentCard",
+    "AgentCardSignature",
+    "AgentInterface",
+    "AgentProvider",
+    "AgentSkill",
+    "Artifact",
+    "DataPart",
+    "FileContent",
+    "FilePart",
+    "Message",
+    "Part",
+    "PushNotificationAuthenticationInfo",
+    "PushNotificationConfig",
+    "Task",
+    "TaskArtifactUpdateEvent",
+    "TaskPushNotificationConfig",
+    "TaskState",
+    "TaskStatus",
+    "TaskStatusUpdateEvent",
+    "TextPart",
+)
 
 TaskState = Literal[
     "submitted",
@@ -463,27 +465,24 @@ class AgentCard(FrozenCamelizedStruct, frozen=True, kw_only=True):
         return f"{scheme}://{raw_host.rstrip('/')}"
 
 
-__all__ = [
-    "TERMINAL_A2A_STATES",
-    "AgentCapabilities",
-    "AgentCard",
-    "AgentCardSignature",
-    "AgentInterface",
-    "AgentProvider",
-    "AgentSkill",
-    "Artifact",
-    "DataPart",
-    "FileContent",
-    "FilePart",
-    "Message",
-    "Part",
-    "PushNotificationAuthenticationInfo",
-    "PushNotificationConfig",
-    "Task",
-    "TaskArtifactUpdateEvent",
-    "TaskPushNotificationConfig",
-    "TaskState",
-    "TaskStatus",
-    "TaskStatusUpdateEvent",
-    "TextPart",
-]
+_EXPLICIT_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_HTTP_SCHEMES = frozenset({"http", "https"})
+
+
+def _validate_http_url(url: str, *, field_name: str, allow_relative: bool = False) -> None:
+    """Validate that an explicit URL uses ``http`` or ``https`` with a non-empty host."""
+    if not url:
+        return
+    if contains_control_or_whitespace(url):
+        msg = f"{field_name} must not contain control or whitespace characters"
+        raise ValueError(msg)
+    has_scheme = "://" in url or (_EXPLICIT_SCHEME.match(url) is not None and not url.split(":", 1)[1][:1].isdigit())
+    if not has_scheme:
+        if allow_relative:
+            return
+        msg = f"{field_name} must use an http or https URL scheme"
+        raise ValueError(msg)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.netloc:
+        msg = f"{field_name} must use an http or https URL scheme with a valid host"
+        raise ValueError(msg)

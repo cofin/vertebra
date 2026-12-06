@@ -37,29 +37,6 @@ __all__ = ("CallMetadata", "call_context", "call_metadata", "mount_a2a_grpc", "r
 SERVICE_PATH = "/lf.a2a.v1.A2AService/"
 """Path prefix shared by every A2A gRPC method."""
 
-_ERROR_DOMAIN = "a2a-protocol.org"
-_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", extra="a2a")
-_error_details_pb2 = ensure_module("google.rpc.error_details_pb2", package="a2a-sdk", extra="a2a")
-_STREAM_CLOSE_POLL_SECONDS = 0.5
-_STATUS_CODES: dict[type[A2AError], GrpcStatus] = {
-    errors.InvalidRequestError: GrpcStatus.INVALID_ARGUMENT,
-    errors.InvalidParamsError: GrpcStatus.INVALID_ARGUMENT,
-    errors.ContentTypeNotSupportedError: GrpcStatus.INVALID_ARGUMENT,
-    errors.MethodNotFoundError: GrpcStatus.NOT_FOUND,
-    errors.TaskNotFoundError: GrpcStatus.NOT_FOUND,
-    errors.TaskNotCancelableError: GrpcStatus.FAILED_PRECONDITION,
-    errors.PushNotificationNotSupportedError: GrpcStatus.FAILED_PRECONDITION,
-    errors.UnsupportedOperationError: GrpcStatus.FAILED_PRECONDITION,
-    errors.ExtendedAgentCardNotConfiguredError: GrpcStatus.FAILED_PRECONDITION,
-    errors.ExtensionSupportRequiredError: GrpcStatus.FAILED_PRECONDITION,
-    errors.VersionNotSupportedError: GrpcStatus.FAILED_PRECONDITION,
-    errors.InternalError: GrpcStatus.INTERNAL,
-    errors.InvalidAgentResponseError: GrpcStatus.INTERNAL,
-}
-
-type _UnaryInvoke = Callable[[Any, ServerCallContext], Awaitable[ProtobufMessage]]
-type _StreamInvoke = Callable[[Any, ServerCallContext], AsyncGenerator[WireEvent]]
-
 
 class CallMetadata(msgspec.Struct, frozen=True, gc=False):
     """A2A facts read from gRPC metadata, shared by both gRPC bindings."""
@@ -142,6 +119,60 @@ async def resolve_caller(
         The resolved identity, or ``None``.
     """
     return await resolve_caller_identity(identity_source, headers, peer)
+
+
+def mount_a2a_grpc(
+    app: "Vertebra",
+    handler: A2ARequestHandler,
+    *,
+    identity_source: IdentitySource | None = None,
+    require_auth: bool = False,
+) -> None:
+    """Register every ``lf.a2a.v1.A2AService`` method as a native ``POST`` route.
+
+    The ingress serves the routes over HTTP/2, through TLS or ``VERTEBRA_H2C=1``.
+
+    Args:
+        app: Application whose route table receives the eleven methods.
+        handler: A2A request handler backing the HTTP bindings.
+        identity_source: Resolves the caller from metadata and peer address.
+        require_auth: End unauthenticated calls with status ``16``.
+
+    Raises:
+        ValueError: ``require_auth`` is set without an identity source.
+    """
+    if require_auth and identity_source is None:
+        raise ValueError("Authenticated A2A gRPC requires an identity source")
+    for name, request_type, unary, stream in _routes(handler):
+        path = SERVICE_PATH + name
+        if unary is not None:
+            app.add_route(_unary(path, request_type, unary, identity_source, require_auth))
+        elif stream is not None:
+            app.add_route(_stream(path, request_type, stream, identity_source, require_auth))
+
+
+_ERROR_DOMAIN = "a2a-protocol.org"
+_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", extra="a2a")
+_error_details_pb2 = ensure_module("google.rpc.error_details_pb2", package="a2a-sdk", extra="a2a")
+_STREAM_CLOSE_POLL_SECONDS = 0.5
+_STATUS_CODES: dict[type[A2AError], GrpcStatus] = {
+    errors.InvalidRequestError: GrpcStatus.INVALID_ARGUMENT,
+    errors.InvalidParamsError: GrpcStatus.INVALID_ARGUMENT,
+    errors.ContentTypeNotSupportedError: GrpcStatus.INVALID_ARGUMENT,
+    errors.MethodNotFoundError: GrpcStatus.NOT_FOUND,
+    errors.TaskNotFoundError: GrpcStatus.NOT_FOUND,
+    errors.TaskNotCancelableError: GrpcStatus.FAILED_PRECONDITION,
+    errors.PushNotificationNotSupportedError: GrpcStatus.FAILED_PRECONDITION,
+    errors.UnsupportedOperationError: GrpcStatus.FAILED_PRECONDITION,
+    errors.ExtendedAgentCardNotConfiguredError: GrpcStatus.FAILED_PRECONDITION,
+    errors.ExtensionSupportRequiredError: GrpcStatus.FAILED_PRECONDITION,
+    errors.VersionNotSupportedError: GrpcStatus.FAILED_PRECONDITION,
+    errors.InternalError: GrpcStatus.INTERNAL,
+    errors.InvalidAgentResponseError: GrpcStatus.INTERNAL,
+}
+
+type _UnaryInvoke = Callable[[Any, ServerCallContext], Awaitable[ProtobufMessage]]
+type _StreamInvoke = Callable[[Any, ServerCallContext], AsyncGenerator[WireEvent]]
 
 
 def _peer(request: Request) -> str | None:
@@ -267,33 +298,3 @@ def _routes(
         ("GetExtendedAgentCard", proto.GetExtendedAgentCardRequest, handler.on_get_extended_agent_card, None),
         ("DeleteTaskPushNotificationConfig", proto.DeleteTaskPushNotificationConfigRequest, delete_push_config, None),
     )
-
-
-def mount_a2a_grpc(
-    app: "Vertebra",
-    handler: A2ARequestHandler,
-    *,
-    identity_source: IdentitySource | None = None,
-    require_auth: bool = False,
-) -> None:
-    """Register every ``lf.a2a.v1.A2AService`` method as a native ``POST`` route.
-
-    The ingress serves the routes over HTTP/2, through TLS or ``VERTEBRA_H2C=1``.
-
-    Args:
-        app: Application whose route table receives the eleven methods.
-        handler: A2A request handler backing the HTTP bindings.
-        identity_source: Resolves the caller from metadata and peer address.
-        require_auth: End unauthenticated calls with status ``16``.
-
-    Raises:
-        ValueError: ``require_auth`` is set without an identity source.
-    """
-    if require_auth and identity_source is None:
-        raise ValueError("Authenticated A2A gRPC requires an identity source")
-    for name, request_type, unary, stream in _routes(handler):
-        path = SERVICE_PATH + name
-        if unary is not None:
-            app.add_route(_unary(path, request_type, unary, identity_source, require_auth))
-        elif stream is not None:
-            app.add_route(_stream(path, request_type, stream, identity_source, require_auth))
