@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
-use vertebra_core::gcp_auth::current_unix_ms;
+use vertebra_core::util::unix_now_ms;
 use vertebra_db::connection::{CloudPeerIdentity, EndpointTarget};
 use vertebra_db::dialer::{AlloyDbClusterUri, AuthType, CloudSqlInstanceUri, IpType};
 
@@ -38,13 +38,13 @@ pub trait Clock: Send + Sync {
     fn now_unix_ms(&self) -> u64;
 }
 
-/// Production wall-clock implementation backed by [`current_unix_ms`].
+/// Production wall-clock implementation backed by [`unix_now_ms`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
-        current_unix_ms()
+        unix_now_ms()
     }
 }
 

@@ -28,6 +28,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
+use vertebra_core::util::url_is_local_endpoint;
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
 use crate::r2::{R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_part_size};
@@ -1208,19 +1209,6 @@ fn resolve_s3_endpoint(
     Ok(Some(parsed.to_string().trim_end_matches('/').to_string()))
 }
 
-fn is_loopback_endpoint(endpoint: Option<&str>) -> bool {
-    let Some(ep) = endpoint else {
-        return false;
-    };
-    let Ok(parsed) = Url::parse(ep) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.ends_with(".localhost")
-}
-
 const LOOPBACK_PROXY_EXCLUDES: &str = "127.0.0.1,localhost,.localhost,::1,metadata.google.internal";
 
 fn ambient_proxy_url() -> Option<String> {
@@ -1269,7 +1257,7 @@ fn build_http_client_options(
         .with_allow_http(allow_http);
     if let Some(proxy_url) = explicit_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         opts = opts.with_proxy_url(proxy_url);
-    } else if is_loopback_endpoint(endpoint) {
+    } else if endpoint.is_some_and(url_is_local_endpoint) {
         opts = opts.with_proxy_excludes(merged_loopback_proxy_excludes());
         if let Some(proxy_url) = ambient_proxy_url() {
             opts = opts.with_proxy_url(proxy_url);
@@ -3394,7 +3382,7 @@ impl ObjectStoreEngine {
                 .collect::<Vec<_>>(),
             "destination": destination,
         });
-        let client: &reqwest::Client = if is_loopback_endpoint(Some(&ctx.base_url)) {
+        let client: &reqwest::Client = if url_is_local_endpoint(&ctx.base_url) {
             &GCS_LOOPBACK_CLIENT
         } else {
             &GCS_HTTP_CLIENT

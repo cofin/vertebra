@@ -9,10 +9,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule};
 use vertebra_core::gcp_auth::{
     GCP_TOKEN_CACHE_CAPSULE_NAME, GcpRefreshCompleteFn, GcpTokenCache as NativeGcpTokenCache,
-    GcpTokenCacheCapsule, GcpTokenSnapshot as NativeGcpTokenSnapshot, current_unix_ms,
+    GcpTokenCacheCapsule, GcpTokenSnapshot as NativeGcpTokenSnapshot,
     gcp_http2_post as native_gcp_http2_post, gcp_http2_request as native_gcp_http2_request,
     invoke_capsule_refresh_on_runtime, validate_gcp_http_method,
 };
+use vertebra_core::util::unix_now_ms;
 
 use crate::async_bridge::{TaskAwaitable, block_on_db, db_runtime_handle, spawn_rust_db_task};
 use crate::errors::{auth_error_to_py, exception_types};
@@ -197,7 +198,7 @@ impl PySyncGcpTokenCache {
     #[pyo3(signature = (*, now_unix_ms=None))]
     fn needs_refresh(&self, now_unix_ms: Option<u64>) -> bool {
         self.inner
-            .needs_refresh(now_unix_ms.unwrap_or_else(current_unix_ms))
+            .needs_refresh(now_unix_ms.unwrap_or_else(unix_now_ms))
     }
 
     fn invalidate(&self, failed_generation: u64) {
@@ -211,7 +212,7 @@ impl PySyncGcpTokenCache {
 
     #[pyo3(signature = (*, force_refresh=false))]
     fn get_token(&self, py: Python<'_>, force_refresh: bool) -> PyResult<PyGcpTokenSnapshot> {
-        if !force_refresh && let Some(snap) = self.inner.get_cached(current_unix_ms()) {
+        if !force_refresh && let Some(snap) = self.inner.get_cached(unix_now_ms()) {
             return Ok(PyGcpTokenSnapshot::from(snap.as_ref()));
         }
         let cache = Arc::clone(&self.inner);
@@ -305,7 +306,7 @@ impl PyAsyncGcpTokenCache {
     #[pyo3(signature = (*, now_unix_ms=None))]
     fn needs_refresh(&self, now_unix_ms: Option<u64>) -> bool {
         self.inner
-            .needs_refresh(now_unix_ms.unwrap_or_else(current_unix_ms))
+            .needs_refresh(now_unix_ms.unwrap_or_else(unix_now_ms))
     }
 
     fn invalidate(&self, failed_generation: u64) {

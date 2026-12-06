@@ -24,9 +24,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::debug;
-use vertebra_core::realtime::{
-    GRANT_DIGEST_BYTES, GrantPut, GrantRecord, SharedGrantTable, unix_now_ms,
-};
+use vertebra_core::realtime::{GRANT_DIGEST_BYTES, GrantPut, GrantRecord, SharedGrantTable};
+use vertebra_core::util::unix_now_ms;
 
 use crate::batcher::{PendingRequest, PendingResponse};
 use crate::body::{HttpResponse, full_body};
@@ -1084,7 +1083,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shared_store_consumes_grant_put_by_second_handle() {
-        use vertebra_core::realtime::unix_now_ms;
+        use vertebra_core::util::unix_now_ms;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

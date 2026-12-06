@@ -6,8 +6,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use vertebra_core::bridge::BatchBridge;
 use vertebra_core::realtime::{
-    GRANT_DIGEST_BYTES, GrantPut, GrantRecord, REALTIME_GRANTS_ENV, SharedGrantTable, unix_now_ms,
+    GRANT_DIGEST_BYTES, GrantPut, GrantRecord, REALTIME_GRANTS_ENV, SharedGrantTable,
 };
+use vertebra_core::util::unix_now_ms;
 
 /// Shared grant region named by [`REALTIME_GRANTS_ENV`], opened on first use.
 ///

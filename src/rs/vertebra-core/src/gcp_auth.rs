@@ -5,12 +5,12 @@ use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
+use crate::util::{hmac_sha256, sha256_hex, unix_now_ms, url_is_loopback};
 
 pub const DEFAULT_REFRESH_SKEW_MS: u64 = 300_000;
 pub const DEFAULT_GCP_SCOPES: &[&str] = &["https://www.googleapis.com/auth/cloud-platform"];
@@ -44,16 +44,6 @@ pub fn default_gcloud_binary() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("gcloud"))
-}
-
-fn url_is_loopback(raw_url: &str) -> bool {
-    url::Url::parse(raw_url)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-        })
-        .unwrap_or(false)
 }
 
 fn url_is_link_local_metadata(raw_url: &str) -> bool {
@@ -379,13 +369,6 @@ pub(crate) struct ExternalAccountStsRequest<'a> {
 type TokenFetchResult = Result<(String, u64, Option<String>), String>;
 type TokenFetchFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = TokenFetchResult> + Send + 'a>>;
-
-pub fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 pub fn discover_adc_file_path(explicit_path: Option<&str>, allow_ambient: bool) -> Option<PathBuf> {
     if let Some(explicit) = explicit_path {
@@ -1257,19 +1240,6 @@ fn parse_aws_region_from_az(raw: &str) -> Result<String, String> {
     Ok(region.to_string())
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)
-        .map_err(|e| format!("HMAC-SHA256 initialization failed: {e}"))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
 fn aws_sigv4_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
@@ -1366,11 +1336,11 @@ fn build_aws_sigv4_subject_token(
     let k_date = hmac_sha256(
         format!("AWS4{secret_access_key}").as_bytes(),
         datestamp.as_bytes(),
-    )?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"sts")?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"sts");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     let auth_header = format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
@@ -2148,7 +2118,7 @@ impl GcpTokenCache {
         &self,
         source: &GcpAuthSource,
     ) -> Result<String, String> {
-        let (token, _, _) = self.fetch_from_source(source, current_unix_ms()).await?;
+        let (token, _, _) = self.fetch_from_source(source, unix_now_ms()).await?;
         Ok(token)
     }
 
@@ -2284,7 +2254,7 @@ impl GcpTokenCache {
         if trimmed_aud.is_empty() {
             return Err("audience must not be empty".to_string());
         }
-        let now_secs = current_unix_ms() / 1_000;
+        let now_secs = unix_now_ms() / 1_000;
         let claims = ServiceAccountJwtClaims {
             iss: &key.client_email,
             sub: &key.client_email,
@@ -2335,13 +2305,13 @@ impl GcpTokenCache {
         &self,
         force_refresh: bool,
     ) -> Result<Arc<GcpTokenSnapshot>, String> {
-        let now = current_unix_ms();
+        let now = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(now) {
             return Ok(snap);
         }
 
         let _flight = self.refresh_lock.lock().await;
-        let now_after_lock = current_unix_ms();
+        let now_after_lock = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(now_after_lock) {
             return Ok(snap);
         }
@@ -2739,7 +2709,7 @@ impl GcpTokenCache {
         sts_req: ExternalAccountStsRequest<'_>,
     ) -> Result<String, String> {
         let (tok, _) = self
-            .exchange_external_account_sts_token(sts_req, true, current_unix_ms())
+            .exchange_external_account_sts_token(sts_req, true, unix_now_ms())
             .await?;
         Ok(tok)
     }
@@ -3737,7 +3707,7 @@ impl SharedGcpTokenCacheHandle {
         &self,
         force_refresh: bool,
     ) -> Result<Arc<GcpTokenSnapshot>, String> {
-        if !force_refresh && let Some(snap) = self.get_cached(current_unix_ms()) {
+        if !force_refresh && let Some(snap) = self.get_cached(unix_now_ms()) {
             return Ok(snap);
         }
         match &self.repr {
