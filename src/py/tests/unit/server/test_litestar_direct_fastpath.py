@@ -1329,7 +1329,7 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     from litestar.response import Redirect, Response
 
     import vertebra.extensions.litestar as ls_ext
-    from vertebra.extensions.litestar.fastpath import _serialize_litestar_response
+    from vertebra.extensions.litestar._responses import serialize_litestar_response
 
     class _Item(msgspec.Struct):
         name: str
@@ -1383,14 +1383,14 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     assert res_head[2] == b""
     assert dict((k.lower(), v) for k, v in res_head[1])[b"content-length"] == b"11"
 
-    assert _serialize_litestar_response(Redirect("/next"), default_status=302) is None
+    assert serialize_litestar_response(Redirect("/next"), default_status=302) is None
     etag_resp_cls = type("Response", (), {"__module__": "litestar.response.base"})
     resp_with_etag = etag_resp_cls()
     resp_with_etag.content = "hi"
     resp_with_etag.status_code = 200
     resp_with_etag.etag = SimpleNamespace(value="1")
-    assert _serialize_litestar_response(resp_with_etag, default_status=200) is None
-    assert _serialize_litestar_response(Response("hi", encoding="latin-1"), default_status=200) is not None
+    assert serialize_litestar_response(resp_with_etag, default_status=200) is None
+    assert serialize_litestar_response(Response("hi", encoding="latin-1"), default_status=200) is not None
 
     di_events: list[str] = []
     bg_ran: list[bool] = []
