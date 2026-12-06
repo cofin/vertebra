@@ -8,7 +8,15 @@ from alembic.autogenerate import comparators
 from alembic.util import DispatchPriority, PriorityDispatchResult
 from sqlalchemy import types as sqltypes
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.sqlalchemy.types import (
+    HalfVector,
+    MsgspecJSON,
+    OracleVector,
+    PgVector,
+    SpannerVector,
+    SparseVector,
+    Vector,
+)
 
 if TYPE_CHECKING:
     from alembic.autogenerate.api import AutogenContext
@@ -24,27 +32,27 @@ __all__ = (
 )
 
 
-def _vector_type_classes(sa_mod: Any) -> tuple[type[Any], ...]:
-    return (
-        sa_mod.Vector,
-        sa_mod.PgVector,
-        sa_mod.HalfVector,
-        sa_mod.SparseVector,
-        sa_mod.OracleVector,
-        sa_mod.SpannerVector,
-    )
+type _VectorType = Vector | PgVector | HalfVector | SparseVector | OracleVector | SpannerVector
+
+_NAMED_VECTOR_TYPES = (
+    PgVector,
+    HalfVector,
+    SparseVector,
+    OracleVector,
+    SpannerVector,
+)
+_VECTOR_TYPES = (Vector, *_NAMED_VECTOR_TYPES)
 
 
 def _compare_vector_types(
     autogen_context: AutogenContext,
     alter_column_op: AlterColumnOp,
     conn_type: Any,
-    metadata_type: Any,
-    vector_types: tuple[type[Any], ...],
+    metadata_type: _VectorType,
 ) -> PriorityDispatchResult:
-    if isinstance(conn_type, vector_types):
-        meta_dim = getattr(metadata_type, "dimensions", None)
-        insp_dim = getattr(conn_type, "dimensions", None)
+    if isinstance(conn_type, _VECTOR_TYPES):
+        meta_dim = metadata_type.dimensions
+        insp_dim = conn_type.dimensions
         meta_prec = getattr(metadata_type, "precision", None)
         insp_prec = getattr(conn_type, "precision", None)
         if insp_dim != meta_dim or insp_prec != meta_prec:
@@ -53,7 +61,7 @@ def _compare_vector_types(
     inspected_str = str(conn_type).upper()
     dialect_name = getattr(getattr(autogen_context, "dialect", None), "name", "").lower()
     if "VECTOR" in inspected_str:
-        meta_dim = getattr(metadata_type, "dimensions", None)
+        meta_dim = metadata_type.dimensions
         if meta_dim is not None and str(meta_dim) not in inspected_str:
             alter_column_op.modify_type = metadata_type
         return PriorityDispatchResult.STOP
@@ -70,9 +78,8 @@ def _compare_json_types(
     alter_column_op: AlterColumnOp,
     conn_type: Any,
     metadata_type: Any,
-    msgspec_json_cls: type[Any],
 ) -> PriorityDispatchResult:
-    if isinstance(conn_type, msgspec_json_cls):
+    if isinstance(conn_type, MsgspecJSON):
         return PriorityDispatchResult.STOP
     inspected_str = str(conn_type).upper()
     dialect = getattr(autogen_context, "dialect", None)
@@ -100,20 +107,18 @@ def compare_column_types(
 ) -> PriorityDispatchResult:
     """Compare column types for Vertebra Vector and MsgspecJSON using Alembic 1.18+ column dispatch."""
     _ = (schema, tname, cname)
-    sa_mod = ensure_module("vertebra.extensions.sqlalchemy")
-    vector_types = _vector_type_classes(sa_mod)
     conn_type = conn_col.type
     metadata_type = metadata_col.type
 
-    if isinstance(metadata_type, vector_types):
+    if isinstance(metadata_type, _VECTOR_TYPES):
         alter_column_op.existing_type = conn_type
-        return _compare_vector_types(autogen_context, alter_column_op, conn_type, metadata_type, vector_types)
+        return _compare_vector_types(autogen_context, alter_column_op, conn_type, metadata_type)
 
-    if isinstance(metadata_type, sa_mod.MsgspecJSON):
+    if isinstance(metadata_type, MsgspecJSON):
         alter_column_op.existing_type = conn_type
-        return _compare_json_types(autogen_context, alter_column_op, conn_type, metadata_type, sa_mod.MsgspecJSON)
+        return _compare_json_types(autogen_context, alter_column_op, conn_type, metadata_type)
 
-    if isinstance(conn_type, (*vector_types, sa_mod.MsgspecJSON)):
+    if isinstance(conn_type, (*_VECTOR_TYPES, MsgspecJSON)):
         alter_column_op.existing_type = conn_type
         alter_column_op.modify_type = metadata_type
         return PriorityDispatchResult.STOP
@@ -142,23 +147,22 @@ def render_item(
     """Alembic render_item hook rendering Vector and MsgspecJSON column types."""
     if type_ != "type":
         return False
-    sa_mod = ensure_module("vertebra.extensions.sqlalchemy")
     imports = getattr(autogen_context, "imports", None)
-    if isinstance(obj, sa_mod.Vector):
+    if isinstance(obj, Vector):
         if isinstance(imports, set):
             imports.add("from vertebra.extensions.sqlalchemy import Vector")
         dim = obj.dimensions
         if dim is None:
             return f"Vector(storage_format={obj.precision!r})"
         return f"Vector({dim}, storage_format={obj.precision!r})"
-    for cls_name in ("PgVector", "HalfVector", "SparseVector", "OracleVector", "SpannerVector"):
-        vec_cls = getattr(sa_mod, cls_name)
+    for vec_cls in _NAMED_VECTOR_TYPES:
         if isinstance(obj, vec_cls):
+            cls_name = vec_cls.__name__
             if isinstance(imports, set):
                 imports.add(f"from vertebra.extensions.sqlalchemy import {cls_name}")
-            dim = getattr(obj, "dimensions", None)
+            dim = obj.dimensions
             return f"{cls_name}({dim!r})" if dim is not None else f"{cls_name}()"
-    if isinstance(obj, sa_mod.MsgspecJSON):
+    if isinstance(obj, MsgspecJSON):
         if isinstance(imports, set):
             imports.add("from vertebra.extensions.sqlalchemy import MsgspecJSON")
         return "MsgspecJSON()"
