@@ -27,7 +27,6 @@ from vertebra.extensions.sqlspec._adk import (
     adk_settings,
     decode_json_dict,
     merge_scoped_state,
-    resolve_json_codecs,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
@@ -46,7 +45,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
-    from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
+    from sqlspec.extensions.adk import StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
     from sqlspec.extensions.adk.converters import merge_scoped_state
 
@@ -344,26 +343,38 @@ class _BigQueryADKSessionMixin:
     _max_table_name_parts: ClassVar[int] = 3
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
     extension_config_options: ClassVar[frozenset[str]] = _BIGQUERY_ADK_EXTENSION_OPTIONS
+    _commit_after_write: ClassVar[bool] = False
+    _unpack_params: ClassVar[bool] = False
+    _ignore_missing_on_delete_session: ClassVar[bool] = True
 
-    def _build_sessions_table_ddl(self) -> str:
+    def _build_sessions_ddl(self) -> str:
         store = cast("Any", self)
         return _build_session_ddl(store._config, store._session_table, store._owner_id_column_ddl)
 
-    def _build_events_table_ddl(self) -> str:
+    def _build_events_ddl(self) -> str:
         store = cast("Any", self)
         return _build_events_ddl(store._config, store._events_table)
 
-    def _build_app_states_table_ddl(self) -> str:
+    def _build_app_states_ddl(self) -> str:
         store = cast("Any", self)
         return _build_app_state_ddl(store._config, store._app_state_table)
 
-    def _build_user_states_table_ddl(self) -> str:
+    def _build_user_states_ddl(self) -> str:
         store = cast("Any", self)
         return _build_user_state_ddl(store._config, store._user_state_table)
 
-    def _build_metadata_table_ddl(self) -> str:
+    def _build_metadata_ddl(self) -> str:
         store = cast("Any", self)
         return _build_metadata_ddl(store._config, store._metadata_table)
+
+    def _all_table_ddls(self) -> tuple[str, ...]:
+        return (
+            self._build_sessions_ddl(),
+            self._build_events_ddl(),
+            self._build_app_states_ddl(),
+            self._build_user_states_ddl(),
+            self._build_metadata_ddl(),
+        )
 
     def _drop_tables_sql(self) -> list[str]:
         store = cast("Any", self)
@@ -391,6 +402,30 @@ class _BigQueryADKSessionMixin:
         if record_scope != expected_scope:
             msg = f"event_record scope {record_scope!r} does not match {expected_scope!r}"
             raise ValueError(msg)
+
+    def _is_table_missing(self, exc: Exception) -> bool:
+        return is_bigquery_table_missing(exc)
+
+    def _decode_session_row(
+        self,
+        row: Any,
+        *,
+        app_state: dict[str, Any] | None = None,
+        user_state: dict[str, Any] | None = None,
+        merge_scopes: bool = False,
+    ) -> StoredSession:
+        mapping = row if isinstance(row, dict) else dict(row)
+        rec = _row_to_stored_session(mapping, deserializer=self._json_deserializer)
+        if merge_scopes:
+            rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
+        return rec
+
+    def _decode_event_row(self, row: Any) -> StoredEvent:
+        mapping = row if isinstance(row, dict) else dict(row)
+        return _row_to_stored_event(mapping, deserializer=self._json_deserializer)
+
+    def _encode_session_timestamp(self, dt: datetime) -> str:
+        return dt.isoformat()
 
     def _build_create_session_sql_and_params(
         self,
@@ -426,9 +461,43 @@ class _BigQueryADKSessionMixin:
         )
         return sql, params
 
-    def _build_get_session_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[str, dict[str, Any]]:
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> WriteStatement:
+        sql, params = self._build_create_session_sql_and_params(
+            session_id, app_name, user_id, state, owner_id, str(now)
+        )
+        return WriteStatement(sql=sql, params=params)
+
+    def _synthesize_created_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        stored_time: datetime,
+        app_state: dict[str, Any] | None,
+        user_state: dict[str, Any] | None,
+    ) -> StoredSession:
+        return cast(
+            "StoredSession",
+            {
+                "id": session_id,
+                "app_name": app_name,
+                "user_id": user_id,
+                "state": merge_scoped_state(dict(state), app_state, user_state),
+                "create_time": stored_time,
+                "update_time": stored_time,
+            },
+        )
+
+    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._session_table)
         _, _, require_filter, lookup_window_days = _partition_settings(store._config)
@@ -462,7 +531,21 @@ class _BigQueryADKSessionMixin:
         }
         return sql, params
 
-    def _build_update_session_state_sql_and_params(
+    def _get_session_renew_plan(
+        self, app_name: str, user_id: str, session_id: str, now: Any
+    ) -> WriteThenSelectStatements:
+        touch_sql, touch_params = self._build_touch_session_sql_and_params(
+            app_name, user_id, session_id, now_iso=str(now)
+        )
+        get_sql, get_params = self._get_session_sql_and_params(app_name, user_id, session_id)
+        return WriteThenSelectStatements(
+            write_sql=touch_sql,
+            write_params=touch_params,
+            select_sql=get_sql,
+            select_params=get_params,
+        )
+
+    def _update_session_state_sql_and_params(
         self,
         app_name: str,
         user_id: str,
@@ -487,15 +570,34 @@ class _BigQueryADKSessionMixin:
         }
         return sql, params
 
-    def _build_list_sessions_sql_and_params(
+    def _append_event_update_plan(
         self,
         app_name: str,
-        user_id: str | None,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> WriteThenSelectStatements:
+        update_sql, update_params = self._update_session_state_sql_and_params(
+            app_name, user_id, session_id, state, now_iso=str(now)
+        )
+        get_sql, get_params = self._get_session_sql_and_params(app_name, user_id, session_id)
+        return WriteThenSelectStatements(
+            write_sql=update_sql,
+            write_params=update_params,
+            select_sql=get_sql,
+            select_params=get_params,
+        )
+
+    def _list_sessions_sql_and_params(
+        self,
+        app_name: str,
+        user_id: str | None = None,
         *,
-        order_by: SessionOrderBy,
-        descending: bool,
-        limit: int | None,
-        offset: int | None,
+        order_by: Any = "update_time",
+        descending: bool = True,
+        limit: int | None = None,
+        offset: int | None = None,
     ) -> tuple[str, dict[str, Any]] | None:
         store = cast("Any", self)
         column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
@@ -526,9 +628,9 @@ class _BigQueryADKSessionMixin:
         )
         return sql, params
 
-    def _build_delete_session_sqls_and_params(
+    def _delete_session_sqls_and_params(
         self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[str, str, dict[str, Any]]:
+    ) -> list[tuple[str, dict[str, Any]]]:
         store = cast("Any", self)
         sessions_ref = qualify_store_table(store._config, store._session_table)
         events_ref = qualify_store_table(store._config, store._events_table)
@@ -540,9 +642,9 @@ class _BigQueryADKSessionMixin:
             f"DELETE FROM {sessions_ref} WHERE id = @id AND app_name = @app_name AND user_id = @user_id{sess_filter}"
         )
         params = {"id": session_id, "app_name": app_name, "user_id": user_id}
-        return events_sql, sessions_sql, params
+        return [(events_sql, params), (sessions_sql, params)]
 
-    def _build_append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
+    def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         events_ref = qualify_store_table(store._config, store._events_table)
         ts = parse_utc_timestamp(event_record["timestamp"]).isoformat()
@@ -564,6 +666,9 @@ class _BigQueryADKSessionMixin:
             ),
         }
         return sql, params
+
+    def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
+        return self._append_event_sql_and_params(event_record)
 
     def _build_get_events_sql_and_params(
         self,
@@ -596,14 +701,12 @@ class _BigQueryADKSessionMixin:
         )
         return sql, params
 
-    def _build_get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._app_state_table)
         return f"SELECT state FROM {table_ref} WHERE app_name = @app_name LIMIT 1", {"app_name": app_name}
 
-    def _build_upsert_app_state_sql_and_params(
-        self, app_name: str, state: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]]:
+    def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._app_state_table)
         sql = (
@@ -616,13 +719,13 @@ class _BigQueryADKSessionMixin:
         )
         return sql, {"app_name": app_name, "state": _encode_json_text(state, serializer=store._json_serializer)}
 
-    def _build_get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._user_state_table)
         sql = f"SELECT state FROM {table_ref} WHERE app_name = @app_name AND user_id = @user_id LIMIT 1"
         return sql, {"app_name": app_name, "user_id": user_id}
 
-    def _build_upsert_user_state_sql_and_params(
+    def _upsert_user_state_sql_and_params(
         self, app_name: str, user_id: str, state: dict[str, Any]
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -641,12 +744,12 @@ class _BigQueryADKSessionMixin:
             "state": _encode_json_text(state, serializer=store._json_serializer),
         }
 
-    def _build_get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
+    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._metadata_table)
         return f"SELECT value FROM {table_ref} WHERE `key` = @key LIMIT 1", {"key": key}
 
-    def _build_set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
+    def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._metadata_table)
         sql = (
@@ -696,139 +799,6 @@ class _BigQueryADKSessionMixin:
             params["app_name"] = app_name
         return f"DELETE FROM {table_ref} WHERE {where}", params
 
-    _commit_after_write = False
-    _unpack_params = False
-    _ignore_missing_on_delete_session = True
-
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return is_bigquery_table_missing(exc)
-
-    def _decode_session_row(
-        self,
-        row: Any,
-        *,
-        app_state: dict[str, Any] | None = None,
-        user_state: dict[str, Any] | None = None,
-        merge_scopes: bool = False,
-    ) -> StoredSession:
-        mapping = row if isinstance(row, dict) else dict(row)
-        rec = _row_to_stored_session(mapping, deserializer=self._json_deserializer)
-        if merge_scopes:
-            rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
-        return rec
-
-    def _encode_session_timestamp(self, dt: datetime) -> str:
-        return dt.isoformat()
-
-    def _create_session_plan(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: Mapping[str, Any],
-        owner_id: Any | None,
-        now: Any,
-    ) -> WriteStatement:
-        sql, params = self._build_create_session_sql_and_params(
-            session_id, app_name, user_id, state, owner_id, str(now)
-        )
-        return WriteStatement(sql=sql, params=params)
-
-    def _synthesize_created_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: Mapping[str, Any],
-        stored_time: datetime,
-        app_state: dict[str, Any] | None,
-        user_state: dict[str, Any] | None,
-    ) -> StoredSession:
-        return cast(
-            "StoredSession",
-            {
-                "id": session_id,
-                "app_name": app_name,
-                "user_id": user_id,
-                "state": merge_scoped_state(dict(state), app_state, user_state),
-                "create_time": stored_time,
-                "update_time": stored_time,
-            },
-        )
-
-    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, dict[str, Any]]:
-        return self._build_get_session_sql_and_params(app_name, user_id, session_id)
-
-    def _get_session_renew_plan(
-        self, app_name: str, user_id: str, session_id: str, now: Any
-    ) -> WriteThenSelectStatements:
-        touch_sql, touch_params = self._build_touch_session_sql_and_params(
-            app_name, user_id, session_id, now_iso=str(now)
-        )
-        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        return WriteThenSelectStatements(
-            write_sql=touch_sql,
-            write_params=touch_params,
-            select_sql=get_sql,
-            select_params=get_params,
-        )
-
-    def _append_event_update_plan(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: Mapping[str, Any],
-        now: Any,
-    ) -> WriteThenSelectStatements:
-        update_sql, update_params = self._build_update_session_state_sql_and_params(
-            app_name, user_id, session_id, state, now_iso=str(now)
-        )
-        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        return WriteThenSelectStatements(
-            write_sql=update_sql,
-            write_params=update_params,
-            select_sql=get_sql,
-            select_params=get_params,
-        )
-
-    def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
-        return self._build_append_event_sql_and_params(event_record)
-
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
-        return self._build_get_app_state_sql_and_params(app_name)
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
-        return self._build_get_user_state_sql_and_params(app_name, user_id)
-
-    def _update_session_state_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_update_session_state_sql_and_params(app_name, user_id, session_id, state)
-
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None = None,
-        *,
-        order_by: Any = "update_time",
-        descending: bool = True,
-        limit: int | None = None,
-        offset: int | None = None,
-    ) -> tuple[str, dict[str, Any]] | None:
-        return self._build_list_sessions_sql_and_params(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset
-        )
-
-    def _delete_session_sqls_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> list[tuple[str, dict[str, Any]]]:
-        events_sql, sessions_sql, params = self._build_delete_session_sqls_and_params(app_name, user_id, session_id)
-        return [(events_sql, params), (sessions_sql, params)]
-
-    def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
-        return self._build_append_event_sql_and_params(event_record)
-
     def _delete_before_sql_and_params(
         self, table_name: str, column_name: str, before: datetime, app_name: str | None
     ) -> tuple[str, dict[str, Any]]:
@@ -837,20 +807,6 @@ class _BigQueryADKSessionMixin:
         if table_name == self._user_state_table:
             return self._build_delete_idle_user_states_sql_and_params(before, app_name)
         return self._build_delete_idle_sessions_sql_and_params(before, app_name)
-
-    def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        return self._build_upsert_app_state_sql_and_params(app_name, state)
-
-    def _upsert_user_state_sql_and_params(
-        self, app_name: str, user_id: str, state: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_upsert_user_state_sql_and_params(app_name, user_id, state)
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
-        return self._build_get_metadata_sql_and_params(key)
-
-    def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, dict[str, Any]]:
-        return self._build_set_metadata_sql_and_params(key, value)
 
 
 class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
@@ -861,19 +817,11 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
     def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
         """Initialize the synchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     def create_tables(self) -> None:
         """Create all ADK session, event, app-state, user-state, and metadata tables."""
-        ddls = [
-            self._sessions_table_ddl(),
-            self._events_table_ddl(),
-            self._app_states_table_ddl(),
-            self._user_states_table_ddl(),
-            self._metadata_table_ddl(),
-        ]
         with self._config.provide_session() as driver:
-            for ddl in ddls:
+            for ddl in self._all_table_ddls():
                 driver.execute(ddl)
 
     def get_events(
@@ -892,26 +840,11 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         try:
             with self._provide_replica_session(primary=False) as driver:
                 rows = driver.select(sql, params)
-            return [_row_to_stored_event(dict(row), deserializer=self._json_deserializer) for row in rows]
+            return [self._decode_event_row(row) for row in rows]
         except Exception as exc:
-            if is_bigquery_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
-
-    def _sessions_table_ddl(self) -> str:
-        return self._build_sessions_table_ddl()
-
-    def _events_table_ddl(self) -> str:
-        return self._build_events_table_ddl()
-
-    def _app_states_table_ddl(self) -> str:
-        return self._build_app_states_table_ddl()
-
-    def _user_states_table_ddl(self) -> str:
-        return self._build_user_states_table_ddl()
-
-    def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_table_ddl()
 
     def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -919,7 +852,6 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         existing = self._select_state_with_driver_sync(driver, *self._get_app_state_sql_and_params(app_name)) or {}
         merged = {**existing, **delta}
         sql, params = self._upsert_app_state_sql_and_params(app_name, merged)
@@ -929,7 +861,6 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
     def _merge_user_state_delta_sync(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         existing = (
             self._select_state_with_driver_sync(driver, *self._get_user_state_sql_and_params(app_name, user_id)) or {}
         )
@@ -947,19 +878,11 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
     def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
         """Initialize the asynchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
     async def create_tables(self) -> None:
         """Create all ADK tables asynchronously."""
-        ddls = [
-            await self._sessions_table_ddl(),
-            await self._events_table_ddl(),
-            await self._app_states_table_ddl(),
-            await self._user_states_table_ddl(),
-            await self._metadata_table_ddl(),
-        ]
         async with self._config.provide_session() as driver:
-            for ddl in ddls:
+            for ddl in self._all_table_ddls():
                 await driver.execute(ddl)
 
     async def get_events(
@@ -978,26 +901,11 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         try:
             async with self._provide_replica_session(primary=False) as driver:
                 rows = await driver.select(sql, params)
-            return [_row_to_stored_event(dict(row), deserializer=self._json_deserializer) for row in rows]
+            return [self._decode_event_row(row) for row in rows]
         except Exception as exc:
-            if is_bigquery_table_missing(exc):
+            if self._is_table_missing(exc):
                 return []
             raise
-
-    async def _sessions_table_ddl(self) -> str:
-        return self._build_sessions_table_ddl()
-
-    async def _events_table_ddl(self) -> str:
-        return self._build_events_table_ddl()
-
-    async def _app_states_table_ddl(self) -> str:
-        return self._build_app_states_table_ddl()
-
-    async def _user_states_table_ddl(self) -> str:
-        return self._build_user_states_table_ddl()
-
-    async def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_table_ddl()
 
     def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
         return self._provide_replica_session(primary=False)
@@ -1005,7 +913,6 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         existing = (
             await self._select_state_with_driver_async(driver, *self._get_app_state_sql_and_params(app_name)) or {}
         )
@@ -1017,7 +924,6 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
     async def _merge_user_state_delta_async(
         self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        _ = now
         existing = (
             await self._select_state_with_driver_async(driver, *self._get_user_state_sql_and_params(app_name, user_id))
             or {}
@@ -1096,19 +1002,8 @@ class _BigQueryADKMemoryMixin:
     _max_table_name_parts: ClassVar[int] = 3
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
     extension_config_options: ClassVar[frozenset[str]] = _BIGQUERY_ADK_EXTENSION_OPTIONS
-
-    def _build_memory_table_ddl(self) -> list[str]:
-        store = cast("Any", self)
-        return _memory_ddl_statements(
-            store._config,
-            store._memory_table,
-            store._owner_id_column_ddl,
-            use_fts=store._use_fts,
-        )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        store = cast("Any", self)
-        return [f"DROP TABLE IF EXISTS {qualify_store_table(store._config, store._memory_table)}"]
+    _commit_after_write: ClassVar[bool] = False
+    _unpack_params: ClassVar[bool] = False
 
     def build_vector_index_sql(self, index_name: str | None = None) -> str:
         """Return a GoogleSQL ``CREATE VECTOR INDEX`` statement for the memory embedding column."""
@@ -1202,6 +1097,30 @@ class _BigQueryADKMemoryMixin:
         )
         return sql, params
 
+    def _build_memory_table_ddl(self) -> list[str]:
+        store = cast("Any", self)
+        return _memory_ddl_statements(
+            store._config,
+            store._memory_table,
+            store._owner_id_column_ddl,
+            use_fts=store._use_fts,
+        )
+
+    def _drop_memory_table_sql(self) -> list[str]:
+        store = cast("Any", self)
+        return [f"DROP TABLE IF EXISTS {qualify_store_table(store._config, store._memory_table)}"]
+
+    def _is_table_missing(self, exc: Exception) -> bool:
+        return is_bigquery_table_missing(exc)
+
+    def _decode_memory_row(self, row: Any) -> StoredMemory:
+        return _row_to_stored_memory(row, deserializer=self._json_deserializer)
+
+    @staticmethod
+    def _inserted_row_count(res: Any) -> int:
+        affected = getattr(res, "rows_affected", None)
+        return int(affected) if isinstance(affected, int) and affected > 0 else 1
+
     def _build_insert_memory_sql_and_params(
         self, entry: StoredMemory, owner_id: object | None
     ) -> tuple[str, dict[str, Any]]:
@@ -1288,7 +1207,7 @@ class _BigQueryADKMemoryMixin:
             app_name=app_name, user_id=user_id, query=query, scope_filter=scope_filter, top_k=top_k
         )
 
-    def _build_delete_by_session_sql_and_params(
+    def _delete_by_session_sql_and_params(
         self, session_id: str, app_name: str, user_id: str
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1301,7 +1220,7 @@ class _BigQueryADKMemoryMixin:
         )
         return sql, {"session_id": session_id, "app_name": app_name, "user_id": user_id}
 
-    def _build_delete_older_than_sql_and_params(
+    def _delete_older_than_sql_and_params(
         self, days: int, app_name: str | None, scope: str | None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1319,25 +1238,6 @@ class _BigQueryADKMemoryMixin:
         part_filter = _partition_filter_clause("timestamp", require_filter=require_filter)
         return f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}{part_filter}", params
 
-    _commit_after_write = False
-    _unpack_params = False
-
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return is_bigquery_table_missing(exc)
-
-    def _decode_memory_row(self, row: Any) -> StoredMemory:
-        return _row_to_stored_memory(row, deserializer=self._json_deserializer)
-
-    def _delete_by_session_sql_and_params(
-        self, session_id: str, app_name: str, user_id: str
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_delete_by_session_sql_and_params(session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self, days: int, app_name: str | None, scope: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_delete_older_than_sql_and_params(days, app_name, scope)
-
 
 class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemoryStore):
     """BigQuery synchronous ADK memory store with ``VECTOR_SEARCH`` and ``SEARCH`` support."""
@@ -1347,10 +1247,6 @@ class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemorySt
     def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
         """Initialize the synchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    def _memory_table_ddl(self) -> list[str]:
-        return self._build_memory_table_ddl()
 
     def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Insert memory records using ``MERGE`` deduplication on ``id``."""
@@ -1361,8 +1257,7 @@ class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemorySt
             for entry in entries:
                 sql, params = self._build_insert_memory_sql_and_params(entry, owner_id)
                 res = driver.execute(sql, params)
-                affected = getattr(res, "rows_affected", None)
-                inserted += int(affected) if isinstance(affected, int) and affected > 0 else 1
+                inserted += self._inserted_row_count(res)
         return inserted
 
 
@@ -1374,10 +1269,6 @@ class BigQueryAsyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterAsyncADKMemory
     def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
         """Initialize the asynchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    async def _memory_table_ddl(self) -> list[str]:
-        return self._build_memory_table_ddl()
 
     async def insert_memory_entries(self, entries: list[StoredMemory], owner_id: object | None = None) -> int:
         """Insert memory records asynchronously using ``MERGE`` deduplication on ``id``."""
@@ -1388,8 +1279,7 @@ class BigQueryAsyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterAsyncADKMemory
             for entry in entries:
                 sql, params = self._build_insert_memory_sql_and_params(entry, owner_id)
                 res = await driver.execute(sql, params)
-                affected = getattr(res, "rows_affected", None)
-                inserted += int(affected) if isinstance(affected, int) and affected > 0 else 1
+                inserted += self._inserted_row_count(res)
         return inserted
 
 
@@ -1447,6 +1337,11 @@ class _BigQueryADKArtifactMixin:
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
     extension_config_options: ClassVar[frozenset[str]] = _BIGQUERY_ADK_EXTENSION_OPTIONS
 
+    @staticmethod
+    def to_artifact_reference(ref: ObjectRef) -> ArtifactReference:
+        """Translate a native BigQuery ``ObjectRef`` to a storage-neutral ``ArtifactReference``."""
+        return object_ref_to_artifact_reference(ref)
+
     def _init_storage(
         self,
         config: Any,
@@ -1459,11 +1354,6 @@ class _BigQueryADKArtifactMixin:
             getattr(config, "driver_features", None),
             artifact_storage_uri=str(uri) if isinstance(uri, str) else None,
         )
-
-    @staticmethod
-    def to_artifact_reference(ref: ObjectRef) -> ArtifactReference:
-        """Translate a native BigQuery ``ObjectRef`` to a storage-neutral ``ArtifactReference``."""
-        return object_ref_to_artifact_reference(ref)
 
     @staticmethod
     def _stored_artifact_to_ref(record: StoredArtifact, size: int | None = None) -> ArtifactReference:
@@ -1481,7 +1371,17 @@ class _BigQueryADKArtifactMixin:
         scope = session_id if session_id is not None else "user"
         return f"adk-artifacts/{app_name}/{user_id}/{scope}/{filename}/v{version}"
 
-    def _build_insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
+    def _build_artifact_table_ddl(self) -> str:
+        store = cast("Any", self)
+        return _artifact_ddl(store._config, store._artifact_table)
+
+    def _is_table_missing(self, exc: Exception) -> bool:
+        return is_bigquery_table_missing(exc)
+
+    def _decode_artifact_row(self, row: Any) -> StoredArtifact:
+        return _row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
+
+    def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
         sql = (
@@ -1507,13 +1407,15 @@ class _BigQueryADKArtifactMixin:
         }
         return sql, params
 
-    def _build_get_artifact_sql_and_params(
+    def _get_artifact_sql_and_params(
         self,
         app_name: str,
         user_id: str,
         filename: str,
         session_id: str | None,
         version: int | None,
+        *,
+        include_ref_cols: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._artifact_table)
@@ -1530,7 +1432,7 @@ class _BigQueryADKArtifactMixin:
         )
         return sql, params
 
-    def _build_list_artifact_keys_sql_and_params(
+    def _list_artifact_keys_sql_and_params(
         self, app_name: str, user_id: str, session_id: str | None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1548,7 +1450,7 @@ class _BigQueryADKArtifactMixin:
             params["session_id"] = session_id
         return f"SELECT DISTINCT filename FROM {table_ref} WHERE {where} ORDER BY filename ASC", params
 
-    def _build_list_artifact_versions_sql_and_params(
+    def _list_artifact_versions_sql_and_params(
         self, app_name: str, user_id: str, filename: str, session_id: str | None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1563,7 +1465,7 @@ class _BigQueryADKArtifactMixin:
         )
         return sql, params
 
-    def _build_delete_artifact_sql_and_params(
+    def _delete_artifact_sql_and_params(
         self, app_name: str, user_id: str, filename: str, session_id: str | None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1574,7 +1476,7 @@ class _BigQueryADKArtifactMixin:
         )
         return f"DELETE FROM {table_ref} WHERE {where}", params
 
-    def _build_get_next_version_sql_and_params(
+    def _get_next_version_sql_and_params(
         self, app_name: str, user_id: str, filename: str, session_id: str | None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1585,7 +1487,7 @@ class _BigQueryADKArtifactMixin:
         )
         return f"SELECT COALESCE(MAX(version), -1) AS max_ver FROM {table_ref} WHERE {where}", params
 
-    def _build_delete_older_than_artifacts_sql_and_params(
+    def _delete_older_than_sqls_and_params(
         self, before: datetime, app_name: str | None
     ) -> tuple[str, str, dict[str, Any]]:
         store = cast("Any", self)
@@ -1604,52 +1506,6 @@ class _BigQueryADKArtifactMixin:
         delete_sql = f"DELETE FROM {table_ref} WHERE {where}"
         return select_sql, delete_sql, params
 
-    def _is_table_missing(self, exc: Exception) -> bool:
-        return is_bigquery_table_missing(exc)
-
-    def _insert_artifact_sql_and_params(self, record: StoredArtifact) -> tuple[str, dict[str, Any]]:
-        return self._build_insert_artifact_sql_and_params(record)
-
-    def _get_artifact_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str,
-        filename: str,
-        session_id: str | None,
-        version: int | None,
-        *,
-        include_ref_cols: bool = False,
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_get_artifact_sql_and_params(app_name, user_id, filename, session_id, version)
-
-    def _list_artifact_keys_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_list_artifact_keys_sql_and_params(app_name, user_id, session_id)
-
-    def _list_artifact_versions_sql_and_params(
-        self, app_name: str, user_id: str, filename: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_list_artifact_versions_sql_and_params(app_name, user_id, filename, session_id)
-
-    def _delete_artifact_sql_and_params(
-        self, app_name: str, user_id: str, filename: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_delete_artifact_sql_and_params(app_name, user_id, filename, session_id)
-
-    def _get_next_version_sql_and_params(
-        self, app_name: str, user_id: str, filename: str, session_id: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        return self._build_get_next_version_sql_and_params(app_name, user_id, filename, session_id)
-
-    def _delete_older_than_sqls_and_params(
-        self, before: datetime, app_name: str | None
-    ) -> tuple[str, str, dict[str, Any]]:
-        return self._build_delete_older_than_artifacts_sql_and_params(before, app_name)
-
-    def _decode_artifact_row(self, row: Any) -> StoredArtifact:
-        return _row_to_stored_artifact(dict(row), deserializer=self._json_deserializer)
-
 
 class BigQuerySyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudSyncADKArtifactStore):
     """BigQuery synchronous ADK artifact metadata store bridged to ``ArtifactReference``."""
@@ -1664,13 +1520,11 @@ class BigQuerySyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudSyncADKArtifa
         read_config: BigQuerySyncConfig | None = None,
     ) -> None:
         """Initialize the synchronous BigQuery ADK artifact store."""
-        super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._storage_backend = self._init_storage(config, storage_backend)
+        super().__init__(config, storage_backend=storage_backend, read_config=read_config)
 
     def create_table(self) -> None:
         """Create the BigQuery artifact metadata table if missing."""
-        ddl = _artifact_ddl(self._config, self._artifact_table)
+        ddl = self._build_artifact_table_ddl()
         with self._config.provide_session() as driver:
             driver.execute(ddl)
 
@@ -1710,13 +1564,11 @@ class BigQueryAsyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudAsyncADKArti
         read_config: BigQueryAsyncConfig | None = None,
     ) -> None:
         """Initialize the asynchronous BigQuery ADK artifact store."""
-        super().__init__(config, read_config=read_config)
-        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-        self._storage_backend = self._init_storage(config, storage_backend)
+        super().__init__(config, storage_backend=storage_backend, read_config=read_config)
 
     async def create_table(self) -> None:
         """Create the BigQuery artifact metadata table asynchronously."""
-        ddl = _artifact_ddl(self._config, self._artifact_table)
+        ddl = self._build_artifact_table_ddl()
         async with self._config.provide_session() as driver:
             await driver.execute(ddl)
 
