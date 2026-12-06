@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Any
+import weakref
+from typing import TYPE_CHECKING, Any
 
 from vertebra.server._routing import (
     BaseRouteCompiler,
@@ -18,6 +19,9 @@ from vertebra.server._routing import (
     ExtractedRoute as _BaseExtractedRoute,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
 __all__ = (
     "BaseRouteCompiler",
     "ExtractedRoute",
@@ -29,6 +33,8 @@ __all__ = (
     "extract_routes",
     "normalize_path_for_matchit",
 )
+
+_EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class ExtractedRoute(_BaseExtractedRoute, frozen=True, gc=False, kw_only=True):
@@ -47,14 +53,9 @@ class RouteCompiler(BaseRouteCompiler):
 
     def compile(self, app: Any) -> RouterTable:
         """Compile all HTTP routes on the given Litestar application into a RouterTable."""
-        plugins = getattr(getattr(app, "plugins", None), "plugins", getattr(app, "plugins", ())) or ()
-        for plugin in plugins:
-            if type(plugin).__name__ == "AutowirePlugin" and not getattr(plugin, "_autowire_executed", False):
-                on_init = getattr(plugin, "on_app_init", None)
-                if callable(on_init) and hasattr(app, "route_handlers"):
-                    with contextlib.suppress(AttributeError, TypeError):
-                        plugin._autowire_executed = True
-                    on_init(app)
+        if hasattr(app, "route_handlers"):
+            for _plugin, on_init in _claim_autowire_plugins(app):
+                on_init(app)
         return extract_routes(app)
 
     def extract_entries(self, app: Any) -> list[ExtractedRoute]:
@@ -100,6 +101,29 @@ def extract_routes(app: Any) -> RouterTable:
 def extract_route_entries(app: Any) -> list[ExtractedRoute]:
     """Return a flat list of ExtractedRoute descriptors from a Litestar v2 or v3 app."""
     return list(extract_routes(app).routes.values())
+
+
+def _claim_autowire_plugins(target: Any) -> Iterator[tuple[Any, Callable[[Any], Any]]]:
+    """Yield each unexecuted AutowirePlugin and its on_app_init hook after marking it executed."""
+    raw_plugins = getattr(target, "plugins", None)
+    plugins = getattr(raw_plugins, "plugins", raw_plugins) or ()
+    for plugin in plugins:
+        if type(plugin).__name__ != "AutowirePlugin" or getattr(plugin, "_autowire_executed", False):
+            continue
+        try:
+            already_ran = plugin in _EXECUTED_AUTOWIRE_PLUGINS
+        except TypeError:
+            already_ran = False
+        if already_ran:
+            continue
+        on_init = getattr(plugin, "on_app_init", None)
+        if not callable(on_init):
+            continue
+        with contextlib.suppress(TypeError):
+            _EXECUTED_AUTOWIRE_PLUGINS.add(plugin)
+        with contextlib.suppress(AttributeError, TypeError):
+            plugin._autowire_executed = True
+        yield plugin, on_init
 
 
 def _unpack_route_handler_map_entry(entry: Any) -> tuple[Any, Any]:

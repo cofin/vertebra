@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -35,7 +34,7 @@ from vertebra.extensions.litestar.offload import (
     OffloadPlan,
     offload_middlewares,
 )
-from vertebra.extensions.litestar.router import extract_routes
+from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
 from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
@@ -51,9 +50,6 @@ __all__ = (
     "VertebraPlugin",
     "enter_litestar_server_lifespan",
 )
-
-
-_EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class VertebraPlugin:
@@ -154,25 +150,10 @@ class VertebraPlugin:
             )
             agent_plugin.on_app_init(app_config)
 
-        configured_plugins = getattr(app_config, "plugins", None) or ()
-        for raw_plugin in configured_plugins:
-            if type(raw_plugin).__name__ == "AutowirePlugin" and not getattr(raw_plugin, "_autowire_executed", False):
-                try:
-                    already_ran = raw_plugin in _EXECUTED_AUTOWIRE_PLUGINS
-                except TypeError:
-                    already_ran = False
-                if already_ran:
-                    continue
-                on_init = getattr(raw_plugin, "on_app_init", None)
-                if callable(on_init):
-                    with contextlib.suppress(TypeError):
-                        _EXECUTED_AUTOWIRE_PLUGINS.add(raw_plugin)
-                    original_on_init = on_init
-                    with contextlib.suppress(AttributeError, TypeError):
-                        raw_plugin._autowire_executed = True
-                    with contextlib.suppress(AttributeError, TypeError):
-                        raw_plugin.on_app_init = lambda cfg: cfg
-                    app_config = original_on_init(app_config)
+        for raw_plugin, original_on_init in _claim_autowire_plugins(app_config):
+            with contextlib.suppress(AttributeError, TypeError):
+                raw_plugin.on_app_init = lambda cfg: cfg
+            app_config = original_on_init(app_config)
 
         if self._config.swap_memory_channels:
             self._swap_memory_channels(app_config)
