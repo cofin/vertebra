@@ -13,11 +13,12 @@ import msgspec
 
 from vertebra._vertebra import ShmQueueRing
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.litestar.queues.backend import _ensure_utc, _parse_dt
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from litestar_queues.backends.base import BaseQueueBackend as _BaseQueueBackend
     from litestar_queues.backends.base import DispatchRepairCandidates
@@ -67,22 +68,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _parse_dt(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    return None
-
-
 def _fmt_dt(value: datetime | None) -> str | None:
     if value is None:
         return None
-    utc_val = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    return utc_val.astimezone(UTC).isoformat()
+    return _ensure_utc(value).astimezone(UTC).isoformat()
 
 
 def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
@@ -185,6 +174,34 @@ def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
     record.status = "expired"
     record.completed_at = completed_at
     record.heartbeat_at = None
+
+
+def _set_execution_fields(
+    record: QueuedTaskRecord,
+    execution_backend: str,
+    execution_profile: str | None,
+    execution_ref: str | None,
+) -> bool:
+    record.execution_backend = execution_backend
+    record.execution_profile = execution_profile
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_fenced_execution_ref(
+    record: QueuedTaskRecord,
+    expected_retry_count: int,
+    expected_execution_ref: str,
+    execution_ref: str | None,
+) -> bool:
+    if (
+        record.status not in {"pending", "scheduled"}
+        or record.retry_count != expected_retry_count
+        or record.execution_ref != expected_execution_ref
+    ):
+        return False
+    record.execution_ref = execution_ref
+    return True
 
 
 def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
@@ -363,6 +380,29 @@ class _SHMQueueBackendImpl:
         for rec_key, raw in self.ring.list_records("task:"):
             items.append((rec_key, raw, _bytes_to_record(raw)))
         return items
+
+    async def _cas_task_record(
+        self,
+        task_id: UUID,
+        mutator: Callable[[QueuedTaskRecord], bool],
+        *,
+        max_attempts: int = 1,
+        notify: bool = False,
+    ) -> QueuedTaskRecord | None:
+        ring = self.ring
+        rec_key = f"task:{task_id}"
+        for _ in range(max_attempts):
+            raw = ring.get_record(rec_key)
+            if raw is None:
+                return None
+            record = _bytes_to_record(raw)
+            if not mutator(record):
+                return None
+            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+                if notify:
+                    await self.notify_new_task(record)
+                return record
+        return None
 
     async def enqueue(
         self,
@@ -554,19 +594,14 @@ class _SHMQueueBackendImpl:
         expected_retry_count: int,
     ) -> QueuedTaskRecord | None:
         """Persist the active worker owner on a fenced running task attempt."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
             if record.status != "running" or record.retry_count != expected_retry_count:
-                return None
+                return False
             record.worker_id = worker_id
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                return record
-        return None
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4)
 
     async def list_pending(
         self,
@@ -845,19 +880,14 @@ class _SHMQueueBackendImpl:
     ) -> QueuedTaskRecord | None:
         """Return an owned running task interrupted during worker shutdown to pending."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
             if (
                 record.status != "running"
                 or record.retry_count != expected_retry_count
                 or record.worker_id != worker_id
             ):
-                return None
+                return False
             record.status = "pending"
             record.queued_at = queued_at
             record.scheduled_at = None
@@ -868,10 +898,9 @@ class _SHMQueueBackendImpl:
             record.worker_id = None
             record.metadata["interruptions"] = base_mod.interruption_count(record) + 1
             record.retry_count += 1
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                await self.notify_new_task(record)
-                return record
-        return None
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4, notify=True)
 
     async def cancel_tasks(
         self,
@@ -1103,25 +1132,21 @@ class _SHMQueueBackendImpl:
         expected_execution_ref: str | None,
     ) -> QueuedTaskRecord | None:
         """Atomically reserve an unexpired pending/scheduled attempt for external dispatch."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        now = _utc_now()
-        if (
-            record.execution_backend != execution_backend
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-            or record.status not in {"pending", "scheduled"}
-            or (record.expires_at is not None and record.expires_at <= now)
-        ):
-            return None
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+
+        def _mutate(record: QueuedTaskRecord) -> bool:
+            now = _utc_now()
+            if (
+                record.execution_backend != execution_backend
+                or record.retry_count != expected_retry_count
+                or record.execution_ref != expected_execution_ref
+                or record.status not in {"pending", "scheduled"}
+                or (record.expires_at is not None and record.expires_at <= now)
+            ):
+                return False
+            record.execution_ref = execution_ref
+            return True
+
+        return await self._cas_task_record(task_id, _mutate)
 
     async def reserve_external_dispatch(
         self,
@@ -1165,23 +1190,11 @@ class _SHMQueueBackendImpl:
         expected_execution_ref: str,
     ) -> QueuedTaskRecord | None:
         """Clear a fenced execution_ref on a pending or scheduled task and wake dispatchers."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if (
-            record.status not in {"pending", "scheduled"}
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-        ):
-            return None
-        record.execution_ref = None
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            await self.notify_new_task(record)
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
+            notify=True,
+        )
 
     async def replace_execution_ref(
         self,
@@ -1191,22 +1204,12 @@ class _SHMQueueBackendImpl:
         execution_ref: str,
     ) -> QueuedTaskRecord | None:
         """Atomically rotate a fenced execution_ref on a pending or scheduled task."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if (
-            record.status not in {"pending", "scheduled"}
-            or record.retry_count != expected_retry_count
-            or record.execution_ref != expected_execution_ref
-        ):
-            return None
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _mutate_fenced_execution_ref(
+                record, expected_retry_count, expected_execution_ref, execution_ref
+            ),
+        )
 
     async def release_external_dispatch(
         self,
@@ -1217,21 +1220,14 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Release a provisional external-dispatch reservation back to the queue."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if record.execution_ref != reservation_ref:
-            return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = None
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            await self.notify_new_task(record)
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: (
+                record.execution_ref == reservation_ref
+                and _set_execution_fields(record, execution_backend, execution_profile, None)
+            ),
+            notify=True,
+        )
 
     async def finalize_external_dispatch(
         self,
@@ -1243,20 +1239,14 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Commit the concrete provider execution_ref for a dispatch reservation."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        raw = ring.get_record(rec_key)
-        if raw is None:
-            return None
-        record = _bytes_to_record(raw)
-        if record.execution_ref != reservation_ref or record.status not in {"pending", "scheduled"}:
-            return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = execution_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: (
+                record.execution_ref == reservation_ref
+                and record.status in {"pending", "scheduled"}
+                and _set_execution_fields(record, execution_backend, execution_profile, execution_ref)
+            ),
+        )
 
     async def set_execution_ref(
         self,
@@ -1267,19 +1257,11 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Persist an external execution reference on a queued task."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _set_execution_fields(record, execution_backend, execution_profile, execution_ref),
+            max_attempts=4,
+        )
 
     async def set_execution_backend(
         self,
@@ -1289,20 +1271,12 @@ class _SHMQueueBackendImpl:
         execution_profile: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Update a task's execution backend and clear its execution_ref."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                await self.notify_new_task(record)
-                return record
-        return None
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _set_execution_fields(record, execution_backend, execution_profile, None),
+            max_attempts=4,
+            notify=True,
+        )
 
     async def list_running_external(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Return non-terminal tasks carrying an external execution_ref."""

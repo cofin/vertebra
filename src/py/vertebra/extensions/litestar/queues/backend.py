@@ -20,11 +20,6 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
-from vertebra.extensions.litestar.queues.shm_backend import (
-    SHMExecutionBackend,
-    SHMQueueBackend,
-    SHMQueueBackendConfig,
-)
 from vertebra.framework.di import (
     DIContext,
     DIRegistrationError,
@@ -33,7 +28,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
 )
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 try:
@@ -65,6 +60,11 @@ if TYPE_CHECKING:
 
     from litestar_queues.config import QueueConfig
 
+    from vertebra.extensions.litestar.queues.shm_backend import (
+        SHMExecutionBackend,
+        SHMQueueBackend,
+        SHMQueueBackendConfig,
+    )
     from vertebra.framework.di import DependencyKey
 
 __all__ = (
@@ -1245,3 +1245,12 @@ class DITaskDependencyProvider:
                     allow_lazy_seeds=True,
                 ) as active_ctx:
                     yield await _resolve_task_dependencies(task, task_registry, active_ctx)
+
+
+_SHM_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMExecutionBackend"),
+    "SHMQueueBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackend"),
+    "SHMQueueBackendConfig": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackendConfig"),
+}
+
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _SHM_EXPORT_MAP)
