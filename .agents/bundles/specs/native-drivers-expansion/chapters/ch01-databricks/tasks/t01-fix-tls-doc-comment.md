@@ -5,7 +5,7 @@ chapter_id: ch01-databricks
 title: "Fix stale TLS doc comment in vertebra-db"
 description: "Update the line-36 doc comment on install_rustls_provider in connection.rs from ring to aws-lc-rs."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: P2
 verification_strategy: documentation_validation
@@ -17,8 +17,9 @@ files:
   - src/rs/vertebra-db/src/connection.rs
 tests: []
 estimated_loc: 5
-plan_revision: 2
-plan_commit: 1e737c47
+plan_revision: 3
+plan_commit: ca4b96e4
+last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null

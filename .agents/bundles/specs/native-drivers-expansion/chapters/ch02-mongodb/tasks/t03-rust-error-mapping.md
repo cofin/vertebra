@@ -5,7 +5,7 @@ chapter_id: ch02-mongodb
 title: "Implement MongoError mapping to canonical Vertebra database exceptions"
 description: "Create src/rs/vertebra-mongodb/src/error.rs mapping MongoDB driver, server command codes, and BSON errors to vertebra._vertebra exceptions."
 worksheet_format: full
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -19,15 +19,16 @@ files:
   - src/rs/vertebra-mongodb/src/lib.rs
 tests:
   - src/rs/vertebra-mongodb/src/error.rs
-estimated_loc: 190
-plan_revision: 2
-plan_commit: 1e737c47
+estimated_loc: 290
+plan_revision: 3
+plan_commit: ca4b96e4
+last_reviewed_commit: null
 state_revision: 1
 claimed_by: null
 claimed_at: null
 commit: null
 created_at: "2026-12-05T19:41:06Z"
-updated_at: "2026-12-05T19:41:06Z"
+updated_at: "2026-12-05T22:00:00Z"
 sources:
   - id: db-py-errors
     resource: src/rs/vertebra-db/src/py_errors.rs
@@ -49,7 +50,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `MongoError` in `src/rs/vertebra-mongodb/src/error.rs` and declare `pub mod error;` in `src/rs/vertebra-mongodb/src/lib.rs`. Every error converts into the canonical `vertebra._vertebra` exception hierarchy with `.vendor_code`, `.sqlstate = None`, and `.is_transient` via `vertebra_db::py_errors` [^db-py-errors] [^adr-004]. Do not define duplicate custom Python exception subclasses.
+Implement `MongoError` in `src/rs/vertebra-mongodb/src/error.rs` and add `pub mod error;` to `src/rs/vertebra-mongodb/src/lib.rs`. Every error converts into the canonical `vertebra._vertebra` exception hierarchy with `.vendor_code`, `.sqlstate = None`, and `.is_transient` via `vertebra_db::py_errors` [^db-py-errors] [^adr-004]. Do not define duplicate custom Python exception subclasses.
 
 ## Bounded Read Manifest
 
@@ -130,7 +131,7 @@ Inline `#[cfg(test)] mod tests` in `src/rs/vertebra-mongodb/src/error.rs`:
 
 ```bash
 # Run error mapping unit tests
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb error::tests --quiet
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --lib error:: --quiet
 
 # Check clippy lints on vertebra-mongodb
 cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets -- -D warnings
@@ -144,7 +145,7 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 
 ## Notes & Discoveries
 
-None at planning time. Verify exact `bson = "=3.1.0"` error type path if `bson::error::Error` replaces `bson::ser::Error` / `bson::de::Error` under `bson` 3.x.
+`bson` `3.1.0` exposes a single `bson::error::Error`; confirm the path when implementing `From`.
 
 [^db-py-errors]: `src/rs/vertebra-db/src/py_errors.rs` — Canonical exception cache and `instantiate_db_exc`.
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Runtime resolution of canonical exception classes.

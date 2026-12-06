@@ -3,9 +3,9 @@ type: Task
 id: "ch03-db2:t02"
 chapter_id: ch03-db2
 title: "Implement Db2 error classification and SQLSTATE mapping"
-description: "Add Db2ErrorKind, Db2Error, SQLSTATE/SQLCODE mapping, and canonical vertebra._vertebra exception translation with unit tests."
+description: "Add the local Db2ErrorKind and Db2Error, SQLSTATE/SQLCODE classification, upstream error mapping, and canonical vertebra._vertebra exception translation."
 worksheet_format: full
-status: draft
+status: stable
 state: pending
 priority: P1
 verification_strategy: behavior_tdd
@@ -16,10 +16,11 @@ read_set:
   - "src/rs/vertebra-db/src/py_errors.rs:1-65"
 files:
   - src/rs/vertebra-db2/src/errors.rs
+  - src/rs/vertebra-db2/src/lib.rs
 tests: []
-estimated_loc: 210
-plan_revision: 2
-plan_commit: 1e737c47
+estimated_loc: 240
+plan_revision: 3
+plan_commit: ca4b96e4
 state_revision: 1
 claimed_by: null
 claimed_at: null
@@ -28,9 +29,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: null
 last_verified_commit: null
+last_reviewed_commit: null
 verification_evidence: null
 created_at: "2026-12-05T19:45:00Z"
-updated_at: "2026-12-05T19:45:00Z"
+updated_at: "2026-12-05T23:30:00Z"
 commit: null
 sources:
   - id: mssql-errors
@@ -39,6 +41,9 @@ sources:
   - id: py-errors
     resource: src/rs/vertebra-db/src/py_errors.rs
     title: "Canonical Python database exception resolver"
+  - id: crate-justybase-db2
+    resource: https://crates.io/crates/justybase-db2/0.1.0-alpha.3
+    title: "Pure-Rust DRDA client crate for IBM Db2 LUW"
 tags:
   - db2
   - rust
@@ -49,7 +54,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Implement `src/rs/vertebra-db2/src/errors.rs` to normalize Db2 SQLSTATE, SQLCODE, DRDA security, transport, and broker failures into canonical `vertebra._vertebra` exception classes [^py-errors]. Include inline `#[cfg(test)] mod tests` verifying every error mapping branch and secret-free formatting. Do not define custom Python exception subclasses outside `vertebra._vertebra`.
+Implement `src/rs/vertebra-db2/src/errors.rs` and add `pub mod errors;` to `src/lib.rs`. The module normalizes SQLSTATE, SQLCODE, upstream `justybase_db2::Db2Error`, I/O, and broker failures into canonical `vertebra._vertebra` exceptions [^py-errors]. Inline `#[cfg(test)] mod tests` covers every branch.
 
 ## Bounded Read Manifest
 
@@ -58,24 +63,13 @@ Implement `src/rs/vertebra-db2/src/errors.rs` to normalize Db2 SQLSTATE, SQLCODE
 
 ## Symbol & Signature Contracts
 
-Modeled on `src/rs/vertebra-mssql/src/errors.rs` [^mssql-errors].
+The local types share names with upstream re-exports, so reference upstream types by path (`justybase_db2::Db2Error`, `justybase_db2::Db2ErrorKind`) and never `use` them unqualified.
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Db2ErrorKind {
-    Database,
-    Interface,
-    Data,
-    NotFound,
-    Operational,
-    ConnectionFailure,
-    PoolExhausted,
-    QueryCancelled,
-    SerializationFailure,
-    Integrity,
-    Internal,
-    Programming,
-    NotSupported,
+    Database, Interface, Data, NotFound, Operational, ConnectionFailure, PoolExhausted,
+    QueryCancelled, SerializationFailure, Integrity, Internal, Programming, NotSupported,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -89,58 +83,44 @@ pub struct Db2Error {
 }
 ```
 
-- Provide constructors `new`, `config` (`Interface`, `"08000"`), `auth` (`Interface`, `"28000"`), `programming` (`Programming`, `"42000"`), `data` (`Data`, `"22000"`), and `not_found` (`NotFound`, `"02000"`).
-- Also provide `not_supported` (`NotSupported`, `"0A000"`), `cancelled` (`QueryCancelled`, `"57014"`), `connection_failure` (`ConnectionFailure`, `"08006"`, `is_transient = true`), `pool_exhausted` (`PoolExhausted`, `"57011"`, `is_transient = true`), and `internal` (`Internal`, `"58004"`).
-- `pub fn classify_sqlstate(sqlstate: &str, sqlcode: Option<i64>) -> (Db2ErrorKind, bool)`:
-  - `"02..."` -> `(NotFound, false)`.
-  - `"08..."` -> `(ConnectionFailure, true)`.
-  - `"0A..."` -> `(NotSupported, false)`.
-  - `"22..."` -> `(Data, false)`.
-  - `"23..."` -> `(Integrity, false)`.
-  - `"28..."` -> `(Interface, false)`.
-  - `"40001"` / `"40003"` or SQLCODE `-911` -> `(SerializationFailure, true)`.
-  - `"42..."` -> `(Programming, false)`.
-  - `"57014"` or SQLCODE `-952` -> `(QueryCancelled, false)`.
-  - `"57011"` / `"57019"` / `"57033"` or SQLCODE `-913` -> `(Operational, true)`.
-  - `"58..."` -> `(Internal, false)`.
-  - Fallback -> `(Database, false)`.
-- `pub fn db2_error_to_py(py: Python<'_>, err: Db2Error) -> PyErr` using `resolve_db_exceptions` and `instantiate_db_exc` so `.sqlstate`, `.vendor_code`, and `.is_transient` are populated.
-- Implement `From<BrokerError> for Db2Error` and `From<std::io::Error> for Db2Error` (marking `TimedOut`, `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, and `Interrupted` transient).
+- Constructors: `new`, `config` (`Interface`, `08000`), `auth` (`Interface`, `28000`), `programming` (`42000`), `data` (`22000`), `not_found` (`02000`), `not_supported` (`0A000`), `cancelled` (`57014`), `connection_failure` (`08006`, transient), `pool_exhausted` (`57011`, transient), `internal` (`58004`).
+- `pub fn classify_sqlstate(sqlstate: &str, sqlcode: Option<i64>) -> (Db2ErrorKind, bool)`: `02` NotFound; `08` ConnectionFailure (transient); `0A` NotSupported; `22` Data; `23` Integrity; `28` Interface; `40001`/`40003` or SQLCODE `-911` SerializationFailure (transient); `42` Programming; `57014` or SQLCODE `-952` QueryCancelled; `57011`/`57019`/`57033` or SQLCODE `-913` Operational (transient); SQLCODE `-30082` Interface (non-transient); `58` Internal; otherwise Database.
+- `impl From<justybase_db2::Db2Error> for Db2Error`: `SqlServer` and `ServerResponse` use `classify_sqlstate(sql_state, sql_code)`; `InvalidConfiguration` maps to `config`; `AuthenticationFailed` and `AuthorizationFailed` map to `auth`; `Transport` and `ConnectionClosed` map to `connection_failure`; `DatabaseNotFound` maps to `config`; `ParameterConversion` maps to `data`; `PoolTimeout` and `PoolExhausted` map to `pool_exhausted`; `Unsupported` maps to `not_supported`; `Protocol`, `ResourceLimit`, and `Other` map to `internal`. Add a `_` arm because the upstream enum is `#[non_exhaustive]` [^crate-justybase-db2].
+- `pub fn db2_error_to_py(py: Python<'_>, err: Db2Error) -> PyErr` via `resolve_db_exceptions` and `instantiate_db_exc`, populating `.sqlstate`, `.vendor_code`, and `.is_transient`.
+- `From<BrokerError>` and `From<std::io::Error>` (`TimedOut`, `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, `Interrupted` are transient).
 
 ## Edge Cases & Error Semantics
 
-- Trim whitespace and uppercase 5-character SQLSTATE inputs before matching; handle short or empty SQLSTATE safely without panicking.
-- SQLCODE `-952` (query interrupt) maps to `QueryCancelled` even when SQLSTATE is absent.
-- SQLCODE `-30082` (security processing failed) maps to `Interface` (`is_transient = false`) so callers never retry bad Kerberos tokens or passwords.
-- Reject negative overflow or missing vendor codes cleanly (`vendor_code: Option<i64>`).
-- Never embed raw password strings or Kerberos token bytes inside `Db2Error.message`.
+- Trim and uppercase SQLSTATE; empty or short inputs fall through without panicking.
+- SQLCODE `-952` maps to `QueryCancelled` even without a SQLSTATE.
+- Messages never include passwords or token bytes; upstream messages pass through unchanged because upstream redacts credentials.
 
 ## Public-Seam Test Blueprint
 
-Add inline `#[cfg(test)] mod tests` covering:
-- `test_classify_sqlstate_matrix`: checks `02000`, `08001`, `0A000`, `22003`, `23505`, `28000`, `40001`, `42601`, `57014`, `57019`, `58004`, and unknown states.
-- `test_classify_sqlcode_overrides`: checks `-911` (`SerializationFailure`), `-913` (`Operational`, transient), `-952` (`QueryCancelled`), and `-30082` (`Interface`, non-transient).
-- `test_short_and_lowercase_sqlstate_safe`: verifies empty, 1-char, and lowercase inputs.
-- `test_db2_error_to_py_sets_attributes`: initializes Python test interpreter and asserts exception kind, `sqlstate`, `vendor_code`, and `is_transient`.
-- `test_io_error_transience`: distinguishes transient reset/timeout from non-transient permission errors.
+- `test_classify_sqlstate_matrix` (`02000`, `08001`, `0A000`, `22003`, `23505`, `28000`, `40001`, `42601`, `57014`, `57019`, `58004`, unknown).
+- `test_classify_sqlcode_overrides` (`-911`, `-913`, `-952`, `-30082`).
+- `test_short_and_lowercase_sqlstate_safe`.
+- `test_upstream_error_kind_mapping` (builds `justybase_db2::Db2Error::new(kind, msg)` per kind).
+- `test_db2_error_to_py_sets_attributes`.
+- `test_io_error_transience`.
 
 ## Verification
 
-Full workspace compilation runs once `t13` (`lib.rs`) and `t22` (`src/rs/Cargo.toml`) wire the crate; run after `t22`:
-
 ```bash
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db2 errors::tests --quiet
+cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db2 --lib errors:: --quiet
+cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D warnings
 ```
 
 ## Acceptance Criteria
 
-- All 13 `Db2ErrorKind` variants resolve to their canonical `vertebra._vertebra` exception classes.
-- `classify_sqlstate` handles Db2 LUW SQLSTATE prefixes and SQLCODE overrides (`-911`, `-913`, `-952`, `-30082`).
-- Inline unit tests verify all branches and run clean under `cargo test`.
+- All 13 local kinds resolve to canonical `vertebra._vertebra` classes.
+- Every upstream `Db2ErrorKind` variant has a mapping, plus a fallback arm.
+- `src/lib.rs` declares `pub mod errors;`.
 
 ## Notes & Discoveries
 
-- Map `justybase-db2` error variants directly in `transport.rs` using `classify_sqlstate` so `errors.rs` stays compact and easy to test offline.
+- `transport.rs` (`t08`) relies on the `From<justybase_db2::Db2Error>` impl rather than a separate mapper.
 
-[^mssql-errors]: `src/rs/vertebra-mssql/src/errors.rs` — Reference error classification pattern.
-[^py-errors]: `src/rs/vertebra-db/src/py_errors.rs` — Shared canonical Python exception resolver.
+[^mssql-errors]: `src/rs/vertebra-mssql/src/errors.rs` — Reference error kind enum and SQLSTATE mapping.
+[^py-errors]: `src/rs/vertebra-db/src/py_errors.rs` — Canonical Python database exception resolver.
+[^crate-justybase-db2]: https://crates.io/crates/justybase-db2/0.1.0-alpha.3 — Pure-Rust DRDA client crate for IBM Db2 LUW.
