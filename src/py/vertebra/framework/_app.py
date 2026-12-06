@@ -38,7 +38,7 @@ from vertebra.framework._router import (
     _compile_path_template,
     _make_handler_id,
     _normalize_path,
-    _normalize_prefix,
+    normalize_prefix,
 )
 from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.di import (
@@ -159,6 +159,7 @@ class Vertebra:
         "_plugins",
         "_procedure_router",
         "_route_di_registries",
+        "_route_layers",
         "_routers",
         "_routes",
         "_shutdown_hooks",
@@ -233,10 +234,8 @@ class Vertebra:
         openapi_plugin_cls: Any = None
         if app_config.openapi_config is not None:
             openapi_mod = ensure_module("vertebra.framework.openapi")
-            openapi_plugin_cls = getattr(openapi_mod, "OpenAPIPlugin", None)
-            if openapi_plugin_cls is not None and not any(
-                isinstance(plugin, openapi_plugin_cls) for plugin in app_config.plugins
-            ):
+            openapi_plugin_cls = openapi_mod.OpenAPIPlugin
+            if not any(isinstance(plugin, openapi_plugin_cls) for plugin in app_config.plugins):
                 app_config.plugins.append(openapi_plugin_cls(app_config.openapi_config))
 
         for hook in list(app_config.on_app_init):
@@ -264,6 +263,7 @@ class Vertebra:
         self._stores: dict[str, Any] = dict(app_config.stores)
         self._handler_index: dict[int, HandlerInfo] = {}
         self._handlers: dict[int, Callable[..., Any]] = {}
+        self._route_layers: dict[int, _RouteLayers] = {}
         self._mounts: list[tuple[str, Any, str]] = []
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
         self._openapi_config: Any = app_config.openapi_config
@@ -326,10 +326,8 @@ class Vertebra:
         if app_config.openapi_config is not None:
             if openapi_plugin_cls is None:
                 openapi_mod = ensure_module("vertebra.framework.openapi")
-                openapi_plugin_cls = getattr(openapi_mod, "OpenAPIPlugin", None)
-            has_openapi_plugin = openapi_plugin_cls is not None and any(
-                isinstance(plugin, openapi_plugin_cls) for plugin in self._plugins
-            )
+                openapi_plugin_cls = openapi_mod.OpenAPIPlugin
+            has_openapi_plugin = any(isinstance(plugin, openapi_plugin_cls) for plugin in self._plugins)
             if not has_openapi_plugin:
                 self.enable_docs(app_config.openapi_config)
 
@@ -529,10 +527,13 @@ class Vertebra:
 
     def add_route(self, route: Route) -> None:
         """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
-        route_exception_handlers: dict[int | type[Exception], ExceptionHandler] = dict(route.exception_handlers)
-        route_opt: dict[str, Any] = dict(route.opt)
-        route_parameters: LayerParameters = route.parameters
-        route_type_encoders: dict[Any, Callable[[Any], Any]] = dict(route.type_encoders)
+        route_layers = _RouteLayers(
+            exception_handlers=dict(route.exception_handlers),
+            guards=route.guards,
+            opt=dict(route.opt),
+            parameters=route.parameters,
+            type_encoders=dict(route.type_encoders),
+        )
         has_app_layer = bool(
             self._dependencies
             or self._guards
@@ -592,6 +593,7 @@ class Vertebra:
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
             self._handlers.pop(welcome_id, None)
+            self._route_layers.pop(welcome_id, None)
             self._welcome_route_active = False
         self._route_di_registries.append(route_registry)
         self._routes.append(effective_route)
@@ -607,11 +609,6 @@ class Vertebra:
         handler_fn = _wrap_registered_handler(effective_route.handler)
         wrapped = cast("Any", handler_fn)
         wrapped.__vertebra_bound_route__ = effective_route
-        wrapped.__vertebra_route_exception_handlers__ = route_exception_handlers
-        wrapped.__vertebra_route_guards__ = route.guards
-        wrapped.__vertebra_route_opt__ = route_opt
-        wrapped.__vertebra_route_parameters__ = route_parameters
-        wrapped.__vertebra_route_type_encoders__ = route_type_encoders
         wrapped.__vertebra_app_hooks__ = (
             self._after_exception,
             self._before_send,
@@ -623,6 +620,7 @@ class Vertebra:
         wrapped.__vertebra_request_scope_index__ = req_scope_index
         wrapped.__vertebra_handler_scope_index__ = handler_scope_index
         self._handlers[handler_id] = handler_fn
+        self._route_layers[handler_id] = route_layers
         for plugin in self._plugins.receive_route:
             plugin.receive_route(effective_route)
 
@@ -820,33 +818,20 @@ class Vertebra:
     def _refresh_bound_route_metadata(self) -> None:
         """Rebind app guards, exception handlers, opt, parameters, and type_encoders around route-own values."""
         updated_routes_by_old_id: dict[int, Route] = {}
-        for handler_fn in self._handlers.values():
-            wrapped = cast("Any", handler_fn)
-            bound_route = getattr(wrapped, "__vertebra_bound_route__", None)
-            if not isinstance(bound_route, Route):
+        for handler_id, layers in self._route_layers.items():
+            handler_fn = self._handlers.get(handler_id)
+            if handler_fn is None:
                 continue
-            route_exc = getattr(wrapped, "__vertebra_route_exception_handlers__", None)
-            merged_exc: dict[int | type[Exception], ExceptionHandler] = dict(self._exception_handlers)
-            if isinstance(route_exc, Mapping):
-                merged_exc.update(route_exc)
-            route_guards = getattr(wrapped, "__vertebra_route_guards__", None)
-            merged_guards = (*self._guards, *route_guards) if isinstance(route_guards, tuple) else bound_route.guards
-            route_opt = getattr(wrapped, "__vertebra_route_opt__", None)
-            merged_opt: dict[str, Any] = (
-                {**self._opt, **route_opt} if isinstance(route_opt, Mapping) else dict(bound_route.opt)
-            )
-            route_params = getattr(wrapped, "__vertebra_route_parameters__", None)
-            merged_params = (
-                route_params.over(self._parameters)
-                if isinstance(route_params, LayerParameters)
-                else bound_route.parameters
-            )
-            route_encoders = getattr(wrapped, "__vertebra_route_type_encoders__", None)
-            merged_encoders: dict[Any, Callable[[Any], Any]] = (
-                {**self._type_encoders, **route_encoders}
-                if isinstance(route_encoders, Mapping)
-                else dict(bound_route.type_encoders)
-            )
+            wrapped = cast("Any", handler_fn)
+            bound_route: Route = wrapped.__vertebra_bound_route__
+            merged_exc: dict[int | type[Exception], ExceptionHandler] = {
+                **self._exception_handlers,
+                **layers.exception_handlers,
+            }
+            merged_guards = (*self._guards, *layers.guards)
+            merged_opt: dict[str, Any] = {**self._opt, **layers.opt}
+            merged_params = layers.parameters.over(self._parameters)
+            merged_encoders: dict[Any, Callable[[Any], Any]] = {**self._type_encoders, **layers.type_encoders}
             updated_route = msgspec.structs.replace(
                 bound_route,
                 guards=merged_guards,
@@ -1160,7 +1145,7 @@ class Vertebra:
             lazy: When ``True`` (default) and ``sub_app`` is an import string, defer
                 importing until worker startup. When ``False``, resolve immediately.
         """
-        norm_prefix = _normalize_prefix(prefix)
+        norm_prefix = normalize_prefix(prefix)
         resolved_sub_app = sub_app
         if isinstance(sub_app, str):
             validated = validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
@@ -1169,6 +1154,7 @@ class Vertebra:
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
             self._handlers.pop(welcome_id, None)
+            self._route_layers.pop(welcome_id, None)
             self._welcome_route_active = False
         self._mounts.append((norm_prefix, resolved_sub_app, protocol))
 
@@ -1309,7 +1295,7 @@ class Vertebra:
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
         bound = self._procedure_router.register(proc)
-        norm_prefix = _normalize_prefix(prefix) or "/_rpc"
+        norm_prefix = normalize_prefix(prefix) or "/_rpc"
         rpc_path = f"{norm_prefix}/{bound.name}"
         grpc_path = f"/vertebra.rpc.ProcedureService/{bound.name}"
         proc_name = bound.name
@@ -1383,6 +1369,16 @@ class Vertebra:
             result = hook()
             if inspect.isawaitable(result):
                 await result
+
+
+class _RouteLayers(msgspec.Struct, frozen=True, gc=False):
+    """Route-own layer overrides captured before merging application-level layers."""
+
+    exception_handlers: dict[int | type[Exception], ExceptionHandler]
+    guards: tuple[Callable[..., Any], ...]
+    opt: dict[str, Any]
+    parameters: LayerParameters
+    type_encoders: dict[Any, Callable[[Any], Any]]
 
 
 def _wrap_registered_handler(handler_fn: Callable[..., Any]) -> Callable[..., Any]:
