@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -364,7 +364,10 @@ impl SseHub {
         };
         let encoded = event.encode();
         {
-            let mut guard = channel.buffer.write().expect("sse buffer write lock");
+            let mut guard = channel
+                .buffer
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.push_encoded(assigned_id, encoded.clone());
         }
         let _ = channel.tx.send(encoded.clone());
@@ -385,7 +388,10 @@ impl SseHub {
         let mut broadcast_rx = channel.tx.subscribe();
         let replayed = match last_event_id {
             Some(last_id) if !last_id.is_empty() => {
-                let guard = channel.buffer.read().expect("sse buffer read lock");
+                let guard = channel
+                    .buffer
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard.replay_since(last_id)
             }
             _ => Vec::new(),
@@ -665,7 +671,7 @@ impl ScopedTopic {
     /// Apply a `Configure` to an existing topic: claim it for `owner` when it has none,
     /// resize its ring when `capacity` is non-zero, and mark it configured.
     fn configure(&self, owner: &str, capacity: u32) {
-        let mut current = self.owner.lock().expect("sse topic owner lock");
+        let mut current = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
         if current.is_empty() && !owner.is_empty() {
             *current = owner.into();
         }
@@ -681,7 +687,7 @@ impl ScopedTopic {
     /// `ended` is read under the ring lock, which a terminal event and `End` also hold while
     /// marking the topic closed, so every entry before the end is in the returned list.
     fn entries_unseen(&self, seen: &SeqWindow) -> (Vec<Arc<ScopedEntry>>, bool, bool) {
-        let ring = self.ring.read().expect("sse ring read lock");
+        let ring = self.ring.read().unwrap_or_else(PoisonError::into_inner);
         let ended = self.closed.load(Ordering::Acquire) || self.dropped.load(Ordering::Acquire);
         let gap = ring
             .entries
@@ -797,7 +803,7 @@ impl ScopedState {
                 if !topic.configured.load(Ordering::Acquire) {
                     return Acquired::NotFound;
                 }
-                let mut current = topic.owner.lock().expect("sse topic owner lock");
+                let mut current = topic.owner.lock().unwrap_or_else(PoisonError::into_inner);
                 if current.is_empty() {
                     if !owner.is_empty() {
                         *current = owner.into();
@@ -1081,7 +1087,7 @@ impl SseHub {
             }
             TopicOpKind::End => {
                 if let Some(topic) = state.topics.get(op.topic) {
-                    let _ring = topic.ring.write().expect("sse ring write lock");
+                    let _ring = topic.ring.write().unwrap_or_else(PoisonError::into_inner);
                     topic.closed.store(true, Ordering::Release);
                     let _ = topic.tx.send(HubSignal::End);
                 }
@@ -1094,7 +1100,7 @@ impl SseHub {
                     return;
                 };
                 let terminal = op.kind == TopicOpKind::Terminal;
-                let mut ring = topic.ring.write().expect("sse ring write lock");
+                let mut ring = topic.ring.write().unwrap_or_else(PoisonError::into_inner);
                 let seq = if op.seq == 0 {
                     ring.applied.last + 1
                 } else {
@@ -1199,12 +1205,17 @@ impl SseHub {
             Bytes::copy_from_slice(request.exceeded_frame)
         };
         #[cfg(test)]
-        if let Some(hook) = state.attach_hook.lock().expect("attach hook").as_ref() {
+        if let Some(hook) = state
+            .attach_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
             hook(state);
         }
         let rx = topic.tx.subscribe();
         let plan = {
-            let ring = topic.ring.read().expect("sse ring read lock");
+            let ring = topic.ring.read().unwrap_or_else(PoisonError::into_inner);
             let closed =
                 topic.closed.load(Ordering::Acquire) || topic.dropped.load(Ordering::Acquire);
             let evicted = topic.evicted.load(Ordering::Acquire);

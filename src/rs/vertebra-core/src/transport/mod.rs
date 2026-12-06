@@ -3,8 +3,8 @@
 pub mod ring_pair;
 
 use std::cell::UnsafeCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use self::ring_pair::{ResponseData, RingPair, RingPairError};
@@ -721,12 +721,16 @@ impl BufferPool {
 
     /// Take a buffer pair from the pool, or allocate a fresh one if empty.
     pub fn take(&self) -> (Vec<u8>, Vec<TransportNode>) {
-        self.pairs.lock().unwrap().pop().unwrap_or_else(|| {
-            (
-                vec![0u8; self.slab_capacity],
-                vec![TransportNode::default(); self.arena_capacity],
-            )
-        })
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| {
+                (
+                    vec![0u8; self.slab_capacity],
+                    vec![TransportNode::default(); self.arena_capacity],
+                )
+            })
     }
 
     /// Return a buffer pair to the pool for reuse.
@@ -749,7 +753,10 @@ impl BufferPool {
         unsafe {
             nodes.set_len(self.arena_capacity.min(nodes.capacity()));
         }
-        self.pairs.lock().unwrap().push((slab, nodes));
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((slab, nodes));
     }
 }
 

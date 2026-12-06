@@ -11,6 +11,7 @@ All notable changes to Vertebra are documented on this page.
 - Server dispatch (`vertebra.server._dispatch`, `vertebra.server.worker`, `vertebra.server._exception_policy`) and protocol adapters (`AsgiRunner`, `RsgiAdapter`, `WsgiAdapter`) now accept only the native `Request` (and `_AsyncErrorStub` on async error paths), reading `request_id`, `method`, and `path` directly and removing per-request `principal`, `security_context`, upload-hook, header duck-typing, and stub-scope fallbacks.
 - `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed `_resolve_exception_context`, the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, and internal dispatch helpers, and the redundant `Worker._error_handler` slot.
 - `vertebra._vertebra.submit_raw_response` now returns `None` instead of encoded frame bytes, avoiding redundant frame encoding on the response submission path.
+- Rust runtime crates (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`) recover poisoned `Mutex`, `RwLock`, and `Condvar` locks via `PoisonError::into_inner` instead of panicking on subsequent acquisitions.
 
 ### Removed
 
