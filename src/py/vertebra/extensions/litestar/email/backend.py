@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import email.utils
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpConnectError, HttpResponse, HttpTimeoutError
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -24,9 +24,6 @@ __all__ = (
     "SESEmailBackend",
     "SESEmailConfig",
 )
-
-_CACHED_SES_BACKEND_LOCK = threading.Lock()
-_CACHED_SES_BACKEND_CLS: type[Any] | None = None
 
 
 def _parse_retry_after(value: str | None) -> int | None:
@@ -326,31 +323,16 @@ if TYPE_CHECKING:
         """Amazon SES email backend using Rust py_sign_aws_sigv4_headers with zero botocore dependency."""
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``SESEmailBackend`` to ``litestar_email.backends.base.BaseEmailBackend``."""
-    global _CACHED_SES_BACKEND_CLS
-    if name == "SESEmailBackend":
-        cached = _CACHED_SES_BACKEND_CLS
-        if cached is not None:
-            return cached
-        with _CACHED_SES_BACKEND_LOCK:
-            if _CACHED_SES_BACKEND_CLS is None:
-                base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
-                base_cls = base_mod.BaseEmailBackend
-                _CACHED_SES_BACKEND_CLS = type(
-                    "SESEmailBackend",
-                    (_SESEmailBackendImpl, base_cls),
-                    {
-                        "__module__": __name__,
-                        "__doc__": _SESEmailBackendImpl.__doc__,
-                        "__slots__": (),
-                    },
-                )
-            return _CACHED_SES_BACKEND_CLS
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``SESEmailBackend``."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "SESEmailBackend": HostBindingSpec(
+            impl_cls=_SESEmailBackendImpl,
+            host_module="litestar_email.backends.base",
+            host_attr="BaseEmailBackend",
+            package="litestar-email",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)

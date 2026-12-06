@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import threading
 import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -12,9 +11,10 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from vertebra.cache import AsyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.storage import AsyncObjectStore, AsyncReadableFile, StorageConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import validate_identifier
 
@@ -32,9 +32,6 @@ __all__ = (
     "ValkeyStore",
     "swap_response_cache_store",
 )
-
-_CACHED_STORE_CLASSES_LOCK = threading.RLock()
-_CACHED_STORE_CLASSES: dict[str, type[Any]] = {}
 
 
 class _AsyncCacheStoreAdapter:
@@ -532,61 +529,45 @@ if TYPE_CHECKING:
         """Litestar key/value store with persistent, versioned wall-clock expiration."""
 
 
-def _get_store_class(name: str) -> type[Any]:
-    cached = _CACHED_STORE_CLASSES.get(name)
-    if cached is not None:
-        return cached
-    with _CACHED_STORE_CLASSES_LOCK:
-        cached = _CACHED_STORE_CLASSES.get(name)
-        if cached is not None:
-            return cached
-
-        base_mod = ensure_module("litestar.stores.base", package="litestar")
-        litestar_store = base_mod.Store
-
-        impl_map: dict[str, type[Any]] = {
-            "MemoryStore": _MemoryStoreImpl,
-            "ValkeyStore": _ValkeyStoreImpl,
-            "RedisStore": _RedisStoreImpl,
-            "ObjectStoreLitestarStore": _ObjectStoreLitestarStoreImpl,
-        }
-        if name == "ResponseCacheStore":
-            memory_cls = _get_store_class("MemoryStore")
-            created = type(
-                "ResponseCacheStore",
-                (_ResponseCacheStoreImpl, memory_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _ResponseCacheStoreImpl.__doc__,
-                    "__slots__": (),
-                },
-            )
-        else:
-            impl_cls = impl_map[name]
-            created = type(
-                name,
-                (impl_cls, litestar_store),
-                {
-                    "__module__": __name__,
-                    "__doc__": impl_cls.__doc__,
-                    "__slots__": (),
-                },
-            )
-        _CACHED_STORE_CLASSES[name] = created
-        return created
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind Litestar Store subclasses to ``litestar.stores.base.Store``."""
-    if name in {"MemoryStore", "ValkeyStore", "RedisStore", "ResponseCacheStore", "ObjectStoreLitestarStore"}:
-        return _get_store_class(name)
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound Litestar Store subclasses."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "MemoryStore": HostBindingSpec(
+            impl_cls=_MemoryStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ValkeyStore": HostBindingSpec(
+            impl_cls=_ValkeyStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "RedisStore": HostBindingSpec(
+            impl_cls=_RedisStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ObjectStoreLitestarStore": HostBindingSpec(
+            impl_cls=_ObjectStoreLitestarStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ResponseCacheStore": HostBindingSpec(
+            impl_cls=_ResponseCacheStoreImpl,
+            base_name="MemoryStore",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)
 
 
 def swap_response_cache_store(
@@ -606,7 +587,7 @@ def swap_response_cache_store(
         else:
             return None
 
-    memory_store_cls = _get_store_class("MemoryStore")
+    memory_store_cls = cast("type[MemoryStore]", __getattr__("MemoryStore"))
     mem_mod = import_optional("litestar.stores.memory")
     litestar_mem_cls = getattr(mem_mod, "MemoryStore", None) if mem_mod is not None else None
     current = internal_dict.get(store_name)
@@ -616,9 +597,9 @@ def swap_response_cache_store(
     if is_memory_store or store is not None:
         replacement = store if store is not None else memory_store_cls()
         internal_dict[store_name] = replacement
-        return cast("MemoryStore", replacement)
+        return replacement
     if isinstance(current, memory_store_cls):
-        return cast("MemoryStore", current)
+        return current
     return None
 
 

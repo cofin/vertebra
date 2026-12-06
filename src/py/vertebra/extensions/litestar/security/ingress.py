@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -23,9 +23,6 @@ __all__ = (
     "IngressIdentitySlot",
     "create_ingress_identity_mechanism",
 )
-
-_CACHED_MECHANISM_LOCK = threading.Lock()
-_CACHED_MECHANISM_CLS: type[Any] | None = None
 
 type _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -300,37 +297,18 @@ if TYPE_CHECKING:
         """Pair an ingress identity authenticator with an identity resolver and OpenAPI scheme."""
 
 
-def _get_mechanism_cls() -> type[IngressIdentityMechanism]:
-    global _CACHED_MECHANISM_CLS
-    cached = _CACHED_MECHANISM_CLS
-    if cached is not None:
-        return cast("type[IngressIdentityMechanism]", cached)
-    with _CACHED_MECHANISM_LOCK:
-        if _CACHED_MECHANISM_CLS is None:
-            sec_mod = ensure_module("litestar_security", package="litestar-security")
-            base_cls = sec_mod.AuthenticationMechanism
-            _CACHED_MECHANISM_CLS = type(
-                "IngressIdentityMechanism",
-                (_IngressIdentityMechanismImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _IngressIdentityMechanismImpl.__doc__,
-                },
-            )
-        return cast("type[IngressIdentityMechanism]", _CACHED_MECHANISM_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind ``IngressIdentityMechanism`` to ``litestar_security.AuthenticationMechanism``."""
-    if name == "IngressIdentityMechanism":
-        return _get_mechanism_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound ``IngressIdentityMechanism``."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "IngressIdentityMechanism": HostBindingSpec(
+            impl_cls=_IngressIdentityMechanismImpl,
+            host_module="litestar_security",
+            host_attr="AuthenticationMechanism",
+            package="litestar-security",
+        ),
+    },
+    exports=__all__,
+)
 
 
 def create_ingress_identity_mechanism(
@@ -344,7 +322,7 @@ def create_ingress_identity_mechanism(
     session_capable: bool = False,
 ) -> AuthenticationMechanism[Any, Any, Any]:
     """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
-    mechanism_cls = _get_mechanism_cls()
+    mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
     return mechanism_cls(
         trusted_san_prefixes=trusted_san_prefixes,
         trusted_proxies=trusted_proxies,

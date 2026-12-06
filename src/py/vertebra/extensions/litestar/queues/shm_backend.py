@@ -12,6 +12,7 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import ShmQueueRing
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -45,8 +46,6 @@ _MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
 _VALID_STATUSES: frozenset[str] = frozenset(
     {"pending", "scheduled", "running", "completed", "failed", "cancelled", "expired"}
 )
-_CACHED_SHM_QUEUE_BACKEND_CLS: type[Any] | None = None
-_CACHED_SHM_EXECUTION_BACKEND_CLS: type[Any] | None = None
 _SHM_QUEUE_SLOTS: tuple[str, ...] = (
     "_adaptive_clamping",
     "_capacity",
@@ -222,7 +221,7 @@ class SHMQueueBackendConfig(msgspec.Struct, frozen=True):
 
     def create_backend(self, config: QueueConfig | None = None) -> SHMQueueBackend:
         """Create a configured SHMQueueBackend instance."""
-        backend_cls = _get_shm_queue_backend_cls()
+        backend_cls = cast("type[SHMQueueBackend]", __getattr__("SHMQueueBackend"))
         resolved_name = self.ring_name if self.ring_name is not None else self.segment_name
         return backend_cls(
             config=config,
@@ -1551,55 +1550,33 @@ if TYPE_CHECKING:
         """Vertebra shared-memory execution backend with zero-cold-start execution."""
 
 
-def _get_shm_queue_backend_cls() -> type[SHMQueueBackend]:
-    global _CACHED_SHM_QUEUE_BACKEND_CLS
-    if _CACHED_SHM_QUEUE_BACKEND_CLS is None:
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
-        cls = type(
-            "SHMQueueBackend",
-            (_SHMQueueBackendImpl, base_mod.BaseQueueBackend),
-            {
-                "__module__": __name__,
-                "__doc__": _SHMQueueBackendImpl.__doc__,
-                "__slots__": _SHM_QUEUE_SLOTS,
-            },
-        )
-        factory_mod.queue_backend("vertebra_shm")(cls)
-        _CACHED_SHM_QUEUE_BACKEND_CLS = cls
-    return cast("type[SHMQueueBackend]", _CACHED_SHM_QUEUE_BACKEND_CLS)
+def _register_shm_queue_backend(cls: type[Any]) -> None:
+    factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
+    factory_mod.queue_backend("vertebra_shm")(cls)
 
 
-def _get_shm_execution_backend_cls() -> type[SHMExecutionBackend]:
-    global _CACHED_SHM_EXECUTION_BACKEND_CLS
-    if _CACHED_SHM_EXECUTION_BACKEND_CLS is None:
-        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues")
-        _CACHED_SHM_EXECUTION_BACKEND_CLS = type(
-            "SHMExecutionBackend",
-            (_SHMExecutionBackendImpl, exec_mod.BaseExecutionBackend),
-            {
-                "__module__": __name__,
-                "__doc__": _SHMExecutionBackendImpl.__doc__,
-                "__slots__": _SHM_EXEC_SLOTS,
-            },
-        )
-    return cast("type[SHMExecutionBackend]", _CACHED_SHM_EXECUTION_BACKEND_CLS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve SHMQueueBackend and SHMExecutionBackend against litestar_queues."""
-    if name == "SHMQueueBackend":
-        return _get_shm_queue_backend_cls()
-    if name == "SHMExecutionBackend":
-        return _get_shm_execution_backend_cls()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound SHM queue classes."""
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "SHMQueueBackend": HostBindingSpec(
+            impl_cls=_SHMQueueBackendImpl,
+            host_module="litestar_queues.backends.base",
+            host_attr="BaseQueueBackend",
+            package="litestar-queues",
+            slots=_SHM_QUEUE_SLOTS,
+            post_bind=_register_shm_queue_backend,
+        ),
+        "SHMExecutionBackend": HostBindingSpec(
+            impl_cls=_SHMExecutionBackendImpl,
+            host_module="litestar_queues.execution.base",
+            host_attr="BaseExecutionBackend",
+            package="litestar-queues",
+            slots=_SHM_EXEC_SLOTS,
+        ),
+    },
+    exports=__all__,
+)
 
 
 if import_optional("litestar_queues") is not None:
-    _get_shm_queue_backend_cls()
+    __getattr__("SHMQueueBackend")
