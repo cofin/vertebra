@@ -65,24 +65,18 @@ def decode_envelope_bytes(payload: Any) -> TaskEnvelope:
 def decode_entry_envelope(
     entry: QueueEntry, *, receipt_handle: str | None = None, attempt_override: int | None = None
 ) -> TaskEnvelope:
-    """Decode a `QueueEntry` payload into a `TaskEnvelope`, falling back on invalid JSON."""
+    """Decode a `QueueEntry` payload into a `TaskEnvelope`, raising on corrupt payloads."""
     attempt = entry.attempt if attempt_override is None else attempt_override
     try:
         env = msgspec.convert(decode_json(entry.payload), type=TaskEnvelope)
-        if receipt_handle is not None:
-            return msgspec.structs.replace(env, attempt=attempt, receipt_handle=receipt_handle)
-        return env
-    except Exception:
-        return TaskEnvelope(
-            task_id=entry.job_id,
-            task_name=entry.task_name,
-            lane=cast("TaskLane", entry.queue),
-            args=(),
-            kwargs={},
-            attempt=attempt,
-            max_retries=entry.max_attempts,
-            receipt_handle=receipt_handle,
-        )
+    except (msgspec.DecodeError, msgspec.ValidationError) as exc:
+        msg = f"Failed to decode queue payload for job {entry.job_id!r} (task {entry.task_name!r}): {exc}"
+        raise msgspec.DecodeError(msg) from exc
+    if receipt_handle is not None:
+        return msgspec.structs.replace(env, attempt=attempt, receipt_handle=receipt_handle)
+    if attempt_override is not None:
+        return msgspec.structs.replace(env, attempt=attempt)
+    return env
 
 
 def error_type_and_message(error: Exception | str) -> tuple[str, str]:

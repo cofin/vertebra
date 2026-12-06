@@ -108,22 +108,19 @@ class SESEmailTransport(_RetryableRestTransport):
         session_token = self._config.aws_session_token
 
         if _py_sign_headers is not None:
-            try:
-                res: dict[str, str] = _py_sign_headers(
-                    "ses",
-                    self._config.aws_region,
-                    access_key,
-                    secret_key,
-                    "POST",
-                    endpoint_url,
-                    body_bytes,
-                    "application/json",
-                    timestamp,
-                    session_token,
-                )
-                return res
-            except Exception:
-                pass
+            res: dict[str, str] = _py_sign_headers(
+                "ses",
+                self._config.aws_region,
+                access_key,
+                secret_key,
+                "POST",
+                endpoint_url,
+                body_bytes,
+                "application/json",
+                timestamp,
+                session_token,
+            )
+            return res
 
         return self._fallback_sigv4(
             endpoint_url,

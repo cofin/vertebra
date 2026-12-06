@@ -20,6 +20,7 @@ import pytest
 
 import vertebra.framework.channels as channels_mod
 import vertebra.framework.queues._resp as resp_queue_mod
+import vertebra.framework.queues._sql as sql_queue_mod
 import vertebra.framework.queues.redis as redis_queue_mod
 import vertebra.framework.queues.valkey as valkey_queue_mod
 from tests.unit.framework.queue_test_doubles import (
@@ -1285,3 +1286,101 @@ async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_aw
     adapter = valkey_queue_mod._ValkeyStreamAdapter(_FakeAsyncValkey())
     await adapter.aclose()
     assert closed is True
+
+
+@pytest.mark.parametrize(
+    ("corrupt_payload", "cause_type"),
+    [
+        pytest.param(b"{not-valid-json", msgspec.DecodeError, id="invalid-json"),
+        pytest.param(b"{}", msgspec.ValidationError, id="missing-envelope-fields"),
+    ],
+)
+def test_decode_entry_envelope_raises_on_corrupt_payload(
+    corrupt_payload: bytes,
+    cause_type: type[Exception],
+) -> None:
+    """decode_entry_envelope raises msgspec.DecodeError naming job_id and task_name instead of returning empty args."""
+    entry = QueueEntry(
+        job_id="job-corrupt-42",
+        queue="io",
+        task_name="orders.charge",
+        payload=corrupt_payload,
+        attempt=2,
+        max_attempts=3,
+    )
+    with pytest.raises(msgspec.DecodeError) as exc_info:
+        sql_queue_mod.decode_entry_envelope(entry, receipt_handle="job-corrupt-42:2")
+
+    message = str(exc_info.value)
+    assert "job-corrupt-42" in message
+    assert "orders.charge" in message
+    assert isinstance(exc_info.value.__cause__, cause_type)
+
+
+@pytest.mark.anyio
+async def test_sql_queue_backend_dequeue_propagates_corrupt_payload_error() -> None:
+    """SQL queue backends propagate payload decode errors on dequeue instead of yielding empty-args envelopes."""
+    store = StatefulAsyncQueueStore()
+    await store.enqueue(
+        QueueEntry(
+            job_id="job-bad-row",
+            queue="io",
+            task_name="billing.invoice",
+            payload=b"<<<corrupt>>>",
+            attempt=1,
+            max_attempts=3,
+        )
+    )
+    backend = PostgreSQLQueueBackend(
+        QueueConfig(backend_url="postgresql://localhost:5432/vtb"),
+        store=cast("Any", store),
+    )
+    with pytest.raises(msgspec.DecodeError) as exc_info:
+        await backend.dequeue(["io"], batch_size=1)
+
+    message = str(exc_info.value)
+    assert "job-bad-row" in message
+    assert "billing.invoice" in message
+
+
+def test_decode_entry_envelope_valid_payload_and_overrides() -> None:
+    """decode_entry_envelope decodes valid envelopes and applies receipt_handle and attempt overrides."""
+    original = TaskEnvelope(
+        task_id="job-valid-7",
+        task_name="emails.deliver",
+        lane="io",
+        args=(10, "ok"),
+        kwargs={"priority": "high"},
+        attempt=1,
+        max_retries=5,
+    )
+    entry = QueueEntry(
+        job_id="job-valid-7",
+        queue="io",
+        task_name="emails.deliver",
+        payload=encode_json_bytes(original),
+        attempt=3,
+        max_attempts=5,
+    )
+
+    plain = sql_queue_mod.decode_entry_envelope(entry)
+    assert plain.task_id == "job-valid-7"
+    assert plain.task_name == "emails.deliver"
+    assert plain.args == (10, "ok")
+    assert plain.kwargs == {"priority": "high"}
+    assert plain.attempt == 1
+    assert plain.receipt_handle is None
+
+    with_handle = sql_queue_mod.decode_entry_envelope(entry, receipt_handle="job-valid-7:3")
+    assert with_handle.attempt == 3
+    assert with_handle.receipt_handle == "job-valid-7:3"
+    assert with_handle.args == (10, "ok")
+    assert with_handle.kwargs == {"priority": "high"}
+
+    with_both = sql_queue_mod.decode_entry_envelope(entry, receipt_handle="custom:9", attempt_override=9)
+    assert with_both.attempt == 9
+    assert with_both.receipt_handle == "custom:9"
+
+    with_attempt_only = sql_queue_mod.decode_entry_envelope(entry, attempt_override=4)
+    assert with_attempt_only.attempt == 4
+    assert with_attempt_only.receipt_handle is None
