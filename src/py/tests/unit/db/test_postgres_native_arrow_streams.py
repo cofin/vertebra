@@ -2315,3 +2315,116 @@ def test_arrow_cursor_repeated_cached_reads(source: str) -> None:
             assert cursor.to_pylist() == expected_rows
     finally:
         cursor.release()
+
+
+class _MinimalDuckShmRegion:
+    """Minimal duck-typed SHM region exposing only shm_name, byte_len, and buffer_view."""
+
+    def __init__(self, payload: bytes, shm_name: str = "/vtb-duck-region") -> None:
+        self.shm_name = shm_name
+        self.byte_len = len(payload)
+        self._payload = payload
+
+    def buffer_view(self) -> memoryview:
+        """Return a memoryview over the raw Arrow IPC payload."""
+        return memoryview(self._payload)
+
+
+def test_arrow_cursor_duck_typed_shm_region_and_postgres_buffer_and_native_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify duck-typed SHM regions, PostgresArrowResult buffers, and pyarrow-absent IPC cursor release."""
+    ipc_bytes = _serialize_ipc_rows([(1, "alpha"), (2, "beta")])
+    expected_rows = [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
+
+    duck_region = _MinimalDuckShmRegion(ipc_bytes)
+    duck_cursor = read_arrow_shm(duck_region)
+    assert duck_cursor.used_shm is True
+    assert duck_cursor.shm_name == "/vtb-duck-region"
+    assert duck_cursor.byte_len == len(ipc_bytes)
+    assert len(duck_cursor) == 2
+    assert duck_cursor.columns == ["id", "label"]
+    assert duck_cursor.to_pylist() == expected_rows
+    assert pa.RecordBatchReader.from_stream(duck_cursor).read_all().to_pylist() == expected_rows
+    assert duck_cursor.release() is False
+    assert duck_cursor.release() is False
+    with pytest.raises(ValueError, match="released"):
+        _ = duck_cursor.columns
+    with pytest.raises(ValueError, match="released"):
+        duck_cursor.to_pylist()
+    with pytest.raises(BufferError, match="released"):
+        duck_cursor.buffer_view()
+
+    duck_cursor_no_pa = read_arrow_shm(_MinimalDuckShmRegion(ipc_bytes))
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    reset_dependency_cache("pyarrow")
+    try:
+        assert duck_cursor_no_pa.columns == ["id", "label"]
+        assert duck_cursor_no_pa._native_ipc_cursor is not None
+        assert duck_cursor_no_pa.to_pylist() == []
+        assert duck_cursor_no_pa.release() is True
+        assert duck_cursor_no_pa.release() is False
+
+        ipc_wrapper = ArrowCursor(ipc_bytes)
+        assert ipc_wrapper.to_pylist() == expected_rows
+        native_ipc = ipc_wrapper._native_ipc_cursor
+        assert native_ipc is not None
+        assert ipc_wrapper.release() is True
+        assert ipc_wrapper.release() is False
+        assert native_ipc.release() is False
+        with pytest.raises(ValueError, match="released"):
+            ipc_wrapper.to_pylist()
+    finally:
+        monkeypatch.undo()
+        reset_dependency_cache("pyarrow")
+
+    native_shm = native_vertebra.ArrowCursor.write_ipc_to_shm(
+        ArrowCursor._next_shm_segment_name(),
+        ipc_bytes,
+        2,
+    )
+    try:
+        pg_shm_result = PostgresArrowResult(
+            buffer=native_shm,
+            row_count=2,
+            columns=("id", "label"),
+            used_shm=True,
+        )
+        pg_shm_cursor = ArrowCursor(
+            pg_shm_result.buffer,
+            columns=pg_shm_result.columns,
+            used_shm=True,
+            shm_cursor=pg_shm_result.buffer,
+            row_count=pg_shm_result.row_count,
+        )
+        assert len(pg_shm_cursor) == 2
+        assert pg_shm_cursor.columns == ["id", "label"]
+        assert pg_shm_cursor.to_pylist() == expected_rows
+        assert pa.RecordBatchReader.from_stream(pg_shm_cursor).read_all().to_pylist() == expected_rows
+        assert pg_shm_cursor.release() is True
+        assert pg_shm_cursor.release() is False
+        with pytest.raises(ValueError, match="released"):
+            pg_shm_cursor.to_pylist()
+    finally:
+        native_shm.release()
+
+    pg_inline_result = PostgresArrowResult(
+        buffer=ipc_bytes,
+        row_count=2,
+        columns=("id", "label"),
+        used_shm=False,
+    )
+    pg_inline_cursor = ArrowCursor(
+        pg_inline_result.buffer,
+        columns=pg_inline_result.columns,
+        used_shm=False,
+        shm_cursor=pg_inline_result.buffer,
+        row_count=pg_inline_result.row_count,
+    )
+    assert len(pg_inline_cursor) == 2
+    assert pg_inline_cursor.columns == ["id", "label"]
+    assert pg_inline_cursor.to_pylist() == expected_rows
+    assert pa.RecordBatchReader.from_stream(pg_inline_cursor).read_all().to_pylist() == expected_rows
+    assert pg_inline_cursor.release() is False
+    with pytest.raises(ValueError, match="released"):
+        pg_inline_cursor.to_pylist()
