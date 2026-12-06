@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T06:15:00Z"
+    commit: c111e2ea
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -32,13 +35,13 @@ sources:
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-server-mounts-py
     resource: src/py/vertebra/server/_mounts.py
-    title: "Lazy import-string mount specification and resolution (src/py/vertebra/server/_mounts.py)"
+    title: "Lazy mount resolution and mount adapter/runner builders (src/py/vertebra/server/_mounts.py)"
   - id: src-server-loops-py
     resource: src/py/vertebra/server/_loops.py
     title: "Python implementation module (src/py/vertebra/server/_loops.py)"
   - id: src-server-dispatch-py
     resource: src/py/vertebra/server/_dispatch.py
-    title: "Python implementation module (src/py/vertebra/server/_dispatch.py)"
+    title: "Batch partitioning and O(1) mount decoding (src/py/vertebra/server/_dispatch.py)"
   - id: src-server-fastpath-core-py
     resource: src/py/vertebra/server/_fastpath_core.py
     title: "Python implementation module (src/py/vertebra/server/_fastpath_core.py)"
@@ -93,7 +96,7 @@ sources:
 - `drive_rsgi_batch` drives RSGI 1.6 scopes with frozen `_RsgiReadyAwaitable` singletons, batch-shared `Arc<RsgiServerMeta>`, and lazy `RsgiHttpProtocol` initialization; `drive_wsgi_batch` routes PEP 3333 batches through the adaptive `WsgiExecutor` (`2_000 µs` stall threshold, `2 s` hysteresis, watchdog handoff, `cpus * 12` clamped `64..128` lazy threads) over shared `Arc<WsgiServerConfig>` and zero-copy `WsgiInput::from_snapshot` buffers.
 <!-- truth: end -->
 
-Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` or `vtb run --mount`) run through protocol adapters created in [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] after resolving lazy string specs via [`resolve_mount_target`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] (`detect_interface` checks `__rsgi__`, then ASGI, then WSGI) on the loop selected by [`resolve_loop_backend`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py]. Mounts resolve in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx` (with longest boundary-safe prefix matching fallback; see [PyO3 FFI & Batch Dispatch](pyo3-ffi-and-batch-dispatch.md) and [Framework Extensions](../../domains/extensions/litestar.md)).
+Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` or `vtb run --mount`) run through protocol adapters built via [`_build_mount_adapters` / `_instantiate_mount_runners`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] for [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] after resolving lazy string specs via `resolve_mount_target` (`detect_interface` checks `__rsgi__`, then ASGI, then WSGI) on the loop selected by [`resolve_loop_backend`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py]. Mounts resolve strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx` in [`partition_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py] (see [PyO3 FFI & Batch Dispatch](pyo3-ffi-and-batch-dispatch.md) and [Framework Extensions](../../domains/extensions/litestar.md)).
 
 ## ASGI 3.0 (`asgi.rs`, `_asgi/_runner.py`)
 
@@ -132,12 +135,10 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 
 [`_asgi/_wire.py`](../../../../../src/py/vertebra/server/_asgi/_wire.py)[^src-server-asgi-wire-py] provides ASGI wire helpers, and [`_wsgi/_adapter.py`](../../../../../src/py/vertebra/server/_wsgi/_adapter.py) constructs synthetic `WsgiEnviron` mappings for unit tests. Always import native FFI classes (`AsgiScope`, `WsgiEnviron`, `Request`, `Response`, `Headers`) from `vertebra._vertebra` for `isinstance` checks.
 
-Provenance sources: [^src-server-dispatch-py], [^src-server-asgi-queues-py].
-
 [^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
-[^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount specification and resolution (src/py/vertebra/server/_mounts.py).
+[^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy mount resolution and mount adapter/runner builders (src/py/vertebra/server/_mounts.py).
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).
-[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Python implementation module (src/py/vertebra/server/_dispatch.py).
+[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Batch partitioning and O(1) mount decoding (src/py/vertebra/server/_dispatch.py).
 [^src-server-fastpath-core-py]: `src/py/vertebra/server/_fastpath_core.py` — Python implementation module (src/py/vertebra/server/_fastpath_core.py).
 [^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Python implementation module (src/py/vertebra/server/_fastpath.py).
 [^src-server-asgi-runner-py]: `src/py/vertebra/server/_asgi/_runner.py` — Python implementation module (src/py/vertebra/server/_asgi/_runner.py).

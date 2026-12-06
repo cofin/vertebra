@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T06:15:00Z"
+    commit: c111e2ea
   - by: agent:docs-okf-specialist
     at: "2026-12-01T21:59:00Z"
     commit: ebe14eed
@@ -122,7 +125,7 @@ sources:
 
 | Symbol | Source | Responsibility |
 |---|---|---|
-| [`InertiaPlugin` / `SyncInertiaMiddleware` / `AsyncInertiaMiddleware`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] | `vertebra.framework.inertia` | `InertiaPlugin` registers `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` in `app.state` and DI (sharing `SSRPlugin` clients when configured) and activates native route negotiation in `vertebra.server._dispatch`, converting `InertiaResponse` returns into full-page HTML shell / SSR replies, `X-Inertia: true` JSON visits, or `409 Conflict` (`X-Inertia-Location`) redirects while supporting partial prop filtering (`X-Inertia-Partial-Data` / `Except`) and `X-Inertia-Reset` / `X-Inertia-Except-Once-Props` resolution. |
+| [`InertiaPlugin` / `SyncInertiaMiddleware` / `AsyncInertiaMiddleware`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] | `vertebra.framework.inertia` | `InertiaPlugin` registers `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` in `app.state` and DI (sharing `SSRPlugin` clients when configured) and activates native route negotiation in `vertebra.server._handler_spec`, converting `InertiaResponse` returns into full-page HTML shell / SSR replies, `X-Inertia: true` JSON visits, or `409 Conflict` (`X-Inertia-Location`) redirects while supporting partial prop filtering (`X-Inertia-Partial-Data` / `Except`) and `X-Inertia-Reset` / `X-Inertia-Except-Once-Props` resolution. |
 | [`InertiaConfig`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False, kw_only=True)` configuring `enabled`, `root_template`, `version`, `ssr: SSRConfig \| None` (exposed via `ssr_enabled`), `shared_data`, `static_props`, `manifest_path`, `asset_manifest`, `entry`, `asset_url`, `early_hints`, and `csp_nonce_header`. |
 | [`InertiaResponse`](../../../../../src/py/vertebra/framework/inertia/__init__.py) / [`inertia`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False)` returned by handlers (`component`, `props`, `encrypt_history`, `clear_history`); `_BaseInertiaMiddleware.build_page_object` / `abuild_page_object` emit the Inertia v3 page dict including `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `scrollProps`, and `onceProps`. |
 
