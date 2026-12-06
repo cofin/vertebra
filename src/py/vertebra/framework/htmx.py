@@ -26,12 +26,6 @@ __all__ = (
     "HxSwap",
 )
 
-_NON_ASCII = re.compile(r"[^\x00-\x7f]")
-_JSON_VALUED_HEADERS: frozenset[str] = frozenset(
-    {"hx-location", "hx-trigger", "hx-trigger-after-settle", "hx-trigger-after-swap"}
-)
-_URL_VALUED_HEADERS: frozenset[str] = frozenset({"hx-location", "hx-push-url", "hx-redirect", "hx-replace-url"})
-
 type HxSwap = Literal[
     "innerHTML",
     "outerHTML",
@@ -268,3 +262,10 @@ class HTMXPlugin(InitPlugin):
             trigger=get("hx-trigger"),
             trigger_name=get("hx-trigger-name"),
         )
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+_JSON_VALUED_HEADERS: frozenset[str] = frozenset(
+    {"hx-location", "hx-trigger", "hx-trigger-after-settle", "hx-trigger-after-swap"}
+)
+_URL_VALUED_HEADERS: frozenset[str] = frozenset({"hx-location", "hx-push-url", "hx-redirect", "hx-replace-url"})

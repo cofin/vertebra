@@ -101,12 +101,12 @@ class AuthenticatedPrincipal(msgspec.Struct, frozen=True, gc=False):
 
     @property
     def is_authenticated(self) -> bool:
-        """Return True for authenticated principals."""
+        """Always True for verified principals."""
         return True
 
     @property
     def display_name(self) -> str:
-        """Return the principal subject identifier."""
+        """Authenticated subject identifier (``sub`` claim)."""
         return self.sub
 
 
@@ -178,7 +178,7 @@ class SecurityContext(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @property
     def is_authenticated(self) -> bool:
-        """Return True when a verified Principal is present."""
+        """Whether a verified ``Principal`` is attached to this context."""
         return self.principal is not None
 
     def enforce(self, *guards: Callable[[SecurityContext], bool] | Guard) -> Principal:

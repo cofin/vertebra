@@ -65,47 +65,6 @@ __all__ = (
 
 type ProcedureKind = Literal["query", "mutation", "subscription"]
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
-type _ProcGuardArgKind = Literal[
-    "request",
-    "procedure",
-    "state",
-    "app",
-    "security_context",
-    "principal",
-    "di_context",
-    "param",
-    "di",
-]
-
-_GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
-
-
-class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
-    """Pre-compiled positional argument descriptor for one procedure guard parameter."""
-
-    kind: _ProcGuardArgKind
-    """Resolved injection category for this guard parameter."""
-    key: Any = None
-    """Associated dependency key, parameter key, seed type, or bound ``Procedure``."""
-    has_default: bool = False
-    """Whether the guard parameter defines a default value."""
-    default: Any = None
-    """Static default value when ``has_default`` is True."""
-    allows_none: bool = False
-    """Whether the guard parameter annotation accepts ``None``."""
-    is_seed: bool = False
-    """Whether the resolved DI key corresponds to a seed provider."""
-
-
-class _ProcGuardPlan(msgspec.Struct, frozen=True, gc=False):
-    """Pre-compiled execution plan for a single procedure guard."""
-
-    guard: Callable[..., Any]
-    """Underlying guard callable or ``Guard`` RBAC evaluator instance."""
-    is_security_guard: bool = False
-    """True when ``guard`` is a ``Guard`` RBAC evaluator."""
-    args: tuple[_ProcGuardArg, ...] = ()
-    """Compiled positional argument descriptors for callable guards."""
 
 
 class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -184,7 +143,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         coerced_opt = dict(opt) if opt else {}
 
         def _dec(fn: Callable[..., Any]) -> Procedure:
-            inferred_in, inferred_out = _infer_procedure_types(fn, input_type, output_type)
+            inferred_in, inferred_out = cls._infer_procedure_types(fn, input_type, output_type)
             return cls(
                 name=name or fn.__name__,
                 kind=kind,
@@ -197,6 +156,43 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             )
 
         return _dec
+
+    @staticmethod
+    def _infer_procedure_types(
+        fn: Callable[..., Any],
+        explicit_input: type[Any] | None,
+        explicit_output: type[Any] | None,
+    ) -> tuple[type[Any] | None, type[Any] | None]:
+        """Infer input_type and output_type from function annotations when not explicitly provided."""
+        inferred_in = explicit_input
+        inferred_out = explicit_output
+        if inferred_in is None:
+            bindings: tuple[DependencyBinding, ...] = inspect_callable_bindings(fn)
+            for binding in bindings:
+                unwrapped = unwrap_optional_type(binding.annotation)
+                if binding.marker is not None or unwrapped in (Request, DIContext, Procedure):
+                    continue
+                if inspect.isclass(binding.annotation) and (
+                    issubclass(binding.annotation, msgspec.Struct)
+                    or dataclasses.is_dataclass(binding.annotation)
+                    or hasattr(binding.annotation, "__pydantic_validator__")
+                    or hasattr(binding.annotation, "__attrs_attrs__")
+                    or hasattr(binding.annotation, "FromString")
+                ):
+                    inferred_in = binding.annotation
+                    break
+        if inferred_out is None:
+            ret_ann: Any = inspect.Parameter.empty
+            try:
+                ret_ann = typing.get_type_hints(fn, include_extras=True).get("return", inspect.Parameter.empty)
+            except Exception:
+                try:
+                    ret_ann = inspect.signature(fn).return_annotation
+                except (TypeError, ValueError):
+                    ret_ann = inspect.Parameter.empty
+            if inspect.isclass(ret_ann):
+                inferred_out = ret_ann
+        return inferred_in, inferred_out
 
 
 class ProcedureRouter:
@@ -242,37 +238,37 @@ class ProcedureRouter:
 
     @property
     def prefix(self) -> str:
-        """Return the RPC URL prefix."""
+        """RPC URL prefix normalized without a trailing slash (defaults to '/_rpc')."""
         return self._prefix
 
     @property
     def dependencies(self) -> dict[DependencyKey, Provider]:
-        """Return router-level dependency providers."""
+        """Shallow copy of router-level dependency providers."""
         return dict(self._dependencies)
 
     @property
     def guards(self) -> tuple[Callable[..., Any], ...]:
-        """Return router-level guard callables."""
+        """Router-level guard callables in execution order."""
         return self._guards
 
     @property
     def opt(self) -> dict[str, Any]:
-        """Return router-level custom metadata dictionary."""
+        """Shallow copy of router-level custom metadata."""
         return dict(self._opt)
 
     @property
     def procedures(self) -> dict[str, Procedure]:
-        """Return registered procedures keyed by name."""
+        """Shallow copy of registered procedures keyed by name."""
         return dict(self._procedures)
 
     @property
     def di_registry(self) -> DIRegistry | None:
-        """Return the optional base DIRegistry attached to this router."""
+        """Base DIRegistry attached to this router, or None when unbound."""
         return self._di_registry
 
     @property
     def app_di_context(self) -> DIContext | None:
-        """Return the optional external app-scoped DIContext attached to this router."""
+        """External app-scoped DIContext attached to this router, or None when owned internally."""
         return self._app_di_context
 
     async def aclose(self) -> None:
@@ -315,14 +311,6 @@ class ProcedureRouter:
                     guards=(*rebound_guards, *proc.guards[own_offset:]),
                 )
             self._registry_cache.clear()
-
-    def _register_procedure(self, proc: Procedure) -> Procedure:
-        """Bind router-level dependencies, guards, and metadata to a Procedure and store it."""
-        bound = proc.with_context(dependencies=self._dependencies, guards=self._guards, opt=self._opt)
-        self._procedures[bound.name] = bound
-        with self._lock:
-            self._registry_cache.pop(bound.name, None)
-        return bound
 
     def query(
         self,
@@ -401,54 +389,6 @@ class ProcedureRouter:
             return self._register_procedure(proc)
 
         return _decorator
-
-    def _compile_procedure_plan(
-        self,
-        proc: Procedure,
-        base_registry: DIRegistry | None,
-    ) -> tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None]:
-        """Build or retrieve the cached frozen DIRegistry and compiled guard plans for ``proc``."""
-        cacheable = base_registry is None or base_registry.is_frozen
-        if cacheable:
-            cached = self._registry_cache.get(proc.name)
-            if cached is not None and cached[0] is proc and cached[1] is base_registry:
-                return cached[2], cached[3], cached[4]
-
-        merged = (
-            base_registry.merge(name=f"procedure:{proc.name}")
-            if base_registry is not None
-            else DIRegistry(name=f"procedure:{proc.name}")
-        )
-        if "request" in merged.scopes:
-            if Request not in merged.providers:
-                merged.register_seed(Request, scope="request")
-            if SecurityContext not in merged.providers:
-                merged.register_seed(SecurityContext, scope="request")
-            if Principal not in merged.providers:
-                merged.register_seed(Principal, scope="request")
-        if proc.dependencies:
-            merged.register_many(proc.dependencies)
-        merged.freeze()
-
-        guard_plans, guard_param_decls, guard_di_keys = _compile_proc_guard_plans(proc, merged)
-        provider_param_decls = merged.collect_request_param_declarations(guard_di_keys) if guard_di_keys else ()
-        all_guard_decls = [*guard_param_decls, *provider_param_decls]
-        guard_params = compile_request_params(all_guard_decls) if all_guard_decls else None
-
-        if cacheable:
-            with self._lock:
-                self._registry_cache[proc.name] = (proc, base_registry, merged, guard_plans, guard_params)
-        return merged, guard_plans, guard_params
-
-    def _ensure_owned_app_context(self, registry: DIRegistry) -> DIContext:
-        """Lazily initialize and return the router-owned app-scoped DIContext."""
-        existing = self._owned_app_context
-        if existing is not None:
-            return existing
-        with self._lock:
-            if self._owned_app_context is None:
-                self._owned_app_context = DIContext(registry, "app", allow_lazy_seeds=True)
-            return self._owned_app_context
 
     async def call(
         self,
@@ -648,6 +588,242 @@ class ProcedureRouter:
                     router._register_procedure(alias_proc)
         return router
 
+    def _register_procedure(self, proc: Procedure) -> Procedure:
+        """Bind router-level dependencies, guards, and metadata to a Procedure and store it."""
+        bound = proc.with_context(dependencies=self._dependencies, guards=self._guards, opt=self._opt)
+        self._procedures[bound.name] = bound
+        with self._lock:
+            self._registry_cache.pop(bound.name, None)
+        return bound
+
+    def _compile_procedure_plan(
+        self,
+        proc: Procedure,
+        base_registry: DIRegistry | None,
+    ) -> tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None]:
+        """Build or retrieve the cached frozen DIRegistry and compiled guard plans for ``proc``."""
+        cacheable = base_registry is None or base_registry.is_frozen
+        if cacheable:
+            cached = self._registry_cache.get(proc.name)
+            if cached is not None and cached[0] is proc and cached[1] is base_registry:
+                return cached[2], cached[3], cached[4]
+
+        merged = (
+            base_registry.merge(name=f"procedure:{proc.name}")
+            if base_registry is not None
+            else DIRegistry(name=f"procedure:{proc.name}")
+        )
+        if "request" in merged.scopes:
+            if Request not in merged.providers:
+                merged.register_seed(Request, scope="request")
+            if SecurityContext not in merged.providers:
+                merged.register_seed(SecurityContext, scope="request")
+            if Principal not in merged.providers:
+                merged.register_seed(Principal, scope="request")
+        if proc.dependencies:
+            merged.register_many(proc.dependencies)
+        merged.freeze()
+
+        guard_plans, guard_param_decls, guard_di_keys = self._compile_proc_guard_plans(proc, merged)
+        provider_param_decls = merged.collect_request_param_declarations(guard_di_keys) if guard_di_keys else ()
+        all_guard_decls = [*guard_param_decls, *provider_param_decls]
+        guard_params = compile_request_params(all_guard_decls) if all_guard_decls else None
+
+        if cacheable:
+            with self._lock:
+                self._registry_cache[proc.name] = (proc, base_registry, merged, guard_plans, guard_params)
+        return merged, guard_plans, guard_params
+
+    def _ensure_owned_app_context(self, registry: DIRegistry) -> DIContext:
+        """Lazily initialize and return the router-owned app-scoped DIContext."""
+        existing = self._owned_app_context
+        if existing is not None:
+            return existing
+        with self._lock:
+            if self._owned_app_context is None:
+                self._owned_app_context = DIContext(registry, "app", allow_lazy_seeds=True)
+            return self._owned_app_context
+
+    @staticmethod
+    def _compile_proc_guard_plans(
+        proc: Procedure,
+        registry: DIRegistry,
+    ) -> tuple[tuple[_ProcGuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]:
+        """Compile all guards declared on ``proc`` against ``registry``."""
+        if not proc.guards:
+            return (), [], []
+        app_cls, state_cls = _app_seed_types()
+        plans: list[_ProcGuardPlan] = []
+        param_decls: list[ParamDeclaration] = []
+        di_keys: list[DependencyKey] = []
+
+        for guard in proc.guards:
+            if isinstance(guard, Guard):
+                for sec_key in collect_guard_security_keys(registry.providers):
+                    if sec_key not in di_keys:
+                        di_keys.append(sec_key)
+                plans.append(_ProcGuardPlan(guard=guard, is_security_guard=True))
+                continue
+
+            guard_name = getattr(guard, "__qualname__", None) or getattr(guard, "__name__", repr(guard))
+            bindings = registry.resolve_callable_bindings(guard)
+            args: list[_ProcGuardArg] = []
+
+            for position, binding in enumerate(bindings):
+                if binding.is_variadic:
+                    msg = f"Guard {guard_name!r} cannot declare variadic parameter {binding.name!r}"
+                    raise DIRegistrationError(msg)
+
+                inner = unwrap_optional_type(binding.annotation)
+                allows_none = inner is not binding.annotation or binding.annotation is type(None)
+
+                if binding.marker is not None:
+                    dep_key = binding.dependency_key
+                    if dep_key is not None and dep_key in registry.providers:
+                        provider_scope = registry.providers[dep_key].scope
+                        if provider_scope not in _GUARD_DI_SCOPES:
+                            msg = (
+                                f"Guard {guard_name!r} parameter {binding.name!r} requests {provider_scope!r}-scoped "
+                                f"dependency {dep_key!r}; guards resolve only 'app' or 'request' scoped providers"
+                            )
+                            raise DIScopeError(msg)
+                        plan = registry.get_plan(dep_key)
+                        if dep_key not in di_keys:
+                            di_keys.append(dep_key)
+                        args.append(
+                            _ProcGuardArg(
+                                kind="di",
+                                key=dep_key,
+                                has_default=binding.has_default,
+                                default=binding.default,
+                                allows_none=allows_none,
+                                is_seed=plan.provider.is_seed,
+                            )
+                        )
+                        continue
+                    if binding.has_default:
+                        args.append(_ProcGuardArg(kind="di", has_default=True, default=binding.default))
+                        continue
+                    if dep_key is None:
+                        msg = (
+                            f"Guard {guard_name!r} parameter {binding.name!r} "
+                            "declares a TypeDependency marker without a concrete type annotation"
+                        )
+                        raise DIRegistrationError(msg)
+                    raise MissingProviderError(dep_key, consumer=f"guard {guard_name!r} parameter {binding.name!r}")
+
+                if inner is DIContext:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="di_context",
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+                if inner is Request:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="request",
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+                if inner is Procedure:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="procedure",
+                            key=proc,
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+                if inner is state_cls:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="state",
+                            key=state_cls,
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+                if inner is app_cls:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="app",
+                            key=app_cls,
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+                if inner is SecurityContext or inner is Principal:
+                    for sec_key in collect_guard_security_keys(registry.providers):
+                        if sec_key not in di_keys:
+                            di_keys.append(sec_key)
+                    args.append(
+                        _ProcGuardArg(
+                            kind="security_context" if inner is SecurityContext else "principal",
+                            key=inner,
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=allows_none,
+                        )
+                    )
+                    continue
+
+                param_decl = extract_param_declaration(
+                    binding.name,
+                    binding.raw_annotation,
+                    has_default=binding.has_default,
+                    default=binding.default,
+                    require_explicit_marker=True,
+                )
+                if param_decl is not None:
+                    param_decls.append(param_decl)
+                    args.append(
+                        _ProcGuardArg(
+                            kind="param",
+                            key=param_decl.param_key,
+                            has_default=param_decl.has_default,
+                            default=param_decl.default,
+                        )
+                    )
+                    continue
+
+                if position == 0:
+                    args.append(
+                        _ProcGuardArg(
+                            kind="request",
+                            has_default=binding.has_default,
+                            default=binding.default,
+                            allows_none=True,
+                        )
+                    )
+                    continue
+                if position == 1:
+                    args.append(_ProcGuardArg(kind="procedure", key=proc))
+                    continue
+
+                msg = (
+                    f"Guard {guard_name!r} parameter {binding.name!r} has unsupported annotation "
+                    f"{binding.raw_annotation!r}; declare a typed Request/Procedure/DIContext/framework seed, "
+                    "an explicit Dependency marker, or an explicit request parameter marker"
+                )
+                raise DIRegistrationError(msg)
+
+            plans.append(_ProcGuardPlan(guard=guard, args=tuple(args)))
+
+        return tuple(plans), param_decls, di_keys
+
 
 def query(
     *,
@@ -712,191 +888,54 @@ def subscription(
     )
 
 
+type _ProcGuardArgKind = Literal[
+    "request",
+    "procedure",
+    "state",
+    "app",
+    "security_context",
+    "principal",
+    "di_context",
+    "param",
+    "di",
+]
+
+_GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
+
+
+class _ProcGuardArg(msgspec.Struct, frozen=True, gc=False):
+    """Pre-compiled positional argument descriptor for one procedure guard parameter."""
+
+    kind: _ProcGuardArgKind
+    """Resolved injection category for this guard parameter."""
+    key: Any = None
+    """Associated dependency key, parameter key, seed type, or bound ``Procedure``."""
+    has_default: bool = False
+    """Whether the guard parameter defines a default value."""
+    default: Any = None
+    """Static default value when ``has_default`` is True."""
+    allows_none: bool = False
+    """Whether the guard parameter annotation accepts ``None``."""
+    is_seed: bool = False
+    """Whether the resolved DI key corresponds to a seed provider."""
+
+
+class _ProcGuardPlan(msgspec.Struct, frozen=True, gc=False):
+    """Pre-compiled execution plan for a single procedure guard."""
+
+    guard: Callable[..., Any]
+    """Underlying guard callable or ``Guard`` RBAC evaluator instance."""
+    is_security_guard: bool = False
+    """True when ``guard`` is a ``Guard`` RBAC evaluator."""
+    args: tuple[_ProcGuardArg, ...] = ()
+    """Compiled positional argument descriptors for callable guards."""
+
+
 @functools.cache
 def _app_seed_types() -> tuple[type[Any], type[Any]]:
     """Return ``(Vertebra, State)`` lazily to avoid a module-load cycle with ``_app``."""
     app_mod = ensure_module("vertebra.framework._app")
     return app_mod.Vertebra, app_mod.State
-
-
-def _compile_proc_guard_plans(
-    proc: Procedure,
-    registry: DIRegistry,
-) -> tuple[tuple[_ProcGuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]:
-    """Compile all guards declared on ``proc`` against ``registry``."""
-    if not proc.guards:
-        return (), [], []
-    app_cls, state_cls = _app_seed_types()
-    plans: list[_ProcGuardPlan] = []
-    param_decls: list[ParamDeclaration] = []
-    di_keys: list[DependencyKey] = []
-
-    for guard in proc.guards:
-        if isinstance(guard, Guard):
-            for sec_key in collect_guard_security_keys(registry.providers):
-                if sec_key not in di_keys:
-                    di_keys.append(sec_key)
-            plans.append(_ProcGuardPlan(guard=guard, is_security_guard=True))
-            continue
-
-        guard_name = getattr(guard, "__qualname__", None) or getattr(guard, "__name__", repr(guard))
-        bindings = registry.resolve_callable_bindings(guard)
-        args: list[_ProcGuardArg] = []
-
-        for position, binding in enumerate(bindings):
-            if binding.is_variadic:
-                msg = f"Guard {guard_name!r} cannot declare variadic parameter {binding.name!r}"
-                raise DIRegistrationError(msg)
-
-            inner = unwrap_optional_type(binding.annotation)
-            allows_none = inner is not binding.annotation or binding.annotation is type(None)
-
-            if binding.marker is not None:
-                dep_key = binding.dependency_key
-                if dep_key is not None and dep_key in registry.providers:
-                    provider_scope = registry.providers[dep_key].scope
-                    if provider_scope not in _GUARD_DI_SCOPES:
-                        msg = (
-                            f"Guard {guard_name!r} parameter {binding.name!r} requests {provider_scope!r}-scoped "
-                            f"dependency {dep_key!r}; guards resolve only 'app' or 'request' scoped providers"
-                        )
-                        raise DIScopeError(msg)
-                    plan = registry.get_plan(dep_key)
-                    if dep_key not in di_keys:
-                        di_keys.append(dep_key)
-                    args.append(
-                        _ProcGuardArg(
-                            kind="di",
-                            key=dep_key,
-                            has_default=binding.has_default,
-                            default=binding.default,
-                            allows_none=allows_none,
-                            is_seed=plan.provider.is_seed,
-                        )
-                    )
-                    continue
-                if binding.has_default:
-                    args.append(_ProcGuardArg(kind="di", has_default=True, default=binding.default))
-                    continue
-                if dep_key is None:
-                    msg = (
-                        f"Guard {guard_name!r} parameter {binding.name!r} "
-                        "declares a TypeDependency marker without a concrete type annotation"
-                    )
-                    raise DIRegistrationError(msg)
-                raise MissingProviderError(dep_key, consumer=f"guard {guard_name!r} parameter {binding.name!r}")
-
-            if inner is DIContext:
-                args.append(
-                    _ProcGuardArg(
-                        kind="di_context",
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-            if inner is Request:
-                args.append(
-                    _ProcGuardArg(
-                        kind="request",
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-            if inner is Procedure:
-                args.append(
-                    _ProcGuardArg(
-                        kind="procedure",
-                        key=proc,
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-            if inner is state_cls:
-                args.append(
-                    _ProcGuardArg(
-                        kind="state",
-                        key=state_cls,
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-            if inner is app_cls:
-                args.append(
-                    _ProcGuardArg(
-                        kind="app",
-                        key=app_cls,
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-            if inner is SecurityContext or inner is Principal:
-                for sec_key in collect_guard_security_keys(registry.providers):
-                    if sec_key not in di_keys:
-                        di_keys.append(sec_key)
-                args.append(
-                    _ProcGuardArg(
-                        kind="security_context" if inner is SecurityContext else "principal",
-                        key=inner,
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=allows_none,
-                    )
-                )
-                continue
-
-            param_decl = extract_param_declaration(
-                binding.name,
-                binding.raw_annotation,
-                has_default=binding.has_default,
-                default=binding.default,
-                require_explicit_marker=True,
-            )
-            if param_decl is not None:
-                param_decls.append(param_decl)
-                args.append(
-                    _ProcGuardArg(
-                        kind="param",
-                        key=param_decl.param_key,
-                        has_default=param_decl.has_default,
-                        default=param_decl.default,
-                    )
-                )
-                continue
-
-            if position == 0:
-                args.append(
-                    _ProcGuardArg(
-                        kind="request",
-                        has_default=binding.has_default,
-                        default=binding.default,
-                        allows_none=True,
-                    )
-                )
-                continue
-            if position == 1:
-                args.append(_ProcGuardArg(kind="procedure", key=proc))
-                continue
-
-            msg = (
-                f"Guard {guard_name!r} parameter {binding.name!r} has unsupported annotation "
-                f"{binding.raw_annotation!r}; declare a typed Request/Procedure/DIContext/framework seed, "
-                "an explicit Dependency marker, or an explicit request parameter marker"
-            )
-            raise DIRegistrationError(msg)
-
-        plans.append(_ProcGuardPlan(guard=guard, args=tuple(args)))
-
-    return tuple(plans), param_decls, di_keys
 
 
 def _build_proc_request_seeds(request: Request | None, registry: DIRegistry) -> dict[DependencyKey, Any]:
@@ -1011,43 +1050,6 @@ async def _enforce_proc_guards(
             guard_name = getattr(guard, "__name__", repr(guard))
             msg = f"Guard {guard_name} rejected procedure {proc.name!r}"
             raise PermissionDeniedError(msg)
-
-
-def _infer_procedure_types(
-    fn: Callable[..., Any],
-    explicit_input: type[Any] | None,
-    explicit_output: type[Any] | None,
-) -> tuple[type[Any] | None, type[Any] | None]:
-    """Infer input_type and output_type from function annotations when not explicitly provided."""
-    inferred_in = explicit_input
-    inferred_out = explicit_output
-    if inferred_in is None:
-        bindings: tuple[DependencyBinding, ...] = inspect_callable_bindings(fn)
-        for binding in bindings:
-            unwrapped = unwrap_optional_type(binding.annotation)
-            if binding.marker is not None or unwrapped in (Request, DIContext, Procedure):
-                continue
-            if inspect.isclass(binding.annotation) and (
-                issubclass(binding.annotation, msgspec.Struct)
-                or dataclasses.is_dataclass(binding.annotation)
-                or hasattr(binding.annotation, "__pydantic_validator__")
-                or hasattr(binding.annotation, "__attrs_attrs__")
-                or hasattr(binding.annotation, "FromString")
-            ):
-                inferred_in = binding.annotation
-                break
-    if inferred_out is None:
-        ret_ann: Any = inspect.Parameter.empty
-        try:
-            ret_ann = typing.get_type_hints(fn, include_extras=True).get("return", inspect.Parameter.empty)
-        except Exception:
-            try:
-                ret_ann = inspect.signature(fn).return_annotation
-            except (TypeError, ValueError):
-                ret_ann = inspect.Parameter.empty
-        if inspect.isclass(ret_ann):
-            inferred_out = ret_ann
-    return inferred_in, inferred_out
 
 
 def _coerce_procedure_payload(

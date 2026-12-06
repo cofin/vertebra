@@ -85,17 +85,17 @@ class OidcInvokerGuard:
 
     @property
     def audiences(self) -> tuple[str, ...]:
-        """Return accepted JWT audience values."""
+        """Accepted strict HTTPS JWT audience values."""
         return self._audiences
 
     @property
     def emails(self) -> frozenset[str]:
-        """Return exact allowed verified invoker email addresses."""
+        """Exact set of allowed verified invoker email addresses."""
         return self._emails
 
     @property
     def issuers(self) -> frozenset[str]:
-        """Return accepted OIDC issuer strings."""
+        """Accepted OIDC ``iss`` claim strings."""
         return self._issuers
 
     async def verify_header(self, header_value: str | None) -> Principal:

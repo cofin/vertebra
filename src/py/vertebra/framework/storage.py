@@ -41,17 +41,6 @@ __all__ = (
     "SyncStorageRegistry",
 )
 
-_STORAGE_CONFIGS = (
-    LocalConfig,
-    S3Config,
-    GCSConfig,
-    AzureConfig,
-    OCIConfig,
-    R2Config,
-    HTTPConfig,
-    MemoryConfig,
-)
-
 type StorageInput = SyncObjectStore | AsyncObjectStore | StorageConfig | str
 
 
@@ -79,7 +68,7 @@ class SyncStorageRegistry:
 
     @property
     def default_name(self) -> str:
-        """Return the default registered storage alias."""
+        """Default storage alias used when ``get()`` is called without a name."""
         return self._default
 
     def register(
@@ -156,7 +145,7 @@ class AsyncStorageRegistry:
 
     @property
     def default_name(self) -> str:
-        """Return the default registered storage alias."""
+        """Default storage alias used when ``get()`` is called without a name."""
         return self._default
 
     def register(
@@ -247,17 +236,17 @@ class StoragePlugin(InitPlugin):
 
     @property
     def async_registry(self) -> AsyncStorageRegistry:
-        """Return the managed AsyncStorageRegistry."""
+        """Managed asynchronous object store registry."""
         return self._async_registry
 
     @property
     def sync_registry(self) -> SyncStorageRegistry:
-        """Return the managed SyncStorageRegistry."""
+        """Managed synchronous object store registry."""
         return self._sync_registry
 
     @property
     def names(self) -> tuple[str, ...]:
-        """Return all registered storage alias names."""
+        """Registered storage alias names in insertion order."""
         return self._async_registry.names()
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -325,3 +314,15 @@ class StoragePlugin(InitPlugin):
             return registry.get(alias)
 
         return provide_sync_store
+
+
+_STORAGE_CONFIGS = (
+    LocalConfig,
+    S3Config,
+    GCSConfig,
+    AzureConfig,
+    OCIConfig,
+    R2Config,
+    HTTPConfig,
+    MemoryConfig,
+)

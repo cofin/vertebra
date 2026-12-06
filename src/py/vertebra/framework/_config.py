@@ -25,8 +25,6 @@ __all__ = (
 
 type CrossOriginIsolationMode = Literal["off", "require-corp", "credentialless"]
 
-_ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
-
 
 class CrossOriginIsolationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Opt one frontend into isolation and identify any shared asset subtrees."""
@@ -88,6 +86,9 @@ class AppConfig(msgspec.Struct, kw_only=True):
     on_app_init: list[Callable[[AppConfig], AppConfig]] = msgspec.field(default_factory=list)
     discovery_documents: list[Any] = msgspec.field(default_factory=list)
     on_app_ready: list[Callable[[Any], None]] = msgspec.field(default_factory=list)
+
+
+_ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
 
 
 def _isolation_path(path: str) -> str:

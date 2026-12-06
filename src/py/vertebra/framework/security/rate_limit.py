@@ -30,17 +30,17 @@ class RateLimitGuard:
 
     @property
     def capacity(self) -> int:
-        """Return the burst token bucket capacity."""
+        """Maximum burst token bucket capacity (tokens, >= 1)."""
         return self._capacity
 
     @property
     def refill_rate(self) -> float:
-        """Return the refill rate in tokens per second."""
+        """Sustained token refill rate in tokens per second (>= 0.0)."""
         return self._refill_rate
 
     @property
     def max_keys(self) -> int:
-        """Return the maximum number of tracked client keys retained by the native limiter."""
+        """Maximum number of tracked client keys retained by the native limiter (>= 1)."""
         return self._max_keys
 
     def allow(self, key: str = "default", tokens: int = 1) -> bool:

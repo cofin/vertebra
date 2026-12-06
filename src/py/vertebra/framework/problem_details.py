@@ -129,7 +129,7 @@ class ProblemDetailsPlugin(InitPlugin):
 
     @property
     def config(self) -> ProblemDetailsConfig:
-        """Return the immutable Problem Details configuration."""
+        """Immutable RFC 9457 Problem Details configuration."""
         return self._config
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

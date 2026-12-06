@@ -184,7 +184,7 @@ class ChannelsPlugin(InitPlugin):
 
     @property
     def backend(self) -> ChannelsBackend:
-        """Return the managed ChannelsBackend instance."""
+        """Managed ChannelsBackend instance wired into application state and DI."""
         return self._backend
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

@@ -90,7 +90,7 @@ class RequestPathAudience:
 
     @property
     def origins(self) -> tuple[str, ...]:
-        """Return the configured immutable tuple of strict HTTPS origins."""
+        """Immutable tuple of validated strict HTTPS origins."""
         return self._origins
 
     def resolve(self, raw_path: str | bytes | None) -> tuple[str, ...]:

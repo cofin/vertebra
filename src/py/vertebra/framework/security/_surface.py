@@ -11,15 +11,6 @@ if TYPE_CHECKING:
 
 __all__ = ("MCPSurfaceMiddleware",)
 
-_DEFAULT_MCP_HEALTH_PATHS: tuple[str, ...] = ("/healthz", "/readyz", "/livez")
-_OAUTH_PROTECTED_RESOURCE_PREFIX: str = "/.well-known/oauth-protected-resource"
-
-type _AsgiScope = MutableMapping[str, Any]
-type _AsgiReceive = Callable[[], Awaitable[MutableMapping[str, Any]]]
-type _AsgiSend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
-type _AsgiApp = Callable[[_AsgiScope, _AsgiReceive, _AsgiSend], Awaitable[None]]
-type _NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
-
 
 class MCPSurfaceMiddleware:
     """ASGI wrapper restricting reachable HTTP and WebSocket paths to an explicit allowlist.
@@ -63,7 +54,7 @@ class MCPSurfaceMiddleware:
 
     @property
     def allowed_prefixes(self) -> tuple[str, ...]:
-        """Return the normalized tuple of allowed path prefixes."""
+        """Normalized tuple of allowed path prefixes without trailing slashes (except ``'/'``)."""
         return self._allowed_prefixes
 
     def is_allowed(self, path: str) -> bool:
@@ -108,6 +99,16 @@ class MCPSurfaceMiddleware:
             }
         )
         await send({"type": "http.response.body", "body": body})
+
+
+_DEFAULT_MCP_HEALTH_PATHS: tuple[str, ...] = ("/healthz", "/readyz", "/livez")
+_OAUTH_PROTECTED_RESOURCE_PREFIX: str = "/.well-known/oauth-protected-resource"
+
+type _AsgiScope = MutableMapping[str, Any]
+type _AsgiReceive = Callable[[], Awaitable[MutableMapping[str, Any]]]
+type _AsgiSend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
+type _AsgiApp = Callable[[_AsgiScope, _AsgiReceive, _AsgiSend], Awaitable[None]]
+type _NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
 
 
 def _normalize_exclude_patterns(patterns: Iterable[str]) -> _NormalizedExcludePatterns:

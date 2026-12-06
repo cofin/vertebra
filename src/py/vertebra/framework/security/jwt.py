@@ -58,12 +58,12 @@ class JWTAuthGuard:
 
     @property
     def issuer(self) -> str | None:
-        """Return the issuer every token must carry, or None when the issuer is not checked."""
+        """Expected ``iss`` claim value, or None when issuer verification is disabled."""
         return self._issuer
 
     @property
     def audience(self) -> str | tuple[str, ...] | None:
-        """Return the accepted audience or audiences, or None when tokens must not carry an audience."""
+        """Accepted ``aud`` claim value or tuple, or None when tokens must omit ``aud``."""
         return self._audience
 
     def verify_token(
@@ -187,7 +187,7 @@ class JWKSVerifier:
 
     @property
     def config(self) -> JWKSConfig:
-        """Return the verifier configuration."""
+        """Active ``JWKSConfig`` governing key caching and claim validation."""
         return self._config
 
     async def verify_token(
