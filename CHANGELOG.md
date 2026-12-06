@@ -17,6 +17,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - `vertebra.framework.queues._sql.decode_entry_envelope` now raises `msgspec.DecodeError` naming `entry.job_id` and `entry.task_name` (chained from the underlying decode or validation error) when a SQL queue row payload fails to decode instead of returning an empty-args `TaskEnvelope`, and `SESEmailTransport` now propagates native `py_sign_aws_sigv4_headers` signing errors instead of falling back to `_fallback_sigv4`.
 - Moved `QueueService` to `vertebra.framework.queues.service` and `MemoryQueueBackend` to `vertebra.framework.queues.memory` (keeping value objects, exceptions, and `QueueBackend` in `vertebra.framework.queues.base`); package-level exports from `vertebra.framework.queues` remain unchanged.
 - `vertebra.framework.security` and `vertebra.framework.params` are now packages; every remaining public import path on both packages is unchanged.
+- Split internal host-extension helpers into dedicated modules under `vertebra.extensions` (`_web/{host_bind,asgi_headers,wsgi_fastpath,state,offload,vite,docs}.py`, `litestar/{_handlers,_direct_plan,_responses,cli}.py`, and `grpc/{status,framing,registry,proto,plugin}.py`) and removed `_web/asgi_starlette.py`; public import paths on the host-framework and gRPC extensions remain unchanged.
 
 ### Removed
 
