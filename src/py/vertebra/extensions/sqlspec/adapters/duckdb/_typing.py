@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
@@ -20,8 +20,17 @@ from vertebra.utils.text import quote_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
-    from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
     from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDuckDBDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDuckDBDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[DuckDBSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[DuckDBAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "DuckDBAsyncConnectionContext",
@@ -503,15 +512,12 @@ async def _reset_duckdb_connection_async(conn: Any, config: Any) -> None:
                 await res
 
 
-class DuckDBSyncConnectionContext(_AdapterSyncConnectionContext):
+class DuckDBSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring DuckDB drivers/leases and running lifecycle hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "DuckDB"
     _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: DuckDBSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _on_first_acquire(self, conn: Any) -> None:
         _capture_baseline_databases_sync(conn, self._config)
@@ -524,19 +530,13 @@ class DuckDBSyncConnectionContext(_AdapterSyncConnectionContext):
     def _reset_conn(self, conn: Any) -> None:
         _reset_duckdb_connection_sync(conn, self._config)
 
-    def __enter__(self) -> SyncDuckDBDriver:
-        return cast("SyncDuckDBDriver", super().__enter__())
 
-
-class DuckDBAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring DuckDB drivers/leases and running lifecycle hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "DuckDB"
     _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: DuckDBAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _on_first_acquire(self, conn: Any) -> None:
         await _capture_baseline_databases_async(conn, self._config)
@@ -549,29 +549,20 @@ class DuckDBAsyncConnectionContext(_AdapterAsyncConnectionContext):
     async def _reset_conn(self, conn: Any) -> None:
         await _reset_duckdb_connection_async(conn, self._config)
 
-    async def __aenter__(self) -> AsyncDuckDBDriver:
-        return cast("AsyncDuckDBDriver", await super().__aenter__())
 
-
-class DuckDBSyncSessionContext(_AdapterSyncSessionContext):
+class DuckDBSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `DuckDBSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = DuckDBSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DuckDBSyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
     _strict_cleanup: ClassVar[bool] = True
 
-    def __enter__(self) -> DuckDBSyncDriver:
-        return cast("DuckDBSyncDriver", super().__enter__())
 
-
-class DuckDBAsyncSessionContext(_AdapterAsyncSessionContext):
+class DuckDBAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `DuckDBAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = DuckDBAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DuckDBAsyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
     _strict_cleanup: ClassVar[bool] = True
-
-    async def __aenter__(self) -> DuckDBAsyncDriver:
-        return cast("DuckDBAsyncDriver", await super().__aenter__())

@@ -10,9 +10,9 @@ import io
 import subprocess
 import sys
 import tokenize
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, assert_type, cast
 
 import pyarrow as pa
 import pytest
@@ -119,7 +119,9 @@ from vertebra._vertebra import InterfaceError as NativeInterfaceError
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db import dbapi
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
 from vertebra.db.adapters.mssql.config import MSSQLConfig
+from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
@@ -136,18 +138,69 @@ from vertebra.extensions.sqlspec._driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
+    BigQueryAsyncConnectionContext,
+    BigQueryAsyncSessionContext,
+    BigQuerySyncConnectionContext,
+    BigQuerySyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
+from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
+    DuckDBAsyncConnectionContext,
+    DuckDBAsyncSessionContext,
+    DuckDBSyncConnectionContext,
+    DuckDBSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
-from vertebra.extensions.sqlspec.adapters.mssql import MSSQLAsyncConfig, MSSQLSyncConfig
+from vertebra.extensions.sqlspec.adapters.mssql import (
+    MSSQLAsyncConfig,
+    MSSQLAsyncConnectionContext,
+    MSSQLAsyncSessionContext,
+    MSSQLSyncConfig,
+    MSSQLSyncConnectionContext,
+    MSSQLSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
-from vertebra.extensions.sqlspec.adapters.mysql import MySQLAsyncConfig, MySQLSyncConfig
+from vertebra.extensions.sqlspec.adapters.mysql import (
+    MySQLAsyncConfig,
+    MySQLAsyncConnectionContext,
+    MySQLAsyncSessionContext,
+    MySQLSyncConfig,
+    MySQLSyncConnectionContext,
+    MySQLSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
-from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
+from vertebra.extensions.sqlspec.adapters.oracle import (
+    OracleAsyncConfig,
+    OracleAsyncConnectionContext,
+    OracleAsyncSessionContext,
+    OracleSyncConfig,
+    OracleSyncConnectionContext,
+    OracleSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
-from vertebra.extensions.sqlspec.adapters.postgres import PostgresAsyncConfig, PostgresSyncConfig
+from vertebra.extensions.sqlspec.adapters.postgres import (
+    PostgresAsyncConfig,
+    PostgresAsyncConnectionContext,
+    PostgresAsyncSessionContext,
+    PostgresSyncConfig,
+    PostgresSyncConnectionContext,
+    PostgresSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
+from vertebra.extensions.sqlspec.adapters.spanner._typing import (
+    SpannerAsyncConnectionContext,
+    SpannerSyncConnectionContext,
+)
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
+from vertebra.extensions.sqlspec.adapters.sqlite import (
+    SQLiteAsyncConfig,
+    SQLiteAsyncConnectionContext,
+    SQLiteAsyncSessionContext,
+    SQLiteSyncConfig,
+    SQLiteSyncConnectionContext,
+    SQLiteSyncSessionContext,
+)
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, ChangeFeedSyncEventBackend
 from vertebra.typing import ImproperConfigurationError
@@ -1927,16 +1980,16 @@ async def test_spanner_data_dictionary_dual_dialect_dispatch(
     tables = sync_dd.get_tables(sync_drv)
     cols = sync_dd.get_columns(sync_drv, table="accounts")
     idxs = sync_dd.get_indexes(sync_drv, table="accounts")
-    assert tables[0]["schema_name"] == expected_schema
-    assert cols[0]["column_name"] == "id"
-    assert idxs[0]["index_name"] == "PRIMARY_KEY"
+    assert tables[0].get("schema_name") == expected_schema
+    assert cols[0].get("column_name") == "id"
+    assert idxs[0].get("index_name") == "PRIMARY_KEY"
 
     async_tables = await async_dd.get_tables(async_drv)
     async_cols = await async_dd.get_columns(async_drv, table="accounts")
     async_idxs = await async_dd.get_indexes(async_drv, table="accounts")
-    assert async_tables[0]["schema_name"] == expected_schema
-    assert async_cols[0]["column_name"] == "id"
-    assert async_idxs[0]["index_name"] == "PRIMARY_KEY"
+    assert async_tables[0].get("schema_name") == expected_schema
+    assert async_cols[0].get("column_name") == "id"
+    assert async_idxs[0].get("index_name") == "PRIMARY_KEY"
 
     sync_streams = sync_dd.get_change_streams(sync_drv, schema=expected_schema)
     async_streams = await async_dd.get_change_streams(async_drv, schema=expected_schema)
@@ -4420,3 +4473,399 @@ def test_initialized_connections_forgets_collected_connections_and_keeps_unrefer
 
     assert len(tracker) == 0
     assert live not in tracker
+
+
+@pytest.mark.anyio
+async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> None:
+    """BaseSyncDriver and BaseAsyncDriver branch directly on native Arrow methods."""
+
+    class _NativeArrowSyncDriver(_RecordingSyncNativeDriver):
+        def select_to_arrow(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            threshold_rows: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            _ = (threshold_rows, kwargs)
+            self.calls.append(("select_to_arrow", sql, parameters))
+            return pa.table({"id": [1, 2]})
+
+        def stream_arrow_batches(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            batch_size: int = 1024,
+            **kwargs: Any,
+        ) -> Iterator[Any]:
+            _ = kwargs
+            self.calls.append(("stream_arrow_batches", sql, (parameters, batch_size)))
+            return iter(pa.table({"id": [1, 2]}).to_batches(max_chunksize=batch_size))
+
+    class _NativeArrowAsyncDriver(_RecordingAsyncNativeDriver):
+        async def select_to_arrow(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            threshold_rows: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            _ = (threshold_rows, kwargs)
+            self.calls.append(("select_to_arrow", sql, parameters))
+            return pa.table({"id": [3, 4]})
+
+        def stream_arrow_batches(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            batch_size: int = 1024,
+            **kwargs: Any,
+        ) -> AsyncIterator[Any]:
+            _ = kwargs
+            self.calls.append(("stream_arrow_batches", sql, (parameters, batch_size)))
+
+            async def _gen() -> AsyncIterator[Any]:
+                for batch in pa.table({"id": [3, 4]}).to_batches(max_chunksize=batch_size):
+                    yield batch
+
+            return _gen()
+
+    class _CursorOnlySyncConn:
+        def __init__(self) -> None:
+            self._backing = _RecordingSyncNativeDriver(rows=[{"id": 10}], columns=["id"])
+            self.in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> _RecordingSyncCursor:
+            return self._backing.cursor(lazy_begin=lazy_begin)
+
+    class _CursorOnlyAsyncConn:
+        def __init__(self) -> None:
+            self._backing = _RecordingAsyncNativeDriver(rows=[{"id": 20}], columns=["id"])
+            self.in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> _RecordingAsyncCursor:
+            return self._backing.cursor(lazy_begin=lazy_begin)
+
+    sync_native = _NativeArrowSyncDriver()
+    sync_adapter = _SampleSyncAdapter(sync_native)
+    sync_arrow = sync_adapter.select_to_arrow("SELECT id FROM items")
+    assert sync_arrow.rows_affected == 2
+    assert sync_native.calls[0][0] == "select_to_arrow"
+    sync_stream = sync_adapter.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2)
+    assert sync_stream is not None
+
+    sync_fallback = _SampleSyncAdapter(_CursorOnlySyncConn())
+    assert sync_fallback.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2) is None
+    assert sync_fallback.select_to_arrow("SELECT id FROM items").rows_affected == 1
+
+    async_native = _NativeArrowAsyncDriver()
+    async_adapter = _SampleAsyncAdapter(async_native)
+    async_arrow = await async_adapter.select_to_arrow("SELECT id FROM items")
+    assert async_arrow.rows_affected == 2
+    assert async_native.calls[0][0] == "select_to_arrow"
+    async_stream = async_adapter.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2)
+    assert async_stream is not None
+
+    async_fallback = _SampleAsyncAdapter(_CursorOnlyAsyncConn())
+    assert async_fallback.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2) is None
+    assert (await async_fallback.select_to_arrow("SELECT id FROM items")).rows_affected == 1
+
+
+def test_custom_adapter_config_connection_without_begin_returns_none() -> None:
+    """A custom `SyncAdapterConfig` whose `connection_type` omits `begin` leaves `begin()` as a no-op."""
+
+    class _NoTxConnection:
+        def __init__(self, config: Any = None, *, broker: Any = None) -> None:
+            self.config = config
+            self.broker = broker
+
+    class _CustomNoTxConfig(SyncAdapterConfig[dict[str, Any], _NoTxConnection, _NoTxConnection, _SampleSyncAdapter]):
+        dialect: ClassVar[str] = "sqlite"
+        is_async: ClassVar[bool] = False
+        connection_type: ClassVar[type[Any]] = _NoTxConnection
+        _config_cls: ClassVar[type[Any]] = dict
+        _driver_cls: ClassVar[type[Any]] = _NoTxConnection
+        driver_type: ClassVar[type[Any]] = _SampleSyncAdapter
+
+    cfg = _CustomNoTxConfig({}, share_pool=False)
+    with cfg.provide_session() as drv:
+        untyped_drv: Any = drv
+        assert untyped_drv.begin() is None
+        assert untyped_drv.commit() is None
+        assert untyped_drv.rollback() is None
+
+
+@pytest.mark.anyio
+async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_reset_and_unopened() -> None:
+    """Merged MySQL and MSSQL rollback/reset helpers preserve native rollback, SQL fallback, reset, and unopened skip."""
+
+    class _RollbackOnlySyncConn(_TxRecordingSyncNative):
+        def __init__(self) -> None:
+            super().__init__()
+            self._client = object()
+
+    class _RollbackOnlyAsyncConn(_TxRecordingAsyncNative):
+        def __init__(self) -> None:
+            super().__init__()
+            self._client = object()
+
+    class _ExecuteOnlySyncConn:
+        def __init__(self, *, client: Any, closed: bool = False) -> None:
+            self._client = client
+            self.closed = closed
+            self.in_transaction = True
+            self.executed: list[str] = []
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+    class _ExecuteOnlyAsyncConn:
+        def __init__(self, *, client: Any, closed: bool = False) -> None:
+            self._client = client
+            self.closed = closed
+            self.in_transaction = True
+            self.executed: list[str] = []
+
+        async def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+    mysql_sync_rb = _RollbackOnlySyncConn()
+    mysql_sync_rb.begin()
+    mysql_sync_cfg = MySQLSyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_sync_rb,
+    )
+    with pytest.raises(RuntimeError, match="boom"), MySQLSyncConnectionContext(mysql_sync_cfg):
+        raise RuntimeError("boom")
+    assert mysql_sync_rb.rollbacks == 1
+
+    mssql_sync_rb = _RollbackOnlySyncConn()
+    mssql_sync_rb.begin()
+    mssql_sync_cfg = MSSQLSyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_sync_rb,
+    )
+    with pytest.raises(RuntimeError, match="boom"), MSSQLSyncConnectionContext(mssql_sync_cfg):
+        raise RuntimeError("boom")
+    assert mssql_sync_rb.rollbacks == 1
+
+    mysql_async_rb = _RollbackOnlyAsyncConn()
+    await mysql_async_rb.begin()
+    mysql_async_cfg = MySQLAsyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_async_rb,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        async with MySQLAsyncConnectionContext(mysql_async_cfg):
+            raise RuntimeError("boom")
+    assert mysql_async_rb.rollbacks == 1
+
+    mssql_async_rb = _RollbackOnlyAsyncConn()
+    await mssql_async_rb.begin()
+    mssql_async_cfg = MSSQLAsyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_async_rb,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        async with MSSQLAsyncConnectionContext(mssql_async_cfg):
+            raise RuntimeError("boom")
+    assert mssql_async_rb.rollbacks == 1
+
+    mysql_exec_sync = _ExecuteOnlySyncConn(client=object())
+    mysql_exec_sync_cfg = MySQLSyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_exec_sync,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="fail"), MySQLSyncConnectionContext(mysql_exec_sync_cfg):
+        raise ValueError("fail")
+    assert mysql_exec_sync.executed == ["ROLLBACK", "RESET CONNECTION"]
+
+    mssql_exec_sync = _ExecuteOnlySyncConn(client=object())
+    mssql_exec_sync_cfg = MSSQLSyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_exec_sync,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="fail"), MSSQLSyncConnectionContext(mssql_exec_sync_cfg):
+        raise ValueError("fail")
+    assert mssql_exec_sync.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
+
+    mysql_exec_async = _ExecuteOnlyAsyncConn(client=object())
+    mysql_exec_async_cfg = MySQLAsyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_exec_async,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="fail"):
+        async with MySQLAsyncConnectionContext(mysql_exec_async_cfg):
+            raise ValueError("fail")
+    assert mysql_exec_async.executed == ["ROLLBACK", "RESET CONNECTION"]
+
+    mssql_exec_async = _ExecuteOnlyAsyncConn(client=object())
+    mssql_exec_async_cfg = MSSQLAsyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_exec_async,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="fail"):
+        async with MSSQLAsyncConnectionContext(mssql_exec_async_cfg):
+            raise ValueError("fail")
+    assert mssql_exec_async.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
+
+    mysql_unopened_sync = _ExecuteOnlySyncConn(client=None)
+    mysql_unopened_cfg = MySQLSyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_unopened_sync,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="unopened"), MySQLSyncConnectionContext(mysql_unopened_cfg):
+        raise ValueError("unopened")
+    assert mysql_unopened_sync.executed == []
+
+    mssql_closed_sync = _ExecuteOnlySyncConn(client=object(), closed=True)
+    mssql_closed_cfg = MSSQLSyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_closed_sync,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="closed"), MSSQLSyncConnectionContext(mssql_closed_cfg):
+        raise ValueError("closed")
+    assert mssql_closed_sync.executed == []
+
+    mysql_unopened_async = _ExecuteOnlyAsyncConn(client=None)
+    mysql_unopened_async_cfg = MySQLAsyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=mysql_unopened_async,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="unopened"):
+        async with MySQLAsyncConnectionContext(mysql_unopened_async_cfg):
+            raise ValueError("unopened")
+    assert mysql_unopened_async.executed == []
+
+    mssql_closed_async = _ExecuteOnlyAsyncConn(client=object(), closed=True)
+    mssql_closed_async_cfg = MSSQLAsyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=mssql_closed_async,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="closed"):
+        async with MSSQLAsyncConnectionContext(mssql_closed_async_cfg):
+            raise ValueError("closed")
+    assert mssql_closed_async.executed == []
+
+
+@pytest.mark.anyio
+async def test_generic_connection_and_session_contexts_infer_concrete_types_without_boilerplate() -> None:
+    """Generic context bases infer concrete driver types while subclasses define no pass-through init or enter."""
+    context_subclasses: tuple[type[Any], ...] = (
+        BigQuerySyncConnectionContext,
+        BigQueryAsyncConnectionContext,
+        BigQuerySyncSessionContext,
+        BigQueryAsyncSessionContext,
+        DuckDBSyncConnectionContext,
+        DuckDBAsyncConnectionContext,
+        DuckDBSyncSessionContext,
+        DuckDBAsyncSessionContext,
+        MSSQLSyncConnectionContext,
+        MSSQLAsyncConnectionContext,
+        MSSQLSyncSessionContext,
+        MSSQLAsyncSessionContext,
+        MySQLSyncConnectionContext,
+        MySQLAsyncConnectionContext,
+        MySQLSyncSessionContext,
+        MySQLAsyncSessionContext,
+        OracleSyncConnectionContext,
+        OracleAsyncConnectionContext,
+        OracleSyncSessionContext,
+        OracleAsyncSessionContext,
+        PostgresSyncConnectionContext,
+        PostgresAsyncConnectionContext,
+        PostgresSyncSessionContext,
+        PostgresAsyncSessionContext,
+        SpannerSyncConnectionContext,
+        SpannerAsyncConnectionContext,
+        SQLiteSyncConnectionContext,
+        SQLiteAsyncConnectionContext,
+        SQLiteSyncSessionContext,
+        SQLiteAsyncSessionContext,
+    )
+    for cls in context_subclasses:
+        assert "__init__" not in cls.__dict__
+        assert "__enter__" not in cls.__dict__
+        assert "__aenter__" not in cls.__dict__
+
+    sync_mysql = SyncMySQLDriver(MySQLConfig(dsn="mysql://user:pw@127.0.0.1:3306/appdb"))
+    mysql_sync_cfg = MySQLSyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=sync_mysql,
+    )
+    with MySQLSyncConnectionContext(mysql_sync_cfg) as entered_mysql_conn:
+        assert_type(entered_mysql_conn, SyncMySQLDriver)
+        assert entered_mysql_conn is sync_mysql
+    with MySQLSyncSessionContext(mysql_sync_cfg) as entered_mysql_session:
+        assert_type(entered_mysql_session, MySQLSyncDriver)
+        assert isinstance(entered_mysql_session, MySQLSyncDriver)
+
+    async_mysql = AsyncMySQLDriver(MySQLConfig(dsn="mysql://user:pw@127.0.0.1:3306/appdb"))
+    mysql_async_cfg = MySQLAsyncConfig(
+        url="mysql://user:pw@127.0.0.1:3306/appdb",
+        share_pool=False,
+        connection_instance=async_mysql,
+    )
+    async with MySQLAsyncConnectionContext(mysql_async_cfg) as entered_async_mysql_conn:
+        assert_type(entered_async_mysql_conn, AsyncMySQLDriver)
+        assert entered_async_mysql_conn is async_mysql
+    async with MySQLAsyncSessionContext(mysql_async_cfg) as entered_async_mysql_session:
+        assert_type(entered_async_mysql_session, MySQLAsyncDriver)
+        assert isinstance(entered_async_mysql_session, MySQLAsyncDriver)
+
+    sync_mssql = SyncMSSQLDriver(
+        MSSQLConfig(dsn="mssql://sa:pw@127.0.0.1:1433/appdb"),
+        client=cast("Any", _RecordingSyncNativeDriver()),
+    )
+    mssql_sync_cfg = MSSQLSyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=sync_mssql,
+    )
+    with MSSQLSyncConnectionContext(mssql_sync_cfg) as entered_mssql_conn:
+        assert_type(entered_mssql_conn, SyncMSSQLDriver)
+        assert entered_mssql_conn is sync_mssql
+    with MSSQLSyncSessionContext(mssql_sync_cfg) as entered_mssql_session:
+        assert_type(entered_mssql_session, MSSQLSyncDriver)
+        assert isinstance(entered_mssql_session, MSSQLSyncDriver)
+
+    async_mssql = AsyncMSSQLDriver(
+        MSSQLConfig(dsn="mssql://sa:pw@127.0.0.1:1433/appdb"),
+        client=cast("Any", _RecordingAsyncNativeDriver()),
+    )
+    mssql_async_cfg = MSSQLAsyncConfig(
+        url="mssql://sa:pw@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=async_mssql,
+    )
+    async with MSSQLAsyncConnectionContext(mssql_async_cfg) as entered_async_mssql_conn:
+        assert_type(entered_async_mssql_conn, AsyncMSSQLDriver)
+        assert entered_async_mssql_conn is async_mssql
+    async with MSSQLAsyncSessionContext(mssql_async_cfg) as entered_async_mssql_session:
+        assert_type(entered_async_mssql_session, MSSQLAsyncDriver)
+        assert isinstance(entered_async_mssql_session, MSSQLAsyncDriver)

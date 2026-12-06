@@ -383,7 +383,6 @@ class BaseSyncDriver(SyncDriverAdapterBase):
 
     dialect: Any = "generic"
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
-    _prefer_row_arrow_fallback: ClassVar[bool] = False
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
         "native_only",
@@ -815,7 +814,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
 
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> SyncRowStream[dict[str, Any]] | None:
         """Return a native chunked `SyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
-        if self._prefer_row_arrow_fallback or not callable(getattr(self.connection, "stream_arrow_batches", None)):
+        if not callable(getattr(self.connection, "stream_arrow_batches", None)):
             return None
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         sql, params = self._compiled_sql(statement, effective_config)
@@ -866,7 +865,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
     ) -> ArrowResult:
         """Execute a query returning zero-copy `ArrowCursor` / PyArrow structures wrapped in `ArrowResult`."""
         arrow_fn = getattr(self.connection, "select_to_arrow", None)
-        if not self._prefer_row_arrow_fallback and callable(arrow_fn):
+        if callable(arrow_fn):
             sql_statement = self.prepare_statement(
                 statement,
                 parameters,
@@ -1136,7 +1135,6 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
 
     dialect: Any = "generic"
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
-    _prefer_row_arrow_fallback: ClassVar[bool] = False
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
         "native_only",
@@ -1303,7 +1301,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
 
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> AsyncRowStream[dict[str, Any]] | None:
         """Return a native chunked `AsyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
-        if self._prefer_row_arrow_fallback or not callable(getattr(self.connection, "stream_arrow_batches", None)):
+        if not callable(getattr(self.connection, "stream_arrow_batches", None)):
             return None
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         sql, params = self._compiled_sql(statement, effective_config)
@@ -1354,7 +1352,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
     ) -> ArrowResult:
         """Execute an async query returning zero-copy `ArrowCursor` / PyArrow structures wrapped in `ArrowResult`."""
         arrow_fn = getattr(self.connection, "select_to_arrow", None)
-        if not self._prefer_row_arrow_fallback and callable(arrow_fn):
+        if callable(arrow_fn):
             sql_statement = self.prepare_statement(
                 statement,
                 parameters,
@@ -1617,6 +1615,9 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
         return BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
 
 
+_MISSING: Any = object()
+
+
 def _record_exit_exception(primary: BaseException | None, secondary: BaseException, label: str) -> BaseException:
     """Promote `secondary` or chain it onto `primary` via `add_note`."""
     if primary is None:
@@ -1625,7 +1626,98 @@ def _record_exit_exception(primary: BaseException | None, secondary: BaseExcepti
     return primary
 
 
-class _AdapterSyncConnectionContext:
+def _is_unopened_native_driver(conn: Any, *, check_closed: bool = False) -> bool:
+    """Return whether `conn` is an unopened (or optionally closed) lazy native driver."""
+    return getattr(conn, "_client", _MISSING) is None or (check_closed and bool(getattr(conn, "closed", False)))
+
+
+def _rollback_connection_sync(
+    conn: Any,
+    *,
+    rollback_sql: str = "ROLLBACK",
+    check_closed: bool = False,
+) -> None:
+    """Roll back any active synchronous transaction on `conn`."""
+    in_tx = getattr(conn, "in_transaction", False)
+    if callable(in_tx):
+        in_tx = in_tx()
+    if not in_tx:
+        return
+    rollback_fn = getattr(conn, "rollback", None)
+    if callable(rollback_fn):
+        rollback_fn()
+        return
+    execute_fn = getattr(conn, "execute", None)
+    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+        execute_fn(rollback_sql)
+
+
+def _reset_connection_sync(
+    conn: Any,
+    statement: str,
+    *,
+    check_closed: bool = False,
+) -> None:
+    """Reset session state synchronously via driver reset hook or `statement`."""
+    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+    if callable(reset_fn):
+        reset_fn()
+        return
+    execute_fn = getattr(conn, "execute", None)
+    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+        execute_fn(statement)
+
+
+async def _rollback_connection_async(
+    conn: Any,
+    *,
+    rollback_sql: str = "ROLLBACK",
+    check_closed: bool = False,
+) -> None:
+    """Roll back any active asynchronous transaction on `conn` under cancellation shielding."""
+    in_tx = getattr(conn, "in_transaction", False)
+    if callable(in_tx):
+        in_tx = in_tx()
+    if not in_tx:
+        return
+    rollback_fn = getattr(conn, "rollback", None)
+    if callable(rollback_fn):
+        with CancelScope(shield=True):
+            res = rollback_fn()
+            if inspect.isawaitable(res):
+                await res
+        return
+    execute_fn = getattr(conn, "execute", None)
+    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+        with CancelScope(shield=True):
+            res = execute_fn(rollback_sql)
+            if inspect.isawaitable(res):
+                await res
+
+
+async def _reset_connection_async(
+    conn: Any,
+    statement: str,
+    *,
+    check_closed: bool = False,
+) -> None:
+    """Reset session state asynchronously via driver reset hook or `statement` under cancellation shielding."""
+    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+    if callable(reset_fn):
+        with CancelScope(shield=True):
+            res = reset_fn()
+            if inspect.isawaitable(res):
+                await res
+        return
+    execute_fn = getattr(conn, "execute", None)
+    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+        with CancelScope(shield=True):
+            res = execute_fn(statement)
+            if inspect.isawaitable(res):
+                await res
+
+
+class _AdapterSyncConnectionContext[ConnectionT]:
     """Default synchronous connection context manager for `SyncAdapterConfig`."""
 
     __slots__ = (
@@ -1720,7 +1812,7 @@ class _AdapterSyncConnectionContext:
             if self._config.connection_instance is conn:
                 self._config.connection_instance = None
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> ConnectionT:
         """Acquire a native connection or tenant lease and run initialization hooks."""
         lease = self._config._create_tenant_lease()
         if lease is not None:
@@ -1754,7 +1846,7 @@ class _AdapterSyncConnectionContext:
         self._connection = self._unwrap_connection(raw_conn)
         try:
             self._connection = self._on_acquire(self._connection)
-            return self._connection
+            return cast("ConnectionT", self._connection)
         except BaseException as exc:
             if self._strict_cleanup:
                 self._cleanup_enter_failure(exc)
@@ -1831,12 +1923,12 @@ class _AdapterSyncConnectionContext:
         return suppressed
 
 
-class _AdapterSyncSessionContext:
+class _AdapterSyncSessionContext[DriverT]:
     """Default synchronous session context manager creating a fresh driver per session entry."""
 
     __slots__ = ("_args", "_config", "_conn_ctx", "_connection", "_driver", "_kwargs", "_statement_config")
 
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = _AdapterSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = _AdapterSyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
     _strict_cleanup: ClassVar[bool] = False
 
@@ -1852,7 +1944,7 @@ class _AdapterSyncSessionContext:
         self._args = args
         self._statement_config = statement_config
         self._kwargs = kwargs
-        self._conn_ctx: _AdapterSyncConnectionContext | None = None
+        self._conn_ctx: _AdapterSyncConnectionContext[Any] | None = None
         self._connection: Any = None
         self._driver: Any = None
 
@@ -1871,7 +1963,7 @@ class _AdapterSyncSessionContext:
         """Return whether uncommitted driver transactions should roll back on session exit."""
         return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> DriverT:
         """Acquire a leased connection and instantiate a fresh prepared driver."""
         conn_ctx = self._connection_context_type(self._config, *self._args, **self._kwargs)
         self._connection = conn_ctx.__enter__()
@@ -1886,7 +1978,7 @@ class _AdapterSyncSessionContext:
             )
             self._driver = driver
             self._driver = self._config._prepare_driver(driver)
-            return self._driver
+            return cast("DriverT", self._driver)
         except BaseException as exc:
             if self._strict_cleanup:
                 try:
@@ -1982,7 +2074,7 @@ class _AdapterSyncSessionContext:
         return suppressed
 
 
-class _AdapterAsyncConnectionContext:
+class _AdapterAsyncConnectionContext[ConnectionT]:
     """Default asynchronous connection context manager for `AsyncAdapterConfig`."""
 
     __slots__ = (
@@ -2087,7 +2179,7 @@ class _AdapterAsyncConnectionContext:
             if self._config.connection_instance is conn:
                 self._config.connection_instance = None
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> ConnectionT:
         """Asynchronously acquire a native connection or tenant lease and run initialization hooks."""
         lease = self._config._create_tenant_lease()
         if lease is not None:
@@ -2122,7 +2214,7 @@ class _AdapterAsyncConnectionContext:
         self._connection = self._unwrap_connection(raw_conn)
         try:
             self._connection = await self._on_acquire(self._connection)
-            return self._connection
+            return cast("ConnectionT", self._connection)
         except BaseException as exc:
             if self._strict_cleanup:
                 await self._cleanup_aenter_failure(exc)
@@ -2203,12 +2295,12 @@ class _AdapterAsyncConnectionContext:
         return suppressed
 
 
-class _AdapterAsyncSessionContext:
+class _AdapterAsyncSessionContext[DriverT]:
     """Default asynchronous session context manager creating a fresh driver per session entry."""
 
     __slots__ = ("_args", "_config", "_conn_ctx", "_connection", "_driver", "_kwargs", "_statement_config")
 
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = _AdapterAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = _AdapterAsyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
     _strict_cleanup: ClassVar[bool] = False
 
@@ -2224,7 +2316,7 @@ class _AdapterAsyncSessionContext:
         self._args = args
         self._statement_config = statement_config
         self._kwargs = kwargs
-        self._conn_ctx: _AdapterAsyncConnectionContext | None = None
+        self._conn_ctx: _AdapterAsyncConnectionContext[Any] | None = None
         self._connection: Any = None
         self._driver: Any = None
 
@@ -2243,7 +2335,7 @@ class _AdapterAsyncSessionContext:
         """Return whether uncommitted driver transactions should roll back on session exit."""
         return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> DriverT:
         """Asynchronously acquire a leased connection and instantiate a fresh prepared driver."""
         conn_ctx = self._connection_context_type(self._config, *self._args, **self._kwargs)
         self._connection = await conn_ctx.__aenter__()
@@ -2258,7 +2350,7 @@ class _AdapterAsyncSessionContext:
             )
             self._driver = driver
             self._driver = self._config._prepare_driver(driver)
-            return self._driver
+            return cast("DriverT", self._driver)
         except BaseException as exc:
             if self._strict_cleanup:
                 try:

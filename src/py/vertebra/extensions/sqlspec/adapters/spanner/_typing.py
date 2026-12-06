@@ -20,6 +20,12 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
     from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSpannerDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSpannerDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+
 __all__ = (
     "SpannerAsyncConnectionContext",
     "SpannerAsyncSessionContext",
@@ -242,14 +248,11 @@ async def _reset_session_async(conn: Any) -> None:
         conn._in_transaction = False
 
 
-class SpannerSyncConnectionContext(_AdapterSyncConnectionContext):
+class SpannerSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native Spanner drivers or tenant leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Spanner"
-
-    def __init__(self, config: SpannerSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _unwrap_connection(self, raw_conn: Any) -> Any:
         return _unwrap_sync_connection(raw_conn)
@@ -264,18 +267,12 @@ class SpannerSyncConnectionContext(_AdapterSyncConnectionContext):
     def _reset_conn(self, conn: Any) -> None:
         _reset_session_sync(conn)
 
-    def __enter__(self) -> SyncSpannerDriver:
-        return cast("SyncSpannerDriver", super().__enter__())
 
-
-class SpannerAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class SpannerAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring native Spanner drivers or tenant leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Spanner"
-
-    def __init__(self, config: SpannerAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _unwrap_connection(self, raw_conn: Any) -> Any:
         adapt_fn = getattr(self._config, "_adapt_async_connection", None)
@@ -290,9 +287,6 @@ class SpannerAsyncConnectionContext(_AdapterAsyncConnectionContext):
 
     async def _reset_conn(self, conn: Any) -> None:
         await _reset_session_async(conn)
-
-    async def __aenter__(self) -> AsyncSpannerDriver:
-        return cast("AsyncSpannerDriver", await super().__aenter__())
 
 
 class SpannerSyncSessionContext:

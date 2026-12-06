@@ -6,7 +6,7 @@ import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
@@ -24,8 +24,17 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
     from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSQLiteDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSQLiteDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[SQLiteSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[SQLiteAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "SQLiteAsyncConnectionContext",
@@ -252,14 +261,11 @@ async def _reset_sqlite_connection_async(conn: Any, config: Any) -> None:
                 await stmt_res
 
 
-class SQLiteSyncConnectionContext(_AdapterSyncConnectionContext):
+class SQLiteSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "SQLite"
-
-    def __init__(self, config: SQLiteSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _on_first_acquire(self, conn: Any) -> None:
         statements = _build_connection_pragmas(self._config)
@@ -269,18 +275,12 @@ class SQLiteSyncConnectionContext(_AdapterSyncConnectionContext):
     def _reset_conn(self, conn: Any) -> None:
         _reset_sqlite_connection_sync(conn, self._config)
 
-    def __enter__(self) -> SyncSQLiteDriver:
-        return cast("SyncSQLiteDriver", super().__enter__())
 
-
-class SQLiteAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "SQLite"
-
-    def __init__(self, config: SQLiteAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _on_first_acquire(self, conn: Any) -> None:
         statements = _build_connection_pragmas(self._config)
@@ -290,27 +290,18 @@ class SQLiteAsyncConnectionContext(_AdapterAsyncConnectionContext):
     async def _reset_conn(self, conn: Any) -> None:
         await _reset_sqlite_connection_async(conn, self._config)
 
-    async def __aenter__(self) -> AsyncSQLiteDriver:
-        return cast("AsyncSQLiteDriver", await super().__aenter__())
 
-
-class SQLiteSyncSessionContext(_AdapterSyncSessionContext):
+class SQLiteSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `SQLiteSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = SQLiteSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
     _engine_label: ClassVar[str] = "SQLite"
 
-    def __enter__(self) -> SQLiteSyncDriver:
-        return cast("SQLiteSyncDriver", super().__enter__())
 
-
-class SQLiteAsyncSessionContext(_AdapterAsyncSessionContext):
+class SQLiteAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `SQLiteAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = SQLiteAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
     _engine_label: ClassVar[str] = "SQLite"
-
-    async def __aenter__(self) -> SQLiteAsyncDriver:
-        return cast("SQLiteAsyncDriver", await super().__aenter__())

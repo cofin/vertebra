@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
 from anyio import CancelScope
 
@@ -18,8 +18,17 @@ from vertebra.extensions.sqlspec._driver import (
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, SyncBigQueryDriver
-    from vertebra.extensions.sqlspec.adapters.bigquery.config import BigQueryAsyncConfig, BigQuerySyncConfig
     from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncBigQueryDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncBigQueryDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[BigQuerySyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[BigQueryAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "BigQueryAsyncConnectionContext",
@@ -219,14 +228,11 @@ async def _reset_session_async(conn: Any) -> None:
             conn._in_transaction = False
 
 
-class BigQuerySyncConnectionContext(_AdapterSyncConnectionContext):
+class BigQuerySyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "BigQuery"
-
-    def __init__(self, config: BigQuerySyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _on_acquire(self, conn: Any) -> Any:
         _ensure_connected_sync(conn)
@@ -238,18 +244,12 @@ class BigQuerySyncConnectionContext(_AdapterSyncConnectionContext):
     def _reset_conn(self, conn: Any) -> None:
         _reset_session_sync(conn)
 
-    def __enter__(self) -> SyncBigQueryDriver:
-        return cast("SyncBigQueryDriver", super().__enter__())
 
-
-class BigQueryAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "BigQuery"
-
-    def __init__(self, config: BigQueryAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _on_acquire(self, conn: Any) -> Any:
         await _ensure_connected_async(conn)
@@ -261,27 +261,18 @@ class BigQueryAsyncConnectionContext(_AdapterAsyncConnectionContext):
     async def _reset_conn(self, conn: Any) -> None:
         await _reset_session_async(conn)
 
-    async def __aenter__(self) -> AsyncBigQueryDriver:
-        return cast("AsyncBigQueryDriver", await super().__aenter__())
 
-
-class BigQuerySyncSessionContext(_AdapterSyncSessionContext):
+class BigQuerySyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `BigQuerySyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = BigQuerySyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = BigQuerySyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
 
-    def __enter__(self) -> BigQuerySyncDriver:
-        return cast("BigQuerySyncDriver", super().__enter__())
 
-
-class BigQueryAsyncSessionContext(_AdapterAsyncSessionContext):
+class BigQueryAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `BigQueryAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = BigQueryAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
-
-    async def __aenter__(self) -> BigQueryAsyncDriver:
-        return cast("BigQueryAsyncDriver", await super().__aenter__())

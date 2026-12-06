@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
@@ -17,9 +17,19 @@ from vertebra.extensions.sqlspec._driver import (
 )
 
 if TYPE_CHECKING:
+    from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
     from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
-    from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
     from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncPostgreSQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncPostgreSQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[PostgresSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[PostgresAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "PostgresAsyncConnectionContext",
@@ -179,15 +189,12 @@ async def _reset_connection_async(conn: Any) -> None:
                 await res
 
 
-class PostgresSyncConnectionContext(_AdapterSyncConnectionContext):
+class PostgresSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring and releasing PostgreSQL leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "PostgreSQL"
     _run_on_connection_create: ClassVar[bool] = False
-
-    def __init__(self, config: PostgresSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn)
@@ -196,15 +203,12 @@ class PostgresSyncConnectionContext(_AdapterSyncConnectionContext):
         _reset_connection_sync(conn)
 
 
-class PostgresAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class PostgresAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring and releasing PostgreSQL leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "PostgreSQL"
     _run_on_connection_create: ClassVar[bool] = False
-
-    def __init__(self, config: PostgresAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn)
@@ -213,23 +217,17 @@ class PostgresAsyncConnectionContext(_AdapterAsyncConnectionContext):
         await _reset_connection_async(conn)
 
 
-class PostgresSyncSessionContext(_AdapterSyncSessionContext):
+class PostgresSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager yielding a fresh `PostgresSyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = PostgresSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = PostgresSyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
 
-    def __enter__(self) -> PostgresSyncDriver:
-        return cast("PostgresSyncDriver", super().__enter__())
 
-
-class PostgresAsyncSessionContext(_AdapterAsyncSessionContext):
+class PostgresAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `PostgresAsyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = PostgresAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = PostgresAsyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
-
-    async def __aenter__(self) -> PostgresAsyncDriver:
-        return cast("PostgresAsyncDriver", await super().__aenter__())

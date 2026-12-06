@@ -32,8 +32,19 @@ from vertebra.typing import ImproperConfigurationError
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from vertebra.db.adapters.oracle import AsyncOracleDriver, SyncOracleDriver
     from vertebra.extensions.sqlspec.adapters.oracle.config import OracleAsyncConfig, OracleSyncConfig
     from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncOracleDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncOracleDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[OracleSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[OracleAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "OracleAccessToken",
@@ -369,15 +380,12 @@ async def _apply_release_async(conn: Any, config: OracleAsyncConfig) -> None:
             await _exec_async(conn, sql, params)
 
 
-class OracleSyncConnectionContext(_AdapterSyncConnectionContext):
+class OracleSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Oracle"
     _run_on_connection_create: ClassVar[bool] = True
-
-    def __init__(self, config: OracleSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _on_first_acquire(self, conn: Any) -> None:
         session_cb = getattr(self._config.driver_config, "session_callback", None)
@@ -419,15 +427,12 @@ class OracleSyncConnectionContext(_AdapterSyncConnectionContext):
         _apply_release_sync(conn, self._config)
 
 
-class OracleAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class OracleAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Oracle"
     _run_on_connection_create: ClassVar[bool] = True
-
-    def __init__(self, config: OracleAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _on_first_acquire(self, conn: Any) -> None:
         session_cb = getattr(self._config.driver_config, "session_callback", None)
@@ -469,11 +474,11 @@ class OracleAsyncConnectionContext(_AdapterAsyncConnectionContext):
         await _apply_release_async(conn, self._config)
 
 
-class OracleSyncSessionContext(_AdapterSyncSessionContext):
+class OracleSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager yielding a fresh `OracleSyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = OracleSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = OracleSyncConnectionContext
     _engine_label: ClassVar[str] = "Oracle"
 
     def _driver_in_transaction(self, driver: Any) -> bool:
@@ -491,15 +496,12 @@ class OracleSyncSessionContext(_AdapterSyncSessionContext):
             or self._config.driver_features.get("session_context_hook") is not None
         )
 
-    def __enter__(self) -> OracleSyncDriver:
-        return cast("OracleSyncDriver", super().__enter__())
 
-
-class OracleAsyncSessionContext(_AdapterAsyncSessionContext):
+class OracleAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `OracleAsyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = OracleAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = OracleAsyncConnectionContext
     _engine_label: ClassVar[str] = "Oracle"
 
     def _driver_in_transaction(self, driver: Any) -> bool:
@@ -516,9 +518,6 @@ class OracleAsyncSessionContext(_AdapterAsyncSessionContext):
             super()._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
             or self._config.driver_features.get("session_context_hook") is not None
         )
-
-    async def __aenter__(self) -> OracleAsyncDriver:
-        return cast("OracleAsyncDriver", await super().__aenter__())
 
 
 class OracleSyncSessionlessTransactionContext:
