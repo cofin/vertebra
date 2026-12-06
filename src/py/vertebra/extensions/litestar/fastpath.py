@@ -190,7 +190,7 @@ class FastPath:
         body: bytes | None = None,
     ) -> tuple[int, Sequence[tuple[bytes, bytes]], bytes | memoryview] | None:
         """Attempt to dispatch the request directly via the compiled fastpath routes."""
-        if self._app is None and hasattr(scope, "get"):
+        if self._app is None:
             app_candidate = scope.get("litestar_app") or scope.get("app")
             if app_candidate is not None:
                 cand_state = getattr(app_candidate, "state", None)
@@ -209,11 +209,11 @@ class FastPath:
         if table is None or not table.routes:
             return None
 
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
 
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:
@@ -317,14 +317,14 @@ async def dispatch_handler_direct(
     preseed_scope_body(scope, body)
     request = compiled.request_class(scope=scope, receive=receive, send=send)
     scope["connection"] = request
-    raw_method = scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]
+    raw_method = scope.get("method", "GET")
     method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
 
     try:
         async with contextlib.AsyncExitStack() as exit_stack:
             if compiled.has_injection_setup:
                 create_di_ctx = getattr(compiled.route_handler, "_create_di_request_context", None)
-                app_obj = (scope.get("litestar_app") or scope.get("app")) if hasattr(scope, "get") else None
+                app_obj = scope.get("litestar_app") or scope.get("app")
                 dep_context = getattr(app_obj, "dependency_context", None) if app_obj is not None else None
                 if callable(create_di_ctx) and dep_context is not None:
                     di_ctx: Any = create_di_ctx(dep_context, scope)
@@ -557,7 +557,7 @@ def _can_pathsend_file_response(asgi_response: Any, *, scope: Any, method: str) 
     adapter = getattr(asgi_response, "adapter", None)
     if adapter is not None and not _is_default_local_filesystem(adapter):
         return False
-    raw_headers = scope.get("headers") if hasattr(scope, "get") else None
+    raw_headers = scope.get("headers")
     if raw_headers:
         for raw_k, _ in raw_headers:
             key_lower = raw_k.lower() if isinstance(raw_k, bytes) else str(raw_k).lower().encode("latin-1")
@@ -1035,7 +1035,7 @@ async def _resolve_request_body(
 ) -> bytes:
     if body is not None:
         return body
-    state_obj = scope.get("state") if hasattr(scope, "get") else None
+    state_obj = scope.get("state")
     if state_obj is not None and hasattr(state_obj, "get"):
         conn_state = state_obj.get("_ls_connection_state")
         preseeded: Any = getattr(conn_state, "body", Empty) if conn_state is not None else Empty
@@ -1064,7 +1064,7 @@ async def _execute_direct_signature_plan(
         kwargs[name] = path_params[name]
 
     if plan.query_params:
-        raw_qs = scope.get("query_string", b"") if hasattr(scope, "get") else scope["query_string"]
+        raw_qs = scope.get("query_string", b"")
         if isinstance(raw_qs, bytes | bytearray):
             qs_str = raw_qs.decode("latin-1")
         elif isinstance(raw_qs, memoryview):
@@ -1202,8 +1202,6 @@ def _serialize_litestar_response(
 
 
 async def _close_scope_upload_files(scope: Any) -> None:
-    if not hasattr(scope, "get"):
-        return
     state_obj = scope.get("state")
     if state_obj is None or not hasattr(state_obj, "get"):
         return

@@ -102,7 +102,7 @@ class FastAPIOffloadMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         """Handle HTTP offload and FastPath dispatch before falling back to FastAPI's router."""
-        scope_type = scope.get("type") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type")
         if scope_type != "http":
             await self._next_app(scope, receive, send)
             return
@@ -111,13 +111,13 @@ class FastAPIOffloadMiddleware:
         config = self._plugin.config
         fastpath = self._plugin.fastpath
         mount_prefix = fastpath._mount_prefix if fastpath is not None else ""
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, mount_prefix)
-        raw_headers = scope.get("headers") if hasattr(scope, "get") else None
-        cors_active = plan is not None and plan.cors is not None and config.offload_cors
+        raw_headers = scope.get("headers")
+        cors_spec = plan.cors if (plan is not None and config.offload_cors) else None
 
-        if cors_active and plan is not None and plan.cors is not None and method == "OPTIONS":
-            preflight = evaluate_cors_preflight(plan.cors, raw_headers, method=method)
+        if cors_spec is not None and method == "OPTIONS":
+            preflight = evaluate_cors_preflight(cors_spec, raw_headers, method=method)
             if preflight is not None:
                 status_code, str_headers = preflight
                 encoded = _encode_str_headers(str_headers)
@@ -133,8 +133,8 @@ class FastAPIOffloadMiddleware:
             and path == plan.openapi.schema_path
         ):
             status_code, str_headers, body = evaluate_openapi_cache_request(plan.openapi, raw_headers)
-            if cors_active and plan.cors is not None:
-                cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+            if cors_spec is not None:
+                cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                 if cors_headers:
                     str_headers = _append_missing_str_headers(str_headers, cors_headers)
             if method == "HEAD":
@@ -145,11 +145,7 @@ class FastAPIOffloadMiddleware:
             await send_asgi_direct(send, status_code, encoded, body)
             return
 
-        already_attempted = (
-            scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath)
-            if (fastpath is not None and hasattr(scope, "get"))
-            else False
-        )
+        already_attempted = scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath) if fastpath is not None else False
         if fastpath is not None and config.enable_fastpath_bypass and not already_attempted:
             response_started = False
 
@@ -157,8 +153,8 @@ class FastAPIOffloadMiddleware:
                 nonlocal response_started
                 if isinstance(message, dict) and message.get("type") == "http.response.start":
                     response_started = True
-                    if cors_active and plan is not None and plan.cors is not None:
-                        cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+                    if cors_spec is not None:
+                        cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                         if cors_headers:
                             base_hdrs: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
                             message = {**message, "headers": _append_missing_byte_headers(base_hdrs, cors_headers)}
@@ -169,8 +165,8 @@ class FastAPIOffloadMiddleware:
             result = await fastpath.dispatch(scope, receive, _tracked_send)
             if result is not None:
                 status_code, resp_headers, resp_body = result
-                if cors_active and plan is not None and plan.cors is not None:
-                    cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+                if cors_spec is not None:
+                    cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                     if cors_headers:
                         resp_headers = _append_missing_byte_headers(resp_headers, cors_headers)
                 await send_asgi_direct(send, status_code, resp_headers, resp_body)

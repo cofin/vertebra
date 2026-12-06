@@ -156,11 +156,12 @@ class FastPath:
         if table is None or not table.routes:
             return None
 
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
 
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        raw_method = scope.get("method", "GET")
+        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:
@@ -193,6 +194,7 @@ class FastPath:
                 receive=receive,
                 send=send,
                 sync_to_thread=self._sync_to_thread,
+                method=method,
             )
         except Exception as exc:
             if self._app is not None and getattr(self._app, "debug", False):
@@ -238,14 +240,16 @@ async def dispatch_handler_direct(
     receive: Any,
     send: Any,
     sync_to_thread: bool = False,
+    method: str | None = None,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a middleware-free Starlette endpoint with pre-seeded Request._body."""
     if compiled.is_asgi_endpoint:
         await cast("Awaitable[Any]", compiled.endpoint(scope, receive, send))
         return None
 
-    raw_method = scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]
-    method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
+    if method is None:
+        raw_method = scope.get("method", "GET")
+        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
     req_cls = get_starlette_request_cls()
     request = req_cls(scope, receive=receive, send=send)
     preseed_request_body(scope, request, body)

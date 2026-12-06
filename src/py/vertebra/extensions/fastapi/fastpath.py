@@ -255,11 +255,11 @@ class FastPath:
         if table is None or not table.routes:
             return None
 
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
 
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:
@@ -339,7 +339,7 @@ async def dispatch_handler_direct(
         native_req = req_fn()
         scope["vertebra_request"] = native_req
 
-    raw_qs = scope.get("query_string", b"") if hasattr(scope, "get") else b""
+    raw_qs = scope.get("query_string", b"")
     qs_text = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
     query_map: dict[str, str] = dict(parse_qsl(qs_text, keep_blank_values=True)) if qs_text else {}
 
