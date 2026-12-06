@@ -23,7 +23,7 @@ from vertebra.utils.serializers import ZeroCopyCodecRegistry
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from vertebra._vertebra import Headers, Request
+    from vertebra._vertebra import Request
     from vertebra.framework.params._declaration import ParamDeclaration
     from vertebra.framework.params._markers import ParameterKwarg, ParamKey
     from vertebra.utils.serializers import TypeAdapterPlan
@@ -171,7 +171,7 @@ class RequestParams:
             headers = request.headers
             if len(header_decls) == 1:
                 wire_name, key, field_name, decl = header_decls[0]
-                header_val = _lookup_header(headers, wire_name)
+                header_val = headers.get(wire_name)
                 if header_val is not None:
                     if field_name is None:
                         result[key] = header_val
@@ -180,7 +180,7 @@ class RequestParams:
                 elif field_name is None:
                     result[key] = _resolve_missing_skip_validation(decl)
             else:
-                _assign_map(header_decls, _build_header_map(headers), raw, result)
+                _assign_map(header_decls, headers.as_dict(), raw, result)
 
         cookie_decls = self._cookie_decls
         if cookie_decls:
@@ -226,7 +226,7 @@ class RequestParams:
         if target_type is RawBody or target_type in _RAW_BUFFER_TYPES:
             if target_type is memoryview:
                 return request.body_view
-            raw_bytes = _extract_raw_body_bytes(request)
+            raw_bytes = bytes(request.body_view)
             if target_type is bytearray:
                 return bytearray(raw_bytes)
             return raw_bytes
@@ -236,7 +236,7 @@ class RequestParams:
 
         effective_media = decl.media_type or _lookup_request_content_type(request)
 
-        if _is_request_body_empty(request):
+        if len(request.body_view) == 0:
             if decl.has_default:
                 return decl.default if decl.default_factory is None else decl.default_factory()
             if _allows_none(target_type):
@@ -244,7 +244,7 @@ class RequestParams:
 
         try:
             if "x-www-form-urlencoded" in effective_media:
-                raw_bytes = _extract_raw_body_bytes(request)
+                raw_bytes = bytes(request.body_view)
                 form_dict = dict(parse_qsl(raw_bytes.decode("utf-8"), keep_blank_values=True))
                 if decl.skip_validation or target_type is Any:
                     return form_dict
@@ -525,11 +525,6 @@ def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
     return out
 
 
-def _lookup_header(headers: Headers, lower_key: str) -> str | None:
-    """Case-insensitively look up a header value from a native Headers collection."""
-    return headers.get(lower_key)
-
-
 def _lookup_request_content_type(request: Request | None) -> str:
     """Return the request Content-Type header or the default ``application/json`` media type."""
     if request is None:
@@ -537,28 +532,13 @@ def _lookup_request_content_type(request: Request | None) -> str:
     return request.headers.get("content-type") or _DEFAULT_BODY_MEDIA_TYPE
 
 
-def _build_header_map(headers: Headers) -> dict[str, str]:
-    """Normalize a native Headers collection into a lowercase-keyed dictionary."""
-    return headers.as_dict()
-
-
 def _extract_cookies(request: Request) -> dict[str, str]:
     """Extract cookies from the native request Cookie header."""
     cookies: dict[str, str] = {}
-    cookie_header = _lookup_header(request.headers, "cookie")
+    cookie_header = request.headers.get("cookie")
     if cookie_header:
         for part in cookie_header.split(";"):
             if "=" in part:
                 k, v = part.split("=", 1)
                 cookies[k.strip()] = v.strip()
     return cookies
-
-
-def _extract_raw_body_bytes(request: Request) -> bytes:
-    """Read raw body bytes from ``request.body_view``."""
-    return bytes(request.body_view)
-
-
-def _is_request_body_empty(request: Request) -> bool:
-    """Return True when the request carries zero body bytes."""
-    return len(request.body_view) == 0

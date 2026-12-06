@@ -22,7 +22,6 @@ from vertebra.framework.security._principal import (
     SecurityContext,
 )
 from vertebra.framework.security._surface import (
-    MCPSurfaceMiddleware,
     _decode_request_raw_path,
     _find_cookie,
     _forwarded_hop,
@@ -40,7 +39,6 @@ if TYPE_CHECKING:
     from vertebra.framework.security._surface import _NormalizedExcludePatterns
 
 __all__ = (
-    "MCPSurfaceMiddleware",
     "SecurityPlugin",
     "collect_guard_security_keys",
 )
@@ -150,6 +148,7 @@ class SecurityPlugin(InitPlugin):
         self._jwks_audience = None if verifier_has_audience else self._config.jwt_audience
 
         iap_entries: list[tuple[str, str, Any]] = []
+        identity_mod: Any = None
         self._owns_iap_sources = False
         if iap_source is not None:
             header_name = str(getattr(iap_source, "header_name", "x-goog-iap-jwt-assertion")).lower()
@@ -181,12 +180,14 @@ class SecurityPlugin(InitPlugin):
 
         self._iap_sources: tuple[tuple[str, str, Any], ...] = tuple(iap_entries)
         self._iap_source: Any | None = self._iap_sources[0][2] if self._iap_sources else None
-        self._identity_request_type: Any = (
-            ensure_module("vertebra.agent.core.identity").IdentityRequest if self._iap_sources else None
-        )
-        self._lowered_headers_type: Any = (
-            ensure_module("vertebra.agent.core.context").LoweredHeaders if self._iap_sources else None
-        )
+        if self._iap_sources:
+            if identity_mod is None:
+                identity_mod = ensure_module("vertebra.agent.core.identity")
+            self._identity_request_type: Any = identity_mod.IdentityRequest
+            self._lowered_headers_type: Any = ensure_module("vertebra.agent.core.context").LoweredHeaders
+        else:
+            self._identity_request_type = None
+            self._lowered_headers_type = None
 
     @property
     def config(self) -> SecurityConfig:
@@ -543,13 +544,6 @@ class SecurityPlugin(InitPlugin):
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
         return Principal.from_jwt(authenticated) if authenticated is not None else None
-
-    @staticmethod
-    def _is_excluded_path(path: str, exclude_paths: tuple[str, ...]) -> bool:
-        """Return True when normalized path matches an exclusion or falls under a ``*`` prefix."""
-        if not path or not exclude_paths:
-            return False
-        return _matches_excluded_path(path, _normalize_exclude_patterns(exclude_paths))
 
     @staticmethod
     def _alias_security_context(ctx: TypeDependency[SecurityContext]) -> SecurityContext:
