@@ -58,13 +58,14 @@ from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
     Guard,
+    IapConfig,
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
     PermissionDeniedError,
     Principal,
     RateLimitConfig,
-    RateLimiter,
+    RateLimitGuard,
     SecurityConfig,
     SecurityContext,
     SecurityPlugin,
@@ -368,7 +369,7 @@ def test_wasm_module_config_and_litestar_mcp_optional_dependency(
 
 
 def test_guard_requires_and_security_middleware() -> None:
-    """Verify compiled Guard.requires, CsrfMiddleware signed token validation, and RateLimiter token bucket."""
+    """Verify compiled Guard.requires, CsrfMiddleware signed token validation, and RateLimitGuard token bucket."""
     principal = Principal(
         subject="admin-42",
         tenant_id="tenant-corp",
@@ -401,10 +402,12 @@ def test_guard_requires_and_security_middleware() -> None:
     assert csrf.verify_request("POST", {"x-csrf-token": "bad"}, {"vtb_csrf": token}) is False
     assert csrf.verify_request("POST", {}, {"vtb_csrf": token}) is False
 
-    limiter = RateLimiter(RateLimitConfig(requests_per_window=2, window_seconds=60))
+    limiter = RateLimitGuard(capacity=2, refill_rate=2 / 60)
     assert limiter.allow("client-1") is True
     assert limiter.allow("client-1") is True
     assert limiter.allow("client-1") is False
+    assert limiter.remaining("client-1") == 0
+    assert limiter.reset_after("client-1") > 0.0
     assert limiter.allow("client-2") is True
 
 
@@ -799,7 +802,7 @@ async def test_security_plugin_guards_csrf_and_rate_limit(
         assert "csrf_middleware" not in app.state
 
     if enable_rate_limit:
-        assert isinstance(plugin.rate_limiter, RateLimiter)
+        assert isinstance(plugin.rate_limiter, RateLimitGuard)
         assert app.state["rate_limiter"] is plugin.rate_limiter
     else:
         assert plugin.rate_limiter is None
@@ -1517,47 +1520,23 @@ def test_csrf_config_with_empty_secret_is_rejected(build: Any) -> None:
         build(CsrfConfig(secret=""))
 
 
-@pytest.mark.parametrize(
-    ("elapsed_seconds", "expected"),
-    [
-        pytest.param(0.0, [False, False, False], id="no-time-no-refill"),
-        pytest.param(29.0, [False, False, False], id="partial-token"),
-        pytest.param(31.0, [True, False, False], id="one-token"),
-        pytest.param(3600.0, [True, True, False], id="refill-capped-at-capacity"),
-    ],
-)
-def test_rate_limiter_refills_at_configured_rate_up_to_capacity(elapsed_seconds: float, expected: list[bool]) -> None:
-    """RateLimiter refills requests_per_window tokens per window_seconds and never exceeds capacity."""
-    limiter = RateLimiter(RateLimitConfig(requests_per_window=2, window_seconds=60))
-    assert [limiter.allow("client", now=100.0) for _ in range(3)] == [True, True, False]
-    later = 100.0 + elapsed_seconds
-    assert [limiter.allow("client", now=later) for _ in range(3)] == expected
-
-
-def test_rate_limiter_shares_one_overflow_bucket_at_max_keys_and_drops_idle_keys() -> None:
-    """At max_keys, untracked keys draw from one shared bucket until a window passes and idle keys are dropped."""
-    limiter = RateLimiter(RateLimitConfig(requests_per_window=1, window_seconds=60, max_keys=2))
-    assert [limiter.allow(key, now=0.0) for key in ("a", "b")] == [True, True]
-    assert [limiter.allow(key, now=1.0) for key in ("c", "d", "a")] == [True, False, False]
-    assert [limiter.allow(key, now=61.5) for key in ("c", "d")] == [True, True]
-    assert [limiter.allow(key, now=61.5) for key in ("e", "f")] == [True, False]
-    limiter.reset()
-    assert limiter.allow("f", now=61.5) is True
+def test_rate_limit_guard_refills_up_to_capacity_over_real_time() -> None:
+    """RateLimitGuard refills tokens at refill_rate and caps available tokens at capacity."""
+    limiter = RateLimitGuard(capacity=2, refill_rate=50.0)
+    assert [limiter.allow("client") for _ in range(3)] == [True, True, False]
+    assert limiter.remaining("client") == 0
+    assert limiter.reset_after("client") > 0.0
+    time.sleep(0.06)
+    assert limiter.remaining("client") == 2
+    assert limiter.reset_after("client") == 0.0
+    assert [limiter.allow("client") for _ in range(3)] == [True, True, False]
 
 
 @pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
-@pytest.mark.parametrize(
-    "build",
-    [
-        pytest.param(RateLimiter, id="limiter"),
-        pytest.param(lambda rate_limit: SecurityPlugin(SecurityConfig(rate_limit=rate_limit)), id="plugin"),
-    ],
-)
-def test_rate_limit_config_values_below_one_are_rejected(field_name: str, build: Any) -> None:
-    """Building a limiter, directly or through the plugin, fails for a non-positive limit, window, hop count, or key bound."""
-    config = msgspec.structs.replace(RateLimitConfig(), **{field_name: 0})
+def test_rate_limit_config_values_below_one_are_rejected(field_name: str) -> None:
+    """Constructing RateLimitConfig fails for a non-positive limit, window, hop count, or key bound."""
     with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
-        build(config)
+        msgspec.structs.replace(RateLimitConfig(), **{field_name: 0})
 
 
 def _limited_route(rate_limit: RateLimitConfig, path: str = "/limited") -> Any:
@@ -1740,15 +1719,19 @@ def test_security_plugin_iap_source_populates_principal(
     assert spec.invoker(Request.from_parts("GET", "/iap-me", b"", headers=headers)) == expected
 
 
-def test_security_plugin_iap_rejects_invalid_assertion_and_requires_audience() -> None:
-    """An unverifiable IAP assertion is a 401, and enable_iap without jwt_audience is a configuration error."""
+def test_security_plugin_iap_rejects_invalid_assertion_and_configures_iap() -> None:
+    """An unverifiable IAP assertion is a 401, and SecurityConfig.iap wires an IAP identity source."""
     spec = _iap_route(SecurityPlugin(iap_source=_StubIapSource()))
     forged = Request.from_parts("GET", "/iap-me", b"", headers=[("x-goog-iap-jwt-assertion", "forged")])
     with pytest.raises(NotAuthorizedException) as exc_info:
         spec.invoker(forged)
     assert exc_info.value.status_code == 401
-    with pytest.raises(ValueError, match=r"requires SecurityConfig\.jwt_audience"):
-        SecurityPlugin(SecurityConfig(enable_iap=True))
+    configured = SecurityPlugin(SecurityConfig(iap=IapConfig(audience="/projects/12345/global/backendServices/67890")))
+    assert configured.iap_source is not None
+    configured_spec = _iap_route(configured)
+    with pytest.raises(NotAuthorizedException) as configured_exc:
+        configured_spec.invoker(forged)
+    assert configured_exc.value.status_code == 401
 
 
 @pytest.mark.anyio
@@ -1764,7 +1747,7 @@ async def test_security_plugin_async_context_verifies_iap_assertion_on_a_worker_
 
 
 def test_security_plugin_instance_on_two_apps_enforces_one_limiter_and_csrf_middleware() -> None:
-    """A SecurityPlugin registered on two apps exposes and enforces the same RateLimiter and CsrfMiddleware on both."""
+    """A SecurityPlugin registered on two apps exposes and enforces the same RateLimitGuard and CsrfMiddleware on both."""
     plugin = SecurityPlugin(
         SecurityConfig(
             csrf=CsrfConfig(secret=_CSRF_SECRET),

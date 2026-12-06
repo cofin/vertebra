@@ -89,7 +89,7 @@
       members: false
       summary: false
 
-::: vertebra.framework.queues.base.QueueService
+::: vertebra.framework.queues.service.QueueService
     options:
       heading_level: 3
 
@@ -110,7 +110,7 @@
 
 ## Queue Backends
 
-::: vertebra.framework.queues.base.MemoryQueueBackend
+::: vertebra.framework.queues.memory.MemoryQueueBackend
     options:
       heading_level: 3
 

@@ -25,7 +25,6 @@ from vertebra.framework.queues._resp import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra._valkey import AsyncValkeyClient, SyncValkeyClient
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
         SyncValkeyNotificationSource,
@@ -39,13 +38,44 @@ __all__ = (
 )
 
 
+class ValkeyQueueBackend(RESPStreamQueueBackend):
+    """Distributed task queue backend powered by Valkey Streams and Sorted Sets."""
+
+    __slots__ = ()
+
+    _DIALECT: ClassVar[RESPQueueDialect] = VALKEY_QUEUE_DIALECT
+
+    def __init__(
+        self,
+        config: QueueConfig | QueueBackendSettings | None = None,
+        *,
+        client: AsyncRESPStreamClient | None = None,
+        sync_client: SyncRESPStreamClient | None = None,
+        notification_source: AsyncValkeyNotificationSource | None = None,
+        sync_notification_source: SyncValkeyNotificationSource | None = None,
+    ) -> None:
+        """Bind the queue backend to Valkey Streams clients and notification sources."""
+        super().__init__(
+            config,
+            client=client,
+            sync_client=sync_client,
+            notification_source=notification_source,
+            sync_notification_source=sync_notification_source,
+        )
+
+    @classmethod
+    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
+        return _ValkeyStreamAdapter(client)
+
+    @classmethod
+    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
+        return _SyncValkeyStreamAdapter(client)
+
+
 class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncValkeyClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: AsyncValkeyClient) -> None:
-        super().__init__(client)
 
     async def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -79,18 +109,13 @@ class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
 
     async def aclose(self) -> None:
         """Close client connection."""
-        res = self._client.aclose()
-        if hasattr(res, "__await__"):
-            await res
+        await self._client.aclose()
 
 
 class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
     """Adapter bridging SyncValkeyClient to the SyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: SyncValkeyClient) -> None:
-        super().__init__(client)
 
     def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -105,40 +130,3 @@ class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
         """Add members to sorted set."""
         member_seq: list[tuple[bytes | str, float]] = [(_decode_str(k), float(v)) for k, v in mapping.items()]
         return int(self._client.zadd(key, member_seq))
-
-
-class ValkeyQueueBackend(RESPStreamQueueBackend):
-    """Distributed task queue backend powered by Valkey Streams and Sorted Sets."""
-
-    _DIALECT: ClassVar[RESPQueueDialect] = VALKEY_QUEUE_DIALECT
-
-    __slots__ = ()
-
-    def __init__(
-        self,
-        config: QueueConfig | QueueBackendSettings | None = None,
-        *,
-        client: AsyncRESPStreamClient | None = None,
-        sync_client: SyncRESPStreamClient | None = None,
-        notification_source: AsyncValkeyNotificationSource | None = None,
-        sync_notification_source: SyncValkeyNotificationSource | None = None,
-    ) -> None:
-        """Bind the queue backend to Valkey Streams clients and notification sources."""
-        super().__init__(
-            config,
-            client=client,
-            sync_client=sync_client,
-            notification_source=notification_source,
-            sync_notification_source=sync_notification_source,
-        )
-
-    @classmethod
-    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _ValkeyStreamAdapter(client)
-
-    @classmethod
-    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
-        return _SyncValkeyStreamAdapter(client)
-
-
-_ = (_PROMOTE_SCHEDULED_LUA, _RENEW_LEASE_LUA)

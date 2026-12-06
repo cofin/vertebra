@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Framework Package"
 description: "Remove over-checking, twin code, the test-only queue executor path, and compat names from src/py/vertebra/framework/, optimize params and DI hot paths, and split security.py, params.py, and queues/base.py."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,13 +16,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: ch02-framework:t01
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: ac968dab
+last_reviewed_commit: ac968dab
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
+updated_at: "2026-12-06T10:58:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
-verified: []
+verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T10:58:00Z"
+    commit: ac968dab
 tags:
   - cleanup
   - framework
@@ -50,14 +53,14 @@ sources:
     resource: src/py/vertebra/_vertebra.pyi
     title: "Native Request, Headers, JWTGuard, and RateLimiter stubs"
   - id: security-module
-    resource: src/py/vertebra/framework/security.py
+    resource: src/py/vertebra/framework/security/__init__.py
     title: "Guards, CSRF, rate limiting, JWT, JWKS, and SecurityPlugin"
   - id: params-module
-    resource: src/py/vertebra/framework/params.py
+    resource: src/py/vertebra/framework/params/__init__.py
     title: "Parameter markers, declarations, and request extraction"
   - id: queues-base
     resource: src/py/vertebra/framework/queues/base.py
-    title: "Queue structs, memory backend, and QueueService"
+    title: "Queue structs, config, and backend protocols"
 ---
 
 # Framework Package (`ch02-framework`)
@@ -183,7 +186,7 @@ These checks guard untrusted input or documented behavior and stay:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/10 files documented]`
+`[10/10 files documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -245,27 +248,27 @@ All PA rows are approved, so PA cuts (`t07`, `t10`, `t11`, `t08`, `t09`) run dir
 
 ### Logic Cuts & Approved Public Changes
 
-- [ ] ch02-framework:t01 — Collapse params extraction loops and optimize request param lookup (tasks/t01-params-extraction-loops.md)
-- [ ] ch02-framework:t02 — Replace dunder readback with a typed route-layer record (tasks/t02-route-layer-record.md)
-- [ ] ch02-framework:t03 — Share security twins and precompute per-request data (tasks/t03-security-twins-precompute.md)
-- [ ] ch02-framework:t04 — Share DI seed/kwarg code and add lock-free cell fast path (tasks/t04-di-twins-hint-resolution.md)
-- [ ] ch02-framework:t05 — Make queue and email factories table-driven (tasks/t05-backend-transport-factories.md)
-- [ ] ch02-framework:t06 — Share RESP adapter members and narrow suppress blocks (tasks/t06-resp-queue-adapters.md)
-- [ ] ch02-framework:t13 — Cut R1, R2, and R3 sites in stores, dev, and inertia (tasks/t13-audit-web-modules.md)
-- [ ] ch02-framework:t07 — Type request readers to native Request (PA-04) (tasks/t07-native-request-readers.md)
-- [ ] ch02-framework:t10 — Remove enable_iap, refill_rate_per_sec, and Native aliases (PA-06) (tasks/t10-remove-compat-names.md)
-- [ ] ch02-framework:t11 — Keep only the native rate limiter with native remaining/reset_after (PA-07) (tasks/t11-native-rate-limiting.md)
-- [ ] ch02-framework:t08 — Remove the SQL queue executor path (PA-05) (tasks/t08-remove-queue-executor.md)
-- [ ] ch02-framework:t09 — Raise on corrupt queue payloads and SigV4 failures (PA-08) (tasks/t09-raise-payload-sigv4.md)
+- [x] [5dff50d5] ch02-framework:t01 — Collapse params extraction loops and optimize request param lookup (tasks/t01-params-extraction-loops.md)
+- [x] [8db602d5] ch02-framework:t02 — Replace dunder readback with a typed route-layer record (tasks/t02-route-layer-record.md)
+- [x] [04d70ecb] ch02-framework:t03 — Share security twins and precompute per-request data (tasks/t03-security-twins-precompute.md)
+- [x] [d948255f] ch02-framework:t04 — Share DI seed/kwarg code and add lock-free cell fast path (tasks/t04-di-twins-hint-resolution.md)
+- [x] [2b11bf1c] ch02-framework:t05 — Make queue and email factories table-driven (tasks/t05-backend-transport-factories.md)
+- [x] [8c4aab91] ch02-framework:t06 — Share RESP adapter members and narrow suppress blocks (tasks/t06-resp-queue-adapters.md)
+- [x] [09b847c5] ch02-framework:t13 — Cut R1, R2, and R3 sites in stores, dev, and inertia (tasks/t13-audit-web-modules.md)
+- [x] [9dc90a5a] ch02-framework:t07 — Type request readers to native Request (PA-04) (tasks/t07-native-request-readers.md)
+- [x] [8286dbdd] ch02-framework:t10 — Remove enable_iap, refill_rate_per_sec, and Native aliases (PA-06) (tasks/t10-remove-compat-names.md)
+- [x] [9105c898] ch02-framework:t11 — Keep only the native rate limiter with native remaining/reset_after (PA-07) (tasks/t11-native-rate-limiting.md)
+- [x] [5f2b1ed8] ch02-framework:t08 — Remove the SQL queue executor path (PA-05) (tasks/t08-remove-queue-executor.md)
+- [x] [a3b57741] ch02-framework:t09 — Raise on corrupt queue payloads and SigV4 failures (PA-08) (tasks/t09-raise-payload-sigv4.md)
 
 ### Splits, Layout, and Docs
 
-- [ ] ch02-framework:t14 — Split security.py into package security/ (tasks/t14-split-security-package.md)
-- [ ] ch02-framework:t15 — Split params.py into package params/ (tasks/t15-split-params-package.md)
-- [ ] ch02-framework:t16 — Split queues/base.py into base, memory, and service modules (PA-30) (tasks/t16-split-queues-base.md)
-- [ ] ch02-framework:t17 — Reorder top-level framework modules and trim docstrings (tasks/t17-layout-top-level.md)
-- [ ] ch02-framework:t18 — Reorder framework subpackages and trim docstrings (tasks/t18-layout-subpackages.md)
-- [ ] ch02-framework:t19 — Update docs, changelog, and knowledge paths for chapter 2 (tasks/t19-docs-changelog.md)
+- [x] [f8fcdac8] ch02-framework:t14 — Split security.py into package security/ (tasks/t14-split-security-package.md)
+- [x] [86e200b6] ch02-framework:t15 — Split params.py into package params/ (tasks/t15-split-params-package.md)
+- [x] [a84669c6] ch02-framework:t16 — Split queues/base.py into base, memory, and service modules (PA-30) (tasks/t16-split-queues-base.md)
+- [x] [d46258ea] ch02-framework:t17 — Reorder top-level framework modules and trim docstrings (tasks/t17-layout-top-level.md)
+- [x] [b9e73c65] ch02-framework:t18 — Reorder framework subpackages and trim docstrings (tasks/t18-layout-subpackages.md)
+- [x] [e1595a6b] ch02-framework:t19 — Update docs, changelog, and knowledge paths for chapter 2 (tasks/t19-docs-changelog.md)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -278,7 +281,7 @@ Hot-path tasks also run `make bench-micro` before and after their change. Full M
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 18 tasks are `pending` (0 `blocked`, 0 `deferred`). Execution starts with `t01`, `t02`, `t03`, `t04`, `t05`, `t06`, and `t13` once `ch01-server-runtime` completes; `t11` requires `ch08-rust-runtime:t25` (native `remaining`/`reset_after`).
+All 18 tasks in `ch02-framework` are `completed` and reviewed at `ac968dab`. `ruff`, `mypy` (68 files), `pyright`, full framework/caller pytest (`1,833 passed, 1 skipped`), `baseline check --baseline pre-cleanup`, and dual independent reviews pass.
 
 Provenance: [^product-guidelines], [^workflow], [^queues-base].
 
@@ -288,6 +291,6 @@ Provenance: [^product-guidelines], [^workflow], [^queues-base].
 [^product-guidelines]: `.agents/bundles/product/product-guidelines.md` — Naming, layout, and hot-path rules.
 [^workflow]: `.agents/bundles/knowledge/workflow.md` — Fast Chapter Gate and Makefile targets.
 [^native-stub]: `src/py/vertebra/_vertebra.pyi` — Native Request, Headers, JWTGuard, and RateLimiter stubs.
-[^security-module]: `src/py/vertebra/framework/security.py` — Guards, CSRF, rate limiting, JWT, JWKS, and SecurityPlugin.
-[^params-module]: `src/py/vertebra/framework/params.py` — Parameter markers, declarations, and request extraction.
-[^queues-base]: `src/py/vertebra/framework/queues/base.py` — Queue structs, memory backend, and QueueService.
+[^security-module]: `src/py/vertebra/framework/security/__init__.py` — Guards, CSRF, rate limiting, JWT, JWKS, and SecurityPlugin.
+[^params-module]: `src/py/vertebra/framework/params/__init__.py` — Parameter markers, declarations, and request extraction.
+[^queues-base]: `src/py/vertebra/framework/queues/base.py` — Queue structs, config, and backend protocols.

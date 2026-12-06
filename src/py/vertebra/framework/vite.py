@@ -82,17 +82,17 @@ class ViteBridge:
 
     @property
     def config(self) -> ViteConfig:
-        """Return the ``ViteConfig``."""
+        """Active ``ViteConfig`` controlling manifest and dev-server resolution."""
         return self._config
 
     @property
     def manifest(self) -> AssetManifest | None:
-        """Return the loaded ``AssetManifest`` when available."""
+        """Loaded ``AssetManifest``, or None when unavailable."""
         return self._manifest
 
     @property
     def early_hints(self) -> EarlyHintsSpec:
-        """Return the most recently resolved ``EarlyHintsSpec``."""
+        """Most recently resolved ``EarlyHintsSpec`` for 103 Early Hints emission."""
         return self._early_hints
 
     def hmr_client_tag(self, *, csp_nonce: str | None = None) -> str:
@@ -167,12 +167,12 @@ class VitePlugin(InitPlugin):
 
     @property
     def bridge(self) -> ViteBridge:
-        """Return the managed ViteBridge instance."""
+        """Managed ``ViteBridge`` instance registered for this plugin."""
         return self._bridge
 
     @property
     def config(self) -> ViteConfig:
-        """Return the active ViteConfig."""
+        """Active ``ViteConfig`` from the managed ``ViteBridge``."""
         return self._bridge.config
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -194,10 +194,6 @@ class VitePlugin(InitPlugin):
             Provider.value(self._bridge, key=self._dependency_key, scope="app"),
         )
         return app_config
-
-
-_VITE_BRIDGES: dict[str, ViteBridge] = {}
-_DEFAULT_VITE_BRIDGE = ViteBridge()
 
 
 def register_vite_bridge(bridge: ViteBridge, name: str = "default") -> ViteBridge:
@@ -283,3 +279,7 @@ def get_vertebra_client_vite_aliases() -> dict[str, str]:
             target_file = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
         aliases[alias_key] = str(target_file)
     return aliases
+
+
+_VITE_BRIDGES: dict[str, ViteBridge] = {}
+_DEFAULT_VITE_BRIDGE = ViteBridge()

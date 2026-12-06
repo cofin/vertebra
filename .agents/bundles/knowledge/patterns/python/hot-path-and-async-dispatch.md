@@ -44,9 +44,9 @@ sources:
   - id: src-server-responses-py
     resource: src/py/vertebra/server/_responses.py
     title: "Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/_responses.py)"
-  - id: src-framework-params-py
-    resource: src/py/vertebra/framework/params.py
-    title: "Unified parameter markers and one-shot RequestParams compiler (src/py/vertebra/framework/params.py)"
+  - id: src-framework-params-request-py
+    resource: src/py/vertebra/framework/params/_request.py
+    title: "One-shot RequestParams compiler (src/py/vertebra/framework/params/_request.py)"
   - id: src-framework-di-context-py
     resource: src/py/vertebra/framework/di/_context.py
     title: "DIContext scoped resolution and solve_sync_fast (src/py/vertebra/framework/di/_context.py)"
@@ -99,7 +99,7 @@ Python worker code on the request hot path ([`worker.py`](../../../../../src/py/
 
 ## 1. Startup Signature Caching (`HandlerSpec` / `compile_handler_spec`)
 
-Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../src/py/vertebra/server/_handler_spec.py) (pre-compiled at worker startup via `compile_handler_table(handlers, exception_context=...)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../src/py/vertebra/framework/params.py)[^src-framework-params-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, pre-merged per-route `ExceptionDispatchContext`, and a specialized invoker closure once:
+Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../src/py/vertebra/server/_handler_spec.py) (pre-compiled at worker startup via `compile_handler_table(handlers, exception_context=...)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../src/py/vertebra/framework/params/_request.py)[^src-framework-params-request-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, pre-merged per-route `ExceptionDispatchContext`, and a specialized invoker closure once:
 
 - **Zero-Argument & Typed `Request` Seed Specialization**: Zero-argument handlers (`_invoke_no_args`) and single typed `Request` seed handlers (`invoker=handler`) dispatch directly without `dict`/`kwargs` packing or per-request context allocation.
 - **Flattened Async Fast Path**: `async def` handlers without DI or guards compile to `_invoke_async_no_di_flat`, validating parameters in one shot via `RequestParams.extract_and_validate(request, path_map)` and returning the handler coroutine directly without an extra wrapper coroutine.
@@ -156,7 +156,7 @@ Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py]
 [^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Batch partitioning and dispatch execution (src/py/vertebra/server/_dispatch.py).
 [^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/_handler_spec.py).
 [^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/_responses.py).
-[^src-framework-params-py]: `src/py/vertebra/framework/params.py` — Unified parameter markers and one-shot `RequestParams` compiler.
+[^src-framework-params-request-py]: `src/py/vertebra/framework/params/_request.py` — One-shot `RequestParams` compiler (`compile_request_params`).
 [^src-framework-di-context-py]: `src/py/vertebra/framework/di/_context.py` — `DIContext` scoped resolution and `solve_sync_fast`.
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).
 [^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Python implementation module (src/py/vertebra/server/_fastpath.py).

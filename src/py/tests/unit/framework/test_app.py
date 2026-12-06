@@ -45,7 +45,7 @@ from vertebra.framework.di import (
 )
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
-from vertebra.framework.procedures import Procedure, ProcedureRouter, query
+from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     JWKSConfig,
@@ -59,7 +59,7 @@ from vertebra.framework.security import (
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import dispatch_batch, partition_batch
 from vertebra.server._handler_spec import compile_handler_table
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
 
 
 def test_handler_id_stability_same_method_path_same_id() -> None:
@@ -929,10 +929,12 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
 
     limiter = RateLimitGuard(capacity=2, refill_rate=0.0)
     assert limiter.remaining("k1") == 2
+    assert limiter.reset_after("k1") == 0.0
     assert limiter.allow("k1") is True
     assert limiter.remaining("k1") == 1
     assert limiter.allow("k1") is True
     assert limiter.allow("k1") is False
+    assert limiter.remaining("k1") == 0
     assert limiter.reset_after("k1") == float("inf")
 
     secret = b"test-token-placeholder-secret-32-bytes"
@@ -1351,3 +1353,51 @@ def test_vertebra_openapi_config_enables_docs_and_uses_vertebra_qualnames() -> N
     app.register(ping_rpc)
     rpc_id = _make_handler_id("POST", "/_rpc/ping_rpc")
     assert app.handler_index[rpc_id].handler_name == "Vertebra.rpc_ping_rpc"
+
+
+@pytest.mark.anyio
+async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests() -> None:
+    """Mounted RPC handlers decode JSON and gRPC native Requests and frame gRPC responses."""
+
+    class EchoInput(msgspec.Struct, frozen=True):
+        message: str
+
+    class EchoOutput(msgspec.Struct, frozen=True):
+        reply: str
+
+    app = Vertebra()
+
+    @mutation()
+    async def echo_rpc(payload: EchoInput) -> EchoOutput:
+        return EchoOutput(reply=f"echo:{payload.message}")
+
+    app.register(echo_rpc)
+
+    json_handler = app._handlers[_make_handler_id("POST", "/_rpc/echo_rpc")]
+    json_req = Request.from_parts(
+        "POST",
+        "/_rpc/echo_rpc",
+        encode_json_bytes({"message": "hi"}),
+        request_id=10,
+        headers=[("content-type", "application/json")],
+    )
+    assert await json_handler(json_req) == EchoOutput(reply="echo:hi")
+
+    grpc_handler = app._handlers[_make_handler_id("POST", "/vertebra.rpc.ProcedureService/echo_rpc")]
+    grpc_frame = bytes(encode_grpc_frame_into(EchoInput(message="hello"), format="application/grpc+json"))
+    grpc_req = Request.from_parts(
+        "POST",
+        "/vertebra.rpc.ProcedureService/echo_rpc",
+        grpc_frame,
+        request_id=23,
+        headers=[("content-type", "application/grpc+json")],
+    )
+    grpc_resp = await grpc_handler(grpc_req)
+    assert isinstance(grpc_resp, Response)
+    assert grpc_resp.status == 200
+    assert grpc_resp.request_id == 23
+    assert (b"content-type", b"application/grpc+json") in grpc_resp.headers
+    assert (b"grpc-status", b"0") in grpc_resp.headers
+    assert decode_grpc_frame(grpc_resp.body, target_type=EchoOutput, format="application/grpc+json") == EchoOutput(
+        reply="echo:hello"
+    )

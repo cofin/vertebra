@@ -33,12 +33,15 @@ sources:
   - id: src-framework-di-init-py
     resource: src/py/vertebra/framework/di/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/di/__init__.py)"
-  - id: src-framework-params-py
-    resource: src/py/vertebra/framework/params.py
-    title: "Python implementation module (src/py/vertebra/framework/params.py)"
-  - id: src-framework-security-py
-    resource: src/py/vertebra/framework/security.py
-    title: "Python implementation module (src/py/vertebra/framework/security.py)"
+  - id: src-framework-params-init-py
+    resource: src/py/vertebra/framework/params/__init__.py
+    title: "Python implementation module (src/py/vertebra/framework/params/__init__.py)"
+  - id: src-framework-security-init-py
+    resource: src/py/vertebra/framework/security/__init__.py
+    title: "Python implementation module (src/py/vertebra/framework/security/__init__.py)"
+  - id: src-framework-security-plugin-py
+    resource: src/py/vertebra/framework/security/plugin.py
+    title: "Python implementation module (src/py/vertebra/framework/security/plugin.py)"
   - id: src-framework-autowire-py
     resource: src/py/vertebra/framework/autowire.py
     title: "Python implementation module (src/py/vertebra/framework/autowire.py)"
@@ -123,6 +126,18 @@ sources:
   - id: test-framework-oauth-pkce
     resource: src/py/tests/unit/framework/test_oauth_pkce.py
     title: "OAuth discovery single-flight, backoff, stale-window, and event-loop tests"
+  - id: passkeys
+    resource: src/py/vertebra/framework/auth/passkeys.py
+    title: "PasskeyService WebAuthn registration and authentication (src/py/vertebra/framework/auth/passkeys.py)"
+  - id: oauth
+    resource: src/py/vertebra/framework/auth/oauth.py
+    title: "OAuth 2.1 / OIDC client and native handoff (src/py/vertebra/framework/auth/oauth.py)"
+  - id: associations
+    resource: src/py/vertebra/framework/auth/associations.py
+    title: "Apple and Android app association manifests (src/py/vertebra/framework/auth/associations.py)"
+  - id: identity-verification
+    resource: src/py/tests/integration/framework/test_passkey_browser.py
+    title: "Browser passkey and OAuth identity verification tests (src/py/tests/integration/framework/test_passkey_browser.py)"
 ---
 
 # Framework Subdomains
@@ -144,8 +159,8 @@ sources:
 | Subdomain | Key Symbols | Responsibility |
 |---|---|---|
 | [`di/`](../../../../../src/py/vertebra/framework/di/__init__.py)[^src-framework-di-init-py] | `Provider`, `provide`, `ProviderPlan`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`, `Scope` | Litestar 3.0 compatible hierarchical dependency injection across `app`, `request`, and `handler` scopes with immutable frozen `DIRegistry` plans, captive-dependency and cycle checks, divergence validation, `DIContext.solve_sync_fast`, and sync/async generator teardown. |
-| [`params.py`](../../../../../src/py/vertebra/framework/params.py)[^src-framework-params-py] | `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, `SkipValidation`, `RequestParams` | Unified parameter and body marker system with startup one-shot `msgspec.Struct` compilation (`compile_request_params`) shared by HTTP dispatch, OpenAPI generation, and codegen. |
-| [`security.py`](../../../../../src/py/vertebra/framework/security.py)[^src-framework-security-py] | `SecurityConfig`, `SecurityContext`, `Principal`, `AuthenticatedPrincipal`, `Guard`, `JWTAuthGuard`, `JWKSConfig`, `JWKSVerifier`, `CsrfConfig`, `RateLimitConfig`, `RateLimitGuard` | Declarative guards (`requires_role`, `requires_scope`, `requires_tenant`, `requires_capability`), CSRF signing, token-bucket rate limiting, HS256 JWT verification, and cached `JWKSVerifier` inbound Bearer verification with single-flight `kid` key rotation (`alg != "none"`, `iss`/`aud`/`exp`). |
+| [`params/`](../../../../../src/py/vertebra/framework/params/__init__.py)[^src-framework-params-init-py] | `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, `SkipValidation`, `RequestParams` | Unified parameter and body marker system with startup one-shot `msgspec.Struct` compilation (`compile_request_params`) shared by HTTP dispatch, OpenAPI generation, and codegen. |
+| [`security/`](../../../../../src/py/vertebra/framework/security/__init__.py)[^src-framework-security-init-py] | `SecurityConfig`, `SecurityContext`, `Principal`, `AuthenticatedPrincipal`, `Guard`, `JWTAuthGuard`, `JWKSConfig`, `JWKSVerifier`, `CsrfConfig`, `RateLimitConfig`, `RateLimitGuard` | Declarative guards (`requires_role`, `requires_scope`, `requires_tenant`, `requires_capability`), CSRF signing, token-bucket rate limiting, HS256 JWT verification, and cached `JWKSVerifier` inbound Bearer verification with single-flight `kid` key rotation (`alg != "none"`, `iss`/`aud`/`exp`). |
 | [`autowire.py`](../../../../../src/py/vertebra/framework/autowire.py)[^src-framework-autowire-py] | `AutowireConfig`, `AutowireLoader` | Convention-based package scanning (`discover_controllers`, `discover_services`, `register_all`) that discovers and registers controllers, routers, and services. |
 | [`procedures.py`](../../../../../src/py/vertebra/framework/procedures.py)[^src-framework-procedures-py] | `ProcedureRouter`, `Procedure`, `ProcedureKind`, `query`, `mutation`, `subscription` | RPC-style typed procedures with DI and guards bridging directly into TypeScript client codegen (`build/codegen/procedures.py`). |
 
@@ -172,7 +187,7 @@ sources:
 | `AutowirePlugin` | [`framework/autowire.py`](../../../../../src/py/vertebra/framework/autowire.py) | `InitPlugin` | Scans `AutowireConfig.domain_packages`, registers discovered services as `Provider(svc_cls, key=svc_cls, kind="type", scope=service_scope)` dependencies, stores `autowire_loader`, and registers discovered controllers. |
 | `QueuePlugin` | [`framework/queues/plugin.py`](../../../../../src/py/vertebra/framework/queues/plugin.py)[^src-framework-queues-plugin-py] | `InitPlugin` | Wires `QueueService` into `app_config.state`, registers `tasks=[...]`, binds `QueueService` to the app DI container (`on_app_ready`), registers `TypeDependency[QueueService]` + `queue_service`, and appends `service.close` to `on_shutdown`. One plugin instance serves one application; binding it to a second raises `ImproperConfigurationError`. |
 | `ChannelsPlugin` | [`framework/channels.py`](../../../../../src/py/vertebra/framework/channels.py) | `InitPlugin` | Constructs `ChannelsBackend`, stores it in `app_config.state`, registers `TypeDependency[ChannelsBackend]` / `TypeDependency[ChannelBus]` + `channels`, and wires `aclose`/`close` on shutdown. |
-| `SecurityPlugin` | [`framework/security.py`](../../../../../src/py/vertebra/framework/security.py) | `InitPlugin` | Registers `SecurityConfig`, `JWTAuthGuard`, `JWKSConfig`/`JWKSVerifier`, Cloud Run IAP (`enable_iap`), `exclude_paths`-aware CSRF and rate-limit guards (`TooManyRequestsException` + `Retry-After`), and `SecurityContext` / `Principal` DI providers. |
+| `SecurityPlugin` | [`framework/security/plugin.py`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] | `InitPlugin` | Registers `SecurityConfig`, `JWTAuthGuard`, `JWKSConfig`/`JWKSVerifier`, Cloud Run IAP (`iap=IapConfig(...)`), `exclude_paths`-aware CSRF and rate-limit guards (`TooManyRequestsException` + `Retry-After`), and `SecurityContext` / `Principal` DI providers. |
 | `PasskeyPlugin` / `OAuthPlugin` / `AppAssociationsPlugin` | [`framework/auth/`](../../../../../src/py/vertebra/framework/auth/oauth.py)[^src-framework-auth-oauth-py] | `InitPlugin` | Registers `PasskeyService`, `OAuthClient`, and `AppAssociations` in `state` and DI and publishes Apple/Android well-known discovery manifests with ETags. `OAuthPlugin` appends `OAuthClient.aclose` to `on_shutdown`; `PasskeyPlugin` never closes its store. |
 | `StoragePlugin` / `StoresPlugin` | [`framework/storage.py`](../../../../../src/py/vertebra/framework/storage.py)[^src-framework-storage-py] / [`framework/stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] | `InitPlugin` | Registers named sync/async object stores (`SyncStorageRegistry`, `AsyncStorageRegistry`) and key-value stores (`BaseKeyValueStore`, `app.stores`) in DI and shutdown cleanup. `StoragePlugin` keys are `storage` / `sync_storage` for the default alias and `<alias>_storage` / `<alias>_sync_storage` for the others; `StoresPlugin` keys are `<name>_store`. |
 | `InertiaPlugin` / `SSRPlugin` / `HTMXPlugin` / `VitePlugin` | [`framework/htmx.py`](../../../../../src/py/vertebra/framework/htmx.py)[^src-framework-htmx-py] / [`framework/ssr/`](../../../../../src/py/vertebra/framework/ssr/__init__.py)[^src-framework-ssr-init-py] / [`framework/vite.py`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py] | `InitPlugin` | Registers Inertia v3 native route negotiation, QuickJS/sidecar SSR pools, request-scoped `HTMXRequest` + native `HTMXResponse` dispatch, and `ViteBridge` helpers. |
@@ -215,19 +230,19 @@ sources:
 - A cancelled fetch removes its flight and releases its waiters with `OAuthError`. The next call starts a new fetch.
 - A discovery document is accepted only when its `issuer` equals the configured issuer and `code_challenge_methods_supported` lists `S256`. [^test-framework-oauth-pkce]
 
+The browser passkey integration fixture uses a Chromium virtual authenticator for registration and assertion. Provider transport fixtures exercise signed OIDC tokens, exact redirect and nonce binding, concurrent callback replay rejection, and Apple's separate handoff. Browser and native integrations issue application-defined sessions after verification. [^identity-verification]
+
 [^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
 [^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
 [^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
-
-The browser passkey integration fixture uses a Chromium virtual authenticator for registration and assertion. Provider transport fixtures exercise signed OIDC tokens, exact redirect and nonce binding, concurrent callback replay rejection, and Apple's separate handoff. Browser and native integrations issue application-defined sessions after verification. [^identity-verification]
-
 [^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-plugins-py]: `src/py/vertebra/framework/_plugins.py` — Python implementation module (src/py/vertebra/framework/_plugins.py).
 [^src-framework-di-init-py]: `src/py/vertebra/framework/di/__init__.py` — Python implementation module (src/py/vertebra/framework/di/__init__.py).
-[^src-framework-params-py]: `src/py/vertebra/framework/params.py` — Python implementation module (src/py/vertebra/framework/params.py).
-[^src-framework-security-py]: `src/py/vertebra/framework/security.py` — Python implementation module (src/py/vertebra/framework/security.py).
+[^src-framework-params-init-py]: `src/py/vertebra/framework/params/__init__.py` — Python implementation module (src/py/vertebra/framework/params/__init__.py).
+[^src-framework-security-init-py]: `src/py/vertebra/framework/security/__init__.py` — Python implementation module (src/py/vertebra/framework/security/__init__.py).
+[^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/plugin.py` — Python implementation module (src/py/vertebra/framework/security/plugin.py).
 [^src-framework-autowire-py]: `src/py/vertebra/framework/autowire.py` — Python implementation module (src/py/vertebra/framework/autowire.py).
 [^src-framework-htmx-py]: `src/py/vertebra/framework/htmx.py` — Python implementation module (src/py/vertebra/framework/htmx.py).
 [^src-framework-ssr-init-py]: `src/py/vertebra/framework/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/ssr/__init__.py).

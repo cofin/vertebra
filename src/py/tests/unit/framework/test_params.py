@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -84,23 +84,29 @@ type OptionalIntQuery = FromQuery[int | None]
 
 def _make_request(
     *,
-    query: Any = "",
-    headers: Any = None,
-    cookies: Any = None,
+    method: str = "POST",
+    path: str = "/",
+    query: str = "",
+    headers: Mapping[str, str] | list[tuple[str, str]] | list[tuple[bytes, bytes]] | None = None,
     body: bytes = b"",
-    path_params: dict[str, Any] | None = None,
-) -> SimpleNamespace:
-    """Create a lightweight request double exposing standard Vertebra request attributes."""
-    req = SimpleNamespace(
-        query=query,
-        headers=headers if headers is not None else {},
-        body=body,
+    path_params: dict[str, str] | None = None,
+) -> Request:
+    """Create a native Request using ``Request.from_parts``."""
+    full_path = f"{path}?{query.lstrip('?')}" if query else path
+    header_pairs: list[tuple[str, str]] | list[tuple[bytes, bytes]] | None
+    if headers is None:
+        header_pairs = None
+    elif isinstance(headers, Mapping):
+        header_pairs = list(headers.items())
+    else:
+        header_pairs = headers
+    return Request.from_parts(
+        method,
+        full_path,
+        body,
+        headers=header_pairs,
+        path_params=path_params,
     )
-    if cookies is not None:
-        req.cookies = cookies
-    if path_params is not None:
-        req.path_params = path_params
-    return req
 
 
 def test_unified_extraction_across_all_locations() -> None:
@@ -131,8 +137,9 @@ def test_unified_extraction_across_all_locations() -> None:
             "Cookie": "session_id=test-token-placeholder; theme=dark",
         },
         body=msgspec.json.encode({"name": "widget", "quantity": 3}),
+        path_params={"id": "42"},
     )
-    validated = compiled.extract_and_validate(request, path_map={"id": "42"})
+    validated = compiled.extract_and_validate(request)
 
     assert validated == {
         ("path", "id"): 42,
@@ -286,7 +293,7 @@ def test_constraint_violation_raises_param_validation_error(
     assert decl is not None
 
     compiled = compile_request_params([decl])
-    request = _make_request(query={expected_field: raw_value})
+    request = _make_request(query=f"{expected_field}={raw_value}")
 
     with pytest.raises(ParamValidationError) as exc_info:
         compiled.extract_and_validate(request)
@@ -505,6 +512,22 @@ def test_invalid_body_raises_param_validation_error() -> None:
     assert err.errors[0]["field"] == "body"
 
 
+def test_empty_body_uses_static_default_or_none() -> None:
+    """Verify empty native request bodies resolve to static defaults or None for optional annotations."""
+    default_item = ItemPayload(name="default", quantity=0)
+    default_decl = extract_param_declaration("payload", JSONBody[ItemPayload], has_default=True, default=default_item)
+    optional_decl = extract_param_declaration("payload", JSONBody[ItemPayload | None])
+    assert default_decl is not None
+    assert optional_decl is not None
+
+    default_compiled = compile_request_params([default_decl])
+    optional_compiled = compile_request_params([optional_decl])
+
+    empty_req = _make_request(body=b"")
+    assert default_compiled.extract_and_validate(empty_req)[("body", "body")] == default_item
+    assert optional_compiled.extract_and_validate(empty_req)[("body", "body")] is None
+
+
 def test_skip_validation_passes_raw_values_without_coercion() -> None:
     """Verify SkipValidation reads from declared locations without msgspec.convert coercion."""
     query_decl = extract_param_declaration("count", SkipValidation[FromQuery[int]])
@@ -523,6 +546,55 @@ def test_skip_validation_passes_raw_values_without_coercion() -> None:
     assert validated == {
         ("query", "count"): "not-an-int",
         ("header", "x-raw"): "raw-header-value",
+    }
+
+
+def test_skip_validation_all_locations_and_missing_resolution() -> None:
+    """Verify SkipValidation works across path, query, multi-header, and cookie without a validation struct."""
+    decls = [
+        extract_param_declaration("item_id", SkipValidation[FromPath[int]], path_param_names={"item_id"}),
+        extract_param_declaration("q", SkipValidation[FromQuery[str | None]]),
+        extract_param_declaration("x_a", SkipValidation[FromHeader[str]]),
+        extract_param_declaration("x_b", SkipValidation[FromHeader[str]], has_default=True, default="fallback"),
+        extract_param_declaration("sid", SkipValidation[FromCookie[str]]),
+    ]
+    resolved = [decl for decl in decls if decl is not None]
+    compiled = compile_request_params(resolved)
+    assert compiled.validation_struct is None
+
+    validated = compiled.extract_and_validate(
+        _make_request(headers={"X-A": "alpha", "Cookie": "sid=cookie-1"}),
+        path_map={"item_id": "raw-id"},
+    )
+    assert validated == {
+        ("path", "item_id"): "raw-id",
+        ("query", "q"): None,
+        ("header", "x-a"): "alpha",
+        ("header", "x-b"): "fallback",
+        ("cookie", "sid"): "cookie-1",
+    }
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(headers={"Cookie": "sid=cookie-1"}), path_map={"item_id": "raw-id"})
+    assert exc_info.value.errors[0]["location"] == "header"
+    assert exc_info.value.errors[0]["field"] == "x-a"
+
+
+def test_sequence_query_mixed_with_scalar_query_extracts_last_scalar_value() -> None:
+    """Verify sequence and scalar query parameters coexist with list and last-value semantics."""
+    decls = [
+        extract_param_declaration("ids", FromQuery[list[int]]),
+        extract_param_declaration("mode", FromQuery[str]),
+        extract_param_declaration("raw_tag", SkipValidation[FromQuery[str | None]]),
+    ]
+    resolved = [decl for decl in decls if decl is not None]
+    compiled = compile_request_params(resolved)
+
+    validated = compiled.extract_and_validate(_make_request(query="ids=1&ids=2&mode=first&mode=second"))
+    assert validated == {
+        ("query", "ids"): [1, 2],
+        ("query", "mode"): "second",
+        ("query", "raw_tag"): None,
     }
 
 

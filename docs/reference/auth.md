@@ -60,7 +60,7 @@ Authentication, authorization guards, CSRF and rate-limiting policies, WebAuthn 
       members: false
       summary: false
 
-::: vertebra.framework.security.RateLimiter
+::: vertebra.framework.security.RateLimitGuard
     options:
       heading_level: 4
       members: false

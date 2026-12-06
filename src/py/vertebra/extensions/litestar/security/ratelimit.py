@@ -41,7 +41,7 @@ class RateLimitGuard:
     @property
     def refill_rate_per_sec(self) -> float:
         """Return the refill rate in tokens per second."""
-        return self._guard.refill_rate_per_sec
+        return self._guard.refill_rate
 
     def __call__(self, connection: ASGIConnection[Any, Any, Any, Any], _: Any) -> None:
         """Evaluate rate limit admission for the incoming connection."""

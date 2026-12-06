@@ -6,7 +6,7 @@ title: "Reorder top-level framework modules and trim docstrings"
 description: "Apply module and class layout order to top-level framework modules plus security/ and params/, move single-class helpers onto their class, move _is_plugin and _run_dynamic_plugin_init below Vertebra, and trim restating property docstrings."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -56,13 +56,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: d46258ea
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "31 top-level/security/params modules reordered, property docstrings trimmed, 635 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: d46258ea
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

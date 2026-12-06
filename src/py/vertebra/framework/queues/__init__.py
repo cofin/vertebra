@@ -19,11 +19,9 @@ from vertebra.framework.queues.base import (
     CronLease,
     CronSchedule,
     DeadLetterEntry,
-    MemoryQueueBackend,
     QueueBackend,
     QueueBackendSettings,
     QueueConfig,
-    QueueService,
     TaskDef,
     TaskEnvelope,
     TaskLane,
@@ -32,14 +30,13 @@ from vertebra.framework.queues.base import (
     TaskRetryPolicy,
     task,
 )
+from vertebra.framework.queues.memory import MemoryQueueBackend
 from vertebra.framework.queues.oracle import (
     OracleQueueBackend,
-    OracleQueueExecutor,
 )
 from vertebra.framework.queues.plugin import QueuePlugin
 from vertebra.framework.queues.postgres import (
     PostgreSQLQueueBackend,
-    PostgreSQLQueueExecutor,
 )
 from vertebra.framework.queues.redis import (
     RedisQueueBackend,
@@ -48,9 +45,9 @@ from vertebra.framework.queues.scheduler import (
     CronExpression,
     CronScheduler,
 )
+from vertebra.framework.queues.service import QueueService
 from vertebra.framework.queues.spanner import (
     SpannerQueueBackend,
-    SpannerQueueExecutor,
 )
 from vertebra.framework.queues.valkey import (
     ValkeyQueueBackend,
@@ -75,9 +72,7 @@ __all__ = (
     "LaneMetrics",
     "MemoryQueueBackend",
     "OracleQueueBackend",
-    "OracleQueueExecutor",
     "PostgreSQLQueueBackend",
-    "PostgreSQLQueueExecutor",
     "QueueBackend",
     "QueueBackendSettings",
     "QueueConfig",
@@ -86,7 +81,6 @@ __all__ = (
     "RedisQueueBackend",
     "SHMQueueBackend",
     "SpannerQueueBackend",
-    "SpannerQueueExecutor",
     "SyncRESPStreamClient",
     "TaskDef",
     "TaskEnvelope",

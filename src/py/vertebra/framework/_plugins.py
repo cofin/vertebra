@@ -240,37 +240,37 @@ class PluginRegistry:
 
     @property
     def plugins(self) -> tuple[Any, ...]:
-        """Return all registered plugins in registration order."""
+        """Registered plugin instances in registration order."""
         return self._plugins
 
     @property
     def init(self) -> tuple[InitPluginProtocol, ...]:
-        """Return registered init plugins."""
+        """Registered InitPluginProtocol instances in registration order."""
         return self._init
 
     @property
     def cli(self) -> tuple[CLIPluginProtocol, ...]:
-        """Return registered CLI plugins."""
+        """Registered CLIPluginProtocol instances in registration order."""
         return self._cli
 
     @property
     def receive_route(self) -> tuple[ReceiveRoutePlugin, ...]:
-        """Return registered route observer plugins."""
+        """Registered ReceiveRoutePlugin instances in registration order."""
         return self._receive_route
 
     @property
     def serialization(self) -> tuple[SerializationPlugin, ...]:
-        """Return registered serialization plugins."""
+        """Registered SerializationPlugin instances in registration order."""
         return self._serialization
 
     @property
     def di(self) -> tuple[DIPlugin, ...]:
-        """Return registered dependency-injection plugins."""
+        """Registered DIPlugin instances in registration order."""
         return self._di
 
     @property
     def openapi(self) -> tuple[OpenAPISchemaPlugin, ...]:
-        """Return registered OpenAPI schema plugins."""
+        """Registered OpenAPISchemaPlugin instances in registration order."""
         return self._openapi
 
     @overload

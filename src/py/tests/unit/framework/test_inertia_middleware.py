@@ -1051,3 +1051,18 @@ def test_inertia_plugin_negotiates_handlers_whose_return_annotation_allows_a_pag
     if negotiated:
         assert raw.headers["X-Inertia"] == "true"
         assert decode_json(raw.body)["component"] == "Pages/Annotated"
+
+
+def test_inertia_plugin_has_async_ssr_reflects_bound_client() -> None:
+    """InertiaPlugin.has_async_ssr reflects whether the active SSR client renders asynchronously."""
+    assert InertiaPlugin(InertiaConfig(version="v1")).has_async_ssr is False
+    assert (
+        InertiaPlugin(InertiaConfig(version="v1", ssr=SSRConfig()), ssr_client=_make_mock_ssr_client()).has_async_ssr
+        is False
+    )
+    assert (
+        InertiaPlugin(
+            InertiaConfig(version="v1", ssr=SSRConfig()), ssr_client=_ThreadRecordingAsyncSSRClient()
+        ).has_async_ssr
+        is True
+    )

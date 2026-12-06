@@ -6,7 +6,7 @@ title: "Replace dunder readback with a typed route-layer record"
 description: "Store route-own guards, exception handlers, opt, parameters, and type encoders in one typed record per handler instead of five dunder attributes read back with getattr and isinstance."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -28,13 +28,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 8db602d5
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "typed _RouteLayers record, 125 tests passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 8db602d5
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

@@ -44,7 +44,7 @@ class BaseKeyValueStore(_StoreBase):
     def __init__(
         self,
         *,
-        driver: Any = None,
+        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
@@ -58,18 +58,23 @@ class BaseKeyValueStore(_StoreBase):
         self._l1_cache: OrderedDict[str, tuple[bytes, float | None]] = OrderedDict()
         self._lock = threading.Lock()
         self._driver = driver
-        if self._client_tracking and driver is not None and hasattr(driver, "add_invalidation_listener"):
+        if self._client_tracking and driver is not None:
             driver.add_invalidation_listener(self._on_driver_invalidate)
 
     @property
-    def driver(self) -> Any:
-        """Return the underlying Valkey or Redis driver when configured."""
+    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
+        """Underlying Valkey or Redis driver, or None for in-memory stores."""
         return self._driver
 
     @property
     def max_l1_entries(self) -> int:
-        """Return the maximum number of entries retained in the L1 cache."""
+        """Maximum entry count retained in the in-process L1 cache."""
         return self._max_l1_entries
+
+    @property
+    def key_prefix(self) -> str:
+        """Keyspace prefix prepended to every stored key."""
+        return self._key_prefix
 
     @classmethod
     def from_valkey(
@@ -106,16 +111,6 @@ class BaseKeyValueStore(_StoreBase):
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
         )
-
-    @property
-    def key_prefix(self) -> str:
-        """Return the namespace prepended to every stored key."""
-        return self._key_prefix
-
-    @property
-    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
-        """Return the underlying L1 cache entries mapping."""
-        return self._l1_cache
 
     async def __aenter__(self) -> Any:
         """Enter the async context manager and return the store instance."""
@@ -159,12 +154,11 @@ class BaseKeyValueStore(_StoreBase):
                 await self._driver.set(full_key, val_bytes, px=ttl_ms)
                 return val_bytes
             new_expires = None
-            if hasattr(self._driver, "pttl"):
-                pttl_ms = await self._driver.pttl(full_key)
-                if pttl_ms == -2:
-                    return None
-                if pttl_ms >= 0:
-                    new_expires = time.monotonic() + pttl_ms / 1000.0
+            pttl_ms = await self._driver.pttl(full_key)
+            if pttl_ms == -2:
+                return None
+            if pttl_ms >= 0:
+                new_expires = time.monotonic() + pttl_ms / 1000.0
             self._l1_put(full_key, val_bytes, new_expires)
             return val_bytes
         value, _expires_at = entry
@@ -232,7 +226,7 @@ class BaseKeyValueStore(_StoreBase):
                     self._l1_cache.pop(full_key, None)
                     return None
                 return int(remaining)
-        if self._driver is not None and hasattr(self._driver, "pttl"):
+        if self._driver is not None:
             pttl_ms = await self._driver.pttl(full_key)
             if pttl_ms in (-2, -1):
                 return None
@@ -261,8 +255,13 @@ class BaseKeyValueStore(_StoreBase):
 
     async def close(self) -> None:
         """Close the underlying driver when configured."""
-        if self._driver is not None and hasattr(self._driver, "close"):
+        if self._driver is not None:
             await self._driver.close()
+
+    @property
+    def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
+        """Underlying ordered L1 cache entries mapping."""
+        return self._l1_cache
 
     def _make_key(self, key: str) -> str:
         """Return the driver key <key_prefix>:<key>."""
@@ -396,7 +395,7 @@ class MemoryStore(BaseKeyValueStore):
     def __init__(
         self,
         *,
-        driver: Any = None,
+        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = False,
         max_l1_entries: int = 4096,
@@ -441,7 +440,7 @@ class NamespacedStore:
 
     @property
     def namespace(self) -> str:
-        """Return the configured key namespace."""
+        """Configured keyspace prefix with leading/trailing colons stripped."""
         return self._namespace
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
@@ -481,7 +480,7 @@ class StoresPlugin(InitPlugin):
 
     @property
     def stores(self) -> dict[str, BaseKeyValueStore]:
-        """Return a shallow copy of configured key-value stores keyed by alias."""
+        """Shallow copy of configured key-value stores keyed by alias."""
         return dict(self._stores)
 
     def get(self, name: str | None = None) -> BaseKeyValueStore:

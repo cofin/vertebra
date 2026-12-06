@@ -6,7 +6,7 @@ title: "Type request readers to native Request (PA-04)"
 description: "Type framework request readers in params.py, procedures.py, _app.py, _router.py, _exceptions.py, and problem_details.py to vertebra._vertebra.Request, collapse header and body reader copies, drop principal and security_context probes, and move SimpleNamespace test doubles to Request.from_parts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -52,13 +52,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 9dc90a5a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-04 native Request readers, params_extract_invoke 182.8k ops/s (+14.5%), 412 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 9dc90a5a
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

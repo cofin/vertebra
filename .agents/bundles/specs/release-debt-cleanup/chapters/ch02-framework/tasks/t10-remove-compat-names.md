@@ -6,7 +6,7 @@ title: "Remove enable_iap, refill_rate_per_sec, and Native aliases (PA-06)"
 description: "Delete SecurityConfig.enable_iap, the RateLimitGuard refill_rate_per_sec argument and property, and the NativeJWTGuard and NativeRateLimiter import aliases from security.py while keeping EmailService.send intact."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -39,13 +39,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 8286dbdd
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-06 enable_iap/refill_rate_per_sec/Native* removed (EmailService.send kept), 301 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 8286dbdd
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

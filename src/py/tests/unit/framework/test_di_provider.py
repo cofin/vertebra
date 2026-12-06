@@ -40,7 +40,8 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.params import FromQuery, SkipValidation, _SkipValidation
+from vertebra.framework.params import FromQuery, SkipValidation
+from vertebra.framework.params._markers import _SkipValidation
 from vertebra.typing import VertebraError
 
 
@@ -703,3 +704,76 @@ def test_inspect_callable_bindings_variadic_capture() -> None:
         ("args", True),
         ("kwargs", True),
     ]
+
+
+def test_provider_annotated_with_function_local_class_resolves() -> None:
+    """Providers annotated with a function-local class resolve through frame-local hint evaluation."""
+
+    class LocalToken:
+        """Function-local dependency class invisible to module-level globals."""
+
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    def make_token() -> LocalToken:
+        return LocalToken("local-ok")
+
+    def read_token(token: TypeDependency[LocalToken]) -> str:
+        return f"seen:{token.value}"
+
+    registry = DIRegistry(
+        [
+            Provider(make_token, scope="app"),
+            Provider(read_token, key="reader", scope="request"),
+        ]
+    ).freeze()
+
+    token_plan = registry.get_plan(LocalToken)
+    reader_plan = registry.get_plan("reader")
+    assert token_plan.provider.resolved_key is LocalToken
+    assert token_plan.has_params is False
+    assert reader_plan.dep_params == (("token", LocalToken),)
+    assert reader_plan.has_params is True
+
+    with DIContext(registry, "app") as app_ctx, DIContext(registry, "request", parent=app_ctx) as req_ctx:
+        assert req_ctx.solve_sync("reader") == "seen:local-ok"
+        assert DIContext.solve_sync_fast(registry, 1, "reader", parent=app_ctx) == "seen:local-ok"
+
+
+def test_provider_plan_has_params_precomputed_for_all_param_kinds() -> None:
+    """ProviderPlan.has_params is precomputed False for parameterless/seed plans and True when any param exists."""
+
+    def zero_args() -> str:
+        return "zero"
+
+    def with_dep(base: Annotated[str, Dependency("zero")]) -> str:
+        return base
+
+    def with_seed(req: SampleRequest) -> str:
+        return repr(req)
+
+    def with_query(page: FromQuery[int] = 1) -> int:
+        return page
+
+    def with_default(label: str = "x") -> str:
+        return label
+
+    registry = DIRegistry()
+    registry.register_seed(SampleRequest, scope="request")
+    registry.register_many(
+        [
+            Provider(zero_args, key="zero", scope="app"),
+            Provider(with_dep, key="dep", scope="app"),
+            Provider(with_seed, key="seed_user", scope="request"),
+            Provider(with_query, key="query_user", scope="request"),
+            Provider(with_default, key="default_user", scope="app"),
+        ]
+    )
+    registry.freeze()
+
+    assert registry.get_plan(SampleRequest).has_params is False
+    assert registry.get_plan("zero").has_params is False
+    assert registry.get_plan("dep").has_params is True
+    assert registry.get_plan("seed_user").has_params is True
+    assert registry.get_plan("query_user").has_params is True
+    assert registry.get_plan("default_user").has_params is True

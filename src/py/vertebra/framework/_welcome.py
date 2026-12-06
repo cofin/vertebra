@@ -34,10 +34,6 @@ __all__ = (
     "WelcomeSnapshot",
 )
 
-_TEMPLATE_TOKEN_RE = re.compile(
-    r"\{\{(version|gil_tag|topology|worker_label|loop_backend|endpoints_html|docs_card_href|docs_card_meta)\}\}"
-)
-
 
 class WelcomeRouteItem(msgspec.Struct, frozen=True, gc=False):
     """Metadata for a single registered route displayed on the welcome page."""
@@ -194,7 +190,7 @@ class WelcomePageRenderer:
             "docs_card_href": docs_card_href,
             "docs_card_meta": docs_card_meta,
         }
-        return _TEMPLATE_TOKEN_RE.sub(lambda match: tokens[match.group(1)], _load_compiled_welcome_template())
+        return _TEMPLATE_TOKEN_RE.sub(lambda match: tokens[match.group(1)], cls._load_compiled_welcome_template())
 
     @classmethod
     def make_handler(cls, app: Vertebra) -> Callable[[], Response]:
@@ -260,12 +256,17 @@ class WelcomePageRenderer:
         )
         return "\n      ".join(chips)
 
+    @staticmethod
+    @functools.lru_cache(maxsize=1)
+    def _load_compiled_welcome_template() -> str:
+        """Load and inline ``welcome.css`` into ``welcome.html`` from ``vertebra.framework`` package data."""
+        assets = importlib.resources.files("vertebra.framework").joinpath("assets")
+        html_template = assets.joinpath("welcome.html").read_text(encoding="utf-8")
+        css_styles = assets.joinpath("welcome.css").read_text(encoding="utf-8").rstrip()
+        indented_css = "\n".join(f"    {line}" if line else "" for line in css_styles.splitlines())
+        return html_template.replace("{{styles}}", indented_css, 1)
 
-@functools.lru_cache(maxsize=1)
-def _load_compiled_welcome_template() -> str:
-    """Load and inline ``welcome.css`` into ``welcome.html`` from ``vertebra.framework`` package data."""
-    assets = importlib.resources.files("vertebra.framework").joinpath("assets")
-    html_template = assets.joinpath("welcome.html").read_text(encoding="utf-8")
-    css_styles = assets.joinpath("welcome.css").read_text(encoding="utf-8").rstrip()
-    indented_css = "\n".join(f"    {line}" if line else "" for line in css_styles.splitlines())
-    return html_template.replace("{{styles}}", indented_css, 1)
+
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"\{\{(version|gil_tag|topology|worker_label|loop_backend|endpoints_html|docs_card_href|docs_card_meta)\}\}"
+)

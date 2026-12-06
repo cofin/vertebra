@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
 from vertebra.framework.email.base import EmailService
-from vertebra.framework.queues.base import QueueService
+from vertebra.framework.queues.service import QueueService
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ class EmailPlugin(InitPlugin):
 
     @property
     def service(self) -> EmailService:
-        """Return the managed EmailService instance, constructing it lazily if needed."""
+        """Managed EmailService instance, lazily constructed on first access."""
         if self._service is None:
             self._service = EmailService(self._config, transport=self._transport)
         return self._service
