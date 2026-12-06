@@ -6,12 +6,33 @@ import contextlib
 import io
 import warnings
 from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
+    from vertebra._storage import (
+        AsyncMultipartUpload,
+        AsyncStreamReader,
+        SyncMultipartUpload,
+        SyncStreamReader,
+    )
     from vertebra._storage import ObjectMeta as NativeObjectMeta
     from vertebra.storage._config import PutResult
     from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
+
+    class _MultipartKwargs(TypedDict):
+        content_type: str | None
+        attributes: dict[str, str] | None
+        if_not_exists: bool
+        if_match: str | None
+        if_none_match: str | None
+        checksum: bool
+        expected_sha256: str | None
+        expected_crc32c: str | None
+        expected_md5: str | None
+        kms_key_name: str | None
+
 
 __all__ = (
     "AsyncReadableFile",
@@ -30,7 +51,10 @@ def _take_part(buffer: bytearray, part_size: int) -> bytes:
     return part
 
 
-class _ReadableFileMixin:
+class _ReadableFileMixin[
+    StoreT: SyncObjectStore | AsyncObjectStore,
+    ReaderT: SyncStreamReader | AsyncStreamReader,
+]:
     """Shared cursor, range-seek, and read-ahead validation helpers for readable object handles."""
 
     if not TYPE_CHECKING:
@@ -45,14 +69,14 @@ class _ReadableFileMixin:
     _pos: int
     _read_ahead: int
     _size: int | None
-    _store: Any
+    _store: StoreT
     _stream_buf: bytes
     _stream_eof: bool
-    _stream_reader: Any
+    _stream_reader: ReaderT | None
 
     def _init_readable(
         self,
-        store: Any,
+        store: StoreT,
         key: str,
         *,
         size: int | None,
@@ -142,16 +166,7 @@ class _ReadableFileMixin:
         if self._closed:
             raise ValueError(f"I/O operation on closed {type(self).__name__}")
 
-    def _open_stream_reader(self) -> Any:
-        if self._stream_reader is None:
-            self._stream_reader = self._store._require_native().get_stream(
-                self._store._key(self._key),
-                chunk_size=self._chunk_size,
-                expected_sha256=self._expected_sha256,
-            )
-        return self._stream_reader
-
-    def _detach_buffers(self) -> Any:
+    def _detach_buffers(self) -> ReaderT | None:
         self._closed = True
         self._buf = b""
         self._stream_buf = b""
@@ -159,7 +174,7 @@ class _ReadableFileMixin:
         return reader
 
 
-class SyncReadableFile(_ReadableFileMixin, io.RawIOBase):
+class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"], io.RawIOBase):
     """Seekable synchronous read-only file-like object backed by SyncObjectStore range and stream reads."""
 
     __slots__ = (
@@ -177,8 +192,6 @@ class SyncReadableFile(_ReadableFileMixin, io.RawIOBase):
         "_stream_eof",
         "_stream_reader",
     )
-
-    _store: SyncObjectStore
 
     def __init__(
         self,
@@ -280,6 +293,15 @@ class SyncReadableFile(_ReadableFileMixin, io.RawIOBase):
             reader.close()
         super().close()
 
+    def _open_stream_reader(self) -> SyncStreamReader:
+        if self._stream_reader is None:
+            self._stream_reader = self._store._require_native().get_stream(
+                self._store._key(self._key),
+                chunk_size=self._chunk_size,
+                expected_sha256=self._expected_sha256,
+            )
+        return self._stream_reader
+
     def _read_verified(self, size: int | None) -> bytes:
         if size == 0 or self._stream_eof:
             return b""
@@ -314,7 +336,7 @@ class SyncReadableFile(_ReadableFileMixin, io.RawIOBase):
         return data
 
 
-class AsyncReadableFile(_ReadableFileMixin):
+class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReader"]):
     """Seekable asynchronous read-only stream backed by AsyncObjectStore range and stream reads."""
 
     __slots__ = (
@@ -332,8 +354,6 @@ class AsyncReadableFile(_ReadableFileMixin):
         "_stream_eof",
         "_stream_reader",
     )
-
-    _store: AsyncObjectStore
 
     def __init__(
         self,
@@ -443,6 +463,15 @@ class AsyncReadableFile(_ReadableFileMixin):
             self._size = (await self._store.head(self._key)).size
         return self._size
 
+    def _open_stream_reader(self) -> AsyncStreamReader:
+        if self._stream_reader is None:
+            self._stream_reader = self._store._require_native().get_stream(
+                self._store._key(self._key),
+                chunk_size=self._chunk_size,
+                expected_sha256=self._expected_sha256,
+            )
+        return self._stream_reader
+
     async def _read_verified(self, size: int | None) -> bytes:
         if size == 0 or self._stream_eof:
             return b""
@@ -481,7 +510,10 @@ class AsyncReadableFile(_ReadableFileMixin):
         return data
 
 
-class _WritableFileMixin:
+class _WritableFileMixin[
+    StoreT: SyncObjectStore | AsyncObjectStore,
+    UploadT: SyncMultipartUpload | AsyncMultipartUpload,
+]:
     """Shared buffer setup, digest validation, and multipart-option packing for writable object handles."""
 
     if not TYPE_CHECKING:
@@ -502,13 +534,13 @@ class _WritableFileMixin:
     _kms_key_name: str | None
     _part_size: int
     _result: PutResult | None
-    _store: Any
-    _upload: Any
+    _store: StoreT
+    _upload: UploadT | None
     _written: int
 
     def _init_writable(
         self,
-        store: Any,
+        store: StoreT,
         key: str,
         *,
         content_type: str | None,
@@ -589,7 +621,7 @@ class _WritableFileMixin:
         self._written += count
         return count
 
-    def _multipart_kwargs(self) -> dict[str, Any]:
+    def _multipart_kwargs(self) -> _MultipartKwargs:
         return {
             "content_type": self._content_type,
             "attributes": self._attributes,
@@ -609,7 +641,7 @@ class _WritableFileMixin:
         self._result = self._store._native_to_put_result(native_meta)
 
 
-class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
+class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUpload"], io.RawIOBase):
     """Write-only synchronous stream uploading buffered ``part_size`` slices through a native multipart upload."""
 
     __slots__ = (
@@ -632,8 +664,6 @@ class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
         "_upload",
         "_written",
     )
-
-    _store: SyncObjectStore
 
     def __init__(
         self,
@@ -725,13 +755,13 @@ class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
                 upload.abort()
         super().close()
 
-    def _ensure_upload(self) -> Any:
+    def _ensure_upload(self) -> SyncMultipartUpload:
         if self._upload is None:
             self._upload = self._store._require_native().create_multipart(self._key, **self._multipart_kwargs())
         return self._upload
 
 
-class AsyncWritableFile(_WritableFileMixin):
+class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUpload"]):
     """Write-only asynchronous stream uploading buffered ``part_size`` slices through a native multipart upload."""
 
     __slots__ = (
@@ -754,8 +784,6 @@ class AsyncWritableFile(_WritableFileMixin):
         "_upload",
         "_written",
     )
-
-    _store: AsyncObjectStore
 
     def __init__(
         self,
@@ -855,7 +883,11 @@ class AsyncWritableFile(_WritableFileMixin):
             with contextlib.suppress(Exception):
                 await upload.abort()
 
-    async def _ensure_upload(self) -> Any:
+    async def _ensure_upload(self) -> AsyncMultipartUpload:
         if self._upload is None:
-            self._upload = await self._store._require_native().create_multipart(self._key, **self._multipart_kwargs())
+            upload: AsyncMultipartUpload = await self._store._require_native().create_multipart(
+                self._key, **self._multipart_kwargs()
+            )
+            self._upload = upload
+            return upload
         return self._upload
