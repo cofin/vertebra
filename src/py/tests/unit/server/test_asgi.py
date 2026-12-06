@@ -20,6 +20,7 @@ from vertebra._vertebra import (
     AsgiProtocol,
     AsgiScope,
     EmptyAwaitable,
+    Headers,
     Request,
     ValueAwaitable,
     _set_stream_sink,
@@ -52,51 +53,17 @@ from vertebra.server._loops import EventLoopPool
 from vertebra.server.worker import _AsgiMountRunner
 
 
-class MockRequest:
-    """Minimal mock mimicking a Vertebra Request object."""
-
-    def __init__(
-        self,
-        method: str = "GET",
-        path: str = "/hello",
-        raw_path: bytes | None = None,
-        query: str | None = None,
-        raw_query: bytes | None = None,
-        headers: dict[str, str] | None = None,
-        body: bytes | None = None,
-        request_id: int = 1,
-        handler_id: int = 0,
-        http_version: str = "1.1",
-        scheme: str = "http",
-        client: tuple[str, int] = ("127.0.0.1", 50000),
-        server: tuple[str, int] = ("0.0.0.0", 8000),
-    ) -> None:
-        self.method = method
-        self.path = path
-        self.raw_path = raw_path if raw_path is not None else path.encode("latin-1")
-        self.query = query
-        self.raw_query = raw_query if raw_query is not None else (query.encode("latin-1") if query else b"")
-        self.headers = headers or {}
-        self.body = body
-        self.request_id = request_id
-        self.handler_id = handler_id
-        self.http_version = http_version
-        self.scheme = scheme
-        self.client = client
-        self.server = server
-
-
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
     del scope, receive, send
 
 
-def _build_scope(req: Any, *, mount_prefix: str = "") -> AsgiScope:
+def _build_scope(req: Request, *, mount_prefix: str = "") -> AsgiScope:
     runner = AsgiRunner(_noop_app, mount_prefix=mount_prefix)
     return runner._build_scope(req)
 
 
 def test_build_scope_basic_get() -> None:
-    req = MockRequest(method="GET", path="/items", query="page=2")
+    req = Request.from_parts("GET", "/items?page=2")
     scope = _build_scope(req)
     assert scope["type"] == "http"
     assert scope["method"] == "GET"
@@ -106,13 +73,14 @@ def test_build_scope_basic_get() -> None:
 
 
 def test_build_scope_raw_path_preserved() -> None:
-    req = MockRequest(path="/café", raw_path=b"/caf%C3%A9")
+    req = Request.from_parts("GET", "/caf%C3%A9")
     scope = _build_scope(req)
+    assert scope["path"] == "/café"
     assert scope["raw_path"] == b"/caf%C3%A9"
 
 
 def test_build_scope_headers_encoded_as_byte_pairs() -> None:
-    req = MockRequest(headers={"Content-Type": "application/json", "X-Custom": "val"})
+    req = Request.from_parts("GET", "/hello", headers=[("Content-Type", "application/json"), ("X-Custom", "val")])
     scope = _build_scope(req)
     hdrs = scope["headers"]
     assert isinstance(hdrs, list)
@@ -121,7 +89,7 @@ def test_build_scope_headers_encoded_as_byte_pairs() -> None:
 
 
 def test_build_scope_lazy_headers_materialised_on_access() -> None:
-    req = MockRequest(headers={"Host": "localhost"})
+    req = Request.from_parts("GET", "/hello", headers=[("Host", "localhost")])
     scope = _build_scope(req)
     hdrs = scope["headers"]
     assert hdrs == [(b"host", b"localhost")]
@@ -129,28 +97,28 @@ def test_build_scope_lazy_headers_materialised_on_access() -> None:
 
 
 def test_build_scope_lazy_headers_Resolved_By_get() -> None:
-    req = MockRequest(headers={"Accept": "*/*"})
+    req = Request.from_parts("GET", "/hello", headers=[("Accept", "*/*")])
     scope = _build_scope(req)
     hdrs = scope.get("headers")
     assert hdrs == [(b"accept", b"*/*")]
 
 
 def test_build_scope_lazy_headers_Resolved_By_items() -> None:
-    req = MockRequest(headers={"X-Test": "1"})
+    req = Request.from_parts("GET", "/hello", headers=[("X-Test", "1")])
     scope = _build_scope(req)
     items_dict = dict(scope.items())
     assert items_dict["headers"] == [(b"x-test", b"1")]
 
 
 def test_build_scope_lazy_headers_Resolved_By_values() -> None:
-    req = MockRequest(headers={"X-Val": "v"})
+    req = Request.from_parts("GET", "/hello", headers=[("X-Val", "v")])
     scope = _build_scope(req)
     vals = list(scope.values())
     assert [(b"x-val", b"v")] in vals
 
 
 def test_build_scope_lazy_headers_Resolved_By_copy() -> None:
-    req = MockRequest(headers={"X-Copy": "c"})
+    req = Request.from_parts("GET", "/hello", headers=[("X-Copy", "c")])
     scope = _build_scope(req)
     copied = scope.copy()
     assert copied["headers"] == [(b"x-copy", b"c")]
@@ -158,21 +126,21 @@ def test_build_scope_lazy_headers_Resolved_By_copy() -> None:
 
 
 def test_build_scope_client_and_server_tuples() -> None:
-    req = MockRequest(client=("10.0.0.1", 12345), server=("0.0.0.0", 9000))
+    req = Request.from_parts("GET", "/hello")
     scope = _build_scope(req)
-    assert scope["client"] == ("10.0.0.1", 12345)
-    assert scope["server"] == ("0.0.0.0", 9000)
+    assert scope["client"] == ("127.0.0.1", 0)
+    assert scope["server"] == ("127.0.0.1", 8000)
 
 
 def test_build_scope_http_version_and_scheme_defaults() -> None:
-    req = MockRequest()
+    req = Request.from_parts("GET", "/hello")
     scope = _build_scope(req)
     assert scope["http_version"] == "1.1"
     assert scope["scheme"] == "http"
 
 
 def test_build_scope_root_path_empty_by_default() -> None:
-    req = MockRequest()
+    req = Request.from_parts("GET", "/hello")
     scope = _build_scope(req)
     assert scope["root_path"] == ""
 
@@ -351,7 +319,7 @@ def test_asgi_runner_simple_200_response() -> None:
         await send({"type": "http.response.body", "body": b"ok"})
 
     runner = AsgiRunner(app)
-    resp = asyncio.run(runner.run_single(MockRequest(request_id=7)))
+    resp = asyncio.run(runner.run_single(Request.from_parts("GET", "/hello", request_id=7)))
     assert resp.status == 200
     assert resp.body == b"ok"
     assert resp.request_id == 7
@@ -362,7 +330,7 @@ def test_asgi_runner_app_exception_before_start_returns_500() -> None:
         raise ValueError("boom")
 
     runner = AsgiRunner(app)
-    resp = asyncio.run(runner.run_single(MockRequest(request_id=3)))
+    resp = asyncio.run(runner.run_single(Request.from_parts("GET", "/hello", request_id=3)))
     assert resp.status == 500
     assert b"Internal Server Error" in resp.body
     assert resp.request_id == 3
@@ -374,7 +342,7 @@ def test_asgi_runner_app_exception_after_start_returns_500() -> None:
         raise RuntimeError("mid-flight crash")
 
     runner = AsgiRunner(app)
-    resp = asyncio.run(runner.run_single(MockRequest(request_id=4)))
+    resp = asyncio.run(runner.run_single(Request.from_parts("GET", "/hello", request_id=4)))
     assert resp.status == 500
     assert resp.request_id == 4
 
@@ -395,7 +363,10 @@ def test_asgi_runner_run_batch_concurrent() -> None:
         await send({"type": "http.response.body", "body": f"r{idx}".encode()})
 
     runner = AsgiRunner(app)
-    reqs = [MockRequest(path="/0", request_id=10), MockRequest(path="/1", request_id=11)]
+    reqs = [
+        Request.from_parts("GET", "/0", request_id=10),
+        Request.from_parts("GET", "/1", request_id=11),
+    ]
     resps = asyncio.run(runner.run_batch(reqs))
     assert len(resps) == 2
     assert resps[0].body == b"r0"
@@ -411,7 +382,12 @@ def test_asgi_runner_sync_batch_execution() -> None:
 
     runner = AsgiRunner(app)
     try:
-        results = runner([MockRequest(request_id=1), MockRequest(request_id=2)])
+        results = runner(
+            [
+                Request.from_parts("GET", "/hello", request_id=1),
+                Request.from_parts("GET", "/hello", request_id=2),
+            ]
+        )
         assert len(results) == 2
         assert all(isinstance(r, AsgiResponse) for r in results)
         assert results[0].status == 201
@@ -437,7 +413,7 @@ def test_asgi_runner_custom_loop_not_closed_by_runner() -> None:
         await send({"type": "http.response.body", "body": b"hi"})
 
     runner = AsgiRunner(app, loop=loop)
-    results = runner([MockRequest()])
+    results = runner([Request.from_parts("GET", "/hello")])
     assert results[0].body == b"hi"
     runner.close()
     assert not loop.is_closed()
@@ -459,7 +435,7 @@ def test_asgi_runner_Works_Inside_Running_Loop() -> None:
 
     try:
         runner = AsgiRunner(app, loop=loop)
-        results = runner([MockRequest()])
+        results = runner([Request.from_parts("GET", "/hello")])
         assert results[0].body == b"threaded"
     finally:
         loop.call_soon_threadsafe(loop.stop)
@@ -504,7 +480,7 @@ def test_asgi_wire_header_filter_required_and_blocked() -> None:
 
 
 def test_build_scope_mount_prefix_strips_prefix_and_sets_root_path() -> None:
-    req = MockRequest(path="/sub/items", raw_path=b"/sub/items")
+    req = Request.from_parts("GET", "/sub/items")
     scope = _build_scope(req, mount_prefix="/sub")
     assert scope["path"] == "/items"
     assert scope["raw_path"] == b"/items"
@@ -512,7 +488,7 @@ def test_build_scope_mount_prefix_strips_prefix_and_sets_root_path() -> None:
 
 
 def test_build_scope_mount_prefix_exact_prefix_becomes_slash() -> None:
-    req = MockRequest(path="/sub", raw_path=b"/sub")
+    req = Request.from_parts("GET", "/sub")
     scope = _build_scope(req, mount_prefix="/sub")
     assert scope["path"] == "/"
     assert scope["raw_path"] == b"/"
@@ -530,7 +506,7 @@ def test_asgi_runner_mount_prefix_propagated_to_scope() -> None:
 
     runner = AsgiRunner(sub_app, mount_prefix="/api/v2")
     try:
-        results = runner([MockRequest(path="/api/v2/users", raw_path=b"/api/v2/users")])
+        results = runner([Request.from_parts("GET", "/api/v2/users")])
         assert results[0].body == b"mounted"
         assert seen_scopes[0]["path"] == "/users"
         assert seen_scopes[0]["root_path"] == "/api/v2"
@@ -539,12 +515,21 @@ def test_asgi_runner_mount_prefix_propagated_to_scope() -> None:
 
 
 def test_asgi_runner_handle_path_convenience() -> None:
-    """AsgiRunner.handle_path constructs a request from path and runs the app."""
+    """AsgiRunner.handle_path constructs a native Request from path and runs the app."""
     seen: list[dict[str, Any]] = []
 
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         msg = await receive()
-        seen.append({"path": scope["path"], "method": scope["method"], "body": msg["body"]})
+        seen.append(
+            {
+                "path": scope["path"],
+                "root_path": scope["root_path"],
+                "method": scope["method"],
+                "query_string": scope["query_string"],
+                "headers": list(scope["headers"]),
+                "body": msg["body"],
+            }
+        )
         await send(
             {
                 "type": "http.response.start",
@@ -561,6 +546,28 @@ def test_asgi_runner_handle_path_convenience() -> None:
     assert seen[0]["path"] == "/test/path"
     assert seen[0]["method"] == "POST"
     assert seen[0]["body"] == b"payload"
+
+    resp_q = asyncio.run(
+        runner.handle_path(
+            "/search",
+            query="a=1",
+            headers=Headers.from_pairs([("X-Trace", "abc")]),
+            request_id=77,
+        )
+    )
+    assert resp_q.status == 200
+    assert resp_q.request_id == 77
+    assert seen[1]["path"] == "/search"
+    assert seen[1]["query_string"] == b"a=1"
+    assert (b"x-trace", b"abc") in seen[1]["headers"]
+
+    mounted = AsgiRunner(app, mount_prefix="/api")
+    resp_m = asyncio.run(mounted.handle_path("/api/items", query="page=3", headers={"X-Tenant": "acme"}))
+    assert resp_m.status == 200
+    assert seen[2]["root_path"] == "/api"
+    assert seen[2]["path"] == "/items"
+    assert seen[2]["query_string"] == b"page=3"
+    assert (b"x-tenant", b"acme") in seen[2]["headers"]
 
 
 def test_rust_empty_and_value_awaitables_complete_without_suspension() -> None:
@@ -715,7 +722,7 @@ def test_asgi_lifespan_startup_shutdown_state_and_unsupported_app() -> None:
         assert state == {"db_pool": "ready"}
         runner = AsgiRunner(lifespan_app, lifespan_state=state)
         try:
-            res = runner([MockRequest(path="/check")])
+            res = runner([Request.from_parts("GET", "/check")])
             assert res[0].status == 200
             assert res[0].body == b"ready"
         finally:
@@ -1156,7 +1163,7 @@ async def test_python_asgi_execute_and_submit_streaming_and_errors(
             raise ValueError(msg)
         await send({"type": "http.response.body", "body": b"second", "more_body": False})
 
-    req = MockRequest(path="/stream", request_id=950)
+    req = Request.from_parts("GET", "/stream", request_id=950)
     if runner_kind == "asgi_runner":
         runner = AsgiRunner(app)
         await runner._execute_and_submit(req, 950)
