@@ -6,7 +6,7 @@ title: "Drop duck-typed requests in protocol adapters (PA-04)"
 description: "Delete AsgiRunner._build_scope_from_stub and the non-native fallbacks in _build_scope and _extract_body, rebuild handle_path on a native Request, and drop header duck typing in the RSGI and WSGI adapters."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -44,13 +44,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: d2b9a516
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 213 passed + test_e2e/litestar/hotpath migrated, ruff/mypy/pyright exit 0, zero _build_scope_from_stub/_InlineAsgiRequest hits"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: d2b9a516
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

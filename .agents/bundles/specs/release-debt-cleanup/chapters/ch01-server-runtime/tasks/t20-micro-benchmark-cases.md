@@ -6,7 +6,7 @@ title: "Add micro-benchmark cases for dispatch, cache, and broker paths"
 description: "Add seven micro-benchmark cases to tools/benchmarks/micro.py covering native compiled-handler sync and async batch dispatch, params extraction, DI and guard invocation, Starlette FastPath, SyncCacheStore memory hit/miss, and LeaseBroker checkout, then record the pre-cleanup baseline on a consistent build profile."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -37,13 +37,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 4b00a0cd
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest test_benchmarks_cli.py 9/9, ruff/mypy/pyright exit 0, pre-cleanup baseline recorded on debug maturin develop profile and bench-check PASSED"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 4b00a0cd
 sources:
   - id: micro
     resource: tools/benchmarks/micro.py

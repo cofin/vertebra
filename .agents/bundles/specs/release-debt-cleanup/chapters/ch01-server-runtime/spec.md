@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Server Dispatch, CLI, Build, and Utilities"
 description: "Remove test-only dispatch paths, hot-path over-checks, duplicated invoker ladders, and internal utils cruft, then split server/_dispatch.py and server/worker.py into readable modules."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,11 +14,11 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: "ch01-server-runtime:t20"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: d0435909
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
+updated_at: "2026-12-06T06:22:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:45:00Z" }
 verified: []
 tags:
@@ -190,7 +190,7 @@ Each module's `__all__` lists public names only. Underscore names in `__all__` a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/13 files documented]`
+`[13/13 files documented]`
 
 | Target | Change | Task |
 | --- | --- | --- |
@@ -235,24 +235,24 @@ Each module's `__all__` lists public names only. Underscore names in `__all__` a
 - **Independent tasks:** `t03` (after `t20`), `t04`, and `t21` touch disjoint files; `t15` waits on `t04` and `t17`; `t18` waits on `t03`, `t15`, and `t21`.
 - **Deferred:** `t14` (PA-29 declined by user; no downstream dependents).
 
-- [ ] ch01-server-runtime:t20 — Add micro-benchmark cases for dispatch, cache, and broker paths (tasks/t20-micro-benchmark-cases.md)
-- [ ] ch01-server-runtime:t01 — Remove scheduler, batch, and per-batch recomputation checks (tasks/t01-scheduler-and-batch-checks.md)
-- [ ] ch01-server-runtime:t02 — Simplify `partition_batch` mount decoding (tasks/t02-partition-batch-mount-decoding.md)
-- [ ] ch01-server-runtime:t03 — Strip ASGI fastpath over-checks (tasks/t03-asgi-fastpath-checks.md)
-- [ ] ch01-server-runtime:t04 — Delete dead private server symbols (tasks/t04-dead-private-server-symbols.md)
-- [ ] ch01-server-runtime:t06 — Delete buffered dispatch and test-only helpers (PA-01) (tasks/t06-delete-buffered-dispatch.md)
-- [ ] ch01-server-runtime:t07 — Remove `vr_cls` threading (PA-01) (tasks/t07-remove-vr-cls.md)
-- [ ] ch01-server-runtime:t08 — Fold `error_handler` into `ExceptionDispatchContext` (PA-02) (tasks/t08-fold-error-handler.md)
-- [ ] ch01-server-runtime:t09 — Drop request attribute probes in dispatch (PA-04) (tasks/t09-request-probes-dispatch.md)
-- [ ] ch01-server-runtime:t10 — Drop duck-typed requests in protocol adapters (PA-04) (tasks/t10-request-probes-adapters.md)
-- [ ] ch01-server-runtime:t11 — Collapse invoker ladders and optimize hot-path dispatch (tasks/t11-collapse-invoker-ladders.md)
-- [ ] ch01-server-runtime:t12 — Split `server/_dispatch.py` into five modules (tasks/t12-split-dispatch-module.md)
-- [ ] ch01-server-runtime:t13 — Delete internal port-over cruft in `vertebra.utils` (PA-03) (tasks/t13-prune-unused-utils.md)
-- [ ] ch01-server-runtime:t17 — Extract worker loop and move mount runners (tasks/t17-worker-readability-split.md)
-- [ ] ch01-server-runtime:t15 — Cut R1, R3, and R4 sites in server lanes, platform, loops, routing, and webtransport (tasks/t15-audit-remaining-server.md)
-- [ ] ch01-server-runtime:t21 — Cut R1, R2, R3, and R4 sites in telemetry, CLI, codegen, and serializers (tasks/t21-audit-telemetry-cli-build.md)
-- [ ] ch01-server-runtime:t18 — Order public before private in 26 files (tasks/t18-layout-reorder.md)
-- [ ] ch01-server-runtime:t19 — Update docs, changelog, and knowledge (tasks/t19-docs-and-knowledge.md)
+- [x] [4b00a0cd] ch01-server-runtime:t20 — Add micro-benchmark cases for dispatch, cache, and broker paths (tasks/t20-micro-benchmark-cases.md)
+- [x] [4c83b515] ch01-server-runtime:t01 — Remove scheduler, batch, and per-batch recomputation checks (tasks/t01-scheduler-and-batch-checks.md)
+- [x] [4c83b515] ch01-server-runtime:t02 — Simplify `partition_batch` mount decoding (tasks/t02-partition-batch-mount-decoding.md)
+- [x] [0c245588] ch01-server-runtime:t03 — Strip ASGI fastpath over-checks (tasks/t03-asgi-fastpath-checks.md)
+- [x] [3af12431] ch01-server-runtime:t04 — Delete dead private server symbols (tasks/t04-dead-private-server-symbols.md)
+- [x] [805926ed] ch01-server-runtime:t06 — Delete buffered dispatch and test-only helpers (PA-01) (tasks/t06-delete-buffered-dispatch.md)
+- [x] [6f299858] ch01-server-runtime:t07 — Remove `vr_cls` threading (PA-01) (tasks/t07-remove-vr-cls.md)
+- [x] [6f299858] ch01-server-runtime:t08 — Fold `error_handler` into `ExceptionDispatchContext` (PA-02) (tasks/t08-fold-error-handler.md)
+- [x] [69cf2691] ch01-server-runtime:t09 — Drop request attribute probes in dispatch (PA-04) (tasks/t09-request-probes-dispatch.md)
+- [x] [d2b9a516] ch01-server-runtime:t10 — Drop duck-typed requests in protocol adapters (PA-04) (tasks/t10-request-probes-adapters.md)
+- [x] [2d868ae1] ch01-server-runtime:t11 — Collapse invoker ladders and optimize hot-path dispatch (tasks/t11-collapse-invoker-ladders.md)
+- [x] [a79e8a7b] ch01-server-runtime:t12 — Split `server/_dispatch.py` into five modules (tasks/t12-split-dispatch-module.md)
+- [x] [9742d412] ch01-server-runtime:t13 — Delete internal port-over cruft in `vertebra.utils` (PA-03) (tasks/t13-prune-unused-utils.md)
+- [x] [c111e2ea] ch01-server-runtime:t17 — Extract worker loop and move mount runners (tasks/t17-worker-readability-split.md)
+- [x] [a8da415c] ch01-server-runtime:t15 — Cut R1, R3, and R4 sites in server lanes, platform, loops, routing, and webtransport (tasks/t15-audit-remaining-server.md)
+- [x] [99d4dd5a] ch01-server-runtime:t21 — Cut R1, R2, R3, and R4 sites in telemetry, CLI, codegen, and serializers (tasks/t21-audit-telemetry-cli-build.md)
+- [x] [d0435909] ch01-server-runtime:t18 — Order public before private in 26 files (tasks/t18-layout-reorder.md)
+- [x] [42790b7e] ch01-server-runtime:t19 — Update docs, changelog, and knowledge (tasks/t19-docs-and-knowledge.md)
 - [-] ch01-server-runtime:t14 — Delete the CLI theme block registry (PA-29) (tasks/t14-cli-theme-block-registry.md)
 
 ### Before the First Task
@@ -274,7 +274,7 @@ The server, utils, and telemetry suites finish in about 20 seconds on the baseli
 
 ## 6. Current State & Remaining Plan Snapshot
 
-19 tasks are in this chapter: 18 `pending`, 0 `blocked`, and 1 `deferred` (`t14`, PA-29 declined by user). Work starts with `t20`, with `t04` and `t21` also independent at start. All approved PA cuts (`t06`–`t10`, `t13`) execute directly in the main DAG before the `server/_dispatch.py` split (`t12`) and final documentation pass (`t19`).
+19 tasks are in this chapter: 18 `completed`, 0 `pending`, 0 `blocked`, and 1 `deferred` (`t14`, PA-29 declined by user). Fast Chapter Gate (`ruff`, `mypy`, `pyright`, `1,181` tests) and `tools.benchmarks.baseline check --baseline pre-cleanup` pass at `d0435909`; pending independent chapter review stamp.
 
 Provenance: [^layout-pattern], [^server-reference].
 

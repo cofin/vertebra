@@ -6,7 +6,7 @@ title: "Cut R1, R3, and R4 sites in server lanes, platform, loops, routing, and 
 description: "Apply concrete R1, R3, and R4 cuts in server/lanes.py, server/platform.py, server/_loops.py, server/_routing.py, and server/_webtransport.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -36,13 +36,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: a8da415c
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 247 passed, ruff/mypy/pyright exit 0, zero _native_handler_id hits"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: a8da415c
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

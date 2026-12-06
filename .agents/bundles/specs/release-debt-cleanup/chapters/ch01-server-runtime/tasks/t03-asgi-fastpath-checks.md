@@ -6,7 +6,7 @@ title: "Strip ASGI fastpath over-checks"
 description: "Delete always-true scope hasattr checks in wrap_asgi_fastpath and _cache_scope_body, and route _probe_and_cache_prebuffered_body through one body resolver shared with extract_scope_body_fast."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -35,13 +35,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 0c245588
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest test_zero_copy_buffer 22/22 + fastpath 48/48, ruff/mypy/pyright exit 0, host_fastpath_dispatch +1.6%"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 0c245588
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md
