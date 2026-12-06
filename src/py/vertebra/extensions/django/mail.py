@@ -206,7 +206,6 @@ class EmailBackend(_BaseEmailBackend):
         )
         default_from = str(raw_from or "noreply@example.com")
 
-        self._fail_silently = fail_silently
         self.fail_silently = fail_silently
         self.host = resolved_host
         self.port = resolved_port

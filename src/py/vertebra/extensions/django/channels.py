@@ -163,7 +163,7 @@ class ChannelLayer:
         """Handle incoming local or cross-node msgpack publication frames."""
         try:
             data = decode_msgpack(payload)
-        except Exception:
+        except (ValueError, TypeError):
             return
         if not isinstance(data, dict):
             return

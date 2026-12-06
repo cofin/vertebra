@@ -21,14 +21,6 @@ else:
 __all__ = ("DatabaseWrapper",)
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django SQLite3 backend classes on demand."""
-    if name == "DjangoSQLiteDatabaseWrapper":
-        return ensure_module("django.db.backends.sqlite3.base", package="django").DatabaseWrapper
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
 class DatabaseWrapper(DatabaseWrapperMixin, DjangoSQLiteDatabaseWrapper):
     """Django SQLite3 database wrapper backed by Vertebra native driver and LeaseBroker."""
 
