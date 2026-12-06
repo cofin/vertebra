@@ -12,8 +12,11 @@ tags:
 generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
-last_reviewed_commit: 5a833832
+last_reviewed_commit: 07a8a2fc
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T11:40:00Z"
+    commit: 07a8a2fc
   - by: agent:docs-okf-specialist
     at: "2026-12-01T21:59:00Z"
     commit: ebe14eed
@@ -105,6 +108,21 @@ sources:
   - id: src-extensions-broker-plugin-py
     resource: src/py/vertebra/extensions/broker/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/plugin.py)"
+  - id: src-extensions-grpc-plugin-py
+    resource: src/py/vertebra/extensions/grpc/plugin.py
+    title: "gRPC InitPlugin integration (src/py/vertebra/extensions/grpc/plugin.py)"
+  - id: src-extensions-web-state-py
+    resource: src/py/vertebra/extensions/_web/state.py
+    title: "Shared Starlette and FastAPI app.state, channels, and storage helpers (src/py/vertebra/extensions/_web/state.py)"
+  - id: src-extensions-web-offload-py
+    resource: src/py/vertebra/extensions/_web/offload.py
+    title: "Shared ASGI middleware, static mount, and OpenAPI offload helpers (src/py/vertebra/extensions/_web/offload.py)"
+  - id: src-extensions-web-vite-py
+    resource: src/py/vertebra/extensions/_web/vite.py
+    title: "Shared Vite and Inertia extension base for Starlette and FastAPI (src/py/vertebra/extensions/_web/vite.py)"
+  - id: src-extensions-web-docs-py
+    resource: src/py/vertebra/extensions/_web/docs.py
+    title: "Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal mounting (src/py/vertebra/extensions/_web/docs.py)"
   - id: src-extensions-litestar-mcp-init-py
     resource: src/py/vertebra/extensions/litestar/mcp/__init__.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py)"
@@ -152,7 +170,7 @@ sources:
 - OAuth issuer discovery fetches once per issuer per event loop, caches failures with backoff, and serves stale endpoints during a refresh.
 <!-- truth: end -->
 
-[`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py] exports 15 cohesive capability modules and subpackages (13 covered below; Inertia v3 is in [Python Framework, Routing & Serialization Domain](routing-and-app.md) and Live State is in [Live State Synchronization](live-state.md)), plus neutral host-extension helpers ([`vite.py`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py], [`storage.py`](../../../../../src/py/vertebra/framework/storage.py)[^src-framework-storage-py], [`queues/_asgi.py`](../../../../../src/py/vertebra/framework/queues/_asgi.py)[^src-framework-queues-asgi-py]). See [Framework Extension Limitations](framework-extension-limitations.md) for optional host and SHM caveats.
+[`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py] exports 15 cohesive capability modules and subpackages (13 covered below; Inertia v3 is in [Python Framework, Routing & Serialization Domain](routing-and-app.md) and Live State is in [Live State Synchronization](live-state.md)), plus neutral host-extension helpers ([`vite.py`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py], [`storage.py`](../../../../../src/py/vertebra/framework/storage.py)[^src-framework-storage-py], [`queues/_asgi.py`](../../../../../src/py/vertebra/framework/queues/_asgi.py)[^src-framework-queues-asgi-py]). Shared internal ASGI/Starlette host-extension helpers live under `vertebra.extensions._web` ([`state.py`](../../../../../src/py/vertebra/extensions/_web/state.py)[^src-extensions-web-state-py], [`offload.py`](../../../../../src/py/vertebra/extensions/_web/offload.py)[^src-extensions-web-offload-py], [`vite.py`](../../../../../src/py/vertebra/extensions/_web/vite.py)[^src-extensions-web-vite-py], [`docs.py`](../../../../../src/py/vertebra/extensions/_web/docs.py)[^src-extensions-web-docs-py], alongside `host_bind.py`, `asgi_headers.py`, `fastpath_base.py`, and `wsgi_fastpath.py`). See [Framework Extension Limitations](framework-extension-limitations.md) for optional host and SHM caveats.
 
 ## 1. DI, Parameters, Security, Autowiring & Typed Procedures
 
@@ -196,6 +214,7 @@ sources:
 | `AgentPlugin` | [`agent/plugin.py`](../../../../../src/py/vertebra/agent/plugin.py)[^src-agent-plugin-py] | `InitPlugin`, `ReceiveRoutePlugin` | Configures `AppConfig` state and `TypeDependency` providers for `AgentRuntime`, plus `MCPCore` when `mcp` is configured and `A2AService` when `a2a` is configured, registers `tools=[...]` (`@tool`, `PromptEntry`, `ResourceEntry`, `ToolProvider`), and mounts native protocols through `on_app_ready`. |
 | `CodegenPlugin` | [`build/codegen/plugin.py`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] | `InitPlugin` | Installs `CodegenConfig` under `state["codegen"]` across Vertebra and Litestar `AppConfig` instances and runs `emit_all` for TypeScript, Zod, Valibot, OpenAPI, Protobuf, and procedure outputs. |
 | `BrokerPlugin` | [`extensions/broker/plugin.py`](../../../../../src/py/vertebra/extensions/broker/plugin.py)[^src-extensions-broker-plugin-py] | `InitPlugin` | Wires `SyncSHMBrokerTransport` / `AsyncSHMBrokerTransport` and metrics state into Vertebra or Litestar `AppConfig`, composes order-independently with `ZPagesPlugin`, and records `DbPoolRecorder` telemetry. |
+| `GrpcPlugin` | [`extensions/grpc/plugin.py`](../../../../../src/py/vertebra/extensions/grpc/plugin.py)[^src-extensions-grpc-plugin-py] | `InitPlugin` | Registers `GrpcServiceRegistry`, `@grpc_method` handlers, native protobuf routes, optional ASGI mounts, and `TypeDependency[GrpcServiceRegistry]` providers on `Vertebra`. |
 
 ## Passkeys and native OAuth
 
@@ -264,6 +283,11 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^src-agent-plugin-py]: `src/py/vertebra/agent/plugin.py` — Python implementation module (src/py/vertebra/agent/plugin.py).
 [^src-build-codegen-plugin-py]: `src/py/vertebra/build/codegen/plugin.py` — Python implementation module (src/py/vertebra/build/codegen/plugin.py).
 [^src-extensions-broker-plugin-py]: `src/py/vertebra/extensions/broker/plugin.py` — Python implementation module (src/py/vertebra/extensions/broker/plugin.py).
+[^src-extensions-grpc-plugin-py]: `src/py/vertebra/extensions/grpc/plugin.py` — `GrpcPlugin` `InitPlugin` integration.
+[^src-extensions-web-state-py]: `src/py/vertebra/extensions/_web/state.py` — Shared Starlette and FastAPI `app.state`, channels, and storage helpers.
+[^src-extensions-web-offload-py]: `src/py/vertebra/extensions/_web/offload.py` — Shared ASGI middleware, static mount, and OpenAPI offload helpers.
+[^src-extensions-web-vite-py]: `src/py/vertebra/extensions/_web/vite.py` — Shared Vite and Inertia extension base for Starlette and FastAPI.
+[^src-extensions-web-docs-py]: `src/py/vertebra/extensions/_web/docs.py` — Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal mounting.
 [^src-extensions-litestar-mcp-init-py]: `src/py/vertebra/extensions/litestar/mcp/__init__.py` — Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py).
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Python implementation module (src/py/vertebra/extensions/litestar/plugin.py).
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust implementation module (src/rs/vertebra-http/src/discovery.rs).

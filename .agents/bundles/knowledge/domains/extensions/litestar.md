@@ -16,6 +16,9 @@ generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
 verified:
+- by: agent:flow-executor
+  at: '2026-12-06T11:40:00Z'
+  commit: 07a8a2fc
 - by: agent:codex
   at: '2026-11-29T02:53:38.051053+00:00'
   commit: 4a66a64f
@@ -41,6 +44,9 @@ sources:
 - id: src-extensions-litestar-plugin-py
   resource: src/py/vertebra/extensions/litestar/plugin.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/plugin.py)
+- id: src-extensions-litestar-cli-py
+  resource: src/py/vertebra/extensions/litestar/cli.py
+  title: Litestar run CLI command builder (src/py/vertebra/extensions/litestar/cli.py)
 - id: src-extensions-litestar-router-py
   resource: src/py/vertebra/extensions/litestar/router.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/router.py)
@@ -50,6 +56,15 @@ sources:
 - id: src-extensions-litestar-fastpath-py
   resource: src/py/vertebra/extensions/litestar/fastpath.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py)
+- id: src-extensions-litestar-direct-plan-py
+  resource: src/py/vertebra/extensions/litestar/_direct_plan.py
+  title: Litestar direct signature plan compilation and execution (src/py/vertebra/extensions/litestar/_direct_plan.py)
+- id: src-extensions-litestar-handlers-py
+  resource: src/py/vertebra/extensions/litestar/_handlers.py
+  title: Litestar v2/v3 handler, layer, plugin, and codec introspection helpers (src/py/vertebra/extensions/litestar/_handlers.py)
+- id: src-extensions-litestar-responses-py
+  resource: src/py/vertebra/extensions/litestar/_responses.py
+  title: Litestar response serialization, pathsend, SSE offload, and upload cleanup (src/py/vertebra/extensions/litestar/_responses.py)
 - id: src-extensions-litestar-channels-py
   resource: src/py/vertebra/extensions/litestar/channels.py
   title: Python implementation module (src/py/vertebra/extensions/litestar/channels.py)
@@ -107,14 +122,38 @@ sources:
 - id: src-extensions-django-storage-py
   resource: src/py/vertebra/extensions/django/storage.py
   title: Deconstructible storage, storage-bound File, and migration serializers
+- id: src-extensions-web-fastpath-base-py
+  resource: src/py/vertebra/extensions/_web/fastpath_base.py
+  title: Shared ASGI FastPath skeleton and Starlette/FastAPI request helpers (src/py/vertebra/extensions/_web/fastpath_base.py)
+- id: src-extensions-web-wsgi-fastpath-py
+  resource: src/py/vertebra/extensions/_web/wsgi_fastpath.py
+  title: Shared WSGI/ASGI FastPath skeleton for Flask and Django (src/py/vertebra/extensions/_web/wsgi_fastpath.py)
+- id: src-extensions-web-host-bind-py
+  resource: src/py/vertebra/extensions/_web/host_bind.py
+  title: Shared lazy host-base class binder (src/py/vertebra/extensions/_web/host_bind.py)
+- id: src-extensions-web-asgi-headers-py
+  resource: src/py/vertebra/extensions/_web/asgi_headers.py
+  title: Shared ASGI response header helpers (src/py/vertebra/extensions/_web/asgi_headers.py)
+- id: src-extensions-web-state-py
+  resource: src/py/vertebra/extensions/_web/state.py
+  title: Shared Starlette and FastAPI app.state, channels, and storage helpers (src/py/vertebra/extensions/_web/state.py)
+- id: src-extensions-web-offload-py
+  resource: src/py/vertebra/extensions/_web/offload.py
+  title: Shared ASGI middleware, static mount, and OpenAPI offload extraction (src/py/vertebra/extensions/_web/offload.py)
+- id: src-extensions-web-vite-py
+  resource: src/py/vertebra/extensions/_web/vite.py
+  title: Shared Vite and Inertia extension base for Starlette and FastAPI (src/py/vertebra/extensions/_web/vite.py)
+- id: src-extensions-web-docs-py
+  resource: src/py/vertebra/extensions/_web/docs.py
+  title: Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal route mounting (src/py/vertebra/extensions/_web/docs.py)
 ---
 
 # Framework Extensions: Litestar, Starlette, FastAPI, Flask, and Django
 
 <!-- truth: start -->
-- Host-framework extensions (`vertebra.extensions.{litestar,starlette,fastapi,flask,django}`) subclass authentic host base classes lazily (`AppConfig`, `BaseEmailBackend` with `suppress_send=False`, `BaseCache`, `litestar.stores.base.Store`, `litestar.channels.backends.base.ChannelsBackend`) with zero cross-extension imports and zero `ABC.register()` shims.
-- Shared offload plans (`vertebra.server._offload`), routing (`_routing`), `FastPathProvider` (`_fastpath_core`), OpenAPI/Vite/storage/channels/security/ASGI-queue helpers (`vertebra.framework.*`), and `vertebra.cache` keep each host extension isolated to its own adapter.
-- `RouteCompiler`, `OffloadPlan`, `FastPath`, and `FastPathProvider` compile framework routes into `matchit 0.9` tables, Rust CORS/compression/static offloads, and `DirectPlan` C-API dispatch plans; Starlette and FastAPI `VertebraPlugin.init_app` wire lifespan and offload/fastpath ASGI middleware idempotently.
+- Host-framework extensions (`vertebra.extensions.{litestar,starlette,fastapi,flask,django}`) subclass authentic host base classes lazily via `vertebra.extensions._web.host_bind` (`AppConfig`, `BaseEmailBackend` with `suppress_send=False`, `BaseCache`, `litestar.stores.base.Store`, `litestar.channels.backends.base.ChannelsBackend`) with zero cross-extension imports and zero `ABC.register()` shims.
+- Shared offload plans (`vertebra.server._offload`), routing (`_routing`), `FastPathProvider` (`_fastpath_core`), internal web helpers (`vertebra.extensions._web.{host_bind,asgi_headers,fastpath_base,wsgi_fastpath,state,offload,vite,docs}`), OpenAPI/Vite/storage/channels/security/ASGI-queue helpers (`vertebra.framework.*`), and `vertebra.cache` keep each host extension isolated to its own adapter.
+- `RouteCompiler`, `OffloadPlan`, `FastPath` (`AsgiFastPathBase` / `WsgiFastPathBase`), and `FastPathProvider` compile framework routes into `matchit 0.9` tables, Rust CORS/compression/static offloads, and `DirectPlan` C-API dispatch plans; Starlette and FastAPI `VertebraPlugin.init_app` wire lifespan and offload/fastpath ASGI middleware idempotently.
 - `StoreQueueBackend` and `SHMQueueBackend` implement `litestar_queues.backends.base.BaseQueueBackend` over `AsyncQueueStore` and cross-process Rust `ShmQueueRing`; Starlette, FastAPI, Flask, and Django MCP adapters share `MCPCore`, while an explicitly configured upstream Litestar MCP plugin owns its endpoint and filtered catalog.
 - `ObjectStoreLitestarStore` and `ObjectStoreFileSystemAdapter` are lazy public Litestar exports backed by explicitly configured `AsyncObjectStore` [^src-extensions-litestar-store-py].
 <!-- truth: end -->
@@ -129,16 +168,16 @@ Vertebra provides symmetric, zero-coupling extensions for **Litestar** (`vertebr
 
 `ObjectStoreFileSystemAdapter(store, base_path="")` exposes read-only virtual-root paths beneath a validated relative base prefix. Mount it with `create_static_files_router(path="/assets", directories=["/"], file_system=adapter, resolve_symlinks=False)`. `info` resolves metadata or populated directory prefixes and rejects parent/backslash traversal; `open(..., mode="rb")` returns the existing native async reader with async reads/context management and synchronous nonblocking seek/tell. Static GET/HEAD tests verify exact bytes, Content-Length, missing paths, and confinement. Range delivery uses a separate Litestar `Stream` handler that awaits `StreamingStorageResponse.from_async_store` before consuming `aiter_chunks`, copying status/headers and explicitly converting chunks to bytes at this response boundary. Static filesystem integration alone does not implement HTTP Range parsing. The [persistent TTL envelope decision](../../decisions/adr-005-persistent-object-store-ttl-envelopes.md) records the storage format and metadata trade-off.
 
-- **[`VertebraPlugin`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] & [`VertebraConfig`](../../../../../src/py/vertebra/extensions/litestar/config.py)[^src-extensions-litestar-config-py]**: Implements `InitPluginProtocol` and `CLIPluginProtocol`. During `on_app_init`, registers `app_config.state["vertebra_config"] = self._config` and `app_config.state["vertebra_plugin"] = self`, clears `app_config.compression_config = None` when `app_config.compression_config` uses `gzip`/`brotli`/`br`/`zstd`, `app_config.before_send` is empty, and `is_rust_offload_active()` holds, attaches explicit `mcp_config`/`a2a_config`/`agent_config` integrations (`app_config.state["litestar_mcp_plugin"]`, `app_config.state["litestar_a2a_plugin"]`, `AgentPlugin`) and runs `AutowirePlugin` once, swaps `ChannelsPlugin`'s `MemoryChannelsBackend` to Vertebra's `ChannelsBackend` when `VertebraConfig.swap_memory_channels` is enabled (`_swap_memory_channels`), sets `FASTPATH_ATTR` (`FastPath`), and serializes `offload_middlewares(app_config, config=self._config, strip_python_middleware=False)` into `app_config.state["vertebra_offload_config_json"]`. During `on_cli_init(cli)`, replaces Litestar's `run` command on `LitestarGroup` (`_build_litestar_run_command`) so `litestar run` launches the native Vertebra supervisor with full support for standard `litestar run` flags and Vertebra runtime flags (`--workers`, `--topology`, `--threads`, `--loop`, `--drain-timeout`, `--jit` / `--no-jit`, `--no-banner`).
+- **[`VertebraPlugin`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] & [`VertebraConfig`](../../../../../src/py/vertebra/extensions/litestar/config.py)[^src-extensions-litestar-config-py]**: Implements `InitPluginProtocol` and `CLIPluginProtocol`. During `on_app_init`, registers `app_config.state["vertebra_config"] = self._config` and `app_config.state["vertebra_plugin"] = self`, clears `app_config.compression_config = None` when `app_config.compression_config` uses `gzip`/`brotli`/`br`/`zstd`, `app_config.before_send` is empty, and `is_rust_offload_active()` holds, attaches explicit `mcp_config`/`a2a_config`/`agent_config` integrations (`app_config.state["litestar_mcp_plugin"]`, `app_config.state["litestar_a2a_plugin"]`, `AgentPlugin`) and runs `AutowirePlugin` once, swaps `ChannelsPlugin`'s `MemoryChannelsBackend` to Vertebra's `ChannelsBackend` when `VertebraConfig.swap_memory_channels` is enabled (`_swap_memory_channels`), sets `FASTPATH_ATTR` (`FastPath`), and serializes `offload_middlewares(app_config, config=self._config, strip_python_middleware=False)` into `app_config.state["vertebra_offload_config_json"]`. During `on_cli_init(cli)`, replaces Litestar's `run` command on `LitestarGroup` via [`build_litestar_run_command`](../../../../../src/py/vertebra/extensions/litestar/cli.py)[^src-extensions-litestar-cli-py] so `litestar run` launches the native Vertebra supervisor with full support for standard `litestar run` flags and Vertebra runtime flags (`--workers`, `--topology`, `--threads`, `--loop`, `--drain-timeout`, `--jit` / `--no-jit`, `--no-banner`).
 - **[`VertebraPlugin.ensure_finalized`](../../../../../src/py/vertebra/extensions/litestar/plugin.py) & [`enter_litestar_server_lifespan`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)**: Idempotent post-`Litestar.__init__` hook invoked by `enter_litestar_server_lifespan`, `AsgiRunner`, `FastPath.dispatch`, and `vertebra-http`'s `extract_offload_json_from_app` to swap in `MemoryStore` (`swap_response_cache_store`) when `VertebraConfig.swap_memory_response_cache` is enabled (default `False`), compile the finalized Litestar route table via `RouteCompiler`, extract `OffloadPlan` into `VERTEBRA_OFFLOAD_CONFIG`, compile `FastPath`, and bind `app.state`.
 - **[`RouteCompiler`](../../../../../src/py/vertebra/extensions/litestar/router.py)[^src-extensions-litestar-router-py] / [`RouterTable`](../../../../../src/py/vertebra/extensions/litestar/router.py)**: Introspects Litestar routes into [`ExtractedRoute`](../../../../../src/py/vertebra/extensions/litestar/router.py) items (`RouteCompiler.compile`, `RouteCompiler.extract_entries`, `extract_routes`, `extract_route_entries`) and rewrites `{param:type}` paths to `matchit 0.9` syntax (`normalize_path_for_matchit`, `convert_path_params`).
 - **[`offload_middlewares`](../../../../../src/py/vertebra/extensions/litestar/offload.py)[^src-extensions-litestar-offload-py] / [`OffloadPlan`](../../../../../src/py/vertebra/extensions/litestar/offload.py)**: Extracts Litestar `CORSConfig`, `CompressionConfig`, static mounts (reading `_static_files_config` without triggering Litestar deprecation warnings), and `OpenAPIConfig` into frozen `CorsOffloadSpec`, `CompressionOffloadSpec`, `StaticMountOffloadSpec`, and `OpenApiOffloadSpec` descriptors (`to_server_config`, `to_server_config_json`).
-- **[`FastPath`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] & [`CompiledRoute`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)**: Frozen `msgspec.Struct(gc=False, kw_only=True)` route table compiled by `compile_fastpath_routes` using shared [`DirectPlan`](../../../../../src/py/vertebra/server/_fastpath_core.py) and [`QueryParamSpec`](../../../../../src/py/vertebra/server/_fastpath_core.py) primitives. `_compile_direct_signature_plan` unwraps Litestar 2.x/3.0 `FromPath[T]`, `FromQuery[T]`, and `JSONBody[T]` (`Annotated` markers) into zero-`Request` plans while falling back to `KwargsModel` for constrained `Parameter(gt=...)` / `FromHeader` / `FromCookie` markers. `FastPath.dispatch` and `FastPath.wrap_asgi` read bodies zero-copy via `AsgiScope.body_bytes()`, emit unary responses in 1 C-API call via `send.send_raw_response`, close unawaited `ASGIFileResponse.file_info` coroutines when intercepting `http.response.pathsend`, and route DI/DTO/`File`/`ServerSentEvent` handlers through [`dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py).
+- **[`FastPath`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] & [`CompiledRoute`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)**: Subclasses [`AsgiFastPathBase`](../../../../../src/py/vertebra/extensions/_web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] with a frozen `msgspec.Struct(gc=False, kw_only=True)` route table compiled by `compile_fastpath_routes` using shared [`DirectPlan`](../../../../../src/py/vertebra/server/_fastpath_core.py) and [`QueryParamSpec`](../../../../../src/py/vertebra/server/_fastpath_core.py) primitives. [`compile_direct_signature_plan`](../../../../../src/py/vertebra/extensions/litestar/_direct_plan.py)[^src-extensions-litestar-direct-plan-py] unwraps Litestar 2.x/3.0 `FromPath[T]`, `FromQuery[T]`, and `JSONBody[T]` (`Annotated` markers) into zero-`Request` plans executed by `execute_direct_signature_plan` while falling back to `KwargsModel` for constrained `Parameter(gt=...)` / `FromHeader` / `FromCookie` markers. Handler, layer, and codec introspection lives in [`_handlers.py`](../../../../../src/py/vertebra/extensions/litestar/_handlers.py)[^src-extensions-litestar-handlers-py], while response serialization, `http.response.pathsend` checks (`can_pathsend_file_response`), SSE offload (`offload_sse_response`), and upload cleanup (`close_scope_upload_files`) live in [`_responses.py`](../../../../../src/py/vertebra/extensions/litestar/_responses.py)[^src-extensions-litestar-responses-py]. `FastPath.dispatch` and `FastPath.wrap_asgi` read bodies zero-copy via `AsgiScope.body_bytes()`, emit unary responses in 1 C-API call via `send.send_raw_response`, close unawaited `ASGIFileResponse.file_info` coroutines when intercepting `http.response.pathsend`, and route DI/DTO/`File`/`ServerSentEvent` handlers through [`dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py).
 - **[`ChannelsBackend` / `create_channels_plugin`](../../../../../src/py/vertebra/extensions/litestar/channels.py)[^src-extensions-litestar-channels-py]** & **[`ValkeyStore` / `RedisStore` / `MemoryStore`](../../../../../src/py/vertebra/extensions/litestar/store.py)[^src-extensions-litestar-store-py]**: `ChannelsBackend` subclasses [`ChannelBus`](../../../../../src/py/vertebra/server/_channels.py)[^src-server-channels-py] and `litestar.channels.backends.base.ChannelsBackend` (`__getattr__`) across Memory, Valkey, Redis, PostgreSQL, and Oracle via `SyncNotificationSource` and `AsyncNotificationSource` with origin-node deduplication, bounded replay, `ChangeFeed` spill hydration, and shielded stream cleanup. `ValkeyStore`, `RedisStore`, and `MemoryStore` lazily subclass `litestar.stores.base.Store` over `AsyncCacheStore` (`_AsyncCacheStoreAdapter`), supporting RESP3 `CLIENT TRACKING` L1 invalidation, `key_prefix` isolation, `SCAN` + `UNLINK` deletion, and millisecond `PX` TTLs.
 
 ## 2. Starlette, FastAPI, Flask & Django Extensions
 
-Starlette, FastAPI, Flask, and Django MCP adapters delegate protocol dispatch to [`MCPCore`](../../../../../src/py/vertebra/agent/mcp/service.py)[^src-agent-mcp-service-py], [`AsgiMCPApp`](../../../../../src/py/vertebra/agent/mcp/routes.py)[^src-agent-mcp-routes-py], [`WsgiMCPApp`](../../../../../src/py/vertebra/agent/mcp/routes.py), [`WebMCPConfig`](../../../../../src/py/vertebra/agent/mcp/webmcp.py)[^src-agent-mcp-webmcp-py], and [`build_webmcp_manifest`](../../../../../src/py/vertebra/agent/mcp/webmcp.py).
+Shared internal host-extension helpers live under `vertebra.extensions._web`: [`AsgiFastPathBase`](../../../../../src/py/vertebra/extensions/_web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] (Litestar/Starlette/FastAPI), [`WsgiFastPathBase`](../../../../../src/py/vertebra/extensions/_web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] (Flask/Django), lazy host-base class binding in [`host_bind.py`](../../../../../src/py/vertebra/extensions/_web/host_bind.py)[^src-extensions-web-host-bind-py], ASGI response header helpers in [`asgi_headers.py`](../../../../../src/py/vertebra/extensions/_web/asgi_headers.py)[^src-extensions-web-asgi-headers-py], and Starlette/FastAPI state, offload, Vite, and docs helpers in [`state.py`](../../../../../src/py/vertebra/extensions/_web/state.py)[^src-extensions-web-state-py], [`offload.py`](../../../../../src/py/vertebra/extensions/_web/offload.py)[^src-extensions-web-offload-py], [`vite.py`](../../../../../src/py/vertebra/extensions/_web/vite.py)[^src-extensions-web-vite-py], and [`docs.py`](../../../../../src/py/vertebra/extensions/_web/docs.py)[^src-extensions-web-docs-py]. Starlette, FastAPI, Flask, and Django MCP adapters delegate protocol dispatch to [`MCPCore`](../../../../../src/py/vertebra/agent/mcp/service.py)[^src-agent-mcp-service-py], [`AsgiMCPApp`](../../../../../src/py/vertebra/agent/mcp/routes.py)[^src-agent-mcp-routes-py], [`WsgiMCPApp`](../../../../../src/py/vertebra/agent/mcp/routes.py), [`WebMCPConfig`](../../../../../src/py/vertebra/agent/mcp/webmcp.py)[^src-agent-mcp-webmcp-py], and [`build_webmcp_manifest`](../../../../../src/py/vertebra/agent/mcp/webmcp.py).
 
 | Extension Package | Plugin & Config | Route Compiler & FastPath | Ecosystem & Data Bridges |
 |---|---|---|---|
@@ -174,9 +213,13 @@ Use `VertebraConfig.mcp_config` to register or reuse the upstream `LitestarMCP` 
 [^src-extensions-litestar-init-py]: `src/py/vertebra/extensions/litestar/__init__.py` — Python implementation module (src/py/vertebra/extensions/litestar/__init__.py).
 [^src-extensions-litestar-config-py]: `src/py/vertebra/extensions/litestar/config.py` — Python implementation module (src/py/vertebra/extensions/litestar/config.py).
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Python implementation module (src/py/vertebra/extensions/litestar/plugin.py).
+[^src-extensions-litestar-cli-py]: `src/py/vertebra/extensions/litestar/cli.py` — Litestar `run` CLI command builder (`build_litestar_run_command`).
 [^src-extensions-litestar-router-py]: `src/py/vertebra/extensions/litestar/router.py` — Python implementation module (src/py/vertebra/extensions/litestar/router.py).
 [^src-extensions-litestar-offload-py]: `src/py/vertebra/extensions/litestar/offload.py` — Python implementation module (src/py/vertebra/extensions/litestar/offload.py).
 [^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py).
+[^src-extensions-litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/_direct_plan.py` — Litestar direct signature plan compilation and execution.
+[^src-extensions-litestar-handlers-py]: `src/py/vertebra/extensions/litestar/_handlers.py` — Litestar v2/v3 handler, layer, plugin, and codec introspection helpers.
+[^src-extensions-litestar-responses-py]: `src/py/vertebra/extensions/litestar/_responses.py` — Litestar response serialization, pathsend checks, SSE offload, and upload cleanup.
 [^src-extensions-litestar-channels-py]: `src/py/vertebra/extensions/litestar/channels.py` — Python implementation module (src/py/vertebra/extensions/litestar/channels.py).
 [^src-extensions-litestar-store-py]: `src/py/vertebra/extensions/litestar/store.py` — Python implementation module (src/py/vertebra/extensions/litestar/store.py).
 [^src-extensions-litestar-openapi-py]: `src/py/vertebra/extensions/litestar/openapi.py` — Python implementation module (src/py/vertebra/extensions/litestar/openapi.py).
@@ -196,3 +239,11 @@ Use `VertebraConfig.mcp_config` to register or reuse the upstream `LitestarMCP` 
 [^src-server-fastpath-core-py]: `src/py/vertebra/server/_fastpath_core.py` — Shared FastPathProvider registry and DirectPlan compilation primitives.
 [^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Python implementation module (src/py/vertebra/server/_fastpath.py).
 [^src-extensions-django-storage-py]: `src/py/vertebra/extensions/django/storage.py` — Native Django storage and portable configuration serialization.
+[^src-extensions-web-fastpath-base-py]: `src/py/vertebra/extensions/_web/fastpath_base.py` — Shared ASGI FastPath skeleton (`AsgiFastPathBase`) and Starlette/FastAPI request helpers.
+[^src-extensions-web-wsgi-fastpath-py]: `src/py/vertebra/extensions/_web/wsgi_fastpath.py` — Shared WSGI/ASGI FastPath skeleton (`WsgiFastPathBase`) for Flask and Django.
+[^src-extensions-web-host-bind-py]: `src/py/vertebra/extensions/_web/host_bind.py` — Shared lazy host-base class binder for optional web-framework extensions.
+[^src-extensions-web-asgi-headers-py]: `src/py/vertebra/extensions/_web/asgi_headers.py` — Shared ASGI response header helpers for Starlette and FastAPI offload middleware.
+[^src-extensions-web-state-py]: `src/py/vertebra/extensions/_web/state.py` — Shared Starlette and FastAPI `app.state`, channels, and storage helpers.
+[^src-extensions-web-offload-py]: `src/py/vertebra/extensions/_web/offload.py` — Shared ASGI middleware, static mount, and OpenAPI offload extraction helpers.
+[^src-extensions-web-vite-py]: `src/py/vertebra/extensions/_web/vite.py` — Shared Vite and Inertia extension base (`BaseViteExtension`) for Starlette and FastAPI.
+[^src-extensions-web-docs-py]: `src/py/vertebra/extensions/_web/docs.py` — Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal route mounting (`mount_starlette_docs_routes`).
