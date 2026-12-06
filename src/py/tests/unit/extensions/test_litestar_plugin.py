@@ -44,7 +44,7 @@ from vertebra.extensions.litestar import (
     VertebraPlugin,
     enter_litestar_server_lifespan,
 )
-from vertebra.extensions.litestar import plugin as litestar_plugin_mod
+from vertebra.extensions.litestar import cli as litestar_cli_mod
 from vertebra.extensions.litestar.channels import ChannelsBackend, create_channels_plugin
 from vertebra.extensions.litestar.store import RedisStore, ValkeyStore
 from vertebra.server._asgi._runner import AsgiRunner
@@ -322,8 +322,8 @@ def litestar_cli_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
         captured["env"] = dict(env)
         return 0
 
-    monkeypatch.setattr(litestar_plugin_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(litestar_plugin_mod, "run_supervisor", fake_supervisor)
+    monkeypatch.setattr(litestar_cli_mod, "build_server_command", fake_build_cmd)
+    monkeypatch.setattr(litestar_cli_mod, "run_supervisor", fake_supervisor)
     (tmp_path / "ls_cli_app.py").write_text(
         "from litestar import Litestar, get\n"
         "from litestar.config.compression import CompressionConfig\n"
@@ -445,8 +445,8 @@ def litestar_tls_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[c
         captured_env.update(env)
         return 0
 
-    monkeypatch.setattr(litestar_plugin_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(litestar_plugin_mod, "run_supervisor", fake_supervisor)
+    monkeypatch.setattr(litestar_cli_mod, "build_server_command", fake_build_cmd)
+    monkeypatch.setattr(litestar_cli_mod, "run_supervisor", fake_supervisor)
     for key in ("VERTEBRA_TLS_CERT", "VERTEBRA_TLS_KEY", "VERTEBRA_TLS_PROFILE"):
         monkeypatch.delenv(key, raising=False)
     (tmp_path / "present.crt").write_text("CERT", encoding="utf-8")
