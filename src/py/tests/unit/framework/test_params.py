@@ -526,6 +526,55 @@ def test_skip_validation_passes_raw_values_without_coercion() -> None:
     }
 
 
+def test_skip_validation_all_locations_and_missing_resolution() -> None:
+    """Verify SkipValidation works across path, query, multi-header, and cookie without a validation struct."""
+    decls = [
+        extract_param_declaration("item_id", SkipValidation[FromPath[int]], path_param_names={"item_id"}),
+        extract_param_declaration("q", SkipValidation[FromQuery[str | None]]),
+        extract_param_declaration("x_a", SkipValidation[FromHeader[str]]),
+        extract_param_declaration("x_b", SkipValidation[FromHeader[str]], has_default=True, default="fallback"),
+        extract_param_declaration("sid", SkipValidation[FromCookie[str]]),
+    ]
+    resolved = [decl for decl in decls if decl is not None]
+    compiled = compile_request_params(resolved)
+    assert compiled.validation_struct is None
+
+    validated = compiled.extract_and_validate(
+        _make_request(headers={"X-A": "alpha", "Cookie": "sid=cookie-1"}),
+        path_map={"item_id": "raw-id"},
+    )
+    assert validated == {
+        ("path", "item_id"): "raw-id",
+        ("query", "q"): None,
+        ("header", "x-a"): "alpha",
+        ("header", "x-b"): "fallback",
+        ("cookie", "sid"): "cookie-1",
+    }
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(headers={"Cookie": "sid=cookie-1"}), path_map={"item_id": "raw-id"})
+    assert exc_info.value.errors[0]["location"] == "header"
+    assert exc_info.value.errors[0]["field"] == "x-a"
+
+
+def test_sequence_query_mixed_with_scalar_query_extracts_last_scalar_value() -> None:
+    """Verify sequence and scalar query parameters coexist with list and last-value semantics."""
+    decls = [
+        extract_param_declaration("ids", FromQuery[list[int]]),
+        extract_param_declaration("mode", FromQuery[str]),
+        extract_param_declaration("raw_tag", SkipValidation[FromQuery[str | None]]),
+    ]
+    resolved = [decl for decl in decls if decl is not None]
+    compiled = compile_request_params(resolved)
+
+    validated = compiled.extract_and_validate(_make_request(query="ids=1&ids=2&mode=first&mode=second"))
+    assert validated == {
+        ("query", "ids"): [1, 2],
+        ("query", "mode"): "second",
+        ("query", "raw_tag"): None,
+    }
+
+
 def test_sequence_query_parameter_extracts_repeated_values() -> None:
     """Verify repeated query parameters coerce into typed lists via one-shot validation."""
     decl = extract_param_declaration("ids", FromQuery[list[int]])

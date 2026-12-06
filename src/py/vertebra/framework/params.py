@@ -66,6 +66,7 @@ RawBody = NewType("RawBody", bytes)
 _T = TypeVar("_T")
 
 _EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
+_MISSING: Final[object] = object()
 _DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
 _PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
@@ -655,7 +656,7 @@ class RequestParams:
         "_header_decls",
         "_path_decls",
         "_query_decls",
-        "_sequence_query_keys",
+        "_query_multi_decls",
         "_validated_entries",
         "body_declaration",
         "canonical_declarations",
@@ -700,34 +701,42 @@ class RequestParams:
         }
         self._validated_entries: tuple[tuple[ParamKey, str], ...] = tuple(self.field_names_by_key.items())
 
-        path_decls: list[tuple[ParamDeclaration, str | None]] = []
-        query_decls: list[tuple[ParamDeclaration, str | None, bool]] = []
-        header_decls: list[tuple[ParamDeclaration, str | None]] = []
-        cookie_decls: list[tuple[ParamDeclaration, str | None]] = []
-        sequence_query_keys: set[str] = set()
+        path_decls: list[_CompiledParamDecl] = []
+        query_raw_decls: list[_CompiledQueryMultiDecl] = []
+        header_decls: list[_CompiledParamDecl] = []
+        cookie_decls: list[_CompiledParamDecl] = []
+        has_sequence_query = False
 
         for decl in canonical_declarations:
             key = decl.param_key
             field_name = self.field_names_by_key.get(key)
             if decl.location == "path":
-                path_decls.append((decl, field_name))
+                path_decls.append((decl.wire_name, key, field_name, decl))
             elif decl.location == "query":
                 is_seq = _is_sequence_type(decl.annotation)
                 if is_seq:
-                    sequence_query_keys.add(decl.wire_name)
-                query_decls.append((decl, field_name, is_seq))
+                    has_sequence_query = True
+                query_raw_decls.append((decl.wire_name, key, field_name, decl, is_seq))
             elif decl.location == "header":
-                header_decls.append((decl, field_name))
+                header_decls.append((decl.wire_name, key, field_name, decl))
             elif decl.location == "cookie":
-                cookie_decls.append((decl, field_name))
+                cookie_decls.append((decl.wire_name, key, field_name, decl))
 
-        self._path_decls = tuple(path_decls)
-        self._query_decls = tuple(query_decls)
-        self._header_decls = tuple(header_decls)
-        self._cookie_decls = tuple(cookie_decls)
-        self._sequence_query_keys = frozenset(sequence_query_keys)
+        self._path_decls: tuple[_CompiledParamDecl, ...] = tuple(path_decls)
+        self._query_decls: tuple[_CompiledParamDecl, ...]
+        self._query_multi_decls: tuple[_CompiledQueryMultiDecl, ...]
+        if has_sequence_query:
+            self._query_decls = ()
+            self._query_multi_decls = tuple(query_raw_decls)
+        else:
+            self._query_decls = tuple(
+                (wire_name, key, field_name, decl) for wire_name, key, field_name, decl, _ in query_raw_decls
+            )
+            self._query_multi_decls = ()
+        self._header_decls: tuple[_CompiledParamDecl, ...] = tuple(header_decls)
+        self._cookie_decls: tuple[_CompiledParamDecl, ...] = tuple(cookie_decls)
         self.needs_path = bool(path_decls)
-        self.needs_query = bool(query_decls)
+        self.needs_query = bool(query_raw_decls)
         self.needs_headers = bool(header_decls)
         self.needs_cookies = bool(cookie_decls)
 
@@ -741,99 +750,70 @@ class RequestParams:
         if not self.canonical_declarations:
             return result
 
-        raw: dict[str, Any] = {}
+        validation_struct = self.validation_struct
+        raw: dict[str, Any] | None = {} if validation_struct is not None else None
 
-        if self.needs_path:
+        path_decls = self._path_decls
+        if path_decls:
             resolved_path: Mapping[str, Any]
             if path_map is _EMPTY_MAPPING:
                 candidate = getattr(request, "path_params", None)
                 resolved_path = candidate if isinstance(candidate, Mapping) else _EMPTY_MAPPING
             else:
                 resolved_path = path_map
-            for decl, field_name in self._path_decls:
-                if decl.wire_name in resolved_path:
-                    val = resolved_path[decl.wire_name]
-                    if field_name is None:
-                        result[decl.param_key] = val
-                    else:
-                        raw[field_name] = val
-                elif field_name is None:
-                    result[decl.param_key] = _resolve_missing_skip_validation(decl)
+            _assign_map(path_decls, resolved_path, raw, result)
 
         if self.needs_query:
             raw_query = getattr(request, "query", None)
             if raw_query is None:
                 raw_query = getattr(request, "query_params", None)
-            if self._sequence_query_keys:
+            query_multi_decls = self._query_multi_decls
+            if query_multi_decls:
                 query_multi = _parse_query_multi_dict(raw_query)
-                for decl, field_name, is_seq in self._query_decls:
-                    values = query_multi.get(decl.wire_name)
+                for wire_name, key, field_name, decl, is_seq in query_multi_decls:
+                    values = query_multi.get(wire_name)
                     if values is not None:
                         val = values if is_seq else values[-1]
                         if field_name is None:
-                            result[decl.param_key] = val
-                        else:
+                            result[key] = val
+                        elif raw is not None:
                             raw[field_name] = val
                     elif field_name is None:
-                        result[decl.param_key] = _resolve_missing_skip_validation(decl)
+                        result[key] = _resolve_missing_skip_validation(decl)
             else:
-                query_map = _parse_query_dict(raw_query)
-                for decl, field_name, _is_seq in self._query_decls:
-                    if decl.wire_name in query_map:
-                        val = query_map[decl.wire_name]
-                        if field_name is None:
-                            result[decl.param_key] = val
-                        else:
-                            raw[field_name] = val
-                    elif field_name is None:
-                        result[decl.param_key] = _resolve_missing_skip_validation(decl)
+                _assign_map(self._query_decls, _parse_query_dict(raw_query), raw, result)
 
-        if self.needs_headers:
+        header_decls = self._header_decls
+        if header_decls:
             headers = getattr(request, "headers", None)
-            if len(self._header_decls) == 1:
-                decl, field_name = self._header_decls[0]
-                val = _lookup_header(headers, decl.wire_name)
+            if len(header_decls) == 1:
+                wire_name, key, field_name, decl = header_decls[0]
+                val = _lookup_header(headers, wire_name)
                 if val is not None:
                     if field_name is None:
-                        result[decl.param_key] = val
-                    else:
+                        result[key] = val
+                    elif raw is not None:
                         raw[field_name] = val
                 elif field_name is None:
-                    result[decl.param_key] = _resolve_missing_skip_validation(decl)
+                    result[key] = _resolve_missing_skip_validation(decl)
             else:
-                header_map = _build_header_map(headers)
-                for decl, field_name in self._header_decls:
-                    if decl.wire_name in header_map:
-                        val = header_map[decl.wire_name]
-                        if field_name is None:
-                            result[decl.param_key] = val
-                        else:
-                            raw[field_name] = val
-                    elif field_name is None:
-                        result[decl.param_key] = _resolve_missing_skip_validation(decl)
+                _assign_map(header_decls, _build_header_map(headers), raw, result)
 
-        if self.needs_cookies:
-            cookie_map = _extract_cookies(request)
-            for decl, field_name in self._cookie_decls:
-                if decl.wire_name in cookie_map:
-                    val = cookie_map[decl.wire_name]
-                    if field_name is None:
-                        result[decl.param_key] = val
-                    else:
-                        raw[field_name] = val
-                elif field_name is None:
-                    result[decl.param_key] = _resolve_missing_skip_validation(decl)
+        cookie_decls = self._cookie_decls
+        if cookie_decls:
+            _assign_map(cookie_decls, _extract_cookies(request), raw, result)
 
-        if self.validation_struct is not None:
+        if validation_struct is not None:
             try:
-                validated_obj = msgspec.convert(raw, type=self.validation_struct, strict=False)
+                validated_obj = msgspec.convert(raw, type=validation_struct, strict=False)
             except msgspec.ValidationError as exc:
                 raise _build_param_validation_error(exc, self._field_keys_by_name) from exc
             for key, field_name in self._validated_entries:
                 result[key] = getattr(validated_obj, field_name)
 
-        if self.body_declaration is not None:
-            result[self.body_declaration.param_key] = self._decode_body(request)
+        body_decl = self.body_declaration
+        if body_decl is not None:
+            result[body_decl.param_key] = self._decode_body(request)
 
         return result
 
@@ -845,9 +825,9 @@ class RequestParams:
         """Map validated ``ParamKey`` values onto a consumer's local parameter names."""
         kwargs: dict[str, Any] = {}
         for decl in consumer_declarations:
-            key = decl.param_key
-            if key in validated:
-                kwargs[decl.param_name] = validated[key]
+            val = validated.get(decl.param_key, _MISSING)
+            if val is not _MISSING:
+                kwargs[decl.param_name] = val
             elif decl.has_default:
                 kwargs[decl.param_name] = decl.default if decl.default_factory is None else decl.default_factory()
         return kwargs
@@ -1070,131 +1050,63 @@ def extract_param_declaration(
             effective_has_default = True
             effective_default = None
 
-    if is_raw_body or body_marker is not None or (loc_marker is not None and loc_marker.location == "body"):
+    explicit_loc = loc_marker.location if loc_marker is not None else param_marker_loc
+    explicit_name = param_marker.name if param_marker is not None and param_marker.name is not None else None
+    location: ParameterLocation
+    wire_name: str
+    constraints: ParameterKwarg | None = None
+    media_type: str | None = None
+    multipart_form_part_limit: int | None = None
+
+    if is_raw_body or body_marker is not None or explicit_loc == "body":
         loc_mt = loc_marker.media_type if loc_marker is not None else None
         body_mt = body_marker.media_type if body_marker is not None else None
         if loc_mt is not None and body_mt is not None and loc_mt != body_mt:
             msg = f"Body parameter {name!r} declares conflicting media types {loc_mt!r} and {body_mt!r}"
             raise ParamConflictError(msg)
-        return ParamDeclaration(
-            param_name=name,
-            location="body",
-            wire_name="body",
-            annotation=base_type,
-            constraints=None,
-            media_type=loc_mt or body_mt,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-            multipart_form_part_limit=body_marker.multipart_form_part_limit if body_marker is not None else None,
-        )
+        location = "body"
+        wire_name = "body"
+        media_type = loc_mt or body_mt
+        multipart_form_part_limit = body_marker.multipart_form_part_limit if body_marker is not None else None
+    elif explicit_loc == "header":
+        location = "header"
+        wire_name = _ascii_lower(explicit_name if explicit_name is not None else name.replace("_", "-"))
+        constraints = param_marker
+    elif explicit_loc is not None:
+        location = explicit_loc
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif name in path_param_names:
+        location = "path"
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif param_marker is not None:
+        location = "query"
+        wire_name = explicit_name if explicit_name is not None else name
+        constraints = param_marker
+    elif _is_structured_body_type(base_type):
+        location = "body"
+        wire_name = "body"
+        media_type = _DEFAULT_BODY_MEDIA_TYPE
+    elif _is_implicit_query_type(base_type):
+        location = "query"
+        wire_name = name
+    else:
+        return None
 
-    if (loc_marker is not None and loc_marker.location == "header") or param_marker_loc == "header":
-        header_name = _ascii_lower(
-            param_marker.name
-            if (param_marker is not None and param_marker.name is not None)
-            else name.replace("_", "-")
-        )
-        return ParamDeclaration(
-            param_name=name,
-            location="header",
-            wire_name=header_name,
-            annotation=base_type,
-            constraints=param_marker,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if (loc_marker is not None and loc_marker.location == "cookie") or param_marker_loc == "cookie":
-        cookie_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
-        return ParamDeclaration(
-            param_name=name,
-            location="cookie",
-            wire_name=cookie_name,
-            annotation=base_type,
-            constraints=param_marker,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if (loc_marker is not None and loc_marker.location == "query") or param_marker_loc == "query":
-        query_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
-        return ParamDeclaration(
-            param_name=name,
-            location="query",
-            wire_name=query_name,
-            annotation=base_type,
-            constraints=param_marker,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if (
-        (loc_marker is not None and loc_marker.location == "path")
-        or param_marker_loc == "path"
-        or name in path_param_names
-    ):
-        path_name = param_marker.name if (param_marker is not None and param_marker.name is not None) else name
-        return ParamDeclaration(
-            param_name=name,
-            location="path",
-            wire_name=path_name,
-            annotation=base_type,
-            constraints=param_marker,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if param_marker is not None:
-        return ParamDeclaration(
-            param_name=name,
-            location="query",
-            wire_name=param_marker.name if param_marker.name is not None else name,
-            annotation=base_type,
-            constraints=param_marker,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if _is_structured_body_type(base_type):
-        return ParamDeclaration(
-            param_name=name,
-            location="body",
-            wire_name="body",
-            annotation=base_type,
-            constraints=None,
-            media_type=_DEFAULT_BODY_MEDIA_TYPE,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    if _is_implicit_query_type(base_type):
-        return ParamDeclaration(
-            param_name=name,
-            location="query",
-            wire_name=name,
-            annotation=base_type,
-            constraints=None,
-            has_default=effective_has_default,
-            default=effective_default,
-            default_factory=default_factory,
-            skip_validation=skip_validation,
-        )
-
-    return None
+    return ParamDeclaration(
+        param_name=name,
+        location=location,
+        wire_name=wire_name,
+        annotation=base_type,
+        constraints=constraints,
+        media_type=media_type,
+        has_default=effective_has_default,
+        default=effective_default,
+        default_factory=default_factory,
+        skip_validation=skip_validation,
+        multipart_form_part_limit=multipart_form_part_limit,
+    )
 
 
 def _ascii_lower(value: str) -> str:
@@ -1404,6 +1316,38 @@ def _is_implicit_query_type(annotation: Any) -> bool:
         args = get_args(annotation)
         return bool(args) and all(_is_implicit_query_type(arg) for arg in args if arg is not Ellipsis)
     return False
+
+
+type _CompiledParamDecl = tuple[str, ParamKey, str | None, ParamDeclaration]
+type _CompiledQueryMultiDecl = tuple[str, ParamKey, str | None, ParamDeclaration, bool]
+
+
+def _assign_map(
+    decls: tuple[_CompiledParamDecl, ...],
+    mapping: Mapping[str, Any],
+    raw: dict[str, Any] | None,
+    result: dict[ParamKey, Any],
+) -> None:
+    """Assign extracted values from one request mapping into ``raw`` or ``result``."""
+    if raw is None:
+        for wire_name, key, field_name, decl in decls:
+            if field_name is not None:
+                continue
+            val = mapping.get(wire_name, _MISSING)
+            if val is not _MISSING:
+                result[key] = val
+            else:
+                result[key] = _resolve_missing_skip_validation(decl)
+        return
+    for wire_name, key, field_name, decl in decls:
+        val = mapping.get(wire_name, _MISSING)
+        if val is not _MISSING:
+            if field_name is not None:
+                raw[field_name] = val
+            else:
+                result[key] = val
+        elif field_name is None:
+            result[key] = _resolve_missing_skip_validation(decl)
 
 
 def _resolve_missing_skip_validation(decl: ParamDeclaration) -> Any:
