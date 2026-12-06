@@ -2264,14 +2264,14 @@ impl AsgiProtocol {
 }
 
 pub(crate) const JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
-pub(crate) const NATIVE_ERROR_403_BODY: &[u8] = b"forbidden";
-pub(crate) const NATIVE_ERROR_500_BODY: &[u8] = b"internal server error";
+pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
+pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
 static ENCODE_JSON_BYTES_FN: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
 static TRY_SUBMIT_NATIVE_SPECIAL_FN: pyo3::sync::PyOnceLock<Py<PyAny>> =
     pyo3::sync::PyOnceLock::new();
 
-enum NativeSpecialOutcome<'py> {
+enum SpecialOutcome<'py> {
     NotSpecial,
     SubmittedInline,
     StreamCoro(Bound<'py, PyAny>),
@@ -2282,7 +2282,7 @@ fn try_submit_native_special<'py>(
     request_id: u64,
     default_status: u16,
     raw: &Bound<'py, PyAny>,
-) -> PyResult<NativeSpecialOutcome<'py>> {
+) -> PyResult<SpecialOutcome<'py>> {
     if raw.is_none()
         || raw.is_instance_of::<PyBytes>()
         || raw.is_instance_of::<PyString>()
@@ -2295,11 +2295,11 @@ fn try_submit_native_special<'py>(
         || raw.is_instance_of::<PyInt>()
         || raw.is_instance_of::<PyFloat>()
     {
-        return Ok(NativeSpecialOutcome::NotSpecial);
+        return Ok(SpecialOutcome::NotSpecial);
     }
     if let Ok(stream) = raw.cast::<crate::grpc::GrpcResponseStream>() {
         stream.get().finish_unfinished(py)?;
-        return Ok(NativeSpecialOutcome::SubmittedInline);
+        return Ok(SpecialOutcome::SubmittedInline);
     }
     let candidate = raw.is_instance_of::<PyTuple>()
         || raw.hasattr(pyo3::intern!(py, "__aiter__"))?
@@ -2307,7 +2307,7 @@ fn try_submit_native_special<'py>(
         || raw.hasattr(pyo3::intern!(py, "status_code"))?
         || raw.hasattr(pyo3::intern!(py, "status"))?;
     if !candidate {
-        return Ok(NativeSpecialOutcome::NotSpecial);
+        return Ok(SpecialOutcome::NotSpecial);
     }
     let helper_fn =
         TRY_SUBMIT_NATIVE_SPECIAL_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -2320,12 +2320,12 @@ fn try_submit_native_special<'py>(
         .bind(py)
         .call1((raw, request_id, default_status))?;
     if res.is(PyBool::new(py, false)) {
-        return Ok(NativeSpecialOutcome::NotSpecial);
+        return Ok(SpecialOutcome::NotSpecial);
     }
     if res.is(PyBool::new(py, true)) || res.is_none() {
-        return Ok(NativeSpecialOutcome::SubmittedInline);
+        return Ok(SpecialOutcome::SubmittedInline);
     }
-    Ok(NativeSpecialOutcome::StreamCoro(res))
+    Ok(SpecialOutcome::StreamCoro(res))
 }
 
 fn prepare_native_flushed_response(
@@ -2414,14 +2414,14 @@ fn prepare_native_error_response(
             request_id,
             status: 403,
             headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
-            body: PreparedRawBody::Owned(NATIVE_ERROR_403_BODY.to_vec()),
+            body: PreparedRawBody::Owned(ERROR_403_BODY.to_vec()),
         }
     } else {
         FlushedProtocolResponse {
             request_id,
             status: 500,
             headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
-            body: PreparedRawBody::Owned(NATIVE_ERROR_500_BODY.to_vec()),
+            body: PreparedRawBody::Owned(ERROR_500_HANDLER_BODY.to_vec()),
         }
     }
 }
@@ -2453,9 +2453,9 @@ impl ProtocolFinalizer {
                 default_status,
             } => {
                 match try_submit_native_special(py, *request_id, *default_status, ret_val)? {
-                    NativeSpecialOutcome::SubmittedInline => return Ok(None),
-                    NativeSpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
-                    NativeSpecialOutcome::NotSpecial => {}
+                    SpecialOutcome::SubmittedInline => return Ok(None),
+                    SpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
+                    SpecialOutcome::NotSpecial => {}
                 }
                 let flushed =
                     prepare_native_flushed_response(py, *request_id, *default_status, ret_val)?;
@@ -3280,10 +3280,10 @@ fn drive_native_items_inline(
         match step_coro_once(py, &coro) {
             CoroStep::Return(ret_bound) => {
                 match try_submit_native_special(py, request_id, default_status, &ret_bound) {
-                    Ok(NativeSpecialOutcome::SubmittedInline) => {
+                    Ok(SpecialOutcome::SubmittedInline) => {
                         completed_inline += 1;
                     }
-                    Ok(NativeSpecialOutcome::StreamCoro(stream_coro)) => {
+                    Ok(SpecialOutcome::StreamCoro(stream_coro)) => {
                         match step_coro_once(py, &stream_coro) {
                             CoroStep::Return(_) => {
                                 completed_inline += 1;
@@ -3291,7 +3291,7 @@ fn drive_native_items_inline(
                             CoroStep::Error(err) => {
                                 log_app_exception(
                                     py,
-                                    "NativeStream",
+                                    "ResponseStream",
                                     &err,
                                     AppExceptionContext {
                                         request_id: Some(request_id),
@@ -3308,7 +3308,7 @@ fn drive_native_items_inline(
                                     stream_coro.unbind(),
                                     first_yielded,
                                     ProtocolFinalizer::StreamDone,
-                                    "NativeStream",
+                                    "ResponseStream",
                                 )?;
                                 if drive_until_complete {
                                     spawned_tasks.push(task);
@@ -3316,7 +3316,7 @@ fn drive_native_items_inline(
                             }
                         }
                     }
-                    Ok(NativeSpecialOutcome::NotSpecial) => {
+                    Ok(SpecialOutcome::NotSpecial) => {
                         match prepare_native_flushed_response(
                             py,
                             request_id,
