@@ -707,19 +707,6 @@ impl ShmLeaseTable {
     }
 
     #[cfg(unix)]
-    pub fn open_with_statements_matching(
-        name: &str,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-    ) -> Result<(Self, ShmStatementCache), BrokerError> {
-        Self::open_with_statements_internal(
-            name,
-            (Some(pool_size), Some(max_overflow), Some(stmt_capacity)),
-        )
-    }
-
-    #[cfg(unix)]
     pub fn open_with_statements_matching_opt(
         name: &str,
         pool_size: Option<u32>,
@@ -883,11 +870,6 @@ impl ShmLeaseTable {
     #[inline]
     pub fn stmt_offset(&self) -> u64 {
         self.header().stmt_offset
-    }
-
-    #[inline]
-    pub fn region_arc(&self) -> Arc<ShmRegion> {
-        Arc::clone(&self.region)
     }
 
     #[inline]
@@ -2645,22 +2627,6 @@ impl ShmStatementCache {
     #[cfg(not(unix))]
     pub fn unlink(&self) -> bool {
         false
-    }
-
-    /// Attach statement cache from raw pointers (for attached sub-caches within ShmLeaseTable).
-    ///
-    /// # SAFETY
-    /// The caller must ensure `header_ptr` and `slots_ptr` point to valid memory allocated
-    /// for at least `Self::required_size(capacity)` bytes.
-    pub unsafe fn from_raw_ptrs(
-        header_ptr: *mut ShmStatementHeader,
-        slots_ptr: *mut StatementSlot,
-    ) -> Self {
-        Self {
-            header: header_ptr,
-            slots: slots_ptr,
-            _region: None,
-        }
     }
 
     #[inline]

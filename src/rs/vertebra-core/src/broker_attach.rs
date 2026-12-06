@@ -931,17 +931,6 @@ impl BrokerAttachClient {
         Err(AttachError::UnsupportedPlatform)
     }
 
-    /// Encode a raw client handshake frame for protocol boundary testing.
-    #[must_use]
-    pub fn encode_handshake_frame(version: u16, secret: &[u8]) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(8 + secret.len());
-        frame.extend_from_slice(&HANDSHAKE_MAGIC);
-        frame.extend_from_slice(&version.to_le_bytes());
-        frame.extend_from_slice(&(secret.len() as u16).to_le_bytes());
-        frame.extend_from_slice(secret);
-        frame
-    }
-
     /// Extract the raw file descriptor after successful UNIX `attach`.
     #[cfg(unix)]
     #[must_use]

@@ -855,18 +855,6 @@ impl SpscRing {
         }
     }
 
-    pub fn recv_with_flags(&self, out: &mut [u8]) -> Result<(usize, u32), ChannelError> {
-        loop {
-            match self.try_recv_with_flags(out) {
-                Ok(result) => return Ok(result),
-                Err(ChannelError::Empty) => {
-                    self.park_recv(None)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
     /// Try to receive a message as a zero-copy view.
     ///
     /// Returns a `SlotView` that provides direct access to the ring buffer data.
@@ -941,25 +929,6 @@ impl SpscRing {
         loop {
             match self.try_recv_view() {
                 Ok(view) => return Ok(Some(view)),
-                Err(ChannelError::Empty) => {
-                    if !self.park_recv(Some(deadline))? {
-                        return Ok(None);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    pub fn recv_timeout_with_flags(
-        &self,
-        out: &mut [u8],
-        timeout: Duration,
-    ) -> Result<Option<(usize, u32)>, ChannelError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.try_recv_with_flags(out) {
-                Ok(result) => return Ok(Some(result)),
                 Err(ChannelError::Empty) => {
                     if !self.park_recv(Some(deadline))? {
                         return Ok(None);

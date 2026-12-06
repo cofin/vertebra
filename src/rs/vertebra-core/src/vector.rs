@@ -15,9 +15,6 @@ pub const VECTOR_SLAB_VERSION: u32 = 1;
 pub const VECTOR_SLAB_HEADER_BYTES: usize = 64;
 pub const VECTOR_FLAG_L2_NORMALIZED: u8 = 1 << 0;
 
-pub const VECTOR_CACHE_MAGIC: u64 = u64::from_le_bytes(*b"VTBVCACH");
-pub const VECTOR_CACHE_VERSION: u32 = 1;
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorDtype {
