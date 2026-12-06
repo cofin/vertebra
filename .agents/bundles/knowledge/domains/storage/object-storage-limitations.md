@@ -30,6 +30,9 @@ sources:
 - id: py-store
   resource: src/py/vertebra/storage/_store.py::SyncObjectStore
   title: Python SyncObjectStore and AsyncObjectStore facades
+- id: py-signing
+  resource: src/py/vertebra/storage/_signing.py::SigningConfig
+  title: Python SigningConfig and multicloud URL presigning/verification bridge
 - id: storage-lib-rs
   resource: src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
   title: PyO3 buffer extraction for vertebra._storage
@@ -72,7 +75,7 @@ sources:
 - Create-only copy and rename use conditional multipart completion on S3/B2 and the `cf-copy-destination-if-none-match: *` copy header on R2. Providers that reject these primitives surface their backend error; there is no racy read-then-overwrite fallback. Destination conflicts raise `FileExistsError` and preserve the source and destination bytes [^storage-store-rs] [^storage-cargo].
 - Provider atomic-rename support (`BackendConfig::supports_atomic_rename` / `supports_atomic_rename` property): `LocalFileSystem` (`file`/`local`), `InMemory` (`memory`), and `OciObjectStore` (`oci`) report `True` and execute atomic rename natively [^storage-store-rs]. `AmazonS3`, `R2`, `GoogleCloudStorage`, `MicrosoftAzure`, and `HttpStore` report `False` and fall back to non-atomic `copy` + `delete` unless `atomic_only=True` is passed, which fails closed with `InvalidInput` / `ValueError` [^storage-store-rs] [^py-store].
 - Pooled storage HTTP clients apply a `300 s` total request timeout that also bounds streamed response bodies, so single very large downloads on slow links must use `get_range` windows or `open_reader` [^storage-oci-rs] [^storage-store-rs].
-- `SyncObjectStore.verify_presigned_url` / `AsyncObjectStore.verify_presigned_url` verify HMAC-SHA256, S3/R2 SigV4, GCS V4, Azure SAS, and OCI PAR presigned URLs when `SigningConfig` is configured [^py-store] [^storage-signing-rs]. GCS V4 requires `verify_key_pem`, `private_key_pem`, or HMAC credentials; Azure SAS requires `azure_access_key`; OCI PAR validates endpoint, bucket, namespace, object path, token, and caller-supplied `expires_at` [^storage-signing-rs] [^storage-oci-rs].
+- `SyncObjectStore.verify_presigned_url` / `AsyncObjectStore.verify_presigned_url` verify HMAC-SHA256, S3/R2 SigV4, GCS V4, Azure SAS, and OCI PAR presigned URLs when `SigningConfig` is configured [^py-store] [^py-signing] [^storage-signing-rs]. GCS V4 requires `verify_key_pem`, `private_key_pem`, or HMAC credentials; Azure SAS requires `azure_access_key`; OCI PAR validates endpoint, bucket, namespace, object path, token, and caller-supplied `expires_at` [^storage-signing-rs] [^storage-oci-rs].
 - `DjangoStorage.get_created_time` and `DjangoStorage.get_accessed_time` raise `NotImplementedError` because creation and access timestamps are not mapped separately from `get_modified_time` [^ext-django-storage].
 - `VerifyingStream` delivers streamed `get_stream` and `open_reader` chunks progressively and raises `IntegrityError` on the final EOF poll when `expected_sha256` mismatches; callers needing all-or-nothing atomicity must use `get_file` or verify before consuming chunks [^py-store].
 - `ObjectStoreBackend.supports_direct_arrow_write`, `vertebra.storage._arrow`, and `select_to_storage` stream `parquet`, `arrow-ipc`, and `csv` without full-table buffering; `csv` batch streaming uses single-threaded `pyarrow.csv.open_csv` (inferring `null` on empty header-only files without `column_types`/`arrow_schema`), and `overwrite=False` uses conditional multipart completion [^ext-sqlspec-storage] [^py-arrow-codec].
@@ -96,6 +99,7 @@ sources:
 Open limitations include non-Unix parent-directory `fsync` omission in `get_file`, cancellation cleanup pool windows, `300 s` total client request timeouts, OCI PAR lacking URL-embedded expiry/signatures, and `DjangoStorage` created/accessed timestamps. Non-atomic `copy` + `delete` fallback on S3/R2/GCS/Azure/HTTP when `atomic_only=False` and cloud/HTTP create-only multipart pre-checks under `object_store 0.13.2` (`PutMultipartOptions` carries no `PutMode`) also remain open. The R2 presigned-host rule, whole-segment `list(prefix)` matching, progressive `VerifyingStream` EOF checks, and trailing-`/` normalization follow provider and `object_store` semantics and are documented behavior rather than engine defects.
 
 [^py-store]: `src/py/vertebra/storage/_store.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-signing]: `src/py/vertebra/storage/_signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
 [^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra._storage`.
 [^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
 [^storage-oci-rs]: `src/rs/vertebra-storage/src/oci.rs::OciObjectStore` — Native OCI Object Storage REST backend and PAR verification.

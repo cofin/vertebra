@@ -66,7 +66,10 @@ sources:
   title: Type stubs for vertebra._storage
 - id: py-store
   resource: src/py/vertebra/storage/_store.py
-  title: SyncObjectStore, AsyncObjectStore, and SigningConfig
+  title: SyncObjectStore and AsyncObjectStore facades
+- id: py-signing
+  resource: src/py/vertebra/storage/_signing.py
+  title: SigningConfig and _ObjectStoreSigner multicloud presigning bridge
 - id: py-config
   resource: src/py/vertebra/storage/_config.py
   title: Provider storage config structs, ObjectMeta, PutResult, and ArtifactReference
@@ -145,7 +148,7 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 
 ## Python Facade (`vertebra.storage`)
 
-- **Configs & Token Auto-Wiring (`_config.py`, `_store.py`, `_secrets.py`)**: Provider configs (`LocalConfig`, `S3Config`, `GCSConfig`, `AzureConfig`, `OCIConfig`, `R2Config`, `HTTPConfig`, `MemoryConfig`) and metadata structs (`ObjectMeta`, `PutResult`, `ArtifactReference`) live in [`_config.py`](../../../../../src/py/vertebra/storage/_config.py)[^py-config] as frozen `msgspec.Struct`s re-exported by [`_store.py`](../../../../../src/py/vertebra/storage/_store.py)[^py-store], requiring an explicit target (`MissingDependencyError` for `vertebra-core[storage]` if `_storage` is absent). `AzureConfig` and `OCIConfig` preserve explicit empty strings so Rust fails closed. Configs with credentials auto-derive `SigningConfig`. GCS stores auto-create a token cache when `access_token` and `target_service_account` are omitted; [`_secrets.py`](../../../../../src/py/vertebra/storage/_secrets.py)[^py-secrets] exposes GCS bearer rotation providers for DuckDB.
+- **Configs & Token Auto-Wiring (`_config.py`, `_store.py`, `_signing.py`, `_secrets.py`)**: Provider configs (`LocalConfig`, `S3Config`, `GCSConfig`, `AzureConfig`, `OCIConfig`, `R2Config`, `HTTPConfig`, `MemoryConfig`) and metadata structs (`ObjectMeta`, `PutResult`, `ArtifactReference`) live in [`_config.py`](../../../../../src/py/vertebra/storage/_config.py)[^py-config] as frozen `msgspec.Struct`s re-exported by [`_store.py`](../../../../../src/py/vertebra/storage/_store.py)[^py-store], requiring an explicit target (`MissingDependencyError` for `vertebra-core[storage]` if `_storage` is absent). `AzureConfig` and `OCIConfig` preserve explicit empty strings so Rust fails closed. Configs with credentials auto-derive [`SigningConfig`](../../../../../src/py/vertebra/storage/_signing.py)[^py-signing] (re-exported by `vertebra.storage`). GCS stores auto-create a token cache when `access_token` and `target_service_account` are omitted; [`_secrets.py`](../../../../../src/py/vertebra/storage/_secrets.py)[^py-secrets] exposes GCS bearer rotation providers for DuckDB.
 - **Bulk Transfers & `glob`**: `download_many`, `upload_many`, and `staged_download` (unique dir under writable `/dev/shm`, else temp dir) reject duplicate keys/basenames before starting. `glob` matches full keys (`*` and `?` match `/`).
 - **Multipart & File-Like I/O (`_files.py`, `_store.py`)**: `put_multipart(path, parts)` streams each part before advancing the iterable and aborts on producer failure. [`SyncWritableFile` / `AsyncWritableFile`](../../../../../src/py/vertebra/storage/_files.py)[^py-files] lazily open multipart uploads on the first full part or close (`aclose()` returns `PutResult | None`; unclosed async writers emit `ResourceWarning`). `SyncReadableFile` / `AsyncReadableFile` serve short reads from a 4 MiB cached range window (`read_at` preserves cursor offset) [^py-files] [^py-store].
 
@@ -177,7 +180,8 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
 [^storage-signing]: `src/rs/vertebra-storage/src/signing.rs` — Multicloud URL and header signing with pooled IAM clients.
 [^storage-pyi]: `src/py/vertebra/_storage.pyi` — Type stubs for `vertebra._storage`.
-[^py-store]: `src/py/vertebra/storage/_store.py` — `SyncObjectStore`, `AsyncObjectStore`, and `SigningConfig`.
+[^py-store]: `src/py/vertebra/storage/_store.py` — `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-signing]: `src/py/vertebra/storage/_signing.py` — `SigningConfig` and `_ObjectStoreSigner` multicloud presigning bridge.
 [^py-config]: `src/py/vertebra/storage/_config.py` — Provider storage config structs, `ObjectMeta`, `PutResult`, and `ArtifactReference`.
 [^py-files]: `src/py/vertebra/storage/_files.py` — `SyncReadableFile`, `AsyncReadableFile`, `SyncWritableFile`, and `AsyncWritableFile`.
 [^py-secrets]: `src/py/vertebra/storage/_secrets.py` — `SyncGcsBearerSecretProvider` and `AsyncGcsBearerSecretProvider` for DuckDB GCS rotation.
