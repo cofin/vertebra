@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import msgspec
 
+from vertebra.db.adapters._config import build_dialer_driver
 from vertebra.db.adapters.postgres.options import (
     enforce_cloud_token_sslmode,
     merge_postgres_options,
@@ -414,22 +415,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
 
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `SyncPostgreSQLDriver` with shared `LeaseBroker` and optional cloud dialer."""
-        sync_cls, _ = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=True)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return sync_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=True)
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `AsyncPostgreSQLDriver` with shared `LeaseBroker` and optional cloud dialer."""
-        _, async_cls = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=False)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return async_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=False)

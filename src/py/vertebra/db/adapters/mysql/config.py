@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import msgspec
 
+from vertebra.db.adapters._config import build_dialer_driver
 from vertebra.db.adapters.mysql.core import MySQLCore
 from vertebra.db.dialer import CloudSQLConfig, CloudSQLInstanceURI, aws_rds_root_ca_pem
 from vertebra.db.dialer._base import (
@@ -654,25 +655,11 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `SyncMySQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
-        sync_cls, _ = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=True)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return sync_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=True)
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `AsyncMySQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
-        _, async_cls = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=False)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return async_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=False)
 
     def _build_iam_options(self) -> dict[str, str]:
         opts = dict(self.iam_auth_options)

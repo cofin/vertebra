@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
 from vertebra.db.driver._common import MSSQL_DIALECT_TAG
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 
@@ -28,11 +28,7 @@ class MSSQLCore:
     @staticmethod
     def normalize_tls_profile(value: object) -> str:
         """Return the lowercase TLS profile name, rejecting values other than `compatible` and `strict`."""
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
-            raise ImproperConfigurationError(msg)
-        return normalized
+        return normalize_tls_profile(value)
 
     @staticmethod
     def require_native_module() -> Any:

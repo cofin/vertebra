@@ -16,10 +16,11 @@ import msgspec
 
 import vertebra._vertebra as _vertebra_mod
 from vertebra._vertebra import VectorView
+from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.driver import DataError
 from vertebra.db.driver._common import ORACLE_DIALECT_TAG
 from vertebra.db.rls import TenantScopeConfig
-from vertebra.typing import ImproperConfigurationError, VertebraError
+from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
@@ -74,15 +75,7 @@ class OracleCore:
         Only `compatible` is accepted. The Oracle wire driver sets up TLS itself and offers no protocol
         version or key exchange group selection, so `strict` is a configuration error.
         """
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            raise ImproperConfigurationError(f"invalid TLS profile {value!r}: expected `compatible` or `strict`")
-        if normalized == "strict":
-            raise ImproperConfigurationError(
-                "tls_profile `strict` is not available for the Oracle driver: its TLS setup does not expose "
-                "protocol version or key exchange group selection; use `compatible`"
-            )
-        return normalized
+        return normalize_tls_profile(value, strict_unsupported_by="Oracle")
 
     @staticmethod
     def build_session_context_sql(

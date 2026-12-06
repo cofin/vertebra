@@ -13,6 +13,7 @@ from urllib.parse import unquote
 
 import msgspec
 
+from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
@@ -48,7 +49,6 @@ _CLOUD_TLS_TOKEN_PROVIDERS = (
 _VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
 _PLAINTEXT_CAPABLE_SSLMODES = frozenset({"disable", "allow", "prefer"})
 _VALID_CHANNEL_BINDINGS = frozenset({"prefer", "require", "disable"})
-_VALID_TLS_PROFILES = frozenset({"compatible", "strict"})
 _VALID_POOLER_MODES = frozenset({"direct", "transaction", "session", "statement", "auto"})
 _VALID_CLOUD_IP_TYPES = frozenset({"PUBLIC", "PRIVATE", "PSC"})
 _BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
@@ -183,14 +183,6 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
             }
         )
         return kwargs
-
-
-def normalize_tls_profile(value: object) -> str:
-    """Return the lowercase TLS profile name, rejecting values other than `compatible` and `strict`."""
-    normalized = value.strip().lower() if isinstance(value, str) else ""
-    if normalized not in _VALID_TLS_PROFILES:
-        raise ImproperConfigurationError(f"invalid TLS profile {value!r}: expected `compatible` or `strict`")
-    return normalized
 
 
 def validate_cockroach_cluster(cluster: str) -> str:

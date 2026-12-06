@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.driver import (
     ConnectionFailure,
     DatabaseError,
@@ -18,7 +19,6 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 
@@ -121,17 +121,7 @@ class MySQLCore:
         Only `compatible` is accepted. The MySQL wire driver sets up TLS itself and offers no protocol
         version or key exchange group selection, so `strict` is a configuration error.
         """
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
-            raise ImproperConfigurationError(msg)
-        if normalized == "strict":
-            msg = (
-                "tls_profile `strict` is not available for the MySQL and MariaDB driver: its TLS setup does "
-                "not expose protocol version or key exchange group selection; use `compatible`"
-            )
-            raise ImproperConfigurationError(msg)
-        return normalized
+        return normalize_tls_profile(value, strict_unsupported_by="MySQL and MariaDB")
 
     @staticmethod
     def require_native_module() -> Any:
