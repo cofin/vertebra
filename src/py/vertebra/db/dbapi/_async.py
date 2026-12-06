@@ -109,7 +109,22 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         autocommit: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        """Initialize asynchronous PEP 249 connection with a non-empty database URL."""
+        """Initialize an asynchronous PEP 249 connection.
+
+        Args:
+            url: Non-empty database URL or typed database configuration.
+            driver: Optional pre-built asynchronous driver. Ownership transfers to
+                this connection, so ``close()`` closes the supplied driver.
+            broker: Optional shared-memory lease broker.
+            share_pool: When ``True`` and no ``driver`` or custom ``broker`` is
+                supplied, reuse the shared registry driver (which ``close()``
+                leaves open). When ``False``, build a private driver owned and
+                closed by this connection.
+            lease_managed: When ``True``, bypass shared registry reuse and build
+                a private driver for pool-managed leases.
+            autocommit: Explicit autocommit mode override.
+            **kwargs: Engine-specific configuration overrides.
+        """
         self._init_connection(
             url,
             driver=driver,
