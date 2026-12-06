@@ -28,6 +28,7 @@ from sqlspec.migrations.schema import DropStatement, SchemaTarget, metadata_has_
 from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource, SyncPostgresNotificationSource
 from vertebra.extensions.sqlspec._driver import _build_companion_index
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
+    is_pg_table_missing,
     pg_ensure_utc,
     pg_index_name,
     pg_json_dumps,
@@ -193,6 +194,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
         "_raw_queues",
         "_source",
         "_spilled_buffers",
+        "_spilled_event_ids",
         "_subscribed",
         "_unacked",
     )
@@ -219,6 +221,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
         self._pump_done = False
         self._pump_error: BaseException | None = None
         self._spilled_buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
+        self._spilled_event_ids: set[str] = set()
         self._unacked: dict[str, tuple[str, EventMessage]] = {}
         self._closed = False
 
@@ -306,6 +309,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
             hydrated = self._hydrate_spilled_row(spill_id, norm_channel)
             if hydrated is None:
                 return None
+            self._spilled_event_ids.add(hydrated.event_id)
             self._unacked[hydrated.event_id] = (norm_channel, hydrated)
             return hydrated
 
@@ -315,11 +319,19 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
 
     def ack(self, event_id: str) -> None:
         """Acknowledge delivery of `event_id` and mark any spilled queue row acknowledged."""
-        self._unacked.pop(event_id, None)
+        was_unacked = self._unacked.pop(event_id, None) is not None
+        was_spilled = event_id in self._spilled_event_ids
+        self._spilled_event_ids.discard(event_id)
+        if was_unacked and not was_spilled:
+            return
         table_ref = pg_table_ref(self._queue.table_name)
-        with contextlib.suppress(Exception), self._config.provide_session() as driver:
-            driver.execute(f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1", event_id)
-            driver.commit()
+        try:
+            with self._config.provide_session() as driver:
+                driver.execute(f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1", event_id)
+                driver.commit()
+        except Exception as exc:
+            if not is_pg_table_missing(exc):
+                raise
 
     def nack(self, event_id: str) -> None:
         """Return an unacknowledged message to the channel queue for immediate redelivery."""
@@ -335,16 +347,18 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
         with self._cond:
             self._closed = True
             self._cond.notify_all()
-        if self._source is not None and self._owns_source:
-            with contextlib.suppress(Exception):
+        try:
+            if self._source is not None and self._owns_source:
                 self._source.close()
-        if self._pump_thread is not None and self._pump_thread.is_alive():
-            self._pump_thread.join(timeout=0.2)
-        with self._cond:
-            self._pump_thread = None
-            self._raw_queues.clear()
-            self._unacked.clear()
-            self._spilled_buffers.clear()
+        finally:
+            if self._pump_thread is not None and self._pump_thread.is_alive():
+                self._pump_thread.join(timeout=0.2)
+            with self._cond:
+                self._pump_thread = None
+                self._raw_queues.clear()
+                self._unacked.clear()
+                self._spilled_buffers.clear()
+                self._spilled_event_ids.clear()
 
     def _ensure_source(self) -> SyncPostgresNotificationSource:
         if self._source is not None:
@@ -425,6 +439,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
         "_queue",
         "_source",
         "_spilled_buffers",
+        "_spilled_event_ids",
         "_subscribed",
         "_unacked",
     )
@@ -449,6 +464,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
         self._pump_task: asyncio.Task[None] | None = None
         self._pump_error: BaseException | None = None
         self._spilled_buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
+        self._spilled_event_ids: set[str] = set()
         self._unacked: dict[str, tuple[str, EventMessage]] = {}
         self._closed = False
 
@@ -546,6 +562,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
             hydrated = await self._hydrate_spilled_row(spill_id, norm_channel)
             if hydrated is None:
                 return None
+            self._spilled_event_ids.add(hydrated.event_id)
             self._unacked[hydrated.event_id] = (norm_channel, hydrated)
             return hydrated
 
@@ -555,12 +572,19 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
 
     async def ack(self, event_id: str) -> None:
         """Asynchronously acknowledge event delivery."""
-        self._unacked.pop(event_id, None)
+        was_unacked = self._unacked.pop(event_id, None) is not None
+        was_spilled = event_id in self._spilled_event_ids
+        self._spilled_event_ids.discard(event_id)
+        if was_unacked and not was_spilled:
+            return
         table_ref = pg_table_ref(self._queue.table_name)
-        with contextlib.suppress(Exception):
+        try:
             async with self._config.provide_session() as driver:
                 await driver.execute(f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1", event_id)
                 await driver.commit()
+        except Exception as exc:
+            if not is_pg_table_missing(exc):
+                raise
 
     async def nack(self, event_id: str) -> None:
         """Asynchronously return an unacknowledged message for redelivery."""
@@ -574,16 +598,18 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
     async def shutdown(self) -> None:
         """Close owned async PostgreSQL listeners and clear buffered events."""
         self._closed = True
-        if self._pump_task is not None:
-            self._pump_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._pump_task
-            self._pump_task = None
-        self._channel_queues.clear()
-        self._unacked.clear()
-        self._spilled_buffers.clear()
-        if self._source is not None and self._owns_source:
-            with contextlib.suppress(Exception):
+        try:
+            if self._pump_task is not None:
+                self._pump_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._pump_task
+                self._pump_task = None
+        finally:
+            self._channel_queues.clear()
+            self._unacked.clear()
+            self._spilled_buffers.clear()
+            self._spilled_event_ids.clear()
+            if self._source is not None and self._owns_source:
                 await self._source.aclose()
 
     def _ensure_source(self) -> AsyncPostgresNotificationSource:

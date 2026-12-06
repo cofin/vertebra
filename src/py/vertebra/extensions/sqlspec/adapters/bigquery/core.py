@@ -528,6 +528,8 @@ def map_bigquery_exception(exc: BaseException) -> SQLSpecError | None:
 class BigQueryConnectionQueryJob:
     """Lightweight query job handle returned by ``BigQueryConnectionShim.query()``."""
 
+    __slots__ = ("_arrow_cursor", "_metadata", "_rows")
+
     def __init__(
         self,
         rows: list[dict[str, Any]],
@@ -591,6 +593,8 @@ class BigQueryConnectionQueryJob:
 
 class BigQueryConnectionShim:
     """Zero-SDK connection shim exposing ``.query()`` with ``job_config`` parameter forwarding."""
+
+    __slots__ = ("driver",)
 
     def __init__(self, driver: Any) -> None:
         self.driver: Any = driver

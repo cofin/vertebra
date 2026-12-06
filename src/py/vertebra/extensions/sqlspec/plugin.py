@@ -14,6 +14,7 @@ from vertebra.extensions.broker import (
     ChannelMessage,
     SyncSHMBrokerTransport,
 )
+from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
     SQLSpecAsyncProvider,
@@ -300,20 +301,7 @@ class _BaseProxyConfig:
     @staticmethod
     def _validate_broker(broker: object) -> SyncBrokerTransport | AsyncBrokerTransport:
         """Validate that a configured proxy broker satisfies the broker lease protocols."""
-        if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
-            return broker
-        if (
-            isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
-            and callable(broker.acquire)
-            and callable(broker.quarantine)
-        ):
-            return broker
-        msg = (
-            f"Unsupported broker type {type(broker).__name__!r}: expected "
-            "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-            "or AsyncBrokerLeaseSource"
-        )
-        raise TypeError(msg)
+        return validate_broker_lease_source(broker)
 
     def _create_pool(self) -> Any:
         """Delegate pool creation to wrapped configuration."""

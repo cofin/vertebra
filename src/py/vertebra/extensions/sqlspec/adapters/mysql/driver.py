@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlspec.core import SQL, ParameterStyle, StatementConfig
-from sqlspec.driver import ExecutionResult
+from sqlspec.core import ParameterStyle, StatementConfig
 
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
@@ -57,17 +56,6 @@ class MySQLSyncDriver(BaseSyncDriver):
             self._data_dictionary = MySQLSyncDataDictionary()
         return self._data_dictionary
 
-    def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Execute a MySQL statement repeatedly directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
-        )
-
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
         """Build default MySQL `StatementConfig` targeting `ParameterStyle.QMARK` `?` placeholders."""
@@ -110,17 +98,6 @@ class MySQLAsyncDriver(BaseAsyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = MySQLAsyncDataDictionary()
         return self._data_dictionary
-
-    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Execute a MySQL statement repeatedly asynchronously directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        await cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount), is_many_result=True
-        )
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:

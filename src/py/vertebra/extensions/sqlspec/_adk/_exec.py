@@ -196,9 +196,11 @@ def explicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Genera
     try:
         yield
         commit(driver)
-    except BaseException:
-        with contextlib.suppress(Exception):
+    except BaseException as exc:
+        try:
             driver.rollback()
+        except Exception as rb_exc:
+            exc.add_note(f"rollback failed: {rb_exc!r}")
         raise
 
 
@@ -209,9 +211,11 @@ async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable
     try:
         yield
         await commit(driver)
-    except BaseException:
-        with contextlib.suppress(Exception):
+    except BaseException as exc:
+        try:
             await driver.rollback()
+        except Exception as rb_exc:
+            exc.add_note(f"rollback failed: {rb_exc!r}")
         raise
 
 

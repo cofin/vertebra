@@ -56,14 +56,6 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect=parse_dialect)
         ]
 
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion queue index on a synchronous driver without committing."""
-        super().reconcile_companion_objects_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion queue index on an asynchronous driver without committing."""
-        await super().reconcile_companion_objects_async(driver)
-
     def ddl_statements(self) -> tuple[str, ...]:
         """Return idempotent Cloud Spanner queue table and covering index DDL statements."""
         return tuple(self.create_statements())

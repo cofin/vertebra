@@ -36,8 +36,6 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from sqlspec.extensions.adk import StoredMemory
-
     from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")

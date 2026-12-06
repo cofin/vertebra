@@ -123,7 +123,6 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
                     lease,
                     slot_idx=lease_key[0],
                     generation=lease_key[1],
-                    in_tx=False,
                 )
             raise
         return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
@@ -364,7 +363,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             self._raise_cleanup_error(key, cleanup_exc)
 
         if lease is not None:
-            await release_lease_async(self.broker, lease, slot_idx=key[0], generation=key[1], in_tx=False)
+            await release_lease_async(self.broker, lease, slot_idx=key[0], generation=key[1])
 
     async def _exec_rollback(self, session: AsyncDriverAdapterBase, key: tuple[int, int]) -> None:
         """Roll back an active transaction on session asynchronously and clear transaction state."""
@@ -448,7 +447,6 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             stream_id=stream_id,
             lease_key=key,
             chunk_rows=chunk_rows,
-            kind="stream",
             stream_obj=stream_obj,
             iterator=stream_obj.__aiter__(),
         )

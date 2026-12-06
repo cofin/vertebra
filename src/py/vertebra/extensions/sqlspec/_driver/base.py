@@ -181,10 +181,6 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             is_many_result=True,
         )
 
-    def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Split a SQL script via SQLGlot dialect rules and dispatch each statement sequentially."""
-        return super().dispatch_execute_script(cursor, statement)
-
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> SyncRowStream[dict[str, Any]] | None:
         """Return a native chunked `SyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
         if not callable(getattr(self.connection, "stream_arrow_batches", None)):
@@ -265,7 +261,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
                 if raw is not arrow_data:
                     release_fn = getattr(raw, "release", None)
                     if callable(release_fn):
-                        with contextlib.suppress(Exception):
+                        with contextlib.suppress(OSError):
                             release_fn()
             return create_arrow_result(
                 statement=sql_statement,
@@ -930,10 +926,6 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             is_many_result=True,
         )
 
-    async def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Split a SQL script via SQLGlot dialect rules and dispatch each statement sequentially."""
-        return await super().dispatch_execute_script(cursor, statement)
-
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> AsyncRowStream[dict[str, Any]] | None:
         """Return a native chunked `AsyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
         if not callable(getattr(self.connection, "stream_arrow_batches", None)):
@@ -1017,7 +1009,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
                 if raw is not arrow_data:
                     release_fn = getattr(raw, "release", None)
                     if callable(release_fn):
-                        with contextlib.suppress(Exception):
+                        with contextlib.suppress(OSError):
                             release_fn()
             return create_arrow_result(
                 statement=sql_statement,

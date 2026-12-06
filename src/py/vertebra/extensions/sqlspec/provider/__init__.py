@@ -7,8 +7,9 @@ from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
     SyncBrokerLeaseSource,
 )
+from vertebra.extensions.sqlspec.provider._async import SQLSpecAsyncProvider
 from vertebra.extensions.sqlspec.provider._base import _BaseSQLSpecProvider as _BaseSQLSpecProvider
-from vertebra.extensions.sqlspec.provider.aio import SQLSpecAsyncProvider
+from vertebra.extensions.sqlspec.provider._sync import SQLSpecSyncProvider
 from vertebra.extensions.sqlspec.provider.arrow import (
     _coerce_pyarrow_table as _coerce_pyarrow_table,
 )
@@ -19,7 +20,6 @@ from vertebra.extensions.sqlspec.provider.rpc import (
     BrokerRpcRequest,
     BrokerRpcResponse,
 )
-from vertebra.extensions.sqlspec.provider.sync import SQLSpecSyncProvider
 
 __all__ = (
     "ArrowCursor",

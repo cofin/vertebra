@@ -45,8 +45,6 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlspec.extensions.adk.memory import StoredMemory
-
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")

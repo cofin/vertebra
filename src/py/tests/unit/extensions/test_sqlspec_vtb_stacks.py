@@ -38,6 +38,8 @@ from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters import (
     BigQueryAsyncConfig,
     BigQuerySyncConfig,
+    DuckDBAsyncConfig,
+    DuckDBSyncConfig,
     MySQLAsyncConfig,
     MySQLSyncConfig,
     PostgresAsyncConfig,
@@ -2813,17 +2815,18 @@ async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("engine", ["postgres", "oracle", "sqlite", "bigquery", "spanner"])
+@pytest.mark.parametrize("engine", ["postgres", "oracle", "sqlite", "duckdb", "bigquery", "spanner"])
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_swallows_errors(
     engine: str,
     is_async_mode: bool,
 ) -> None:
-    """Postgres, Oracle, SQLite, BigQuery, and Spanner surface rollback/reset failures and chain body errors."""
+    """Postgres, Oracle, SQLite, DuckDB, BigQuery, and Spanner surface rollback/reset failures and chain body errors."""
     label_map = {
         "postgres": "PostgreSQL",
         "oracle": "Oracle",
         "sqlite": "SQLite",
+        "duckdb": "DuckDB",
         "bigquery": "BigQuery",
         "spanner": "Spanner",
     }
@@ -2916,6 +2919,20 @@ async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_
             )
             sync_sqlite_cfg.connection_instance = conn
             return sync_sqlite_cfg
+        if engine == "duckdb":
+            if is_async_mode:
+                return DuckDBAsyncConfig(
+                    database=":memory:duck_strict_async",
+                    connection_instance=conn,
+                    share_pool=False,
+                    reset_session_on_release=True,
+                )
+            return DuckDBSyncConfig(
+                database=":memory:duck_strict_sync",
+                connection_instance=conn,
+                share_pool=False,
+                reset_session_on_release=True,
+            )
         if engine == "bigquery":
             if is_async_mode:
                 return BigQueryAsyncConfig(
@@ -3029,3 +3046,157 @@ async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_
             async with _make_config(sp_async_tx_conn).provide_session(transaction=True):
                 raise ValueError("spanner async tx body boom")
         assert any("Spanner" in note and "rollback boom" in note for note in (sp_async_body_info.value.__notes__ or []))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_async_mode: bool) -> None:
+    """DuckDB sync and async SQL reset stages run completely, surface cleanup errors, and attach notes on body failure."""
+
+    class _SyncDuckResetConn:
+        def __init__(self, *, fail_baseline: bool = False) -> None:
+            self.closed = False
+            self.in_transaction = False
+            self.executed: list[str] = []
+            self._fail_baseline = fail_baseline
+            self._baseline_captured = False
+
+        def select(self, sql: str) -> list[dict[str, Any]]:
+            if "duckdb_databases()" in sql:
+                if self._fail_baseline:
+                    raise RuntimeError("duckdb sync baseline boom")
+                if not self._baseline_captured:
+                    self._baseline_captured = True
+                    return [{"database_name": "memory"}]
+                return [{"database_name": "memory"}, {"database_name": "extra_db"}]
+            if "current_database()" in sql:
+                return [{"db": "memory"}]
+            if "duckdb_tables()" in sql:
+                return [{"table_name": "tmp_tbl"}]
+            return []
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if "DROP TABLE" in sql:
+                raise RuntimeError("duckdb sync temp table drop boom")
+            if "DETACH DATABASE" in sql:
+                raise RuntimeError("duckdb sync detach boom")
+
+    class _AsyncDuckResetConn:
+        def __init__(self, *, fail_baseline: bool = False) -> None:
+            self.closed = False
+            self.in_transaction = False
+            self.executed: list[str] = []
+            self._fail_baseline = fail_baseline
+            self._baseline_captured = False
+
+        async def select(self, sql: str) -> list[dict[str, Any]]:
+            if "duckdb_databases()" in sql:
+                if self._fail_baseline:
+                    raise RuntimeError("duckdb async baseline boom")
+                if not self._baseline_captured:
+                    self._baseline_captured = True
+                    return [{"database_name": "memory"}]
+                return [{"database_name": "memory"}, {"database_name": "extra_db"}]
+            if "current_database()" in sql:
+                return [{"db": "memory"}]
+            if "duckdb_tables()" in sql:
+                return [{"table_name": "tmp_tbl"}]
+            return []
+
+        async def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if "DROP TABLE" in sql:
+                raise RuntimeError("duckdb async temp table drop boom")
+            if "DETACH DATABASE" in sql:
+                raise RuntimeError("duckdb async detach boom")
+
+    if not is_async_mode:
+        conn = _SyncDuckResetConn()
+        cfg = DuckDBSyncConfig(
+            database=":memory:duck_sql_reset_sync",
+            connection_instance=conn,
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(RuntimeError, match="duckdb sync temp table drop boom") as clean_exit_info,
+            cfg.provide_connection(),
+        ):
+            pass
+        assert "RESET search_path" in conn.executed
+        assert any("DETACH DATABASE" in stmt for stmt in conn.executed)
+        clean_notes = clean_exit_info.value.__notes__ or []
+        assert any("temp table cleanup failed" in note for note in clean_notes)
+        assert any("duckdb sync detach boom" in note for note in clean_notes)
+
+        conn_body = _SyncDuckResetConn()
+        cfg_body = DuckDBSyncConfig(
+            database=":memory:duck_sql_reset_body_sync",
+            connection_instance=conn_body,
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(ValueError, match="duckdb sync body boom") as body_info,
+            cfg_body.provide_connection(),
+        ):
+            raise ValueError("duckdb sync body boom")
+        assert "RESET search_path" in conn_body.executed
+        body_notes = body_info.value.__notes__ or []
+        assert any("DuckDB session reset failed" in note and "temp table drop boom" in note for note in body_notes)
+
+        bad_baseline_cfg = DuckDBSyncConfig(
+            database=":memory:duck_bad_baseline_sync",
+            connection_instance=_SyncDuckResetConn(fail_baseline=True),
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(RuntimeError, match="duckdb sync baseline boom"),
+            bad_baseline_cfg.provide_connection(),
+        ):
+            pass
+        return
+
+    aconn = _AsyncDuckResetConn()
+    acfg = DuckDBAsyncConfig(
+        database=":memory:duck_sql_reset_async",
+        connection_instance=aconn,
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(RuntimeError, match="duckdb async temp table drop boom") as async_clean_info:
+        async with acfg.provide_connection():
+            pass
+    assert "RESET search_path" in aconn.executed
+    assert any("DETACH DATABASE" in stmt for stmt in aconn.executed)
+    async_clean_notes = async_clean_info.value.__notes__ or []
+    assert any("async temp table cleanup failed" in note for note in async_clean_notes)
+    assert any("duckdb async detach boom" in note for note in async_clean_notes)
+
+    aconn_body = _AsyncDuckResetConn()
+    acfg_body = DuckDBAsyncConfig(
+        database=":memory:duck_sql_reset_body_async",
+        connection_instance=aconn_body,
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="duckdb async body boom") as async_body_info:
+        async with acfg_body.provide_connection():
+            raise ValueError("duckdb async body boom")
+    assert "RESET search_path" in aconn_body.executed
+    async_body_notes = async_body_info.value.__notes__ or []
+    assert any(
+        "DuckDB async session reset failed" in note and "temp table drop boom" in note for note in async_body_notes
+    )
+
+    bad_async_baseline_cfg = DuckDBAsyncConfig(
+        database=":memory:duck_bad_baseline_async",
+        connection_instance=_AsyncDuckResetConn(fail_baseline=True),
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(RuntimeError, match="duckdb async baseline boom"):
+        async with bad_async_baseline_cfg.provide_connection():
+            pass

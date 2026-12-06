@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import mmap
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -49,7 +47,8 @@ from sqlspec.exceptions import (
 )
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
-from vertebra.db.arrow import ArrowCursor, read_arrow_shm
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec._leases import (
     acquire_lease,
@@ -629,21 +628,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         columns: Sequence[str],
     ) -> ArrowCursor:
         """Open a VTBARROW SHM segment as an ArrowCursor without eager row materialization."""
-        native_mod = import_optional("vertebra._vertebra")
-        native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-        if native_cls is not None:
-            native_cur = native_cls(shm_name, byte_len, row_count)
-            return ArrowCursor(native_cur, columns=columns, used_shm=True, row_count=row_count)
-        shm_path = Path("/dev/shm") / shm_name.lstrip("/")
-        if not shm_path.exists():
-            msg = f"Shared Arrow buffer {shm_name!r} does not exist at {shm_path}"
-            raise FileNotFoundError(msg)
-        fd = os.open(shm_path, os.O_RDONLY)
-        try:
-            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-        finally:
-            os.close(fd)
-        return read_arrow_shm(mm)
+        native_cur = NativeArrowCursor(shm_name, byte_len, row_count)
+        return ArrowCursor(native_cur, columns=columns, used_shm=True, row_count=row_count)
 
     @classmethod
     def _read_arrow_shm_table(
@@ -831,9 +817,9 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
 
     def _acquire_broker_lease(self) -> Any:
         """Acquire a lease from self.broker via shared lease helpers unless shared with provider."""
-        if self.provider is not None and self.broker is self.provider.broker:
+        if self.broker is None or (self.provider is not None and self.broker is self.provider.broker):
             return None
-        return acquire_lease(self.broker, self.pool_name, self.worker_pid, required=False)
+        return acquire_lease(self.broker, self.pool_name, self.worker_pid)
 
     def _quarantine_broker_lease(self, lease: Any) -> None:
         """Quarantine a directly held broker lease via shared lease helpers."""
@@ -852,7 +838,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             lease,
             slot_idx=self.slot_idx if slot_idx is None else slot_idx,
             generation=self.generation if generation is None else generation,
-            in_tx=False,
         )
 
     @staticmethod
@@ -966,7 +951,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                 self._build_rpc_request("acquire", slot_idx=slot_idx, generation=generation, in_tx=False),
                 record_last=False,
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
         except BaseException:
             failed_lease = self._broker_lease
             self._broker_lease = None
@@ -977,7 +962,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                     failed_lease,
                     slot_idx=failed_slot,
                     generation=failed_gen,
-                    in_tx=False,
                 )
             raise
         self.slot_idx = resp.slot_idx
@@ -1001,7 +985,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                 self._build_rpc_request("release", in_tx=was_in_tx),
                 record_last=False,
             )
-            ProxySyncDriver._raise_for_error(rel_resp)
+            self._raise_for_error(rel_resp)
         except BaseException as exc:
             await quarantine_lease_async(self.broker, lease, ignore_invalid_state=True)
             if isinstance(exc, Exception) and not isinstance(exc, LeaseQuarantinedError):
@@ -1012,7 +996,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             lease,
             slot_idx=self.slot_idx,
             generation=self.generation,
-            in_tx=False,
         )
 
     async def close(self) -> None:
@@ -1027,7 +1010,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         """Begin a transaction pinned to the current connection lease."""
         await self.acquire_lease()
         resp = await self._send_rpc(self._build_rpc_request("begin"))
-        ProxySyncDriver._raise_for_error(resp)
+        self._raise_for_error(resp)
         self._in_tx = True
         if self._transaction_depth == 0:
             self._transaction_depth = 1
@@ -1036,7 +1019,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         """Commit the active pinned transaction."""
         try:
             resp = await self._send_rpc(self._build_rpc_request("commit"))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             self._in_tx = False
             self._transaction_depth = 0
         finally:
@@ -1050,7 +1033,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             return
         try:
             resp = await self._send_rpc(self._build_rpc_request("rollback"))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             self._in_tx = False
             self._transaction_depth = 0
         finally:
@@ -1063,7 +1046,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             compiled_sql, compiled_params, prepared = self._compile_statement(statement)
             if prepared.returns_rows():
                 resp = await self._send_rpc(self._build_rpc_request("select", sql=compiled_sql, params=compiled_params))
-                ProxySyncDriver._raise_for_error(resp)
+                self._raise_for_error(resp)
                 dict_rows, columns = await self._unpack_select_rows(resp)
                 return self.create_execution_result(
                     cursor,
@@ -1073,7 +1056,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                     is_select_result=True,
                 )
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=compiled_sql, params=compiled_params))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
@@ -1241,7 +1224,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             resp = await self._send_rpc(
                 self._build_rpc_request("select_to_arrow", sql=compiled_sql, params=compiled_params)
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             if native_only and not resp.is_arrow_shm:
                 msg = f"Adapter '{type(self).__name__}' did not return native SHM Arrow results when native_only=True."
                 raise SQLSpecImproperConfigurationError(msg)
@@ -1374,7 +1357,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             resp = await self._send_rpc(
                 self._build_rpc_request("select" if is_query else "execute", sql=compiled_sql, params=compiled_params)
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             if is_query:
                 dict_rows, columns = await self._unpack_select_rows(resp)
                 return SQLResult(
@@ -1442,7 +1425,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     async def _send_tx_rpc_async(self, op: str, *, next_in_tx: bool) -> None:
         resp = await self._send_rpc(self._build_rpc_request(op))
-        ProxySyncDriver._raise_for_error(resp)
+        self._raise_for_error(resp)
         self._in_tx = next_in_tx
         self._transaction_depth = 1 if next_in_tx else 0
 
@@ -1460,9 +1443,9 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     async def _acquire_broker_lease(self) -> Any:
         """Acquire a lease asynchronously via shared lease helpers unless shared with provider."""
-        if self.provider is not None and self.broker is self.provider.broker:
+        if self.broker is None or (self.provider is not None and self.broker is self.provider.broker):
             return None
-        return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid, required=False)
+        return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid)
 
 
 class ProxySyncSessionContext:

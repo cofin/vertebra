@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -288,9 +287,11 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
                     rows = list(driver.select(select_sql, *adk_bind_args(select_params, unpack=self._unpack_params)))
                     driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
                     self._commit_sync(driver)
-                except BaseException:
-                    with contextlib.suppress(Exception):
+                except BaseException as exc:
+                    try:
                         driver.rollback()
+                    except Exception as rb_exc:
+                        exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             return [self._decode_artifact_row(r) for r in rows]
         existing = self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
@@ -322,9 +323,11 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
                     if rows or not self._skip_empty_delete_artifacts_older_than:
                         driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
                     self._commit_sync(driver)
-                except BaseException:
-                    with contextlib.suppress(Exception):
+                except BaseException as exc:
+                    try:
                         driver.rollback()
+                    except Exception as rb_exc:
+                        exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             else:
                 rows = list(driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))
@@ -453,9 +456,11 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
                     )
                     await driver.execute(delete_sql, *adk_bind_args(delete_params, unpack=self._unpack_params))
                     await self._commit_async(driver)
-                except BaseException:
-                    with contextlib.suppress(Exception):
+                except BaseException as exc:
+                    try:
                         await driver.rollback()
+                    except Exception as rb_exc:
+                        exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             return [self._decode_artifact_row(r) for r in rows]
         existing = await self.list_artifact_versions(app_name, user_id, filename, session_id=session_id)
@@ -487,9 +492,11 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
                     if rows or not self._skip_empty_delete_artifacts_older_than:
                         await driver.execute(delete_sql, *adk_bind_args(params, unpack=self._unpack_params))
                     await self._commit_async(driver)
-                except BaseException:
-                    with contextlib.suppress(Exception):
+                except BaseException as exc:
+                    try:
                         await driver.rollback()
+                    except Exception as rb_exc:
+                        exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             else:
                 rows = list(await driver.select(select_sql, *adk_bind_args(params, unpack=self._unpack_params)))

@@ -9,8 +9,8 @@ from typing import Any, cast
 
 import msgspec
 
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db.arrow import ArrowCursor
-from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import is_msgspec_struct
@@ -25,12 +25,8 @@ class _ProviderStream:
         "chunk_rows",
         "closed",
         "columns",
-        "cursor",
         "iterator",
-        "kind",
         "lease_key",
-        "rows_buffer",
-        "rows_offset",
         "stream_id",
         "stream_obj",
     )
@@ -41,24 +37,17 @@ class _ProviderStream:
         stream_id: str,
         lease_key: tuple[int, int],
         chunk_rows: int,
-        kind: str,
         columns: list[str] | None = None,
         stream_obj: Any = None,
         iterator: Any = None,
-        cursor: Any = None,
-        rows_buffer: list[dict[str, Any] | list[Any]] | None = None,
     ) -> None:
         """Initialize stream state for an open provider cursor or row iterator."""
         self.stream_id = stream_id
         self.lease_key = lease_key
         self.chunk_rows = chunk_rows
-        self.kind = kind
         self.columns: list[str] = list(columns) if columns else []
         self.stream_obj = stream_obj
         self.iterator = iterator
-        self.cursor = cursor
-        self.rows_buffer: list[dict[str, Any] | list[Any]] = rows_buffer if rows_buffer is not None else []
-        self.rows_offset: int = 0
         self.closed: bool = False
 
 
@@ -149,10 +138,6 @@ def _write_vtbarrow_cursor(
     columns: Sequence[str] | None = None,
 ) -> ArrowCursor:
     """Write a PyArrow table or row sequence into a VTBARROW POSIX SHM ArrowCursor."""
-    native_mod = import_optional("vertebra._vertebra")
-    native_arrow_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-    if native_arrow_cls is None or not hasattr(native_arrow_cls, "write_ipc_to_shm"):
-        raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
     pa = import_optional("pyarrow")
     if pa is not None:
         table = _coerce_pyarrow_table(pa, data, columns=columns)
@@ -162,7 +147,7 @@ def _write_vtbarrow_cursor(
         ipc_bytes = sink.getvalue().to_pybytes()
         shm_name = ArrowCursor._next_shm_segment_name()
         row_count = int(table.num_rows)
-        native_cur = native_arrow_cls.write_ipc_to_shm(shm_name, ipc_bytes, row_count)
+        native_cur = NativeArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, row_count)
         return ArrowCursor(
             native_cur,
             columns=tuple(str(c) for c in table.column_names),
@@ -172,7 +157,7 @@ def _write_vtbarrow_cursor(
     dict_rows, cols = _coerce_dict_rows(data, columns=columns)
     json_bytes = encode_json_bytes(dict_rows)
     shm_name = ArrowCursor._next_shm_segment_name()
-    native_cur = native_arrow_cls.write_ipc_to_shm(shm_name, json_bytes, len(dict_rows))
+    native_cur = NativeArrowCursor.write_ipc_to_shm(shm_name, json_bytes, len(dict_rows))
     return ArrowCursor(
         native_cur,
         columns=tuple(cols),
@@ -187,14 +172,12 @@ def _unlink_arrow_shm(shm_name: str, cursor: ArrowCursor | None = None) -> bool:
         return False
     released = False
     if cursor is not None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(OSError):
             released = bool(cursor.release())
-    native_mod = import_optional("vertebra._vertebra")
-    native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
     shm_path = Path("/dev/shm") / shm_name.lstrip("/")
-    if native_cls is not None and shm_path.exists():
-        with contextlib.suppress(Exception):
-            released = bool(native_cls(shm_name, 0).release()) or released
+    if shm_path.exists():
+        with contextlib.suppress(OSError):
+            released = bool(NativeArrowCursor(shm_name, 0).release()) or released
     if shm_path.exists():
         with contextlib.suppress(OSError):
             shm_path.unlink()

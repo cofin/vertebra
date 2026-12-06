@@ -42,7 +42,6 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from sqlspec.extensions.adk import SessionOrderBy
-    from sqlspec.extensions.adk.converters import merge_scoped_state
 
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
 else:

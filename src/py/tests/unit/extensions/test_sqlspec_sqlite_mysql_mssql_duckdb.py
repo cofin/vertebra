@@ -6478,3 +6478,129 @@ def test_mysql_mssql_duckdb_adk_stores_inherit_shared_session_templates(
     ):
         assert method_name not in store_cls.__dict__
         assert getattr(store_cls, method_name) is getattr(base_cls, method_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_duckdb_adk_upsert_app_and_user_state_round_trip(is_async_mode: bool) -> None:
+    """Real DuckDB sync and async ADK stores round-trip upsert_app_state and upsert_user_state."""
+    if not is_async_mode:
+        cfg = DuckDBSyncConfig(database=":memory:duck_adk_upsert_sync", share_pool=False)
+        store = DuckDBSyncADKStore(cfg)
+        try:
+            app_sql, app_params = store._upsert_app_state_sql_and_params("app-1", {"k": 1})
+            user_sql, user_params = store._upsert_user_state_sql_and_params("app-1", "u-1", {"u": 1})
+            assert app_sql.count("?") == len(app_params) == 3
+            assert user_sql.count("?") == len(user_params) == 4
+
+            store.create_tables()
+            store.upsert_app_state("app-1", {"theme": "dark", "v": 1})
+            assert store.get_app_state("app-1") == {"theme": "dark", "v": 1}
+            store.upsert_app_state("app-1", {"theme": "light", "v": 2})
+            assert store.get_app_state("app-1") == {"theme": "light", "v": 2}
+
+            store.upsert_user_state("app-1", "user-1", {"lang": "en", "tier": "free"})
+            assert store.get_user_state("app-1", "user-1") == {"lang": "en", "tier": "free"}
+            store.upsert_user_state("app-1", "user-1", {"lang": "fr", "tier": "pro"})
+            assert store.get_user_state("app-1", "user-1") == {"lang": "fr", "tier": "pro"}
+        finally:
+            cfg.close()
+        return
+
+    acfg = DuckDBAsyncConfig(database=":memory:duck_adk_upsert_async", share_pool=False)
+    astore = DuckDBAsyncADKStore(acfg)
+    try:
+        app_sql, app_params = astore._upsert_app_state_sql_and_params("app-1", {"k": 1})
+        user_sql, user_params = astore._upsert_user_state_sql_and_params("app-1", "u-1", {"u": 1})
+        assert app_sql.count("?") == len(app_params) == 3
+        assert user_sql.count("?") == len(user_params) == 4
+
+        await astore.create_tables()
+        await astore.upsert_app_state("app-1", {"theme": "dark", "v": 1})
+        assert await astore.get_app_state("app-1") == {"theme": "dark", "v": 1}
+        await astore.upsert_app_state("app-1", {"theme": "light", "v": 2})
+        assert await astore.get_app_state("app-1") == {"theme": "light", "v": 2}
+
+        await astore.upsert_user_state("app-1", "user-1", {"lang": "en", "tier": "free"})
+        assert await astore.get_user_state("app-1", "user-1") == {"lang": "en", "tier": "free"}
+        await astore.upsert_user_state("app-1", "user-1", {"lang": "fr", "tier": "pro"})
+        assert await astore.get_user_state("app-1", "user-1") == {"lang": "fr", "tier": "pro"}
+    finally:
+        await acfg.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_mssql_adk_upsert_app_and_user_state_placeholder_parity_and_round_trip(is_async_mode: bool) -> None:
+    """MSSQL sync and async ADK stores bind exact placeholder counts on state MERGE upserts and round-trip."""
+    app_rows: dict[str, str] = {}
+    user_rows: dict[tuple[str, str], str] = {}
+
+    def _handler(op: str, sql: str, params: Any) -> Any:
+        bound = tuple(params or ())
+        if op == "execute":
+            assert sql.count("?") == len(bound)
+            if "MERGE INTO [dbo].[adk_app_state]" in sql:
+                assert len(bound) == 2
+                app_rows[str(bound[0])] = str(bound[1])
+                return 1
+            if "MERGE INTO [dbo].[adk_user_state]" in sql:
+                assert len(bound) == 3
+                user_rows[(str(bound[0]), str(bound[1]))] = str(bound[2])
+                return 1
+            return 1
+        if op == "execute_with_description":
+            assert sql.count("?") == len(bound)
+            if "FROM [dbo].[adk_app_state]" in sql:
+                val = app_rows.get(str(bound[0]))
+                return ([(val,)] if val is not None else []), ["state"]
+            if "FROM [dbo].[adk_user_state]" in sql:
+                val = user_rows.get((str(bound[0]), str(bound[1])))
+                return ([(val,)] if val is not None else []), ["state"]
+        return []
+
+    if not is_async_mode:
+        conn = _MSSQLADKScriptedConn(_handler)
+        cfg = MSSQLSyncConfig(
+            url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+            share_pool=False,
+            connection_instance=conn,
+        )
+        store = MSSQLSyncADKStore(cfg)
+        app_sql, app_params = store._upsert_app_state_sql_and_params("app-1", {"theme": "dark"})
+        user_sql, user_params = store._upsert_user_state_sql_and_params("app-1", "user-1", {"lang": "en"})
+        assert app_sql.count("?") == len(app_params) == 2
+        assert user_sql.count("?") == len(user_params) == 3
+
+        store.upsert_app_state("app-1", {"theme": "dark"})
+        assert store.get_app_state("app-1") == {"theme": "dark"}
+        store.upsert_app_state("app-1", {"theme": "light"})
+        assert store.get_app_state("app-1") == {"theme": "light"}
+
+        store.upsert_user_state("app-1", "user-1", {"lang": "en"})
+        assert store.get_user_state("app-1", "user-1") == {"lang": "en"}
+        store.upsert_user_state("app-1", "user-1", {"lang": "de"})
+        assert store.get_user_state("app-1", "user-1") == {"lang": "de"}
+        return
+
+    aconn = _MSSQLADKAsyncScriptedConn(_handler)
+    acfg = MSSQLAsyncConfig(
+        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=aconn,
+    )
+    astore = MSSQLAsyncADKStore(acfg)
+    app_sql, app_params = astore._upsert_app_state_sql_and_params("app-1", {"theme": "dark"})
+    user_sql, user_params = astore._upsert_user_state_sql_and_params("app-1", "user-1", {"lang": "en"})
+    assert app_sql.count("?") == len(app_params) == 2
+    assert user_sql.count("?") == len(user_params) == 3
+
+    await astore.upsert_app_state("app-1", {"theme": "dark"})
+    assert await astore.get_app_state("app-1") == {"theme": "dark"}
+    await astore.upsert_app_state("app-1", {"theme": "light"})
+    assert await astore.get_app_state("app-1") == {"theme": "light"}
+
+    await astore.upsert_user_state("app-1", "user-1", {"lang": "en"})
+    assert await astore.get_user_state("app-1", "user-1") == {"lang": "en"}
+    await astore.upsert_user_state("app-1", "user-1", {"lang": "de"})
+    assert await astore.get_user_state("app-1", "user-1") == {"lang": "de"}

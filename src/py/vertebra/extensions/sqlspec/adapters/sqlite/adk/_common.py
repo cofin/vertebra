@@ -16,7 +16,6 @@ from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
     "SQLITE_ADK_EXTENSION_OPTIONS",
-    "_SQLiteADKCommonMixin",
     "is_missing_table_error",
 )
 

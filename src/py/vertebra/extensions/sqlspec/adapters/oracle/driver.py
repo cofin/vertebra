@@ -370,19 +370,6 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             return
         self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
 
-    def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Execute batched Oracle DML directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
-
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind Oracle session VPD context via `DBMS_SESSION` or package proc and return predicate SQL."""
         namespace, proc = _extract_tenant_context_args(self.connection)
@@ -730,19 +717,6 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             await cast("Any", rollback_fn)(valid)
             return
         await self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
-
-    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Asynchronously execute batched Oracle DML directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        await cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
 
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind Oracle VPD context and return tenant predicate SQL."""

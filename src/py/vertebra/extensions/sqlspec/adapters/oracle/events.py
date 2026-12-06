@@ -28,6 +28,7 @@ from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, Sy
 from vertebra.extensions.sqlspec._driver import _build_companion_index
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
+    is_oracle_table_missing,
     oracle_ensure_utc,
     oracle_identifier,
     oracle_index_name,
@@ -660,12 +661,18 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
     def ack(self, event_id: str) -> None:
         """Acknowledge an Oracle event message."""
         self._unacked.pop(event_id, None)
+        if self._source is not None:
+            return
         table_ref = oracle_table_ref(self._queue.table_name)
-        with contextlib.suppress(Exception), self._config.provide_session() as driver:
-            driver.execute(
-                f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = :event_id", {"event_id": event_id}
-            )
-            driver.commit()
+        try:
+            with self._config.provide_session() as driver:
+                driver.execute(
+                    f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = :event_id", {"event_id": event_id}
+                )
+                driver.commit()
+        except Exception as exc:
+            if not is_oracle_table_missing(exc):
+                raise
 
     def nack(self, event_id: str) -> None:
         """Return an unacknowledged Oracle event message for redelivery."""
@@ -681,16 +688,17 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         with self._cond:
             self._closed = True
             self._cond.notify_all()
-        if self._source is not None and self._owns_source:
-            with contextlib.suppress(Exception):
+        try:
+            if self._source is not None and self._owns_source:
                 self._source.close()
-        if self._pump_thread is not None and self._pump_thread.is_alive():
-            self._pump_thread.join(timeout=0.2)
-        with self._cond:
-            self._pump_thread = None
-            self._raw_queues.clear()
-            self._unacked.clear()
-            self._buffers.clear()
+        finally:
+            if self._pump_thread is not None and self._pump_thread.is_alive():
+                self._pump_thread.join(timeout=0.2)
+            with self._cond:
+                self._pump_thread = None
+                self._raw_queues.clear()
+                self._unacked.clear()
+                self._buffers.clear()
 
     def _ensure_source(self) -> SyncOracleNotificationSource:
         if self._source is not None:
@@ -899,13 +907,18 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
     async def ack(self, event_id: str) -> None:
         """Asynchronously acknowledge an Oracle event message."""
         self._unacked.pop(event_id, None)
+        if self._source is not None:
+            return
         table_ref = oracle_table_ref(self._queue.table_name)
-        with contextlib.suppress(Exception):
+        try:
             async with self._config.provide_session() as driver:
                 await driver.execute(
                     f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = :event_id", {"event_id": event_id}
                 )
                 await driver.commit()
+        except Exception as exc:
+            if not is_oracle_table_missing(exc):
+                raise
 
     async def nack(self, event_id: str) -> None:
         """Asynchronously return an unacknowledged Oracle event message."""
@@ -919,16 +932,17 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
     async def shutdown(self) -> None:
         """Asynchronously close owned Oracle notification sources and clear buffered work."""
         self._closed = True
-        if self._pump_task is not None:
-            self._pump_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._pump_task
-            self._pump_task = None
-        self._channel_queues.clear()
-        self._unacked.clear()
-        self._buffers.clear()
-        if self._source is not None and self._owns_source:
-            with contextlib.suppress(Exception):
+        try:
+            if self._pump_task is not None:
+                self._pump_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._pump_task
+                self._pump_task = None
+        finally:
+            self._channel_queues.clear()
+            self._unacked.clear()
+            self._buffers.clear()
+            if self._source is not None and self._owns_source:
                 await self._source.aclose()
 
     async def _pump_stream(self, source: AsyncOracleNotificationSource) -> None:

@@ -437,9 +437,11 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
                     res = driver.select(sql, *params)
                     inserted += len(res)
                 driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
+            except BaseException as exc:
+                try:
                     driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
             if self._use_fts and inserted > 0:
                 self._refresh_fts_index(driver, overwrite=True)
@@ -556,9 +558,11 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
                     res = await driver.select(sql, *params)
                     inserted += len(res)
                 await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
+            except BaseException as exc:
+                try:
                     await driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
             if self._use_fts and inserted > 0:
                 await self._refresh_fts_index(driver, overwrite=True)

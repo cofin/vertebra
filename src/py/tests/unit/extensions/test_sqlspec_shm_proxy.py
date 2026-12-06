@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import sqlite3
+import threading
 import warnings
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -601,15 +603,18 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
 
 
 def test_provider_has_no_sqlite3_imports_and_declares_slots() -> None:
-    """Verify provider.py AST contains zero sqlite3 imports and provider classes declare __slots__."""
+    """Verify provider/ modules contain zero sqlite3 imports and provider classes declare __slots__."""
     provider_path = Path(inspect.getfile(SQLSpecSyncProvider))
-    tree = ast.parse(provider_path.read_text(encoding="utf-8"), filename=str(provider_path))
+    provider_files = sorted(provider_path.parent.glob("*.py"))
+    assert len(provider_files) >= 6
     imported_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported_modules.append(node.module)
+    for module_path in provider_files:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported_modules.append(node.module)
 
     assert not any(mod == "sqlite3" or mod.startswith("sqlite3.") for mod in imported_modules)
 
@@ -1483,7 +1488,8 @@ def test_proxy_drivers_resolve_rowcount_and_last_inserted_id(raw_rowcount: Any, 
         ),
     ],
 )
-def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
+@pytest.mark.anyio
+async def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
     provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
     make_bad_upstream: Any,
 ) -> None:
@@ -1503,14 +1509,22 @@ def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
             bad.connection.close()
         elif isinstance(bad, (sqlite3.Connection, SyncSQLiteDriver)):
             bad.close()
+        elif isinstance(bad, AsyncSQLiteDriver):
+            await bad.close()
         elif isinstance(bad, SQLiteSyncDriver):
             bad.connection.close()
+        elif isinstance(bad, SQLiteAsyncDriver):
+            await bad.connection.close()
         elif isinstance(bad, SQLiteSyncConfig):
             bad.close_pool()
+        elif isinstance(bad, SQLiteAsyncConfig):
+            await bad.close_pool()
         elif isinstance(bad, dict):
             for val in bad.values():
                 if isinstance(val, SQLiteSyncConfig):
                     val.close_pool()
+                elif isinstance(val, SQLiteAsyncConfig):
+                    await val.close_pool()
 
 
 @pytest.mark.anyio
@@ -1657,3 +1671,114 @@ async def test_proxy_configs_reject_duck_typed_brokers_without_quarantine_and_ac
     finally:
         sync_inner.close_pool()
         await async_inner.close_pool()
+
+
+@pytest.mark.anyio
+async def test_providers_reject_non_protocol_brokers_at_construction() -> None:
+    """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider reject non-protocol brokers with TypeError."""
+
+    class _NoQuarantineBroker:
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
+            _ = (bind_key, worker_id)
+            return (0, 1)
+
+    sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    async_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    bad_broker: Any = _NoQuarantineBroker()
+    pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
+    try:
+        with pytest.raises(TypeError, match=pattern):
+            SQLSpecSyncProvider(sync_cfg, broker=bad_broker)
+        with pytest.raises(TypeError, match=pattern):
+            SQLSpecAsyncProvider(async_cfg, broker=bad_broker)
+        with pytest.raises(TypeError, match=pattern):
+            SQLSpecSyncProvider(sync_cfg, broker=object())
+        with pytest.raises(TypeError, match=pattern):
+            SQLSpecAsyncProvider(async_cfg, broker=object())
+    finally:
+        sync_cfg.close_pool()
+        await async_cfg.close_pool()
+
+
+@pytest.mark.anyio
+async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None:
+    """Verify AsyncBrokerLeaseSource acquire, release, and quarantine coroutines run on the event loop."""
+    expected_loop = asyncio.get_running_loop()
+    expected_thread = threading.get_ident()
+    fail_rollback = False
+
+    class _EventLoopLease:
+        def __init__(self, slot_index: int, generation: int, events: list[tuple[str, Any, int]]) -> None:
+            self.slot_index = slot_index
+            self.generation = generation
+            self.quarantined = False
+            self.released = 0
+            self._events = events
+
+        async def release(self) -> None:
+            loop = asyncio.get_running_loop()
+            self._events.append(("release", loop, threading.get_ident()))
+            self.released += 1
+
+    class _EventLoopAsyncBroker:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, Any, int]] = []
+            self.leases: list[_EventLoopLease] = []
+
+        async def acquire(
+            self,
+            *,
+            bind_key: str | None = "default",
+            worker_id: int | None = None,
+        ) -> _EventLoopLease:
+            _ = (bind_key, worker_id)
+            loop = asyncio.get_running_loop()
+            self.events.append(("acquire", loop, threading.get_ident()))
+            lease = _EventLoopLease(0, len(self.leases) + 1, self.events)
+            self.leases.append(lease)
+            return lease
+
+        async def quarantine(self, lease: _EventLoopLease, /) -> None:
+            loop = asyncio.get_running_loop()
+            self.events.append(("quarantine", loop, threading.get_ident()))
+            lease.quarantined = True
+
+    class _ToggleRollbackDriver(SQLiteAsyncDriver):
+        async def rollback(self) -> None:
+            if fail_rollback:
+                raise RuntimeError("async rollback failed")
+            await super().rollback()
+
+    class _ToggleRollbackConfig(SQLiteAsyncConfig):
+        @asynccontextmanager
+        async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[SQLiteAsyncDriver]:
+            async with super().provide_session(*args, **kwargs) as driver:
+                yield _ToggleRollbackDriver(driver.connection, statement_config=driver.statement_config)
+
+    broker = _EventLoopAsyncBroker()
+    assert isinstance(broker, AsyncBrokerLeaseSource)
+    cfg = _ToggleRollbackConfig(path=":memory:", share_pool=False)
+    provider = SQLSpecAsyncProvider(cfg, broker=broker)
+    try:
+        async with ProxyAsyncDriver(provider, broker=broker) as driver:
+            assert await driver.select_value("SELECT 19") == 19
+
+        assert broker.leases[0].released == 1
+        assert broker.leases[0].quarantined is False
+
+        fail_rollback = True
+        with pytest.raises(LeaseQuarantinedError):
+            async with ProxyAsyncDriver(provider, broker=broker) as bad_driver:
+                await bad_driver.begin()
+
+        assert broker.leases[1].quarantined is True
+        assert broker.leases[1].released == 0
+        assert [(name, loop is expected_loop, tid == expected_thread) for name, loop, tid in broker.events] == [
+            ("acquire", True, True),
+            ("release", True, True),
+            ("acquire", True, True),
+            ("quarantine", True, True),
+        ]
+    finally:
+        await provider.close()
+        await cfg.close_pool()

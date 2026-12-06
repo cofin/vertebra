@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -392,13 +391,16 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             self._prepare_driver_sync(driver)
             res = driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             if rows_affected(res) <= 0:
-                with contextlib.suppress(Exception):
-                    driver.rollback()
                 msg = (
                     f"Session {event_record['session_id']} not found "
                     f"for app={event_record['app_name']!r}, user={event_record['user_id']!r}"
                 )
-                raise ValueError(msg)
+                exc = ValueError(msg)
+                try:
+                    driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
+                raise exc
             self._commit_sync(driver)
 
     def append_event_and_update_state(
@@ -756,13 +758,16 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await self._prepare_driver_async(driver)
             res = await driver.execute(sql, *adk_bind_args(params, unpack=self._unpack_params))
             if rows_affected(res) <= 0:
-                with contextlib.suppress(Exception):
-                    await driver.rollback()
                 msg = (
                     f"Session {event_record['session_id']} not found "
                     f"for app={event_record['app_name']!r}, user={event_record['user_id']!r}"
                 )
-                raise ValueError(msg)
+                exc = ValueError(msg)
+                try:
+                    await driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
+                raise exc
             await self._commit_async(driver)
 
     async def append_event_and_update_state(

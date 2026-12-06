@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
@@ -473,14 +472,14 @@ class _DuckDBADKSessionSQLMixin:
     def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._app_state_table, ("app_name",))
         serializer = getattr(self, "_json_serializer", None) or to_json
-        return sql, (app_name, serializer(state))
+        return sql, (app_name, serializer(state), datetime.now(UTC).isoformat())
 
     def _upsert_user_state_sql_and_params(
         self, app_name: str, user_id: str, state: dict[str, Any]
     ) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
         serializer = getattr(self, "_json_serializer", None) or to_json
-        return sql, (app_name, user_id, serializer(state))
+        return sql, (app_name, user_id, serializer(state), datetime.now(UTC).isoformat())
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
@@ -642,9 +641,11 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
                 driver.execute(delete_events_sql, *params)
                 rows = driver.select(delete_sessions_sql, *params)
                 driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
+            except BaseException as exc:
+                try:
                     driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
         return len(rows)
 
@@ -723,9 +724,11 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
                 await driver.execute(delete_events_sql, *params)
                 rows = await driver.select(delete_sessions_sql, *params)
                 await driver.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
+            except BaseException as exc:
+                try:
                     await driver.rollback()
+                except Exception as rb_exc:
+                    exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
         return len(rows)
 

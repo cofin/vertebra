@@ -122,7 +122,6 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
                     lease,
                     slot_idx=lease_key[0],
                     generation=lease_key[1],
-                    in_tx=False,
                 )
             raise
         return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
@@ -360,7 +359,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             self._raise_cleanup_error(key, cleanup_exc)
 
         if lease is not None:
-            release_lease(self.broker, lease, slot_idx=key[0], generation=key[1], in_tx=False)
+            release_lease(self.broker, lease, slot_idx=key[0], generation=key[1])
 
     def _exec_rollback(self, session: SyncDriverAdapterBase, key: tuple[int, int]) -> None:
         """Roll back an active transaction on session synchronously and clear transaction state."""
@@ -437,7 +436,6 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             stream_id=stream_id,
             lease_key=key,
             chunk_rows=chunk_rows,
-            kind="stream",
             stream_obj=stream_obj,
             iterator=iter(stream_obj),
         )

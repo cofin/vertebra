@@ -50,7 +50,6 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from sqlspec.extensions.adk import SessionOrderBy
-    from sqlspec.extensions.adk.converters import merge_scoped_state
 
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
 else:
@@ -509,14 +508,14 @@ class _MSSQLADKSessionSQLMixin:
     def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._app_state_table, ("app_name",))
         payload = self._json_serializer(state)
-        return sql, (app_name, payload, payload)
+        return sql, (app_name, payload)
 
     def _upsert_user_state_sql_and_params(
         self, app_name: str, user_id: str, state: dict[str, Any]
     ) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
         payload = self._json_serializer(state)
-        return sql, (app_name, user_id, payload, payload)
+        return sql, (app_name, user_id, payload)
 
     def _get_metadata_sql_and_params(self, key: str) -> tuple[str, tuple[str]]:
         return self._get_metadata_sql(), (key,)

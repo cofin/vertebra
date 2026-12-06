@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.broker import (
@@ -28,7 +29,41 @@ __all__ = (
     "quarantine_lease_async",
     "release_lease",
     "release_lease_async",
+    "validate_broker_lease_source",
 )
+
+
+type BrokerLeaseSource = (
+    SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
+)
+
+
+def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
+    """Validate that ``broker`` implements a supported sync or async broker lease protocol.
+
+    Args:
+        broker: Broker transport or lease source object to validate.
+
+    Returns:
+        The validated broker transport or lease source.
+
+    Raises:
+        TypeError: When ``broker`` does not satisfy any supported broker lease protocol.
+    """
+    if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+        return broker
+    if (
+        isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
+        and callable(broker.acquire)
+        and callable(broker.quarantine)
+    ):
+        return broker
+    msg = (
+        f"Unsupported broker type {type(broker).__name__!r}: expected "
+        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "or AsyncBrokerLeaseSource"
+    )
+    raise TypeError(msg)
 
 
 def extract_lease_coords(
@@ -65,11 +100,9 @@ def extract_lease_coords(
 
 
 def acquire_lease(
-    broker: SyncBrokerLeaseSource | AsyncSHMBrokerTransport,
+    broker: BrokerLeaseSource,
     pool_name: str,
     worker_pid: int,
-    *,
-    required: bool = True,
 ) -> Any:
     """Acquire a broker lease synchronously via ``SyncBrokerLeaseSource``.
 
@@ -78,7 +111,6 @@ def acquire_lease(
             which fails fast with ``InterfaceError``).
         pool_name: Logical pool or bind key name.
         worker_pid: Worker process ID; non-positive values fall back to ``os.getpid()``.
-        required: Retained for caller compatibility.
 
     Returns:
         Acquired lease object or coordinate tuple.
@@ -90,11 +122,9 @@ def acquire_lease(
 
 
 async def acquire_lease_async(
-    broker: AsyncBrokerLeaseSource | SyncBrokerLeaseSource,
+    broker: BrokerLeaseSource,
     pool_name: str,
     worker_pid: int,
-    *,
-    required: bool = True,
 ) -> Any:
     """Acquire a broker lease asynchronously via ``AsyncBrokerLeaseSource`` or ``SyncBrokerLeaseSource``.
 
@@ -102,14 +132,13 @@ async def acquire_lease_async(
         broker: Asynchronous or synchronous broker lease source.
         pool_name: Logical pool or bind key name.
         worker_pid: Worker process ID; non-positive values fall back to ``os.getpid()``.
-        required: Retained for caller compatibility.
 
     Returns:
         Acquired lease object or coordinate tuple.
     """
     pid = worker_pid if worker_pid > 0 else os.getpid()
-    if isinstance(broker, AsyncSHMBrokerTransport):
-        return await broker.acquire(bind_key=pool_name, worker_id=pid)
+    if isinstance(broker, AsyncSHMBrokerTransport) or _is_async_callable(broker.acquire):
+        return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
     if isinstance(broker, SyncSHMBrokerTransport):
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     res = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
@@ -117,7 +146,7 @@ async def acquire_lease_async(
 
 
 def quarantine_lease(
-    broker: SyncBrokerLeaseSource | AsyncSHMBrokerTransport | None,
+    broker: BrokerLeaseSource | None,
     lease: Any,
     *,
     key: tuple[int, int] | None = None,
@@ -147,7 +176,7 @@ def quarantine_lease(
 
 
 async def quarantine_lease_async(
-    broker: AsyncBrokerLeaseSource | SyncBrokerLeaseSource | None,
+    broker: BrokerLeaseSource | None,
     lease: Any,
     *,
     key: tuple[int, int] | None = None,
@@ -166,8 +195,8 @@ async def quarantine_lease_async(
     if lease_arg is None or _is_lease_quarantined(lease) or broker is None:
         return
     try:
-        if isinstance(broker, AsyncSHMBrokerTransport):
-            await broker.quarantine(lease_arg)
+        if isinstance(broker, AsyncSHMBrokerTransport) or _is_async_callable(broker.quarantine):
+            await cast("AsyncBrokerLeaseSource", broker).quarantine(lease_arg)
         else:
             res = await SyncPool.default().submit_async(broker.quarantine, lease_arg)
             if isinstance(res, Awaitable):
@@ -178,12 +207,11 @@ async def quarantine_lease_async(
 
 
 def release_lease(
-    broker: SyncBrokerLeaseSource | AsyncSHMBrokerTransport | None,
+    broker: BrokerLeaseSource | None,
     lease: Any,
     *,
     slot_idx: int,
     generation: int,
-    in_tx: bool = False,
 ) -> None:
     """Release a broker lease back to broker synchronously.
 
@@ -192,7 +220,6 @@ def release_lease(
         lease: Lease handle to release; no-op when ``None`` or already quarantined.
         slot_idx: Fallback slot index for transport release by coordinate.
         generation: Fallback lease generation for transport release by coordinate.
-        in_tx: Retained for caller compatibility.
     """
     if lease is None or _is_lease_quarantined(lease):
         return
@@ -219,12 +246,11 @@ def release_lease(
 
 
 async def release_lease_async(
-    broker: AsyncBrokerLeaseSource | SyncBrokerLeaseSource | None,
+    broker: BrokerLeaseSource | None,
     lease: Any,
     *,
     slot_idx: int,
     generation: int,
-    in_tx: bool = False,
 ) -> None:
     """Release a broker lease back to broker asynchronously.
 
@@ -233,7 +259,6 @@ async def release_lease_async(
         lease: Lease handle to release; no-op when ``None`` or already quarantined.
         slot_idx: Fallback slot index for transport release by coordinate.
         generation: Fallback lease generation for transport release by coordinate.
-        in_tx: Retained for caller compatibility.
     """
     if lease is None or _is_lease_quarantined(lease):
         return
@@ -244,6 +269,9 @@ async def release_lease_async(
         await SyncPool.default().submit_async(lease.release)
         return
     if isinstance(lease, _ReleasableLease):
+        if _is_async_callable(lease.release):
+            await lease.release()
+            return
         res = await SyncPool.default().submit_async(lease.release)
         if isinstance(res, Awaitable):
             await res
@@ -286,6 +314,11 @@ class _ReleasableLease(Protocol):
 
     def release(self) -> Any:
         """Release the lease."""
+
+
+def _is_async_callable(fn: Any) -> bool:
+    """Return True when ``fn`` is a coroutine function or callable with an async ``__call__``."""
+    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(type(fn).__call__))
 
 
 def _is_lease_quarantined(lease: Any) -> bool:

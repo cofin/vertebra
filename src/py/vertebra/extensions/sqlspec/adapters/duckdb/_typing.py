@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
@@ -15,8 +14,12 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _is_unopened_native_driver,
+    _record_exit_exception,
+    _rollback_connection_async,
+    _rollback_connection_sync,
 )
-from vertebra.utils.text import quote_identifier
+from vertebra.utils.text import quote_identifier, validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
@@ -146,7 +149,7 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
         self._apply_duckdb_secrets_sync(conn, self._config)
 
     def _rollback_conn(self, conn: Any) -> None:
-        self._rollback_duckdb_connection_sync(conn)
+        _rollback_connection_sync(conn, check_closed=True)
 
     def _reset_conn(self, conn: Any) -> None:
         self._reset_duckdb_connection_sync(conn, self._config)
@@ -205,37 +208,25 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
     def _capture_baseline_databases_sync(conn: Any, config: Any) -> None:
         """Capture baseline attached DuckDB database names and default catalog on first connection init."""
         baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
-        if baselines is None or id(conn) in baselines or not callable(getattr(conn, "select", None)):
+        if (
+            baselines is None
+            or id(conn) in baselines
+            or not callable(getattr(conn, "select", None))
+            or _is_unopened_native_driver(conn, check_closed=True)
+        ):
             return
-        with contextlib.suppress(Exception):
-            db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
-            names = frozenset(
-                str(row["database_name"])
-                for row in db_rows
-                if isinstance(row, Mapping) and isinstance(row.get("database_name"), str)
-            )
-            cur_rows = conn.select("SELECT current_database() AS db")
-            default_db = ""
-            if cur_rows and isinstance(cur_rows[0], Mapping) and isinstance(cur_rows[0].get("db"), str):
-                default_db = cur_rows[0]["db"]
-            if names:
-                baselines[id(conn)] = (names, default_db)
-
-    @staticmethod
-    def _rollback_duckdb_connection_sync(conn: Any) -> None:
-        """Roll back any active synchronous transaction on `conn`."""
-        in_tx = getattr(conn, "in_transaction", False)
-        if callable(in_tx):
-            in_tx = in_tx()
-        if not in_tx:
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-            return
-        execute_fn = getattr(conn, "execute", None)
-        if callable(execute_fn) and not _is_unopened_native_driver(conn):
-            execute_fn("ROLLBACK")
+        db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
+        names = frozenset(
+            str(row["database_name"])
+            for row in db_rows
+            if isinstance(row, Mapping) and isinstance(row.get("database_name"), str)
+        )
+        cur_rows = conn.select("SELECT current_database() AS db")
+        default_db = ""
+        if cur_rows and isinstance(cur_rows[0], Mapping) and isinstance(cur_rows[0].get("db"), str):
+            default_db = cur_rows[0]["db"]
+        if names:
+            baselines[id(conn)] = (names, default_db)
 
     @staticmethod
     def _reset_duckdb_connection_sync(conn: Any, config: Any) -> None:
@@ -245,36 +236,55 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
             reset_fn()
             return
         execute_fn = getattr(conn, "execute", None)
-        if not callable(execute_fn) or _is_unopened_native_driver(conn):
+        if not callable(execute_fn) or _is_unopened_native_driver(conn, check_closed=True):
             return
+        primary_exc: BaseException | None = None
         if callable(getattr(conn, "select", None)):
-            with contextlib.suppress(Exception):
+            try:
                 for row in conn.select(
                     "SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'temp' AND NOT internal"
                 ):
                     if isinstance(row, Mapping) and isinstance(row.get("function_name"), str):
                         keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
                         execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}")
-                for query, key, keyword in (
-                    ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
-                    ("SELECT table_name FROM duckdb_tables() WHERE temporary", "table_name", "TABLE"),
-                    ("SELECT sequence_name FROM duckdb_sequences() WHERE temporary", "sequence_name", "SEQUENCE"),
-                ):
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB temp macro cleanup failed")
+            for query, key, keyword in (
+                ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
+                ("SELECT table_name FROM duckdb_tables() WHERE temporary", "table_name", "TABLE"),
+                ("SELECT sequence_name FROM duckdb_sequences() WHERE temporary", "sequence_name", "SEQUENCE"),
+            ):
+                try:
                     for row in conn.select(query):
                         if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
                             execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}")
-                baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
-                baseline = baselines.get(id(conn)) if baselines is not None else None
-                if baseline is not None:
-                    names, default_db = baseline
-                    if default_db:
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, exc, f"DuckDB temp {keyword.lower()} cleanup failed"
+                    )
+            baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
+            baseline = baselines.get(id(conn)) if baselines is not None else None
+            if baseline is not None:
+                names, default_db = baseline
+                if default_db:
+                    try:
                         execute_fn(f"USE {quote_identifier(default_db)}")
+                    except BaseException as exc:
+                        primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB default database restore failed")
+                try:
                     for row in conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal"):
                         db_name = row.get("database_name") if isinstance(row, Mapping) else None
                         if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
                             execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB database detach failed")
         for stmt in _baseline_reset_statements(config):
-            execute_fn(stmt)
+            try:
+                execute_fn(stmt)
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB reset statement failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
@@ -289,7 +299,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
         await self._apply_duckdb_secrets_async(conn, self._config)
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await self._rollback_duckdb_connection_async(conn)
+        await _rollback_connection_async(conn, check_closed=True)
 
     async def _reset_conn(self, conn: Any) -> None:
         await self._reset_duckdb_connection_async(conn, self._config)
@@ -355,47 +365,29 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
     async def _capture_baseline_databases_async(conn: Any, config: Any) -> None:
         """Asynchronously capture baseline attached DuckDB database names and default catalog."""
         baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
-        if baselines is None or id(conn) in baselines or not callable(getattr(conn, "select", None)):
+        if (
+            baselines is None
+            or id(conn) in baselines
+            or not callable(getattr(conn, "select", None))
+            or _is_unopened_native_driver(conn, check_closed=True)
+        ):
             return
-        with contextlib.suppress(Exception):
-            db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
-            if inspect.isawaitable(db_rows):
-                db_rows = await db_rows
-            names = frozenset(
-                str(row["database_name"])
-                for row in db_rows
-                if isinstance(row, Mapping) and isinstance(row.get("database_name"), str)
-            )
-            cur_rows = conn.select("SELECT current_database() AS db")
-            if inspect.isawaitable(cur_rows):
-                cur_rows = await cur_rows
-            default_db = ""
-            if cur_rows and isinstance(cur_rows[0], Mapping) and isinstance(cur_rows[0].get("db"), str):
-                default_db = cur_rows[0]["db"]
-            if names:
-                baselines[id(conn)] = (names, default_db)
-
-    @staticmethod
-    async def _rollback_duckdb_connection_async(conn: Any) -> None:
-        """Roll back any active asynchronous transaction on `conn`."""
-        in_tx = getattr(conn, "in_transaction", False)
-        if callable(in_tx):
-            in_tx = in_tx()
-        if not in_tx:
-            return
-        rollback_fn = getattr(conn, "rollback", None)
-        if callable(rollback_fn):
-            with CancelScope(shield=True):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
-            return
-        execute_fn = getattr(conn, "execute", None)
-        if callable(execute_fn) and not _is_unopened_native_driver(conn):
-            with CancelScope(shield=True):
-                res = execute_fn("ROLLBACK")
-                if inspect.isawaitable(res):
-                    await res
+        db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
+        if inspect.isawaitable(db_rows):
+            db_rows = await db_rows
+        names = frozenset(
+            str(row["database_name"])
+            for row in db_rows
+            if isinstance(row, Mapping) and isinstance(row.get("database_name"), str)
+        )
+        cur_rows = conn.select("SELECT current_database() AS db")
+        if inspect.isawaitable(cur_rows):
+            cur_rows = await cur_rows
+        default_db = ""
+        if cur_rows and isinstance(cur_rows[0], Mapping) and isinstance(cur_rows[0].get("db"), str):
+            default_db = cur_rows[0]["db"]
+        if names:
+            baselines[id(conn)] = (names, default_db)
 
     @staticmethod
     async def _reset_duckdb_connection_async(conn: Any, config: Any) -> None:
@@ -408,58 +400,85 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                     await res
             return
         execute_fn = getattr(conn, "execute", None)
-        if not callable(execute_fn) or _is_unopened_native_driver(conn):
+        if not callable(execute_fn) or _is_unopened_native_driver(conn, check_closed=True):
             return
+        primary_exc: BaseException | None = None
         if callable(getattr(conn, "select", None)):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                macro_rows = conn.select(
-                    "SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'temp' AND NOT internal"
-                )
-                if inspect.isawaitable(macro_rows):
-                    macro_rows = await macro_rows
-                for row in macro_rows:
-                    if isinstance(row, Mapping) and isinstance(row.get("function_name"), str):
-                        keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
-                        drop_res = execute_fn(
-                            f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}"
-                        )
-                        if inspect.isawaitable(drop_res):
-                            await drop_res
-                for query, key, keyword in (
-                    ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
-                    ("SELECT table_name FROM duckdb_tables() WHERE temporary", "table_name", "TABLE"),
-                    ("SELECT sequence_name FROM duckdb_sequences() WHERE temporary", "sequence_name", "SEQUENCE"),
-                ):
-                    rows = conn.select(query)
-                    if inspect.isawaitable(rows):
-                        rows = await rows
-                    for row in rows:
-                        if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
-                            drop_res = execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}")
+            try:
+                with CancelScope(shield=True):
+                    macro_rows = conn.select(
+                        "SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'temp' AND NOT internal"
+                    )
+                    if inspect.isawaitable(macro_rows):
+                        macro_rows = await macro_rows
+                    for row in macro_rows:
+                        if isinstance(row, Mapping) and isinstance(row.get("function_name"), str):
+                            keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
+                            drop_res = execute_fn(
+                                f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}"
+                            )
                             if inspect.isawaitable(drop_res):
                                 await drop_res
-                baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
-                baseline = baselines.get(id(conn)) if baselines is not None else None
-                if baseline is not None:
-                    names, default_db = baseline
-                    if default_db:
-                        use_res = execute_fn(f"USE {quote_identifier(default_db)}")
-                        if inspect.isawaitable(use_res):
-                            await use_res
-                    db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
-                    if inspect.isawaitable(db_rows):
-                        db_rows = await db_rows
-                    for row in db_rows:
-                        db_name = row.get("database_name") if isinstance(row, Mapping) else None
-                        if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
-                            detach_res = execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
-                            if inspect.isawaitable(detach_res):
-                                await detach_res
-        with CancelScope(shield=True):
-            for stmt in _baseline_reset_statements(config):
-                res = execute_fn(stmt)
-                if inspect.isawaitable(res):
-                    await res
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async temp macro cleanup failed")
+            for query, key, keyword in (
+                ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
+                ("SELECT table_name FROM duckdb_tables() WHERE temporary", "table_name", "TABLE"),
+                ("SELECT sequence_name FROM duckdb_sequences() WHERE temporary", "sequence_name", "SEQUENCE"),
+            ):
+                try:
+                    with CancelScope(shield=True):
+                        rows = conn.select(query)
+                        if inspect.isawaitable(rows):
+                            rows = await rows
+                        for row in rows:
+                            if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
+                                drop_res = execute_fn(
+                                    f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}"
+                                )
+                                if inspect.isawaitable(drop_res):
+                                    await drop_res
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(
+                        primary_exc, exc, f"DuckDB async temp {keyword.lower()} cleanup failed"
+                    )
+            baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
+            baseline = baselines.get(id(conn)) if baselines is not None else None
+            if baseline is not None:
+                names, default_db = baseline
+                if default_db:
+                    try:
+                        with CancelScope(shield=True):
+                            use_res = execute_fn(f"USE {quote_identifier(default_db)}")
+                            if inspect.isawaitable(use_res):
+                                await use_res
+                    except BaseException as exc:
+                        primary_exc = _record_exit_exception(
+                            primary_exc, exc, "DuckDB async default database restore failed"
+                        )
+                try:
+                    with CancelScope(shield=True):
+                        db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
+                        if inspect.isawaitable(db_rows):
+                            db_rows = await db_rows
+                        for row in db_rows:
+                            db_name = row.get("database_name") if isinstance(row, Mapping) else None
+                            if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
+                                detach_res = execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
+                                if inspect.isawaitable(detach_res):
+                                    await detach_res
+                except BaseException as exc:
+                    primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async database detach failed")
+        for stmt in _baseline_reset_statements(config):
+            try:
+                with CancelScope(shield=True):
+                    res = execute_fn(stmt)
+                    if inspect.isawaitable(res):
+                        await res
+            except BaseException as exc:
+                primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB async reset statement failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
 
 
 class DuckDBSyncSessionContext(_SyncSessionBase):
@@ -478,13 +497,7 @@ class DuckDBAsyncSessionContext(_AsyncSessionBase):
     _engine_label: ClassVar[str] = "DuckDB"
 
 
-_MISSING = object()
 _SYSTEM_DATABASES: frozenset[str] = frozenset({"memory", "system", "temp"})
-
-
-def _is_unopened_native_driver(conn: Any) -> bool:
-    """Return whether `conn` is a closed or uninitialized native DuckDB driver."""
-    return getattr(conn, "_client", _MISSING) is None or bool(getattr(conn, "closed", False))
 
 
 def _render_extension_statements(entry: str | Mapping[str, Any]) -> tuple[str, str, bool]:
@@ -559,7 +572,7 @@ def _baseline_reset_statements(config: Any) -> list[str]:
     raw_settings = getattr(driver_cfg, "config", None)
     if isinstance(raw_settings, Mapping):
         for key, val in raw_settings.items():
-            clean_key = DuckDBSecretConfig._validate_identifier(str(key), "config.key")
+            clean_key = validate_identifier(str(key).strip(), "DuckDB config.key", allow_dots=False)
             escaped_val = str(val).replace("'", "''")
             statements.append(f"SET {clean_key} = '{escaped_val}'")
     return statements

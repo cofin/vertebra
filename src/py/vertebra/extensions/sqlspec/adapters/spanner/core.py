@@ -478,6 +478,8 @@ def object_to_artifact_reference(
 class SpannerConnectionBatch:
     """Buffered mutation context matching Spanner ``database.batch()`` semantics without third-party SDKs."""
 
+    __slots__ = ("_driver", "_mutations")
+
     def __init__(self, driver: SyncSpannerDriver) -> None:
         self._driver = driver
         self._mutations: list[Mutation] = []
@@ -516,6 +518,8 @@ class SpannerConnectionBatch:
 
 class SpannerConnectionShim:
     """Connection protocol shim backed by ``SyncSpannerDriver`` with zero third-party SDK imports."""
+
+    __slots__ = ("_driver",)
 
     def __init__(self, driver: SyncSpannerDriver) -> None:
         self._driver = driver

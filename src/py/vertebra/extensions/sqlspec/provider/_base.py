@@ -18,6 +18,7 @@ from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
 from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpcResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import (
@@ -100,7 +101,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
     ) -> None:
         """Initialize provider with a SQLSpec config or driver upstream and optional broker."""
         self.default_pool_name = pool_name
-        self.broker = broker
+        self.broker = validate_broker_lease_source(broker) if broker is not None else None
         self.arrow_threshold_rows = arrow_threshold_rows
         self.arrow_threshold_bytes = arrow_threshold_bytes
         self._upstreams: dict[str, UpstreamT] = {}

@@ -842,10 +842,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         """Build the synchronous connection context manager forwarding `*args` and `**kwargs`."""
         return self._connection_context_class(self, *args, **kwargs)
 
-    def _allow_replica_fallback(self, _error: Exception) -> bool:
-        """Return whether a failed reader checkout may fall back to this primary."""
-        return super()._allow_replica_fallback(_error)
-
     def _create_pool(self) -> Any:
         """Acquire or instantiate the synchronous native pool."""
         stale_fin = self._pool_finalizer
@@ -1113,10 +1109,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
         """Build the asynchronous connection context manager forwarding `*args` and `**kwargs`."""
         return self._connection_context_class(self, *args, **kwargs)
-
-    def _allow_replica_fallback(self, _error: Exception) -> bool:
-        """Return whether a failed reader checkout may fall back to this primary."""
-        return super()._allow_replica_fallback(_error)
 
     async def _create_pool(self) -> Any:
         """Acquire or instantiate the asynchronous native pool."""
