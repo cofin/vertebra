@@ -1510,7 +1510,10 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
     }
     let stripped = strip_compression_suffixes(&normalized);
     for p in PROTECTED {
-        if stripped == *p || stripped.ends_with(&format!("/{p}")) {
+        if stripped
+            .strip_suffix(*p)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+        {
             return true;
         }
     }
@@ -1569,18 +1572,19 @@ fn is_fingerprinted_filename(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let parts: Vec<&str> = name.split(['.', '-']).collect();
-    if parts.len() < 3 {
+    let mut parts = name.split(['.', '-']);
+    parts.next();
+    let Some(mut current) = parts.next() else {
         return false;
-    }
-    for segment in &parts[1..parts.len() - 1] {
-        if segment.len() >= 6
-            && segment.len() <= 16
-            && segment.chars().all(|c| c.is_ascii_alphanumeric())
-            && segment.chars().any(|c| c.is_ascii_digit())
+    };
+    for next in parts {
+        if (6..=16).contains(&current.len())
+            && current.chars().all(|c| c.is_ascii_alphanumeric())
+            && current.chars().any(|c| c.is_ascii_digit())
         {
             return true;
         }
+        current = next;
     }
     false
 }

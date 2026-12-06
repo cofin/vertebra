@@ -123,6 +123,23 @@ impl SourceWatcher {
     }
 }
 
+/// Drain updated file paths from `rx`, optionally blocking up to `timeout_ms` for the first event.
+pub(crate) fn drain_hmr_events(rx: &Receiver<HmrEvent>, timeout_ms: Option<u64>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(ms) = timeout_ms
+        && ms > 0
+        && let Ok(HmrEvent::Update { path, .. }) = rx.recv_timeout(Duration::from_millis(ms))
+    {
+        paths.push(path);
+    }
+    while let Ok(evt) = rx.try_recv() {
+        if let HmrEvent::Update { path, .. } = evt {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 struct WatcherState {
     watcher: Option<SourceWatcher>,
     rx: Option<Receiver<HmrEvent>>,
@@ -208,22 +225,7 @@ impl PySourceWatcher {
             }
         };
 
-        py.detach(|| {
-            let mut paths = Vec::new();
-            if let Some(ms) = timeout_ms
-                && ms > 0
-                && let Ok(HmrEvent::Update { path, .. }) =
-                    rx.recv_timeout(Duration::from_millis(ms))
-            {
-                paths.push(path);
-            }
-            while let Ok(evt) = rx.try_recv() {
-                if let HmrEvent::Update { path, .. } = evt {
-                    paths.push(path);
-                }
-            }
-            Ok(paths)
-        })
+        Ok(py.detach(|| drain_hmr_events(&rx, timeout_ms)))
     }
 
     pub fn notify_type_change(&self, version: &str) -> PyResult<()> {
