@@ -199,10 +199,6 @@ impl ShmCache {
         hdr_arena_size: u64,
     ) -> Result<(usize, usize, usize, usize), BrokerError> {
         if hdr_magic != SHM_CACHE_MAGIC {
-            // Header version 1 kept a power-of-two slot capacity where `magic` now lives.
-            if (16..=MAX_SHM_CACHE_CAPACITY).contains(&hdr_magic) && hdr_magic.is_power_of_two() {
-                return Err(BrokerError::UnsupportedAbi(1));
-            }
             return Err(BrokerError::InvalidMagic(u64::from(hdr_magic)));
         }
         if hdr_version != SHM_CACHE_HEADER_VERSION {
@@ -2300,7 +2296,7 @@ mod tests {
         assert_eq!(attach_err(), None);
 
         header().magic = 16;
-        assert_eq!(attach_err(), Some(BrokerError::UnsupportedAbi(1)));
+        assert_eq!(attach_err(), Some(BrokerError::InvalidMagic(16)));
         header().magic = 0xDEAD_BEEF;
         assert_eq!(attach_err(), Some(BrokerError::InvalidMagic(0xDEAD_BEEF)));
         header().magic = SHM_CACHE_MAGIC;

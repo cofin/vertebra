@@ -423,14 +423,14 @@ pub fn drive_asgi_batch(
     }
 }
 
-#[pyclass(name = "_NativeBatchLoopCallback", frozen, immutable_type)]
-struct NativeBatchLoopCallback {
+#[pyclass(name = "_BatchLoopCallback", frozen, immutable_type)]
+struct BatchLoopCallback {
     items: Py<PyAny>,
     loop_obj: Py<PyAny>,
 }
 
 #[pymethods]
-impl NativeBatchLoopCallback {
+impl BatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
         let _ = drive_native_items_inline(
             py,
@@ -613,7 +613,7 @@ pub fn drive_native_batch(
         LoopExecutionMode::CrossThread(lp) => {
             let cb = Py::new(
                 py,
-                NativeBatchLoopCallback {
+                BatchLoopCallback {
                     items: items.clone().unbind(),
                     loop_obj: lp.clone().unbind(),
                 },
