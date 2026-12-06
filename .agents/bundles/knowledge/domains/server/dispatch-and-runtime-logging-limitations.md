@@ -40,10 +40,10 @@ sources:
 - A callable guard typed `SecurityContext` or `Principal` resolves the registered non-seed security provider through the request `DIContext`, so its route never uses the sync fast path. `SecurityPlugin` always registers a `"security_context"` provider, so this applies to every such guard in an app with that plugin.
 - A guard compiled as synchronous that returns an awaitable (a plain `def` wrapper around an `async def` guard) fails the request with a `TypeError` 500. The check runs per request, not at compile time.
 - A generator provider that swallows the handler exception hides it only from providers entered earlier in the same scope, which then see a clean exit. The request still fails with the original exception.
-- A legacy `error_handler` is called once as `(request, exc)`. A handler written as `(exc, request)` receives its arguments in the wrong positions.
+- A worker `error_handler` is called once as `(request, exc)`. A handler written as `(exc, request)` receives its arguments in the wrong positions.
 - Guards that declare explicit parameter markers run after request parameter validation, so a request failing both returns 400.
 - The error path still calls `inspect.signature` once per error response inside `_exception_policy._coerce_with_callback`. The success path has none.
-- Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a legacy `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
+- Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
 - The default `drive_native_batch` path wraps each coroutine in `_guard_native_coro` and reads `request.method` and `request.path` per request. This cost is not benchmarked.
 - Unmatched 404s use app-level exception handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`.
 - WSGI mount errors always use `handle_exception_sync`; async exception handlers there run through `asyncio.run` on the calling thread.

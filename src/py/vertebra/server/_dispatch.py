@@ -290,6 +290,17 @@ def dispatch_batch(
             and not dispatch_ctx.has_custom_pipeline
             and (scheduler is None or scheduler.size == 1)
         )
+        if scheduler is None:
+            for _idx, _request, spec in partitioned.async_native:
+                route_ctx = spec.exception_context
+                effective_ctx = (
+                    dispatch_ctx
+                    if route_ctx is None
+                    else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
+                )
+                if not (native_eligible and not effective_ctx.has_custom_pipeline):
+                    msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
+                    raise RuntimeError(msg)
         native_items: list[tuple[int, Any, int]] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
@@ -332,7 +343,10 @@ def dispatch_batch(
                 native_items,
                 loop_obj=scheduler.primary_loop if scheduler is not None else None,
             )
-        if async_coros and scheduler is not None:
+        if async_coros:
+            if scheduler is None:
+                msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
+                raise RuntimeError(msg)
             _schedule_coros(scheduler, async_coros)
 
     if partitioned.mounts:
@@ -348,6 +362,9 @@ def dispatch_batch(
                         loop=scheduler.next_loop() if scheduler is not None else None,
                     )
                 else:
+                    if scheduler is None:
+                        msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
+                        raise RuntimeError(msg)
                     rsgi_coros: list[Coroutine[Any, Any, None]] = []
                     for _idx, request in entries:
 
@@ -367,8 +384,7 @@ def dispatch_batch(
 
                         rsgi_coros.append(_dispatch_rsgi_item())
 
-                    if scheduler is not None:
-                        _schedule_coros(scheduler, rsgi_coros)
+                    _schedule_coros(scheduler, rsgi_coros)
             elif protocol == "wsgi":
                 if use_native_batch_submit:
                     adapter.spawn_batch([req for _idx, req in entries])

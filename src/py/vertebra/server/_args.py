@@ -795,8 +795,8 @@ def _build_scoped_sync_arg_resolver(
     return _name_invoker(_resolve_unscoped, "_resolve_sync_args")
 
 
-def _build_async_no_di_flat_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
-    """Build a zero-branch invoker for unguarded async handlers with no DI dependencies."""
+def _build_no_di_flat_invoker(plan: _CompiledHandlerPlan, invoker_name: str) -> Callable[[Any], Any]:
+    """Build a zero-branch invoker for unguarded handlers with no DI dependencies."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans
     app_ctx = plan.bound_app_ctx
@@ -813,7 +813,7 @@ def _build_async_no_di_flat_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any
         ) -> Any:
             return _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, _app_ctx))
 
-        return _name_invoker(_invoke_no_params, "_invoke_async_no_di_flat")
+        return _name_invoker(_invoke_no_params, invoker_name)
 
     extract = compiled_params.extract_and_validate
     if path_extractor is None:
@@ -827,7 +827,7 @@ def _build_async_no_di_flat_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any
         ) -> Any:
             return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
 
-        return _name_invoker(_invoke_no_path, "_invoke_async_no_di_flat")
+        return _name_invoker(_invoke_no_path, invoker_name)
 
     def _invoke_with_path(
         request: Request,
@@ -839,4 +839,4 @@ def _build_async_no_di_flat_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any
     ) -> Any:
         return _h(*_assemble_sync_args(_plans, request, _extract(request, _read_path(request)), _app_ctx))
 
-    return _name_invoker(_invoke_with_path, "_invoke_async_no_di_flat")
+    return _name_invoker(_invoke_with_path, invoker_name)

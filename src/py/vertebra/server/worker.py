@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import logging
 import math
 import os
@@ -83,9 +84,11 @@ from vertebra.server._responses import (
     _RAW_BUFFER_TYPES,
     _AsyncErrorStub,
     _await_async_item,
+    _direct_submit_status,
     _guard_native_coro,
     _has_custom_not_found,
     _is_potential_special_return,
+    _notify_direct_submit,
     _runs_before_send,
     _schedule_coros,
     _submit_coerced,
@@ -370,19 +373,23 @@ class Worker:
             inline_single_loop=inline_single_loop,
             gil_report=self._gil_report,
         )
-        self._zpages.register_loop_pool(self._loop_pool_name, loop_pool)
-        self._attach_loop_telemetry(
-            loop_pool,
-            loop_runs_continuously=use_inline_event_loop or not inline_single_loop,
-        )
-        executor: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(
-                max_workers=max(16, self._worker_count * 8),
-                thread_name_prefix="vertebra-worker-sync",
+        try:
+            self._zpages.register_loop_pool(self._loop_pool_name, loop_pool)
+            self._attach_loop_telemetry(
+                loop_pool,
+                loop_runs_continuously=use_inline_event_loop or not inline_single_loop,
             )
-            if has_sync_thread
-            else None
-        )
+            executor: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(
+                    max_workers=max(16, self._worker_count * 8),
+                    thread_name_prefix="vertebra-worker-sync",
+                )
+                if has_sync_thread
+                else None
+            )
+        except BaseException:
+            loop_pool.stop()
+            raise
         return _WorkerRuntime(
             worker_idx=worker_idx,
             compiled_handlers=compiled_handlers,
@@ -432,7 +439,7 @@ class Worker:
                 lanes,
                 queue_service=resolved_qs,
                 lame_duck=self._lame_duck,
-                on_drain=getattr(resolved_qs.config, "on_drain", None) if resolved_qs is not None else None,
+                on_drain=resolved_qs.config.on_drain if resolved_qs is not None else None,
             )
             runtime.colocated_runner = colocated_runner
             if runtime.use_inline_event_loop:
@@ -951,6 +958,16 @@ class Worker:
                     if raw_items:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
+                    direct_complete = (
+                        functools.partial(
+                            _notify_direct_submit,
+                            effective_ctx,
+                            req,
+                            _direct_submit_status(raw, status),
+                        )
+                        if effective_ctx.before_send
+                        else None
+                    )
                     _submit_coerced(
                         raw,
                         req_id,
@@ -958,6 +975,7 @@ class Worker:
                         submit_response_raw,
                         status_code=status,
                         scheduler=loop_pool,
+                        on_complete=direct_complete,
                     )
                 else:
                     append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
@@ -1096,7 +1114,7 @@ class Worker:
                     payload = self._zpages.get_tasks_payload()
                     submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
                     return
-                if not getattr(loop_pool, "_inline_single", False):
+                if not loop_pool._inline_single:
                     loop_pool.spawn(self._submit_taskz_async(req_id), name=_TASKZ_PROBE_TASK_NAME)
                     return
                 payload = self._zpages.get_tasks_payload()

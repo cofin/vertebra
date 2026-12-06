@@ -27,20 +27,18 @@ from vertebra.framework.di import (
 )
 from vertebra.framework.params import (
     ParamDeclaration,
-    ParamKey,
     RequestParams,
     apply_layer_parameters,
     compile_request_params,
 )
 from vertebra.server._args import (
     _EMPTY_SEED_MAP,
-    _EMPTY_VALIDATED_PARAMS,
     _assemble_async_args,
     _assemble_sync_args,
     _assemble_sync_fast_args,
     _bind_param_extractor,
-    _build_async_no_di_flat_invoker,
     _build_default_route_registry,
+    _build_no_di_flat_invoker,
     _build_sync_arg_resolver,
     _can_solve_subgraph_sync_fast,
     _compile_handler_param_plans,
@@ -478,52 +476,14 @@ def _plan_handler_compilation(
 
 def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
     """Build an unguarded pure-sync fast-path invoker with compile-time bound extractors."""
+    registry = plan.route_registry
+    if not plan.has_di_params or registry is None:
+        return _build_no_di_flat_invoker(plan, "_invoke_sync_fast")
+
     handler = plan.handler
     compiled_plans = plan.compiled_plans
     app_ctx = plan.bound_app_ctx
-    registry = plan.route_registry
-    compiled_params = plan.compiled_params
-    path_extractor = plan.path_extractor
-
-    if not plan.has_di_params or registry is None:
-        if compiled_params is None:
-
-            def _invoke_no_params(
-                request: Request,
-                _h: Any = handler,
-                _plans: tuple[_ParamPlan, ...] = compiled_plans,
-                _app_ctx: DIContext | None = app_ctx,
-            ) -> Any:
-                return _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, _app_ctx))
-
-            return _name_invoker(_invoke_no_params, "_invoke_sync_fast")
-        extract = compiled_params.extract_and_validate
-        if path_extractor is None:
-
-            def _invoke_no_path(
-                request: Request,
-                _h: Any = handler,
-                _plans: tuple[_ParamPlan, ...] = compiled_plans,
-                _extract: Callable[..., dict[ParamKey, Any]] = extract,
-                _app_ctx: DIContext | None = app_ctx,
-            ) -> Any:
-                return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
-
-            return _name_invoker(_invoke_no_path, "_invoke_sync_fast")
-
-        def _invoke_with_path(
-            request: Request,
-            _h: Any = handler,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _extract: Callable[..., dict[ParamKey, Any]] = extract,
-            _read_path: Callable[[Any], dict[str, Any]] = path_extractor,
-            _app_ctx: DIContext | None = app_ctx,
-        ) -> Any:
-            return _h(*_assemble_sync_args(_plans, request, _extract(request, _read_path(request)), _app_ctx))
-
-        return _name_invoker(_invoke_with_path, "_invoke_sync_fast")
-
-    extract_validated = _bind_param_extractor(compiled_params, path_extractor)
+    extract_validated = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
@@ -842,7 +802,7 @@ def _compile_handler_spec_core(
     arg_resolver = _build_sync_arg_resolver(plan)
 
     if plan.handler_is_async and not plan.has_di_params and not plan.has_di_context_param and not plan.guard_plans:
-        invoker = _build_async_no_di_flat_invoker(plan)
+        invoker = _build_no_di_flat_invoker(plan, "_invoke_async_no_di_flat")
         is_async = True
         use_sync_to_thread = False
     elif not plan.effective_is_async and plan.can_use_sync_fast:
