@@ -151,14 +151,6 @@ impl WebTransportStream {
         Ok(Bytes::from(buf))
     }
 
-    /// Read the next QUIC chunk directly from the receive half. Returns `None` on EOF.
-    pub async fn recv_chunk(&self) -> Result<Option<Bytes>, WebTransportError> {
-        let mut guard = self.recv.lock().await;
-        futures_util::future::poll_fn(|cx| guard.poll_data(cx))
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))
-    }
-
     /// Write all bytes in `data` onto the send half of this stream.
     pub async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
         let mut guard = self.send.lock().await;

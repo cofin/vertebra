@@ -20,7 +20,6 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple, PyType};
-use vertebra_db::connection::TransportError;
 
 /// Cached Python exception type objects for the `DatabaseError` hierarchy.
 pub struct DbExceptionTypes {
@@ -427,104 +426,6 @@ pub fn http_exception_types(py: Python<'_>) -> PyResult<&'static HttpExceptionTy
     })
 }
 
-fn db_error_with(
-    py: Python<'_>,
-    types: &DbExceptionTypes,
-    sqlstate: Option<&str>,
-    vendor_code: Option<i64>,
-    is_transient_override: Option<bool>,
-    message: String,
-) -> PyErr {
-    let ty = match sqlstate {
-        Some("40001" | "40P01") => &types.serialization_failure,
-        Some("57014") => &types.query_cancelled,
-        Some("53300") => &types.pool_exhausted,
-        Some(s) if s.starts_with("08") => &types.connection_failure,
-        Some(s) if s.starts_with("23") => &types.integrity,
-        Some(s) if s.starts_with("22") => &types.data,
-        Some(s) if s.starts_with("42") => &types.programming,
-        Some(s) if s.starts_with("0A") => &types.not_supported,
-        Some(s) if s.starts_with("XX") => &types.internal,
-        Some(s)
-            if s.starts_with("53")
-                || s.starts_with("54")
-                || s.starts_with("57")
-                || s.starts_with("58") =>
-        {
-            &types.operational
-        }
-        _ => &types.database,
-    };
-    let err = PyErr::from_type(ty.bind(py).clone(), (message,));
-    let val = err.value(py);
-    if let Some(state) = sqlstate
-        && let Err(e) = val.setattr("sqlstate", state)
-    {
-        return e;
-    }
-    if let Some(code) = vendor_code
-        && let Err(e) = val.setattr("vendor_code", code)
-    {
-        return e;
-    }
-    if let Some(transient) = is_transient_override
-        && let Err(e) = val.setattr("is_transient", transient)
-    {
-        return e;
-    }
-    err
-}
-
-/// Construct a typed Python `DatabaseError` subclass from SQLSTATE, vendor code, and transience metadata.
-pub fn db_error_to_py(
-    py: Python<'_>,
-    sqlstate: Option<&str>,
-    vendor_code: Option<i64>,
-    is_transient_override: Option<bool>,
-    message: impl Into<String>,
-) -> PyErr {
-    match db_exception_types(py) {
-        Ok(types) => db_error_with(
-            py,
-            types,
-            sqlstate,
-            vendor_code,
-            is_transient_override,
-            message.into(),
-        ),
-        Err(e) => e,
-    }
-}
-
-fn transport_error_with(py: Python<'_>, types: &DbExceptionTypes, err: &TransportError) -> PyErr {
-    let ty = match err {
-        TransportError::Cancelled => &types.query_cancelled,
-        TransportError::InvalidConfig(_) => &types.interface,
-        TransportError::Io(_)
-        | TransportError::Tls(_)
-        | TransportError::Timeout(_)
-        | TransportError::Dialer(_)
-        | TransportError::Closed => &types.connection_failure,
-    };
-    let py_err = PyErr::from_type(ty.bind(py).clone(), (err.to_string(),));
-    let val = py_err.value(py);
-    if let Err(e) = val
-        .setattr("sqlstate", err.sqlstate())
-        .and_then(|()| val.setattr("is_transient", err.is_transient()))
-    {
-        return e;
-    }
-    py_err
-}
-
-/// Convert a [`TransportError`] into a typed Python `DatabaseError` subclass.
-pub fn transport_error_to_py(py: Python<'_>, err: &TransportError) -> PyErr {
-    match db_exception_types(py) {
-        Ok(types) => transport_error_with(py, types, err),
-        Err(e) => e,
-    }
-}
-
 fn auth_error_with(py: Python<'_>, types: &GcpExceptionTypes, message: String) -> PyErr {
     let err = PyErr::from_type(types.auth.bind(py).clone(), (message.clone(),));
     let val = err.value(py);
@@ -595,11 +496,9 @@ mod tests {
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
     use pyo3::types::{PyTuple, PyType};
-    use vertebra_db::connection::TransportError;
 
     use super::{
-        AllExceptionTypes, auth_error_with, build_all_exception_types, db_error_with,
-        new_exception_class, transport_error_with,
+        AllExceptionTypes, auth_error_with, build_all_exception_types, new_exception_class,
     };
 
     fn stand_in_types(py: Python<'_>) -> (Bound<'_, PyType>, AllExceptionTypes) {
@@ -743,43 +642,6 @@ mod tests {
                     .getattr("row_errors")
                     .unwrap()
                     .is_instance_of::<PyTuple>()
-            );
-        });
-    }
-
-    #[test]
-    fn db_and_transport_error_mappers_select_expected_subclasses() {
-        Python::attach(|py| {
-            let (_base, all) = stand_in_types(py);
-            let dup = db_error_with(
-                py,
-                &all.db,
-                Some("23505"),
-                Some(23505),
-                None,
-                "duplicate key".into(),
-            );
-            assert!(dup.is_instance(py, all.db.integrity.bind(py)));
-            assert_eq!(
-                dup.value(py)
-                    .getattr("vendor_code")
-                    .unwrap()
-                    .extract::<Option<i64>>()
-                    .unwrap(),
-                Some(23505)
-            );
-
-            let cancelled = transport_error_with(py, &all.db, &TransportError::Cancelled);
-            assert!(cancelled.is_instance(py, all.db.query_cancelled.bind(py)));
-            assert_eq!(
-                cancelled
-                    .value(py)
-                    .getattr("sqlstate")
-                    .unwrap()
-                    .extract::<Option<String>>()
-                    .unwrap()
-                    .as_deref(),
-                Some("57014")
             );
         });
     }
