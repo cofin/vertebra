@@ -35,8 +35,7 @@ use crate::r2::chunk_uniform_parts;
 use crate::signing::{
     AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
     HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin, sign_aws_sigv4_headers,
-    sign_azure_sas_url, sign_gcs_v4_with_iam_endpoint_and_cache, sign_s3_v4_url,
-    verify_azure_sas_url, verify_gcs_v4_url, verify_s3_v4_url,
+    sign_gcs_v4_iam_url, verify_azure_sas_url, verify_gcs_v4_url,
 };
 use crate::store::{
     MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
@@ -1557,7 +1556,7 @@ fn py_sign_hmac_url(
         let signer = HmacSigner::new(secret.as_bytes());
         signer.sign_url(base_url, method, expires_in_secs, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1572,7 +1571,7 @@ fn py_verify_hmac_url(
         let signer = HmacSigner::new(secret.as_bytes());
         signer.verify_url(signed_url, method, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1601,9 +1600,9 @@ fn py_sign_s3_v4_url(
             endpoint,
             virtual_hosted_style,
         };
-        sign_s3_v4_url(&cfg, method, object_path, expires_in_secs, timestamp)
+        cfg.sign_v4_url(method, object_path, expires_in_secs, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1630,9 +1629,9 @@ fn py_verify_s3_v4_url(
             endpoint,
             virtual_hosted_style,
         };
-        verify_s3_v4_url(&cfg, method, signed_url, timestamp)
+        cfg.verify_v4_url(method, signed_url, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1665,8 +1664,9 @@ fn py_sign_gcs_v4_iam_url(
     };
     py.detach(|| {
         block_on_storage(async move {
-            sign_gcs_v4_with_iam_endpoint_and_cache(
+            sign_gcs_v4_iam_url(
                 &cfg,
+                None,
                 token_cache.as_ref(),
                 method,
                 object_path,
@@ -1675,6 +1675,7 @@ fn py_sign_gcs_v4_iam_url(
                 iam_endpoint,
             )
             .await
+            .map_err(StorageError::from)
         })
     })
     .map_err(to_py_err)
@@ -1742,8 +1743,8 @@ fn py_sign_azure_sas_url(
         access_key_b64: access_key.to_string(),
         endpoint,
     };
-    py.detach(|| sign_azure_sas_url(&cfg, method, blob_path, expires_in_secs, timestamp))
-        .map_err(to_py_err)
+    py.detach(|| cfg.sign_sas_url(method, blob_path, expires_in_secs, timestamp))
+        .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1909,8 +1910,9 @@ fn py_sign_gcs_v4_iam_url_async(
     spawn_rust_task(
         py,
         async move {
-            sign_gcs_v4_with_iam_endpoint_and_cache(
+            sign_gcs_v4_iam_url(
                 &cfg,
+                None,
                 token_cache.as_ref(),
                 &method,
                 &object_path,
@@ -1919,6 +1921,7 @@ fn py_sign_gcs_v4_iam_url_async(
                 &iam_endpoint,
             )
             .await
+            .map_err(StorageError::from)
         },
         |py, signed| Ok(signed.into_pyobject(py)?.into_any().unbind()),
     )

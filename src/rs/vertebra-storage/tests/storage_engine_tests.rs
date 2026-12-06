@@ -3,9 +3,7 @@ use _storage::oci::{
     sha256_base64, sign_oci_cavage_request,
 };
 use _storage::signing::{
-    AzureSasConfig, GcsSignConfig, HmacSigner, S3SignConfig, sign_azure_sas_url,
-    sign_gcs_v4_with_iam_endpoint, sign_gcs_v4_with_options_and_cache, sign_s3_v4_url,
-    verify_s3_v4_url,
+    AzureSasConfig, GcsSignConfig, HmacSigner, S3SignConfig, sign_gcs_v4_iam_url,
 };
 use _storage::store::{BackendConfig, ObjectStoreEngine};
 use bytes::Bytes;
@@ -116,16 +114,15 @@ fn test_hmac_and_s3_v4_signing_and_verification() {
         endpoint: Some("https://s3.us-east-1.amazonaws.com".to_string()),
         virtual_hosted_style: false,
     };
-    let presigned = sign_s3_v4_url(
-        &s3_cfg,
-        "GET",
-        "models/v1/weights.safetensors",
-        900,
-        1_700_000_000,
-    )
-    .expect("s3 v4 presign");
+    let presigned = s3_cfg
+        .sign_v4_url("GET", "models/v1/weights.safetensors", 900, 1_700_000_000)
+        .expect("s3 v4 presign");
     assert!(presigned.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
-    assert!(verify_s3_v4_url(&s3_cfg, "GET", &presigned, 1_700_000_100).expect("s3 v4 verify"));
+    assert!(
+        s3_cfg
+            .verify_v4_url("GET", &presigned, 1_700_000_100)
+            .expect("s3 v4 verify")
+    );
 }
 
 #[tokio::test]
@@ -158,8 +155,10 @@ async fn test_gcs_v4_keyless_iam_signblob_fallback() {
         endpoint: None,
     };
     let iam_base = format!("http://{addr}");
-    let url = sign_gcs_v4_with_iam_endpoint(
+    let url = sign_gcs_v4_iam_url(
         &gcs_cfg,
+        None,
+        None,
         "GET",
         "checkpoints/step-100.pt",
         600,
@@ -190,14 +189,9 @@ fn test_r2_uniform_part_chunking_and_azure_sas_signing() {
                 .to_string(),
         endpoint: Some("http://127.0.0.1:4577/devstoreaccount1".to_string()),
     };
-    let sas_url = sign_azure_sas_url(
-        &sas_cfg,
-        "GET",
-        "parquet/part-0.parquet",
-        3600,
-        1_700_000_000,
-    )
-    .expect("azure sas url");
+    let sas_url = sas_cfg
+        .sign_sas_url("GET", "parquet/part-0.parquet", 3600, 1_700_000_000)
+        .expect("azure sas url");
     assert!(sas_url.contains("sv=2020-12-06"));
     assert!(sas_url.contains("sp=r"));
     assert!(sas_url.contains("sig="));
@@ -417,7 +411,7 @@ async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
         endpoint: None,
     };
 
-    let signed_url = sign_gcs_v4_with_options_and_cache(
+    let signed_url = sign_gcs_v4_iam_url(
         &gcs_cfg,
         Some(&creds_opts),
         None,
@@ -546,7 +540,7 @@ async fn gcs_v4_presign_iam_sign_blob_reuses_cached_token_and_retries_on_401() {
     };
 
     for _ in 0..3 {
-        let url = sign_gcs_v4_with_options_and_cache(
+        let url = sign_gcs_v4_iam_url(
             &gcs_cfg,
             Some(&creds_opts),
             None,
@@ -779,8 +773,9 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         endpoint: Some("https://acct.r2.cloudflarestorage.com".to_string()),
         virtual_hosted_style: false,
     };
-    let r2_url =
-        sign_s3_v4_url(&r2_cfg, "GET", "img/logo.png", 3600, fixed_ts).expect("R2 SigV4 sign");
+    let r2_url = r2_cfg
+        .sign_v4_url("GET", "img/logo.png", 3600, fixed_ts)
+        .expect("R2 SigV4 sign");
     assert!(r2_url.starts_with("https://acct.r2.cloudflarestorage.com/assets/img/logo.png?"));
     assert!(r2_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     assert!(
@@ -791,24 +786,30 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         .expect("X-Amz-Signature");
     assert_eq!(r2_sig.len(), 64);
     assert!(r2_sig.chars().all(|c| c.is_ascii_hexdigit()));
-    let r2_url_repeat =
-        sign_s3_v4_url(&r2_cfg, "GET", "img/logo.png", 3600, fixed_ts).expect("R2 SigV4 repeat");
+    let r2_url_repeat = r2_cfg
+        .sign_v4_url("GET", "img/logo.png", 3600, fixed_ts)
+        .expect("R2 SigV4 repeat");
     assert_eq!(r2_url, r2_url_repeat);
-    assert!(verify_s3_v4_url(&r2_cfg, "GET", &r2_url, fixed_ts + 60).expect("verify R2 URL"));
+    assert!(
+        r2_cfg
+            .verify_v4_url("GET", &r2_url, fixed_ts + 60)
+            .expect("verify R2 URL")
+    );
 
-    let r2_encoded = sign_s3_v4_url(
-        &r2_cfg,
-        "PUT",
-        "reports/2026 Q4/summary+final.parquet",
-        3600,
-        fixed_ts,
-    )
-    .expect("R2 special key");
+    let r2_encoded = r2_cfg
+        .sign_v4_url(
+            "PUT",
+            "reports/2026 Q4/summary+final.parquet",
+            3600,
+            fixed_ts,
+        )
+        .expect("R2 special key");
     assert!(r2_encoded.starts_with(
         "https://acct.r2.cloudflarestorage.com/assets/reports/2026%20Q4/summary%2Bfinal.parquet?"
     ));
     assert!(
-        verify_s3_v4_url(&r2_cfg, "PUT", &r2_encoded, fixed_ts + 60)
+        r2_cfg
+            .verify_v4_url("PUT", &r2_encoded, fixed_ts + 60)
             .expect("verify R2 special key")
     );
 
@@ -819,8 +820,9 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         access_key_b64: BASE64_STANDARD.encode(raw_az_key),
         endpoint: None,
     };
-    let az_url =
-        sign_azure_sas_url(&az_cfg, "PUT", "blob/file.csv", 3600, fixed_ts).expect("Azure SAS PUT");
+    let az_url = az_cfg
+        .sign_sas_url("PUT", "blob/file.csv", 3600, fixed_ts)
+        .expect("Azure SAS PUT");
     assert!(az_url.starts_with("https://acct1.blob.core.windows.net/container/blob/file.csv?"));
     assert!(az_url.contains("sv=2020-12-06"));
     assert!(az_url.contains("sr=b"));
@@ -846,7 +848,6 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         bad_az_cfg.sign_sas_url("PUT", "blob/file.csv", 3600, fixed_ts),
         Err(SigningError::InvalidKey(_))
     ));
-    assert!(sign_azure_sas_url(&bad_az_cfg, "PUT", "blob/file.csv", 3600, fixed_ts).is_err());
 
     let oci_par_cfg = OciParConfig {
         region: "us-ashburn-1".to_string(),
@@ -930,12 +931,10 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
             r2_cfg.sign_v4_url("GET", "img/logo.png", bad_exp, fixed_ts),
             Err(SigningError::InvalidExpiry(_))
         ));
-        assert!(sign_s3_v4_url(&r2_cfg, "GET", "img/logo.png", bad_exp, fixed_ts).is_err());
         assert!(matches!(
             az_cfg.sign_sas_url("PUT", "blob/file.csv", bad_exp, fixed_ts),
             Err(SigningError::InvalidExpiry(_))
         ));
-        assert!(sign_azure_sas_url(&az_cfg, "PUT", "blob/file.csv", bad_exp, fixed_ts).is_err());
         assert!(matches!(
             build_oci_par_url(&oci_par_cfg, "k/1.bin", bad_exp),
             Err(SigningError::InvalidExpiry(_))
@@ -944,8 +943,16 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
 
     assert!(sign_gcs_v4_url(&gcs_cfg, "GET", "dir/a.txt", 1, fixed_ts).is_ok());
     assert!(sign_gcs_v4_url(&gcs_cfg, "GET", "dir/a.txt", 604_800, fixed_ts).is_ok());
-    assert!(sign_s3_v4_url(&r2_cfg, "GET", "img/logo.png", 604_800, fixed_ts).is_ok());
-    assert!(sign_azure_sas_url(&az_cfg, "PUT", "blob/file.csv", 604_800, fixed_ts).is_ok());
+    assert!(
+        r2_cfg
+            .sign_v4_url("GET", "img/logo.png", 604_800, fixed_ts)
+            .is_ok()
+    );
+    assert!(
+        az_cfg
+            .sign_sas_url("PUT", "blob/file.csv", 604_800, fixed_ts)
+            .is_ok()
+    );
     assert!(build_oci_par_url(&oci_par_cfg, "k/1.bin", 604_800).is_ok());
 }
 
@@ -1750,8 +1757,7 @@ async fn test_gcs_native_plane_if_match_skip_signature_and_capsule_quota_project
 #[tokio::test]
 async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
     use _storage::signing::{
-        GcsSignConfig, build_gcs_v4_canonical_request, sign_gcs_v4_url,
-        sign_gcs_v4_with_iam_endpoint_and_cache,
+        GcsSignConfig, build_gcs_v4_canonical_request, sign_gcs_v4_iam_url, sign_gcs_v4_url,
     };
     use rsa::RsaPrivateKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
@@ -1878,8 +1884,9 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
         access_token: None,
         endpoint: Some(ep.to_string()),
     };
-    let iam_signed = sign_gcs_v4_with_iam_endpoint_and_cache(
+    let iam_signed = sign_gcs_v4_iam_url(
         &iam_cfg,
+        None,
         Some(&handle),
         "GET",
         "dir/file.txt",
@@ -2174,21 +2181,17 @@ async fn test_checked_get_range_raw_keys_local_metadata_and_s3_http_options() {
         endpoint: None,
         virtual_hosted_style: true,
     };
-    let signed_vhost = sign_s3_v4_url(
-        &vhost_default,
-        "GET",
-        "dir/report 1.parquet",
-        900,
-        1_700_000_000,
-    )
-    .expect("sign default vhost");
+    let signed_vhost = vhost_default
+        .sign_v4_url("GET", "dir/report 1.parquet", 900, 1_700_000_000)
+        .expect("sign default vhost");
     assert!(
         signed_vhost
             .starts_with("https://assets.s3.us-east-1.amazonaws.com/dir/report%201.parquet?"),
         "unexpected signed_vhost: {signed_vhost}"
     );
     assert!(
-        verify_s3_v4_url(&vhost_default, "GET", &signed_vhost, 1_700_000_100)
+        vhost_default
+            .verify_v4_url("GET", &signed_vhost, 1_700_000_100)
             .expect("verify default vhost")
     );
 
@@ -2200,14 +2203,16 @@ async fn test_checked_get_range_raw_keys_local_metadata_and_s3_http_options() {
         endpoint: Some("https://s3.example.com:9000/v1".to_string()),
         virtual_hosted_style: true,
     };
-    let signed_custom = sign_s3_v4_url(&vhost_custom, "PUT", "k/obj.bin", 900, 1_700_000_000)
+    let signed_custom = vhost_custom
+        .sign_v4_url("PUT", "k/obj.bin", 900, 1_700_000_000)
         .expect("sign custom vhost");
     assert!(
         signed_custom.starts_with("https://assets.s3.example.com:9000/v1/k/obj.bin?"),
         "unexpected signed_custom: {signed_custom}"
     );
     assert!(
-        verify_s3_v4_url(&vhost_custom, "PUT", &signed_custom, 1_700_000_100)
+        vhost_custom
+            .verify_v4_url("PUT", &signed_custom, 1_700_000_100)
             .expect("verify custom vhost")
     );
 
@@ -3033,6 +3038,7 @@ async fn test_oci_cavage_conditional_put_signs_only_canonical_headers() {
 
 #[test]
 fn test_s3_virtual_hosted_style_rejects_ip_literal_endpoints() {
+    use _storage::signing::SigningError;
     use _storage::store::StorageError;
 
     for endpoint in ["http://127.0.0.1:9000", "http://[::1]:9000"] {
@@ -3044,10 +3050,11 @@ fn test_s3_virtual_hosted_style_rejects_ip_literal_endpoints() {
             endpoint: Some(endpoint.to_string()),
             virtual_hosted_style: true,
         };
-        let sign_err = sign_s3_v4_url(&vhost_ip, "GET", "k/obj.bin", 900, 1_700_000_000)
+        let sign_err = vhost_ip
+            .sign_v4_url("GET", "k/obj.bin", 900, 1_700_000_000)
             .expect_err("virtual-hosted signing must reject IP-literal endpoints");
         assert!(
-            matches!(sign_err, StorageError::InvalidInput(ref msg) if msg.contains("IP-literal")),
+            matches!(sign_err, SigningError::InvalidInput(ref msg) if msg.contains("IP-literal")),
             "unexpected sign error for {endpoint}: {sign_err:?}"
         );
 
@@ -3055,16 +3062,19 @@ fn test_s3_virtual_hosted_style_rejects_ip_literal_endpoints() {
             virtual_hosted_style: false,
             ..vhost_ip.clone()
         };
-        let signed_path = sign_s3_v4_url(&path_style, "GET", "k/obj.bin", 900, 1_700_000_000)
+        let signed_path = path_style
+            .sign_v4_url("GET", "k/obj.bin", 900, 1_700_000_000)
             .expect("path-style signing accepts IP-literal endpoints");
-        let verify_err = verify_s3_v4_url(&vhost_ip, "GET", &signed_path, 1_700_000_100)
+        let verify_err = vhost_ip
+            .verify_v4_url("GET", &signed_path, 1_700_000_100)
             .expect_err("virtual-hosted verification must reject IP-literal endpoints");
         assert!(
-            matches!(verify_err, StorageError::InvalidInput(ref msg) if msg.contains("IP-literal")),
+            matches!(verify_err, SigningError::InvalidInput(ref msg) if msg.contains("IP-literal")),
             "unexpected verify error for {endpoint}: {verify_err:?}"
         );
         assert!(
-            verify_s3_v4_url(&path_style, "GET", &signed_path, 1_700_000_100)
+            path_style
+                .verify_v4_url("GET", &signed_path, 1_700_000_100)
                 .expect("path-style verify")
         );
 
@@ -5602,9 +5612,11 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
 fn test_verify_gcs_azure_and_oci_presigned_urls() {
     use _storage::oci::{OciParConfig, build_oci_par_url, verify_oci_par_url};
     use _storage::signing::{
-        GcsVerifyConfig, SigningError, sign_gcs_v4_hmac_url, sign_gcs_v4_url, verify_azure_sas_url,
-        verify_gcs_v4_url,
+        GcsVerifyConfig, SigningError, build_gcs_v4_canonical_request, sign_gcs_v4_url,
+        verify_azure_sas_url, verify_gcs_v4_url,
     };
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
 
     let now = 1_700_000_000_i64;
     let rsa_sign_cfg = GcsSignConfig {
@@ -5659,17 +5671,44 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         !verify_gcs_v4_url(&gcs_rsa_verify_cfg, "GET", "not a url", now + 60).expect("malformed")
     );
 
-    let gcs_hmac_url = sign_gcs_v4_hmac_url(
+    let hmac_canonical = build_gcs_v4_canonical_request(
         "ml-artifacts",
         "GOOG1EHMACKEY",
-        "super-secret-gcs-hmac-key",
         "PUT",
         "datasets/part 0.parquet",
         600,
         now,
         None,
     )
-    .expect("sign gcs hmac");
+    .expect("canonical gcs hmac");
+    let hmac_qs = hmac_canonical
+        .canonical_querystring
+        .replace("GOOG4-RSA-SHA256", "GOOG4-HMAC-SHA256");
+    let hmac_canon_req = format!(
+        "PUT\n{}\n{hmac_qs}\nhost:storage.googleapis.com\n\nhost\nUNSIGNED-PAYLOAD",
+        hmac_canonical.canonical_uri
+    );
+    let ts_utc = chrono::DateTime::from_timestamp(now, 0).expect("valid ts");
+    let datestamp = ts_utc.format("%Y%m%d").to_string();
+    let goog_date = ts_utc.format("%Y%m%dT%H%M%SZ").to_string();
+    let hmac_sts = format!(
+        "GOOG4-HMAC-SHA256\n{goog_date}\n{datestamp}/auto/storage/goog4_request\n{}",
+        vertebra_core::util::sha256_hex(hmac_canon_req.as_bytes())
+    );
+    let hmac_sha256 = |key: &[u8], msg: &[u8]| -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+        mac.update(msg);
+        mac.finalize().into_bytes().to_vec()
+    };
+    let k_date = hmac_sha256(b"GOOG4super-secret-gcs-hmac-key", datestamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, b"auto");
+    let k_service = hmac_sha256(&k_region, b"storage");
+    let k_signing = hmac_sha256(&k_service, b"goog4_request");
+    let sig_hex = hex::encode(hmac_sha256(&k_signing, hmac_sts.as_bytes()));
+    let gcs_hmac_url = format!(
+        "https://storage.googleapis.com{}?{hmac_qs}&X-Goog-Signature={sig_hex}",
+        hmac_canonical.canonical_uri
+    );
     let gcs_hmac_verify_cfg = GcsVerifyConfig {
         bucket: "ml-artifacts".to_string(),
         service_account_email: String::new(),
@@ -5712,8 +5751,9 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
                 .to_string(),
         endpoint: None,
     };
-    let sas_get =
-        sign_azure_sas_url(&sas_cfg, "GET", "dir/file.parquet", 600, now).expect("sas get");
+    let sas_get = sas_cfg
+        .sign_sas_url("GET", "dir/file.parquet", 600, now)
+        .expect("sas get");
     assert!(verify_azure_sas_url(&sas_cfg, "GET", &sas_get, now + 30).expect("valid sas get"));
     assert!(!verify_azure_sas_url(&sas_cfg, "PUT", &sas_get, now + 30).expect("wrong sas perm"));
     assert!(!verify_azure_sas_url(&sas_cfg, "GET", &sas_get, now - 10).expect("before st"));
@@ -5722,11 +5762,13 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         !verify_azure_sas_url(&sas_cfg, "GET", &sas_get.replace("sp=r", "sp=rw"), now + 30)
             .expect("tampered sp")
     );
-    let sas_put =
-        sign_azure_sas_url(&sas_cfg, "PUT", "dir/file.parquet", 600, now).expect("sas put");
+    let sas_put = sas_cfg
+        .sign_sas_url("PUT", "dir/file.parquet", 600, now)
+        .expect("sas put");
     assert!(verify_azure_sas_url(&sas_cfg, "PUT", &sas_put, now + 30).expect("valid sas put"));
-    let sas_del =
-        sign_azure_sas_url(&sas_cfg, "DELETE", "dir/file.parquet", 600, now).expect("sas del");
+    let sas_del = sas_cfg
+        .sign_sas_url("DELETE", "dir/file.parquet", 600, now)
+        .expect("sas del");
     assert!(verify_azure_sas_url(&sas_cfg, "DELETE", &sas_del, now + 30).expect("valid sas del"));
 
     let oci_cfg = OciParConfig {
