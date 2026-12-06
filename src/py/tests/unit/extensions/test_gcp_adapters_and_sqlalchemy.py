@@ -1463,7 +1463,7 @@ async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
     assert mysql_cfg.to_cloud_dialer_config() is None
     assert mysql_cfg.resolve_iam_password_sync() == "oauth2-direct-mysql-3306-token"
     assert await mysql_cfg.resolve_iam_password_async() == "oauth2-direct-mysql-3306-token"
-    dsn_params = mysql_cfg.parse_dsn_params()
+    dsn_params = mysql_cfg.parse_dsn_params_sync()
     assert dsn_params["host"] == "10.128.0.11"
     assert dsn_params["port"] == 3306
     assert dsn_params["password"] == "oauth2-direct-mysql-3306-token"

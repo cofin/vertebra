@@ -112,7 +112,7 @@ class MySQLCore:
     def build_connect_kwargs(config: Any) -> dict[str, Any]:
         """Build keyword arguments for `SyncMySQLClient` and `AsyncMySQLClient` from `MySQLConfig`."""
         dsn = config.dsn
-        parsed = config.parse_dsn_params()
+        parsed = config.parse_dsn_params_sync()
         pool_min = max(1, int(config.min_size if config.min_size != 1 else getattr(config.pool, "min_size", 1)))
         pool_max = max(
             pool_min,

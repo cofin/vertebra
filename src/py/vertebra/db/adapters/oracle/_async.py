@@ -582,7 +582,7 @@ class AsyncOracleDriver(
             return to_value_type(value, value_type)
         return value
 
-    async def exec_returning_async(
+    async def exec_returning(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,

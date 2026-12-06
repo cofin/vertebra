@@ -259,8 +259,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
             provider_key = id(self.token_provider)
         return (*base_key, type(self.token_provider).__qualname__, provider_key)
 
-    def parse_dsn_params(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        """Extract normalized connection parameters from `dsn` and fields."""
+    def parse_dsn_params_sync(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Extract normalized connection parameters synchronously, refreshing IAM tokens if enabled."""
         params = self._parse_dsn_fields()
         if self.token_provider is not None or self.enable_iam_auth:
             iam_token = self.resolve_iam_password_sync(force_refresh=force_refresh)

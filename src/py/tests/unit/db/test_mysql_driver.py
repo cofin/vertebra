@@ -100,7 +100,7 @@ def test_mysql_config_dsn_parsing_and_redaction() -> None:
         max_size=5,
         iam_auth_options={"access_token": "oauth-secret-token"},
     )
-    params = cfg.parse_dsn_params()
+    params = cfg.parse_dsn_params_sync()
     assert params["host"] == "db.internal"
     assert params["port"] == 3307
     assert params["user"] == "usr"
@@ -117,13 +117,18 @@ def test_mysql_config_dsn_parsing_and_redaction() -> None:
     assert "***" in rendered
 
     plain_cfg = MySQLConfig(dsn="mysql://localhost/testdb")
-    plain_params = plain_cfg.parse_dsn_params()
+    plain_params = plain_cfg.parse_dsn_params_sync()
     assert plain_params["host"] == "localhost"
     assert plain_params["port"] == 3306
     assert plain_params["user"] == "root"
     assert plain_params["password"] == ""
     assert plain_params["database"] == "testdb"
     assert plain_params["autocommit"] is True
+    legacy_attr = "parse_dsn_params"
+    with pytest.raises(AttributeError):
+        getattr(MySQLConfig, legacy_attr)
+    with pytest.raises(AttributeError):
+        getattr(cfg, legacy_attr)
 
 
 @pytest.mark.parametrize(
@@ -1018,7 +1023,7 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
     )
     assert cfg.ssl_mode is None
     assert cfg.canonical_ssl_mode == "verify-full"
-    params = cfg.parse_dsn_params()
+    params = cfg.parse_dsn_params_sync()
     assert params["ssl_mode"] == "verify-full"
     expected_token = provider.resolve_sync()
     assert params["password"] == expected_token
@@ -1037,13 +1042,13 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
         token_provider=provider,
     )
     assert explicit_verify.canonical_ssl_mode == "verify-ca"
-    assert explicit_verify.parse_dsn_params()["ssl_mode"] == "verify-ca"
+    assert explicit_verify.parse_dsn_params_sync()["ssl_mode"] == "verify-ca"
 
     explicit_disable = MySQLConfig(
         dsn="mysql://iam_user@127.0.0.1:3306/appdb?ssl_mode=disable",
         token_provider=provider,
     )
-    assert explicit_disable.parse_dsn_params()["ssl_mode"] == "disable"
+    assert explicit_disable.parse_dsn_params_sync()["ssl_mode"] == "disable"
 
     other_provider = AwsRdsIamTokenProvider(
         endpoint_host="db2.example.us-east-1.rds.amazonaws.com",
@@ -1097,7 +1102,7 @@ async def test_mysql_config_azure_entra_default_scope_injection(
     assert cfg.ssl_ca is None
     assert cfg.resolve_iam_password_sync() == f"test-token-placeholder-{expected_scope}"
     assert await cfg.resolve_iam_password_async(force_refresh=True) == f"test-token-placeholder-{expected_scope}"
-    assert cfg.parse_dsn_params()["password"] == f"test-token-placeholder-{expected_scope}"
+    assert cfg.parse_dsn_params_sync()["password"] == f"test-token-placeholder-{expected_scope}"
     assert seen_scopes == [expected_scope, expected_scope]
 
 
@@ -1159,7 +1164,7 @@ def test_mysql_cloud_auth_rds_ca_attachment_and_remote_tls_enforcement(
             assert remote_cfg.ssl_ca is None
     else:
         local_cfg = MySQLConfig(dsn=disabled_dsn, token_provider=provider)
-        assert local_cfg.parse_dsn_params()["ssl_mode"] == "disable"
+        assert local_cfg.parse_dsn_params_sync()["ssl_mode"] == "disable"
         assert local_cfg.ssl_ca is None
 
 
@@ -1236,7 +1241,7 @@ def test_mysql_default_ssl_mode_by_provider_and_target(
     assert cfg.ssl_mode is None
     assert cfg.explicit_ssl_mode is None
     assert cfg.canonical_ssl_mode == expected_mode
-    assert cfg.parse_dsn_params()["ssl_mode"] == expected_mode
+    assert cfg.parse_dsn_params_sync()["ssl_mode"] == expected_mode
     assert build_mysql_connect_kwargs(cfg)["ssl_mode"] == expected_mode
     assert build_mysql_client_kwargs(cfg)["ssl_mode"] == expected_mode
     assert build_mysql_client_kwargs(cfg, "test-token-placeholder")["ssl_mode"] == expected_mode
@@ -1267,7 +1272,7 @@ def test_mysql_cloud_iam_cloudsql_dsn_keeps_local_ssl_mode_rules(
     assert cfg.cloud_sql_instance == "proj:us-central1:inst"
     assert expected_mode in cfg.pool_key()
     assert "proj:us-central1:inst" in cfg.pool_key()
-    params = cfg.parse_dsn_params()
+    params = cfg.parse_dsn_params_sync()
     assert params["ssl_mode"] == expected_mode
     assert params["cloud_sql_instance"] == "proj:us-central1:inst"
     core_kwargs = MySQLCore.build_connect_kwargs(cfg)
@@ -1407,7 +1412,7 @@ def test_mysql_cloudsql_dsn_valid_matrix(
         enable_iam_auth=expected_iam,
     )
 
-    params = cfg.parse_dsn_params()
+    params = cfg.parse_dsn_params_sync()
     assert params["host"] == "localhost"
     assert params["port"] == 3306
     assert params["user"] == expected_user
@@ -1576,7 +1581,7 @@ def test_mysql_cloud_iam_explicit_ssl_mode_on_remote_target(
     cfg = _build()
     assert cfg.explicit_ssl_mode == expected_mode
     assert cfg.canonical_ssl_mode == expected_mode
-    assert cfg.parse_dsn_params()["ssl_mode"] == expected_mode
+    assert cfg.parse_dsn_params_sync()["ssl_mode"] == expected_mode
     assert build_mysql_connect_kwargs(cfg)["ssl_mode"] == expected_mode
     assert build_mysql_client_kwargs(cfg)["ssl_mode"] == expected_mode
 

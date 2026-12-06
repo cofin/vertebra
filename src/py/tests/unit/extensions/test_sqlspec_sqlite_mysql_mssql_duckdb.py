@@ -2300,8 +2300,8 @@ async def test_mysql_replicas_routing_and_replica_session() -> None:
     )
     assert sync_cfg.has_replicas is True
     replica_cfg = sync_cfg.replica_groups["default"].specs[0].config
-    assert replica_cfg.driver_config.parse_dsn_params()["host"] == "127.0.0.2"
-    assert replica_cfg.driver_config.parse_dsn_params()["port"] == 3307
+    assert replica_cfg.driver_config.parse_dsn_params_sync()["host"] == "127.0.0.2"
+    assert replica_cfg.driver_config.parse_dsn_params_sync()["port"] == 3307
     replica_cfg.connection_instance = cast("Any", rep_sync_conn)
 
     with sync_cfg.provide_replica_session() as rep_drv:
@@ -2322,8 +2322,8 @@ async def test_mysql_replicas_routing_and_replica_session() -> None:
     )
     assert async_cfg.has_replicas is True
     async_replica_cfg = async_cfg.replica_groups["default"].specs[0].config
-    assert async_replica_cfg.driver_config.parse_dsn_params()["host"] == "127.0.0.3"
-    assert async_replica_cfg.driver_config.parse_dsn_params()["port"] == 3308
+    assert async_replica_cfg.driver_config.parse_dsn_params_sync()["host"] == "127.0.0.3"
+    assert async_replica_cfg.driver_config.parse_dsn_params_sync()["port"] == 3308
     async_replica_cfg.connection_instance = cast("Any", rep_async_conn)
 
     async with async_cfg.provide_replica_session() as arep_drv:

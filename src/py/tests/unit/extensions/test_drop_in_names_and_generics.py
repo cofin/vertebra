@@ -1639,8 +1639,8 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
     assert entra_primary.driver_config.canonical_ssl_mode == "verify-full"
     assert entra_replica.driver_config.canonical_ssl_mode == "verify-full"
     assert entra_replica.driver_config.ssl_ca is None
-    assert entra_primary.driver_config.parse_dsn_params()["password"] == "test-token-placeholder-entra"
-    assert entra_replica.driver_config.parse_dsn_params()["password"] == "test-token-placeholder-entra"
+    assert entra_primary.driver_config.parse_dsn_params_sync()["password"] == "test-token-placeholder-entra"
+    assert entra_replica.driver_config.parse_dsn_params_sync()["password"] == "test-token-placeholder-entra"
     assert seen_scopes == [AZURE_MYSQL_SCOPE]
 
 
@@ -1715,7 +1715,7 @@ def test_sqlspec_mysql_cloud_iam_ssl_mode_across_derive_pool_and_replicas(
     derived = _derive()
     assert derived.driver_config.pool_key()[1] == "replica.internal"
     assert derived.driver_config.canonical_ssl_mode == derived_mode
-    assert derived.driver_config.parse_dsn_params()["ssl_mode"] == derived_mode
+    assert derived.driver_config.parse_dsn_params_sync()["ssl_mode"] == derived_mode
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_mode"] == derived_mode
     expected_ca = aws_rds_root_ca_pem() if provider_kind == "rds_iam" else None
     assert derived.driver_config.ssl_ca == expected_ca

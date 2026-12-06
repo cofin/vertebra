@@ -23,6 +23,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - Documented and pinned driver ownership on `SyncDBAPIConnection` and `AsyncDBAPIConnection`: passing `driver=...` transfers ownership to the connection so `close()` closes the supplied driver, while URL or configuration connections with `share_pool=True` reuse and preserve shared registry drivers and `share_pool=False` closes its private driver.
 - Split internal data-plane modules into `vertebra.storage._signing`, `vertebra.db.driver.{_auth_http,_aws_auth,_entra_auth,_resp_queue_scripts}`, `vertebra.cache.{_keys,_memory,_backends}`, and `vertebra.extensions.broker.{_config,_lease,_stream}`; public import paths remain unchanged.
 - BigQuery and Spanner row hydration (`BigQueryCore.hydrate_query_rows`, `SpannerCore.hydrate_query_rows`) and Redis and Valkey notification payload hydration (`SyncRedisNotificationSource`, `AsyncRedisNotificationSource`, `SyncValkeyNotificationSource`, `AsyncValkeyNotificationSource`) now propagate schema validation, `ChangeFeed`, and `b64:` decode errors instead of swallowing them and falling back to secondary converters or raw bytes; notification payloads without a `ChangeFeed` or `b64:` prefix continue to return raw bytes unchanged.
+- Renamed `MySQLConfig.parse_dsn_params` to `MySQLConfig.parse_dsn_params_sync` (pairing with `parse_dsn_params_async`) and `AsyncOracleDriver.exec_returning_async` to `AsyncOracleDriver.exec_returning`, removing the previous method names.
 
 ### Removed
 

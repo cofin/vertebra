@@ -641,7 +641,12 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     )
     async_driver = AsyncOracleDriver(client=async_stub)
     assert await async_driver.select_one(dml_sql, {"name": "widget"}) == {"id": 101, "name": "widget"}
-    assert await async_driver.exec_returning_async(dml_sql, {"name": "gadget"}) == [{"id": 102, "name": "gadget"}]
+    assert await async_driver.exec_returning(dml_sql, {"name": "gadget"}) == [{"id": 102, "name": "gadget"}]
+    legacy_attr = "_".join(("exec_returning", "async"))
+    with pytest.raises(AttributeError):
+        getattr(AsyncOracleDriver, legacy_attr)
+    with pytest.raises(AttributeError):
+        getattr(async_driver, legacy_attr)
     assert [c[0] for c in async_stub.calls] == ["fetch_dicts", "execute", "fetch_dicts", "execute"]
     assert async_stub.cursor_calls == []
     await async_driver.close()
@@ -3660,7 +3665,7 @@ def test_async_oracle_driver_query_methods_skip_checkout_generators(
 
 
 def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_reset() -> None:
-    """Verify async schema_type hydration, value_type, NotFoundError, exec_returning_async, and out_binds reset."""
+    """Verify async schema_type hydration, value_type, NotFoundError, exec_returning, and out_binds reset."""
 
     async def _run() -> None:
         stub = _StubAsyncOracleClient()
@@ -3738,10 +3743,10 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
             "INSERT INTO employees (first_name) VALUES (:first_name) "
             "RETURNING employee_id, first_name INTO :employee_id, :first_name"
         )
-        assert await driver.exec_returning_async(returning_sql, {"first_name": "Grace"}) == [
+        assert await driver.exec_returning(returning_sql, {"first_name": "Grace"}) == [
             {"employee_id": 7, "first_name": "Grace"}
         ]
-        assert await driver.exec_returning_async(
+        assert await driver.exec_returning(
             returning_sql,
             {"first_name": "Linus"},
             schema_type=_EmployeeRow,
