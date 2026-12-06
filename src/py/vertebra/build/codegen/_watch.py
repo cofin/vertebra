@@ -2,9 +2,11 @@
 
 import asyncio
 import contextlib
+import http.client
 import logging
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -69,7 +71,7 @@ class HmrNotifier:
         try:
             with urllib.request.urlopen(request, timeout=1):
                 return
-        except Exception:
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
             logger.debug(
                 "HMR signal to %s failed (is the server running?)",
                 self._url,
@@ -125,19 +127,16 @@ class CodegenWatcher:
         self._native_watcher = None
 
     def _try_create_native_watcher(self) -> Any:
-        try:
-            bundler_mod = import_optional("vertebra._bundler")
-            if bundler_mod is None:
-                return None
-            watcher_cls = getattr(bundler_mod, "SourceWatcher", None)
-            if watcher_cls is None:
-                return None
-            debounce_ms = max(int(self.poll_interval * 1000), 20)
-            watcher = watcher_cls([str(self.project_dir)], ["py", "pyi"], debounce_ms)
-            watcher.start()
-            return watcher
-        except Exception:
+        bundler_mod = import_optional("vertebra._bundler")
+        if bundler_mod is None:
             return None
+        debounce_ms = max(int(self.poll_interval * 1000), 20)
+        watcher = bundler_mod.SourceWatcher([str(self.project_dir)], ["py", "pyi"], debounce_ms)
+        try:
+            watcher.start()
+        except (OSError, RuntimeError):
+            return None
+        return watcher
 
     def _native_watch_loop(self) -> None:
         """Poll events from native SourceWatcher in a background thread."""

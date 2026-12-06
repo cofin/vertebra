@@ -73,8 +73,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     @staticmethod
     def current() -> TraceContext | None:
         """Return the active TraceContext from the current execution context."""
-        val = _ACTIVE_TRACE_CTX.get()
-        return val if val is None or type(val) is TraceContext or isinstance(val, TraceContext) else None
+        return _ACTIVE_TRACE_CTX.get()
 
     @staticmethod
     def set_current(ctx: TraceContext | None) -> Token[TraceContext | None]:

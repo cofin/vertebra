@@ -504,7 +504,7 @@ def _resolve_static_dir(project_dir: Path) -> Path | None:
             candidate = project_dir / config.outdir
             if candidate.is_dir():
                 return candidate
-    except Exception:
+    except (OSError, ValueError):
         pass
 
     for name in ("dist/static", "dist"):

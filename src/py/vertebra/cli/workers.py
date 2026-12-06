@@ -145,7 +145,7 @@ def execute_worker_cli(
                     lanes,
                     queue_service=queue_service,
                     lame_duck=lame_duck,
-                    on_drain=getattr(queue_service.config, "on_drain", None),
+                    on_drain=queue_service.config.on_drain,
                 )
                 running_loop = asyncio.get_running_loop()
                 zpages.register_event_loop("worker", running_loop)

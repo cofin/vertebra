@@ -6,28 +6,16 @@ Aligned with vtb.
 from __future__ import annotations
 
 import datetime
-import enum
 import os
 import pathlib
 import threading
 import uuid as _uuid_mod
 from collections import OrderedDict
-from decimal import Decimal
-from pathlib import Path
 from typing import Any, ClassVar, Final
 
 from msgspec.msgpack import Decoder, Encoder
 
-from vertebra import typing as vertebra_typing
-from vertebra.typing import PYDANTIC_INSTALLED
-from vertebra.utils.serializers._numpy import numpy_array_enc_hook
-from vertebra.utils.serializers._schema import _dump_msgspec_fields, is_uuid_instance
-from vertebra.utils.type_guards import (
-    dataclass_to_dict,
-    is_attrs_instance,
-    is_dataclass_instance,
-    is_msgspec_struct,
-)
+from vertebra.utils.serializers._schema import normalize_fallback_value
 
 __all__ = (
     "MsgPackSerializer",
@@ -115,43 +103,17 @@ def decode_msgpack(raw: bytes | bytearray | memoryview, *, type: Any = Any) -> A
     return get_default_msgpack_serializer().decode(raw, type=type)
 
 
-def _dump_pydantic_model(value: Any) -> Any:
-    """Dump a Pydantic model instance to a dictionary."""
-    if hasattr(value, "model_dump"):
-        return value.model_dump()
-    return value.dict()
-
-
 def _normalize_msgpack_enc_value(value: Any) -> Any:
     """Convert non-native values into MessagePack-compatible types."""
-    if isinstance(value, (os.PathLike, Path)):
+    if isinstance(value, os.PathLike):
         return str(value)
-    if is_uuid_instance(value):
-        return str(value)
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, enum.Enum):
-        return value.value
-    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
-        return _dump_pydantic_model(value)
-    if is_dataclass_instance(value):
-        return dataclass_to_dict(value)
-    if is_attrs_instance(value):
-        return vertebra_typing.attrs_asdict(value, recurse=True)
-    if is_msgspec_struct(value):
-        return _dump_msgspec_fields(value)
-    numpy_value = numpy_array_enc_hook(value)
-    if numpy_value is not value:
-        return numpy_value
-
-    msg = f"unsupported MessagePack value: {type(value).__name__}"
-    raise TypeError(msg)
+    return normalize_fallback_value(value, format_name="MessagePack")
 
 
 def _normalize_msgpack_dec_value(target_type: type[Any], value: Any) -> Any:
     """Decode non-native MessagePack values into target types."""
     if isinstance(target_type, type):
-        if issubclass(target_type, (Path, pathlib.PurePath)):
+        if issubclass(target_type, pathlib.PurePath):
             return target_type(value)
         if issubclass(target_type, _uuid_mod.UUID) and isinstance(value, str):
             return target_type(value)
