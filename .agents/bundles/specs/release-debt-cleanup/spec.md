@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch08-rust-runtime
-current_task: "ch08-rust-runtime:t01"
+current_chapter: ch02-framework
+current_task: "ch02-framework:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
-last_verified_checkpoint: f43d30d2
-last_reviewed_chapter: ch01-server-runtime
-last_reviewed_commit: 70fdff55
+last_verified_checkpoint: 998b311b
+last_reviewed_chapter: ch08-rust-runtime
+last_reviewed_commit: 998b311b
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[3/12 files documented]`
+`[4/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -334,7 +334,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [ ] ch05-sqlspec — SQLSpec Extension ([chapters/ch05-sqlspec/spec.md](chapters/ch05-sqlspec/spec.md))
 - [ ] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
 - [ ] ch07-agent — Agent and Embeddings ([chapters/ch07-agent/spec.md](chapters/ch07-agent/spec.md))
-- [~] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
+- [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
 - [ ] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))
 - [ ] ch10-tests-data — Database and Extension Tests ([chapters/ch10-tests-data/spec.md](chapters/ch10-tests-data/spec.md))
 - [ ] ch11-tests-core — Core, Agent, and Integration Tests ([chapters/ch11-tests-core/spec.md](chapters/ch11-tests-core/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` is `completed` and reviewed at `70fdff55` (`18` completed, `1` deferred `t14`). `11` chapters remain (`ch08-rust-runtime` next to unblock `ch02-framework` and `ch09-rust-drivers`, followed by `ch02`, `ch06`, `ch03`, `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
+`ch01-server-runtime` (`70fdff55`) and `ch08-rust-runtime` (`998b311b`) are `completed` and reviewed (`43` completed tasks, `1` deferred `ch01:t14`). `10` chapters remain (`ch02-framework` next, followed by `ch06`, `ch03`, `ch04`, `ch05`, `ch07`, `ch09`, `ch10`, `ch11`, `ch12`).
 
 Provenance: [^pyproject], [^makefile].
 
