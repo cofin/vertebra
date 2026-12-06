@@ -19,15 +19,15 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import parse_qs, unquote
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import _HUB_WIRE, A2AConfig, A2AService, HubWireRequest
+from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, current_agent_context, enter_request_task
-from vertebra.agent.core.identity import IdentityRequest
+from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
 from vertebra.framework._router import Route
@@ -532,17 +532,7 @@ class A2AHttpHandler:
         peer = client[0] if client else None
         resolved_source = None
         if identity_source is not None:
-            identity_request = IdentityRequest(headers=headers, peer=peer)
-            resolve_async = cast(
-                "Callable[[IdentityRequest], Awaitable[CallerIdentity | None]] | None",
-                getattr(identity_source, "resolve_async", None),
-            )
-            identity = (
-                await resolve_async(identity_request)
-                if callable(resolve_async)
-                else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
-            )
-            resolved_source = _ResolvedIdentitySource(identity)
+            resolved_source = _ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
         return AgentContext.from_headers(
             headers, peer=peer, identity_source=resolved_source, user=scope.get("user"), auth=scope.get("auth")
         )
@@ -1200,10 +1190,7 @@ class A2AHttpHandler:
             response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
             if not notification:
                 return response
-            stream_body = response[2]
-            aclose = getattr(stream_body, "aclose", None)
-            if aclose is not None:
-                await aclose()
+            await aclose_quietly(response[2])
             return 204, dict(_VERSION_HEADER), b""
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")

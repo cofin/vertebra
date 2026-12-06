@@ -17,6 +17,7 @@ import anyio
 import anyio.lowlevel
 import anyio.to_thread
 
+from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -65,10 +66,7 @@ async def run_stdio_server(
                         if frame.strip():
                             await _write_locked(frame.encode("utf-8"))
             finally:
-                with contextlib.suppress(BaseException):
-                    aclose = getattr(stream, "aclose", None)
-                    if callable(aclose):
-                        await cast("Awaitable[Any]", aclose())
+                await aclose_quietly(stream)
 
     async with anyio.create_task_group() as session_tg:
 

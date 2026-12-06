@@ -9,8 +9,9 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, cast
 
+import anyio.to_thread
 import msgspec
 
 import vertebra.agent.core.context as context_module
@@ -26,6 +27,8 @@ from vertebra.utils.validation import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from vertebra.agent.core.context import CallerIdentity
     from vertebra.utils.http_client import SyncHttpRequester
 
@@ -614,6 +617,31 @@ class JwksIdentitySource:
             tenant_claim=self.tenant_claim,
             roles_claim=self.roles_claim,
         )
+
+
+async def resolve_caller_identity(
+    source: IdentitySource | None,
+    headers: Mapping[str, str],
+    peer: str | None,
+) -> CallerIdentity | None:
+    """Resolve the caller through ``resolve_async`` or a worker thread.
+
+    Args:
+        source: Application identity source, or ``None`` for anonymous calls.
+        headers: Call headers or metadata.
+        peer: Client IP address, when known.
+
+    Returns:
+        The resolved identity, or ``None``.
+    """
+    if source is None:
+        return None
+    request = IdentityRequest(headers=headers, peer=peer)
+    resolve_async = getattr(source, "resolve_async", None)
+    if callable(resolve_async):
+        resolve = cast("Callable[[IdentityRequest], Awaitable[CallerIdentity | None]]", resolve_async)
+        return await resolve(request)
+    return await anyio.to_thread.run_sync(source.resolve, request)
 
 
 def _validate_iap_audience(value: Any) -> str:

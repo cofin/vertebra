@@ -5,9 +5,8 @@ A2A 1.0, AgentChatController, and .well-known discovery manifests on both native
 vertebra.framework.Vertebra and Litestar applications with automatic opt-attribute handler discovery.
 """
 
-import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -17,6 +16,7 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.controller import AgentChatController
+from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.controllers import PromptController, SkillController
@@ -498,10 +498,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                                     async for chunk in stream:
                                         yield chunk
                                 finally:
-                                    aclose = getattr(stream, "aclose", None)
-                                    if callable(aclose):
-                                        with contextlib.suppress(BaseException):
-                                            await cast("Awaitable[Any]", aclose())
+                                    await aclose_quietly(stream)
 
                             return stream_cls(
                                 _litestar_stream(),

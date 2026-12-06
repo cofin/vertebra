@@ -9,7 +9,6 @@ rules match :func:`vertebra.agent.a2a.grpc.register_a2a_grpc`.
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 from a2a.auth.user import UnauthenticatedUser
 from a2a.extensions.common import get_requested_extensions
@@ -24,7 +23,7 @@ from google.protobuf.message import Message as ProtobufMessage
 from vertebra._vertebra import Request
 from vertebra.agent.a2a.sdk import AGENT_CONTEXT_LOADER, TRANSPORT, A2ARequestHandler, WireEvent
 from vertebra.agent.core.context import AgentContext, CallerIdentity
-from vertebra.agent.core.identity import IdentityRequest, IdentitySource
+from vertebra.agent.core.identity import IdentitySource, resolve_caller_identity
 from vertebra.extensions.grpc import GrpcError, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 from vertebra.framework._router import Route
@@ -142,14 +141,7 @@ async def resolve_caller(
     Returns:
         The resolved identity, or ``None``.
     """
-    if identity_source is None:
-        return None
-    request = IdentityRequest(headers=headers, peer=peer)
-    resolve_async = getattr(identity_source, "resolve_async", None)
-    if callable(resolve_async):
-        resolve = cast("Callable[[IdentityRequest], Awaitable[CallerIdentity | None]]", resolve_async)
-        return await resolve(request)
-    return await anyio.to_thread.run_sync(identity_source.resolve, request)
+    return await resolve_caller_identity(identity_source, headers, peer)
 
 
 def _peer(request: Request) -> str | None:

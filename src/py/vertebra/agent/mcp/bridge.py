@@ -12,7 +12,7 @@ import inspect
 import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
-from typing import Any, Protocol, TextIO, cast, runtime_checkable
+from typing import Any, Protocol, TextIO, runtime_checkable
 
 import anyio
 import anyio.to_thread
@@ -20,6 +20,7 @@ import msgspec
 
 from vertebra import __version__
 from vertebra._vertebra import AsyncGcpIdTokenCache
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.client import mcp_request_headers
@@ -299,12 +300,6 @@ def _header_ci(headers: Mapping[str, str], target: str) -> str | None:
     return None
 
 
-async def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
-
-
 def _normalize_transport_response(raw: Any) -> BridgeResponse:
     if isinstance(raw, BridgeResponse):
         return raw
@@ -503,18 +498,15 @@ async def _relay_stdio_session(
             return
         async with write_lock:
             if callable(out_target):
-                await _maybe_await(out_target(text.encode("utf-8")))
+                await maybe_await(out_target(text.encode("utf-8")))
             else:
                 out_target.write(f"{text}\n")
                 out_target.flush()
 
     async def _send_http(method: str, headers: Mapping[str, str], body: bytes) -> BridgeResponse:
         if isinstance(resolved_transport, BridgeTransport):
-            return cast(
-                BridgeResponse,
-                await _maybe_await(resolved_transport.request(method, url, headers, body, timeout_s)),
-            )
-        raw = await _maybe_await(resolved_transport(url, dict(headers), body))
+            return await maybe_await(resolved_transport.request(method, url, headers, body, timeout_s))
+        raw = await maybe_await(resolved_transport(url, dict(headers), body))
         return _normalize_transport_response(raw)
 
     async def _send_with_auth_retry(
@@ -525,7 +517,7 @@ async def _relay_stdio_session(
         protocol_version: str | None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> BridgeResponse:
-        token = await _maybe_await(token_source.get_token())
+        token = await maybe_await(token_source.get_token())
         request_fields: Mapping[str, Any] = frame if frame is not None else {}
         for attempt in range(2):
             headers = mcp_request_headers(
@@ -541,8 +533,8 @@ async def _relay_stdio_session(
             resp = await _send_http(method, headers, payload)
             if resp.status != 401 or attempt == 1:
                 return resp
-            await _maybe_await(token_source.invalidate())
-            token = await _maybe_await(token_source.get_token())
+            await maybe_await(token_source.invalidate())
+            token = await maybe_await(token_source.get_token())
         raise AssertionError("unreachable")
 
     async def _sse_relay_loop() -> None:
@@ -784,7 +776,7 @@ async def _relay_stdio_session(
             scope.cancel()
 
     if supports_full_http and active_session_id is not None:
-        token = await _maybe_await(token_source.get_token())
+        token = await maybe_await(token_source.get_token())
         delete_headers: dict[str, str] = {
             "Mcp-Session-Id": active_session_id,
             "MCP-Protocol-Version": negotiated_version or MCP_SESSION_PROTOCOL_VERSION,

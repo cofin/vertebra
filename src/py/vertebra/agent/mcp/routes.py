@@ -8,7 +8,7 @@ dispatch to MCPCore.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -16,8 +16,9 @@ import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra.agent.a2a.routes import _ResolvedIdentitySource
+from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
-from vertebra.agent.core.identity import IdentityRequest
+from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest, MCPHttpResponse
@@ -288,17 +289,7 @@ class MCPHttpHandler:
         current = AgentContext.current()
         resolved = None
         if current is None and self.bindings.authorization is None and identity_source is not None:
-            identity_request = IdentityRequest(headers=headers, peer=peer)
-            resolve_async = cast(
-                "Callable[[IdentityRequest], Awaitable[CallerIdentity | None]] | None",
-                getattr(identity_source, "resolve_async", None),
-            )
-            identity: CallerIdentity | None = (
-                await resolve_async(identity_request)
-                if callable(resolve_async)
-                else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
-            )
-            resolved = _ResolvedIdentitySource(identity)
+            resolved = _ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
         transport_metadata = {"mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer}
         if current is not None:
             return _copy_context(current, metadata={**current.metadata, **transport_metadata})
@@ -522,7 +513,7 @@ class AsgiMCPApp:
                         async for chunk in stream:
                             yield chunk
                     finally:
-                        await self._close_async_stream(stream)
+                        await aclose_quietly(stream)
 
                 return responses_mod.StreamingResponse(
                     _starlette_stream(),
@@ -539,13 +530,6 @@ class AsgiMCPApp:
                     media_type=resp.headers.get("Content-Type") or resp.headers.get("content-type", "application/json"),
                 )
         return _python_stream(resp) if resp.stream is not None else resp.body
-
-    @staticmethod
-    async def _close_async_stream(stream: AsyncIterator[bytes]) -> None:
-        aclose = getattr(stream, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(BaseException):
-                await cast("Awaitable[Any]", aclose())
 
     async def _send_streaming_response(
         self,
@@ -583,7 +567,7 @@ class AsgiMCPApp:
                 tg.start_soon(_watch_disconnect)
                 tg.start_soon(_pump_stream)
         finally:
-            await self._close_async_stream(stream)
+            await aclose_quietly(stream)
 
     @staticmethod
     def _scope_value(scope: Any, key: str) -> Any:
@@ -824,10 +808,8 @@ class _WsgiStreamIterator:
         if self._closed:
             return
         self._closed = True
-        aclose = getattr(self._stream, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(BaseException):
-                self._portal.call(cast("Callable[[], Coroutine[Any, Any, Any]]", aclose))
+        with contextlib.suppress(BaseException):
+            self._portal.call(aclose_quietly, self._stream)
 
     async def _next_chunk(self) -> bytes | None:
         try:
