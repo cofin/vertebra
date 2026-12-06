@@ -8,13 +8,13 @@ import contextlib
 import os
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.db.adapters._resp_notify import (
+from vertebra.db.driver import InterfaceError, NotificationEvent, ProgrammingError
+from vertebra.db.driver._resp_notify import (
     _AsyncRESPNotificationSource,
     _RESPNotifyConfig,
     _SubOpName,
     _SyncRESPNotificationSource,
 )
-from vertebra.db.driver import InterfaceError, NotificationEvent, ProgrammingError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

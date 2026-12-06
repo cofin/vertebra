@@ -76,7 +76,7 @@ Bring docs, knowledge chapters, and the final `CHANGELOG.md` / removed-symbol gr
 ## Contracts & Edge Cases
 
 - `t34`–`t38` write their individual `CHANGELOG.md` entries in serial order (`t34 -> t35 -> t36 -> t37 -> t38`); this task runs after `t38` to reconcile `CHANGELOG.md`, update `docs/reference/db.md`, `docs/usage/databases.md`, and `docs/usage/cloud-dialers.md`, sync the three knowledge chapters, and run the final removed-symbol grep gate.
-- Knowledge chapters cite `db/adapters/_gcp.py`, `spanner/_farmhash.py`, `spanner/_queue_schema.py`, `spanner/_queue_sql.py`, `postgres/_dsn.py`, and the per-engine `_base.py` pattern by path and symbol, with no line numbers.
+- Knowledge chapters cite `db/driver/_gcp.py`, `spanner/_farmhash.py`, `spanner/_queue_schema.py`, `spanner/_queue_sql.py`, `postgres/_dsn.py`, and the per-engine `_base.py` pattern by path and symbol, with no line numbers.
 - Docs use only names that exist after the chapter (`parse_dsn_params_sync`, `AsyncOracleDriver.exec_returning`, `hash_slot`).
 - Knowledge edits keep OKF frontmatter and footnotes matched.
 

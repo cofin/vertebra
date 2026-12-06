@@ -3,7 +3,7 @@ type: Task
 id: "ch04-db-adapters:t21"
 chapter_id: ch04-db-adapters
 title: "Shared RESP sync and async driver bases"
-description: "Create db/adapters/_resp_driver.py with _RESPDriverBase, _SyncRESPDriverBase, and _AsyncRESPDriverBase, and move identical Redis and Valkey driver bodies into them."
+description: "Create db/driver/_resp_driver.py with _RESPDriverBase, _SyncRESPDriverBase, and _AsyncRESPDriverBase, and move identical Redis and Valkey driver bodies into them."
 worksheet_format: compact
 status: stable
 state: pending
@@ -18,7 +18,7 @@ read_set:
   - "src/py/vertebra/db/adapters/valkey/_async.py::_AsyncValkeySubscriptionStream"
   - "src/py/vertebra/db/driver/_resp.py::BaseRESPConfig"
 files:
-  - src/py/vertebra/db/adapters/_resp_driver.py
+  - src/py/vertebra/db/driver/_resp_driver.py
   - src/py/vertebra/db/adapters/redis/_sync.py
   - src/py/vertebra/db/adapters/valkey/_sync.py
   - src/py/vertebra/db/adapters/redis/_async.py
@@ -60,7 +60,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Lift all sync and async driver bodies that Redis and Valkey copy verbatim into one shared module `db/adapters/_resp_driver.py`, following the existing `db/driver/_resp_queue.py` pattern. Class `equivalent`. [^scout-db-adapters] [^chapter-spec]
+Lift all sync and async driver bodies that Redis and Valkey copy verbatim into one shared module `db/driver/_resp_driver.py`, following the existing `db/driver/_resp_queue.py` pattern. Class `equivalent`. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 
@@ -91,7 +91,7 @@ Lift all sync and async driver bodies that Redis and Valkey copy verbatim into o
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_redis_valkey_driver.py src/py/tests/unit/db/test_redis_valkey_resp3.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py && uv run --no-sync mypy src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/adapters/redis/_sync.py src/py/vertebra/db/adapters/valkey/_sync.py src/py/vertebra/db/adapters/redis/_async.py src/py/vertebra/db/adapters/valkey/_async.py
 ```
 
 ## Acceptance Criteria

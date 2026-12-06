@@ -3,7 +3,7 @@ type: Task
 id: "ch04-db-adapters:t23"
 chapter_id: ch04-db-adapters
 title: "Shared RESP notify base"
-description: "Move identical members of the Redis and Valkey notification sources into db/adapters/_resp_notify.py and keep one channel-type guard helper."
+description: "Move identical members of the Redis and Valkey notification sources into db/driver/_resp_notify.py and keep one channel-type guard helper."
 worksheet_format: compact
 status: stable
 state: pending
@@ -17,7 +17,7 @@ read_set:
   - "src/py/vertebra/db/adapters/valkey/notify.py::AsyncValkeyNotificationSource"
   - "src/py/vertebra/db/adapters/redis/notify.py::RedisNotifyConfig"
 files:
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_resp_notify.py
   - src/py/vertebra/db/adapters/redis/notify.py
   - src/py/vertebra/db/adapters/valkey/notify.py
 tests:
@@ -82,7 +82,7 @@ Keep one copy of the notify bodies Redis and Valkey share. Class `equivalent`. `
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_redis_valkey_resp3.py src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync mypy src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py
 ```
 
 ## Acceptance Criteria

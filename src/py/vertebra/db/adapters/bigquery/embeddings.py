@@ -6,9 +6,9 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra._vertebra import VectorBatchView, VectorView
-from vertebra.db.adapters._gcp import VERTEX_TASK_TYPES, extract_vector, select_rows
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
 from vertebra.db.driver import DataError
+from vertebra.db.driver._gcp import VERTEX_TASK_TYPES, extract_vector, select_rows
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:

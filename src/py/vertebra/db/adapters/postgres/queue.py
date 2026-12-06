@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.adapters._queue_rows import (
+from vertebra.db.driver._queue_rows import (
     parse_headers,
     parse_table_identifier,
     row_to_reservation,

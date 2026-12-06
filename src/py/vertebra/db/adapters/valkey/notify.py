@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.db.adapters._resp_notify import (
+from vertebra.db.driver._resp_notify import (
     _AsyncRESPNotificationSource,
     _RESPNotifyConfig,
     _SubOpName,

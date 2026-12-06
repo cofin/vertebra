@@ -16,9 +16,8 @@ import msgspec
 
 import vertebra._vertebra as _vertebra_mod
 from vertebra._vertebra import VectorView
-from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.driver import DataError
-from vertebra.db.driver._common import ORACLE_DIALECT_TAG
+from vertebra.db.driver._common import ORACLE_DIALECT_TAG, normalize_tls_profile
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import ensure_module

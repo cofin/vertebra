@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
 
-from vertebra.db.adapters._resp_driver import _AsyncRESPDriverBase
 from vertebra.db.adapters.valkey.config import ValkeyConfig
 from vertebra.db.adapters.valkey.core import (
     PubSubMessage,
@@ -22,6 +21,7 @@ from vertebra.db.adapters.valkey.notify import (
     ValkeyNotifyConfig,
 )
 from vertebra.db.driver import VALKEY_DIALECT_TAG
+from vertebra.db.driver._resp_driver import _AsyncRESPDriverBase
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

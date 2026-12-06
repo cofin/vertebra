@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from vertebra.db.adapters._resp_driver import _SyncRESPDriverBase
 from vertebra.db.adapters.redis.config import RedisConfig
 from vertebra.db.adapters.redis.core import (
     PubSubMessage,
@@ -17,6 +16,7 @@ from vertebra.db.adapters.redis.notify import (
     SyncRedisNotificationSource,
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
+from vertebra.db.driver._resp_driver import _SyncRESPDriverBase
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

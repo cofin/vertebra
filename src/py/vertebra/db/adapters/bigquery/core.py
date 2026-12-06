@@ -9,12 +9,12 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vertebra._vertebra import BigQueryError
-from vertebra.db.adapters._gcp import hydrate_query_rows
 from vertebra.db.adapters.bigquery.config import (
     BigQueryConfig,
     BigQueryDryRunResult,
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, write_arrow_shm
+from vertebra.db.driver._gcp import hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError

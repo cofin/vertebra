@@ -31,15 +31,15 @@ read_set:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
   - src/py/vertebra/db/adapters/mssql
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 files:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/mysql
   - src/py/vertebra/db/adapters/mssql
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_mysql_driver.py
@@ -87,7 +87,7 @@ Apply concrete R2 narrowings across the SQL engine packages after their logic ta
 - `src/py/vertebra/db/adapters/oracle/config.py:428`
 - `src/py/vertebra/db/adapters/oracle/core.py:666`
 - `src/py/vertebra/db/adapters/mysql/_sync.py:546,550,574,578,606,610` and matching lines in `mysql/_async.py`
-- `git grep -nE 'except (Base)?Exception|suppress\('` across `postgres/`, `mysql/`, `mssql/`, `oracle/`, `_config.py`, and `_queue_rows.py` to confirm only verified keep-list sites remain.
+- `git grep -nE 'except (Base)?Exception|suppress\('` across `postgres/`, `mysql/`, `mssql/`, `oracle/`, and `_queue_rows.py` to confirm only verified keep-list sites remain.
 
 ## Contracts & Edge Cases
 

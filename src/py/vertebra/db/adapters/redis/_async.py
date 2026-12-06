@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from vertebra.db.adapters._resp_driver import _AsyncRESPDriverBase
 from vertebra.db.adapters.redis.config import RedisConfig
 from vertebra.db.adapters.redis.core import (
     _reject_memory_url,
@@ -16,6 +15,7 @@ from vertebra.db.adapters.redis.notify import (
     RedisNotifyConfig,
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
+from vertebra.db.driver._resp_driver import _AsyncRESPDriverBase
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

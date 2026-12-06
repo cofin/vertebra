@@ -25,14 +25,14 @@ read_set:
   - src/py/vertebra/db/adapters/bigquery/_async.py
   - src/py/vertebra/db/adapters/duckdb/_sync.py
   - src/py/vertebra/db/adapters/duckdb/_async.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_resp_notify.py
   - src/py/vertebra/db/adapters/spanner/change_stream.py
   - src/py/vertebra/db/adapters/sqlite
   - src/py/vertebra/db/adapters/redis
   - src/py/vertebra/db/adapters/valkey
   - src/py/vertebra/db/adapters/datafusion
-  - src/py/vertebra/db/adapters/_gcp.py
-  - src/py/vertebra/db/adapters/_resp_driver.py
+  - src/py/vertebra/db/driver/_gcp.py
+  - src/py/vertebra/db/driver/_resp_driver.py
 files:
   - src/py/vertebra/db/adapters/bigquery
   - src/py/vertebra/db/adapters/spanner
@@ -41,9 +41,9 @@ files:
   - src/py/vertebra/db/adapters/redis
   - src/py/vertebra/db/adapters/valkey
   - src/py/vertebra/db/adapters/datafusion
-  - src/py/vertebra/db/adapters/_gcp.py
-  - src/py/vertebra/db/adapters/_resp_driver.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_gcp.py
+  - src/py/vertebra/db/driver/_resp_driver.py
+  - src/py/vertebra/db/driver/_resp_notify.py
 tests:
   - src/py/tests/unit/db/test_bigquery.py
   - src/py/tests/unit/db/test_spanner.py
@@ -91,14 +91,14 @@ Apply concrete R2 narrowings across BigQuery, DuckDB, and `_resp_notify.py` afte
 
 - `src/py/vertebra/db/adapters/bigquery/_sync.py:799` and `bigquery/_async.py:802`.
 - `src/py/vertebra/db/adapters/duckdb/_async.py:626` (compared against `duckdb/_sync.py:627`).
-- `src/py/vertebra/db/adapters/_resp_notify.py` (site moved from `redis/notify.py:584`).
+- `src/py/vertebra/db/driver/_resp_notify.py` (site moved from `redis/notify.py:584`).
 - `git grep -nE 'except (Base)?Exception|suppress\('` across the listed packages to confirm only keep-list and `t37` sites remain.
 
 ## Contracts & Edge Cases
 
 - `bigquery/_sync.py:799` and `bigquery/_async.py:802`: widen cleanup handler to `except BaseException:` (preserving rollback/cleanup on cancellation and re-raising).
 - `duckdb/_async.py:626`: add `except ImproperConfigurationError: raise` for parity with `duckdb/_sync.py:627`.
-- `db/adapters/_resp_notify.py` (originally `redis/notify.py:584`): narrow broad `suppress(Exception)` to `suppress(OSError, RuntimeError, ValueError)`.
+- `db/driver/_resp_notify.py` (originally `redis/notify.py:584`): narrow broad `suppress(Exception)` to `suppress(OSError, RuntimeError, ValueError)`.
 - Verify `t27` (`spanner/change_stream.py:268-273` narrowed to `except ValueError:` around `decode_json(col_val)` only) landed cleanly.
 - Keep `_gcp.py::hydrate_query_rows` and `_resp_notify.py::_hydrate_payload` swallows untouched here; `t37` (PA-31) removes them.
 - Rewrite any docstring in touched files that restates the signature or uses puffery into one plain sentence.

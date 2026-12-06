@@ -3,7 +3,7 @@ type: Task
 id: "ch04-db-adapters:t12"
 chapter_id: ch04-db-adapters
 title: "Shared GCP row hydration, embedding, and tool helpers"
-description: "Move hydrate_query_rows, embedding _select/_extract_vector, and tool _leading_verb copies from bigquery and spanner into db/adapters/_gcp.py."
+description: "Move hydrate_query_rows, embedding _select/_extract_vector, and tool _leading_verb copies from bigquery and spanner into db/driver/_gcp.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -18,7 +18,7 @@ read_set:
   - "src/py/vertebra/db/adapters/bigquery/tools.py::BigQueryToolProvider"
   - "src/py/vertebra/db/adapters/spanner/tools.py::SpannerToolProvider"
 files:
-  - src/py/vertebra/db/adapters/_gcp.py
+  - src/py/vertebra/db/driver/_gcp.py
   - src/py/vertebra/db/adapters/bigquery/core.py
   - src/py/vertebra/db/adapters/spanner/core.py
   - src/py/vertebra/db/adapters/bigquery/embeddings.py
@@ -62,7 +62,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Keep one copy of each helper shared by BigQuery and Spanner in `db/adapters/_gcp.py`. Class `equivalent`. The swallow-and-retry in `hydrate_query_rows` moves as is; `t37` owns that behavior. [^scout-db-adapters] [^chapter-spec]
+Keep one copy of each helper shared by BigQuery and Spanner in `db/driver/_gcp.py`. Class `equivalent`. The swallow-and-retry in `hydrate_query_rows` moves as is; `t37` owns that behavior. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 
@@ -91,7 +91,7 @@ Keep one copy of each helper shared by BigQuery and Spanner in `db/adapters/_gcp
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_bigquery.py src/py/tests/unit/db/test_spanner.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py && uv run --no-sync mypy src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner/core.py src/py/vertebra/db/adapters/spanner/embeddings.py src/py/vertebra/db/adapters/spanner/tools.py
 ```
 
 ## Acceptance Criteria

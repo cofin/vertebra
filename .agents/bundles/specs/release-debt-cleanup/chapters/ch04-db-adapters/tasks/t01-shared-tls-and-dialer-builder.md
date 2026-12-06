@@ -3,7 +3,7 @@ type: Task
 id: "ch04-db-adapters:t01"
 chapter_id: ch04-db-adapters
 title: "Shared TLS profile check and dialer-aware driver builder"
-description: "Replace four normalize_tls_profile copies and three dialer-aware build_sync_driver/build_async_driver pairs with one implementation in db/adapters/_config.py."
+description: "Replace four normalize_tls_profile copies and three dialer-aware build_sync_driver/build_async_driver pairs with one implementation in db/driver/_common.py."
 worksheet_format: compact
 status: stable
 state: pending
@@ -20,7 +20,7 @@ read_set:
   - "src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig.build_sync_driver"
   - "src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig.build_sync_driver"
 files:
-  - src/py/vertebra/db/adapters/_config.py
+  - src/py/vertebra/db/driver/_common.py
   - src/py/vertebra/db/adapters/oracle/core.py
   - src/py/vertebra/db/adapters/mysql/core.py
   - src/py/vertebra/db/adapters/mssql/core.py
@@ -67,7 +67,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Create `db/adapters/_config.py` with one TLS profile check and one dialer-aware driver builder, then point every engine at it. Class `equivalent`. `db/driver/_common.py` belongs to ch03 and stays unedited. [^scout-db-adapters] [^chapter-spec]
+Create `db/driver/_common.py` with one TLS profile check and one dialer-aware driver builder, then point every engine at it. Class `equivalent`. `db/driver/_common.py` belongs to ch03 and stays unedited. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 
@@ -98,7 +98,7 @@ Create `db/adapters/_config.py` with one TLS profile check and one dialer-aware 
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_mysql_driver.py src/py/tests/unit/db/test_mssql_driver.py src/py/tests/unit/db/test_oracle_adapter.py src/py/tests/unit/db/test_postgres_options_and_binds.py src/py/tests/unit/db/test_cloud_dialers.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync mypy src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres
+uv run --no-sync ruff check src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync mypy src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres
 ```
 
 ## Acceptance Criteria

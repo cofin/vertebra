@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.adapters.postgres._dsn import (
     ParsedPostgresDsn,
     _normalize_unix_socket_path,
@@ -26,6 +25,7 @@ from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
+from vertebra.db.driver._common import normalize_tls_profile
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 

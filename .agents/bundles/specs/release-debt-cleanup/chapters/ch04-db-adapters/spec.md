@@ -67,8 +67,8 @@ sources:
 <!-- truth: start -->
 - Scope is `src/py/vertebra/db/adapters/`: 96 files, about 41K lines, 11 engine packages [^scout-db-adapters].
 - Each engine gets one private `_base.py` class that holds members with no I/O. `Sync*` and `Async*` drivers inherit it first. No code generation and no thread offload [^root-spec].
-- Redis and Valkey share driver and notify bodies through `db/adapters/_resp_driver.py` and `db/adapters/_resp_notify.py` [^resp-queue].
-- New shared private modules live under `db/adapters/`: `_config.py`, `_queue_rows.py`, `_gcp.py`, `_resp_driver.py`, `_resp_notify.py`, `spanner/_farmhash.py`. Files under `db/driver/` belong to ch03 and stay unedited here [^driver-common].
+- Redis and Valkey share driver and notify bodies through `db/driver/_resp_driver.py` and `db/driver/_resp_notify.py` [^resp-queue].
+- New shared cross-engine private modules live under `db/driver/` (`_queue_rows.py`, `_gcp.py`, `_resp_driver.py`, `_resp_notify.py`) alongside `_common.py` and `_resp_queue.py`, keeping `db/adapters/` strictly engine packages; `spanner/_farmhash.py` lives under `db/adapters/spanner/`. Pre-existing `db/driver/` modules from ch03 stay unedited here [^driver-common].
 - `spanner/_farmhash.py::farm_fingerprint64` is the single FarmHash implementation. `spanner/queue.py` keeps exporting the name, and ch05 replaces its sqlspec copy with an import [^spanner-queue] [^sqlspec-spanner-core].
 - Native clients are typed with their stub classes. Each typed-client task lists its delete sites by symbol; probes on `token_provider`, injected pools, user callbacks, and user data stay. Postgres `in_transaction` keeps its probe because the stub lacks it.
 - DuckDB binds secret-aware call wrappers once in `_bind_client`, so the plain path keeps direct native method calls with no added frame.
@@ -84,7 +84,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 
 ### 1.1 Chapter Scope & Deliverables
 
-- Seven new private modules: `db/adapters/{_config,_queue_rows,_gcp,_resp_driver,_resp_notify}.py` and `db/adapters/spanner/{_farmhash,_queue_schema,_queue_sql}.py`.
+- Seven new private modules: `db/driver/{_queue_rows,_gcp,_resp_driver,_resp_notify}.py` and `db/adapters/spanner/{_farmhash,_queue_schema,_queue_sql}.py`.
 - One `_base.py` per engine for mysql, mssql, postgres, oracle, bigquery, spanner, duckdb, and sqlite.
 - `postgres/_dsn.py`, holding the DSN parsers moved out of `postgres/options.py`.
 - Concrete `file:line` cuts across Postgres, Spanner, Oracle, and DataFusion modules (`t25`–`t28`), followed by concrete R2 narrowings (`t29`–`t30`).
@@ -97,7 +97,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 | Driver twins | `Sync<Engine>Driver` and `Async<Engine>Driver` each copy `__init__`, properties, planners | `_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()`, listed first in both bases |
 | Redis and Valkey | Parallel `_sync.py`, `_async.py`, `notify.py` | `_resp_driver.py` and `_resp_notify.py` bases; engine modules keep only engine-specific members |
 | SQL queue rows | `_parse_headers`, `_to_optional_bytes`, `_to_optional_int`, `_serialize_headers`, `_row_to_reservation`, `_parse_table_identifier` per engine | One copy in `_queue_rows.py` |
-| TLS and dialer build | `normalize_tls_profile` x4, dialer-aware `build_*_driver` x3 | `_config.py::normalize_tls_profile` and `_config.py::build_dialer_driver` |
+| TLS and dialer build | `normalize_tls_profile` x4, dialer-aware `build_*_driver` x3 | `_common.py::normalize_tls_profile` and `_common.py::build_dialer_driver` |
 | GCP helpers | `hydrate_query_rows`, embedding `_select`/`_extract_vector`, tool `_leading_verb` copied | One copy in `_gcp.py` |
 | Spanner transactions | `run_in_transaction` returns `Any`, 20 `cast()` calls in `spanner/queue.py` | Generic `run_in_transaction[T]`; casts gone |
 | Native codec fallbacks | `getattr(_vertebra_mod, "fn", None)` then a Python body | Direct native call (PA-10) [^vertebra-stub] |
@@ -150,7 +150,7 @@ The chapter depends on `ch03-data-plane`, which types the broker lease seam and 
 - `valkey/core.py::Resp3Parser` and its 125-line `_parse_view` stay as a public utility.
 - `valkey/config.py::is_valkey_auth_rejection`. It is a public one-line name; keeping it costs nothing.
 - A Rust FarmHash. It adds `.pyi` surface in ch09's crates and counts as performance work.
-- Editing `db/driver/**` (ch03), `framework/**` (ch02), or `extensions/sqlspec/**` (ch05).
+- Editing pre-existing `db/driver/**` modules from ch03, `framework/**` (ch02), or `extensions/sqlspec/**` (ch05).
 - Test layout moves; ch10 owns test files except the edits each task makes to its own tests.
 
 ### 2.4 Failure Modes / Invariants

@@ -12,11 +12,11 @@ verification_strategy: regression_tdd
 depends_on:
   - "ch04-db-adapters:t36"
 read_set:
-  - "src/py/vertebra/db/adapters/_gcp.py::hydrate_query_rows"
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - "src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows"
+  - src/py/vertebra/db/driver/_resp_notify.py
 files:
-  - src/py/vertebra/db/adapters/_gcp.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_gcp.py
+  - src/py/vertebra/db/driver/_resp_notify.py
   - src/py/tests/unit/db/test_bigquery.py
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
   - CHANGELOG.md
@@ -86,7 +86,7 @@ Stop hiding hydration failures under approved PA-31. Class `behavior_change`, pu
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_bigquery.py src/py/tests/unit/db/test_spanner.py src/py/tests/unit/db/test_redis_valkey_resp3.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py
 ```
 
 ## Acceptance Criteria

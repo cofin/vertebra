@@ -8,7 +8,6 @@ from typing import Any, ClassVar, Literal, Self
 
 import msgspec
 
-from vertebra.db.adapters._config import build_dialer_driver
 from vertebra.db.adapters.postgres.options import (
     enforce_cloud_token_sslmode,
     merge_postgres_options,
@@ -29,7 +28,7 @@ from vertebra.db.dialer.alloydb import AlloyDBConfig
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
 from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional

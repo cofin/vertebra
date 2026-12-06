@@ -14,13 +14,13 @@ depends_on:
 read_set:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 files:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_oracle_adapter.py
@@ -89,7 +89,7 @@ Apply the layout rules to every Postgres and Oracle module, including `oracle/_s
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_postgres_driver.py src/py/tests/unit/db/test_oracle_adapter.py src/py/tests/unit/db/test_oracle_context_notify_and_queues.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py && uv run --no-sync mypy src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py
+uv run --no-sync ruff check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py && uv run --no-sync mypy src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py
 ```
 
 ## Acceptance Criteria

@@ -5,9 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
-from vertebra.db.driver._common import MSSQL_DIALECT_TAG
+from vertebra.db.driver._common import MSSQL_DIALECT_TAG, normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 

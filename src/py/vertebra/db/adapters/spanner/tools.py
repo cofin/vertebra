@@ -6,9 +6,9 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.db.adapters._gcp import MUTATING_VERBS, leading_verb
 from vertebra.db.adapters.spanner.mutations import StalenessBound
 from vertebra.db.driver import AsyncDatabaseDriver
+from vertebra.db.driver._gcp import MUTATING_VERBS, leading_verb
 from vertebra.db.registry import DatabaseRegistry, provide_driver
 from vertebra.typing import ToolProvider
 

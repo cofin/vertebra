@@ -8,7 +8,7 @@ import time
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from vertebra.db.adapters._queue_rows import parse_headers, row_to_reservation, serialize_headers
+from vertebra.db.driver._queue_rows import parse_headers, row_to_reservation, serialize_headers
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
 from vertebra.utils.text import validate_identifier
 from vertebra.utils.uuids import uuid4

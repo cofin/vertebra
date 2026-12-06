@@ -17,15 +17,15 @@ read_set:
   - src/py/vertebra/db/adapters/mssql
   - src/py/vertebra/db/adapters/redis
   - src/py/vertebra/db/adapters/valkey
-  - src/py/vertebra/db/adapters/_resp_driver.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_resp_driver.py
+  - src/py/vertebra/db/driver/_resp_notify.py
 files:
   - src/py/vertebra/db/adapters/mysql
   - src/py/vertebra/db/adapters/mssql
   - src/py/vertebra/db/adapters/redis
   - src/py/vertebra/db/adapters/valkey
-  - src/py/vertebra/db/adapters/_resp_driver.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_resp_driver.py
+  - src/py/vertebra/db/driver/_resp_notify.py
 tests:
   - src/py/tests/unit/db/test_mysql_driver.py
   - src/py/tests/unit/db/test_mssql_driver.py
@@ -94,7 +94,7 @@ Apply the layout rules to these packages, including `valkey/_sync.py::SyncValkey
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_mysql_driver.py src/py/tests/unit/db/test_mssql_driver.py src/py/tests/unit/db/test_redis_valkey_driver.py src/py/tests/unit/db/test_redis_valkey_resp3.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/adapters/_resp_driver.py src/py/vertebra/db/adapters/_resp_notify.py
+uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/redis src/py/vertebra/db/adapters/valkey src/py/vertebra/db/driver/_resp_driver.py src/py/vertebra/db/driver/_resp_notify.py
 ```
 
 ## Acceptance Criteria

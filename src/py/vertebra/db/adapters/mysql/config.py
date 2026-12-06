@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import msgspec
 
-from vertebra.db.adapters._config import build_dialer_driver
 from vertebra.db.adapters.mysql.core import MySQLCore
 from vertebra.db.dialer import CloudSQLConfig, CloudSQLInstanceURI, aws_rds_root_ca_pem
 from vertebra.db.dialer._base import (
@@ -22,7 +21,7 @@ from vertebra.db.dialer._base import (
 from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.db.driver._aws_auth import AwsRdsIamTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE
-from vertebra.db.driver._common import MYSQL_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._common import MYSQL_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional

@@ -7,7 +7,6 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from vertebra.db.adapters._config import normalize_tls_profile
 from vertebra.db.driver import (
     ConnectionFailure,
     DatabaseError,
@@ -19,6 +18,7 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
+from vertebra.db.driver._common import normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 

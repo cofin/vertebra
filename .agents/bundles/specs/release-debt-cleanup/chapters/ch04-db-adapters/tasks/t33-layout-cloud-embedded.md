@@ -17,14 +17,14 @@ read_set:
   - src/py/vertebra/db/adapters/duckdb
   - src/py/vertebra/db/adapters/sqlite
   - src/py/vertebra/db/adapters/datafusion
-  - src/py/vertebra/db/adapters/_gcp.py
+  - src/py/vertebra/db/driver/_gcp.py
 files:
   - src/py/vertebra/db/adapters/bigquery
   - src/py/vertebra/db/adapters/spanner
   - src/py/vertebra/db/adapters/duckdb
   - src/py/vertebra/db/adapters/sqlite
   - src/py/vertebra/db/adapters/datafusion
-  - src/py/vertebra/db/adapters/_gcp.py
+  - src/py/vertebra/db/driver/_gcp.py
 tests:
   - src/py/tests/unit/db/test_bigquery.py
   - src/py/tests/unit/db/test_spanner.py
@@ -93,7 +93,7 @@ Apply the layout rules to the remaining packages. Class `equivalent`. [^scout-db
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_bigquery.py src/py/tests/unit/db/test_spanner.py src/py/tests/unit/db/test_spanner_queue_and_cdc.py src/py/tests/unit/db/test_duckdb_driver.py src/py/tests/unit/db/test_sqlite_driver.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/adapters/_gcp.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/adapters/_gcp.py && uv run --no-sync mypy src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/adapters/_gcp.py
+uv run --no-sync ruff check src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/driver/_gcp.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/driver/_gcp.py && uv run --no-sync mypy src/py/vertebra/db/adapters/bigquery src/py/vertebra/db/adapters/spanner src/py/vertebra/db/adapters/duckdb src/py/vertebra/db/adapters/sqlite src/py/vertebra/db/adapters/datafusion src/py/vertebra/db/driver/_gcp.py
 ```
 
 ## Acceptance Criteria
