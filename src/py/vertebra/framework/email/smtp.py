@@ -83,6 +83,70 @@ class SMTPEmailTransport:
 
         return mime_msg
 
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Dispatch message via SMTP pool with retry on disconnect."""
+        if self._closed:
+            raise RuntimeError("SMTPEmailTransport is closed")
+
+        mime_msg = self.build_mime_message(message)
+        recipients = [r.strip() for r in (*message.to, *message.cc, *message.bcc) if r.strip()]
+        if not recipients:
+            raise ValueError("EmailMessage has no recipients")
+
+        async with self._semaphore:
+            conn = await self._acquire_connection()
+            try:
+                await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
+                await self._release_connection(conn, healthy=True)
+            except smtplib.SMTPServerDisconnected:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(conn.close)
+                conn = await asyncio.to_thread(self._create_connection)
+                try:
+                    await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
+                    await self._release_connection(conn, healthy=True)
+                except Exception as exc:
+                    await self._release_connection(conn, healthy=False)
+                    raise EmailDeliveryError(
+                        f"SMTP delivery failed after reconnect: {exc}",
+                        provider="smtp",
+                        retryable=True,
+                    ) from exc
+            except Exception as exc:
+                await self._release_connection(conn, healthy=False)
+                retryable = isinstance(exc, (smtplib.SMTPConnectError, OSError))
+                raise EmailDeliveryError(
+                    f"SMTP delivery failed: {exc}",
+                    provider="smtp",
+                    retryable=retryable,
+                ) from exc
+
+        return EmailReceipt(
+            message_id=str(mime_msg["Message-ID"]),
+            provider="smtp",
+            accepted_recipients=tuple(recipients),
+            raw_response={"status": "delivered"},
+        )
+
+    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+        """Send a sequence of messages sequentially."""
+        receipts: list[EmailReceipt] = []
+        for msg in messages:
+            receipt = await self.send(msg)
+            receipts.append(receipt)
+        return receipts
+
+    async def close(self) -> None:
+        """Close all pooled connections."""
+        self._closed = True
+        while self._pool:
+            conn = self._pool.popleft()
+            try:
+                await asyncio.to_thread(conn.quit)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(conn.close)
+
     def _validate_header_injection(self, field_name: str, value: str) -> None:
         """Reject CR/LF characters in header values."""
         if "\r" in value or "\n" in value:
@@ -184,67 +248,3 @@ class SMTPEmailTransport:
         else:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(conn.close)
-
-    async def send(self, message: EmailMessage) -> EmailReceipt:
-        """Dispatch message via SMTP pool with retry on disconnect."""
-        if self._closed:
-            raise RuntimeError("SMTPEmailTransport is closed")
-
-        mime_msg = self.build_mime_message(message)
-        recipients = [r.strip() for r in (*message.to, *message.cc, *message.bcc) if r.strip()]
-        if not recipients:
-            raise ValueError("EmailMessage has no recipients")
-
-        async with self._semaphore:
-            conn = await self._acquire_connection()
-            try:
-                await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
-                await self._release_connection(conn, healthy=True)
-            except smtplib.SMTPServerDisconnected:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(conn.close)
-                conn = await asyncio.to_thread(self._create_connection)
-                try:
-                    await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
-                    await self._release_connection(conn, healthy=True)
-                except Exception as exc:
-                    await self._release_connection(conn, healthy=False)
-                    raise EmailDeliveryError(
-                        f"SMTP delivery failed after reconnect: {exc}",
-                        provider="smtp",
-                        retryable=True,
-                    ) from exc
-            except Exception as exc:
-                await self._release_connection(conn, healthy=False)
-                retryable = isinstance(exc, (smtplib.SMTPConnectError, OSError))
-                raise EmailDeliveryError(
-                    f"SMTP delivery failed: {exc}",
-                    provider="smtp",
-                    retryable=retryable,
-                ) from exc
-
-        return EmailReceipt(
-            message_id=str(mime_msg["Message-ID"]),
-            provider="smtp",
-            accepted_recipients=tuple(recipients),
-            raw_response={"status": "delivered"},
-        )
-
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
-        """Send a sequence of messages sequentially."""
-        receipts: list[EmailReceipt] = []
-        for msg in messages:
-            receipt = await self.send(msg)
-            receipts.append(receipt)
-        return receipts
-
-    async def close(self) -> None:
-        """Close all pooled connections."""
-        self._closed = True
-        while self._pool:
-            conn = self._pool.popleft()
-            try:
-                await asyncio.to_thread(conn.quit)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(conn.close)

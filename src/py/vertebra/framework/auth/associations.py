@@ -25,12 +25,6 @@ __all__ = (
     "AppleAppAssociation",
 )
 
-_TEAM_ID = re.compile(r"[A-Z0-9]{10}")
-_BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_ANDROID_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
-_ASSOCIATION_HEADERS = (("Cache-Control", "public, max-age=300"),)
-_FINGERPRINT = re.compile(r"(?:[\dA-Fa-f]{2}:){31}[\dA-Fa-f]{2}|[\dA-Fa-f]{64}", re.ASCII)
-
 
 class AppleAppAssociation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """An Apple application allowed to share credentials with this domain."""
@@ -52,7 +46,7 @@ class AppleAppAssociation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @property
     def app_id(self) -> str:
-        """Return the application identifier used by Apple association documents."""
+        """Apple application identifier formatted as ``<team_id>.<bundle_id>``."""
         return f"{self.team_id}.{self.bundle_id}"
 
 
@@ -73,8 +67,13 @@ class AndroidAppAssociation(msgspec.Struct, frozen=True, gc=False, kw_only=True)
             _FINGERPRINT.fullmatch(value) for value in self.sha256_cert_fingerprints
         ):
             raise ValueError("Android associations require SHA-256 certificate fingerprints")
-        fingerprints = tuple(dict.fromkeys(_normalize_fingerprint(item) for item in self.sha256_cert_fingerprints))
+        fingerprints = tuple(dict.fromkeys(self._normalize_fingerprint(item) for item in self.sha256_cert_fingerprints))
         msgspec.structs.force_setattr(self, "sha256_cert_fingerprints", fingerprints)
+
+    @staticmethod
+    def _normalize_fingerprint(value: str) -> str:
+        characters = value.upper().replace(":", "")
+        return ":".join(characters[index : index + 2] for index in range(0, len(characters), 2))
 
 
 class AppAssociations(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -140,7 +139,7 @@ class AppAssociationsPlugin(InitPlugin):
 
     @property
     def associations(self) -> AppAssociations:
-        """Return the configured AppAssociations manifest."""
+        """Configured Apple and Android association manifest."""
         return self._associations
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -184,6 +183,8 @@ class AppAssociationsPlugin(InitPlugin):
         return serve
 
 
-def _normalize_fingerprint(value: str) -> str:
-    characters = value.upper().replace(":", "")
-    return ":".join(characters[index : index + 2] for index in range(0, len(characters), 2))
+_TEAM_ID = re.compile(r"[A-Z0-9]{10}")
+_BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_ANDROID_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+_ASSOCIATION_HEADERS = (("Cache-Control", "public, max-age=300"),)
+_FINGERPRINT = re.compile(r"(?:[\dA-Fa-f]{2}:){31}[\dA-Fa-f]{2}|[\dA-Fa-f]{64}", re.ASCII)

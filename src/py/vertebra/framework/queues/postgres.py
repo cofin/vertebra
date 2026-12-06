@@ -152,15 +152,15 @@ class PostgreSQLQueueBackend(_SqlQueueBackendBase):
 
     @property
     def direct_dsn(self) -> str:
-        """Return direct primary connection DSN used for LISTEN/NOTIFY."""
+        """Direct primary PostgreSQL connection DSN used for LISTEN/NOTIFY."""
         return self._direct_dsn
 
     @property
     def store(self) -> AsyncPostgresQueueStore | None:
-        """Return the active asynchronous native queue store, if configured."""
+        """Active asynchronous native PostgreSQL queue store, or ``None`` if unset."""
         return self._store
 
     @property
     def sync_store(self) -> SyncPostgresQueueStore | None:
-        """Return the active synchronous native queue store, if configured."""
+        """Active synchronous native PostgreSQL queue store, or ``None`` if unset."""
         return self._sync_store

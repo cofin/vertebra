@@ -53,8 +53,6 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-_bundler = import_optional("vertebra._bundler")
-
 
 class SSRRenderTimeoutError(TimeoutError):
     """Raised when a native QuickJS or sidecar SSR render exceeds its configured deadline."""
@@ -219,147 +217,78 @@ class AsyncEmbeddedSSRClient:
         self._sync_client.stop()
 
 
-class _BaseSidecarSSRClient:
-    """Base class for Inertia SSR server managed as an external Node.js or Bun subprocess."""
+class SSRPlugin(InitPlugin):
+    """Init plugin managing native QuickJS or sidecar SSR client lifecycles and DI providers."""
 
-    __slots__ = ("_entry", "_port", "_process")
+    __slots__ = ("_async_mode", "_client", "_config", "_owns_client", "_state_key")
 
-    _STARTUP_TIMEOUT: float = 30.0
-    _SHUTDOWN_TIMEOUT: float = 5.0
-
-    def __init__(self, entry: str, port: int = 13714) -> None:
-        self._entry = entry
-        self._port = port
-        self._process: subprocess.Popen[bytes] | None = None
-        self._start()
+    def __init__(
+        self,
+        config: SSRConfig | None = None,
+        *,
+        client: AsyncSSRClient | SyncSSRClient | None = None,
+        async_mode: bool = True,
+        state_key: str = "ssr_client",
+    ) -> None:
+        """Initialize the SSR plugin with an SSRConfig or pre-built SSR client."""
+        self._config = config or SSRConfig()
+        self._async_mode = async_mode
+        self._state_key = state_key
+        if client is not None:
+            self._client: AsyncSSRClient | SyncSSRClient | None = client
+            self._owns_client = False
+        else:
+            entry = self._config.entry or self._config.bundle_path
+            if entry:
+                self._client = create_ssr_client(
+                    mode=self._config.mode,
+                    entry=entry,
+                    pool_size=self._config.pool_size,
+                    sidecar_port=self._config.sidecar_port,
+                    async_mode=async_mode,
+                )
+                self._owns_client = self._client is not None
+            else:
+                self._client = None
+                self._owns_client = False
 
     @property
-    def _base_url(self) -> str:
-        return f"http://127.0.0.1:{self._port}"
+    def config(self) -> SSRConfig:
+        """Configured SSR backend and timeout settings."""
+        return self._config
 
-    def invalidate(self, paths: list[str] | None = None) -> None:
-        """Invalidate cached modules in sidecar mode."""
-        _ = paths
+    @property
+    def client(self) -> AsyncSSRClient | SyncSSRClient | None:
+        """Active SSR client instance when initialized, otherwise ``None``."""
+        return self._client
 
-    def stop(self) -> None:
-        """Gracefully terminate the sidecar subprocess."""
-        with contextlib.suppress(Exception):
-            req = urllib.request.Request(
-                f"{self._base_url}/shutdown",
-                data=b"",
-                method="POST",
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register SSR configuration, client DI providers, and shutdown hooks."""
+        app_config.state["ssr_config"] = self._config
+        app_config.state["ssr_plugin"] = self
+        app_config.dependencies.setdefault(
+            SSRConfig,
+            Provider.value(self._config, key=SSRConfig, scope="app"),
+        )
+        if self._client is not None:
+            app_config.state[self._state_key] = self._client
+            app_config.dependencies.setdefault(
+                self._state_key,
+                Provider.value(self._client, key=self._state_key, scope="app"),
             )
-            urllib.request.urlopen(req, timeout=1)
-
-        process = self._process
-        if process is None or process.poll() is not None:
-            return
-        self._process = None
-
-        with contextlib.suppress(OSError, ProcessLookupError, subprocess.TimeoutExpired):
-            if hasattr(os, "killpg"):
-                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            else:
-                process.terminate()
-            process.wait(timeout=self._SHUTDOWN_TIMEOUT)
-
-    def _render_sync(self, page: dict[str, Any]) -> SSRResult:
-        """Render an Inertia page object synchronously via HTTP POST to the sidecar."""
-        data = encode_json(page, as_bytes=True)
-        req = urllib.request.Request(
-            f"{self._base_url}/render",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                result = decode_json(resp.read())
-                body_content = result.get("body", "")
-                return SSRResult(
-                    html=body_content,
-                    head=result.get("head", []),
-                    body=body_content,
-                    status=200,
-                    fallback_csr=False,
+            if inspect.iscoroutinefunction(getattr(self._client, "render", None)):
+                app_config.dependencies.setdefault(
+                    AsyncSSRClient,
+                    Provider.value(self._client, key=AsyncSSRClient, scope="app"),
                 )
-        except Exception as exc:
-            msg = f"SSR sidecar render failed: {exc}"
-            raise RuntimeError(msg) from exc
-
-    def _start(self) -> None:
-        runtime = shutil.which("bun") or shutil.which("node")
-        if not runtime:
-            msg = "Node.js or Bun required for SSR sidecar mode"
-            raise RuntimeError(msg)
-
-        env = {**os.environ, "PORT": str(self._port)}
-
-        self._process = subprocess.Popen(
-            [runtime, self._entry],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-
-        if not self._wait_for_health():
-            self.stop()
-            msg = f"SSR server failed to start on port {self._port}"
-            raise RuntimeError(msg)
-
-        logger.info("SSR sidecar ready on port %d", self._port)
-
-    def _wait_for_health(self, timeout: float | None = None) -> bool:
-        if timeout is None:
-            timeout = self._STARTUP_TIMEOUT
-        deadline = time.monotonic() + timeout
-        interval = 0.1
-        while time.monotonic() < deadline:
-            if self._process is not None and self._process.poll() is not None:
-                return False
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.5)
-                try:
-                    s.connect(("127.0.0.1", self._port))
-                    return True
-                except (ConnectionRefusedError, OSError):
-                    pass
-            time.sleep(interval)
-            interval = min(interval * 1.5, 1.0)
-        return False
-
-
-class SyncSidecarSSRClient(_BaseSidecarSSRClient):
-    """Inertia SSR server managed as an external Node.js or Bun subprocess (sync)."""
-
-    @staticmethod
-    def from_config(config: SSRConfig) -> SyncSidecarSSRClient | None:
-        """Instantiate a SyncSidecarSSRClient from an SSRConfig."""
-        entry = config.entry or config.bundle_path
-        if not entry:
-            return None
-        return SyncSidecarSSRClient(entry, port=config.sidecar_port)
-
-    def render(self, page: dict[str, Any]) -> SSRResult:
-        """Render an Inertia page object via HTTP POST to the sidecar /render endpoint."""
-        return self._render_sync(page)
-
-
-class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
-    """Inertia SSR server managed as an external Node.js or Bun subprocess (async)."""
-
-    @staticmethod
-    def from_config(config: SSRConfig) -> AsyncSidecarSSRClient | None:
-        """Instantiate an AsyncSidecarSSRClient from an SSRConfig."""
-        entry = config.entry or config.bundle_path
-        if not entry:
-            return None
-        return AsyncSidecarSSRClient(entry, port=config.sidecar_port)
-
-    async def render(self, page: dict[str, Any]) -> SSRResult:
-        """Render an Inertia page object asynchronously via HTTP POST to the sidecar."""
-        return await SyncPool.default().submit_async(self._render_sync, page)
+            else:
+                app_config.dependencies.setdefault(
+                    SyncSSRClient,
+                    Provider.value(self._client, key=SyncSSRClient, scope="app"),
+                )
+            if self._owns_client:
+                app_config.on_shutdown.append(self._client.stop)
+        return app_config
 
 
 def create_sync_ssr_client(
@@ -565,75 +494,147 @@ def prerender_routes(
     return written
 
 
-class SSRPlugin(InitPlugin):
-    """Init plugin managing native QuickJS or sidecar SSR client lifecycles and DI providers."""
+class _BaseSidecarSSRClient:
+    """Base class for Inertia SSR server managed as an external Node.js or Bun subprocess."""
 
-    __slots__ = ("_async_mode", "_client", "_config", "_owns_client", "_state_key")
+    __slots__ = ("_entry", "_port", "_process")
 
-    def __init__(
-        self,
-        config: SSRConfig | None = None,
-        *,
-        client: AsyncSSRClient | SyncSSRClient | None = None,
-        async_mode: bool = True,
-        state_key: str = "ssr_client",
-    ) -> None:
-        """Initialize the SSR plugin with an SSRConfig or pre-built SSR client."""
-        self._config = config or SSRConfig()
-        self._async_mode = async_mode
-        self._state_key = state_key
-        if client is not None:
-            self._client: AsyncSSRClient | SyncSSRClient | None = client
-            self._owns_client = False
-        else:
-            entry = self._config.entry or self._config.bundle_path
-            if entry:
-                self._client = create_ssr_client(
-                    mode=self._config.mode,
-                    entry=entry,
-                    pool_size=self._config.pool_size,
-                    sidecar_port=self._config.sidecar_port,
-                    async_mode=async_mode,
-                )
-                self._owns_client = self._client is not None
-            else:
-                self._client = None
-                self._owns_client = False
+    _STARTUP_TIMEOUT: float = 30.0
+    _SHUTDOWN_TIMEOUT: float = 5.0
+
+    def __init__(self, entry: str, port: int = 13714) -> None:
+        self._entry = entry
+        self._port = port
+        self._process: subprocess.Popen[bytes] | None = None
+        self._start()
 
     @property
-    def config(self) -> SSRConfig:
-        """Return the configured SSRConfig."""
-        return self._config
+    def _base_url(self) -> str:
+        return f"http://127.0.0.1:{self._port}"
 
-    @property
-    def client(self) -> AsyncSSRClient | SyncSSRClient | None:
-        """Return the active SSR client when initialized."""
-        return self._client
+    def invalidate(self, paths: list[str] | None = None) -> None:
+        """Invalidate cached modules in sidecar mode."""
+        _ = paths
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register SSR configuration, client DI providers, and shutdown hooks."""
-        app_config.state["ssr_config"] = self._config
-        app_config.state["ssr_plugin"] = self
-        app_config.dependencies.setdefault(
-            SSRConfig,
-            Provider.value(self._config, key=SSRConfig, scope="app"),
-        )
-        if self._client is not None:
-            app_config.state[self._state_key] = self._client
-            app_config.dependencies.setdefault(
-                self._state_key,
-                Provider.value(self._client, key=self._state_key, scope="app"),
+    def stop(self) -> None:
+        """Gracefully terminate the sidecar subprocess."""
+        with contextlib.suppress(Exception):
+            req = urllib.request.Request(
+                f"{self._base_url}/shutdown",
+                data=b"",
+                method="POST",
             )
-            if inspect.iscoroutinefunction(getattr(self._client, "render", None)):
-                app_config.dependencies.setdefault(
-                    AsyncSSRClient,
-                    Provider.value(self._client, key=AsyncSSRClient, scope="app"),
-                )
+            urllib.request.urlopen(req, timeout=1)
+
+        process = self._process
+        if process is None or process.poll() is not None:
+            return
+        self._process = None
+
+        with contextlib.suppress(OSError, ProcessLookupError, subprocess.TimeoutExpired):
+            if hasattr(os, "killpg"):
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
             else:
-                app_config.dependencies.setdefault(
-                    SyncSSRClient,
-                    Provider.value(self._client, key=SyncSSRClient, scope="app"),
+                process.terminate()
+            process.wait(timeout=self._SHUTDOWN_TIMEOUT)
+
+    def _render_sync(self, page: dict[str, Any]) -> SSRResult:
+        """Render an Inertia page object synchronously via HTTP POST to the sidecar."""
+        data = encode_json(page, as_bytes=True)
+        req = urllib.request.Request(
+            f"{self._base_url}/render",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                result = decode_json(resp.read())
+                body_content = result.get("body", "")
+                return SSRResult(
+                    html=body_content,
+                    head=result.get("head", []),
+                    body=body_content,
+                    status=200,
+                    fallback_csr=False,
                 )
-            if self._owns_client:
-                app_config.on_shutdown.append(self._client.stop)
-        return app_config
+        except Exception as exc:
+            msg = f"SSR sidecar render failed: {exc}"
+            raise RuntimeError(msg) from exc
+
+    def _start(self) -> None:
+        runtime = shutil.which("bun") or shutil.which("node")
+        if not runtime:
+            msg = "Node.js or Bun required for SSR sidecar mode"
+            raise RuntimeError(msg)
+
+        env = {**os.environ, "PORT": str(self._port)}
+
+        self._process = subprocess.Popen(
+            [runtime, self._entry],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+        if not self._wait_for_health():
+            self.stop()
+            msg = f"SSR server failed to start on port {self._port}"
+            raise RuntimeError(msg)
+
+        logger.info("SSR sidecar ready on port %d", self._port)
+
+    def _wait_for_health(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            timeout = self._STARTUP_TIMEOUT
+        deadline = time.monotonic() + timeout
+        interval = 0.1
+        while time.monotonic() < deadline:
+            if self._process is not None and self._process.poll() is not None:
+                return False
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                try:
+                    s.connect(("127.0.0.1", self._port))
+                    return True
+                except (ConnectionRefusedError, OSError):
+                    pass
+            time.sleep(interval)
+            interval = min(interval * 1.5, 1.0)
+        return False
+
+
+class SyncSidecarSSRClient(_BaseSidecarSSRClient):
+    """Inertia SSR server managed as an external Node.js or Bun subprocess (sync)."""
+
+    @staticmethod
+    def from_config(config: SSRConfig) -> SyncSidecarSSRClient | None:
+        """Instantiate a SyncSidecarSSRClient from an SSRConfig."""
+        entry = config.entry or config.bundle_path
+        if not entry:
+            return None
+        return SyncSidecarSSRClient(entry, port=config.sidecar_port)
+
+    def render(self, page: dict[str, Any]) -> SSRResult:
+        """Render an Inertia page object via HTTP POST to the sidecar /render endpoint."""
+        return self._render_sync(page)
+
+
+class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
+    """Inertia SSR server managed as an external Node.js or Bun subprocess (async)."""
+
+    @staticmethod
+    def from_config(config: SSRConfig) -> AsyncSidecarSSRClient | None:
+        """Instantiate an AsyncSidecarSSRClient from an SSRConfig."""
+        entry = config.entry or config.bundle_path
+        if not entry:
+            return None
+        return AsyncSidecarSSRClient(entry, port=config.sidecar_port)
+
+    async def render(self, page: dict[str, Any]) -> SSRResult:
+        """Render an Inertia page object asynchronously via HTTP POST to the sidecar."""
+        return await SyncPool.default().submit_async(self._render_sync, page)
+
+
+_bundler = import_optional("vertebra._bundler")

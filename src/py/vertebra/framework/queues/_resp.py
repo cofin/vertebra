@@ -47,53 +47,6 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-_PROMOTE_SCHEDULED_LUA = """
-local scheduled_key = KEYS[1]
-local now_ts = tonumber(ARGV[1])
-local prefix = ARGV[2]
-local limit = tonumber(ARGV[3])
-local items = redis.call('ZRANGEBYSCORE', scheduled_key, '-inf', now_ts, 'LIMIT', 0, limit)
-local promoted = 0
-for _, raw in ipairs(items) do
-    local ok, data = pcall(cjson.decode, raw)
-    local lane = ok and type(data) == 'table' and (data.lane or data[3]) or nil
-    local task_name = ok and type(data) == 'table' and (data.task_name or data[2] or '') or ''
-    if ok and data and lane then
-        local stream_key = prefix .. ':lane:' .. lane
-        redis.call('XADD', stream_key, '*', 'payload', raw, 'lane', lane, 'task_name', task_name)
-        redis.call('ZREM', scheduled_key, raw)
-        promoted = promoted + 1
-    end
-end
-return promoted
-"""
-
-_RENEW_LEASE_LUA = """
-local lease_key = KEYS[1]
-local owner_id = ARGV[1]
-local ttl_ms = tonumber(ARGV[2])
-local new_slot = ARGV[3]
-local current = redis.call('GET', lease_key)
-if current then
-    local sep = string.find(current, ':')
-    local current_owner = current
-    if sep then
-        current_owner = string.sub(current, 1, sep - 1)
-    end
-    if current_owner == owner_id then
-        local value = owner_id
-        if new_slot and new_slot ~= '' then
-            value = owner_id .. ':' .. new_slot
-        else
-            value = current
-        end
-        redis.call('SET', lease_key, value, 'PX', ttl_ms)
-        return 1
-    end
-end
-return 0
-"""
-
 
 class RESPQueueDialect(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Dialect descriptor parameterizing RESP stream queue URL validation and client loading."""
@@ -138,54 +91,6 @@ VALKEY_QUEUE_DIALECT = RESPQueueDialect(
     async_client_attr="AsyncValkeyClient",
     sync_client_attr="SyncValkeyClient",
 )
-
-
-def _normalize_stream_fields(fields: Any) -> dict[str, Any]:
-    """Convert stream entry fields into a normalized string-keyed dictionary."""
-    if isinstance(fields, dict):
-        return {k.decode("utf-8") if isinstance(k, bytes) else str(k): v for k, v in fields.items()}
-    if isinstance(fields, (list, tuple)):
-        if fields and isinstance(fields[0], (list, tuple)) and len(fields[0]) == 2:
-            return {(k.decode("utf-8") if isinstance(k, bytes) else str(k)): v for k, v in fields}
-        res: dict[str, Any] = {}
-        for i in range(0, len(fields) - 1, 2):
-            k = fields[i].decode("utf-8") if isinstance(fields[i], bytes) else str(fields[i])
-            res[k] = fields[i + 1]
-        return res
-    return {}
-
-
-def _validate_resp_url(dialect: RESPQueueDialect, url: str) -> None:
-    """Validate backend URL schemes and host/socket constraints for a RESP queue dialect."""
-    if url.startswith("memory://"):
-        msg = f"{dialect.backend_name} does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    for scheme in dialect.rejected_schemes:
-        if url.startswith(f"{scheme}://"):
-            primary_rejected = dialect.rejected_schemes[0]
-            msg = (
-                f"{primary_rejected}:// URLs are not supported by {dialect.backend_name}; "
-                f"use {dialect.alternative_backend} instead"
-            )
-            raise ImproperConfigurationError(msg)
-    if not any(url.startswith(f"{scheme}://") for scheme in dialect.allowed_schemes):
-        expected = ", ".join(f"{s}://" for s in dialect.allowed_schemes[:-1]) + f", or {dialect.allowed_schemes[-1]}://"
-        msg = f"Unsupported {dialect.name.title()} URL scheme in {url!r}; expected {expected}"
-        raise ImproperConfigurationError(msg)
-    if url.startswith("unix://"):
-        path = url.removeprefix("unix://")
-        if not path or not path.strip("/"):
-            msg = f"{dialect.name.title()} queue backend_url {url!r} has no socket path"
-            raise ImproperConfigurationError(msg)
-        return
-    parsed = urllib.parse.urlparse(url)
-    if not parsed.hostname:
-        primary_scheme = dialect.allowed_schemes[0]
-        msg = (
-            f"{dialect.name.title()} queue backend_url {url!r} has no host; "
-            f"pass a {primary_scheme}://host:port URL or client= to bind a stream client"
-        )
-        raise ImproperConfigurationError(msg)
 
 
 @runtime_checkable
@@ -326,8 +231,6 @@ class SyncRESPStreamClient(Protocol):
 class RESPStreamQueueBackend:
     """Shared distributed task queue backend powered by RESP3 Streams and Sorted Sets."""
 
-    _DIALECT: ClassVar[RESPQueueDialect]
-
     __slots__ = (
         "_claim_id",
         "_client",
@@ -337,6 +240,8 @@ class RESPStreamQueueBackend:
         "_sync_client",
         "_sync_notification_source",
     )
+
+    _DIALECT: ClassVar[RESPQueueDialect]
 
     def __init__(
         self,
@@ -364,39 +269,28 @@ class RESPStreamQueueBackend:
 
     @property
     def claim_id(self) -> str:
-        """Return the unique per-instance consumer identifier used in stream group claims."""
+        """Unique per-instance consumer identifier used in stream group claims."""
         return self._claim_id
 
     @property
     def client(self) -> AsyncRESPStreamClient:
-        """Return the active async RESP stream client."""
+        """Active asynchronous RESP stream client."""
         return self._client
 
     @property
     def sync_client(self) -> SyncRESPStreamClient:
-        """Return the active synchronous RESP stream client."""
+        """Active synchronous RESP stream client, lazily initialized on demand."""
         return self._get_sync_client()
 
     @property
     def notification_source(self) -> Any:
-        """Return the active async notification source."""
+        """Active asynchronous queue wakeup notification source, if configured."""
         return self._notification_source
 
     @property
     def sync_notification_source(self) -> Any:
-        """Return the active synchronous notification source."""
+        """Active synchronous queue wakeup notification source, if configured."""
         return self._sync_notification_source
-
-    def _get_sync_client(self) -> SyncRESPStreamClient:
-        if self._sync_client is not None:
-            return self._sync_client
-        sync_cli = getattr(self._client, "sync_client", None)
-        if sync_cli is not None:
-            return cast("SyncRESPStreamClient", sync_cli)
-        if isinstance(self._client, SyncRESPStreamClient):
-            return self._client
-        self._sync_client = self._build_sync_client(self._config)
-        return self._sync_client
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Synchronously enqueue task into delayed ZSET or target lane stream."""
@@ -747,6 +641,17 @@ class RESPStreamQueueBackend:
         if self._sync_client is not None:
             self._sync_client.close()
 
+    def _get_sync_client(self) -> SyncRESPStreamClient:
+        if self._sync_client is not None:
+            return self._sync_client
+        sync_cli = getattr(self._client, "sync_client", None)
+        if sync_cli is not None:
+            return cast("SyncRESPStreamClient", sync_cli)
+        if isinstance(self._client, SyncRESPStreamClient):
+            return self._client
+        self._sync_client = self._build_sync_client(self._config)
+        return self._sync_client
+
     def _decode_envelope(self, fields: Any, receipt_handle: str) -> TaskEnvelope:
         norm_fields = _normalize_stream_fields(fields)
         payload_data = norm_fields.get("payload")
@@ -770,7 +675,7 @@ class RESPStreamQueueBackend:
 
     @classmethod
     def _build_client(cls, config: QueueConfig | QueueBackendSettings) -> AsyncRESPStreamClient:
-        _validate_resp_url(cls._DIALECT, config.backend_url)
+        cls._validate_resp_url(cls._DIALECT, config.backend_url)
         mod = ensure_module(
             cls._DIALECT.driver_module,
             package=cls._DIALECT.extra_package,
@@ -781,7 +686,7 @@ class RESPStreamQueueBackend:
 
     @classmethod
     def _build_sync_client(cls, config: QueueConfig | QueueBackendSettings) -> SyncRESPStreamClient:
-        _validate_resp_url(cls._DIALECT, config.backend_url)
+        cls._validate_resp_url(cls._DIALECT, config.backend_url)
         mod = ensure_module(
             cls._DIALECT.driver_module,
             package=cls._DIALECT.extra_package,
@@ -789,6 +694,104 @@ class RESPStreamQueueBackend:
         )
         client_cls = getattr(mod, cls._DIALECT.sync_client_attr)
         return cls._wrap_sync_client(client_cls(config.backend_url))
+
+    @staticmethod
+    def _validate_resp_url(dialect: RESPQueueDialect, url: str) -> None:
+        """Validate backend URL schemes and host/socket constraints for a RESP queue dialect."""
+        if url.startswith("memory://"):
+            msg = f"{dialect.backend_name} does not support memory:// URLs"
+            raise ImproperConfigurationError(msg)
+        for scheme in dialect.rejected_schemes:
+            if url.startswith(f"{scheme}://"):
+                primary_rejected = dialect.rejected_schemes[0]
+                msg = (
+                    f"{primary_rejected}:// URLs are not supported by {dialect.backend_name}; "
+                    f"use {dialect.alternative_backend} instead"
+                )
+                raise ImproperConfigurationError(msg)
+        if not any(url.startswith(f"{scheme}://") for scheme in dialect.allowed_schemes):
+            expected = (
+                ", ".join(f"{s}://" for s in dialect.allowed_schemes[:-1]) + f", or {dialect.allowed_schemes[-1]}://"
+            )
+            msg = f"Unsupported {dialect.name.title()} URL scheme in {url!r}; expected {expected}"
+            raise ImproperConfigurationError(msg)
+        if url.startswith("unix://"):
+            path = url.removeprefix("unix://")
+            if not path or not path.strip("/"):
+                msg = f"{dialect.name.title()} queue backend_url {url!r} has no socket path"
+                raise ImproperConfigurationError(msg)
+            return
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.hostname:
+            primary_scheme = dialect.allowed_schemes[0]
+            msg = (
+                f"{dialect.name.title()} queue backend_url {url!r} has no host; "
+                f"pass a {primary_scheme}://host:port URL or client= to bind a stream client"
+            )
+            raise ImproperConfigurationError(msg)
+
+
+_PROMOTE_SCHEDULED_LUA = """
+local scheduled_key = KEYS[1]
+local now_ts = tonumber(ARGV[1])
+local prefix = ARGV[2]
+local limit = tonumber(ARGV[3])
+local items = redis.call('ZRANGEBYSCORE', scheduled_key, '-inf', now_ts, 'LIMIT', 0, limit)
+local promoted = 0
+for _, raw in ipairs(items) do
+    local ok, data = pcall(cjson.decode, raw)
+    local lane = ok and type(data) == 'table' and (data.lane or data[3]) or nil
+    local task_name = ok and type(data) == 'table' and (data.task_name or data[2] or '') or ''
+    if ok and data and lane then
+        local stream_key = prefix .. ':lane:' .. lane
+        redis.call('XADD', stream_key, '*', 'payload', raw, 'lane', lane, 'task_name', task_name)
+        redis.call('ZREM', scheduled_key, raw)
+        promoted = promoted + 1
+    end
+end
+return promoted
+"""
+
+_RENEW_LEASE_LUA = """
+local lease_key = KEYS[1]
+local owner_id = ARGV[1]
+local ttl_ms = tonumber(ARGV[2])
+local new_slot = ARGV[3]
+local current = redis.call('GET', lease_key)
+if current then
+    local sep = string.find(current, ':')
+    local current_owner = current
+    if sep then
+        current_owner = string.sub(current, 1, sep - 1)
+    end
+    if current_owner == owner_id then
+        local value = owner_id
+        if new_slot and new_slot ~= '' then
+            value = owner_id .. ':' .. new_slot
+        else
+            value = current
+        end
+        redis.call('SET', lease_key, value, 'PX', ttl_ms)
+        return 1
+    end
+end
+return 0
+"""
+
+
+def _normalize_stream_fields(fields: Any) -> dict[str, Any]:
+    """Convert stream entry fields into a normalized string-keyed dictionary."""
+    if isinstance(fields, dict):
+        return {k.decode("utf-8") if isinstance(k, bytes) else str(k): v for k, v in fields.items()}
+    if isinstance(fields, (list, tuple)):
+        if fields and isinstance(fields[0], (list, tuple)) and len(fields[0]) == 2:
+            return {(k.decode("utf-8") if isinstance(k, bytes) else str(k)): v for k, v in fields}
+        res: dict[str, Any] = {}
+        for i in range(0, len(fields) - 1, 2):
+            k = fields[i].decode("utf-8") if isinstance(fields[i], bytes) else str(fields[i])
+            res[k] = fields[i + 1]
+        return res
+    return {}
 
 
 def _decode_str(val: Any) -> str:

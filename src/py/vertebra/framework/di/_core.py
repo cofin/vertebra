@@ -64,45 +64,6 @@ type Scope = Literal["app", "request", "handler"]
 
 DEFAULT_SCOPES: Final[tuple[str, ...]] = ("app", "request", "handler")
 
-_T = TypeVar("_T")
-
-_BUILTIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
-    {
-        str,
-        int,
-        float,
-        bool,
-        bytes,
-        bytearray,
-        memoryview,
-        dict,
-        list,
-        tuple,
-        set,
-        frozenset,
-        complex,
-        type(None),
-        object,
-    }
-)
-
-_GENERATOR_ORIGINS: Final[frozenset[Any]] = frozenset(
-    {
-        Iterator,
-        Iterable,
-        Generator,
-        AsyncIterator,
-        AsyncIterable,
-        AsyncGenerator,
-        typing.Iterator,
-        typing.Iterable,
-        typing.Generator,
-        typing.AsyncIterator,
-        typing.AsyncIterable,
-        typing.AsyncGenerator,
-    }
-)
-
 
 class ProviderKind(enum.StrEnum):
     """Kind of registry key used to resolve a dependency or provider."""
@@ -326,10 +287,6 @@ class Dependency(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
 
         msg = f"{subject} key must be a non-empty str or type, got {key!r}"
         raise DIRegistrationError(msg)
-
-
-NamedDependency = Annotated[_T, Dependency(kind=ProviderKind.NAMED)]
-TypeDependency = Annotated[_T, Dependency(kind=ProviderKind.TYPE)]
 
 
 class InjectionParameter(msgspec.Struct, frozen=True, gc=False):
@@ -577,9 +534,9 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             msg = f"Provider fn must be callable, got {dep!r}"
             raise DIRegistrationError(msg)
 
-        is_gen, is_async_gen, is_async = _inspect_callable_flags(dep)
-        inferred_return = self.return_type if self.return_type is not None else _infer_provider_type(dep)
-        resolved_key, resolved_kind = _resolve_provider_key_and_kind(
+        is_gen, is_async_gen, is_async = self._inspect_callable_flags(dep)
+        inferred_return = self.return_type if self.return_type is not None else self._infer_provider_type(dep)
+        resolved_key, resolved_kind = self._resolve_provider_key_and_kind(
             dep=dep,
             key=self.key,
             kind=normalized_kind,
@@ -639,6 +596,82 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             key=resolved_key,
             return_type=instance_type if instance_type not in _BUILTIN_SCALAR_TYPES else None,
         )
+
+    @staticmethod
+    def _inspect_callable_flags(dep: Callable[..., Any]) -> tuple[bool, bool, bool]:
+        """Return ``(is_generator, is_async_generator, is_async)`` for a provider callable."""
+        if inspect.isclass(dep):
+            return False, False, False
+
+        unwrapped = _resolve_callable_target(dep)
+        is_gen = inspect.isgeneratorfunction(unwrapped)
+        is_async_gen = inspect.isasyncgenfunction(unwrapped)
+        is_async = inspect.iscoroutinefunction(unwrapped) or is_async_gen
+        return is_gen, is_async_gen, is_async
+
+    @staticmethod
+    def _resolve_provider_key_and_kind(
+        *,
+        dep: Callable[..., Any],
+        key: DependencyKey | None,
+        kind: ProviderKind | None,
+        return_type: type[Any] | None,
+    ) -> tuple[DependencyKey, ProviderKind]:
+        """Resolve the canonical registry key and kind for a non-seed provider."""
+        if key is not None:
+            resolved_kind = ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED
+            return key, resolved_kind
+
+        if kind is ProviderKind.TYPE:
+            if return_type is None or return_type is type(None):
+                msg = f"Cannot infer type key for provider {dep!r}: add a concrete return annotation or specify key=..."
+                raise DIRegistrationError(msg)
+            return return_type, ProviderKind.TYPE
+
+        if kind is ProviderKind.NAMED:
+            return Provider._infer_provider_name(dep), ProviderKind.NAMED
+
+        if return_type is not None and return_type not in _BUILTIN_SCALAR_TYPES:
+            return return_type, ProviderKind.TYPE
+
+        return Provider._infer_provider_name(dep), ProviderKind.NAMED
+
+    @staticmethod
+    def _infer_provider_name(dep: Callable[..., Any]) -> str:
+        """Infer a named dependency key from a callable name, rejecting anonymous lambdas."""
+        base_dep: Any = dep.func if isinstance(dep, functools.partial) else dep
+        name = getattr(base_dep, "__name__", None)
+        if not isinstance(name, str) or not name or name == "<lambda>":
+            msg = f"Cannot infer named key for anonymous provider {dep!r}; pass key= explicitly"
+            raise DIRegistrationError(msg)
+        return name
+
+    @staticmethod
+    def _infer_provider_type(fn: Callable[..., Any]) -> type[Any] | None:
+        """Infer the concrete class type produced by a provider callable or class."""
+        if inspect.isclass(fn):
+            return fn
+        target = _resolve_callable_target(fn)
+        hints = _safe_get_type_hints(target)
+        ret = hints.get("return", inspect.Parameter.empty)
+        if ret is inspect.Parameter.empty:
+            try:
+                ret = inspect.signature(fn).return_annotation
+            except (TypeError, ValueError):
+                return None
+        if ret is inspect.Parameter.empty or ret is None or ret is type(None) or ret is Any:
+            return None
+        base_ret, _, _ = extract_dependency_marker(ret)
+        origin = get_origin(base_ret)
+        if origin in _GENERATOR_ORIGINS:
+            args = get_args(base_ret)
+            if args:
+                base_ret, _, _ = extract_dependency_marker(args[0])
+        if base_ret is None or base_ret is type(None) or base_ret is Any:
+            return None
+        if inspect.isclass(base_ret):
+            return base_ret
+        return None
 
 
 def provide(
@@ -751,6 +784,48 @@ def inspect_callable_bindings(
     return _bindings_from_signature(sig, hints, skip_receiver=False)
 
 
+_T = TypeVar("_T")
+NamedDependency = Annotated[_T, Dependency(kind=ProviderKind.NAMED)]
+TypeDependency = Annotated[_T, Dependency(kind=ProviderKind.TYPE)]
+
+_BUILTIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
+    {
+        str,
+        int,
+        float,
+        bool,
+        bytes,
+        bytearray,
+        memoryview,
+        dict,
+        list,
+        tuple,
+        set,
+        frozenset,
+        complex,
+        type(None),
+        object,
+    }
+)
+
+_GENERATOR_ORIGINS: Final[frozenset[Any]] = frozenset(
+    {
+        Iterator,
+        Iterable,
+        Generator,
+        AsyncIterator,
+        AsyncIterable,
+        AsyncGenerator,
+        typing.Iterator,
+        typing.Iterable,
+        typing.Generator,
+        typing.AsyncIterator,
+        typing.AsyncIterable,
+        typing.AsyncGenerator,
+    }
+)
+
+
 def _resolve_callable_target(fn: Callable[..., Any]) -> Any:
     """Resolve a partial or callable object instance to its underlying function target."""
     target: Any = fn.func if isinstance(fn, functools.partial) else fn
@@ -759,55 +834,6 @@ def _resolve_callable_target(fn: Callable[..., Any]) -> Any:
     if callable(target):
         return target.__call__
     return target
-
-
-def _inspect_callable_flags(dep: Callable[..., Any]) -> tuple[bool, bool, bool]:
-    """Return ``(is_generator, is_async_generator, is_async)`` for a provider callable."""
-    if inspect.isclass(dep):
-        return False, False, False
-
-    unwrapped = _resolve_callable_target(dep)
-    is_gen = inspect.isgeneratorfunction(unwrapped)
-    is_async_gen = inspect.isasyncgenfunction(unwrapped)
-    is_async = inspect.iscoroutinefunction(unwrapped) or is_async_gen
-    return is_gen, is_async_gen, is_async
-
-
-def _resolve_provider_key_and_kind(
-    *,
-    dep: Callable[..., Any],
-    key: DependencyKey | None,
-    kind: ProviderKind | None,
-    return_type: type[Any] | None,
-) -> tuple[DependencyKey, ProviderKind]:
-    """Resolve the canonical registry key and kind for a non-seed provider."""
-    if key is not None:
-        resolved_kind = ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED
-        return key, resolved_kind
-
-    if kind is ProviderKind.TYPE:
-        if return_type is None or return_type is type(None):
-            msg = f"Cannot infer type key for provider {dep!r}: add a concrete return annotation or specify key=..."
-            raise DIRegistrationError(msg)
-        return return_type, ProviderKind.TYPE
-
-    if kind is ProviderKind.NAMED:
-        return _infer_provider_name(dep), ProviderKind.NAMED
-
-    if return_type is not None and return_type not in _BUILTIN_SCALAR_TYPES:
-        return return_type, ProviderKind.TYPE
-
-    return _infer_provider_name(dep), ProviderKind.NAMED
-
-
-def _infer_provider_name(dep: Callable[..., Any]) -> str:
-    """Infer a named dependency key from a callable name, rejecting anonymous lambdas."""
-    base_dep: Any = dep.func if isinstance(dep, functools.partial) else dep
-    name = getattr(base_dep, "__name__", None)
-    if not isinstance(name, str) or not name or name == "<lambda>":
-        msg = f"Cannot infer named key for anonymous provider {dep!r}; pass key= explicitly"
-        raise DIRegistrationError(msg)
-    return name
 
 
 def _expand_type_alias(annotation: Any, seen_aliases: set[int]) -> Any:
@@ -1099,30 +1125,3 @@ def _safe_get_type_hints(target: Any) -> dict[str, Any]:
                 else:
                     resolved[key] = val
             return resolved
-
-
-def _infer_provider_type(fn: Callable[..., Any]) -> type[Any] | None:
-    """Infer the concrete class type produced by a provider callable or class."""
-    if inspect.isclass(fn):
-        return fn
-    target = _resolve_callable_target(fn)
-    hints = _safe_get_type_hints(target)
-    ret = hints.get("return", inspect.Parameter.empty)
-    if ret is inspect.Parameter.empty:
-        try:
-            ret = inspect.signature(fn).return_annotation
-        except (TypeError, ValueError):
-            return None
-    if ret is inspect.Parameter.empty or ret is None or ret is type(None) or ret is Any:
-        return None
-    base_ret, _, _ = extract_dependency_marker(ret)
-    origin = get_origin(base_ret)
-    if origin in _GENERATOR_ORIGINS:
-        args = get_args(base_ret)
-        if args:
-            base_ret, _, _ = extract_dependency_marker(args[0])
-    if base_ret is None or base_ret is type(None) or base_ret is Any:
-        return None
-    if inspect.isclass(base_ret):
-        return base_ret
-    return None

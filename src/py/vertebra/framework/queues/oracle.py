@@ -137,10 +137,10 @@ class OracleQueueBackend(_SqlQueueBackendBase):
 
     @property
     def store(self) -> AsyncOracleQueueStore | None:
-        """Return the active asynchronous native queue store, if configured."""
+        """Active asynchronous native Oracle queue store, or ``None`` if unset."""
         return self._store
 
     @property
     def sync_store(self) -> SyncOracleQueueStore | None:
-        """Return the active synchronous native queue store, if configured."""
+        """Active synchronous native Oracle queue store, or ``None`` if unset."""
         return self._sync_store

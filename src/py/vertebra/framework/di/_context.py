@@ -35,142 +35,6 @@ if TYPE_CHECKING:
 
 __all__ = ("DIContext", "PreparedDIContext")
 
-_CELL_UNSET: Final[int] = 0
-_CELL_RESOLVING: Final[int] = 1
-_CELL_READY: Final[int] = 2
-_MISSING: Final[object] = object()
-_EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
-_EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
-_EMPTY_PARAMS: Final[Mapping[ParamKey, Any]] = MappingProxyType({})
-
-
-class _TeardownEntry(msgspec.Struct, frozen=True, gc=False):
-    """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
-
-    generator: Any
-    """Active sync or async generator object."""
-    is_async: bool
-    """True for an async generator, False for a synchronous generator."""
-    sync_to_thread: bool = False
-    """True when the synchronous generator was entered on a worker thread."""
-    context: contextvars.Context | None = None
-    """Optional copied ``contextvars.Context`` captured for threaded teardown."""
-
-
-class _ProviderCell:
-    """Thread-safe and multi-event-loop-safe lazy initialization cell for one cached provider."""
-
-    __slots__ = (
-        "_async_waiters",
-        "_cond",
-        "_lock",
-        "_loop_locks",
-        "_state",
-        "_value",
-    )
-
-    def __init__(self) -> None:
-        """Initialize an empty provider cell protected by a threading lock and per-loop async locks."""
-        self._lock: threading.Lock = threading.Lock()
-        self._cond: threading.Condition = threading.Condition(self._lock)
-        self._state: int = _CELL_UNSET
-        self._value: Any = None
-        self._loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
-
-    def get_or_init_sync(self, factory: Callable[[], Any]) -> Any:
-        """Return the cached value or synchronize initialization across concurrent threads."""
-        with self._cond:
-            while self._state == _CELL_RESOLVING:
-                self._cond.wait()
-            if self._state == _CELL_READY:
-                return self._value
-            self._state = _CELL_RESOLVING
-
-        try:
-            value = factory()
-        except BaseException:
-            with self._cond:
-                self._state = _CELL_UNSET
-                waiters = self._drain_async_waiters_locked()
-                self._cond.notify_all()
-            self._signal_async_waiters(waiters)
-            raise
-
-        with self._cond:
-            self._value = value
-            self._state = _CELL_READY
-            waiters = self._drain_async_waiters_locked()
-            self._cond.notify_all()
-        self._signal_async_waiters(waiters)
-        return value
-
-    async def get_or_init_async(self, factory: Callable[[], Any]) -> Any:
-        """Return the cached value or synchronize async initialization across loops and threads."""
-        loop = asyncio.get_running_loop()
-        with self._cond:
-            if self._state == _CELL_READY:
-                return self._value
-            loop_lock = self._loop_locks.get(loop)
-            if loop_lock is None:
-                loop_lock = asyncio.Lock()
-                self._loop_locks[loop] = loop_lock
-
-        async with loop_lock:
-            while True:
-                waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
-                with self._cond:
-                    if self._state == _CELL_READY:
-                        return self._value
-                    if self._state == _CELL_UNSET:
-                        self._state = _CELL_RESOLVING
-                        break
-                    waiter = (loop, asyncio.Event())
-                    self._async_waiters.append(waiter)
-
-                try:
-                    await waiter[1].wait()
-                except BaseException:
-                    with self._cond:
-                        if waiter in self._async_waiters:
-                            self._async_waiters.remove(waiter)
-                    raise
-
-            try:
-                value = await factory()
-            except BaseException:
-                with self._cond:
-                    self._state = _CELL_UNSET
-                    waiters = self._drain_async_waiters_locked()
-                    self._cond.notify_all()
-                self._signal_async_waiters(waiters)
-                raise
-
-            with self._cond:
-                self._value = value
-                self._state = _CELL_READY
-                waiters = self._drain_async_waiters_locked()
-                self._cond.notify_all()
-            self._signal_async_waiters(waiters)
-            return value
-
-    def _drain_async_waiters_locked(self) -> list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]:
-        """Remove and return all pending cross-loop async waiters while holding ``_cond``."""
-        if not self._async_waiters:
-            return []
-        waiters = self._async_waiters[:]
-        self._async_waiters.clear()
-        return waiters
-
-    @staticmethod
-    def _signal_async_waiters(waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]) -> None:
-        """Wake cross-loop async waiters safely on their respective event loops."""
-        for waiter_loop, waiter_event in waiters:
-            with contextlib.suppress(RuntimeError):
-                waiter_loop.call_soon_threadsafe(waiter_event.set)
-
 
 class PreparedDIContext:
     """Pre-validated factory spawning ``DIContext`` instances with zero repeated scope validation."""
@@ -198,17 +62,17 @@ class PreparedDIContext:
 
     @property
     def registry(self) -> DIRegistry:
-        """Return the frozen ``DIRegistry`` bound to this factory."""
+        """Frozen ``DIRegistry`` bound to this context factory."""
         return self._registry
 
     @property
     def scope(self) -> str:
-        """Return the resolved scope name created by this factory."""
+        """Resolved scope name created by this factory."""
         return self._scope
 
     @property
     def scope_index(self) -> int:
-        """Return the pre-validated numeric scope index."""
+        """Zero-based pre-validated index of ``scope`` in the registry chain."""
         return self._scope_index
 
     def create(
@@ -231,6 +95,9 @@ class PreparedDIContext:
             scope_index=self._scope_index if use_prevalidated else None,
             allow_lazy_seeds=allow_lazy_seeds,
         )
+
+
+_MISSING: Final[object] = object()
 
 
 class DIContext:
@@ -310,37 +177,37 @@ class DIContext:
 
     @property
     def scope(self) -> str:
-        """Return the scope name owned by this context."""
+        """Scope name owned by this context."""
         return self._scope
 
     @property
     def scope_index(self) -> int:
-        """Return the numeric index of this context's scope in the registry scope chain."""
+        """Zero-based index of this context's scope in the registry scope chain."""
         return self._scope_index
 
     @property
     def registry(self) -> DIRegistry:
-        """Return the frozen ``DIRegistry`` currently bound to this context."""
+        """Frozen ``DIRegistry`` bound to this context."""
         return self._registry
 
     @property
     def parent(self) -> DIContext | None:
-        """Return the enclosing parent context, or ``None`` for root scopes."""
+        """Enclosing parent context, or ``None`` for root scopes."""
         return self._parent
 
     @property
     def seeds(self) -> MappingProxyType[DependencyKey, Any]:
-        """Return a read-only view of seeds supplied directly to this context."""
+        """Read-only view of seed values supplied directly to this context."""
         return self._seeds_view
 
     @property
     def closed(self) -> bool:
-        """Return True once this context has been closed."""
+        """Whether this context has been closed and unwound."""
         return self._closed
 
     @property
     def missing_seeds(self) -> frozenset[DependencyKey]:
-        """Return declared seed keys for this scope that have not yet been supplied."""
+        """Declared seed keys for this scope not yet supplied."""
         return frozenset(self._missing_seeds)
 
     def seed(self, seeds: Mapping[DependencyKey, Any]) -> None:
@@ -1037,6 +904,142 @@ class DIContext:
             errors.append(deferred_cancel)
 
         _raise_teardown_errors(errors)
+
+
+_CELL_UNSET: Final[int] = 0
+_CELL_RESOLVING: Final[int] = 1
+_CELL_READY: Final[int] = 2
+_EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
+_EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
+_EMPTY_PARAMS: Final[Mapping[ParamKey, Any]] = MappingProxyType({})
+
+
+class _TeardownEntry(msgspec.Struct, frozen=True, gc=False):
+    """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
+
+    generator: Any
+    """Active sync or async generator object."""
+    is_async: bool
+    """True for an async generator, False for a synchronous generator."""
+    sync_to_thread: bool = False
+    """True when the synchronous generator was entered on a worker thread."""
+    context: contextvars.Context | None = None
+    """Optional copied ``contextvars.Context`` captured for threaded teardown."""
+
+
+class _ProviderCell:
+    """Thread-safe and multi-event-loop-safe lazy initialization cell for one cached provider."""
+
+    __slots__ = (
+        "_async_waiters",
+        "_cond",
+        "_lock",
+        "_loop_locks",
+        "_state",
+        "_value",
+    )
+
+    def __init__(self) -> None:
+        """Initialize an empty provider cell protected by a threading lock and per-loop async locks."""
+        self._lock: threading.Lock = threading.Lock()
+        self._cond: threading.Condition = threading.Condition(self._lock)
+        self._state: int = _CELL_UNSET
+        self._value: Any = None
+        self._loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def get_or_init_sync(self, factory: Callable[[], Any]) -> Any:
+        """Return the cached value or synchronize initialization across concurrent threads."""
+        with self._cond:
+            while self._state == _CELL_RESOLVING:
+                self._cond.wait()
+            if self._state == _CELL_READY:
+                return self._value
+            self._state = _CELL_RESOLVING
+
+        try:
+            value = factory()
+        except BaseException:
+            with self._cond:
+                self._state = _CELL_UNSET
+                waiters = self._drain_async_waiters_locked()
+                self._cond.notify_all()
+            self._signal_async_waiters(waiters)
+            raise
+
+        with self._cond:
+            self._value = value
+            self._state = _CELL_READY
+            waiters = self._drain_async_waiters_locked()
+            self._cond.notify_all()
+        self._signal_async_waiters(waiters)
+        return value
+
+    async def get_or_init_async(self, factory: Callable[[], Any]) -> Any:
+        """Return the cached value or synchronize async initialization across loops and threads."""
+        loop = asyncio.get_running_loop()
+        with self._cond:
+            if self._state == _CELL_READY:
+                return self._value
+            loop_lock = self._loop_locks.get(loop)
+            if loop_lock is None:
+                loop_lock = asyncio.Lock()
+                self._loop_locks[loop] = loop_lock
+
+        async with loop_lock:
+            while True:
+                waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+                with self._cond:
+                    if self._state == _CELL_READY:
+                        return self._value
+                    if self._state == _CELL_UNSET:
+                        self._state = _CELL_RESOLVING
+                        break
+                    waiter = (loop, asyncio.Event())
+                    self._async_waiters.append(waiter)
+
+                try:
+                    await waiter[1].wait()
+                except BaseException:
+                    with self._cond:
+                        if waiter in self._async_waiters:
+                            self._async_waiters.remove(waiter)
+                    raise
+
+            try:
+                value = await factory()
+            except BaseException:
+                with self._cond:
+                    self._state = _CELL_UNSET
+                    waiters = self._drain_async_waiters_locked()
+                    self._cond.notify_all()
+                self._signal_async_waiters(waiters)
+                raise
+
+            with self._cond:
+                self._value = value
+                self._state = _CELL_READY
+                waiters = self._drain_async_waiters_locked()
+                self._cond.notify_all()
+            self._signal_async_waiters(waiters)
+            return value
+
+    def _drain_async_waiters_locked(self) -> list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]:
+        """Remove and return all pending cross-loop async waiters while holding ``_cond``."""
+        if not self._async_waiters:
+            return []
+        waiters = self._async_waiters[:]
+        self._async_waiters.clear()
+        return waiters
+
+    @staticmethod
+    def _signal_async_waiters(waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]) -> None:
+        """Wake cross-loop async waiters safely on their respective event loops."""
+        for waiter_loop, waiter_event in waiters:
+            with contextlib.suppress(RuntimeError):
+                waiter_loop.call_soon_threadsafe(waiter_event.set)
 
 
 def _infer_scope(registry: DIRegistry, scope: str | None, parent: DIContext | None) -> str:
