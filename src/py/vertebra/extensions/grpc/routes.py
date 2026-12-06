@@ -19,84 +19,7 @@ __all__ = ("GrpcStreamCall", "GrpcUnaryCall", "grpc_stream_route", "grpc_unary_r
 type GrpcUnaryCall[RequestT] = Callable[[RequestT, Request], Awaitable[Buffer]]
 type GrpcStreamCall[RequestT] = Callable[[RequestT, Request], AsyncIterator[Buffer]]
 
-_logger = logging.getLogger(__name__)
-_CONTENT_TYPE = "application/grpc+proto"
 _DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
-_TAGS = ("grpc",)
-_UNDECODABLE = "request message could not be decoded"
-_OVERSIZE = "response message exceeds max_message_bytes"
-_DEADLINE = "deadline exceeded"
-_SHUTDOWN = "server shutting down"
-_STATUS_MESSAGES = {GrpcStatus.DEADLINE_EXCEEDED: _DEADLINE, GrpcStatus.RESOURCE_EXHAUSTED: _OVERSIZE}
-
-
-class _CloseWatch:
-    """Re-armed ``loop.call_later`` timer that cancels the endpoint task once the peer closes."""
-
-    __slots__ = ("_handle", "_interval", "_loop", "_stream", "_task", "peer_closed")
-
-    def __init__(self, stream: GrpcResponseStream, task: asyncio.Task[object], interval: float) -> None:
-        self._stream = stream
-        self._task = task
-        self._interval = interval
-        self._loop = task.get_loop()
-        self._handle: asyncio.TimerHandle | None = None
-        self.peer_closed = False
-
-    def arm(self) -> None:
-        """Start polling ``stream.closed`` after the first message went out."""
-        if self._handle is None and not self.peer_closed:
-            self._handle = self._loop.call_later(self._interval, self._check)
-
-    def _check(self) -> None:
-        if self._stream.closed:
-            self._handle = None
-            self.peer_closed = True
-            self._task.cancel()
-            return
-        self._handle = self._loop.call_later(self._interval, self._check)
-
-    def cancel(self) -> None:
-        """Stop polling."""
-        if self._handle is not None:
-            self._handle.cancel()
-            self._handle = None
-
-
-def _end(stream: GrpcResponseStream, status: int, message: str = "", details: bytes | None = None) -> None:
-    """Write trailers unless the call already ended."""
-    if not stream.finished:
-        stream.finish(status, message, details)
-
-
-def _end_with_error(stream: GrpcResponseStream, error: GrpcError) -> None:
-    _end(stream, error.status, error.details, error.status_details)
-
-
-def _end_unexpected(stream: GrpcResponseStream, path: str, error: Exception) -> None:
-    _logger.exception("gRPC handler for %s failed", path, exc_info=error)
-    _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
-
-
-def _decode[RequestT](request: Request, request_type: type[RequestT]) -> RequestT | None:
-    """Decode exactly one Length-Prefixed protobuf message, or return ``None``."""
-    try:
-        messages = request.decode_grpc_frames(request_type, "proto")
-    except Exception:
-        return None
-    return messages[0] if len(messages) == 1 else None
-
-
-async def _ensure_task() -> asyncio.Task[object]:
-    """Return the running task, yielding once when the coroutine is stepped inline without one."""
-    task = asyncio.current_task()
-    if task is None:
-        await asyncio.sleep(0)
-        task = asyncio.current_task()
-    if task is None:
-        msg = "gRPC route endpoint requires a running asyncio task"
-        raise RuntimeError(msg)
-    return task
 
 
 def grpc_unary_route[RequestT](
@@ -220,6 +143,85 @@ def grpc_stream_route[RequestT](
         return stream
 
     return Route(method="POST", path=path, handler=endpoint, tags=_TAGS)
+
+
+_logger = logging.getLogger(__name__)
+_CONTENT_TYPE = "application/grpc+proto"
+_TAGS = ("grpc",)
+_UNDECODABLE = "request message could not be decoded"
+_OVERSIZE = "response message exceeds max_message_bytes"
+_DEADLINE = "deadline exceeded"
+_SHUTDOWN = "server shutting down"
+_STATUS_MESSAGES = {GrpcStatus.DEADLINE_EXCEEDED: _DEADLINE, GrpcStatus.RESOURCE_EXHAUSTED: _OVERSIZE}
+
+
+class _CloseWatch:
+    """Re-armed ``loop.call_later`` timer that cancels the endpoint task once the peer closes."""
+
+    __slots__ = ("_handle", "_interval", "_loop", "_stream", "_task", "peer_closed")
+
+    def __init__(self, stream: GrpcResponseStream, task: asyncio.Task[object], interval: float) -> None:
+        self._stream = stream
+        self._task = task
+        self._interval = interval
+        self._loop = task.get_loop()
+        self._handle: asyncio.TimerHandle | None = None
+        self.peer_closed = False
+
+    def arm(self) -> None:
+        """Start polling ``stream.closed`` after the first message went out."""
+        if self._handle is None and not self.peer_closed:
+            self._handle = self._loop.call_later(self._interval, self._check)
+
+    def cancel(self) -> None:
+        """Stop polling."""
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+
+    def _check(self) -> None:
+        if self._stream.closed:
+            self._handle = None
+            self.peer_closed = True
+            self._task.cancel()
+            return
+        self._handle = self._loop.call_later(self._interval, self._check)
+
+
+def _end(stream: GrpcResponseStream, status: int, message: str = "", details: bytes | None = None) -> None:
+    """Write trailers unless the call already ended."""
+    if not stream.finished:
+        stream.finish(status, message, details)
+
+
+def _end_with_error(stream: GrpcResponseStream, error: GrpcError) -> None:
+    _end(stream, error.status, error.details, error.status_details)
+
+
+def _end_unexpected(stream: GrpcResponseStream, path: str, error: Exception) -> None:
+    _logger.exception("gRPC handler for %s failed", path, exc_info=error)
+    _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
+
+
+def _decode[RequestT](request: Request, request_type: type[RequestT]) -> RequestT | None:
+    """Decode exactly one Length-Prefixed protobuf message, or return ``None``."""
+    try:
+        messages = request.decode_grpc_frames(request_type, "proto")
+    except Exception:
+        return None
+    return messages[0] if len(messages) == 1 else None
+
+
+async def _ensure_task() -> asyncio.Task[object]:
+    """Return the running task, yielding once when the coroutine is stepped inline without one."""
+    task = asyncio.current_task()
+    if task is None:
+        await asyncio.sleep(0)
+        task = asyncio.current_task()
+    if task is None:
+        msg = "gRPC route endpoint requires a running asyncio task"
+        raise RuntimeError(msg)
+    return task
 
 
 async def _pump(stream: GrpcResponseStream, items: AsyncIterator[Buffer], watch: _CloseWatch) -> GrpcStatus | None:

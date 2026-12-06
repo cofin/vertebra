@@ -11,24 +11,16 @@ from vertebra.extensions.django.config import VertebraConfig
 from vertebra.extensions.django.plugin import VertebraPlugin
 from vertebra.utils.module_loader import ensure_module, import_optional
 
-_apps_module = import_optional("django.apps")
-
 if TYPE_CHECKING:
     from types import ModuleType
 
     from django.apps import AppConfig as _AppConfigBase
-else:
-    _AppConfigBase = _apps_module.AppConfig if _apps_module is not None else object
 
 __all__ = ("VertebraAppConfig",)
 
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django AppConfig classes on demand."""
-    if name == "AppConfig":
-        return ensure_module("django.apps", package="django").AppConfig
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
+_apps_module = import_optional("django.apps")
+if not TYPE_CHECKING:
+    _AppConfigBase = _apps_module.AppConfig if _apps_module is not None else object
 
 
 class VertebraAppConfig(_AppConfigBase):
@@ -69,3 +61,11 @@ class VertebraAppConfig(_AppConfigBase):
         if cfg.root_urlconf is None and isinstance(root_urlconf, str) and root_urlconf:
             cfg = msgspec.structs.replace(cfg, root_urlconf=root_urlconf)
         self.plugin = VertebraPlugin(settings=settings, config=cfg)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional Django AppConfig classes on demand."""
+    if name == "AppConfig":
+        return ensure_module("django.apps", package="django").AppConfig
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

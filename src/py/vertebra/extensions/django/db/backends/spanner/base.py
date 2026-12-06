@@ -42,20 +42,6 @@ else:
 __all__ = ("DatabaseWrapper", "SpannerCursorWrapper")
 
 
-@functools.lru_cache(maxsize=2048)
-def _format_to_spanner(sql: str) -> tuple[str, int]:
-    """Translate unquoted ``%s`` placeholders to Spanner ``@p0``, ``@p1``, ... and unescape ``%%``."""
-    return translate_format_placeholders(
-        sql,
-        placeholder="@p",
-        indexed=True,
-        allow_hash_comment=True,
-        string_quotes=("'", '"'),
-        identifier_quotes=("`",),
-        backslash_escape=True,
-    )
-
-
 class SpannerCursorWrapper(_NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Spanner ``@p0`` named binds."""
 
@@ -134,3 +120,17 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             msg = "Database connection is not open"
             raise self.Database.InterfaceError(msg)
         return SpannerCursorWrapper(self.connection.cursor())
+
+
+@functools.lru_cache(maxsize=2048)
+def _format_to_spanner(sql: str) -> tuple[str, int]:
+    """Translate unquoted ``%s`` placeholders to Spanner ``@p0``, ``@p1``, ... and unescape ``%%``."""
+    return translate_format_placeholders(
+        sql,
+        placeholder="@p",
+        indexed=True,
+        allow_hash_comment=True,
+        string_quotes=("'", '"'),
+        identifier_quotes=("`",),
+        backslash_escape=True,
+    )

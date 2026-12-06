@@ -39,7 +39,7 @@ class _FallbackSessionMixin:
 
     @property
     def permanent(self) -> bool:
-        """Return whether the session persists across browser restarts."""
+        """Whether the session persists across browser restarts."""
         return bool(self.get("_permanent", False))
 
     @permanent.setter
@@ -227,7 +227,7 @@ class _CacheSessionInterfaceMixin:
 
     @property
     def store(self) -> Any:
-        """Return the underlying cache store."""
+        """Underlying cache store."""
         return self._store
 
     def open_session(self, app: Any, request: Any) -> CacheSession:

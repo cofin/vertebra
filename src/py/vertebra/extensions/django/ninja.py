@@ -11,15 +11,9 @@ import msgspec
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-_ninja_renderers = import_optional("ninja.renderers")
-_ninja_parser = import_optional("ninja.parser")
-
 if TYPE_CHECKING:
     _BaseRenderer = object
     _BaseParser = object
-else:
-    _BaseRenderer = getattr(_ninja_renderers, "BaseRenderer", object) if _ninja_renderers is not None else object
-    _BaseParser = getattr(_ninja_parser, "Parser", object) if _ninja_parser is not None else object
 
 __all__ = (
     "NinjaMsgspecParser",
@@ -27,9 +21,15 @@ __all__ = (
     "apply_ninja_acceleration",
 )
 
+_ninja_renderers = import_optional("ninja.renderers")
+_ninja_parser = import_optional("ninja.parser")
+if not TYPE_CHECKING:
+    _BaseRenderer = getattr(_ninja_renderers, "BaseRenderer", object) if _ninja_renderers is not None else object
+    _BaseParser = getattr(_ninja_parser, "Parser", object) if _ninja_parser is not None else object
+
 
 class NinjaMsgspecRenderer(_BaseRenderer):
-    """High-throughput ``django-ninja`` JSON renderer powered by ``msgspec``."""
+    """``django-ninja`` JSON renderer backed by ``msgspec``."""
 
     media_type: str = "application/json"
 
@@ -40,7 +40,7 @@ class NinjaMsgspecRenderer(_BaseRenderer):
 
 
 class NinjaMsgspecParser(_BaseParser):
-    """High-throughput ``django-ninja`` JSON body parser powered by ``msgspec``."""
+    """``django-ninja`` JSON body parser backed by ``msgspec``."""
 
     def parse_body(self, request: Any) -> Any:
         """Decode ``request.body`` with ``msgspec``, raising ``HttpError(400)`` or ``ValueError`` if invalid."""
@@ -57,34 +57,6 @@ class NinjaMsgspecParser(_BaseParser):
             if http_error is not None:
                 raise http_error(400, msg) from exc
             raise ValueError(msg) from exc
-
-
-def _accelerate_ninja_api(api: Any) -> bool:
-    """Attach ``NinjaMsgspecRenderer`` and ``NinjaMsgspecParser`` to a default-configured ``NinjaAPI``."""
-    changed = False
-    current_renderer = getattr(api, "renderer", None)
-    if current_renderer is not None and type(current_renderer).__name__ == "JSONRenderer":
-        with contextlib.suppress(AttributeError, TypeError):
-            api.renderer = NinjaMsgspecRenderer()
-            changed = True
-    current_parser = getattr(api, "parser", None)
-    if current_parser is not None and type(current_parser).__name__ == "Parser":
-        with contextlib.suppress(AttributeError, TypeError):
-            api.parser = NinjaMsgspecParser()
-            changed = True
-    return changed
-
-
-def _iter_pattern_callbacks(urlpatterns: Iterable[Any]) -> Iterable[Any]:
-    """Yield view callbacks recursively from Django URLPattern and URLResolver entries."""
-    for item in urlpatterns:
-        nested = getattr(item, "url_patterns", None)
-        if nested is not None:
-            yield from _iter_pattern_callbacks(nested)
-            continue
-        callback = getattr(item, "callback", None)
-        if callback is not None:
-            yield callback
 
 
 def apply_ninja_acceleration(
@@ -123,3 +95,31 @@ def apply_ninja_acceleration(
                 changed = True
 
     return changed
+
+
+def _accelerate_ninja_api(api: Any) -> bool:
+    """Attach ``NinjaMsgspecRenderer`` and ``NinjaMsgspecParser`` to a default-configured ``NinjaAPI``."""
+    changed = False
+    current_renderer = getattr(api, "renderer", None)
+    if current_renderer is not None and type(current_renderer).__name__ == "JSONRenderer":
+        with contextlib.suppress(AttributeError, TypeError):
+            api.renderer = NinjaMsgspecRenderer()
+            changed = True
+    current_parser = getattr(api, "parser", None)
+    if current_parser is not None and type(current_parser).__name__ == "Parser":
+        with contextlib.suppress(AttributeError, TypeError):
+            api.parser = NinjaMsgspecParser()
+            changed = True
+    return changed
+
+
+def _iter_pattern_callbacks(urlpatterns: Iterable[Any]) -> Iterable[Any]:
+    """Yield view callbacks recursively from Django URLPattern and URLResolver entries."""
+    for item in urlpatterns:
+        nested = getattr(item, "url_patterns", None)
+        if nested is not None:
+            yield from _iter_pattern_callbacks(nested)
+            continue
+        callback = getattr(item, "callback", None)
+        if callback is not None:
+            yield callback

@@ -64,7 +64,7 @@ class ApexIslandRegistry:
 
     @property
     def islands(self) -> dict[str, ApexIslandSpec]:
-        """Return registered island specifications keyed by ``region_static_id``."""
+        """Registered island specifications keyed by ``region_static_id``."""
         return dict(self._islands)
 
     def register(self, spec: ApexIslandSpec) -> ApexIslandSpec:
@@ -190,7 +190,7 @@ class ApexOfflineSyncEngine:
 
     @property
     def current_hlc(self) -> int:
-        """Return the current packed 64-bit Hybrid Logical Clock value."""
+        """Current packed 64-bit Hybrid Logical Clock value."""
         return self._clock.pack()
 
     def register_etag(self, resource_key: str, etag: str) -> None:
@@ -286,7 +286,7 @@ class ApexFederatedQuery:
 
     @property
     def engine(self) -> DataFusionEngine:
-        """Return the underlying ``DataFusionEngine``."""
+        """Underlying ``DataFusionEngine``."""
         return self._engine
 
     def register_source(self, source: ApexFederatedSource) -> TableRegistration:

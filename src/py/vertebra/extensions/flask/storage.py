@@ -47,20 +47,6 @@ __all__ = (
 )
 
 
-def _format_content_disposition(disposition: str, raw_name: str) -> str:
-    """Format a safe ``Content-Disposition`` header stripping CR/LF/NUL and using RFC 5987 when needed."""
-    cleaned = raw_name.replace("\r", "").replace("\n", "").replace("\x00", "")
-    basename = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip() or "download"
-    ascii_chars = [ch if 0x20 <= ord(ch) < 0x7F else "_" for ch in basename]
-    ascii_name = "".join(ascii_chars)
-    escaped_ascii = ascii_name.replace("\\", "\\\\").replace('"', '\\"')
-    header = f'{disposition}; filename="{escaped_ascii}"'
-    if basename != ascii_name or '"' in basename or "\\" in basename:
-        encoded_utf8 = quote(basename, safe="")
-        header = f"{header}; filename*=UTF-8''{encoded_utf8}"
-    return header
-
-
 def attach_storage(
     app: Flask | Any,
     stores: SyncStorageRegistry
@@ -114,3 +100,17 @@ def send_storage_file(
         return cast("FlaskResponse", flask_mod.Response(data, status=200, headers=headers))
     lower_headers = [(k.lower(), v) for k, v in headers]
     return NativeResponse(status=200, body=data, headers=lower_headers)
+
+
+def _format_content_disposition(disposition: str, raw_name: str) -> str:
+    """Format a safe ``Content-Disposition`` header stripping CR/LF/NUL and using RFC 5987 when needed."""
+    cleaned = raw_name.replace("\r", "").replace("\n", "").replace("\x00", "")
+    basename = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip() or "download"
+    ascii_chars = [ch if 0x20 <= ord(ch) < 0x7F else "_" for ch in basename]
+    ascii_name = "".join(ascii_chars)
+    escaped_ascii = ascii_name.replace("\\", "\\\\").replace('"', '\\"')
+    header = f'{disposition}; filename="{escaped_ascii}"'
+    if basename != ascii_name or '"' in basename or "\\" in basename:
+        encoded_utf8 = quote(basename, safe="")
+        header = f"{header}; filename*=UTF-8''{encoded_utf8}"
+    return header

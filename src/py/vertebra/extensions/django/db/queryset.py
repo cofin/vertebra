@@ -20,62 +20,6 @@ __all__ = (
 class ArrowQuerySetMixin:
     """Mixin adding ``to_arrow()``, ``to_polars()``, ``to_schema()``, and ``from_arrow()`` to Django QuerySets."""
 
-    def _extract_records(self, fields: Sequence[str] | None = None) -> tuple[list[str], list[dict[str, Any]]]:
-        """Extract column names and row dictionaries from this QuerySet."""
-        values_fn = getattr(self, "values", None)
-        if callable(values_fn):
-            rows_iter = cast("Iterable[Mapping[str, Any]]", values_fn(*fields) if fields else values_fn())
-            records = [dict(r) for r in rows_iter]
-            if records:
-                cols = list(fields) if fields else list(records[0].keys())
-                return cols, records
-            return list(fields or ()), []
-        items = list(self) if isinstance(self, Iterable) else getattr(self, "_records", [])
-        records = []
-        for item in items:
-            if isinstance(item, dict):
-                records.append(dict(item))
-            elif hasattr(item, "__dict__"):
-                records.append({k: v for k, v in item.__dict__.items() if not k.startswith("_")})
-        cols = list(fields) if fields else (list(records[0].keys()) if records else [])
-        return cols, records
-
-    def _try_native_select_to_arrow(self, fields: Sequence[str] | None = None) -> Any | None:
-        """Route compiled Django QuerySet SQL directly to connection ``select_to_arrow()`` when supported."""
-        target: Any = self
-        if fields:
-            values_fn = getattr(self, "values", None)
-            if callable(values_fn):
-                projected = values_fn(*fields)
-                if getattr(projected, "query", None) is not None:
-                    target = projected
-        query = getattr(target, "query", None)
-        if query is None:
-            return None
-        db_alias = getattr(target, "db", None) or getattr(target, "_db", None) or "default"
-        django_db = import_optional("django.db")
-        connections = getattr(django_db, "connections", None) if django_db is not None else None
-        if connections is None:
-            return None
-        try:
-            conn = connections[db_alias]
-        except Exception:
-            return None
-        select_to_arrow = getattr(conn, "select_to_arrow", None)
-        if not callable(select_to_arrow):
-            return None
-        sql_with_params: Any = getattr(query, "sql_with_params", None)
-        if callable(sql_with_params):
-            compiled_pair: Any = sql_with_params()
-            sql, params = compiled_pair
-            return select_to_arrow(sql, params)
-        get_compiler: Any = getattr(query, "get_compiler", None)
-        if callable(get_compiler):
-            compiler: Any = get_compiler(using=db_alias)
-            sql, params = compiler.as_sql()
-            return select_to_arrow(sql, params)
-        return None
-
     def to_arrow(self, *, fields: Sequence[str] | None = None) -> Any:
         """Execute this QuerySet and return a ``pyarrow.Table`` via native Arrow path when available."""
         pa = import_optional("pyarrow")
@@ -140,6 +84,62 @@ class ArrowQuerySetMixin:
         if isinstance(records_attr, list):
             records_attr.extend(rows)
         return rows
+
+    def _extract_records(self, fields: Sequence[str] | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+        """Extract column names and row dictionaries from this QuerySet."""
+        values_fn = getattr(self, "values", None)
+        if callable(values_fn):
+            rows_iter = cast("Iterable[Mapping[str, Any]]", values_fn(*fields) if fields else values_fn())
+            records = [dict(r) for r in rows_iter]
+            if records:
+                cols = list(fields) if fields else list(records[0].keys())
+                return cols, records
+            return list(fields or ()), []
+        items = list(self) if isinstance(self, Iterable) else getattr(self, "_records", [])
+        records = []
+        for item in items:
+            if isinstance(item, dict):
+                records.append(dict(item))
+            elif hasattr(item, "__dict__"):
+                records.append({k: v for k, v in item.__dict__.items() if not k.startswith("_")})
+        cols = list(fields) if fields else (list(records[0].keys()) if records else [])
+        return cols, records
+
+    def _try_native_select_to_arrow(self, fields: Sequence[str] | None = None) -> Any | None:
+        """Route compiled Django QuerySet SQL directly to connection ``select_to_arrow()`` when supported."""
+        target: Any = self
+        if fields:
+            values_fn = getattr(self, "values", None)
+            if callable(values_fn):
+                projected = values_fn(*fields)
+                if getattr(projected, "query", None) is not None:
+                    target = projected
+        query = getattr(target, "query", None)
+        if query is None:
+            return None
+        db_alias = getattr(target, "db", None) or getattr(target, "_db", None) or "default"
+        django_db = import_optional("django.db")
+        connections = getattr(django_db, "connections", None) if django_db is not None else None
+        if connections is None:
+            return None
+        try:
+            conn = connections[db_alias]
+        except Exception:
+            return None
+        select_to_arrow = getattr(conn, "select_to_arrow", None)
+        if not callable(select_to_arrow):
+            return None
+        sql_with_params: Any = getattr(query, "sql_with_params", None)
+        if callable(sql_with_params):
+            compiled_pair: Any = sql_with_params()
+            sql, params = compiled_pair
+            return select_to_arrow(sql, params)
+        get_compiler: Any = getattr(query, "get_compiler", None)
+        if callable(get_compiler):
+            compiler: Any = get_compiler(using=db_alias)
+            sql, params = compiler.as_sql()
+            return select_to_arrow(sql, params)
+        return None
 
 
 class ArrowQuerySet(ArrowQuerySetMixin):

@@ -12,42 +12,16 @@ from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.utils.module_loader import ensure_module, import_optional
 
-_base_cmd_mod = import_optional("django.core.management.base")
-
 if TYPE_CHECKING:
     from django.core.management.base import BaseCommand as _BaseCommand
 
     from vertebra.framework.di import DIContext
-else:
-    _BaseCommand = _base_cmd_mod.BaseCommand if _base_cmd_mod is not None else object
 
 __all__ = ("Command",)
 
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django management base classes on demand."""
-    if name == "BaseCommand":
-        return ensure_module("django.core.management.base", package="django").BaseCommand
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def _queue_to_lane(queue_name: str) -> TaskLane:
-    """Map a Django queue name onto its corresponding Vertebra TaskLane."""
-    if queue_name == "cpu":
-        return "cpu"
-    if queue_name == "agent":
-        return "agent"
-    return "io"
-
-
-def _close_old_db_connections() -> None:
-    """Close expired or unusable Django database connections around task execution."""
-    django_db = import_optional("django.db")
-    close_fn = getattr(django_db, "close_old_connections", None) if django_db is not None else None
-    if callable(close_fn):
-        with contextlib.suppress(Exception):
-            close_fn()
+_base_cmd_mod = import_optional("django.core.management.base")
+if not TYPE_CHECKING:
+    _BaseCommand = _base_cmd_mod.BaseCommand if _base_cmd_mod is not None else object
 
 
 class Command(_BaseCommand):
@@ -228,3 +202,29 @@ class Command(_BaseCommand):
             return
 
         await runner.run()
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional Django management base classes on demand."""
+    if name == "BaseCommand":
+        return ensure_module("django.core.management.base", package="django").BaseCommand
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def _queue_to_lane(queue_name: str) -> TaskLane:
+    """Map a Django queue name onto its corresponding Vertebra TaskLane."""
+    if queue_name == "cpu":
+        return "cpu"
+    if queue_name == "agent":
+        return "agent"
+    return "io"
+
+
+def _close_old_db_connections() -> None:
+    """Close expired or unusable Django database connections around task execution."""
+    django_db = import_optional("django.db")
+    close_fn = getattr(django_db, "close_old_connections", None) if django_db is not None else None
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()

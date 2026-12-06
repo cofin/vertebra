@@ -28,20 +28,6 @@ __all__ = (
 )
 
 
-def _extract_bearer_token(auth_header: Any) -> str | None:
-    """Extract a Bearer token from an Authorization header, raising ``ValueError`` if empty."""
-    if not auth_header or not isinstance(auth_header, str):
-        return None
-    parts = auth_header.strip().split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
-    token = parts[1].strip()
-    if not token:
-        msg = "Empty Bearer token in Authorization header"
-        raise ValueError(msg)
-    return token
-
-
 class SecurityBridge:
     """Combines Rust JWT/JWKS verification and token-bucket rate limiting for Django views."""
 
@@ -71,18 +57,52 @@ class SecurityBridge:
 
     @property
     def rate_limiter(self) -> RateLimitGuard:
-        """Return the ``RateLimitGuard``."""
+        """Configured ``RateLimitGuard``."""
         return self._limiter
 
     @property
     def jwt_guard(self) -> JWTAuthGuard | None:
-        """Return the ``JWTAuthGuard`` if configured."""
+        """Configured ``JWTAuthGuard`` if enabled."""
         return self._jwt
 
     @property
     def jwks_verifier(self) -> JWKSVerifier | None:
-        """Return the ``JWKSVerifier`` if configured."""
+        """Configured ``JWKSVerifier`` if enabled."""
         return self._jwks
+
+    def create_middleware(self, get_response: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        """Build a Django sync or async middleware enforcing rate limits and Bearer JWT/JWKS verification."""
+        django_http = ensure_module("django.http", package="django")
+
+        if inspect.iscoroutinefunction(get_response):
+
+            async def _async_middleware(request: Any) -> Any:
+                meta = getattr(request, "META", {}) or {}
+                client_key = str(meta.get("REMOTE_ADDR") or "default")
+                if not self._limiter.allow(client_key):
+                    return django_http.JsonResponse({"detail": "Rate limit exceeded"}, status=429)
+                principal, error_response = await self._authenticate_async(meta.get("HTTP_AUTHORIZATION"), django_http)
+                if error_response is not None:
+                    return error_response
+                if principal is not None:
+                    request.vertebra_principal = principal
+                return await get_response(request)
+
+            return _async_middleware
+
+        def _middleware(request: Any) -> Any:
+            meta = getattr(request, "META", {}) or {}
+            client_key = str(meta.get("REMOTE_ADDR") or "default")
+            if not self._limiter.allow(client_key):
+                return django_http.JsonResponse({"detail": "Rate limit exceeded"}, status=429)
+            principal, error_response = self._authenticate_sync(meta.get("HTTP_AUTHORIZATION"), django_http)
+            if error_response is not None:
+                return error_response
+            if principal is not None:
+                request.vertebra_principal = principal
+            return get_response(request)
+
+        return _middleware
 
     def _verify_jwt_header(self, auth_header: Any, django_http: Any) -> tuple[AuthenticatedPrincipal | None, Any]:
         """Verify an Authorization header against the configured JWT guard."""
@@ -136,36 +156,16 @@ class SecurityBridge:
             return principal, None
         return None, django_http.JsonResponse({"detail": "Authentication required"}, status=401)
 
-    def create_middleware(self, get_response: Callable[[Any], Any]) -> Callable[[Any], Any]:
-        """Build a Django sync or async middleware enforcing rate limits and Bearer JWT/JWKS verification."""
-        django_http = ensure_module("django.http", package="django")
 
-        if inspect.iscoroutinefunction(get_response):
-
-            async def _async_middleware(request: Any) -> Any:
-                meta = getattr(request, "META", {}) or {}
-                client_key = str(meta.get("REMOTE_ADDR") or "default")
-                if not self._limiter.allow(client_key):
-                    return django_http.JsonResponse({"detail": "Rate limit exceeded"}, status=429)
-                principal, error_response = await self._authenticate_async(meta.get("HTTP_AUTHORIZATION"), django_http)
-                if error_response is not None:
-                    return error_response
-                if principal is not None:
-                    request.vertebra_principal = principal
-                return await get_response(request)
-
-            return _async_middleware
-
-        def _middleware(request: Any) -> Any:
-            meta = getattr(request, "META", {}) or {}
-            client_key = str(meta.get("REMOTE_ADDR") or "default")
-            if not self._limiter.allow(client_key):
-                return django_http.JsonResponse({"detail": "Rate limit exceeded"}, status=429)
-            principal, error_response = self._authenticate_sync(meta.get("HTTP_AUTHORIZATION"), django_http)
-            if error_response is not None:
-                return error_response
-            if principal is not None:
-                request.vertebra_principal = principal
-            return get_response(request)
-
-        return _middleware
+def _extract_bearer_token(auth_header: Any) -> str | None:
+    """Extract a Bearer token from an Authorization header, raising ``ValueError`` if empty."""
+    if not auth_header or not isinstance(auth_header, str):
+        return None
+    parts = auth_header.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    if not token:
+        msg = "Empty Bearer token in Authorization header"
+        raise ValueError(msg)
+    return token

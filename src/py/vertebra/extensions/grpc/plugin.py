@@ -79,7 +79,7 @@ class GrpcPlugin(InitPlugin):
 
     @property
     def registry(self) -> GrpcServiceRegistry:
-        """Return the managed GrpcServiceRegistry."""
+        """Managed ``GrpcServiceRegistry``."""
         return self._registry
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

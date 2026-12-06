@@ -60,6 +60,167 @@ def convert_werkzeug_rule(rule_str: str) -> tuple[str, tuple[tuple[str, str], ..
     return converted, tuple(converters)
 
 
+class RouteEntry(msgspec.Struct, frozen=True, gc=False):
+    """Metadata for a compiled Flask route rule."""
+
+    rule: str
+    """Original Werkzeug URL rule string."""
+
+    matchit_path: str
+    """Normalized matchit 0.9 path pattern."""
+
+    endpoint: str
+    """Flask endpoint name."""
+
+    methods: tuple[str, ...]
+    """HTTP methods accepted by this route entry."""
+
+    handler_id: int
+    """Stable uint64 handler identifier."""
+
+    view_func: Callable[..., Any]
+    """Target Flask view callable."""
+
+    regex_pattern: re.Pattern[str]
+    """Compiled typed regular expression for matching."""
+
+    param_converters: tuple[tuple[str, str], ...] = ()
+    """Ordered ``(param_name, converter_name)`` pairs."""
+
+    is_fastpath_eligible: bool = False
+    """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
+
+    numeric_bounds: tuple[tuple[str, float | None, float | None], ...] = ()
+    """Optional ``(param_name, min_val, max_val)`` constraints from converter arguments."""
+
+    specificity_key: tuple[int, int, int] = (0, 0, 0)
+    """Deterministic matcher ordering placing static and typed rules ahead of generic rules."""
+
+
+class CompiledRouter:
+    """Compiled route matcher mapping ``(method, path)`` to ``(handler_id, params)``."""
+
+    __slots__ = ("_by_method", "_static_by_method")
+
+    def __init__(self, entries: dict[int, RouteEntry]) -> None:
+        static_by_method: dict[str, dict[str, int]] = {}
+        dynamic_by_method: dict[str, list[RouteEntry]] = {}
+        for entry in entries.values():
+            is_static = not entry.param_converters and "<" not in entry.rule
+            norm_rule = entry.rule if entry.rule.startswith("/") else f"/{entry.rule}"
+            for method in entry.methods:
+                method_upper = method.upper()
+                if is_static:
+                    static_by_method.setdefault(method_upper, {})[norm_rule] = entry.handler_id
+                else:
+                    dynamic_by_method.setdefault(method_upper, []).append(entry)
+        for dynamic_list in dynamic_by_method.values():
+            dynamic_list.sort(key=lambda item: item.specificity_key)
+        self._static_by_method = static_by_method
+        self._by_method = dynamic_by_method
+
+    def match_route(self, method: str, path: str) -> tuple[int, dict[str, str]] | None:
+        """Match ``(method, path)`` and return ``(handler_id, raw_params)``."""
+        method_upper = method.upper()
+        static_hid = self._static_by_method.get(method_upper, {}).get(path)
+        if static_hid is not None:
+            return static_hid, {}
+        for entry in self._by_method.get(method_upper, ()):
+            matched = entry.regex_pattern.match(path)
+            if matched is None:
+                continue
+            groups = matched.groupdict()
+            if entry.numeric_bounds and not _satisfies_numeric_bounds(groups, entry.numeric_bounds):
+                continue
+            return entry.handler_id, groups
+        return None
+
+
+class RouteCompiler:
+    """Compiles a Flask application's ``url_map`` into a ``CompiledRouter``."""
+
+    __slots__ = ("_app", "_entries", "_router")
+
+    def __init__(self, app: Any = None) -> None:
+        self._app: Any = app
+        self._entries: dict[int, RouteEntry] = {}
+        self._router: CompiledRouter | None = None
+        if app is not None:
+            self.compile_app(app)
+
+    @property
+    def entries(self) -> dict[int, RouteEntry]:
+        """Mapping from ``handler_id`` to ``RouteEntry``."""
+        return self._entries
+
+    @property
+    def router(self) -> CompiledRouter:
+        """Compiled router, compiling lazily if needed."""
+        if self._router is None:
+            self._router = CompiledRouter(self._entries)
+        return self._router
+
+    def compile_app(self, app: Any) -> CompiledRouter:
+        """Inspect ``app.url_map`` and ``app.view_functions`` and build a ``CompiledRouter``."""
+        self._app = app
+        url_map = getattr(app, "url_map", None)
+        view_functions: dict[str, Callable[..., Any]] = getattr(app, "view_functions", {}) or {}
+        if url_map is not None and hasattr(url_map, "iter_rules"):
+            for rule_obj in url_map.iter_rules():
+                endpoint = str(getattr(rule_obj, "endpoint", ""))
+                if endpoint == "static" or endpoint.endswith(".static"):
+                    continue
+                view_func = view_functions.get(endpoint)
+                if view_func is None:
+                    continue
+                rule_str = str(getattr(rule_obj, "rule", "/"))
+                raw_methods = getattr(rule_obj, "methods", None) or ("GET",)
+                methods = tuple(
+                    sorted(str(m).upper() for m in raw_methods if str(m).upper() not in {"HEAD", "OPTIONS"})
+                )
+                if not methods:
+                    methods = ("GET",)
+                self.register_rule(rule_str, endpoint, methods, view_func)
+        self._router = CompiledRouter(self._entries)
+        return self._router
+
+    def register_rule(
+        self,
+        rule_str: str,
+        endpoint: str,
+        methods: tuple[str, ...],
+        view_func: Callable[..., Any],
+    ) -> None:
+        """Register a single Werkzeug rule and view function into the route table."""
+        matchit_path, converters = convert_werkzeug_rule(rule_str)
+        regex_pattern, numeric_bounds, specificity_key = _compile_werkzeug_rule_matcher(rule_str)
+        is_fast = bool(getattr(view_func, "__vertebra_fastpath__", False))
+        for method in methods:
+            handler_id = self._allocate_handler_id(method, matchit_path, rule_str, endpoint)
+            self._entries[handler_id] = RouteEntry(
+                rule=rule_str,
+                matchit_path=matchit_path,
+                endpoint=endpoint,
+                methods=(method,),
+                handler_id=handler_id,
+                view_func=view_func,
+                regex_pattern=regex_pattern,
+                param_converters=converters,
+                is_fastpath_eligible=is_fast,
+                numeric_bounds=numeric_bounds,
+                specificity_key=specificity_key,
+            )
+
+    def _allocate_handler_id(self, method: str, matchit_path: str, rule_str: str, endpoint: str) -> int:
+        handler_id = make_handler_id(method, matchit_path)
+        if handler_id not in self._entries:
+            return handler_id
+        typed_id = make_handler_id(method, rule_str)
+        if typed_id not in self._entries:
+            return typed_id
+        return make_handler_id(method, rule_str, name=endpoint)
+
+
 def _parse_converter_args(raw_args: str | None) -> tuple[list[Any], dict[str, Any]]:
     """Parse Werkzeug converter positional and keyword arguments safely without eval."""
     if not raw_args or not raw_args.strip():
@@ -174,82 +335,6 @@ def _compile_werkzeug_rule_matcher(
     return re.compile(f"^{pattern}$"), tuple(bounds_list), sort_key
 
 
-class RouteEntry(msgspec.Struct, frozen=True, gc=False):
-    """Metadata for a compiled Flask route rule."""
-
-    rule: str
-    """Original Werkzeug URL rule string."""
-
-    matchit_path: str
-    """Normalized matchit 0.9 path pattern."""
-
-    endpoint: str
-    """Flask endpoint name."""
-
-    methods: tuple[str, ...]
-    """HTTP methods accepted by this route entry."""
-
-    handler_id: int
-    """Stable uint64 handler identifier."""
-
-    view_func: Callable[..., Any]
-    """Target Flask view callable."""
-
-    regex_pattern: re.Pattern[str]
-    """Compiled typed regular expression for matching."""
-
-    param_converters: tuple[tuple[str, str], ...] = ()
-    """Ordered ``(param_name, converter_name)`` pairs."""
-
-    is_fastpath_eligible: bool = False
-    """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
-
-    numeric_bounds: tuple[tuple[str, float | None, float | None], ...] = ()
-    """Optional ``(param_name, min_val, max_val)`` constraints from converter arguments."""
-
-    specificity_key: tuple[int, int, int] = (0, 0, 0)
-    """Deterministic matcher ordering placing static and typed rules ahead of generic rules."""
-
-
-class CompiledRouter:
-    """Compiled route matcher mapping ``(method, path)`` to ``(handler_id, params)``."""
-
-    __slots__ = ("_by_method", "_static_by_method")
-
-    def __init__(self, entries: dict[int, RouteEntry]) -> None:
-        static_by_method: dict[str, dict[str, int]] = {}
-        dynamic_by_method: dict[str, list[RouteEntry]] = {}
-        for entry in entries.values():
-            is_static = not entry.param_converters and "<" not in entry.rule
-            norm_rule = entry.rule if entry.rule.startswith("/") else f"/{entry.rule}"
-            for method in entry.methods:
-                method_upper = method.upper()
-                if is_static:
-                    static_by_method.setdefault(method_upper, {})[norm_rule] = entry.handler_id
-                else:
-                    dynamic_by_method.setdefault(method_upper, []).append(entry)
-        for dynamic_list in dynamic_by_method.values():
-            dynamic_list.sort(key=lambda item: item.specificity_key)
-        self._static_by_method = static_by_method
-        self._by_method = dynamic_by_method
-
-    def match_route(self, method: str, path: str) -> tuple[int, dict[str, str]] | None:
-        """Match ``(method, path)`` and return ``(handler_id, raw_params)``."""
-        method_upper = method.upper()
-        static_hid = self._static_by_method.get(method_upper, {}).get(path)
-        if static_hid is not None:
-            return static_hid, {}
-        for entry in self._by_method.get(method_upper, ()):
-            matched = entry.regex_pattern.match(path)
-            if matched is None:
-                continue
-            groups = matched.groupdict()
-            if entry.numeric_bounds and not _satisfies_numeric_bounds(groups, entry.numeric_bounds):
-                continue
-            return entry.handler_id, groups
-        return None
-
-
 def _satisfies_numeric_bounds(
     groups: dict[str, str],
     bounds: tuple[tuple[str, float | None, float | None], ...],
@@ -267,88 +352,3 @@ def _satisfies_numeric_bounds(
         if max_val is not None and num > max_val:
             return False
     return True
-
-
-class RouteCompiler:
-    """Compiles a Flask application's ``url_map`` into a ``CompiledRouter``."""
-
-    __slots__ = ("_app", "_entries", "_router")
-
-    def __init__(self, app: Any = None) -> None:
-        self._app: Any = app
-        self._entries: dict[int, RouteEntry] = {}
-        self._router: CompiledRouter | None = None
-        if app is not None:
-            self.compile_app(app)
-
-    @property
-    def entries(self) -> dict[int, RouteEntry]:
-        """Return mapping from ``handler_id`` to ``RouteEntry``."""
-        return self._entries
-
-    @property
-    def router(self) -> CompiledRouter:
-        """Return the compiled router, compiling lazily if needed."""
-        if self._router is None:
-            self._router = CompiledRouter(self._entries)
-        return self._router
-
-    def compile_app(self, app: Any) -> CompiledRouter:
-        """Inspect ``app.url_map`` and ``app.view_functions`` and build a ``CompiledRouter``."""
-        self._app = app
-        url_map = getattr(app, "url_map", None)
-        view_functions: dict[str, Callable[..., Any]] = getattr(app, "view_functions", {}) or {}
-        if url_map is not None and hasattr(url_map, "iter_rules"):
-            for rule_obj in url_map.iter_rules():
-                endpoint = str(getattr(rule_obj, "endpoint", ""))
-                if endpoint == "static" or endpoint.endswith(".static"):
-                    continue
-                view_func = view_functions.get(endpoint)
-                if view_func is None:
-                    continue
-                rule_str = str(getattr(rule_obj, "rule", "/"))
-                raw_methods = getattr(rule_obj, "methods", None) or ("GET",)
-                methods = tuple(
-                    sorted(str(m).upper() for m in raw_methods if str(m).upper() not in {"HEAD", "OPTIONS"})
-                )
-                if not methods:
-                    methods = ("GET",)
-                self.register_rule(rule_str, endpoint, methods, view_func)
-        self._router = CompiledRouter(self._entries)
-        return self._router
-
-    def register_rule(
-        self,
-        rule_str: str,
-        endpoint: str,
-        methods: tuple[str, ...],
-        view_func: Callable[..., Any],
-    ) -> None:
-        """Register a single Werkzeug rule and view function into the route table."""
-        matchit_path, converters = convert_werkzeug_rule(rule_str)
-        regex_pattern, numeric_bounds, specificity_key = _compile_werkzeug_rule_matcher(rule_str)
-        is_fast = bool(getattr(view_func, "__vertebra_fastpath__", False))
-        for method in methods:
-            handler_id = self._allocate_handler_id(method, matchit_path, rule_str, endpoint)
-            self._entries[handler_id] = RouteEntry(
-                rule=rule_str,
-                matchit_path=matchit_path,
-                endpoint=endpoint,
-                methods=(method,),
-                handler_id=handler_id,
-                view_func=view_func,
-                regex_pattern=regex_pattern,
-                param_converters=converters,
-                is_fastpath_eligible=is_fast,
-                numeric_bounds=numeric_bounds,
-                specificity_key=specificity_key,
-            )
-
-    def _allocate_handler_id(self, method: str, matchit_path: str, rule_str: str, endpoint: str) -> int:
-        handler_id = make_handler_id(method, matchit_path)
-        if handler_id not in self._entries:
-            return handler_id
-        typed_id = make_handler_id(method, rule_str)
-        if typed_id not in self._entries:
-            return typed_id
-        return make_handler_id(method, rule_str, name=endpoint)

@@ -43,6 +43,238 @@ else:
 
 __all__ = ("DatabaseWrapper", "MySQLCursorWrapper")
 
+
+class MySQLCursorWrapper(_FormatCursorWrapper):
+    """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
+
+    def execute(self, query: str, args: Any = None) -> Any:
+        """Execute query with translated placeholders."""
+        translated = _format_to_qmark(query) if args is not None else query
+        return self.cursor.execute(translated, args or ())
+
+    def executemany(self, query: str, args: Any) -> Any:
+        """Execute multiple parameter sets with translated placeholders."""
+        translated = _format_to_qmark(query)
+        return self.cursor.executemany(translated, args)
+
+
+class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
+    """Django MySQL database wrapper backed by Vertebra native driver and LeaseBroker."""
+
+    vendor: str = "mysql"
+    display_name: str = "MySQL (Vertebra)"
+    Database: Any = SyncDBAPIModule(paramstyle="format")
+    SchemaEditorClass = MySQLDatabaseSchemaEditor
+    client_class = MySQLDatabaseClient
+    creation_class = MySQLDatabaseCreation
+    features_class = MySQLDatabaseFeatures
+    ops_class = MySQLDatabaseOperations
+    validation_class = MySQLDatabaseValidation
+
+    data_types: dict[str, str] = {
+        "AutoField": "integer AUTO_INCREMENT",
+        "BigAutoField": "bigint AUTO_INCREMENT",
+        "BinaryField": "longblob",
+        "BooleanField": "bool",
+        "CharField": "varchar(%(max_length)s)",
+        "DateField": "date",
+        "DateTimeField": "datetime(6)",
+        "DecimalField": "numeric(%(max_digits)s, %(decimal_places)s)",
+        "DurationField": "bigint",
+        "FileField": "varchar(%(max_length)s)",
+        "FilePathField": "varchar(%(max_length)s)",
+        "FloatField": "double precision",
+        "IntegerField": "integer",
+        "BigIntegerField": "bigint",
+        "IPAddressField": "char(15)",
+        "GenericIPAddressField": "char(39)",
+        "JSONField": "json",
+        "PositiveBigIntegerField": "bigint UNSIGNED",
+        "PositiveIntegerField": "integer UNSIGNED",
+        "PositiveSmallIntegerField": "smallint UNSIGNED",
+        "SlugField": "varchar(%(max_length)s)",
+        "SmallAutoField": "smallint AUTO_INCREMENT",
+        "SmallIntegerField": "smallint",
+        "TextField": "longtext",
+        "TimeField": "time(6)",
+        "UUIDField": "char(32)",
+    }
+
+    _limited_data_types: tuple[str, ...] = (
+        "tinyblob",
+        "blob",
+        "mediumblob",
+        "longblob",
+        "tinytext",
+        "text",
+        "mediumtext",
+        "longtext",
+        "json",
+    )
+
+    operators: dict[str, str] = {
+        "exact": "= %s",
+        "iexact": "LIKE %s",
+        "contains": "LIKE BINARY %s",
+        "icontains": "LIKE %s",
+        "gt": "> %s",
+        "gte": ">= %s",
+        "lt": "< %s",
+        "lte": "<= %s",
+        "startswith": "LIKE BINARY %s",
+        "endswith": "LIKE BINARY %s",
+        "istartswith": "LIKE %s",
+        "iendswith": "LIKE %s",
+    }
+
+    pattern_esc: str = r"REPLACE(REPLACE(REPLACE({}, '\\', '\\\\'), '%%', '\%%'), '_', '\_')"
+    pattern_ops: dict[str, str] = {
+        "contains": "LIKE BINARY CONCAT('%%', {}, '%%')",
+        "icontains": "LIKE CONCAT('%%', {}, '%%')",
+        "startswith": "LIKE BINARY CONCAT({}, '%%')",
+        "istartswith": "LIKE CONCAT({}, '%%')",
+        "endswith": "LIKE BINARY CONCAT('%%', {})",
+        "iendswith": "LIKE CONCAT('%%', {})",
+    }
+
+    def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
+        """Initialize MySQL DatabaseWrapper with settings dictionary and alias."""
+        BaseDatabaseWrapper.__init__(self, settings_dict, alias=alias)
+        DatabaseWrapperMixin.__init__(self, settings_dict, alias=alias)
+
+    @cached_property
+    def mysql_server_data(self) -> dict[str, Any]:
+        """MySQL server session variables used by Django feature flags."""
+        with self.temporary_connection() as cursor:
+            cursor.execute(
+                "SELECT VERSION(), @@sql_mode, @@default_storage_engine, "
+                "@@sql_auto_is_null, @@lower_case_table_names, "
+                "CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL"
+            )
+            row = cursor.fetchone()
+        if not row:
+            return {
+                "version": "",
+                "sql_mode": "",
+                "default_storage_engine": "InnoDB",
+                "sql_auto_is_null": False,
+                "lower_case_table_names": False,
+                "has_zoneinfo_database": False,
+            }
+        return {
+            "version": row[0],
+            "sql_mode": row[1],
+            "default_storage_engine": row[2],
+            "sql_auto_is_null": bool(row[3]),
+            "lower_case_table_names": bool(row[4]),
+            "has_zoneinfo_database": bool(row[5]),
+        }
+
+    @cached_property
+    def mysql_server_info(self) -> str:
+        """Raw server version string from ``mysql_server_data``."""
+        return str(self.mysql_server_data["version"])
+
+    @cached_property
+    def mysql_version(self) -> tuple[int, ...]:
+        """Parsed ``(major, minor, patch)`` server version tuple."""
+        return self.get_database_version()
+
+    @cached_property
+    def mysql_is_mariadb(self) -> bool:
+        """Whether the connected server reports MariaDB."""
+        return "mariadb" in self.mysql_server_info.lower()
+
+    @cached_property
+    def sql_mode(self) -> set[str]:
+        """Active SQL modes reported by the MySQL server."""
+        raw_mode = self.mysql_server_data["sql_mode"]
+        return set(str(raw_mode).split(",") if raw_mode else ())
+
+    def get_connection_params(self) -> dict[str, Any]:
+        """Build ``MySQLConfig`` from Django ``DATABASES`` settings with escaped credentials and options."""
+        options = dict(self.settings_dict.get("OPTIONS") or {})
+        raw_host = str(self.settings_dict.get("HOST") or "localhost")
+        is_unix = raw_host.startswith("/")
+        host = "localhost" if is_unix else raw_host
+        unix_socket = raw_host if is_unix else options.get("unix_socket")
+        port = int(self.settings_dict.get("PORT") or 3306)
+        name = str(self.settings_dict.get("NAME") or "")
+        user = str(self.settings_dict.get("USER") or "")
+        password = str(self.settings_dict.get("PASSWORD") or "")
+        explicit_dsn = options.get("dsn")
+        if isinstance(explicit_dsn, str) and explicit_dsn.strip():
+            dsn = explicit_dsn.strip()
+        else:
+            quoted_user = quote(user, safe="")
+            quoted_password = quote(password, safe="")
+            quoted_name = quote(name, safe="")
+            auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
+            dsn = f"mysql://{auth}{host}:{port}/{quoted_name}"
+
+        cfg_kwargs: dict[str, Any] = {
+            "dsn": dsn,
+            "host": host,
+            "port": port,
+            "user": user or "root",
+            "password": password,
+            "database": name or "vertebra",
+            "unix_socket": str(unix_socket) if unix_socket else None,
+            "cloud_sql_instance": self.pooler_config.cloud_sql_instance,
+            "broker": self._broker if self._share_pool else None,
+        }
+        ssl_mode = options.get("ssl_mode") or options.get("sslmode")
+        if ssl_mode is not None:
+            cfg_kwargs["ssl_mode"] = str(ssl_mode)
+        ssl_ca = options.get("ssl_ca") or options.get("sslrootcert")
+        if ssl_ca is not None:
+            cfg_kwargs["ssl_ca"] = str(ssl_ca)
+        if options.get("ssl_cert") is not None:
+            cfg_kwargs["ssl_cert"] = str(options["ssl_cert"])
+        if options.get("ssl_key") is not None:
+            cfg_kwargs["ssl_key"] = str(options["ssl_key"])
+        if options.get("connect_timeout") is not None:
+            cfg_kwargs["connect_timeout"] = float(options["connect_timeout"])
+        if options.get("read_timeout") is not None:
+            cfg_kwargs["read_timeout"] = float(options["read_timeout"])
+        if options.get("write_timeout") is not None:
+            cfg_kwargs["write_timeout"] = float(options["write_timeout"])
+        if options.get("charset"):
+            cfg_kwargs["charset"] = str(options["charset"])
+        if options.get("init_command"):
+            cfg_kwargs["init_command"] = str(options["init_command"])
+
+        cfg = MySQLConfig(**cfg_kwargs)
+        return {"config": cfg}
+
+    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+        """Open a native SyncDBAPIConnection using MySQLConfig."""
+        cfg = conn_params["config"]
+        conn = SyncDBAPIConnection(cfg)
+        conn.autocommit = True
+        return conn
+
+    def create_cursor(self, name: str | None = None) -> Any:
+        """Create and return a DBAPI cursor translating %s to ? placeholders."""
+        _ = name
+        if self.connection is None:
+            msg = "Database connection is not open"
+            raise self.Database.InterfaceError(msg)
+        return MySQLCursorWrapper(self.connection.cursor())
+
+    def get_database_version(self) -> tuple[int, ...]:
+        """Query the connected MySQL/MariaDB server version and parse ``(major, minor, patch)``."""
+        with self.temporary_connection() as cursor:
+            cursor.execute("SELECT VERSION()")
+            row = cursor.fetchone()
+        version_str = str(row[0]) if row and row[0] is not None else ""
+        match = _SERVER_VERSION_RE.search(version_str)
+        if match is None:
+            msg = f"Unable to determine MySQL version from version string {version_str!r}"
+            raise ValueError(msg)
+        return tuple(int(part) for part in match.groups())
+
+
 _SERVER_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
@@ -186,233 +418,4 @@ def _format_to_qmark(sql: str) -> str:
     return translated
 
 
-class MySQLCursorWrapper(_FormatCursorWrapper):
-    """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
-
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with translated placeholders."""
-        translated = _format_to_qmark(query) if args is not None else query
-        return self.cursor.execute(translated, args or ())
-
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with translated placeholders."""
-        translated = _format_to_qmark(query)
-        return self.cursor.executemany(translated, args)
-
-
-class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
-    """Django MySQL database wrapper backed by Vertebra native driver and LeaseBroker."""
-
-    vendor: str = "mysql"
-    display_name: str = "MySQL (Vertebra)"
-    Database: Any = SyncDBAPIModule(paramstyle="format")
-    SchemaEditorClass = MySQLDatabaseSchemaEditor
-    client_class = MySQLDatabaseClient
-    creation_class = MySQLDatabaseCreation
-    features_class = MySQLDatabaseFeatures
-    introspection_class = _MySQLIntrospection
-    ops_class = MySQLDatabaseOperations
-    validation_class = MySQLDatabaseValidation
-
-    data_types: dict[str, str] = {
-        "AutoField": "integer AUTO_INCREMENT",
-        "BigAutoField": "bigint AUTO_INCREMENT",
-        "BinaryField": "longblob",
-        "BooleanField": "bool",
-        "CharField": "varchar(%(max_length)s)",
-        "DateField": "date",
-        "DateTimeField": "datetime(6)",
-        "DecimalField": "numeric(%(max_digits)s, %(decimal_places)s)",
-        "DurationField": "bigint",
-        "FileField": "varchar(%(max_length)s)",
-        "FilePathField": "varchar(%(max_length)s)",
-        "FloatField": "double precision",
-        "IntegerField": "integer",
-        "BigIntegerField": "bigint",
-        "IPAddressField": "char(15)",
-        "GenericIPAddressField": "char(39)",
-        "JSONField": "json",
-        "PositiveBigIntegerField": "bigint UNSIGNED",
-        "PositiveIntegerField": "integer UNSIGNED",
-        "PositiveSmallIntegerField": "smallint UNSIGNED",
-        "SlugField": "varchar(%(max_length)s)",
-        "SmallAutoField": "smallint AUTO_INCREMENT",
-        "SmallIntegerField": "smallint",
-        "TextField": "longtext",
-        "TimeField": "time(6)",
-        "UUIDField": "char(32)",
-    }
-
-    _limited_data_types: tuple[str, ...] = (
-        "tinyblob",
-        "blob",
-        "mediumblob",
-        "longblob",
-        "tinytext",
-        "text",
-        "mediumtext",
-        "longtext",
-        "json",
-    )
-
-    operators: dict[str, str] = {
-        "exact": "= %s",
-        "iexact": "LIKE %s",
-        "contains": "LIKE BINARY %s",
-        "icontains": "LIKE %s",
-        "gt": "> %s",
-        "gte": ">= %s",
-        "lt": "< %s",
-        "lte": "<= %s",
-        "startswith": "LIKE BINARY %s",
-        "endswith": "LIKE BINARY %s",
-        "istartswith": "LIKE %s",
-        "iendswith": "LIKE %s",
-    }
-
-    pattern_esc: str = r"REPLACE(REPLACE(REPLACE({}, '\\', '\\\\'), '%%', '\%%'), '_', '\_')"
-    pattern_ops: dict[str, str] = {
-        "contains": "LIKE BINARY CONCAT('%%', {}, '%%')",
-        "icontains": "LIKE CONCAT('%%', {}, '%%')",
-        "startswith": "LIKE BINARY CONCAT({}, '%%')",
-        "istartswith": "LIKE CONCAT({}, '%%')",
-        "endswith": "LIKE BINARY CONCAT('%%', {})",
-        "iendswith": "LIKE CONCAT('%%', {})",
-    }
-
-    def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
-        """Initialize MySQL DatabaseWrapper with settings dictionary and alias."""
-        BaseDatabaseWrapper.__init__(self, settings_dict, alias=alias)
-        DatabaseWrapperMixin.__init__(self, settings_dict, alias=alias)
-
-    def get_connection_params(self) -> dict[str, Any]:
-        """Build ``MySQLConfig`` from Django ``DATABASES`` settings with escaped credentials and options."""
-        options = dict(self.settings_dict.get("OPTIONS") or {})
-        raw_host = str(self.settings_dict.get("HOST") or "localhost")
-        is_unix = raw_host.startswith("/")
-        host = "localhost" if is_unix else raw_host
-        unix_socket = raw_host if is_unix else options.get("unix_socket")
-        port = int(self.settings_dict.get("PORT") or 3306)
-        name = str(self.settings_dict.get("NAME") or "")
-        user = str(self.settings_dict.get("USER") or "")
-        password = str(self.settings_dict.get("PASSWORD") or "")
-        explicit_dsn = options.get("dsn")
-        if isinstance(explicit_dsn, str) and explicit_dsn.strip():
-            dsn = explicit_dsn.strip()
-        else:
-            quoted_user = quote(user, safe="")
-            quoted_password = quote(password, safe="")
-            quoted_name = quote(name, safe="")
-            auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
-            dsn = f"mysql://{auth}{host}:{port}/{quoted_name}"
-
-        cfg_kwargs: dict[str, Any] = {
-            "dsn": dsn,
-            "host": host,
-            "port": port,
-            "user": user or "root",
-            "password": password,
-            "database": name or "vertebra",
-            "unix_socket": str(unix_socket) if unix_socket else None,
-            "cloud_sql_instance": self.pooler_config.cloud_sql_instance,
-            "broker": self._broker if self._share_pool else None,
-        }
-        ssl_mode = options.get("ssl_mode") or options.get("sslmode")
-        if ssl_mode is not None:
-            cfg_kwargs["ssl_mode"] = str(ssl_mode)
-        ssl_ca = options.get("ssl_ca") or options.get("sslrootcert")
-        if ssl_ca is not None:
-            cfg_kwargs["ssl_ca"] = str(ssl_ca)
-        if options.get("ssl_cert") is not None:
-            cfg_kwargs["ssl_cert"] = str(options["ssl_cert"])
-        if options.get("ssl_key") is not None:
-            cfg_kwargs["ssl_key"] = str(options["ssl_key"])
-        if options.get("connect_timeout") is not None:
-            cfg_kwargs["connect_timeout"] = float(options["connect_timeout"])
-        if options.get("read_timeout") is not None:
-            cfg_kwargs["read_timeout"] = float(options["read_timeout"])
-        if options.get("write_timeout") is not None:
-            cfg_kwargs["write_timeout"] = float(options["write_timeout"])
-        if options.get("charset"):
-            cfg_kwargs["charset"] = str(options["charset"])
-        if options.get("init_command"):
-            cfg_kwargs["init_command"] = str(options["init_command"])
-
-        cfg = MySQLConfig(**cfg_kwargs)
-        return {"config": cfg}
-
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
-        """Open a native SyncDBAPIConnection using MySQLConfig."""
-        cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
-        conn.autocommit = True
-        return conn
-
-    def create_cursor(self, name: str | None = None) -> Any:
-        """Create and return a DBAPI cursor translating %s to ? placeholders."""
-        _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return MySQLCursorWrapper(self.connection.cursor())
-
-    def get_database_version(self) -> tuple[int, ...]:
-        """Query the connected MySQL/MariaDB server version and parse ``(major, minor, patch)``."""
-        with self.temporary_connection() as cursor:
-            cursor.execute("SELECT VERSION()")
-            row = cursor.fetchone()
-        version_str = str(row[0]) if row and row[0] is not None else ""
-        match = _SERVER_VERSION_RE.search(version_str)
-        if match is None:
-            msg = f"Unable to determine MySQL version from version string {version_str!r}"
-            raise ValueError(msg)
-        return tuple(int(part) for part in match.groups())
-
-    @cached_property
-    def mysql_server_data(self) -> dict[str, Any]:
-        """Fetch MySQL server session variables used by Django feature flags."""
-        with self.temporary_connection() as cursor:
-            cursor.execute(
-                "SELECT VERSION(), @@sql_mode, @@default_storage_engine, "
-                "@@sql_auto_is_null, @@lower_case_table_names, "
-                "CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL"
-            )
-            row = cursor.fetchone()
-        if not row:
-            return {
-                "version": "",
-                "sql_mode": "",
-                "default_storage_engine": "InnoDB",
-                "sql_auto_is_null": False,
-                "lower_case_table_names": False,
-                "has_zoneinfo_database": False,
-            }
-        return {
-            "version": row[0],
-            "sql_mode": row[1],
-            "default_storage_engine": row[2],
-            "sql_auto_is_null": bool(row[3]),
-            "lower_case_table_names": bool(row[4]),
-            "has_zoneinfo_database": bool(row[5]),
-        }
-
-    @cached_property
-    def mysql_server_info(self) -> str:
-        """Return the raw server version string from ``mysql_server_data``."""
-        return str(self.mysql_server_data["version"])
-
-    @cached_property
-    def mysql_version(self) -> tuple[int, ...]:
-        """Return the parsed ``(major, minor, patch)`` server version tuple."""
-        return self.get_database_version()
-
-    @cached_property
-    def mysql_is_mariadb(self) -> bool:
-        """Return True when the connected server reports MariaDB."""
-        return "mariadb" in self.mysql_server_info.lower()
-
-    @cached_property
-    def sql_mode(self) -> set[str]:
-        """Return active SQL modes reported by the MySQL server."""
-        raw_mode = self.mysql_server_data["sql_mode"]
-        return set(str(raw_mode).split(",") if raw_mode else ())
+DatabaseWrapper.introspection_class = _MySQLIntrospection

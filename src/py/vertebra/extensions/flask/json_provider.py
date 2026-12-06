@@ -1,4 +1,4 @@
-"""High-throughput msgspec JSONProvider for Flask applications."""
+"""Msgspec JSONProvider for Flask applications."""
 
 from __future__ import annotations
 
