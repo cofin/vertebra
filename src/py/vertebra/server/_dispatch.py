@@ -604,16 +604,6 @@ def _compile_handler_spec_core(
     seed_request = (
         route_registry is not None and Request in route_registry.providers and route_registry.providers[Request].is_seed
     )
-    seed_principal = (
-        route_registry is not None
-        and Principal in route_registry.providers
-        and route_registry.providers[Principal].is_seed
-    )
-    seed_security_context = (
-        route_registry is not None
-        and SecurityContext in route_registry.providers
-        and route_registry.providers[SecurityContext].is_seed
-    )
     app_scope_index = bound_app_ctx.scope_index if bound_app_ctx is not None else None
     app_provider_keys = bound_app_ctx.registry.providers if bound_app_ctx is not None else None
     can_use_sync_fast = (
@@ -644,7 +634,7 @@ def _compile_handler_spec_core(
     if not has_async_di and not has_gen_di:
 
         def _resolve_sync_args(
-            request: Any,
+            request: Request,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _compiled_params: RequestParams | None = compiled_params,
             _read_path_params: Callable[[Any], dict[str, Any]] | None = path_extractor,
@@ -655,8 +645,6 @@ def _compile_handler_spec_core(
             _has_di: bool = has_di_params,
             _can_fast: bool = can_use_sync_fast,
             _seed_req: bool = seed_request,
-            _seed_prin: bool = seed_principal,
-            _seed_sec: bool = seed_security_context,
         ) -> tuple[Any, ...]:
             path_map: Mapping[str, Any] = (
                 _read_path_params(request) if _read_path_params is not None else _EMPTY_PARAM_MAP
@@ -668,12 +656,7 @@ def _compile_handler_spec_core(
             )
             if not _has_di and not has_di_context_param or _registry is None:
                 return tuple(_assemble_non_di_args(_plans, request, validated, _app_ctx))
-            req_seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                seed_principal=_seed_prin,
-                seed_security_context=_seed_sec,
-            )
+            req_seeds = _build_request_seeds(request, seed_request=_seed_req)
             if _can_fast:
                 return tuple(
                     _assemble_sync_fast_args(
@@ -724,7 +707,7 @@ def _compile_handler_spec_core(
     if handler_is_async and not has_di_params and not has_di_context_param and not guards:
 
         def _invoke_async_no_di_flat(
-            request: Any,
+            request: Request,
             _h: Any = handler,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _compiled_params: RequestParams | None = compiled_params,
@@ -756,7 +739,7 @@ def _compile_handler_spec_core(
     if not effective_is_async and can_use_sync_fast:
 
         def _invoke_sync_fast(
-            request: Any,
+            request: Request,
             _h: Any = handler,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _compiled_params: RequestParams | None = compiled_params,
@@ -772,52 +755,42 @@ def _compile_handler_spec_core(
             _handler_scope_idx: int | None = handler_scope_index,
             _has_di: bool = has_di_params,
             _seed_req: bool = seed_request,
-            _seed_prin: bool = seed_principal,
-            _seed_sec: bool = seed_security_context,
         ) -> Any:
             if _guards:
-                try:
-                    cached_path: Mapping[str, Any] | None = None
-                    if _guard_params is not None:
-                        cached_path = _read_guard_path(request) if _read_guard_path is not None else _EMPTY_PARAM_MAP
-                        guard_validated: dict[ParamKey, Any] = _guard_params.extract_and_validate(request, cached_path)
+                cached_path: Mapping[str, Any] | None = None
+                if _guard_params is not None:
+                    cached_path = _read_guard_path(request) if _read_guard_path is not None else _EMPTY_PARAM_MAP
+                    guard_validated: dict[ParamKey, Any] = _guard_params.extract_and_validate(request, cached_path)
+                else:
+                    guard_validated = {}
+                _enforce_guards_sync(_guards, request, None, guard_validated, _app_ctx)
+                if _deferred_params is not None:
+                    if cached_path is None:
+                        cached_path = (
+                            _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
+                        )
+                    deferred_validated = _deferred_params.extract_and_validate(request, cached_path)
+                    if guard_validated:
+                        validated: Mapping[ParamKey, Any] = {**guard_validated, **deferred_validated}
                     else:
-                        guard_validated = {}
-                    _enforce_guards_sync(_guards, request, None, guard_validated, _app_ctx)
-                    if _deferred_params is not None:
-                        if cached_path is None:
-                            cached_path = (
-                                _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
-                            )
-                        deferred_validated = _deferred_params.extract_and_validate(request, cached_path)
-                        if guard_validated:
-                            validated: Mapping[ParamKey, Any] = {**guard_validated, **deferred_validated}
-                        else:
-                            validated = deferred_validated
-                    else:
-                        validated = guard_validated if guard_validated else _EMPTY_VALIDATED_PARAMS
-                    if not _has_di or _registry is None:
-                        call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
-                        return _h(*call_args)
-                    req_seeds = _build_request_seeds(
-                        request,
-                        seed_request=_seed_req,
-                        seed_principal=_seed_prin,
-                        seed_security_context=_seed_sec,
-                    )
-                    call_args = _assemble_sync_fast_args(
-                        _plans,
-                        request,
-                        validated,
-                        _registry,
-                        _app_ctx,
-                        req_seeds,
-                        _req_scope_idx,
-                        _handler_scope_idx,
-                    )
+                        validated = deferred_validated
+                else:
+                    validated = guard_validated if guard_validated else _EMPTY_VALIDATED_PARAMS
+                if not _has_di or _registry is None:
+                    call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
                     return _h(*call_args)
-                finally:
-                    _close_request_uploads_sync(request)
+                req_seeds = _build_request_seeds(request, seed_request=_seed_req)
+                call_args = _assemble_sync_fast_args(
+                    _plans,
+                    request,
+                    validated,
+                    _registry,
+                    _app_ctx,
+                    req_seeds,
+                    _req_scope_idx,
+                    _handler_scope_idx,
+                )
+                return _h(*call_args)
 
             path_map: Mapping[str, Any] = (
                 _read_path_params(request) if _read_path_params is not None else _EMPTY_PARAM_MAP
@@ -830,12 +803,7 @@ def _compile_handler_spec_core(
             if not _has_di or _registry is None:
                 call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
                 return _h(*call_args)
-            req_seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                seed_principal=_seed_prin,
-                seed_security_context=_seed_sec,
-            )
+            req_seeds = _build_request_seeds(request, seed_request=_seed_req)
             call_args = _assemble_sync_fast_args(
                 _plans,
                 request,
@@ -862,7 +830,7 @@ def _compile_handler_spec_core(
     if not effective_is_async:
 
         def _invoke_sync_scoped(
-            request: Any,
+            request: Request,
             _h: Any = handler,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _compiled_params: RequestParams | None = compiled_params,
@@ -877,141 +845,7 @@ def _compile_handler_spec_core(
             _req_scope_idx: int | None = req_scope_index,
             _handler_scope_idx: int | None = handler_scope_index,
             _seed_req: bool = seed_request,
-            _seed_prin: bool = seed_principal,
-            _seed_sec: bool = seed_security_context,
         ) -> Any:
-            try:
-                cached_path: Mapping[str, Any] | None = None
-                if _guards:
-                    if _guard_params is not None:
-                        cached_path = _read_guard_path(request) if _read_guard_path is not None else _EMPTY_PARAM_MAP
-                        validated: dict[ParamKey, Any] = _guard_params.extract_and_validate(request, cached_path)
-                    else:
-                        validated = {}
-                elif _compiled_params is not None:
-                    cached_path = _read_path_params(request) if _read_path_params is not None else _EMPTY_PARAM_MAP
-                    validated = _compiled_params.extract_and_validate(request, cached_path)
-                else:
-                    validated = {}
-
-                if _registry is None:
-                    if _guards:
-                        _enforce_guards_sync(_guards, request, None, validated, _app_ctx)
-                        if _deferred_params is not None:
-                            if cached_path is None:
-                                cached_path = (
-                                    _read_deferred_path(request)
-                                    if _read_deferred_path is not None
-                                    else _EMPTY_PARAM_MAP
-                                )
-                            validated.update(_deferred_params.extract_and_validate(request, cached_path))
-                    call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
-                    return _h(*call_args)
-
-                req_seeds = _build_request_seeds(
-                    request,
-                    seed_request=_seed_req,
-                    seed_principal=_seed_prin,
-                    seed_security_context=_seed_sec,
-                )
-                if _req_scope_idx is not None:
-                    with DIContext(
-                        _registry,
-                        "request",
-                        parent=_app_ctx,
-                        seeds=req_seeds,
-                        request_params=validated,
-                        scope_index=_req_scope_idx,
-                        allow_lazy_seeds=True,
-                    ) as req_ctx:
-                        if _guards:
-                            _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
-                            _seed_post_guard_request_attrs(
-                                req_ctx,
-                                request,
-                                seed_principal=_seed_prin,
-                                seed_security_context=_seed_sec,
-                            )
-                            if _deferred_params is not None:
-                                if cached_path is None:
-                                    cached_path = (
-                                        _read_deferred_path(request)
-                                        if _read_deferred_path is not None
-                                        else _EMPTY_PARAM_MAP
-                                    )
-                                deferred_vals = _deferred_params.extract_and_validate(request, cached_path)
-                                validated.update(deferred_vals)
-                                req_ctx.update_request_params(deferred_vals)
-                        if _handler_scope_idx is not None:
-                            with DIContext(
-                                _registry,
-                                "handler",
-                                parent=req_ctx,
-                                scope_index=_handler_scope_idx,
-                                allow_lazy_seeds=True,
-                            ) as handler_ctx:
-                                call_args = _assemble_scoped_sync_args(_plans, request, validated, handler_ctx)
-                                return _h(*call_args)
-                        call_args = _assemble_scoped_sync_args(_plans, request, validated, req_ctx)
-                        return _h(*call_args)
-
-                if _guards:
-                    _enforce_guards_sync(_guards, request, _app_ctx, validated, _app_ctx)
-                    if _deferred_params is not None:
-                        if cached_path is None:
-                            cached_path = (
-                                _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
-                            )
-                        validated.update(_deferred_params.extract_and_validate(request, cached_path))
-                if _handler_scope_idx is not None:
-                    with DIContext(
-                        _registry,
-                        "handler",
-                        parent=_app_ctx,
-                        request_params=validated,
-                        scope_index=_handler_scope_idx,
-                        allow_lazy_seeds=True,
-                    ) as handler_ctx:
-                        call_args = _assemble_scoped_sync_args(_plans, request, validated, handler_ctx)
-                        return _h(*call_args)
-                call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
-                return _h(*call_args)
-            finally:
-                if _guards:
-                    _close_request_uploads_sync(request)
-
-        return HandlerSpec(
-            has_params=has_params,
-            is_async=False,
-            param_names=params,
-            invoker=_invoke_sync_scoped,
-            sync_to_thread=resolved_sync_to_thread,
-            status_code=status_code,
-            exception_context=route_exception_context,
-            arg_resolver=arg_resolver,
-        )
-
-    async def _invoke_compiled_async(
-        request: Any,
-        _h: Any = handler,
-        _h_is_async: bool = handler_is_async,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _compiled_params: RequestParams | None = compiled_params,
-        _guard_params: RequestParams | None = guard_compiled_params,
-        _deferred_params: RequestParams | None = deferred_compiled_params,
-        _read_path_params: Callable[[Any], dict[str, Any]] | None = path_extractor,
-        _read_guard_path: Callable[[Any], dict[str, Any]] | None = guard_path_extractor,
-        _read_deferred_path: Callable[[Any], dict[str, Any]] | None = deferred_path_extractor,
-        _guards: tuple[_GuardPlan, ...] = guard_plans,
-        _registry: DIRegistry | None = route_registry,
-        _app_ctx: DIContext | None = bound_app_ctx,
-        _req_scope_idx: int | None = req_scope_index,
-        _handler_scope_idx: int | None = handler_scope_index,
-        _seed_req: bool = seed_request,
-        _seed_prin: bool = seed_principal,
-        _seed_sec: bool = seed_security_context,
-    ) -> Any:
-        try:
             cached_path: Mapping[str, Any] | None = None
             if _guards:
                 if _guard_params is not None:
@@ -1027,7 +861,7 @@ def _compile_handler_spec_core(
 
             if _registry is None:
                 if _guards:
-                    await _enforce_guards_async(_guards, request, None, validated, _app_ctx)
+                    _enforce_guards_sync(_guards, request, None, validated, _app_ctx)
                     if _deferred_params is not None:
                         if cached_path is None:
                             cached_path = (
@@ -1035,17 +869,11 @@ def _compile_handler_spec_core(
                             )
                         validated.update(_deferred_params.extract_and_validate(request, cached_path))
                 call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
-                result = _h(*call_args)
-                return await result if _h_is_async or inspect.isawaitable(result) else result
+                return _h(*call_args)
 
-            req_seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                seed_principal=_seed_prin,
-                seed_security_context=_seed_sec,
-            )
+            req_seeds = _build_request_seeds(request, seed_request=_seed_req)
             if _req_scope_idx is not None:
-                async with DIContext(
+                with DIContext(
                     _registry,
                     "request",
                     parent=_app_ctx,
@@ -1055,13 +883,7 @@ def _compile_handler_spec_core(
                     allow_lazy_seeds=True,
                 ) as req_ctx:
                     if _guards:
-                        await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
-                        _seed_post_guard_request_attrs(
-                            req_ctx,
-                            request,
-                            seed_principal=_seed_prin,
-                            seed_security_context=_seed_sec,
-                        )
+                        _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
                         if _deferred_params is not None:
                             if cached_path is None:
                                 cached_path = (
@@ -1073,22 +895,20 @@ def _compile_handler_spec_core(
                             validated.update(deferred_vals)
                             req_ctx.update_request_params(deferred_vals)
                     if _handler_scope_idx is not None:
-                        async with DIContext(
+                        with DIContext(
                             _registry,
                             "handler",
                             parent=req_ctx,
                             scope_index=_handler_scope_idx,
                             allow_lazy_seeds=True,
                         ) as handler_ctx:
-                            call_args = await _assemble_scoped_async_args(_plans, request, validated, handler_ctx)
-                            result = _h(*call_args)
-                            return await result if _h_is_async or inspect.isawaitable(result) else result
-                    call_args = await _assemble_scoped_async_args(_plans, request, validated, req_ctx)
-                    result = _h(*call_args)
-                    return await result if _h_is_async or inspect.isawaitable(result) else result
+                            call_args = _assemble_scoped_sync_args(_plans, request, validated, handler_ctx)
+                            return _h(*call_args)
+                    call_args = _assemble_scoped_sync_args(_plans, request, validated, req_ctx)
+                    return _h(*call_args)
 
             if _guards:
-                await _enforce_guards_async(_guards, request, _app_ctx, validated, _app_ctx)
+                _enforce_guards_sync(_guards, request, _app_ctx, validated, _app_ctx)
                 if _deferred_params is not None:
                     if cached_path is None:
                         cached_path = (
@@ -1096,7 +916,7 @@ def _compile_handler_spec_core(
                         )
                     validated.update(_deferred_params.extract_and_validate(request, cached_path))
             if _handler_scope_idx is not None:
-                async with DIContext(
+                with DIContext(
                     _registry,
                     "handler",
                     parent=_app_ctx,
@@ -1104,15 +924,123 @@ def _compile_handler_spec_core(
                     scope_index=_handler_scope_idx,
                     allow_lazy_seeds=True,
                 ) as handler_ctx:
-                    call_args = await _assemble_scoped_async_args(_plans, request, validated, handler_ctx)
-                    result = _h(*call_args)
-                    return await result if _h_is_async or inspect.isawaitable(result) else result
+                    call_args = _assemble_scoped_sync_args(_plans, request, validated, handler_ctx)
+                    return _h(*call_args)
+            call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
+            return _h(*call_args)
+
+        return HandlerSpec(
+            has_params=has_params,
+            is_async=False,
+            param_names=params,
+            invoker=_invoke_sync_scoped,
+            sync_to_thread=resolved_sync_to_thread,
+            status_code=status_code,
+            exception_context=route_exception_context,
+            arg_resolver=arg_resolver,
+        )
+
+    async def _invoke_compiled_async(
+        request: Request,
+        _h: Any = handler,
+        _h_is_async: bool = handler_is_async,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _compiled_params: RequestParams | None = compiled_params,
+        _guard_params: RequestParams | None = guard_compiled_params,
+        _deferred_params: RequestParams | None = deferred_compiled_params,
+        _read_path_params: Callable[[Any], dict[str, Any]] | None = path_extractor,
+        _read_guard_path: Callable[[Any], dict[str, Any]] | None = guard_path_extractor,
+        _read_deferred_path: Callable[[Any], dict[str, Any]] | None = deferred_path_extractor,
+        _guards: tuple[_GuardPlan, ...] = guard_plans,
+        _registry: DIRegistry | None = route_registry,
+        _app_ctx: DIContext | None = bound_app_ctx,
+        _req_scope_idx: int | None = req_scope_index,
+        _handler_scope_idx: int | None = handler_scope_index,
+        _seed_req: bool = seed_request,
+    ) -> Any:
+        cached_path: Mapping[str, Any] | None = None
+        if _guards:
+            if _guard_params is not None:
+                cached_path = _read_guard_path(request) if _read_guard_path is not None else _EMPTY_PARAM_MAP
+                validated: dict[ParamKey, Any] = _guard_params.extract_and_validate(request, cached_path)
+            else:
+                validated = {}
+        elif _compiled_params is not None:
+            cached_path = _read_path_params(request) if _read_path_params is not None else _EMPTY_PARAM_MAP
+            validated = _compiled_params.extract_and_validate(request, cached_path)
+        else:
+            validated = {}
+
+        if _registry is None:
+            if _guards:
+                await _enforce_guards_async(_guards, request, None, validated, _app_ctx)
+                if _deferred_params is not None:
+                    if cached_path is None:
+                        cached_path = (
+                            _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
+                        )
+                    validated.update(_deferred_params.extract_and_validate(request, cached_path))
             call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
             result = _h(*call_args)
             return await result if _h_is_async or inspect.isawaitable(result) else result
-        finally:
-            if _guards:
-                await _close_request_uploads_async(request)
+
+        req_seeds = _build_request_seeds(request, seed_request=_seed_req)
+        if _req_scope_idx is not None:
+            async with DIContext(
+                _registry,
+                "request",
+                parent=_app_ctx,
+                seeds=req_seeds,
+                request_params=validated,
+                scope_index=_req_scope_idx,
+                allow_lazy_seeds=True,
+            ) as req_ctx:
+                if _guards:
+                    await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
+                    if _deferred_params is not None:
+                        if cached_path is None:
+                            cached_path = (
+                                _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
+                            )
+                        deferred_vals = _deferred_params.extract_and_validate(request, cached_path)
+                        validated.update(deferred_vals)
+                        req_ctx.update_request_params(deferred_vals)
+                if _handler_scope_idx is not None:
+                    async with DIContext(
+                        _registry,
+                        "handler",
+                        parent=req_ctx,
+                        scope_index=_handler_scope_idx,
+                        allow_lazy_seeds=True,
+                    ) as handler_ctx:
+                        call_args = await _assemble_scoped_async_args(_plans, request, validated, handler_ctx)
+                        result = _h(*call_args)
+                        return await result if _h_is_async or inspect.isawaitable(result) else result
+                call_args = await _assemble_scoped_async_args(_plans, request, validated, req_ctx)
+                result = _h(*call_args)
+                return await result if _h_is_async or inspect.isawaitable(result) else result
+
+        if _guards:
+            await _enforce_guards_async(_guards, request, _app_ctx, validated, _app_ctx)
+            if _deferred_params is not None:
+                if cached_path is None:
+                    cached_path = _read_deferred_path(request) if _read_deferred_path is not None else _EMPTY_PARAM_MAP
+                validated.update(_deferred_params.extract_and_validate(request, cached_path))
+        if _handler_scope_idx is not None:
+            async with DIContext(
+                _registry,
+                "handler",
+                parent=_app_ctx,
+                request_params=validated,
+                scope_index=_handler_scope_idx,
+                allow_lazy_seeds=True,
+            ) as handler_ctx:
+                call_args = await _assemble_scoped_async_args(_plans, request, validated, handler_ctx)
+                result = _h(*call_args)
+                return await result if _h_is_async or inspect.isawaitable(result) else result
+        call_args = _assemble_non_di_args(_plans, request, validated, _app_ctx)
+        result = _h(*call_args)
+        return await result if _h_is_async or inspect.isawaitable(result) else result
 
     return HandlerSpec(
         has_params=has_params,
@@ -1170,7 +1098,7 @@ def _materialize_response(raw: Any, request_id: int, status_code: int) -> Respon
     )
 
 
-def _run_before_send_sync(response: Any, request: Any, ctx: ExceptionDispatchContext) -> Any:
+def _run_before_send_sync(response: Any, request: Request | _AsyncErrorStub, ctx: ExceptionDispatchContext) -> Any:
     """Run before_send hooks on a successful response, routing hook failures through the exception policy."""
     try:
         return apply_before_send_sync(response, request, ctx.before_send)
@@ -1184,7 +1112,11 @@ def _run_before_send_sync(response: Any, request: Any, ctx: ExceptionDispatchCon
         )
 
 
-async def _run_before_send_async(response: Any, request: Any, ctx: ExceptionDispatchContext) -> Any:
+async def _run_before_send_async(
+    response: Any,
+    request: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+) -> Any:
     """Await before_send hooks on a successful response, routing hook failures through the exception policy."""
     try:
         return await apply_before_send_async(response, request, ctx.before_send)
@@ -1200,7 +1132,7 @@ async def _run_before_send_async(response: Any, request: Any, ctx: ExceptionDisp
 
 async def _submit_before_send_async(
     response: Any,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
 ) -> None:
@@ -1210,7 +1142,7 @@ async def _submit_before_send_async(
 
 def _submit_with_before_send(
     raw: Any,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     request_id: int,
     status_code: int,
     ctx: ExceptionDispatchContext,
@@ -1227,7 +1159,7 @@ def _submit_with_before_send(
 
 async def _submit_exception_async(
     exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
 ) -> None:
@@ -1237,7 +1169,7 @@ async def _submit_exception_async(
 
 def _submit_exception(
     exc: Exception,
-    request: Any,
+    request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
     scheduler: EventLoopPool | None,
@@ -1319,7 +1251,7 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
     return default_status
 
 
-def _notify_direct_submit(ctx: ExceptionDispatchContext, request: Any, status_code: int) -> None:
+def _notify_direct_submit(ctx: ExceptionDispatchContext, request: Request | _AsyncErrorStub, status_code: int) -> None:
     """Notify before_send hooks that opt into direct-submit completion cleanup."""
     for hook in ctx.before_send:
         on_direct = getattr(hook, "on_direct_submit", None)
@@ -1407,7 +1339,7 @@ def _submit_coerced(
 async def _await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
-    err_target: Any,
+    err_target: Request | _AsyncErrorStub,
     active_submit: Callable[[Any], None],
     active_submit_raw: Callable[..., None] | None,
     status_code: int = 200,
@@ -1467,15 +1399,15 @@ async def _await_async_item(
 class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
     """Result of partitioning a batch into dispatch groups."""
 
-    sync_native: list[tuple[int, Any, HandlerSpec]] = msgspec.field(default_factory=list)
+    sync_native: list[tuple[int, Request, HandlerSpec]] = msgspec.field(default_factory=list)
     """Inline synchronous native handlers `(batch_index, request, spec)`."""
-    sync_thread: list[tuple[int, Any, HandlerSpec]] = msgspec.field(default_factory=list)
+    sync_thread: list[tuple[int, Request, HandlerSpec]] = msgspec.field(default_factory=list)
     """Thread-pool offloaded synchronous handlers `(batch_index, request, spec)`."""
-    async_native: list[tuple[int, Any, HandlerSpec]] = msgspec.field(default_factory=list)
+    async_native: list[tuple[int, Request, HandlerSpec]] = msgspec.field(default_factory=list)
     """Asynchronous native coroutine handlers `(batch_index, request, spec)`."""
-    mounts: dict[str, list[tuple[int, Any]]] = msgspec.field(default_factory=dict)
+    mounts: dict[str, list[tuple[int, Request]]] = msgspec.field(default_factory=dict)
     """Mounted ASGI/RSGI/WSGI sub-application requests keyed by mount path prefix."""
-    unmatched: list[tuple[int, Any]] = msgspec.field(default_factory=list)
+    unmatched: list[tuple[int, Request]] = msgspec.field(default_factory=list)
     """Requests with no matching route or mount `(batch_index, request)`."""
 
 
@@ -1586,7 +1518,7 @@ def dispatch_batch(
         if use_native_batch_submit:
             append_raw = raw_batch.append
             for _idx, request, spec in partitioned.sync_native:
-                req_id = getattr(request, "request_id", 0)
+                req_id = request.request_id
                 status = spec.status_code
                 route_ctx = spec.exception_context
                 effective_ctx = (
@@ -1633,7 +1565,7 @@ def dispatch_batch(
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
         else:
             for _idx, request, spec in partitioned.sync_native:
-                req_id = getattr(request, "request_id", 0)
+                req_id = request.request_id
                 route_ctx = spec.exception_context
                 effective_ctx = (
                     dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
@@ -1680,11 +1612,11 @@ def dispatch_batch(
             thread_ctx = dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
 
             def _dispatch_sync_item(
-                req: Any = request,
+                req: Request = request,
                 s: HandlerSpec = spec,
                 ctx: ExceptionDispatchContext = thread_ctx,
             ) -> None:
-                req_id = getattr(req, "request_id", 0)
+                req_id = req.request_id
                 try:
                     raw = s.invoker(req)
                     if ctx.before_send and _runs_before_send(raw):
@@ -1723,7 +1655,7 @@ def dispatch_batch(
         native_items: list[tuple[int, Any, int]] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
-            req_id = getattr(request, "request_id", 0)
+            req_id = request.request_id
             route_ctx = spec.exception_context
             effective_ctx = dispatch_ctx if route_ctx is None else _resolve_exception_context(dispatch_ctx, route_ctx)
             try:
@@ -1733,13 +1665,11 @@ def dispatch_batch(
                 continue
             has_custom_pipeline = effective_ctx.has_custom_pipeline
             if native_eligible and not has_custom_pipeline:
-                stub = _AsyncErrorStub(req_id, getattr(request, "method", "-"), getattr(request, "path", "-"))
+                stub = _AsyncErrorStub(req_id, request.method, request.path)
                 native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code))
                 continue
-            err_target = (
-                request
-                if has_custom_pipeline
-                else _AsyncErrorStub(req_id, getattr(request, "method", "-"), getattr(request, "path", "-"))
+            err_target: Request | _AsyncErrorStub = (
+                request if has_custom_pipeline else _AsyncErrorStub(req_id, request.method, request.path)
             )
             async_coros.append(
                 _await_async_item(
@@ -1780,12 +1710,12 @@ def dispatch_batch(
                     for _idx, request in entries:
 
                         async def _dispatch_rsgi_item(
-                            req: Any = request,
+                            req: Request = request,
                             a: Any = adapter,
                         ) -> None:
                             try:
                                 raw = await a.run_single(req)
-                                _submit_coerced(raw, getattr(req, "request_id", 0), active_submit, active_submit_raw)
+                                _submit_coerced(raw, req.request_id, active_submit, active_submit_raw)
                             except Exception as exc:
                                 active_submit(
                                     await handle_exception_async(
@@ -1829,10 +1759,10 @@ def dispatch_batch(
                 _submit_exception(NotFoundException(), request, dispatch_ctx, active_submit, scheduler)
         elif use_native_batch_submit:
             for _idx, request in partitioned.unmatched:
-                raw_batch.append((getattr(request, "request_id", 0), 404, b"not found"))
+                raw_batch.append((request.request_id, 404, b"not found"))
         else:
             for _idx, request in partitioned.unmatched:
-                req_id = getattr(request, "request_id", 0)
+                req_id = request.request_id
                 if active_submit_raw is not None:
                     active_submit_raw(req_id, 404, b"not found")
                 else:
@@ -1924,122 +1854,21 @@ def _can_solve_subgraph_sync_fast(
 
 
 def _build_request_seeds(
-    request: Any,
+    request: Request,
     *,
     seed_request: bool,
-    seed_principal: bool,
-    seed_security_context: bool,
 ) -> dict[DependencyKey, Any]:
-    """Build per-request DI seeds for Request and non-None Principal/SecurityContext attributes."""
-    seeds: dict[DependencyKey, Any] = {}
-    if seed_request:
-        seeds[Request] = request
-    if seed_principal:
-        principal = getattr(request, "principal", None)
-        if principal is not None:
-            seeds[Principal] = principal
-    if seed_security_context:
-        sec_ctx = getattr(request, "security_context", None)
-        if sec_ctx is not None:
-            seeds[SecurityContext] = sec_ctx
-    return seeds
-
-
-def _seed_post_guard_request_attrs(
-    req_ctx: DIContext,
-    request: Any,
-    *,
-    seed_principal: bool,
-    seed_security_context: bool,
-) -> None:
-    """Seed Principal or SecurityContext attached to ``request`` during guard execution when unseeded."""
-    late_seeds: dict[DependencyKey, Any] = {}
-    if seed_principal and not req_ctx.has_seed(Principal):
-        principal = getattr(request, "principal", None)
-        if principal is not None:
-            late_seeds[Principal] = principal
-    if seed_security_context and not req_ctx.has_seed(SecurityContext):
-        sec_ctx = getattr(request, "security_context", None)
-        if sec_ctx is not None:
-            late_seeds[SecurityContext] = sec_ctx
-    if late_seeds:
-        req_ctx.seed(late_seeds)
-
-
-def _iter_request_upload_resources(request: Any) -> list[Any]:
-    """Collect any multipart or uploaded file resources attached to ``request``."""
-    resources: list[Any] = []
-    for attr in ("_uploads", "uploads", "_form_files", "_multipart_files"):
-        value = getattr(request, attr, None)
-        if value is None:
-            continue
-        if isinstance(value, Mapping):
-            resources.extend(value.values())
-        elif isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray)):
-            resources.extend(value)
-        else:
-            resources.append(value)
-    return resources
-
-
-def _close_request_uploads_sync(request: Any) -> None:
-    """Close any multipart or upload file resources attached to ``request`` synchronously."""
-    close_hook = getattr(request, "close_uploads", None)
-    if callable(close_hook):
-        with contextlib.suppress(Exception):
-            close_hook()
-    for resource in _iter_request_upload_resources(request):
-        close_fn = getattr(resource, "close", None)
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                close_fn()
-
-
-async def _close_request_uploads_async(request: Any) -> None:
-    """Close any multipart or upload file resources attached to ``request`` asynchronously."""
-    aclose_hook = getattr(request, "aclose_uploads", None)
-    if callable(aclose_hook):
-        with contextlib.suppress(Exception):
-            res = aclose_hook()
-            if inspect.isawaitable(res):
-                await res
-    else:
-        close_hook = getattr(request, "close_uploads", None)
-        if callable(close_hook):
-            with contextlib.suppress(Exception):
-                close_hook()
-    for resource in _iter_request_upload_resources(request):
-        aclose_fn = getattr(resource, "aclose", None)
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                res = aclose_fn()
-                if inspect.isawaitable(res):
-                    await res
-            continue
-        close_fn = getattr(resource, "close", None)
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
+    """Build per-request DI seeds for Request when registered as a seed."""
+    return {Request: request} if seed_request else {}
 
 
 def _resolve_standalone_seed(
     plan: _ParamPlan,
-    request: Any,
     app_ctx: DIContext | None,
 ) -> Any:
     """Resolve a framework seed parameter when no route DIRegistry is attached."""
     seed_key = plan.di_key
-    if seed_key is Principal:
-        val = getattr(request, "principal", None)
-        if val is not None:
-            return val
-    elif seed_key is SecurityContext:
-        val = getattr(request, "security_context", None)
-        if val is not None:
-            return val
-    elif seed_key is not None and app_ctx is not None and app_ctx.has_seed(seed_key):
+    if seed_key is not None and app_ctx is not None and app_ctx.has_seed(seed_key):
         return app_ctx.solve_sync(seed_key)
 
     if plan.has_default:
@@ -2054,7 +1883,7 @@ def _resolve_standalone_seed(
 
 def _assemble_non_di_args(
     plans: tuple[_ParamPlan, ...],
-    request: Any,
+    request: Request,
     validated: Mapping[ParamKey, Any],
     app_ctx: DIContext | None,
 ) -> list[Any]:
@@ -2075,7 +1904,7 @@ def _assemble_non_di_args(
         elif plan.kind == "default":
             args.append(plan.default)
         elif plan.kind == "seed":
-            args.append(_resolve_standalone_seed(plan, request, app_ctx))
+            args.append(_resolve_standalone_seed(plan, app_ctx))
         else:
             args.append(plan.default if plan.has_default else None)
     return args
@@ -2083,7 +1912,7 @@ def _assemble_non_di_args(
 
 def _assemble_sync_fast_args(
     plans: tuple[_ParamPlan, ...],
-    request: Any,
+    request: Request,
     validated: Mapping[ParamKey, Any],
     registry: DIRegistry,
     app_ctx: DIContext | None,
@@ -2109,7 +1938,7 @@ def _assemble_sync_fast_args(
         elif plan.kind == "default":
             args.append(plan.default)
         elif plan.kind == "seed":
-            args.append(_resolve_standalone_seed(plan, request, app_ctx))
+            args.append(_resolve_standalone_seed(plan, app_ctx))
         elif plan.kind == "di" and plan.di_key is not None:
             if plan.is_seed:
                 if req_scope_index is not None and plan.scope_index == req_scope_index:
@@ -2182,7 +2011,7 @@ def _assemble_sync_fast_args(
 
 def _assemble_scoped_sync_args(
     plans: tuple[_ParamPlan, ...],
-    request: Any,
+    request: Request,
     validated: Mapping[ParamKey, Any],
     ctx: DIContext,
 ) -> list[Any]:
@@ -2203,7 +2032,7 @@ def _assemble_scoped_sync_args(
         elif plan.kind == "default":
             args.append(plan.default)
         elif plan.kind == "seed":
-            args.append(_resolve_standalone_seed(plan, request, ctx))
+            args.append(_resolve_standalone_seed(plan, ctx))
         elif plan.kind == "di" and plan.di_key is not None:
             if plan.is_seed and not ctx.has_seed(plan.di_key):
                 if plan.has_default:
@@ -2220,7 +2049,7 @@ def _assemble_scoped_sync_args(
 
 async def _assemble_scoped_async_args(
     plans: tuple[_ParamPlan, ...],
-    request: Any,
+    request: Request,
     validated: Mapping[ParamKey, Any],
     ctx: DIContext,
 ) -> list[Any]:
@@ -2241,7 +2070,7 @@ async def _assemble_scoped_async_args(
         elif plan.kind == "default":
             args.append(plan.default)
         elif plan.kind == "seed":
-            args.append(_resolve_standalone_seed(plan, request, ctx))
+            args.append(_resolve_standalone_seed(plan, ctx))
         elif plan.kind == "di" and plan.di_key is not None:
             if plan.is_seed and not ctx.has_seed(plan.di_key):
                 if plan.has_default:
@@ -2258,9 +2087,8 @@ async def _assemble_scoped_async_args(
 
 def _resolve_security_context_sync(
     req_ctx: DIContext | None,
-    request: Any,
 ) -> SecurityContext:
-    """Resolve a SecurityContext from the active request DIContext or request attributes synchronously."""
+    """Resolve a SecurityContext from the active request DIContext synchronously, failing closed when absent."""
     if req_ctx is not None:
         providers = req_ctx.registry.providers
         sec_provider = providers.get(SecurityContext)
@@ -2280,21 +2108,13 @@ def _resolve_security_context_sync(
             if "principal" in providers:
                 principal = req_ctx.solve_sync("principal")
                 return SecurityContext(principal=principal if isinstance(principal, Principal) else None)
-        fallback_principal = getattr(request, "principal", None)
-        return SecurityContext(principal=fallback_principal if isinstance(fallback_principal, Principal) else None)
-
-    existing_ctx = getattr(request, "security_context", None)
-    if isinstance(existing_ctx, SecurityContext):
-        return existing_ctx
-    existing_principal = getattr(request, "principal", None)
-    return SecurityContext(principal=existing_principal if isinstance(existing_principal, Principal) else None)
+    return SecurityContext(principal=None)
 
 
 async def _resolve_security_context_async(
     req_ctx: DIContext | None,
-    request: Any,
 ) -> SecurityContext:
-    """Resolve a SecurityContext from the active request DIContext or request attributes asynchronously."""
+    """Resolve a SecurityContext from the active request DIContext asynchronously, failing closed when absent."""
     if req_ctx is not None:
         providers = req_ctx.registry.providers
         sec_provider = providers.get(SecurityContext)
@@ -2314,14 +2134,7 @@ async def _resolve_security_context_async(
             if "principal" in providers:
                 principal = await req_ctx.solve("principal")
                 return SecurityContext(principal=principal if isinstance(principal, Principal) else None)
-        fallback_principal = getattr(request, "principal", None)
-        return SecurityContext(principal=fallback_principal if isinstance(fallback_principal, Principal) else None)
-
-    existing_ctx = getattr(request, "security_context", None)
-    if isinstance(existing_ctx, SecurityContext):
-        return existing_ctx
-    existing_principal = getattr(request, "principal", None)
-    return SecurityContext(principal=existing_principal if isinstance(existing_principal, Principal) else None)
+    return SecurityContext(principal=None)
 
 
 def _build_route_exception_context(
@@ -2576,7 +2389,7 @@ def _guard_arg_fallback(arg: _GuardArg, guard: Callable[..., Any]) -> Any:
 def _resolve_guard_static_arg(
     arg: _GuardArg,
     guard: Callable[..., Any],
-    request: Any,
+    request: Request,
     validated: Mapping[ParamKey, Any],
     seed_ctx: DIContext | None,
 ) -> Any:
@@ -2634,7 +2447,7 @@ def _reject_sync_guard_result(guard: Callable[..., Any], res: Any) -> None:
 
 def _enforce_guards_sync(
     plans: tuple[_GuardPlan, ...],
-    request: Any,
+    request: Request,
     req_ctx: DIContext | None,
     validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
@@ -2646,7 +2459,7 @@ def _enforce_guards_sync(
         guard = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
-                sec_ctx = _resolve_security_context_sync(req_ctx, request)
+                sec_ctx = _resolve_security_context_sync(req_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
         if not plan.args:
@@ -2664,7 +2477,7 @@ def _enforce_guards_sync(
                         call_args.append(req_ctx.solve_sync(arg.key))
                 elif kind == "security_context" or kind == "principal":
                     if sec_ctx is None:
-                        sec_ctx = _resolve_security_context_sync(req_ctx, request)
+                        sec_ctx = _resolve_security_context_sync(req_ctx)
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
@@ -2677,7 +2490,7 @@ def _enforce_guards_sync(
 
 async def _enforce_guards_async(
     plans: tuple[_GuardPlan, ...],
-    request: Any,
+    request: Request,
     req_ctx: DIContext | None,
     validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
@@ -2689,7 +2502,7 @@ async def _enforce_guards_async(
         guard = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
-                sec_ctx = await _resolve_security_context_async(req_ctx, request)
+                sec_ctx = await _resolve_security_context_async(req_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
         if not plan.args:
@@ -2707,7 +2520,7 @@ async def _enforce_guards_async(
                         call_args.append(await req_ctx.solve(arg.key))
                 elif kind == "security_context" or kind == "principal":
                     if sec_ctx is None:
-                        sec_ctx = await _resolve_security_context_async(req_ctx, request)
+                        sec_ctx = await _resolve_security_context_async(req_ctx)
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )

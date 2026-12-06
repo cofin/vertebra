@@ -61,26 +61,26 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
-class MockRequest:
-    """Minimal mock mimicking a Vertebra Request object."""
-
-    def __init__(
-        self,
-        handler_id: int = 1,
-        request_id: int = 1,
-        method: str = "GET",
-        path: str = "/test",
-        body: bytes | None = None,
-        headers: dict[str, str] | None = None,
-        query: str | None = None,
-    ) -> None:
-        self.handler_id = handler_id
-        self.request_id = request_id
-        self.method = method
-        self.path = path
-        self.body = body
-        self.headers = headers or {}
-        self.query = query
+def _make_request(
+    handler_id: int = 1,
+    request_id: int = 1,
+    method: str = "GET",
+    path: str = "/test",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    query: str | None = None,
+) -> Request:
+    """Build a native Request via Request.from_parts for dispatch and worker tests."""
+    full_path = f"{path}?{query}" if query else path
+    header_pairs = list(headers.items()) if headers else None
+    return Request.from_parts(
+        method,
+        full_path,
+        body=body,
+        request_id=request_id,
+        handler_id=handler_id,
+        headers=header_pairs,
+    )
 
 
 class _SubmitCollector:
@@ -179,7 +179,7 @@ def test_partition_batch_sync_native_grouped() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({1: sync_handler})
-    batch = [MockRequest(handler_id=1, request_id=10)]
+    batch = [_make_request(handler_id=1, request_id=10)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.sync_native) == 1
@@ -198,7 +198,7 @@ def test_partition_batch_async_native_grouped() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({2: async_handler})
-    batch = [MockRequest(handler_id=2, request_id=20)]
+    batch = [_make_request(handler_id=2, request_id=20)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.async_native) == 1
@@ -223,7 +223,7 @@ def test_partition_batch_mount_grouped_by_prefix() -> None:
 
 def test_partition_batch_unmatched_for_404() -> None:
     """Requests matching neither native handlers nor mounts go to unmatched."""
-    batch = [MockRequest(handler_id=999, request_id=1, path="/nowhere")]
+    batch = [_make_request(handler_id=999, request_id=1, path="/nowhere")]
     result = partition_batch(batch, {}, [])
 
     assert len(result.unmatched) == 1
@@ -265,14 +265,14 @@ def test_handler_spec_arg_resolver_no_params() -> None:
 
     spec = compile_handler_spec(h)
     assert spec.arg_resolver is not None
-    assert spec.arg_resolver(MockRequest()) == ()
+    assert spec.arg_resolver(_make_request()) == ()
 
 
 def test_handler_spec_arg_resolver_request_param() -> None:
     def h(request: Request) -> None:
         pass
 
-    req = MockRequest()
+    req = _make_request()
     spec = compile_handler_spec(h)
     assert spec.invoker is h
     assert spec.arg_resolver is not None
@@ -283,7 +283,7 @@ def test_handler_spec_arg_resolver_body_and_request_params() -> None:
     def h(req: Request, body: RequestBody[bytes]) -> None:
         pass
 
-    req = MockRequest(method="POST", body=b"payload")
+    req = _make_request(method="POST", body=b"payload")
     spec = compile_handler_spec(h)
     assert spec.arg_resolver is not None
     assert spec.arg_resolver(req) == (req, b"payload")
@@ -316,8 +316,8 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
 
     handlers = compile_handler_table({1: h1, 2: h2})
     batch = [
-        MockRequest(handler_id=1, request_id=100),
-        MockRequest(handler_id=2, request_id=200),
+        _make_request(handler_id=1, request_id=100),
+        _make_request(handler_id=2, request_id=200),
     ]
     raw_items: list[tuple[int, int, bytes, bytes | None]] = []
 
@@ -350,8 +350,8 @@ def test_dispatch_batch_async_handlers_run_concurrently() -> None:
 
     handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=2)
     try:
@@ -377,9 +377,9 @@ def test_dispatch_batch_mixed_batch_submits_all_groups() -> None:
 
     handlers = compile_handler_table({1: sync_h, 2: async_h})
     batch = [
-        MockRequest(handler_id=2, request_id=1),
-        MockRequest(handler_id=999, request_id=2, path="/404"),
-        MockRequest(handler_id=1, request_id=3),
+        _make_request(handler_id=2, request_id=1),
+        _make_request(handler_id=999, request_id=2, path="/404"),
+        _make_request(handler_id=1, request_id=3),
     ]
     plan = partition_batch(batch, handlers, [])
     results = _dispatch_collect(plan)
@@ -401,8 +401,8 @@ def test_dispatch_batch_sync_handler_exception_returns_500() -> None:
 
     handlers = compile_handler_table({1: bad, 2: good})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     plan = partition_batch(batch, handlers, [])
     results = _dispatch_collect(plan)
@@ -425,8 +425,8 @@ def test_dispatch_batch_async_handler_exception_returns_500() -> None:
 
     handlers = compile_handler_table({1: bad_async, 2: good_async})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     plan = partition_batch(batch, handlers, [])
     results = _dispatch_collect(plan)
@@ -509,8 +509,8 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
 
     handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        MockRequest(handler_id=1, request_id=10),
-        MockRequest(handler_id=2, request_id=20),
+        _make_request(handler_id=1, request_id=10),
+        _make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=1)
     try:
@@ -540,7 +540,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({1: sync_h})
-    batch = [MockRequest(handler_id=1, request_id=42)]
+    batch = [_make_request(handler_id=1, request_id=42)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
@@ -560,7 +560,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
 def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
     """Unmatched requests submit 404 immediately."""
     submitted: list[Response] = []
-    batch = [MockRequest(handler_id=999, request_id=77, path="/missing")]
+    batch = [_make_request(handler_id=999, request_id=77, path="/missing")]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, [])
@@ -588,7 +588,7 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
         return Response(status=422, body=str(exc).encode(), request_id=request.request_id)
 
     handlers = compile_handler_table({1: failing})
-    batch = [MockRequest(handler_id=1, request_id=55)]
+    batch = [_make_request(handler_id=1, request_id=55)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
@@ -661,7 +661,7 @@ def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:
         return Response(status=201, body=b"created")
 
     handlers = compile_handler_table({1: custom_resp})
-    batch = [MockRequest(handler_id=1, request_id=88)]
+    batch = [_make_request(handler_id=1, request_id=88)]
     plan = partition_batch(batch, handlers, [])
     results = _dispatch_collect(plan)
     assert results[0].status == 201
@@ -789,9 +789,9 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
     pool = EventLoopPool(size=1)
     try:
         batch = [
-            MockRequest(handler_id=fast_id, request_id=101, path="/v1/fast"),
-            MockRequest(handler_id=block_id, request_id=102, path="/blocking"),
-            MockRequest(handler_id=router_id, request_id=103, path="/v1/slow"),
+            _make_request(handler_id=fast_id, request_id=101, path="/v1/fast"),
+            _make_request(handler_id=block_id, request_id=102, path="/blocking"),
+            _make_request(handler_id=router_id, request_id=103, path="/v1/slow"),
         ]
         plan = partition_batch(batch, compiled, [])
         dispatch_batch(
@@ -864,7 +864,7 @@ def test_async_dispatch_unpins_request_before_await() -> None:
     compiled = compile_handler_table({1: waiting_handler})
     pool = EventLoopPool(size=1)
     try:
-        req = MockRequest(handler_id=1, request_id=707)
+        req = _make_request(handler_id=1, request_id=707)
         weak_req = weakref.ref(req)
         plan = partition_batch([req], compiled, [])
         dispatch_batch(
@@ -897,7 +897,7 @@ def test_partition_batch_o1_mount_handler_id_without_path_scan() -> None:
     req_second = _NoPathAccessRequest(handler_id=_MOUNT_HANDLER_MASK | 1, request_id=2)
     req_oob = Request.from_parts("GET", "/second/oob", request_id=3, handler_id=_MOUNT_HANDLER_MASK | 9)
     req_unknown = Request.from_parts("GET", "/first/items", request_id=4, handler_id=999)
-    plan = partition_batch([req_first, req_second, req_oob, req_unknown], {}, mounts)
+    plan = partition_batch(cast("Any", [req_first, req_second, req_oob, req_unknown]), {}, mounts)
     assert [r.request_id for _i, r in plan.mounts["/first"]] == [1]
     assert [r.request_id for _i, r in plan.mounts["/second"]] == [2]
     assert [(idx, r.request_id) for idx, r in plan.unmatched] == [(2, 3), (3, 4)]
@@ -971,8 +971,8 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
         def __len__(self) -> int:
             return 1
 
-        def __getitem__(self, _index: int) -> MockRequest:
-            return MockRequest(handler_id=0)
+        def __getitem__(self, _index: int) -> Request:
+            return _make_request(handler_id=0)
 
     app = _RootAsgiApp()
     asgi_runner = AsgiRunner(app)
@@ -1045,7 +1045,7 @@ def test_shared_root_handler_uses_each_apps_dependencies() -> None:
         Vertebra(route_handlers=[home], dependencies={"service": Provider.value("two", key="service")}),
         Vertebra(route_handlers=[home]),
     )
-    batch = [MockRequest(handler_id=handler_id("GET", "/"), path="/")]
+    batch = [_make_request(handler_id=handler_id("GET", "/"), path="/")]
     for app, expected in zip(apps, ("one", "two", "default"), strict=True):
         compiled = compile_handler_table(app._handlers)
         replies = _dispatch_collect(partition_batch(batch, compiled, []))
@@ -1070,7 +1070,7 @@ def test_route_dependency_does_not_mutate_root_app_registry() -> None:
 
     app = Vertebra(route_handlers=[home, other])
     compiled = compile_handler_table(app._handlers)
-    batch = [MockRequest(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
+    batch = [_make_request(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
     replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert [decode_json(reply.body) for reply in replies] == [{"prefix": "acme"}, {"prefix": None}]
     assert _TenantService not in app.dependency_registry.providers
@@ -1132,19 +1132,23 @@ def test_router_and_controller_bindings_preserve_guard_order_and_dispatch() -> N
     )
     compiled = compile_handler_table(app._handlers)
     template = "/outer/inner/items/{item_id:int}"
-    request = MockRequest(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
+    request = _make_request(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
     replies = _dispatch_collect(partition_batch([request], compiled, []))
     assert decode_json(replies[0].body) == {"id": 42, "service": "outer"}
     assert guard_calls == ["app", "outer", "inner", "controller", "route", "handler"]
 
     guard_calls.clear()
-    request.headers["x-deny"] = "inner"
-    replies = _dispatch_collect(partition_batch([request], compiled, []))
+    denied_request = _make_request(
+        handler_id=handler_id("GET", template),
+        path="/outer/inner/items/42",
+        headers={"x-deny": "inner"},
+    )
+    replies = _dispatch_collect(partition_batch([denied_request], compiled, []))
     assert replies[0].status == 403
     assert guard_calls == ["app", "outer", "inner"]
 
     batch = [
-        MockRequest(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
+        _make_request(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
         for prefix in ("first", "second")
     ]
     replies = _dispatch_collect(partition_batch(batch, compiled, []))
@@ -1173,7 +1177,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             cleanup_log.append(f"audit_close:{request.path}")
 
     def provide_principal(request: Request) -> Principal:
-        role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
+        role = request.headers.get("x-role") or "guest"
         return Principal(subject="u-1", roles=frozenset({role}))
 
     class OrderController(Controller):
@@ -1242,7 +1246,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
     assert compiled[promoted_hid].is_async is True
 
     batch = [
-        MockRequest(
+        _make_request(
             handler_id=create_hid,
             request_id=1,
             method="POST",
@@ -1251,7 +1255,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-tenant": "eu", "Cookie": "session_id=s-99; theme=dark"},
             body=encode_json_bytes(_OrderInput(sku="SKU-7", qty=3)),
         ),
-        MockRequest(
+        _make_request(
             handler_id=msgpack_hid,
             request_id=2,
             method="POST",
@@ -1259,20 +1263,20 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-trace": "tr-1"},
             body=encode_msgpack_bytes(_OrderInput(sku="MP-1", qty=5)),
         ),
-        MockRequest(
+        _make_request(
             handler_id=promoted_hid,
             request_id=3,
             method="GET",
             path="/orders/async-promoted/15",
         ),
-        MockRequest(
+        _make_request(
             handler_id=admin_hid,
             request_id=4,
             method="GET",
             path="/orders/admin",
             headers={"x-role": "guest"},
         ),
-        MockRequest(
+        _make_request(
             handler_id=admin_hid,
             request_id=5,
             method="GET",
@@ -1323,8 +1327,8 @@ def test_dispatch_scalar_query_default_never_uses_implicit_di() -> None:
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/search")
     batch = [
-        MockRequest(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
-        MockRequest(handler_id=hid, request_id=2, path="/search"),
+        _make_request(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
+        _make_request(handler_id=hid, request_id=2, path="/search"),
     ]
     replies = _dispatch_collect(partition_batch(batch, compiled, []))
     assert replies[0].status == 200
@@ -1351,7 +1355,7 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/tenant")
-    req = MockRequest(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
+    req = _make_request(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
     replies = _dispatch_collect(partition_batch([req], compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {"label": "prov:acme", "tenant": "acme"}
@@ -1378,7 +1382,7 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     def provide_principal_gen(request: Request) -> Iterator[Principal]:
         teardown_events.append("enter")
         try:
-            role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
+            role = request.headers.get("x-role") or "guest"
             yield Principal(subject="u-gen", roles=frozenset({role}))
         finally:
             teardown_events.append("exit")
@@ -1393,14 +1397,14 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/guarded")
-    denied_req = MockRequest(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
+    denied_req = _make_request(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
     replies = _dispatch_collect(partition_batch([denied_req], compiled, []))
     assert replies[0].status == 403
     assert teardown_events == ["enter", "exit"]
 
     unauth_app = Vertebra(route_handlers=[guarded])
     unauth_compiled = compile_handler_table(unauth_app._handlers)
-    unauth_req = MockRequest(handler_id=hid, request_id=2, path="/guarded")
+    unauth_req = _make_request(handler_id=hid, request_id=2, path="/guarded")
     with DIContext(
         unauth_app.dependency_registry,
         "request",
@@ -1408,7 +1412,7 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
         seeds={Request: unauth_req},
         allow_lazy_seeds=True,
     ) as req_ctx:
-        resolved = _dispatch._resolve_security_context_sync(req_ctx, unauth_req)
+        resolved = _dispatch._resolve_security_context_sync(req_ctx)
         assert resolved == SecurityContext(principal=None)
     unauth_replies = _dispatch_collect(partition_batch([unauth_req], unauth_compiled, []))
     assert unauth_replies[0].status == 403
@@ -1439,7 +1443,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
     hid = handler_id("POST", "/items/{item_id:int}")
     body = encode_json_bytes(_OrderInput(sku="K1", qty=2))
     batch = [
-        MockRequest(
+        _make_request(
             handler_id=hid,
             request_id=1,
             method="POST",
@@ -1448,7 +1452,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
             headers={"x-trace": "t-1", "Cookie": "session=s-7"},
             body=body,
         ),
-        MockRequest(
+        _make_request(
             handler_id=hid,
             request_id=2,
             method="POST",
@@ -1523,10 +1527,10 @@ def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion(
     assert compiled[async_hid].sync_to_thread is False
 
     batch = [
-        MockRequest(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
-        MockRequest(handler_id=sync_hid, request_id=2, path="/sync"),
-        MockRequest(handler_id=threaded_hid, request_id=3, path="/threaded"),
-        MockRequest(handler_id=async_hid, request_id=4, path="/async"),
+        _make_request(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
+        _make_request(handler_id=sync_hid, request_id=2, path="/sync"),
+        _make_request(handler_id=threaded_hid, request_id=3, path="/threaded"),
+        _make_request(handler_id=async_hid, request_id=4, path="/async"),
     ]
     plan = partition_batch(batch, compiled, [])
     assert len(plan.sync_native) == 1
@@ -1601,7 +1605,7 @@ def test_asgi_mount_runner_times_out_and_cancels_task() -> None:
 
     try:
         runner = _AsgiMountRunner(never_responds, pool, batch_timeout=0.05)
-        responses = runner([MockRequest(handler_id=99, request_id=7, path="/slow")])
+        responses = runner([_make_request(handler_id=99, request_id=7, path="/slow")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 7)]
         assert cancelled.wait(timeout=2.0)
     finally:
@@ -1633,7 +1637,7 @@ def test_asgi_mount_runner_batch_timeout_cancels_scheduled_task_without_warnings
 
     try:
         runner = _AsgiMountRunner(slow_asgi, pool, batch_timeout=0.05)
-        responses = runner([MockRequest(handler_id=101, request_id=19, path="/hang")])
+        responses = runner([_make_request(handler_id=101, request_id=19, path="/hang")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 19)]
         assert len(scheduled_tasks) == 1
         task = scheduled_tasks[0]
@@ -1824,7 +1828,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
 
             compiled = compile_handler_table({1: async_route})
             for req_id in (1, 2, 3):
-                plan = partition_batch([MockRequest(handler_id=1, request_id=req_id)], compiled, [])
+                plan = partition_batch([_make_request(handler_id=1, request_id=req_id)], compiled, [])
                 dispatch_batch(
                     plan,
                     [],
@@ -1848,7 +1852,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             handler_id = next(iter(compiled))
             for req_id in (10, 11, 12):
                 plan = partition_batch(
-                    [MockRequest(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
+                    [_make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
                 )
                 dispatch_batch(
                     plan,
@@ -1958,7 +1962,7 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
         w._process_batch(
-            [MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
+            [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
             compiled_handlers=compiled,
             mount_runners=[],
             mount_lookup={},
@@ -2018,7 +2022,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     sentinel_adapter: Any = object()
     try:
         w._process_batch(
-            _FakeRequestBatch([MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]),
+            _FakeRequestBatch([_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]),
             compiled_handlers={},
             mount_runners=[],
             mount_lookup={},
@@ -2074,7 +2078,7 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
         assert started.wait(timeout=2.0)
 
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz"),
             pool,
         )
         assert submitted.wait(timeout=2.0)
@@ -2114,7 +2118,7 @@ def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync(
     zpages.register_loop_pool("worker", pool)
     try:
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=56, path="/taskz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=56, path="/taskz"),
             pool,
         )
     finally:
@@ -2155,7 +2159,7 @@ def test_worker_custom_loop_pool_name_exports_loop_telemetry_and_lazy_active_req
     monkeypatch.setattr(
         worker,
         "get_batch",
-        lambda _timeout: [MockRequest(handler_id=1, request_id=10, path="/ping")],
+        lambda _timeout: [_make_request(handler_id=1, request_id=10, path="/ping")],
     )
     monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
@@ -2220,7 +2224,7 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
         w._handle_zpage_request(
-            MockRequest(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz"),
+            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz"),
             pool,
         )
     finally:

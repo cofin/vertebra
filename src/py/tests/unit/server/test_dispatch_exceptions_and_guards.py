@@ -7,11 +7,11 @@ import threading
 import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 
 import pytest
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import Route, get, post
@@ -36,24 +36,26 @@ from vertebra.utils.serializers import decode_json
 EXCEPTION_LOGGER = "vertebra.server.exceptions"
 
 
-class _Req:
-    """Minimal request double exposing the attributes native dispatch reads."""
-
-    def __init__(
-        self,
-        request_id: int = 1,
-        method: str = "GET",
-        path: str = "/",
-        headers: dict[str, str] | None = None,
-        query: str | None = None,
-    ) -> None:
-        self.handler_id = 1
-        self.request_id = request_id
-        self.method = method
-        self.path = path
-        self.body: bytes | None = None
-        self.headers = headers or {}
-        self.query = query
+def _req(
+    request_id: int = 1,
+    method: str = "GET",
+    path: str = "/",
+    headers: dict[str, str] | None = None,
+    query: str | None = None,
+    body: bytes | None = None,
+    handler_id: int = 1,
+) -> Request:
+    """Build a native Request via Request.from_parts for dispatch tests."""
+    full_path = f"{path}?{query}" if query else path
+    header_pairs = list(headers.items()) if headers else None
+    return Request.from_parts(
+        method,
+        full_path,
+        body=body,
+        request_id=request_id,
+        handler_id=handler_id,
+        headers=header_pairs,
+    )
 
 
 def _header_map(response: Any) -> dict[str, str]:
@@ -70,7 +72,7 @@ def _spec_for(app: Vertebra, path: str) -> HandlerSpec:
     return compile_handler_spec(app._handlers[hid])
 
 
-def _single_plan(req: _Req, spec: HandlerSpec) -> BatchDispatchPlan:
+def _single_plan(req: Request, spec: HandlerSpec) -> BatchDispatchPlan:
     if spec.is_async:
         return BatchDispatchPlan(async_native=[(0, req, spec)])
     return BatchDispatchPlan(sync_native=[(0, req, spec)])
@@ -168,7 +170,7 @@ def test_guard_bindings_compile_once_without_per_request_inspection(monkeypatch:
     monkeypatch.setattr(inspect, "signature", _forbidden)
     monkeypatch.setattr(_dispatch, "inspect_callable_bindings", _forbidden)
 
-    plan = BatchDispatchPlan(sync_native=[(i, _Req(request_id=i + 1, path="/guarded"), spec) for i in range(5)])
+    plan = BatchDispatchPlan(sync_native=[(i, _req(request_id=i + 1, path="/guarded"), spec) for i in range(5)])
     results = _dispatch_async(plan, use_loop=False)
 
     assert [r.status for r in results] == [200] * 5
@@ -192,7 +194,7 @@ def test_guard_receives_request_route_and_shared_header_param() -> None:
         return {"tenant": x_tenant}
 
     spec = _spec_for(Vertebra(route_handlers=[tenants]), "/tenants")
-    request = _Req(path="/tenants", headers={"x-tenant": "7"})
+    request = _req(path="/tenants", headers={"x-tenant": "7"})
     results = _dispatch_async(BatchDispatchPlan(sync_native=[(0, request, spec)]), use_loop=False)
 
     assert results[0].status == 200
@@ -268,7 +270,7 @@ def test_guard_and_handler_share_request_scoped_generator(
 
     app = Vertebra(route_handlers=[use_tx], dependencies={"tx": Provider(provide_tx, scope="request")})
     spec = _spec_for(app, "/tx")
-    request = _Req(path="/tx", headers={"x-allow": allow})
+    request = _req(path="/tx", headers={"x-allow": allow})
     results = _dispatch_async(BatchDispatchPlan(sync_native=[(0, request, spec)]), use_loop=False)
 
     assert results[0].status == expected_status
@@ -284,7 +286,7 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
         raise NotFoundException("gone")
 
     spec = _spec_for(Vertebra(route_handlers=[missing]), "/missing")
-    flat = spec.invoker(_Req(path="/missing"))
+    flat = spec.invoker(_req(path="/missing"))
     assert flat.__qualname__ == missing.__qualname__
     flat.close()
 
@@ -297,7 +299,7 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     monkeypatch.setattr(_dispatch, "drive_native_batch", fake_drive_native_batch)
     monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
 
-    plan = BatchDispatchPlan(async_native=[(0, _Req(request_id=41, path="/missing"), spec)])
+    plan = BatchDispatchPlan(async_native=[(0, _req(request_id=41, path="/missing"), spec)])
     with caplog.at_level(logging.DEBUG):
         dispatch_batch(plan, [], None)
         assert len(driven) == 1
@@ -334,7 +336,7 @@ def test_param_validation_error_returns_400_without_logging(
         return {"limit": limit}
 
     spec = _spec_for(Vertebra(route_handlers=[items], plugins=plugins), "/items")
-    plan = BatchDispatchPlan(sync_native=[(0, _Req(path="/items", query="limit=99"), spec)])
+    plan = BatchDispatchPlan(sync_native=[(0, _req(path="/items", query="limit=99"), spec)])
     with caplog.at_level(logging.DEBUG):
         submitted = _dispatch_async(plan)
 
@@ -347,12 +349,12 @@ def test_param_validation_error_returns_400_without_logging(
 
 def _plan_async_native() -> tuple[BatchDispatchPlan, bool]:
     spec = _spec_for(Vertebra(route_handlers=[get("/boom")(_boom_async)]), "/boom")
-    return BatchDispatchPlan(async_native=[(0, _Req(request_id=9, path="/boom"), spec)]), False
+    return BatchDispatchPlan(async_native=[(0, _req(request_id=9, path="/boom"), spec)]), False
 
 
 def _plan_sync_native() -> tuple[BatchDispatchPlan, bool]:
     spec = _spec_for(Vertebra(route_handlers=[get("/boom")(_boom_sync)]), "/boom")
-    return BatchDispatchPlan(sync_native=[(0, _Req(request_id=9, path="/boom"), spec)]), False
+    return BatchDispatchPlan(sync_native=[(0, _req(request_id=9, path="/boom"), spec)]), False
 
 
 def _plan_sync_native_batch_submit() -> tuple[BatchDispatchPlan, bool]:
@@ -362,12 +364,12 @@ def _plan_sync_native_batch_submit() -> tuple[BatchDispatchPlan, bool]:
 
 def _plan_sync_thread() -> tuple[BatchDispatchPlan, bool]:
     spec = _spec_for(Vertebra(route_handlers=[get("/boom", sync_to_thread=True)(_boom_sync)]), "/boom")
-    return BatchDispatchPlan(sync_thread=[(0, _Req(request_id=9, path="/boom"), spec)]), False
+    return BatchDispatchPlan(sync_thread=[(0, _req(request_id=9, path="/boom"), spec)]), False
 
 
 def _plan_async_pre_await() -> tuple[BatchDispatchPlan, bool]:
     spec = HandlerSpec(has_params=False, is_async=True, param_names=(), invoker=_raising_invoker)
-    return BatchDispatchPlan(async_native=[(0, _Req(request_id=9, path="/boom"), spec)]), False
+    return BatchDispatchPlan(async_native=[(0, _req(request_id=9, path="/boom"), spec)]), False
 
 
 @pytest.mark.parametrize(
@@ -450,7 +452,7 @@ def test_client_errors_return_json_without_log_records(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     spec = _spec_for(Vertebra(route_handlers=[get("/client", guards=guards)(handler)]), "/client")
-    buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=3, path="/client"), spec)]}
+    buckets: dict[str, Any] = {bucket: [(0, _req(request_id=3, path="/client"), spec)]}
     plan = BatchDispatchPlan(**buckets)
     with caplog.at_level(logging.DEBUG):
         responses = _dispatch_async(plan)
@@ -473,8 +475,8 @@ def test_sync_before_send_runs_inline_on_success_and_error_without_event_loop() 
     )
     plan = BatchDispatchPlan(
         sync_native=[
-            (0, _Req(request_id=1, path="/ok"), _spec_for(app, "/ok")),
-            (1, _Req(request_id=2, path="/gone"), _spec_for(app, "/gone")),
+            (0, _req(request_id=1, path="/ok"), _spec_for(app, "/ok")),
+            (1, _req(request_id=2, path="/gone"), _spec_for(app, "/gone")),
         ]
     )
     submitted = _dispatch_async(plan, use_loop=False)
@@ -493,7 +495,7 @@ def test_hook_free_route_keeps_raw_fast_path() -> None:
     submitted: list[Any] = []
     raw_calls: list[tuple[Any, ...]] = []
     dispatch_batch(
-        BatchDispatchPlan(sync_native=[(0, _Req(request_id=5, path="/ok"), spec)]),
+        BatchDispatchPlan(sync_native=[(0, _req(request_id=5, path="/ok"), spec)]),
         [],
         None,
         submit=submitted.append,
@@ -534,7 +536,7 @@ def test_unmatched_requests_use_mapped_404_and_before_send(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ctx = ExceptionDispatchContext(exception_handlers=build_handlers(), before_send=(_add_hook_header,))
-    plan = BatchDispatchPlan(unmatched=[(0, _Req(request_id=77, path="/nowhere"))])
+    plan = BatchDispatchPlan(unmatched=[(0, _req(request_id=77, path="/nowhere"))])
     with caplog.at_level(logging.DEBUG):
         responses = _dispatch_async(plan, exception_context=ctx)
 
@@ -549,7 +551,7 @@ def test_unmatched_requests_use_mapped_404_and_before_send(
 
 
 def test_unmatched_requests_keep_plain_404_without_custom_pipeline() -> None:
-    plan = BatchDispatchPlan(unmatched=[(0, _Req(request_id=78, path="/nowhere"))])
+    plan = BatchDispatchPlan(unmatched=[(0, _req(request_id=78, path="/nowhere"))])
     responses = _dispatch_async(plan)
 
     assert len(responses) == 1
@@ -570,8 +572,8 @@ def test_debug_and_route_exception_handlers_receive_real_request(monkeypatch: py
         raise ValueError(msg)
 
     app = Vertebra(route_handlers=[override, get("/boom")(_boom_async)], debug=True)
-    override_request = _Req(request_id=1, path="/override")
-    crash_request = _Req(request_id=2, path="/boom", headers={"accept": "text/plain"})
+    override_request = _req(request_id=1, path="/override")
+    crash_request = _req(request_id=2, path="/boom", headers={"accept": "text/plain"})
     plan = BatchDispatchPlan(
         async_native=[
             (0, override_request, _spec_for(app, "/override")),
@@ -653,7 +655,7 @@ def test_callable_guard_resolves_security_context_provider_on_every_handler_shap
     )
     spec = _spec_for(app, "/secure")
     bucket = "async_native" if spec.is_async else "sync_native"
-    buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=4, path="/secure"), spec)]}
+    buckets: dict[str, Any] = {bucket: [(0, _req(request_id=4, path="/secure"), spec)]}
 
     responses = _dispatch_async(BatchDispatchPlan(**buckets))
 
@@ -696,7 +698,7 @@ def test_generator_provider_swallowing_handler_error_runs_guard_and_handler_once
     )
     spec = _spec_for(app, "/swallow")
     bucket = "async_native" if spec.is_async else "sync_native"
-    buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=5, path="/swallow"), spec)]}
+    buckets: dict[str, Any] = {bucket: [(0, _req(request_id=5, path="/swallow"), spec)]}
 
     with caplog.at_level(logging.DEBUG):
         responses = _dispatch_async(BatchDispatchPlan(**buckets))
@@ -727,7 +729,7 @@ def test_sync_guard_returning_awaitable_fails_closed_without_running_handler(
         return {"ok": True}
 
     spec = _spec_for(Vertebra(route_handlers=[wrapped]), "/wrapped")
-    plan = BatchDispatchPlan(sync_native=[(0, _Req(request_id=6, path="/wrapped"), spec)])
+    plan = BatchDispatchPlan(sync_native=[(0, _req(request_id=6, path="/wrapped"), spec)])
 
     with warnings.catch_warnings(record=True) as caught_warnings, caplog.at_level(logging.DEBUG):
         warnings.simplefilter("always")
@@ -815,7 +817,7 @@ def test_before_send_runs_for_buffered_frontend_responses_on_every_dispatch_path
         before_send=[_add_hook_header],
     )
     path = f"{route}{route_suffix}"
-    plan = build_plan([(0, _Req(request_id=9, path=path), _spec_for(app, path))])
+    plan = build_plan([(0, _req(request_id=9, path=path), _spec_for(app, path))])
 
     responses = _dispatch_plan(plan, mode, monkeypatch)
 
@@ -871,15 +873,25 @@ def test_guard_rejects_before_handler_body_or_param_validation(mode: str) -> Non
 
     spec = _spec_for(app, "/items")
 
-    denied_req = _Req(request_id=1, method="POST", path="/items", headers={"x-role": "guest"})
-    denied_req.body = b"{not-valid-json"
+    denied_req = _req(
+        request_id=1,
+        method="POST",
+        path="/items",
+        headers={"x-role": "guest"},
+        body=b"{not-valid-json",
+    )
     denied_responses = _dispatch_async(_single_plan(denied_req, spec))
     assert denied_responses[0].status == 403
     assert "handler" not in events
 
     events.clear()
-    allowed_req = _Req(request_id=2, method="POST", path="/items", headers={"x-role": "admin"})
-    allowed_req.body = b"{not-valid-json"
+    allowed_req = _req(
+        request_id=2,
+        method="POST",
+        path="/items",
+        headers={"x-role": "admin"},
+        body=b"{not-valid-json",
+    )
     allowed_responses = _dispatch_async(_single_plan(allowed_req, spec))
     assert allowed_responses[0].status == 400
     assert events[0] == "guard:admin"
@@ -909,42 +921,39 @@ def test_di_context_direct_injection_in_guards_and_handlers(is_async: bool) -> N
             return {"scope": di.scope}
 
     spec = _spec_for(Vertebra(route_handlers=[handler]), "/ctx")
-    responses = _dispatch_async(_single_plan(_Req(request_id=10, path="/ctx"), spec))
+    responses = _dispatch_async(_single_plan(_req(request_id=10, path="/ctx"), spec))
     assert responses[0].status == 200
     assert decode_json(responses[0].body) == {"scope": "handler"}
     assert seen == ["guard:request", "handler:handler"]
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_guard_rejection_closes_request_upload_resources(is_async: bool) -> None:
-    """Attached request upload resources are closed in finally even when a guard rejects the request."""
-    closed: list[str] = []
-
+def test_handler_security_context_parameter_uses_guard_plan_and_fails_closed(is_async: bool) -> None:
+    """Handlers declaring SecurityContext receive it from the DI security plan and guards fail closed when missing."""
     if is_async:
 
-        @post("/upload", guards=(_deny_guard,))
-        async def upload() -> dict[str, bool]:
-            return {"ok": True}
+        @get("/whoami", guards=(_context_guard,))
+        async def whoami(ctx: SecurityContext) -> dict[str, str | None]:
+            return {"subject": ctx.principal.subject if ctx.principal else None}
     else:
 
-        @post("/upload", guards=(_deny_guard,))
-        def upload() -> dict[str, bool]:
-            return {"ok": True}
+        @get("/whoami", guards=(_context_guard,))
+        def whoami(ctx: SecurityContext) -> dict[str, str | None]:
+            return {"subject": ctx.principal.subject if ctx.principal else None}
 
-    req = _Req(request_id=11, method="POST", path="/upload")
-    if is_async:
+    authed_app = Vertebra(
+        route_handlers=[whoami],
+        plugins=[SecurityPlugin(security_context_provider=_provide_alice_context)],
+    )
+    authed_spec = _spec_for(authed_app, "/whoami")
+    authed_responses = _dispatch_async(_single_plan(_req(request_id=11, path="/whoami"), authed_spec))
+    assert authed_responses[0].status == 200
+    assert decode_json(authed_responses[0].body) == {"subject": "alice"}
 
-        async def _aclose() -> None:
-            closed.append("aclose")
-
-        cast("Any", req).aclose_uploads = _aclose
-    else:
-        cast("Any", req).close_uploads = lambda: closed.append("close")
-
-    spec = _spec_for(Vertebra(route_handlers=[upload]), "/upload")
-    responses = _dispatch_async(_single_plan(req, spec))
-    assert responses[0].status == 403
-    assert closed == ["aclose" if is_async else "close"]
+    unauth_app = Vertebra(route_handlers=[whoami])
+    unauth_spec = _spec_for(unauth_app, "/whoami")
+    unauth_responses = _dispatch_async(_single_plan(_req(request_id=12, path="/whoami"), unauth_spec))
+    assert unauth_responses[0].status == 403
 
 
 def test_layer_parameters_reject_untyped_orphan_and_allow_absent_optional() -> None:
@@ -969,9 +978,9 @@ def test_layer_parameters_reject_untyped_orphan_and_allow_absent_optional() -> N
         ],
     )
     spec = _spec_for(app, "/layered")
-    missing_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, _Req(request_id=1, path="/layered"), spec)]))
+    missing_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, _req(request_id=1, path="/layered"), spec)]))
     assert missing_resp[0].status == 400
 
-    ok_req = _Req(request_id=2, path="/layered", headers={"x-required": "yes"})
+    ok_req = _req(request_id=2, path="/layered", headers={"x-required": "yes"})
     ok_resp = _dispatch_async(BatchDispatchPlan(sync_native=[(0, ok_req, spec)]))
     assert ok_resp[0].status == 200
