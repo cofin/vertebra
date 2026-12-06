@@ -1994,14 +1994,17 @@ pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// Encode headers into the compact binary format.
 ///
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
-pub fn encode_headers_compact(headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]) -> Vec<u8> {
     if headers.is_empty() {
         return Vec::new();
     }
-    let estimated_size: usize = headers.iter().map(|(k, v)| 3 + k.len() + v.len()).sum();
+    let estimated_size: usize = headers
+        .iter()
+        .map(|(k, v)| 3 + k.as_ref().len() + v.as_ref().len())
+        .sum();
     let mut buf = Vec::with_capacity(estimated_size);
     for (name, value) in headers {
-        push_compact_pair(&mut buf, name, value);
+        push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
     }
     buf
 }
