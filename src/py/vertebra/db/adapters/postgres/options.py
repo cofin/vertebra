@@ -914,9 +914,7 @@ def _resolve_pooler_settings(
         dsn_keys=("pgbouncer",),
     )
     pgbouncer_enabled = (
-        _parse_bool(pgbouncer_raw, field_name="pgbouncer")
-        if pgbouncer_raw is not None
-        else (config.pgbouncer or config.pgbouncer_mode)
+        _parse_bool(pgbouncer_raw, field_name="pgbouncer") if pgbouncer_raw is not None else config.pgbouncer
     )
 
     pooler_mode_raw = _resolve_scalar(

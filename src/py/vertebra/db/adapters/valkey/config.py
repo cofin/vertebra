@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Self
+from typing import ClassVar, Self
 
 import msgspec
 
@@ -67,10 +67,6 @@ class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
             iam_auth_enabled=False,
             enable_gcp_iam_auth=False,
         )
-
-    def to_redis_config(self) -> Any:
-        """Convert to equivalent configuration object."""
-        return self
 
 
 def is_valkey_auth_rejection(exc: BaseException) -> bool:

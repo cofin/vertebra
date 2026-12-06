@@ -59,8 +59,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     """Connection pooler multiplexing mode (`"direct"`, `"transaction"`, `"session"`, `"statement"`, or `"auto"`)."""
     pgbouncer: bool = False
     """When True, configure transaction-mode PgBouncer settings (`statement_cache_size = 0`)."""
-    pgbouncer_mode: bool = False
-    """Alias for `pgbouncer` matching `sqlspec` driver features."""
     protocol_level_pooler_cache: bool = False
     """When True, retain prepared statements in transaction-mode poolers supporting protocol-level statement caching."""
     max_prepared_statements: int | None = None
@@ -127,9 +125,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             self.connector_retry_delay,
             self.connector_retry_max_delay,
         )
-        if self.pgbouncer or self.pgbouncer_mode:
+        if self.pgbouncer:
             msgspec.structs.force_setattr(self, "pgbouncer", True)
-            msgspec.structs.force_setattr(self, "pgbouncer_mode", True)
             if self.pooler_mode in ("direct", "session", "auto"):
                 msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
         msgspec.structs.force_setattr(self, "session_gucs", dict(self.session_gucs))
@@ -202,7 +199,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         base["direct_dsn"] = None
         base["pooler_mode"] = "session"
         base["pgbouncer"] = False
-        base["pgbouncer_mode"] = False
         base["min_size"] = min(1, self.max_size)
         base["max_size"] = min(2, self.max_size)
         base["session_gucs"] = dict(self.session_gucs)
@@ -367,11 +363,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         port = int(parsed.ports[0] if parsed.ports and parsed.ports[0] is not None else 5432)
         user = parsed.user or ""
         database = parsed.database or "postgres"
-        pooler_mode = (
-            "transaction"
-            if (self.pgbouncer or self.pgbouncer_mode or self.pooler_mode == "transaction")
-            else str(self.pooler_mode)
-        )
+        pooler_mode = "transaction" if (self.pgbouncer or self.pooler_mode == "transaction") else str(self.pooler_mode)
         base_key: tuple[Any, ...] = (
             "postgresql",
             host,
