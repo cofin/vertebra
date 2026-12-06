@@ -662,7 +662,17 @@ async def test_redis_and_valkey_build_drivers_propagate_broker(
     async_cls: type[AsyncRedisDriver],
 ) -> None:
     """build_sync_driver and build_async_driver propagate explicit config.broker or registry._broker."""
-    reg_broker = object()
+    class _StubBroker:
+        def acquire(self) -> Any:
+            return None
+
+        def release(self, lease: Any) -> None:
+            return None
+
+        def quarantine(self, lease: Any) -> None:
+            return None
+
+    reg_broker: Any = _StubBroker()
     registry = DatabaseRegistry(broker=reg_broker)
     cfg_from_reg = cfg_cls(url=url)
     sync_drv = cfg_from_reg.build_sync_driver(registry)
@@ -676,7 +686,7 @@ async def test_redis_and_valkey_build_drivers_propagate_broker(
         sync_drv.close()
         await async_drv.close()
 
-    explicit_broker = object()
+    explicit_broker: Any = _StubBroker()
     cfg_explicit = cfg_cls(url=url, broker=explicit_broker)
     sync_exp = cfg_explicit.build_sync_driver(registry)
     async_exp = cfg_explicit.build_async_driver(registry)
