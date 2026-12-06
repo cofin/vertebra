@@ -11,7 +11,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Buffer, Callable
 
 from vertebra._vertebra import GrpcResponseStream, Request, grpc_timeout_seconds
-from vertebra.extensions.grpc import GrpcError, GrpcStatus
+from vertebra.extensions.grpc.status import GrpcError, GrpcStatus
 from vertebra.framework._router import Route
 
 __all__ = ("GrpcStreamCall", "GrpcUnaryCall", "grpc_stream_route", "grpc_unary_route")
