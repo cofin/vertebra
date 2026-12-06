@@ -14,10 +14,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
-from tests.unit._wire import StubRequester
+from tests.unit._wire import StubRequester, SyncStubRequester
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
+from vertebra.framework import security as security_mod
 from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import (
     CsrfConfig,
@@ -31,6 +32,7 @@ from vertebra.framework.security import (
     NoCredentials,
     OidcInvokerGuard,
     PermissionDeniedError,
+    RateLimitConfig,
     RateLimitGuard,
     RequestPathAudience,
     SecurityConfig,
@@ -589,3 +591,151 @@ def test_lowered_headers_duplicate_iap_rejected_by_plugin() -> None:
     )
     with pytest.raises(NotAuthorizedException):
         plugin._resolve_principal_sync(headers, excluded=False)
+
+
+@pytest.mark.anyio
+async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
+    """JWTAuthGuard and JWKSVerifier reject non-str inputs and verify valid tokens on sync and async paths."""
+    hmac_secret = b"shared-hmac-secret-32-bytes-long"
+    now = int(time.time())
+    hmac_guard = JWTAuthGuard(hmac_secret, audience="svc")
+    hmac_token = pyjwt.encode({"sub": "u-hmac", "aud": "svc", "exp": now + 120}, hmac_secret, algorithm="HS256")
+
+    bad_header: Any = b"Bearer x"
+    bad_token: Any = None
+    assert hmac_guard.verify_header(bad_header) is None
+    assert hmac_guard.verify_header(None) is None
+    with pytest.raises(ValueError, match="non-empty string"):
+        hmac_guard.verify_token(bad_token)
+    with pytest.raises(ValueError, match="non-empty string"):
+        hmac_guard.verify_token("   ")
+    assert hmac_guard.verify_token(hmac_token).sub == "u-hmac"
+    hmac_principal = hmac_guard.verify_header(f"Bearer {hmac_token}")
+    assert hmac_principal is not None
+    assert hmac_principal.sub == "u-hmac"
+
+    priv, jwk = _rsa_pair("kid-dual")
+    jwks_body = encode_json_bytes({"keys": [jwk]})
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc"),
+        async_client=StubRequester(lambda *_: HttpResponse(200, content=jwks_body)),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=jwks_body)),
+    )
+    jwks_token = pyjwt.encode(
+        {"sub": "u-jwks", "aud": "svc", "iat": now, "exp": now + 120},
+        priv,
+        algorithm="RS256",
+        headers={"kid": "kid-dual"},
+    )
+
+    assert await verifier.verify_header(bad_header) is None
+    assert await verifier.verify_header(None) is None
+    with pytest.raises(ValueError, match="non-empty string"):
+        await verifier.verify_token(bad_token)
+    with pytest.raises(ValueError, match="non-empty string"):
+        verifier.verify_token_sync(bad_token)
+
+    assert verifier.verify_token_sync(jwks_token).sub == "u-jwks"
+    jwks_principal = await verifier.verify_header(f"Bearer {jwks_token}")
+    assert jwks_principal is not None
+    assert jwks_principal.sub == "u-jwks"
+
+
+@pytest.mark.anyio
+async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cached JWKS keys verify without refetching or re-checking TTL, and an unknown kid refetches once."""
+    priv_a, jwk_a = _rsa_pair("kid-a")
+    priv_b, jwk_b = _rsa_pair("kid-b")
+    now = int(time.time())
+    clock_now = [1000.0]
+    fetches = 0
+
+    def serve(*_args: Any) -> HttpResponse:
+        nonlocal fetches
+        fetches += 1
+        keys = [jwk_a] if fetches == 1 else [jwk_a, jwk_b]
+        return HttpResponse(200, content=encode_json_bytes({"keys": keys}))
+
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc", min_refresh_interval_seconds=10.0),
+        async_client=StubRequester(serve),
+        sync_client=SyncStubRequester(serve),
+        clock=lambda: clock_now[0],
+    )
+    tok_a = pyjwt.encode(
+        {"sub": "alice", "aud": "svc", "iat": now, "exp": now + 120},
+        priv_a,
+        algorithm="RS256",
+        headers={"kid": "kid-a"},
+    )
+    tok_b = pyjwt.encode(
+        {"sub": "bob", "aud": "svc", "iat": now, "exp": now + 120},
+        priv_b,
+        algorithm="RS256",
+        headers={"kid": "kid-b"},
+    )
+    tok_missing = pyjwt.encode(
+        {"sub": "ghost", "aud": "svc", "iat": now, "exp": now + 120},
+        priv_b,
+        algorithm="RS256",
+        headers={"kid": "kid-missing"},
+    )
+
+    assert (await verifier.verify_token(tok_a)).sub == "alice"
+    assert fetches == 1
+
+    cache_checks = 0
+    orig_is_cache_valid = JWKSVerifier._is_cache_valid
+
+    def tracked_is_cache_valid(self: JWKSVerifier, ts: float) -> bool:
+        nonlocal cache_checks
+        if self is verifier:
+            cache_checks += 1
+        return orig_is_cache_valid(self, ts)
+
+    monkeypatch.setattr(JWKSVerifier, "_is_cache_valid", tracked_is_cache_valid)
+    assert (await verifier.verify_token(tok_a)).sub == "alice"
+    assert verifier.verify_token_sync(tok_a).sub == "alice"
+    assert fetches == 1
+    assert cache_checks == 2
+
+    clock_now[0] += 15.0
+    assert (await verifier.verify_token(tok_b)).sub == "bob"
+    assert fetches == 2
+
+    with pytest.raises(ValueError, match="Unrecognized JWKS key id"):
+        verifier.verify_token_sync(tok_missing)
+    assert fetches == 2
+
+
+def test_security_plugin_precomputes_exclude_patterns_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SecurityPlugin normalizes exclude patterns once at construction, not on every request."""
+    normalized_inputs: list[str] = []
+    orig_normalize = security_mod._normalize_request_path
+
+    def tracked_normalize(path: str) -> str:
+        normalized_inputs.append(path)
+        return orig_normalize(path)
+
+    monkeypatch.setattr(security_mod, "_normalize_request_path", tracked_normalize)
+
+    cfg = SecurityConfig(
+        exclude_paths=("/healthz", "/public/*"),
+        csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook/",)),
+        rate_limit=RateLimitConfig(requests_per_window=1, window_seconds=60, exclude_paths=("/metrics",)),
+    )
+    plugin = SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(b"shared-hmac-secret-32-bytes-long"))
+    assert normalized_inputs
+
+    assert plugin._rate_limiter is not None
+    assert plugin._csrf_middleware is not None
+    normalized_inputs.clear()
+    rate_guard = plugin._make_rate_limit_guard(plugin._rate_limiter, plugin._rate_limit_exclude_patterns)
+    csrf_guard = plugin._make_csrf_guard(plugin._csrf_middleware, plugin._csrf_exclude_patterns)
+    ctx_provider = plugin._make_sync_context_provider()
+
+    req = Request.from_parts("POST", "//public/docs/", b"")
+    assert rate_guard(req) is True
+    assert csrf_guard(req) is True
+    assert ctx_provider(req).principal is None
+    assert normalized_inputs == ["//public/docs/", "//public/docs/", "//public/docs/"]
