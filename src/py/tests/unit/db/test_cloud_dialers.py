@@ -79,7 +79,7 @@ from vertebra.db.driver import (
 )
 from vertebra.db.driver._aws_auth import _sign_sigv4_presigned_token
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -349,11 +349,10 @@ def test_cloud_dialers_remove_legacy_driver_helpers_and_validate_configs() -> No
 
 
 @pytest.mark.parametrize("dialer_kind", ["cloudsql", "alloydb"])
-def test_cloud_dialers_default_tls_cert_required_and_reject_fake_rsa_fallback(
+def test_cloud_dialers_default_tls_cert_required_and_native_ephemeral_keypair(
     dialer_kind: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Default TLS contexts require certificate verification and keygen raises instead of returning static fake keys."""
+    """Default TLS contexts require certificate verification and keygen emits native ECDSA P-384 PEM pairs."""
     dialer: SyncCloudSQLDialer | SyncAlloyDBDialer = (
         SyncCloudSQLDialer(CloudSQLConfig(instance_connection_name="p:r:i"))
         if dialer_kind == "cloudsql"
@@ -364,16 +363,11 @@ def test_cloud_dialers_default_tls_cert_required_and_reject_fake_rsa_fallback(
     assert ctx.check_hostname is False
     assert ctx.verify_mode == ssl.CERT_REQUIRED
 
-    monkeypatch.setitem(sys.modules, "vertebra._vertebra", None)
-    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.rsa", None)
-    reset_dependency_cache("vertebra._vertebra")
-    reset_dependency_cache("cryptography.hazmat.primitives.asymmetric.rsa")
-    try:
-        with pytest.raises(MissingDependencyError):
-            dialer.generate_ephemeral_keypair()
-    finally:
-        reset_dependency_cache("vertebra._vertebra")
-        reset_dependency_cache("cryptography.hazmat.primitives.asymmetric.rsa")
+    cert_pem_1, priv_pem_1 = dialer.generate_ephemeral_keypair()
+    cert_pem_2, priv_pem_2 = dialer.generate_ephemeral_keypair()
+    assert "BEGIN CERTIFICATE" in cert_pem_1
+    assert "BEGIN PRIVATE KEY" in priv_pem_1
+    assert priv_pem_1 != priv_pem_2
 
 
 @pytest.mark.anyio

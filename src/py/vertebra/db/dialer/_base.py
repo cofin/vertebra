@@ -21,8 +21,35 @@ from typing import Any, ClassVar, Final
 
 import anyio
 
+import vertebra._vertebra as _native_vertebra
+from vertebra._vertebra import (
+    CloudSQLDialer as _NativeCloudSQLDialer,
+)
+from vertebra._vertebra import (
+    DataError as _NativeDataError,
+)
+from vertebra._vertebra import (
+    GoogleCloudAuthError as _NativeGoogleCloudAuthError,
+)
+from vertebra._vertebra import (
+    IntegrityError as _NativeIntegrityError,
+)
+from vertebra._vertebra import (
+    InterfaceError as _NativeInterfaceError,
+)
+from vertebra._vertebra import (
+    InternalError as _NativeInternalError,
+)
+from vertebra._vertebra import (
+    NotFoundError as _NativeNotFoundError,
+)
+from vertebra._vertebra import (
+    NotSupportedError as _NativeNotSupportedError,
+)
+from vertebra._vertebra import (
+    ProgrammingError as _NativeProgrammingError,
+)
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_optional
 
 logger = logging.getLogger("vertebra.db.dialer")
 
@@ -103,15 +130,15 @@ _PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
     "ClosedConnectorError",
     "IPTypeNotFoundError",
 )
-_PERMANENT_NATIVE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "DataError",
-    "GoogleCloudAuthError",
-    "IntegrityError",
-    "InterfaceError",
-    "InternalError",
-    "NotFoundError",
-    "NotSupportedError",
-    "ProgrammingError",
+_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
+    _NativeDataError,
+    _NativeGoogleCloudAuthError,
+    _NativeIntegrityError,
+    _NativeInterfaceError,
+    _NativeInternalError,
+    _NativeNotFoundError,
+    _NativeNotSupportedError,
+    _NativeProgrammingError,
 )
 
 __all__ = (
@@ -327,40 +354,9 @@ class EphemeralCertBundle(FrozenBaseStruct, frozen=True, gc=False, kw_only=True)
     """Unix epoch timestamp when the ephemeral client certificate expires."""
 
 
-def generate_ephemeral_keypair(bits: int = 2048) -> tuple[str, str]:
-    """Generate an ephemeral client public/private RSA keypair in PEM format."""
-    native_mod = import_optional("vertebra._vertebra")
-    if native_mod is not None and bits == 2048:
-        native_cls = getattr(native_mod, "CloudSQLDialer", None)
-        if native_cls is not None and hasattr(native_cls, "generate_ephemeral_keypair"):
-            result = native_cls("p:r:i").generate_ephemeral_keypair()
-            if isinstance(result, tuple) and len(result) == 2 and "PUBLIC KEY" in str(result[0]):
-                return str(result[0]), str(result[1])
-
-    rsa_mod = import_optional("cryptography.hazmat.primitives.asymmetric.rsa")
-    ser_mod = import_optional("cryptography.hazmat.primitives.serialization")
-    if rsa_mod is not None and ser_mod is not None:
-        priv_key = rsa_mod.generate_private_key(public_exponent=65537, key_size=max(2048, bits))
-        priv_pem = priv_key.private_bytes(
-            encoding=ser_mod.Encoding.PEM,
-            format=ser_mod.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=ser_mod.NoEncryption(),
-        ).decode("utf-8")
-        pub_pem = (
-            priv_key.public_key()
-            .public_bytes(
-                encoding=ser_mod.Encoding.PEM,
-                format=ser_mod.PublicFormat.SubjectPublicKeyInfo,
-            )
-            .decode("utf-8")
-        )
-        return pub_pem, priv_pem
-
-    if native_mod is None:
-        ensure_module("vertebra._vertebra", package="vertebra-core")
-    ensure_module("cryptography.hazmat.primitives.asymmetric.rsa", package="cryptography", extra="cryptography")
-    msg = "Ephemeral RSA keypair generation requires vertebra._vertebra or cryptography"
-    raise RuntimeError(msg)
+def generate_ephemeral_keypair() -> tuple[str, str]:
+    """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
+    return _NativeCloudSQLDialer("p:r:i").generate_ephemeral_keypair()
 
 
 class _BaseGCPDialer:
@@ -393,8 +389,7 @@ class _BaseGCPDialer:
         self._cached_cert_bundle: EphemeralCertBundle | None = None
         self._token_cache = token_cache
         if self._token_cache is None and default_cache_cls_name is not None:
-            native_mod = import_optional("vertebra._vertebra")
-            cache_cls = getattr(native_mod, default_cache_cls_name, None) if native_mod is not None else None
+            cache_cls = getattr(_native_vertebra, default_cache_cls_name, None)
             if cache_cls is not None:
                 self._token_cache = cache_cls()
 
@@ -414,9 +409,9 @@ class _BaseGCPDialer:
         return int(self._config.port)
 
     @staticmethod
-    def generate_ephemeral_keypair(bits: int = 2048) -> tuple[str, str]:
-        """Generate an ephemeral client public/private keypair in PEM format."""
-        return generate_ephemeral_keypair(bits)
+    def generate_ephemeral_keypair() -> tuple[str, str]:
+        """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
+        return generate_ephemeral_keypair()
 
     def needs_refresh(self, now_ts: float | None = None) -> bool:
         """Return True if the cached IAM token or certificate is within the refresh lead window."""
@@ -715,8 +710,7 @@ def _classify_connector_error(error: BaseException) -> bool | None:
     if isinstance(error, urllib.error.URLError):
         return None
 
-    native_mod = sys.modules.get("vertebra._vertebra")
-    if native_mod is not None and _instance_of_module_attrs(error, native_mod, _PERMANENT_NATIVE_ERROR_NAMES):
+    if isinstance(error, _PERMANENT_NATIVE_ERROR_TYPES):
         return False
 
     cloud_sql_exc_mod = sys.modules.get("google.cloud.sql.connector.exceptions")

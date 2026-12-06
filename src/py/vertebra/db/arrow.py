@@ -7,16 +7,14 @@ import mmap
 import os
 import threading
 from collections.abc import Buffer, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Self, cast
+from typing import Any, Final, Self
 
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db.driver import DataError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import ZeroCopyCodecRegistry
-
-if TYPE_CHECKING:
-    from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
@@ -417,11 +415,9 @@ class ArrowCursor:
         use_shm = len(tuple_rows) >= threshold_rows or len(ipc_bytes) >= 65_536
         shm_cursor_obj: Any = None
         if use_shm:
-            native_mod = import_optional("vertebra._vertebra")
-            native_arrow_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-            if native_arrow_cls is None or not hasattr(native_arrow_cls, "write_ipc_to_shm"):
-                raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
-            shm_cursor_obj = native_arrow_cls.write_ipc_to_shm(cls._next_shm_segment_name(), ipc_bytes, len(tuple_rows))
+            shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(
+                cls._next_shm_segment_name(), ipc_bytes, len(tuple_rows)
+            )
 
         return cls(
             ipc_bytes,
@@ -464,7 +460,7 @@ class ArrowCursor:
             return None
         if self._native_ipc_cursor is not None:
             return self._native_ipc_cursor
-        with contextlib.suppress(DataError, MissingDependencyError, BufferError):
+        with contextlib.suppress(DataError, BufferError):
             view = self._validated_buffer_view()
             if len(view) == 0:
                 return None
@@ -537,14 +533,6 @@ class ArrowCursor:
 def write_arrow_shm(table: Any) -> memoryview:
     """Serialize a PyArrow Table, RecordBatch, ArrowCursor, or row sequence into a shared-memory Arrow IPC buffer."""
     pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-    native_mod = import_optional("vertebra._vertebra")
-    if native_mod is not None:
-        native_fn = getattr(native_mod, "write_arrow_shm", None)
-        if callable(native_fn):
-            with contextlib.suppress(TypeError, ValueError, OSError, RuntimeError):
-                raw_res = native_fn(table)
-                if isinstance(raw_res, (bytes, bytearray, memoryview)):
-                    return memoryview(raw_res)
 
     if isinstance(table, (bytes, bytearray, memoryview)):
         payload = bytes(table)
@@ -607,7 +595,6 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     alive raises `BufferError`; release the cursor and drop decoded tables first.
 
     Raises:
-        MissingDependencyError: When neither `pyarrow` nor `vertebra._vertebra` is installed.
         ValueError: When a `VTBARROW` header is shorter than `16` bytes or declares a payload
             longer than the region.
         DataError: When the payload is empty or not a valid Arrow IPC stream.
@@ -685,13 +672,8 @@ _VTBARROW_HEADER_SIZE: Final[int] = 16
 
 def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> NativeArrowCursor:
     """Validate and construct a native `vertebra._vertebra.ArrowCursor` over raw Arrow IPC bytes."""
-    native_mod = import_optional("vertebra._vertebra")
-    native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-    from_ipc_bytes = getattr(native_cls, "from_ipc_bytes", None) if native_cls is not None else None
-    if not callable(from_ipc_bytes):
-        raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
     try:
-        return cast("NativeArrowCursor", from_ipc_bytes(payload))
+        return NativeArrowCursor.from_ipc_bytes(payload)
     except (TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
         msg = f"{error_prefix}: {exc}"
         raise DataError(msg) from exc
