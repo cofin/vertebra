@@ -1017,6 +1017,12 @@ def test_spanner_adk_upstream_bases_slots_config_and_missing_dependency() -> Non
     assert issubclass(SpannerSyncADKArtifactStore, BaseSyncADKArtifactStore)
     assert issubclass(SpannerAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
 
+    for store_cls in (SpannerSyncADKStore, SpannerAsyncADKStore):
+        for hoisted_method in ("create_session", "get_app_state", "get_user_state"):
+            assert hoisted_method not in store_cls.__dict__
+        for kept_method in ("get_session", "append_event_and_update_state"):
+            assert kept_method in store_cls.__dict__
+
     expected_keys = {
         "shard_count",
         "session_table_options",
@@ -1150,7 +1156,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             }
             assert await adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
             assert await adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
-            with pytest.raises(ValueError, match="does not match"):
+            renewed_async = await adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+            assert renewed_async is not None
+            assert renewed_async["state"] == {"local": "v2"}
+            with pytest.raises(ValueError, match="does not match") as async_scope_exc:
                 await adk_store.append_event_and_update_state(
                     {
                         "id": "ev-bad",
@@ -1166,6 +1175,24 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
                     "sess-delta",
                     state={},
                 )
+            assert str(async_scope_exc.value) == "event_record scope does not match target session arguments."
+            with pytest.raises(ValueError, match="not found during append_event_and_update_state") as async_miss_exc:
+                await adk_store.append_event_and_update_state(
+                    {
+                        "id": "ev-miss",
+                        "app_name": "agent-app",
+                        "user_id": "user-a",
+                        "session_id": "missing-sess",
+                        "invocation_id": "inv-miss",
+                        "timestamp": datetime.now(UTC),
+                        "event_data": {},
+                    },
+                    "agent-app",
+                    "user-a",
+                    "missing-sess",
+                    state={},
+                )
+            assert str(async_miss_exc.value) == "Session missing-sess not found during append_event_and_update_state."
         else:
             cfg = SpannerSyncConfig(
                 project_id="test-proj",
@@ -1214,7 +1241,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             }
             assert adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
             assert adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
-            with pytest.raises(ValueError, match="does not match"):
+            renewed_sync = adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+            assert renewed_sync is not None
+            assert renewed_sync["state"] == {"local": "v2"}
+            with pytest.raises(ValueError, match="does not match") as sync_scope_exc:
                 adk_store.append_event_and_update_state(
                     {
                         "id": "ev-bad",
@@ -1230,6 +1260,24 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
                     "sess-delta",
                     state={},
                 )
+            assert str(sync_scope_exc.value) == "event_record scope does not match target session arguments."
+            with pytest.raises(ValueError, match="not found during append_event_and_update_state") as sync_miss_exc:
+                adk_store.append_event_and_update_state(
+                    {
+                        "id": "ev-miss",
+                        "app_name": "agent-app",
+                        "user_id": "user-a",
+                        "session_id": "missing-sess",
+                        "invocation_id": "inv-miss",
+                        "timestamp": datetime.now(UTC),
+                        "event_data": {},
+                    },
+                    "agent-app",
+                    "user-a",
+                    "missing-sess",
+                    state={},
+                )
+            assert str(sync_miss_exc.value) == "Session missing-sess not found during append_event_and_update_state."
 
         t0 = datetime(2026, 11, 17, 1, 0, tzinfo=UTC)
         t1 = datetime(2026, 11, 17, 2, 0, tzinfo=UTC)

@@ -7,7 +7,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.config import ADKConfig
 from sqlspec.exceptions import SerializationConflictError
@@ -23,6 +23,8 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKStore,
     StoredArtifact,
     StoredMemory,
+    WriteStatement,
+    WriteThenSelectStatements,
     adk_settings,
     merge_scoped_state,
     resolve_json_codecs,
@@ -46,6 +48,8 @@ from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
     from sqlspec.extensions.adk.converters import merge_scoped_state
@@ -862,9 +866,18 @@ class _OracleADKSessionSQLMixin:
         )
 
     _unpack_params = False
+    _session_not_found_template: ClassVar[str] = (
+        "Session {session_id!r} not found during append_event_and_update_state."
+    )
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
+
+    def _row_field(self, row: Any, name: str, index: int = 0) -> Any:
+        return oracle_row_value(row, name, index)
+
+    def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
+        return _decode_json_dict(raw, deserializer=self._json_deserializer)
 
     def _decode_session_row(
         self,
@@ -884,6 +897,60 @@ class _OracleADKSessionSQLMixin:
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
         return _row_to_stored_event(row, deserializer=self._json_deserializer)
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> WriteStatement:
+        _ = now
+        sql, params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
+        return WriteStatement(sql=sql, params=params)
+
+    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, dict[str, Any]]:
+        return self._get_session_sql(), {"app_name": app_name, "user_id": user_id, "id": session_id}
+
+    def _get_session_renew_plan(
+        self, app_name: str, user_id: str, session_id: str, now: Any
+    ) -> WriteThenSelectStatements:
+        _ = now
+        params = {"app_name": app_name, "user_id": user_id, "id": session_id}
+        return WriteThenSelectStatements(
+            write_sql=self._touch_session_sql(),
+            write_params=params,
+            select_sql=self._get_session_sql(),
+            select_params=params,
+        )
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> WriteThenSelectStatements:
+        _ = now
+        update_sql, update_params = self._update_session_state_sql_and_params(app_name, user_id, session_id, state)
+        return WriteThenSelectStatements(
+            write_sql=update_sql,
+            write_params=update_params,
+            select_sql=self._get_session_sql(),
+            select_params={"app_name": app_name, "user_id": user_id, "id": session_id},
+        )
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
+        return self._select_state_sql(self._app_state_table, ("app_name",)), {"app_name": app_name}
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
+        return self._select_state_sql(self._user_state_table, ("app_name", "user_id")), {
+            "app_name": app_name,
+            "user_id": user_id,
+        }
 
     def _delete_session_sqls_and_params(
         self, app_name: str, user_id: str, session_id: str
@@ -910,6 +977,20 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
         self._json_storage_override: str | None = adk_settings(config).get("json_storage")
 
+    def create_tables(self) -> None:
+        """Create ADK session, event, app state, user state, and metadata tables idempotently."""
+        if not self.create_schema_enabled:
+            self.reconcile_schema()
+            return
+        mode = self._storage_mode()
+        with self._config.provide_session() as driver:
+            driver.execute_script(self._build_sessions_ddl(mode))
+            driver.execute_script(self._build_events_ddl(mode))
+            driver.execute_script(self._build_app_states_ddl(mode))
+            driver.execute_script(self._build_user_states_ddl(mode))
+            driver.execute_script(self._build_metadata_ddl())
+            driver.commit()
+
     def _storage_mode(self) -> str:
         return _detect_storage_mode_sync(self._config, self._json_storage_override)
 
@@ -928,36 +1009,41 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def _metadata_table_ddl(self) -> str:
         return self._build_metadata_ddl()
 
-    def create_tables(self) -> None:
-        """Create ADK session, event, app state, user state, and metadata tables idempotently."""
-        if not self.create_schema_enabled:
-            self.reconcile_schema()
-            return
-        mode = self._storage_mode()
-        with self._config.provide_session() as driver:
-            driver.execute_script(self._build_sessions_ddl(mode))
-            driver.execute_script(self._build_events_ddl(mode))
-            driver.execute_script(self._build_app_states_ddl(mode))
-            driver.execute_script(self._build_user_states_ddl(mode))
-            driver.execute_script(self._build_metadata_ddl())
-            driver.commit()
+    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+        return self._provide_replica_session(primary=False)
 
-    def _select_state_with_driver(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_params: dict[str, Any],
-    ) -> dict[str, Any] | None:
+    def _reload_created_session_sync(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
+        with adk_primary_read_scope():
+            return self.get_session(app_name, user_id, session_id)
+
+    def _insert_event_with_driver_sync(self, driver: Any, event_record: StoredEvent) -> None:
+        sql, params = self._insert_event_sql_and_params(event_record)
         try:
-            row = driver.select_one_or_none(self._select_state_sql(table_name, key_columns), key_params)
+            driver.execute(sql, params)
         except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
+            if is_oracle_unique_violation(exc):
+                return
             raise
-        if row is None:
-            return None
-        return _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
+
+    def _merge_app_state_delta_sync(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        return self._apply_state_delta_with_driver(
+            driver, self._app_state_table, ("app_name",), {"app_name": app_name}, delta
+        )
+
+    def _merge_user_state_delta_sync(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        return self._apply_state_delta_with_driver(
+            driver,
+            self._user_state_table,
+            ("app_name", "user_id"),
+            {"app_name": app_name, "user_id": user_id},
+            delta,
+        )
 
     def _apply_state_delta_with_driver(
         self,
@@ -988,165 +1074,6 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
         msg = f"Failed to lock and merge Oracle scoped state after {_MAX_STATE_MERGE_ATTEMPTS} attempts."
         raise SerializationConflictError(msg)
 
-    def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Create a new Oracle ADK session and atomically apply optional scoped state deltas."""
-        insert_sql, insert_params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
-        with self._config.provide_session() as driver:
-            driver.execute(insert_sql, insert_params)
-            resolved_app = (
-                self._apply_state_delta_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}, app_state_delta
-                )
-                if app_state_delta
-                else self._select_state_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}
-                )
-            )
-            resolved_user = (
-                self._apply_state_delta_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                    user_state_delta,
-                )
-                if user_state_delta
-                else self._select_state_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                )
-            )
-            driver.commit()
-        with adk_primary_read_scope():
-            created = self.get_session(app_name, user_id, session_id)
-        if created is None:
-            msg = f"Failed to reload newly created ADK session {session_id!r}"
-            raise RuntimeError(msg)
-        created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
-        return created
-
-    def get_session(
-        self, app_name: str, user_id: str, session_id: str, *, renew_for: int | timedelta | None = None
-    ) -> StoredSession | None:
-        """Fetch an Oracle ADK session row by key, renewing ``update_time`` if requested."""
-        should_touch = renew_for is not None and self._calculate_expires_at(renew_for) is not None
-        params = {"app_name": app_name, "user_id": user_id, "id": session_id}
-        try:
-            with self._provide_replica_session(primary=should_touch) as driver:
-                if should_touch:
-                    driver.execute(self._touch_session_sql(), params)
-                    driver.commit()
-                row = driver.select_one_or_none(self._get_session_sql(), params)
-                return _row_to_stored_session(row, deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
-
-    def _insert_event_with_driver(self, driver: Any, event_record: StoredEvent) -> None:
-        sql, params = self._insert_event_sql_and_params(event_record)
-        try:
-            driver.execute(sql, params)
-        except Exception as exc:
-            if is_oracle_unique_violation(exc):
-                return
-            raise
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event, update session state, and merge scoped deltas."""
-        if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
-            app_name,
-            user_id,
-            session_id,
-        ):
-            msg = "event_record scope does not match target session arguments."
-            raise ValueError(msg)
-        update_sql, update_params = self._update_session_state_sql_and_params(app_name, user_id, session_id, state)
-        select_sql = self._get_session_sql()
-        select_params = {"app_name": app_name, "user_id": user_id, "id": session_id}
-        with self._config.provide_session() as driver:
-            driver.execute(update_sql, update_params)
-            row = driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                msg = f"Session {session_id!r} not found during append_event_and_update_state."
-                raise ValueError(msg)
-            self._insert_event_with_driver(driver, event_record)
-            merged_app = (
-                self._apply_state_delta_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}, app_state_delta
-                )
-                if app_state_delta
-                else None
-            )
-            merged_user = (
-                self._apply_state_delta_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                    user_state_delta,
-                )
-                if user_state_delta
-                else None
-            )
-            driver.commit()
-        return _row_to_stored_session(
-            row,
-            deserializer=self._json_deserializer,
-            app_state=merged_app,
-            user_state=merged_user,
-            merge_scopes=True,
-        )
-
-    def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Fetch app-scoped ADK state from Oracle."""
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                return self._select_state_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}
-                )
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
-
-    def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Fetch user-scoped ADK state from Oracle."""
-        try:
-            with self._provide_replica_session(primary=False) as driver:
-                return self._select_state_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                )
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
-
 
 class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     """Asynchronous Oracle ADK session and event store using ``MERGE INTO`` and PL/SQL guards."""
@@ -1160,6 +1087,20 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
         self._json_storage_override: str | None = adk_settings(config).get("json_storage")
+
+    async def create_tables(self) -> None:
+        """Asynchronously create Oracle ADK tables with detected storage type."""
+        if not self.create_schema_enabled:
+            await self.reconcile_schema()
+            return
+        mode = await self._storage_mode()
+        async with self._config.provide_session() as driver:
+            await driver.execute_script(self._build_sessions_ddl(mode))
+            await driver.execute_script(self._build_events_ddl(mode))
+            await driver.execute_script(self._build_app_states_ddl(mode))
+            await driver.execute_script(self._build_user_states_ddl(mode))
+            await driver.execute_script(self._build_metadata_ddl())
+            await driver.commit()
 
     async def _storage_mode(self) -> str:
         return await _detect_storage_mode_async(self._config, self._json_storage_override)
@@ -1179,36 +1120,41 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _metadata_table_ddl(self) -> str:
         return self._build_metadata_ddl()
 
-    async def create_tables(self) -> None:
-        """Asynchronously create Oracle ADK tables with detected storage type."""
-        if not self.create_schema_enabled:
-            await self.reconcile_schema()
-            return
-        mode = await self._storage_mode()
-        async with self._config.provide_session() as driver:
-            await driver.execute_script(self._build_sessions_ddl(mode))
-            await driver.execute_script(self._build_events_ddl(mode))
-            await driver.execute_script(self._build_app_states_ddl(mode))
-            await driver.execute_script(self._build_user_states_ddl(mode))
-            await driver.execute_script(self._build_metadata_ddl())
-            await driver.commit()
+    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+        return self._provide_replica_session(primary=False)
 
-    async def _select_state_with_driver(
-        self,
-        driver: Any,
-        table_name: str,
-        key_columns: tuple[str, ...],
-        key_params: dict[str, Any],
-    ) -> dict[str, Any] | None:
+    async def _reload_created_session_async(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
+        with adk_primary_read_scope():
+            return await self.get_session(app_name, user_id, session_id)
+
+    async def _insert_event_with_driver_async(self, driver: Any, event_record: StoredEvent) -> None:
+        sql, params = self._insert_event_sql_and_params(event_record)
         try:
-            row = await driver.select_one_or_none(self._select_state_sql(table_name, key_columns), key_params)
+            await driver.execute(sql, params)
         except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
+            if is_oracle_unique_violation(exc):
+                return
             raise
-        if row is None:
-            return None
-        return _decode_json_dict(oracle_row_value(row, "state", 0), deserializer=self._json_deserializer)
+
+    async def _merge_app_state_delta_async(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        return await self._apply_state_delta_with_driver(
+            driver, self._app_state_table, ("app_name",), {"app_name": app_name}, delta
+        )
+
+    async def _merge_user_state_delta_async(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        return await self._apply_state_delta_with_driver(
+            driver,
+            self._user_state_table,
+            ("app_name", "user_id"),
+            {"app_name": app_name, "user_id": user_id},
+            delta,
+        )
 
     async def _apply_state_delta_with_driver(
         self,
@@ -1238,165 +1184,6 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
             return merged
         msg = f"Failed to lock and merge Oracle scoped state after {_MAX_STATE_MERGE_ATTEMPTS} attempts."
         raise SerializationConflictError(msg)
-
-    async def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Asynchronously create an Oracle ADK session and atomically apply optional scoped deltas."""
-        insert_sql, insert_params = self._create_session_sql_and_params(session_id, app_name, user_id, state, owner_id)
-        async with self._config.provide_session() as driver:
-            await driver.execute(insert_sql, insert_params)
-            resolved_app = (
-                await self._apply_state_delta_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}, app_state_delta
-                )
-                if app_state_delta
-                else await self._select_state_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}
-                )
-            )
-            resolved_user = (
-                await self._apply_state_delta_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                    user_state_delta,
-                )
-                if user_state_delta
-                else await self._select_state_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                )
-            )
-            await driver.commit()
-        with adk_primary_read_scope():
-            created = await self.get_session(app_name, user_id, session_id)
-        if created is None:
-            msg = f"Failed to reload newly created ADK session {session_id!r}"
-            raise RuntimeError(msg)
-        created["state"] = merge_scoped_state(created["state"], resolved_app, resolved_user)
-        return created
-
-    async def get_session(
-        self, app_name: str, user_id: str, session_id: str, *, renew_for: int | timedelta | None = None
-    ) -> StoredSession | None:
-        """Asynchronously fetch an Oracle ADK session row."""
-        should_touch = renew_for is not None and self._calculate_expires_at(renew_for) is not None
-        params = {"app_name": app_name, "user_id": user_id, "id": session_id}
-        try:
-            async with self._provide_replica_session(primary=should_touch) as driver:
-                if should_touch:
-                    await driver.execute(self._touch_session_sql(), params)
-                    await driver.commit()
-                row = await driver.select_one_or_none(self._get_session_sql(), params)
-                return _row_to_stored_session(row, deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
-
-    async def _insert_event_with_driver(self, driver: Any, event_record: StoredEvent) -> None:
-        sql, params = self._insert_event_sql_and_params(event_record)
-        try:
-            await driver.execute(sql, params)
-        except Exception as exc:
-            if is_oracle_unique_violation(exc):
-                return
-            raise
-
-    async def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Atomically append an event, update session state, and merge scoped deltas asynchronously."""
-        if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
-            app_name,
-            user_id,
-            session_id,
-        ):
-            msg = "event_record scope does not match target session arguments."
-            raise ValueError(msg)
-        update_sql, update_params = self._update_session_state_sql_and_params(app_name, user_id, session_id, state)
-        select_sql = self._get_session_sql()
-        select_params = {"app_name": app_name, "user_id": user_id, "id": session_id}
-        async with self._config.provide_session() as driver:
-            await driver.execute(update_sql, update_params)
-            row = await driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                msg = f"Session {session_id!r} not found during append_event_and_update_state."
-                raise ValueError(msg)
-            await self._insert_event_with_driver(driver, event_record)
-            merged_app = (
-                await self._apply_state_delta_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}, app_state_delta
-                )
-                if app_state_delta
-                else None
-            )
-            merged_user = (
-                await self._apply_state_delta_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                    user_state_delta,
-                )
-                if user_state_delta
-                else None
-            )
-            await driver.commit()
-        return _row_to_stored_session(
-            row,
-            deserializer=self._json_deserializer,
-            app_state=merged_app,
-            user_state=merged_user,
-            merge_scopes=True,
-        )
-
-    async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Asynchronously fetch app state."""
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                return await self._select_state_with_driver(
-                    driver, self._app_state_table, ("app_name",), {"app_name": app_name}
-                )
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
-
-    async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Asynchronously fetch user state."""
-        try:
-            async with self._provide_replica_session(primary=False) as driver:
-                return await self._select_state_with_driver(
-                    driver,
-                    self._user_state_table,
-                    ("app_name", "user_id"),
-                    {"app_name": app_name, "user_id": user_id},
-                )
-        except Exception as exc:
-            if is_oracle_table_missing(exc):
-                return None
-            raise
 
 
 class _OracleADKMemorySQLMixin:

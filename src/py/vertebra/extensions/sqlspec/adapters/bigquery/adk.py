@@ -22,6 +22,8 @@ from vertebra.extensions.sqlspec._adk import (
     CloudSyncADKArtifactStore,
     StoredArtifact,
     StoredMemory,
+    WriteStatement,
+    WriteThenSelectStatements,
     adk_settings,
     decode_json_dict,
     merge_scoped_state,
@@ -42,6 +44,8 @@ from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from sqlspec.extensions.adk import SessionOrderBy, StoredMemory
     from sqlspec.extensions.adk.artifact import StoredArtifact
     from sqlspec.extensions.adk.converters import merge_scoped_state
@@ -393,14 +397,13 @@ class _BigQueryADKSessionMixin:
         session_id: str,
         app_name: str,
         user_id: str,
-        state: dict[str, Any],
+        state: Mapping[str, Any],
         owner_id: Any | None,
-        now: datetime,
+        now_iso: str,
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
-        now_iso = now.isoformat()
         table_ref = qualify_store_table(store._config, store._session_table)
-        state_json = _encode_json_text(state, serializer=store._json_serializer)
+        state_json = _encode_json_text(dict(state), serializer=store._json_serializer)
         params: dict[str, Any] = {
             "id": session_id,
             "app_name": app_name,
@@ -441,7 +444,7 @@ class _BigQueryADKSessionMixin:
         return sql, params
 
     def _build_touch_session_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str
+        self, app_name: str, user_id: str, session_id: str, now_iso: str | None = None
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._session_table)
@@ -455,12 +458,17 @@ class _BigQueryADKSessionMixin:
             "id": session_id,
             "app_name": app_name,
             "user_id": user_id,
-            "update_time": datetime.now(UTC).isoformat(),
+            "update_time": now_iso or datetime.now(UTC).isoformat(),
         }
         return sql, params
 
     def _build_update_session_state_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now_iso: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._session_table)
@@ -474,8 +482,8 @@ class _BigQueryADKSessionMixin:
             "id": session_id,
             "app_name": app_name,
             "user_id": user_id,
-            "state": _encode_json_text(state, serializer=store._json_serializer),
-            "update_time": datetime.now(UTC).isoformat(),
+            "state": _encode_json_text(dict(state), serializer=store._json_serializer),
+            "update_time": now_iso or datetime.now(UTC).isoformat(),
         }
         return sql, params
 
@@ -703,10 +711,95 @@ class _BigQueryADKSessionMixin:
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        rec = _row_to_stored_session(row, deserializer=self._json_deserializer)
+        mapping = row if isinstance(row, dict) else dict(row)
+        rec = _row_to_stored_session(mapping, deserializer=self._json_deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
+
+    def _encode_session_timestamp(self, dt: datetime) -> str:
+        return dt.isoformat()
+
+    def _create_session_plan(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        owner_id: Any | None,
+        now: Any,
+    ) -> WriteStatement:
+        sql, params = self._build_create_session_sql_and_params(
+            session_id, app_name, user_id, state, owner_id, str(now)
+        )
+        return WriteStatement(sql=sql, params=params)
+
+    def _synthesize_created_session(
+        self,
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        state: Mapping[str, Any],
+        stored_time: datetime,
+        app_state: dict[str, Any] | None,
+        user_state: dict[str, Any] | None,
+    ) -> StoredSession:
+        return cast(
+            "StoredSession",
+            {
+                "id": session_id,
+                "app_name": app_name,
+                "user_id": user_id,
+                "state": merge_scoped_state(dict(state), app_state, user_state),
+                "create_time": stored_time,
+                "update_time": stored_time,
+            },
+        )
+
+    def _get_session_sql_and_params(self, app_name: str, user_id: str, session_id: str) -> tuple[str, dict[str, Any]]:
+        return self._build_get_session_sql_and_params(app_name, user_id, session_id)
+
+    def _get_session_renew_plan(
+        self, app_name: str, user_id: str, session_id: str, now: Any
+    ) -> WriteThenSelectStatements:
+        touch_sql, touch_params = self._build_touch_session_sql_and_params(
+            app_name, user_id, session_id, now_iso=str(now)
+        )
+        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
+        return WriteThenSelectStatements(
+            write_sql=touch_sql,
+            write_params=touch_params,
+            select_sql=get_sql,
+            select_params=get_params,
+        )
+
+    def _append_event_update_plan(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: Mapping[str, Any],
+        now: Any,
+    ) -> WriteThenSelectStatements:
+        update_sql, update_params = self._build_update_session_state_sql_and_params(
+            app_name, user_id, session_id, state, now_iso=str(now)
+        )
+        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
+        return WriteThenSelectStatements(
+            write_sql=update_sql,
+            write_params=update_params,
+            select_sql=get_sql,
+            select_params=get_params,
+        )
+
+    def _insert_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, dict[str, Any]]:
+        return self._build_append_event_sql_and_params(event_record)
+
+    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, dict[str, Any]]:
+        return self._build_get_app_state_sql_and_params(app_name)
+
+    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, dict[str, Any]]:
+        return self._build_get_user_state_sql_and_params(app_name, user_id)
 
     def _update_session_state_sql_and_params(
         self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]
@@ -770,21 +863,6 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
 
-    def _sessions_table_ddl(self) -> str:
-        return self._build_sessions_table_ddl()
-
-    def _events_table_ddl(self) -> str:
-        return self._build_events_table_ddl()
-
-    def _app_states_table_ddl(self) -> str:
-        return self._build_app_states_table_ddl()
-
-    def _user_states_table_ddl(self) -> str:
-        return self._build_user_states_table_ddl()
-
-    def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_table_ddl()
-
     def create_tables(self) -> None:
         """Create all ADK session, event, app-state, user-state, and metadata tables."""
         ddls = [
@@ -797,136 +875,6 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
         with self._config.provide_session() as driver:
             for ddl in ddls:
                 driver.execute(ddl)
-
-    def _read_app_state(self, app_name: str, *, primary: bool) -> dict[str, Any] | None:
-        sql, params = self._build_get_app_state_sql_and_params(app_name)
-        try:
-            with self._provide_replica_session(primary=primary) as driver:
-                row = driver.select_one_or_none(sql, params)
-            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    def _read_user_state(self, app_name: str, user_id: str, *, primary: bool) -> dict[str, Any] | None:
-        sql, params = self._build_get_user_state_sql_and_params(app_name, user_id)
-        try:
-            with self._provide_replica_session(primary=primary) as driver:
-                row = driver.select_one_or_none(sql, params)
-            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    def _apply_app_state_delta(self, app_name: str, delta: dict[str, Any]) -> dict[str, Any]:
-        existing = self._read_app_state(app_name, primary=True) or {}
-        merged = {**existing, **delta}
-        self.upsert_app_state(app_name, merged)
-        return merged
-
-    def _apply_user_state_delta(self, app_name: str, user_id: str, delta: dict[str, Any]) -> dict[str, Any]:
-        existing = self._read_user_state(app_name, user_id, primary=True) or {}
-        merged = {**existing, **delta}
-        self.upsert_user_state(app_name, user_id, merged)
-        return merged
-
-    def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Insert a new ADK session row and apply scoped state deltas."""
-        now = datetime.now(UTC)
-        session_state = dict(state)
-        sql, params = self._build_create_session_sql_and_params(
-            session_id, app_name, user_id, session_state, owner_id, now
-        )
-        with self._config.provide_session() as driver:
-            driver.execute(sql, params)
-        current_app_state = (
-            self._apply_app_state_delta(app_name, app_state_delta)
-            if app_state_delta
-            else self._read_app_state(app_name, primary=True)
-        )
-        current_user_state = (
-            self._apply_user_state_delta(app_name, user_id, user_state_delta)
-            if user_state_delta
-            else self._read_user_state(app_name, user_id, primary=True)
-        )
-        return cast(
-            "StoredSession",
-            {
-                "id": session_id,
-                "app_name": app_name,
-                "user_id": user_id,
-                "state": merge_scoped_state(session_state, current_app_state, current_user_state),
-                "create_time": now,
-                "update_time": now,
-            },
-        )
-
-    def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Load an ADK session optionally refreshing its ``update_time``."""
-        should_touch = self._is_renewal_requested(renew_for)
-        if should_touch:
-            touch_sql, touch_params = self._build_touch_session_sql_and_params(app_name, user_id, session_id)
-            with self._config.provide_session() as driver:
-                driver.execute(touch_sql, touch_params)
-        sql, params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        try:
-            with self._provide_replica_session(primary=renew_for is not None) as driver:
-                row = driver.select_one_or_none(sql, params)
-            return _row_to_stored_session(dict(row), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Append an event and update session, app, and user state deltas."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        self.update_session_state(app_name, user_id, session_id, state)
-        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        with self._config.provide_session() as driver:
-            row = driver.select_one_or_none(get_sql, get_params)
-        if row is None:
-            msg = f"Session {session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        self.append_event(event_record)
-        merged_app = self._apply_app_state_delta(app_name, app_state_delta) if app_state_delta else None
-        merged_user = self._apply_user_state_delta(app_name, user_id, user_state_delta) if user_state_delta else None
-        return _row_to_stored_session(
-            dict(row),
-            deserializer=self._json_deserializer,
-            app_state=merged_app,
-            user_state=merged_user,
-            merge_scopes=True,
-        )
 
     def get_events(
         self,
@@ -950,13 +898,45 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
                 return []
             raise
 
-    def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Load shared application-scoped ADK state."""
-        return self._read_app_state(app_name, primary=False)
+    def _sessions_table_ddl(self) -> str:
+        return self._build_sessions_table_ddl()
 
-    def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Load user-scoped ADK state for an application."""
-        return self._read_user_state(app_name, user_id, primary=False)
+    def _events_table_ddl(self) -> str:
+        return self._build_events_table_ddl()
+
+    def _app_states_table_ddl(self) -> str:
+        return self._build_app_states_table_ddl()
+
+    def _user_states_table_ddl(self) -> str:
+        return self._build_user_states_table_ddl()
+
+    def _metadata_table_ddl(self) -> str:
+        return self._build_metadata_table_ddl()
+
+    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+        return self._provide_replica_session(primary=False)
+
+    def _merge_app_state_delta_sync(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        existing = self._select_state_with_driver_sync(driver, *self._get_app_state_sql_and_params(app_name)) or {}
+        merged = {**existing, **delta}
+        sql, params = self._upsert_app_state_sql_and_params(app_name, merged)
+        driver.execute(sql, params)
+        return merged
+
+    def _merge_user_state_delta_sync(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        existing = (
+            self._select_state_with_driver_sync(driver, *self._get_user_state_sql_and_params(app_name, user_id)) or {}
+        )
+        merged = {**existing, **delta}
+        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged)
+        driver.execute(sql, params)
+        return merged
 
 
 class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
@@ -968,21 +948,6 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         """Initialize the asynchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
-
-    async def _sessions_table_ddl(self) -> str:
-        return self._build_sessions_table_ddl()
-
-    async def _events_table_ddl(self) -> str:
-        return self._build_events_table_ddl()
-
-    async def _app_states_table_ddl(self) -> str:
-        return self._build_app_states_table_ddl()
-
-    async def _user_states_table_ddl(self) -> str:
-        return self._build_user_states_table_ddl()
-
-    async def _metadata_table_ddl(self) -> str:
-        return self._build_metadata_table_ddl()
 
     async def create_tables(self) -> None:
         """Create all ADK tables asynchronously."""
@@ -996,138 +961,6 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
         async with self._config.provide_session() as driver:
             for ddl in ddls:
                 await driver.execute(ddl)
-
-    async def _read_app_state(self, app_name: str, *, primary: bool) -> dict[str, Any] | None:
-        sql, params = self._build_get_app_state_sql_and_params(app_name)
-        try:
-            async with self._provide_replica_session(primary=primary) as driver:
-                row = await driver.select_one_or_none(sql, params)
-            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    async def _read_user_state(self, app_name: str, user_id: str, *, primary: bool) -> dict[str, Any] | None:
-        sql, params = self._build_get_user_state_sql_and_params(app_name, user_id)
-        try:
-            async with self._provide_replica_session(primary=primary) as driver:
-                row = await driver.select_one_or_none(sql, params)
-            return decode_json_dict(row.get("state"), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    async def _apply_app_state_delta(self, app_name: str, delta: dict[str, Any]) -> dict[str, Any]:
-        existing = await self._read_app_state(app_name, primary=True) or {}
-        merged = {**existing, **delta}
-        await self.upsert_app_state(app_name, merged)
-        return merged
-
-    async def _apply_user_state_delta(self, app_name: str, user_id: str, delta: dict[str, Any]) -> dict[str, Any]:
-        existing = await self._read_user_state(app_name, user_id, primary=True) or {}
-        merged = {**existing, **delta}
-        await self.upsert_user_state(app_name, user_id, merged)
-        return merged
-
-    async def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: dict[str, Any],
-        owner_id: Any | None = None,
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Insert a new ADK session row asynchronously and apply scoped state deltas."""
-        now = datetime.now(UTC)
-        session_state = dict(state)
-        sql, params = self._build_create_session_sql_and_params(
-            session_id, app_name, user_id, session_state, owner_id, now
-        )
-        async with self._config.provide_session() as driver:
-            await driver.execute(sql, params)
-        current_app_state = (
-            await self._apply_app_state_delta(app_name, app_state_delta)
-            if app_state_delta
-            else await self._read_app_state(app_name, primary=True)
-        )
-        current_user_state = (
-            await self._apply_user_state_delta(app_name, user_id, user_state_delta)
-            if user_state_delta
-            else await self._read_user_state(app_name, user_id, primary=True)
-        )
-        return cast(
-            "StoredSession",
-            {
-                "id": session_id,
-                "app_name": app_name,
-                "user_id": user_id,
-                "state": merge_scoped_state(session_state, current_app_state, current_user_state),
-                "create_time": now,
-                "update_time": now,
-            },
-        )
-
-    async def get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: int | timedelta | None = None,
-    ) -> StoredSession | None:
-        """Load an ADK session asynchronously."""
-        should_touch = self._is_renewal_requested(renew_for)
-        if should_touch:
-            touch_sql, touch_params = self._build_touch_session_sql_and_params(app_name, user_id, session_id)
-            async with self._config.provide_session() as driver:
-                await driver.execute(touch_sql, touch_params)
-        sql, params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        try:
-            async with self._provide_replica_session(primary=renew_for is not None) as driver:
-                row = await driver.select_one_or_none(sql, params)
-            return _row_to_stored_session(dict(row), deserializer=self._json_deserializer) if row is not None else None
-        except Exception as exc:
-            if is_bigquery_table_missing(exc):
-                return None
-            raise
-
-    async def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: dict[str, Any],
-        *,
-        app_state_delta: dict[str, Any] | None = None,
-        user_state_delta: dict[str, Any] | None = None,
-    ) -> StoredSession:
-        """Append an event and update session, app, and user state deltas asynchronously."""
-        self._validate_event_scope(event_record, app_name, user_id, session_id)
-        await self.update_session_state(app_name, user_id, session_id, state)
-        get_sql, get_params = self._build_get_session_sql_and_params(app_name, user_id, session_id)
-        async with self._config.provide_session() as driver:
-            row = await driver.select_one_or_none(get_sql, get_params)
-        if row is None:
-            msg = f"Session {session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        await self.append_event(event_record)
-        merged_app = await self._apply_app_state_delta(app_name, app_state_delta) if app_state_delta else None
-        merged_user = (
-            await self._apply_user_state_delta(app_name, user_id, user_state_delta) if user_state_delta else None
-        )
-        return _row_to_stored_session(
-            dict(row),
-            deserializer=self._json_deserializer,
-            app_state=merged_app,
-            user_state=merged_user,
-            merge_scopes=True,
-        )
 
     async def get_events(
         self,
@@ -1151,13 +984,48 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
                 return []
             raise
 
-    async def get_app_state(self, app_name: str) -> dict[str, Any] | None:
-        """Load shared application state asynchronously."""
-        return await self._read_app_state(app_name, primary=False)
+    async def _sessions_table_ddl(self) -> str:
+        return self._build_sessions_table_ddl()
 
-    async def get_user_state(self, app_name: str, user_id: str) -> dict[str, Any] | None:
-        """Load user-scoped ADK state asynchronously."""
-        return await self._read_user_state(app_name, user_id, primary=False)
+    async def _events_table_ddl(self) -> str:
+        return self._build_events_table_ddl()
+
+    async def _app_states_table_ddl(self) -> str:
+        return self._build_app_states_table_ddl()
+
+    async def _user_states_table_ddl(self) -> str:
+        return self._build_user_states_table_ddl()
+
+    async def _metadata_table_ddl(self) -> str:
+        return self._build_metadata_table_ddl()
+
+    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+        return self._provide_replica_session(primary=False)
+
+    async def _merge_app_state_delta_async(
+        self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        existing = (
+            await self._select_state_with_driver_async(driver, *self._get_app_state_sql_and_params(app_name)) or {}
+        )
+        merged = {**existing, **delta}
+        sql, params = self._upsert_app_state_sql_and_params(app_name, merged)
+        await driver.execute(sql, params)
+        return merged
+
+    async def _merge_user_state_delta_async(
+        self, driver: Any, app_name: str, user_id: str, delta: Mapping[str, Any], now: Any
+    ) -> dict[str, Any]:
+        _ = now
+        existing = (
+            await self._select_state_with_driver_async(driver, *self._get_user_state_sql_and_params(app_name, user_id))
+            or {}
+        )
+        merged = {**existing, **delta}
+        sql, params = self._upsert_user_state_sql_and_params(app_name, user_id, merged)
+        await driver.execute(sql, params)
+        return merged
 
 
 def _memory_ddl_statements(config: Any, memory_table: str, owner_id_ddl: str | None, *, use_fts: bool) -> list[str]:

@@ -1022,6 +1022,13 @@ class _InMemoryOracleADKState:
                 "update_time": now,
             }
             return _PgExecResult(1)
+        if query.startswith("UPDATE adk_session SET update_time ="):
+            key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
+            existing = self.sessions.get(key)
+            if existing is None:
+                return _PgExecResult(0)
+            existing["update_time"] = now
+            return _PgExecResult(1)
         if query.startswith("UPDATE adk_session SET state ="):
             key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
             existing = self.sessions.get(key)
@@ -1170,6 +1177,16 @@ def test_oracle_adk_stores_subclass_upstream_and_require_google_adk() -> None:
     ):
         assert "__slots__" in store_cls.__dict__
 
+    for store_cls in (OracleSyncADKStore, OracleAsyncADKStore):
+        for hoisted_method in (
+            "create_session",
+            "get_session",
+            "append_event_and_update_state",
+            "get_app_state",
+            "get_user_state",
+        ):
+            assert hoisted_method not in store_cls.__dict__
+
     expected_keys = {
         "compress_events",
         "retention_days",
@@ -1251,6 +1268,11 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
             user_state_delta={"user:lang": "en"},
         )
         assert created["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
+        assert sync_store.get_app_state("app-1") == {"app:theme": "dark"}
+        assert sync_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
+        renewed = sync_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+        assert renewed is not None
+        assert renewed["state"] == {"local": 1}
 
         updated = sync_store.append_event_and_update_state(
             event_record,
@@ -1268,8 +1290,13 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
             "user:lang": "en",
             "user:tier": "pro",
         }
-        with pytest.raises(ValueError, match="event_record scope"):
+        with pytest.raises(ValueError, match="event_record scope") as bad_exc:
             sync_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
+        assert str(bad_exc.value) == "event_record scope does not match target session arguments."
+        missing_event_record: Any = {**event_record, "session_id": "missing-sess"}
+        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_exc:
+            sync_store.append_event_and_update_state(missing_event_record, "app-1", "user-1", "missing-sess", {})
+        assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
         missing_store = OracleSyncADKStore(
             cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
@@ -1302,6 +1329,11 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         user_state_delta={"user:lang": "en"},
     )
     assert created_async["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
+    assert await async_store.get_app_state("app-1") == {"app:theme": "dark"}
+    assert await async_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
+    renewed_async = await async_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
+    assert renewed_async is not None
+    assert renewed_async["state"] == {"local": 1}
 
     updated_async = await async_store.append_event_and_update_state(
         event_record,
@@ -1319,8 +1351,13 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         "user:lang": "en",
         "user:tier": "pro",
     }
-    with pytest.raises(ValueError, match="event_record scope"):
+    with pytest.raises(ValueError, match="event_record scope") as bad_async_exc:
         await async_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
+    assert str(bad_async_exc.value) == "event_record scope does not match target session arguments."
+    missing_async_event: Any = {**event_record, "session_id": "missing-sess"}
+    with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_async_exc:
+        await async_store.append_event_and_update_state(missing_async_event, "app-1", "user-1", "missing-sess", {})
+    assert str(missing_async_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
     missing_async = OracleAsyncADKStore(
         cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
