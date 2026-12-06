@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Final
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.postgres._typing import (
@@ -63,7 +63,7 @@ __all__ = (
     "PostgresSyncSessionContext",
 )
 
-_EXPORTS: dict[str, tuple[str, str]] = {
+_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "PostgresAsyncADKArtifactStore": (
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresAsyncADKArtifactStore",
@@ -126,14 +126,4 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    """Resolve PostgreSQL adapter symbols lazily via `ensure_module`."""
-    target = _EXPORTS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    mod_name, attr_name = target
-    mod = ensure_module(mod_name)
-    val = getattr(mod, attr_name)
-    globals()[name] = val
-    return val
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

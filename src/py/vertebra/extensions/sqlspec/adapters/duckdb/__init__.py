@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Final
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
@@ -85,7 +85,7 @@ __all__ = (
     "order_duckdb_copy_parameters",
 )
 
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "ARROW_MIN_ROWS": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "ARROW_MIN_ROWS"),
     "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY": (
         "vertebra.extensions.sqlspec.adapters.duckdb.core",
@@ -165,16 +165,4 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    target = _LAZY_ATTRS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    module_name, attr_name = target
-    value = getattr(ensure_module(module_name), attr_name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted(__all__)
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

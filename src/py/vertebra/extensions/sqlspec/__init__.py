@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
-from vertebra.extensions.sqlspec.adapters import _EXPORT_MAP as _ADAPTER_EXPORT_MAP
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS
+from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
@@ -521,23 +521,9 @@ _ROOT_EXPORT_MAP: Final[dict[str, str]] = {
 }
 
 
-_EXPORT_MAP: Final[dict[str, str]] = {
-    **{name: _ADAPTER_EXPORT_MAP[name] for name in __all__ if name in _ADAPTER_EXPORT_MAP},
-    **_ROOT_EXPORT_MAP,
+_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
+    **{name: ("vertebra.extensions.sqlspec.adapters", name) for name in _ADAPTER_EXPORTS if name in __all__},
+    **{name: (module_path, name) for name, module_path in _ROOT_EXPORT_MAP.items()},
 }
 
-
-def __getattr__(name: str) -> Any:
-    """Resolve top-level SQLSpec extension symbols lazily via PEP 562."""
-    module_name = _EXPORT_MAP.get(name)
-    if module_name is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    value = getattr(ensure_module(module_name), name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    """Return all lazily exported top-level SQLSpec symbols."""
-    return sorted(__all__)
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

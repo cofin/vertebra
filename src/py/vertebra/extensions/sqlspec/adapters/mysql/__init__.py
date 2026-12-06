@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Final
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql._typing import (
@@ -73,7 +73,7 @@ __all__ = (
     "map_mysql_exception",
 )
 
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "MySQLADKConfig": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLADKConfig"),
     "MySQLAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLAsyncADKArtifactStore"),
     "MySQLAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLAsyncADKMemoryStore"),
@@ -124,18 +124,4 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    """Resolve exported adapter symbols lazily via PEP 562 module lookup."""
-    target = _LAZY_ATTRS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    module_path, attr_name = target
-    value = getattr(ensure_module(module_path), attr_name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    """Return sorted exported module attributes."""
-    return sorted(__all__)
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
