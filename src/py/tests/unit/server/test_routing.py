@@ -23,8 +23,6 @@ from vertebra.framework._router import (
     put,
 )
 from vertebra.server._fastpath_core import (
-    CompiledRoute,
-    RouteFastPathTable,
     serialize_buffered_response,
     serialize_fastpath_special_result,
 )
@@ -403,16 +401,7 @@ def test_offload_plan_serialization_and_rust_offload_flag(monkeypatch: pytest.Mo
     assert is_rust_offload_active() is True
 
 
-def test_fastpath_core_table_and_serializers() -> None:
-    table = RouteFastPathTable()
-    route = CompiledRoute(
-        handler_id=make_handler_id("GET", "/items/{item_id}"), method="GET", path_template="/items/{item_id:int}"
-    )
-    table.register(route)
-    assert table.get(route.handler_id) == route
-    matched = table.match("GET", "/items/7")
-    assert matched == (route, {"item_id": 7})
-
+def test_fastpath_core_serializers() -> None:
     cursor = ArrowCursor(bytearray(b"ARROW1\x00\x00test"), rows=[(1,)], columns=["id"])
     special = serialize_fastpath_special_result(cursor, default_status=200)
     assert special is not None and special[0] == 200

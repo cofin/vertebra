@@ -17,7 +17,6 @@ import msgspec
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
-from vertebra.server._routing import RouterTable
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -31,7 +30,6 @@ __all__ = (
     "DirectPlan",
     "FastPathProvider",
     "QueryParamSpec",
-    "RouteFastPathTable",
     "coerce_path_param",
     "get_attached_fastpath",
     "get_fastpath_providers",
@@ -104,36 +102,6 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     has_custom_exception_handlers: bool = False
     """Whether custom user exception handlers apply to this route."""
-
-
-class RouteFastPathTable:
-    """Framework-neutral table indexing compiled fastpath routes by handler ID and segment path."""
-
-    __slots__ = ("_router_table", "_routes")
-
-    def __init__(self, routes: dict[int, Any] | None = None) -> None:
-        """Initialize the fastpath route table from optional pre-compiled routes."""
-        self._routes: dict[int, Any] = dict(routes) if routes is not None else {}
-        self._router_table = RouterTable(self._routes)
-
-    @property
-    def routes(self) -> dict[int, Any]:
-        """Return mapping from ``handler_id`` to compiled route entry."""
-        return self._routes
-
-    def register(self, route: Any) -> None:
-        """Register or replace a compiled route descriptor in the fastpath table."""
-        handler_id = int(route.handler_id)
-        self._routes[handler_id] = route
-        self._router_table = RouterTable(self._routes)
-
-    def get(self, handler_id: int) -> Any | None:
-        """Look up a compiled route by its handler ID."""
-        return self._routes.get(handler_id)
-
-    def match(self, method: str, path: str) -> tuple[Any, dict[str, Any]] | None:
-        """Match an HTTP method and path, returning the compiled route and converted path params."""
-        return self._router_table.match_with_params(method, path)
 
 
 def serialize_fastpath_special_result(

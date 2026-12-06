@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Buffer, Callable, Mapping
+from collections.abc import Awaitable, Buffer, Callable
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import vertebra._vertebra as _native
@@ -82,7 +82,6 @@ __all__ = (
     "WebTransportHandler",
     "WebTransportSession",
     "WebTransportStream",
-    "create_webtransport_dispatcher",
     "register_webtransport_handler",
 )
 
@@ -137,33 +136,6 @@ def register_webtransport_handler(
         task.add_done_callback(_log_session_task_error)
 
     native_register(_on_session, target_loop)
-
-
-def create_webtransport_dispatcher(
-    routes: Mapping[str, WebTransportHandler],
-    *,
-    fallback: WebTransportHandler | None = None,
-) -> WebTransportHandler:
-    """Build a path-routing async WebTransport session dispatcher.
-
-    Args:
-        routes: Mapping of exact request paths (without query string) to handlers.
-        fallback: Optional fallback handler invoked when no exact path matches.
-
-    Returns:
-        An async handler suitable for ``register_webtransport_handler``.
-    """
-    compiled = {path or "/": fn for path, fn in routes.items()}
-
-    async def _dispatch(session: WebTransportSession) -> None:
-        route_path = _strip_query(session.path)
-        target = compiled.get(route_path, fallback)
-        if target is None:
-            await session.close(404, "Not Found")
-            return
-        await target(session)
-
-    return _dispatch
 
 
 class WebTransportDispatcher:
