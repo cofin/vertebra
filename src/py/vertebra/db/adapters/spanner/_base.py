@@ -39,9 +39,9 @@ class _SpannerActiveTxOwner[TxT: _SpannerTransactionShape](Protocol):
 class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
     """Shared configuration, state accessors, and parameter encoding for Spanner drivers."""
 
-    dialect_tag: ClassVar[int] = SPANNER_GOOGLESQL_DIALECT_TAG
-
     __slots__ = ()
+
+    dialect_tag: ClassVar[int] = SPANNER_GOOGLESQL_DIALECT_TAG
 
     _active_transaction: Any
     _client: ClientT | None

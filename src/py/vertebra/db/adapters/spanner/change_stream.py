@@ -24,26 +24,6 @@ __all__ = (
 )
 
 
-class _SyncSelectDriver(Protocol):
-    """Synchronous row selection supported by Spanner drivers and snapshots."""
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> list[Any]: ...
-
-
-class _AsyncSelectDriver(Protocol):
-    """Asynchronous row selection supported by Spanner drivers and snapshots."""
-
-    async def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> list[Any]: ...
-
-
 class SpannerChildPartition(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
     """Child partition descriptor emitted by a Cloud Spanner Change Stream ``ChildPartitionsRecord``."""
 
@@ -473,7 +453,7 @@ class _BaseSpannerChangeStreamSource[DriverT]:
         return events
 
 
-class SyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_SyncSelectDriver], SyncChangeSource):
+class SyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_SyncSelectDriver"], SyncChangeSource):
     """Synchronous Cloud Spanner reader with constructor-bound stream defaults."""
 
     __slots__ = ()
@@ -513,7 +493,7 @@ class SyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_SyncSelectDr
             yield from self.poll_partition(token or None, start_timestamp=start_ts, end_timestamp=end_timestamp)
 
 
-class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_AsyncSelectDriver], AsyncChangeSource):
+class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_AsyncSelectDriver"], AsyncChangeSource):
     """Asynchronous Cloud Spanner reader with constructor-bound stream defaults."""
 
     __slots__ = ("_poll_interval_seconds",)
@@ -589,3 +569,23 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource[_AsyncSelect
                 yield event
             if self._active_partitions and interval > 0:
                 await asyncio.sleep(interval)
+
+
+class _SyncSelectDriver(Protocol):
+    """Synchronous row selection supported by Spanner drivers and snapshots."""
+
+    def select(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> list[Any]: ...
+
+
+class _AsyncSelectDriver(Protocol):
+    """Asynchronous row selection supported by Spanner drivers and snapshots."""
+
+    async def select(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> list[Any]: ...

@@ -22,24 +22,6 @@ __all__ = (
     "duckdb_bootstrap_statements",
 )
 
-_SENSITIVE_SECRET_KEYS: frozenset[str] = frozenset(
-    {
-        "access_token",
-        "account_key",
-        "api_key",
-        "bearer_token",
-        "client_secret",
-        "connection_string",
-        "key",
-        "password",
-        "private_key",
-        "refresh_token",
-        "secret",
-        "session_token",
-        "token",
-    }
-)
-
 
 class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
     """Cloud-agnostic DuckDB `CREATE SECRET` declaration aligned with `sqlspec`."""
@@ -349,3 +331,22 @@ def duckdb_bootstrap_statements(config: DuckDBConfig | None = None) -> list[str]
     """Generate post-init DuckDB `SET` statements for the given `DuckDBConfig`."""
     cfg = config or DuckDBConfig()
     return cfg.bootstrap_statements()
+
+
+_SENSITIVE_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "access_token",
+        "account_key",
+        "api_key",
+        "bearer_token",
+        "client_secret",
+        "connection_string",
+        "key",
+        "password",
+        "private_key",
+        "refresh_token",
+        "secret",
+        "session_token",
+        "token",
+    }
+)

@@ -131,6 +131,20 @@ class _BaseSpannerQueueStore:
     _cleanup_on_ack: bool
     _table_name: str
 
+    @property
+    def dialect(self) -> Literal["googlesql", "spangres"]:
+        """Return the active Spanner SQL dialect."""
+        return self._dialect
+
+    @property
+    def shard_count(self) -> int:
+        """Return the configured primary-key hash shard count."""
+        return self._shard_count
+
+    @property
+    def _is_pg(self) -> bool:
+        return self._dialect == "spangres"
+
     def _init_store(
         self,
         driver: Any,
@@ -148,20 +162,6 @@ class _BaseSpannerQueueStore:
         self._shard_count = max(1, int(shard_count))
         self._cleanup_on_ack = cleanup_on_ack
         self._table_name = validate_identifier(table_name, "table_name")
-
-    @property
-    def dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the active Spanner SQL dialect."""
-        return self._dialect
-
-    @property
-    def shard_count(self) -> int:
-        """Return the configured primary-key hash shard count."""
-        return self._shard_count
-
-    @property
-    def _is_pg(self) -> bool:
-        return self._dialect == "spangres"
 
     def _schema_ddls(self) -> list[str]:
         statements = SPANNER_QUEUE_STORE_DDL_SPANGRES if self._is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL

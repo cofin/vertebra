@@ -22,8 +22,9 @@ __all__ = (
 class DataFusionEngine:
     """Federated query engine joining ObjectStore datasets with live database Arrow tables."""
 
-    ARROW_STREAM_MEDIA_TYPE: ClassVar[str] = ARROW_STREAM_MEDIA_TYPE
     __slots__ = ("_arrow_tables", "_config", "_ctx", "_tables")
+
+    ARROW_STREAM_MEDIA_TYPE: ClassVar[str] = ARROW_STREAM_MEDIA_TYPE
 
     def __init__(self, config: DataFusionConfig | None = None, *, ctx: Any = None) -> None:
         self._config = config or DataFusionConfig()

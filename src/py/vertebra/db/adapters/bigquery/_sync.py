@@ -443,7 +443,7 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
             selected_fields=selected_fields,
             row_restriction=row_restriction,
         )
-        raw = self._run_query_sync(select_sql, parameters)
+        raw = self._run_query(select_sql, parameters)
         return BigQueryCore.query_result_to_arrow_cursor(raw, threshold_rows=threshold_rows)
 
     def load_from_arrow(
@@ -685,7 +685,7 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
             self._after_query(metadata)
         return cur
 
-    def _run_query_sync(
+    def _run_query(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,

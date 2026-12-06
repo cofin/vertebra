@@ -32,10 +32,10 @@ class _SQLiteClientShape(Protocol):
 class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteConfig]):
     """Shared configuration, state inspection, and client lifecycle helpers for SQLite drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "sqlite"
     dialect_tag: ClassVar[int] = SQLITE_DIALECT_TAG
-
-    __slots__ = ()
 
     _client: ClientT | None
 

@@ -448,7 +448,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             selected_fields=selected_fields,
             row_restriction=row_restriction,
         )
-        raw = await self._run_query_async(select_sql, parameters)
+        raw = await self._run_query(select_sql, parameters)
         return BigQueryCore.query_result_to_arrow_cursor(raw, threshold_rows=threshold_rows)
 
     async def load_from_arrow(
@@ -691,7 +691,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             self._after_query(metadata)
         return cur
 
-    async def _run_query_async(
+    async def _run_query(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,

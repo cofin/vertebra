@@ -36,12 +36,6 @@ __all__ = (
     "BigQueryTableIdentifier",
 )
 
-_ON_DEMAND_TIB_PRICE_USD: Final[float] = 6.25
-_BYTES_PER_TIB: Final[float] = float(1 << 40)
-_STORAGE_API_FALLBACK_CODES: Final[frozenset[int]] = frozenset({7, 9, 12, 14})
-_MAX_APPEND_ROWS_BATCH_BYTES: Final[int] = 9 * 1024 * 1024
-_APPEND_ROWS_FRAME_HEADROOM_BYTES: Final[int] = 64 * 1024
-
 
 class BigQueryCore:
     """Stateless protocol encoding, identifier parsing, and Arrow/ObjectStore utilities for BigQuery."""
@@ -696,6 +690,13 @@ class BigQueryTableIdentifier:
                     raise ValueError(msg)
                 idx = dot + 1
         return segments
+
+
+_ON_DEMAND_TIB_PRICE_USD: Final[float] = 6.25
+_BYTES_PER_TIB: Final[float] = float(1 << 40)
+_STORAGE_API_FALLBACK_CODES: Final[frozenset[int]] = frozenset({7, 9, 12, 14})
+_MAX_APPEND_ROWS_BATCH_BYTES: Final[int] = 9 * 1024 * 1024
+_APPEND_ROWS_FRAME_HEADROOM_BYTES: Final[int] = 64 * 1024
 
 
 class _BqArrowStreamCapsuleProxy:

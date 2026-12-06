@@ -44,29 +44,6 @@ def compute_abort_backoff_seconds(exc: BaseException, attempt: int) -> float:
     return float(base + jitter)
 
 
-class _SpannerTxHandleShape[CursorT](Protocol):
-    """Minimal interactive Spanner transaction handle surface for cursor typing."""
-
-    def cursor(
-        self,
-        *,
-        request_tag: str | None = None,
-        param_encoder: Callable[[Any], str | None] | None = None,
-    ) -> CursorT:
-        """Create a PEP 249 cursor bound to this transaction handle."""
-        ...
-
-
-class _SpannerTxCursorOwner[CursorT](Protocol):
-    """Read-only structural view of `_SpannerTransactionBase` for cursor typing."""
-
-    @property
-    def _driver(self) -> SyncSpannerDriver | AsyncSpannerDriver: ...
-
-    @property
-    def _handle(self) -> _SpannerTxHandleShape[CursorT]: ...
-
-
 class _SpannerSnapshotBase[DriverT: SyncSpannerDriver | AsyncSpannerDriver]:
     """Shared no-I/O state and staleness accessor for Cloud Spanner snapshot contexts."""
 
@@ -725,6 +702,29 @@ class AsyncSpannerTransaction(
         self._rolled_back = True
         self._mutations.clear()
         await self._handle.rollback()
+
+
+class _SpannerTxHandleShape[CursorT](Protocol):
+    """Minimal interactive Spanner transaction handle surface for cursor typing."""
+
+    def cursor(
+        self,
+        *,
+        request_tag: str | None = None,
+        param_encoder: Callable[[Any], str | None] | None = None,
+    ) -> CursorT:
+        """Create a PEP 249 cursor bound to this transaction handle."""
+        ...
+
+
+class _SpannerTxCursorOwner[CursorT](Protocol):
+    """Read-only structural view of `_SpannerTransactionBase` for cursor typing."""
+
+    @property
+    def _driver(self) -> SyncSpannerDriver | AsyncSpannerDriver: ...
+
+    @property
+    def _handle(self) -> _SpannerTxHandleShape[CursorT]: ...
 
 
 def _encode_tx_mutations(mutations: Sequence[Mutation]) -> str | None:

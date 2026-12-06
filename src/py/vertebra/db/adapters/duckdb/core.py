@@ -17,16 +17,6 @@ __all__ = (
     "DuckDBCore",
 )
 
-_CREDENTIAL_REJECTION_PATTERN = re.compile(
-    r"(?:"
-    r"HTTP(?:/\d+(?:\.\d+)?)?\s+(?:401|403)\b"
-    r"|status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b"
-    r"|\b401\s+Unauthorized\b"
-    r"|\b403\s+Forbidden\b"
-    r")",
-    re.IGNORECASE,
-)
-
 
 class DuckDBCore:
     """Protocol and SQL helpers for DuckDB analytical execution."""
@@ -85,3 +75,14 @@ class DuckDBCore:
         if callable(fn):
             return bool(fn())
         return False
+
+
+_CREDENTIAL_REJECTION_PATTERN = re.compile(
+    r"(?:"
+    r"HTTP(?:/\d+(?:\.\d+)?)?\s+(?:401|403)\b"
+    r"|status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b"
+    r"|\b401\s+Unauthorized\b"
+    r"|\b403\s+Forbidden\b"
+    r")",
+    re.IGNORECASE,
+)

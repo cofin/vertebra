@@ -23,10 +23,10 @@ __all__ = ("_BigQueryDriverBase",)
 class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
     """Shared configuration, state accessors, and query preparation helpers for BigQuery drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "bigquery"
     dialect_tag: ClassVar[int] = BIGQUERY_DIALECT_TAG
-
-    __slots__ = ()
 
     _client: ClientT | None
     _in_transaction: bool

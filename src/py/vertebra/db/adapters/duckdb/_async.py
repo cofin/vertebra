@@ -95,7 +95,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
     async def connect(self) -> Self:
         """Apply initial dynamic secrets when opening the asynchronous driver."""
         await super().connect()
-        await self._refresh_dynamic_secrets_async(force=True)
+        await self._refresh_dynamic_secrets(force=True)
         return self
 
     def cursor(self, *, lazy_begin: bool = False) -> AsyncDuckDBCursor:
@@ -109,7 +109,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
     async def begin(self) -> None:
         """Begin an explicit DuckDB transaction asynchronously."""
         if self._dynamic_secrets:
-            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
+            await self._refresh_dynamic_secrets(force=not self._initial_secrets_applied)
         client = self._require_client()
         if not client.in_transaction:
             await client.begin()
@@ -180,7 +180,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
 
     async def refresh_secrets(self, *, force: bool = True) -> None:
         """Evaluate configured sync or async `value_provider` secrets and apply `CREATE OR REPLACE TEMPORARY SECRET`."""
-        await self._refresh_dynamic_secrets_async(force=force)
+        await self._refresh_dynamic_secrets(force=force)
 
     async def execute(
         self,
@@ -415,7 +415,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
             self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
             self._run_many = self._select_to_arrow = self._stream_arrow_batches = self._load_from_arrow = _raise_closed
             return
-        run_many = functools.partial(self._execute_many_async, client)
+        run_many = functools.partial(self._execute_many, client)
         select_to_arrow = _bind_optional_client_method(client, "select_to_arrow")
         stream_arrow_batches = _bind_optional_client_method(client, "stream_arrow_batches")
         load_from_arrow = _bind_optional_client_method(client, "load_from_arrow")
@@ -442,7 +442,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         """Wrap an asynchronous native client call with dynamic-secret refresh and rejection invalidation."""
 
         async def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
+            await self._refresh_dynamic_secrets(force=not self._initial_secrets_applied)
             try:
                 return await fn(*args, **kwargs)
             except Exception as exc:
@@ -458,7 +458,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         if not DuckDBCore.invalidate_rejected_credentials(exc, self._dynamic_secrets, self._secret_generations):
             return
         try:
-            await self._refresh_dynamic_secrets_async(force=True)
+            await self._refresh_dynamic_secrets(force=True)
         except Exception as refresh_exc:
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
 
@@ -469,7 +469,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         if client is not None:
             await client.close()
 
-    async def _refresh_dynamic_secrets_async(self, *, force: bool = False) -> None:
+    async def _refresh_dynamic_secrets(self, *, force: bool = False) -> None:
         if not self._dynamic_secrets or self._closed or self._client is None:
             self._initial_secrets_applied = True
             return
@@ -502,7 +502,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         self._initial_secrets_applied = True
 
     @staticmethod
-    async def _execute_many_async(
+    async def _execute_many(
         client: AsyncDuckDBClient,
         sql: str,
         parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],

@@ -30,10 +30,10 @@ _TX_SAVEPOINT_COUNTER = itertools.count(1)
 class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     """Shared no-I/O configuration, secret bookkeeping, and Arrow helpers for DuckDB drivers."""
 
+    __slots__ = ()
+
     dialect: ClassVar[str] = "duckdb"
     dialect_tag: ClassVar[int] = DUCKDB_DIALECT_TAG
-
-    __slots__ = ()
 
     _client: Any
     _dynamic_secrets: tuple[DuckDBSecretConfig, ...]

@@ -26,20 +26,6 @@ __all__ = (
 
 DEFAULT_BIGQUERY_REST_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
 DEFAULT_BIGQUERY_STORAGE_ENDPOINT: Final[str] = "https://bigquerystorage.googleapis.com:443"
-_ACCEPTED_BIGQUERY_SCHEMES: Final[frozenset[str]] = frozenset(
-    {
-        "bigquery",
-        "bq",
-        "bigquery+vtb",
-        "bigquery+vertebra",
-        "bigquery+vtb_async",
-        "bigquery+vertebra_async",
-        "bq+vtb",
-        "bq+vertebra",
-        "bq+vtb_async",
-        "bq+vertebra_async",
-    }
-)
 
 
 class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
@@ -304,3 +290,19 @@ class BigQueryDryRunResult(FrozenBaseStruct, frozen=True, gc=False):
 
     estimated_cost_usd: float = 0.0
     """Estimated on-demand query cost in USD at `$6.25 / TiB`."""
+
+
+_ACCEPTED_BIGQUERY_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "bigquery",
+        "bq",
+        "bigquery+vtb",
+        "bigquery+vertebra",
+        "bigquery+vtb_async",
+        "bigquery+vertebra_async",
+        "bq+vtb",
+        "bq+vertebra",
+        "bq+vtb_async",
+        "bq+vertebra_async",
+    }
+)

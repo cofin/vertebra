@@ -414,7 +414,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             self._run_many = self._select_to_arrow = self._stream_arrow_batches = _raise_closed
             self._load_from_arrow = self._open_cursor = _raise_closed
             return
-        run_many = functools.partial(self._execute_many_sync, client)
+        run_many = functools.partial(self._execute_many, client)
         select_to_arrow = _bind_optional_client_method(client, "select_to_arrow")
         stream_arrow_batches = _bind_optional_client_method(client, "stream_arrow_batches")
         load_from_arrow = _bind_optional_client_method(client, "load_from_arrow")
@@ -498,7 +498,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
                 self._record_secret_refresh(secret, provider, now_monotonic)
 
     @staticmethod
-    def _execute_many_sync(
+    def _execute_many(
         client: SyncDuckDBClient,
         sql: str,
         parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],

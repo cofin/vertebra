@@ -23,7 +23,6 @@ __all__ = (
 )
 
 ARROW_STREAM_MEDIA_TYPE: Final[str] = "application/vnd.apache.arrow.stream"
-_TABLE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"TableScan:\s*([A-Za-z_][A-Za-z0-9_]*)")
 
 
 class DataFusionCore:
@@ -286,3 +285,6 @@ class DataFusionCore:
                 if re.search(rf"\b{re.escape(name)}\b", search_haystack) and name not in found:
                     found.append(name)
         return found
+
+
+_TABLE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"TableScan:\s*([A-Za-z_][A-Za-z0-9_]*)")

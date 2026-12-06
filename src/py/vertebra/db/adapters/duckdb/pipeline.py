@@ -16,8 +16,6 @@ __all__ = (
     "SyncDuckDBPipeline",
 )
 
-_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
-
 
 class _DuckDBPipelineBase[DriverT]:
     """Shared no-I/O state and operation queueing for DuckDB pipelines."""
@@ -192,3 +190,6 @@ class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
             self._failed = True
             raise
         return out
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

@@ -16,8 +16,6 @@ __all__ = (
     "SyncSQLitePipeline",
 )
 
-_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
-
 
 class _SQLitePipelineBase[DriverT]:
     """Shared no-I/O state and operation queueing for SQLite pipelines."""
@@ -177,3 +175,6 @@ class AsyncSQLitePipeline(_SQLitePipelineBase["AsyncSQLiteDriver"]):
         elif self._owns_tx:
             self._owns_tx = False
             await self._driver.rollback()
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

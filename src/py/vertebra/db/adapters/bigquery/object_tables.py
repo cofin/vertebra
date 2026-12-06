@@ -175,7 +175,7 @@ class ObjectTableConfig(FrozenBaseStruct, frozen=True, kw_only=True):
                 expires_in_secs=expires_in_secs,
                 fallback_to_authenticated_url=fallback_to_authenticated_url,
             )
-        return _hydrate_refs_without_store(
+        return self._hydrate_refs_without_store(
             rows,
             fallback_to_authenticated_url=fallback_to_authenticated_url,
         )
@@ -197,7 +197,7 @@ class ObjectTableConfig(FrozenBaseStruct, frozen=True, kw_only=True):
                 expires_in_secs=expires_in_secs,
                 fallback_to_authenticated_url=fallback_to_authenticated_url,
             )
-        return _hydrate_refs_without_store(
+        return self._hydrate_refs_without_store(
             rows,
             fallback_to_authenticated_url=fallback_to_authenticated_url,
         )
@@ -254,6 +254,33 @@ class ObjectTableConfig(FrozenBaseStruct, frozen=True, kw_only=True):
             "md5_hash": md5_val,
             "updated": str(updated_val) if updated_val is not None else None,
         }
+
+    @staticmethod
+    def _hydrate_refs_without_store(
+        rows: Sequence[Mapping[str, Any]] | Sequence[ObjectRef],
+        *,
+        fallback_to_authenticated_url: bool,
+    ) -> list[ObjectRef]:
+        refs: list[ObjectRef] = []
+        for item in rows:
+            uri = _extract_item_uri(item)
+            bucket, object_key = (
+                _split_uri_bucket_and_key(uri)
+                if (fallback_to_authenticated_url and uri.startswith("gs://"))
+                else ("", "")
+            )
+            signed_url = item.signed_url if isinstance(item, ObjectRef) else None
+            refs.append(
+                _finalize_hydrated_ref(
+                    item,
+                    uri,
+                    bucket,
+                    object_key,
+                    signed_url,
+                    fallback_to_authenticated_url=fallback_to_authenticated_url,
+                )
+            )
+        return refs
 
 
 def hydrate_object_refs_sync(
@@ -316,31 +343,6 @@ async def hydrate_object_refs_async(
             )
         )
     return hydrated
-
-
-def _hydrate_refs_without_store(
-    rows: Sequence[Mapping[str, Any]] | Sequence[ObjectRef],
-    *,
-    fallback_to_authenticated_url: bool,
-) -> list[ObjectRef]:
-    refs: list[ObjectRef] = []
-    for item in rows:
-        uri = _extract_item_uri(item)
-        bucket, object_key = (
-            _split_uri_bucket_and_key(uri) if (fallback_to_authenticated_url and uri.startswith("gs://")) else ("", "")
-        )
-        signed_url = item.signed_url if isinstance(item, ObjectRef) else None
-        refs.append(
-            _finalize_hydrated_ref(
-                item,
-                uri,
-                bucket,
-                object_key,
-                signed_url,
-                fallback_to_authenticated_url=fallback_to_authenticated_url,
-            )
-        )
-    return refs
 
 
 def _extract_item_uri(item: ObjectRef | Mapping[str, Any]) -> str:

@@ -6,7 +6,7 @@ import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Final, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import encode_json
@@ -16,8 +16,6 @@ __all__ = (
     "MutationGroup",
     "StalenessBound",
 )
-
-_MAX_MUTATION_CELLS_PER_BATCH: Final[int] = 80_000
 
 
 class StalenessBound(FrozenBaseStruct, frozen=True, gc=False):
@@ -72,6 +70,8 @@ class StalenessBound(FrozenBaseStruct, frozen=True, gc=False):
 
 class Mutation(FrozenBaseStruct, frozen=True, gc=True):
     """Single Cloud Spanner table mutation (`insert`, `update`, `insert_or_update`, `replace`, `delete`)."""
+
+    _MAX_MUTATION_CELLS_PER_BATCH: ClassVar[int] = 80_000
 
     op: Literal["insert", "update", "insert_or_update", "replace", "delete"]
     """Mutation operation type."""

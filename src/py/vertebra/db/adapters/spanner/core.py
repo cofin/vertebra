@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 
 __all__ = ("SpannerCore",)
 
-_PARTITIONED_QUERY_FALLBACK_CODES: Final[frozenset[int]] = frozenset({3, 7, 9, 12, 14})
-
 
 class SpannerCore:
     """Stateless protocol encoding, mutation chunking, and Arrow/ObjectStore helpers for Cloud Spanner."""
@@ -236,6 +234,9 @@ class SpannerCore:
                 return dict(val)
             return {"type": "JSON", "value": encode_json(val)}
         return str(val)
+
+
+_PARTITIONED_QUERY_FALLBACK_CODES: Final[frozenset[int]] = frozenset({3, 7, 9, 12, 14})
 
 
 class _ArrowStreamCapsuleProxy:
