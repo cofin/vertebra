@@ -18,6 +18,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - Moved `QueueService` to `vertebra.framework.queues.service` and `MemoryQueueBackend` to `vertebra.framework.queues.memory` (keeping value objects, exceptions, and `QueueBackend` in `vertebra.framework.queues.base`); package-level exports from `vertebra.framework.queues` remain unchanged.
 - `vertebra.framework.security` and `vertebra.framework.params` are now packages; every remaining public import path on both packages is unchanged.
 - Split internal host-extension helpers into dedicated modules under `vertebra.extensions` (`_web/{host_bind,asgi_headers,wsgi_fastpath,state,offload,vite,docs}.py`, `litestar/{_handlers,_direct_plan,_responses,cli}.py`, and `grpc/{status,framing,registry,proto,plugin}.py`) and removed `_web/asgi_starlette.py`; public import paths on the host-framework and gRPC extensions remain unchanged.
+- Unified Flask and Django fast-path dispatch on `vertebra.extensions._web.wsgi_fastpath.WsgiFastPathBase`: Flask fast-path WSGI dispatch now formats standard HTTP reason-phrase status lines (for example `"404 Not Found"` instead of `"404 ERROR"`), and Flask fast-path ASGI dispatch now forwards request query strings, headers, TLS scheme, and path parameters onto `Request`.
 
 ### Removed
 

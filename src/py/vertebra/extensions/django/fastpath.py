@@ -3,24 +3,18 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
-from http import HTTPStatus
+from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
 
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase
+from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase, http_status_line
 from vertebra.extensions.django.router import RouteCompiler
-from vertebra.server._fastpath import (
-    extract_scope_body_fast,
-    resolve_relative_path,
-    serialize_fastpath_special_result,
-)
+from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._fastpath_core import (
     CompiledRouteBase,
     coerce_path_param,
-    resolve_wsgi_relative_path,
     step_coro_sync,
 )
 from vertebra.utils.module_loader import import_optional
@@ -42,15 +36,6 @@ __all__ = (
 )
 
 _DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
-
-
-def http_status_line(status: int) -> str:
-    """Format an HTTP status line using ``http.HTTPStatus`` reason phrases with safe fallbacks."""
-    try:
-        phrase = HTTPStatus(status).phrase
-    except ValueError:
-        phrase = "OK" if status < 400 else "ERROR"
-    return f"{status} {phrase}"
 
 
 class MsgspecView:
@@ -144,109 +129,26 @@ class FastPath(WsgiFastPathBase[RouteCompiler, CompiledRoute]):
             return None
         return cls(compiler, mount_prefix=mount_prefix)
 
-    def dispatch(self, request: Request) -> Response | None:
-        """Dispatch ``request`` directly if it matches an opt-in fastpath route."""
-        matched = self.match(request.method, request.path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        return dispatch_django_direct(compiled, request, params)
-
-    async def dispatch_async(
-        self,
-        scope: Any,
-        receive: Any,
-        send: Any,
-        *,
-        body: bytes | None = None,
-    ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-        """Dispatch an ASGI request directly through an opt-in sync or async Django view."""
-        _ = send
-        scope_type = scope.get("type", "http")
-        if scope_type != "http":
-            return None
-        method = str(scope.get("method", "GET")).upper()
-        path = resolve_relative_path(scope, self._mount_prefix)
-        matched = self.match(method, path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
-        raw_qs = scope.get("query_string", b"")
-        if raw_qs:
-            qs_text = (
-                bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray, memoryview)) else str(raw_qs)
-            )
-            full_path = f"{path}?{qs_text}"
-        else:
-            full_path = path
-        raw_headers = scope.get("headers", ())
-        req_headers = [
-            (
-                bytes(k) if isinstance(k, (bytes, bytearray, memoryview)) else str(k).encode("latin-1"),
-                bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else str(v).encode("latin-1"),
-            )
-            for k, v in (raw_headers or ())
-        ]
-        scheme = str(scope.get("scheme", "http")).lower()
-        req_obj = Request.from_parts(
-            method=method,
-            path=full_path,
-            body=raw_body,
-            headers=req_headers,
-            tls=scheme == "https",
-            path_params=params,
-        )
-        resp = await _dispatch_django_async(compiled, req_obj, params)
-        if resp is None:
-            return None
-        encoded_headers = [
-            (
-                k if isinstance(k, bytes) else str(k).encode("latin-1"),
-                v if isinstance(v, bytes) else str(v).encode("latin-1"),
-            )
-            for k, v in resp.headers
-        ]
-        return int(resp.status), encoded_headers, bytes(resp.body)
-
-    def dispatch_wsgi(
-        self,
-        environ: WsgiEnviron | dict[str, Any],
-        start_response: Callable[..., Any],
-    ) -> list[bytes] | None:
-        """Attempt zero-copy fastpath dispatch for a PEP 3333 WSGI call."""
-        method = str(environ.get("REQUEST_METHOD", "GET"))
-        raw_path = resolve_wsgi_relative_path(environ, self._mount_prefix)
-        matched = self.match(method, raw_path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        resp = dispatch_django_direct(compiled, environ, params)
-        if resp is None:
-            return None
-        raw_send = getattr(start_response, "send_raw_response", None)
-        if callable(raw_send):
-            return cast("list[bytes]", raw_send(int(resp.status), resp.headers, bytes(resp.body)))
-        status_line = http_status_line(int(resp.status))
-        hdrs = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else str(k),
-                v.decode("latin-1") if isinstance(v, bytes) else str(v),
-            )
-            for k, v in resp.headers
-        ]
-        start_response(status_line, hdrs)
-        return [bytes(resp.body)]
-
     def _compile_routes(self, compiler: RouteCompiler) -> dict[int, CompiledRoute]:
         """Compile all Django routes registered in ``compiler``."""
         return compile_fastpath_routes(compiler)
+
+    def _is_route_eligible(self, compiled: CompiledRoute) -> bool:
+        """Return whether ``compiled`` is opted into Django fastpath dispatch."""
+        return _is_fastpath_enabled(compiled)
+
+    def _dispatch_view(
+        self,
+        compiled: CompiledRoute,
+        request_or_environ: Request | WsgiEnviron | dict[str, Any],
+        path_params: dict[str, str],
+        *,
+        allow_async: bool = False,
+    ) -> Response | Awaitable[Response | None] | None:
+        """Execute a compiled Django view synchronously or within an ASGI event loop."""
+        if allow_async and isinstance(request_or_environ, Request):
+            return _dispatch_django_async(compiled, request_or_environ, path_params)
+        return dispatch_django_direct(compiled, request_or_environ, path_params)
 
 
 @overload
