@@ -30,10 +30,10 @@ from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
     RequestParams,
-    _lookup_request_content_type,
     compile_request_params,
     extract_param_declaration,
 )
+from vertebra.framework.params._request import _lookup_request_content_type
 from vertebra.framework.security import (
     Guard,
     PermissionDeniedError,

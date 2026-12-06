@@ -887,7 +887,7 @@ def _skip_validation_marker_type() -> type[Any]:
     ``vertebra.framework.params`` imports ``Dependency`` from this module, so the class is looked up on
     first use and cached instead of being imported at module load.
     """
-    marker_type: type[Any] = ensure_module("vertebra.framework.params")._SkipValidation
+    marker_type: type[Any] = ensure_module("vertebra.framework.params._markers")._SkipValidation
     return marker_type
 
 

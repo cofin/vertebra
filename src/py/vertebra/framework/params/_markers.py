@@ -1,0 +1,344 @@
+"""Parameter, body, and validation marker definitions and errors."""
+
+from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeVar
+
+import msgspec
+
+from vertebra.typing import Empty, VertebraError
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+__all__ = (
+    "Body",
+    "BodyKwarg",
+    "CookieParameter",
+    "FromCookie",
+    "FromHeader",
+    "FromPath",
+    "FromQuery",
+    "HeaderParameter",
+    "JSONBody",
+    "KwargDefinition",
+    "MsgPackBody",
+    "MultipartBody",
+    "ParamConflictError",
+    "ParamKey",
+    "ParamValidationError",
+    "ParameterKwarg",
+    "ParameterLocation",
+    "PathParameter",
+    "QueryParameter",
+    "RawBody",
+    "RequestBody",
+    "SkipValidation",
+    "URLEncodedBody",
+)
+
+type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
+type ParamKey = tuple[ParameterLocation, str]
+
+RawBody = NewType("RawBody", bytes)
+
+_T = TypeVar("_T")
+
+_DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
+_PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
+_CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
+    "ge",
+    "gt",
+    "le",
+    "lt",
+    "multiple_of",
+    "min_length",
+    "max_length",
+    "pattern",
+)
+_DOC_FIELDS: Final[tuple[str, ...]] = (
+    "title",
+    "description",
+    "examples",
+    "deprecated",
+    "read_only",
+    "const",
+)
+
+
+class ParamConflictError(VertebraError):
+    """Raised at startup when declarations for the same (location, wire_name) are invalid or incompatible."""
+
+
+class ParamValidationError(msgspec.ValidationError, VertebraError):
+    """Raised when request parameter or body validation fails."""
+
+    status_code: int = 400
+    errors: tuple[dict[str, Any], ...]
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errors: Sequence[dict[str, Any]] = (),
+        status_code: int = 400,
+    ) -> None:
+        """Initialize the validation error with HTTP status code and structured error entries."""
+        self.status_code = status_code
+        self.errors = tuple(errors)
+        super().__init__(message)
+
+
+class KwargDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Base descriptor carrying validation constraints and OpenAPI metadata for parameters and bodies."""
+
+    default: Any = Empty
+    """Explicit default value, or ``Empty`` when no default is declared."""
+    title: str | None = None
+    """Optional OpenAPI schema title."""
+    description: str | None = None
+    """Optional OpenAPI schema description."""
+    examples: tuple[Any, ...] | None = None
+    """Optional OpenAPI example payloads."""
+    deprecated: bool | None = None
+    """Whether the parameter or payload is marked deprecated in OpenAPI output."""
+    read_only: bool | None = None
+    """Optional OpenAPI readOnly flag."""
+    const: bool | None = None
+    """Optional OpenAPI const constraint flag."""
+    ge: int | float | None = None
+    """Inclusive lower numeric bound."""
+    gt: int | float | None = None
+    """Exclusive lower numeric bound."""
+    le: int | float | None = None
+    """Inclusive upper numeric bound."""
+    lt: int | float | None = None
+    """Exclusive upper numeric bound."""
+    multiple_of: int | float | None = None
+    """Numeric divisibility factor."""
+    min_length: int | None = None
+    """Minimum length for strings, bytes, or collections."""
+    max_length: int | None = None
+    """Maximum length for strings, bytes, or collections."""
+    pattern: str | None = None
+    """Regular expression pattern for string validation."""
+    include_in_schema: bool = True
+    """Whether this parameter appears in generated OpenAPI and client schemas."""
+
+    def _msgspec_meta(self) -> msgspec.Meta | None:
+        """Return a cached ``msgspec.Meta`` capturing active constraints, or ``None`` when unconstrained."""
+        key = (
+            self.ge,
+            self.gt,
+            self.le,
+            self.lt,
+            self.multiple_of,
+            self.min_length,
+            self.max_length,
+            self.pattern,
+        )
+        return _cached_msgspec_meta(key)
+
+
+class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+    """Litestar v3 parameter specification for query, header, cookie, and path parameters."""
+
+    name: str | None = None
+    """Explicit wire name on the request; required for sequence-only layer declarations."""
+    param_type: ParameterLocation | None = None
+    """Explicit parameter location (``query``, ``header``, ``cookie``, or ``path``)."""
+    annotation: Any = Empty
+    """Optional Python type annotation used for orphan layer parameters or validation."""
+    required: bool | None = None
+    """Optional explicit required flag overriding signature inference."""
+    documentation_only: bool = False
+    """When True, expose this layer parameter only in schema generation without runtime extraction."""
+
+    def __post_init__(self) -> None:
+        """Validate explicit wire name and parameter location values."""
+        if self.name is not None and (not isinstance(self.name, str) or not self.name):
+            msg = f"Parameter name must be a non-empty string, got {self.name!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is not None and self.param_type not in _PARAM_LOCATIONS:
+            msg = f"Parameter param_type must be one of {sorted(_PARAM_LOCATIONS)!r}, got {self.param_type!r}"
+            raise ParamConflictError(msg)
+
+    @property
+    def canonical_name(self) -> str | None:
+        """Return the normalized wire name, lowercasing ASCII characters for headers."""
+        if self.name is None:
+            return None
+        if self.param_type == "header":
+            return _ascii_lower(self.name)
+        return self.name
+
+    @property
+    def param_key(self) -> ParamKey | None:
+        """Return ``(param_type, canonical_name)`` when both are declared, else ``None``."""
+        if self.param_type is None or self.name is None:
+            return None
+        return (self.param_type, _ascii_lower(self.name) if self.param_type == "header" else self.name)
+
+
+class QueryParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 query parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit query wire name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'query'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "query":
+            msg = f"QueryParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "query")
+        super().__post_init__()
+
+
+class HeaderParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 header parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit HTTP header wire name (matched ASCII case-insensitively)."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'header'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "header":
+            msg = f"HeaderParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "header")
+        super().__post_init__()
+
+
+class CookieParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 cookie parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit HTTP cookie wire name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'cookie'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "cookie":
+            msg = f"CookieParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "cookie")
+        super().__post_init__()
+
+
+class PathParameter(ParameterKwarg, frozen=True, gc=False):
+    """Litestar v3 path parameter descriptor accepting an optional positional wire ``name``."""
+
+    name: str | None = None
+    """Optional explicit path template parameter name."""
+
+    def __post_init__(self) -> None:
+        """Bind ``param_type`` to ``'path'`` and validate consistency."""
+        if self.param_type is not None and self.param_type != "path":
+            msg = f"PathParameter cannot declare param_type={self.param_type!r}"
+            raise ParamConflictError(msg)
+        if self.param_type is None:
+            msgspec.structs.force_setattr(self, "param_type", "path")
+        super().__post_init__()
+
+
+class BodyKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
+    """Litestar v3 request body specification for payload encoding, limits, and metadata."""
+
+    media_type: str = "application/json"
+    """Expected request payload media type."""
+    multipart_form_part_limit: int | None = None
+    """Optional maximum number of multipart form parts accepted during body decoding."""
+
+    def __post_init__(self) -> None:
+        """Validate ``multipart_form_part_limit`` when provided."""
+        if self.multipart_form_part_limit is not None and self.multipart_form_part_limit <= 0:
+            msg = f"multipart_form_part_limit must be positive, got {self.multipart_form_part_limit!r}"
+            raise ParamConflictError(msg)
+
+
+def Body(
+    *,
+    media_type: str = "application/json",
+    title: str | None = None,
+    description: str | None = None,
+    examples: Sequence[Any] | None = None,
+    deprecated: bool | None = None,
+    include_in_schema: bool = True,
+    multipart_form_part_limit: int | None = None,
+) -> BodyKwarg:
+    """Construct a Litestar v3 compatible ``BodyKwarg`` specification marker."""
+    return BodyKwarg(
+        media_type=media_type,
+        title=title,
+        description=description,
+        examples=tuple(examples) if examples is not None else None,
+        deprecated=deprecated,
+        include_in_schema=include_in_schema,
+        multipart_form_part_limit=multipart_form_part_limit,
+    )
+
+
+class _Location(msgspec.Struct, frozen=True, gc=False):
+    """Internal parameter location metadata attached via ``typing.Annotated``."""
+
+    location: ParameterLocation
+    """Wire location where the parameter is read."""
+    media_type: str | None = None
+    """Optional explicit body media type for ``location == 'body'``."""
+
+
+class _SkipValidation(msgspec.Struct, frozen=True, gc=False):
+    """Internal metadata carried by ``SkipValidation[T]`` to bypass runtime validation."""
+
+
+FromPath = Annotated[_T, _Location("path")]
+FromQuery = Annotated[_T, _Location("query")]
+FromHeader = Annotated[_T, _Location("header")]
+FromCookie = Annotated[_T, _Location("cookie")]
+RequestBody = Annotated[_T, _Location("body")]
+JSONBody = Annotated[_T, _Location("body", "application/json")]
+MsgPackBody = Annotated[_T, _Location("body", "application/x-msgpack")]
+MultipartBody = Annotated[_T, _Location("body", "multipart/form-data")]
+URLEncodedBody = Annotated[_T, _Location("body", "application/x-www-form-urlencoded")]
+SkipValidation = Annotated[_T, _SkipValidation()]
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_msgspec_meta(
+    values: tuple[
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | float | None,
+        int | None,
+        int | None,
+        str | None,
+    ],
+) -> msgspec.Meta | None:
+    """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
+    meta_kwargs: dict[str, Any] = {}
+    for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True):
+        if val is not None:
+            meta_kwargs[field] = val
+    if not meta_kwargs:
+        return None
+    return msgspec.Meta(**meta_kwargs)
+
+
+def _ascii_lower(value: str) -> str:
+    """Lowercase ASCII uppercase letters in ``value`` without locale-dependent case folding."""
+    if value.isascii():
+        return value.lower()
+    return value.encode("utf-8").lower().decode("utf-8")
+
+
+def _constraint_signature(marker: ParameterKwarg | None) -> tuple[Any, ...]:
+    """Extract the normalized tuple of validation constraint values from a ``ParameterKwarg``."""
+    if marker is None:
+        return (None,) * len(_CONSTRAINT_FIELDS)
+    return tuple(getattr(marker, field) for field in _CONSTRAINT_FIELDS)

@@ -40,7 +40,8 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.params import FromQuery, SkipValidation, _SkipValidation
+from vertebra.framework.params import FromQuery, SkipValidation
+from vertebra.framework.params._markers import _SkipValidation
 from vertebra.typing import VertebraError
 
 
