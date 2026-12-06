@@ -984,3 +984,94 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
         loop.close()
 
     assert events == ["startup", "shutdown"]
+
+
+def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify EventLoopPool(size=2) skips drive_native_batch and spawns async handlers across the pool."""
+    import threading
+
+    import vertebra.server.worker as worker_mod
+
+    submitted = threading.Event()
+    raw_items: list[tuple[Any, ...]] = []
+
+    async def async_ok() -> bytes:
+        await asyncio.sleep(0)
+        return b"multi-loop-ok"
+
+    def fail_drive_native(*_args: Any, **_kwargs: Any) -> int:
+        msg = "drive_native_batch must not run when loop_pool.size > 1"
+        raise AssertionError(msg)
+
+    def capture_raw(req_id: int, status: int, body: Any, *rest: Any) -> None:
+        raw_items.append((req_id, status, bytes(body), *rest))
+        submitted.set()
+
+    monkeypatch.setattr(worker_mod, "drive_native_batch", fail_drive_native)
+    monkeypatch.setattr(worker_mod, "submit_response_raw", capture_raw)
+
+    compiled = compile_handler_table({1: async_ok})
+    worker = Worker({1: async_ok})
+    pool = EventLoopPool(size=2)
+    try:
+        worker._process_batch(
+            [Request.from_parts("GET", "/async", b"", request_id=501, handler_id=1)],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=False,
+            native_only=True,
+            loop_pool=pool,
+        )
+        assert submitted.wait(timeout=2.0)
+    finally:
+        pool.stop()
+
+    assert raw_items == [(501, 200, b"multi-loop-ok")]
+
+
+def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch_and_run_single() -> None:
+    """Verify RSGI mount async dispatch uses spawn_batch for native submit and run_single for custom submit."""
+    import threading
+
+    from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
+
+    init_transport()
+    rsgi_paths: list[str] = []
+    native_done = threading.Event()
+
+    class SampleRsgi:
+        async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+            rsgi_paths.append(scope.path)
+            protocol.response_bytes(200, [], f"rsgi:{scope.path}".encode())
+            if scope.path == "/native":
+                native_done.set()
+
+    adapter = RsgiAdapter(cast("Any", SampleRsgi()), mount_prefix="/rsgi")
+    mounts = [("/rsgi", adapter, "rsgi")]
+    pool = EventLoopPool(size=1)
+    try:
+        native_req = Request.from_parts("GET", "/rsgi/native", b"", request_id=601, handler_id=_MOUNT_HANDLER_MASK | 0)
+        plan = partition_batch([native_req], {}, mounts)
+        dispatch_batch(plan, {}, mounts, Response, pool, async_mode=True)
+        assert native_done.wait(timeout=2.0)
+        assert rsgi_paths == ["/native"]
+
+        done = threading.Event()
+        submitted: list[Response] = []
+
+        def on_submit(resp: Response) -> None:
+            submitted.append(resp)
+            done.set()
+
+        custom_req = Request.from_parts("GET", "/rsgi/custom", b"", request_id=602, handler_id=_MOUNT_HANDLER_MASK | 0)
+        plan2 = partition_batch([custom_req], {}, mounts)
+        dispatch_batch(plan2, {}, mounts, Response, pool, async_mode=True, submit=on_submit)
+        assert done.wait(timeout=2.0)
+        assert len(submitted) == 1
+        assert submitted[0].request_id == 602
+        assert bytes(submitted[0].body) == b"rsgi:/custom"
+    finally:
+        pool.stop()

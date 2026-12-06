@@ -8,7 +8,12 @@ import pytest
 from vertebra._vertebra import Request, WsgiEnviron
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import dispatch_batch, partition_batch
+from vertebra.server._dispatch import (
+    _MOUNT_HANDLER_MASK,
+    compile_handler_table,
+    dispatch_batch,
+    partition_batch,
+)
 from vertebra.server._protocol import detect_interface
 from vertebra.server.worker import _build_mount_adapters
 
@@ -142,10 +147,11 @@ def _mount_dispatch_dispatch_single(
     req: Any, handlers: dict[int, Any], mount_runners: list[Any], vr_cls: type[Any]
 ) -> Any:
     """Helper: dispatch a single request through the batch API."""
+    compiled = compile_handler_table(handlers)
     loop = asyncio.new_event_loop()
     try:
-        partitioned = partition_batch([req], handlers, mount_runners)
-        results = dispatch_batch(partitioned, handlers, mount_runners, vr_cls, loop)
+        partitioned = partition_batch([req], compiled, mount_runners)
+        results = dispatch_batch(partitioned, compiled, mount_runners, vr_cls, loop)
         assert results is not None
         return results[0]
     finally:
@@ -156,7 +162,7 @@ def test_mount_dispatch_dispatch_native_handler() -> None:
     def handler(req: Request) -> MockResponse:
         return MockResponse(status=200, body=b"native", request_id=req.request_id)
 
-    req = MockRequest(handler_id=1, request_id=10)
+    req = Request.from_parts("GET", "/", request_id=10, handler_id=1)
     result = _mount_dispatch_dispatch_single(req, {1: handler}, [], MockResponse)
     assert result.status == 200
     assert result.body == b"native"
@@ -167,7 +173,7 @@ def test_mount_dispatch_dispatch_wsgi_mount() -> None:
         def __call__(self, request: Any, **kwargs: Any) -> MockResponse:
             return MockResponse(status=200, body=b"wsgi", request_id=request.request_id)
 
-    req = MockRequest(handler_id=999, path="/flask/hello", request_id=20)
+    req = Request.from_parts("GET", "/flask/hello", request_id=20, handler_id=_MOUNT_HANDLER_MASK | 0)
     mount_runners = [("/flask", FakeWsgiAdapter(), "wsgi")]
     result = _mount_dispatch_dispatch_single(req, {}, mount_runners, MockResponse)
     assert result.status == 200
@@ -179,7 +185,7 @@ def test_mount_dispatch_dispatch_asgi_mount() -> None:
         def __call__(self, requests: list[Any]) -> list[AsgiResponse]:
             return [AsgiResponse(status=200, headers=[], body=b"asgi", request_id=0)]
 
-    req = MockRequest(handler_id=999, path="/api/items", request_id=30)
+    req = Request.from_parts("GET", "/api/items", request_id=30, handler_id=_MOUNT_HANDLER_MASK | 0)
     mount_runners = [("/api", FakeAsgiRunner(), "asgi")]
     result = _mount_dispatch_dispatch_single(req, {}, mount_runners, MockResponse)
     assert result.status == 200
@@ -188,7 +194,7 @@ def test_mount_dispatch_dispatch_asgi_mount() -> None:
 
 
 def test_mount_dispatch_dispatch_no_match_returns_404() -> None:
-    req = MockRequest(handler_id=999, path="/unknown", request_id=40)
+    req = Request.from_parts("GET", "/unknown", request_id=40, handler_id=999)
     result = _mount_dispatch_dispatch_single(req, {}, [], MockResponse)
     assert result.status == 404
 
@@ -203,7 +209,7 @@ def test_mount_dispatch_native_handler_takes_priority() -> None:
         def __call__(self, request: Any, **kwargs: Any) -> MockResponse:
             return MockResponse(status=200, body=b"wsgi loses")
 
-    req = MockRequest(handler_id=1, path="/flask/hello", request_id=50)
+    req = Request.from_parts("GET", "/flask/hello", request_id=50, handler_id=1)
     mount_runners = [("/flask", FakeWsgiAdapter(), "wsgi")]
     result = _mount_dispatch_dispatch_single(req, {1: handler}, mount_runners, MockResponse)
     assert result.body == b"native wins"

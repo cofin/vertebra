@@ -1,6 +1,7 @@
 """Unit tests for the ASGI SSE framing helper and native Vertebra streaming dispatch."""
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -235,13 +236,12 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
         ]
 
 
-@pytest.mark.anyio
-async def test_drive_native_batch_streams_async_generator_before_gate_release() -> None:
+def test_drive_native_batch_streams_async_generator_before_gate_release() -> None:
     """Verify dispatch_batch + drive_native_batch streams native Vertebra SSE before generator release."""
     init_transport()
-    gate = asyncio.Event()
-    first_chunk_event = asyncio.Event()
-    terminal_flushed = asyncio.Event()
+    gate: asyncio.Event | None = None
+    first_chunk_event = threading.Event()
+    terminal_flushed = threading.Event()
     frames: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
 
     def sink(
@@ -259,7 +259,11 @@ async def test_drive_native_batch_streams_async_generator_before_gate_release() 
         return True
 
     async def sse_endpoint() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        nonlocal gate
+        gate = asyncio.Event()
+
         async def gen() -> AsyncIterator[bytes]:
+            assert gate is not None
             yield b"data: first\n\n"
             await gate.wait()
             yield b"data: second\n\n"
@@ -269,12 +273,13 @@ async def test_drive_native_batch_streams_async_generator_before_gate_release() 
     spec = compile_handler_spec(sse_endpoint)
     req = Request.from_parts("GET", "/native-sse", b"", request_id=790, handler_id=1)
     plan = BatchDispatchPlan(async_native=[(0, req, spec)])
-    loop = asyncio.get_running_loop()
+    pool = EventLoopPool(size=1)
 
     _set_stream_sink(sink)
     try:
-        dispatch_batch(plan, {1: spec}, [], Response, loop, async_mode=True)
-        await asyncio.wait_for(first_chunk_event.wait(), timeout=1.0)
+        dispatch_batch(plan, {1: spec}, [], Response, pool, async_mode=True)
+        assert first_chunk_event.wait(timeout=1.0)
+        assert gate is not None
         assert not gate.is_set()
         assert frames == [
             (
@@ -286,12 +291,13 @@ async def test_drive_native_batch_streams_async_generator_before_gate_release() 
             ),
             (790, 200, STREAM_FLAG_STREAMING, [], b"data: first\n\n"),
         ]
-        gate.set()
-        await asyncio.wait_for(terminal_flushed.wait(), timeout=1.0)
+        pool.primary_loop.call_soon_threadsafe(gate.set)
+        assert terminal_flushed.wait(timeout=1.0)
         assert frames[-2] == (790, 200, STREAM_FLAG_STREAMING, [], b"data: second\n\n")
         assert frames[-1] == (790, 200, STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL, [], b"")
     finally:
         _set_stream_sink(None)
+        pool.stop()
 
 
 def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() -> None:
