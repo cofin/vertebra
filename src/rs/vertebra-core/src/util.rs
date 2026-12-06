@@ -41,32 +41,32 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+fn url_host_matches(raw_url: &str, predicate: impl FnOnce(&str) -> bool) -> bool {
+    url::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(predicate))
+        .unwrap_or(false)
+}
+
 /// Return `true` when `raw_url` parses with a literal loopback host (`127.0.0.1`, `localhost`,
 /// `::1`, or `[::1]`).
 #[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
 pub fn url_is_loopback(raw_url: &str) -> bool {
-    url::Url::parse(raw_url.trim())
-        .ok()
-        .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|host| matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-        })
-        .unwrap_or(false)
+    url_host_matches(raw_url, is_loopback_host)
 }
 
 /// Return `true` when `raw_url` parses with a literal loopback host or a `.localhost` subdomain.
 #[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
 pub fn url_is_local_endpoint(raw_url: &str) -> bool {
-    url::Url::parse(raw_url.trim())
-        .ok()
-        .and_then(|parsed| {
-            parsed.host_str().map(|host| {
-                matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-                    || host.ends_with(".localhost")
-            })
-        })
-        .unwrap_or(false)
+    url_host_matches(raw_url, |host| {
+        is_loopback_host(host) || host.ends_with(".localhost")
+    })
 }
 
 #[cfg(test)]

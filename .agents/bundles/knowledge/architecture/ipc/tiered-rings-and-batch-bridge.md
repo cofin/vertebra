@@ -47,9 +47,6 @@ sources:
   - id: src-vertebra-core-src-bridge-rs
     resource: src/rs/vertebra-core/src/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
-  - id: src-vertebra-core-src-ipc-rs
-    resource: src/rs/vertebra-core/src/ipc.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/ipc.rs)"
   - id: src-vertebra-core-src-protocol-codec-rs
     resource: src/rs/vertebra-core/src/protocol/codec.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs)"
@@ -110,7 +107,7 @@ Initialized once via `BatchBridge::init` strictly in `Topology::Embedded`:
 
 - **`VRSF` Wire Format**: 22-byte header (`"VRSF"`, `correlation_id`, `status`, `flags`, `headers_len`, `body_len`) + headers + body. All stream frames use `xlarge` so chunk order is preserved (`max_stream_frame_payload` reports usable payload budget; stream frames do not use `VROV` overflow) [^src-vertebra-core-src-transport-ring-pair-rs].
 - **Frame Draining**: `drain_frames_with` yields borrowed `ResponseFrameView`s for both unary and stream frames; the HTTP reader ([`shm_reader.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs]) copies stream chunks into `Bytes` before releasing ring slots. Python uses `submit_stream_frame` and `max_stream_frame_payload` to chunk progressive ASGI, RSGI, and native responses [^src-vertebra-py-src-transport-rs].
-- **Stream Lifecycle (`streams.rs`)**: `ResponseStreamRegistry` defaults to 64 queued frames per response. The first nonterminal frame converts the correlation to `PendingResponse::streaming` and exits the 30 s pending-request timeout slab. Final data and valid trailers flush before close; error frames terminate the body cleanly. Worker crashes sweep and close that worker's streams to unblock backpressured senders (`ResponseSlot` in [`ipc.rs`](../../../../../src/rs/vertebra-core/src/ipc.rs)[^src-vertebra-core-src-ipc-rs] is a separate core codec, not the SHM ring wire format) [^src-vertebra-http-src-dispatcher-streams-rs].
+- **Stream Lifecycle (`streams.rs`)**: `ResponseStreamRegistry` defaults to 64 queued frames per response. The first nonterminal frame converts the correlation to `PendingResponse::streaming` and exits the 30 s pending-request timeout slab. Final data and valid trailers flush before close; error frames terminate the body cleanly. Worker crashes sweep and close that worker's streams to unblock backpressured senders [^src-vertebra-http-src-dispatcher-streams-rs].
 
 Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 
@@ -119,7 +116,6 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router.
 [^src-vertebra-core-src-tiered-ring-rs]: `src/rs/vertebra-core/src/tiered_ring.rs` — Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs).
 [^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge.rs).
-[^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — Rust implementation module (src/rs/vertebra-core/src/ipc.rs).
 [^src-vertebra-core-src-protocol-codec-rs]: `src/rs/vertebra-core/src/protocol/codec.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs).
 [^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport.rs` — Rust implementation module (src/rs/vertebra-py/src/transport.rs).
 [^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).

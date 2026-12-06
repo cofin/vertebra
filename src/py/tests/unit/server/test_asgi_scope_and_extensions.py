@@ -6,6 +6,7 @@ from typing import Any, cast
 import pytest
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, drive_asgi_batch, init_transport
+from vertebra.server._asgi import _runner as runner_module
 from vertebra.server._asgi._runner import FLAG_FINAL, FLAG_TRAILERS, AsgiRunner
 from vertebra.server._asgi._wire import (
     PathSendResponse,
@@ -199,8 +200,6 @@ async def test_asgi_runner_lifespan_state_and_zerocopysend_integration() -> None
 @pytest.mark.anyio
 async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify AsgiRunner forwards trailer headers with FLAG_TRAILERS | FLAG_FINAL via submit_raw_response."""
-    from vertebra.server._asgi import _runner as runner_module
-
     submitted: list[tuple[int, int, list[tuple[str, str]], bytes, int]] = []
 
     def fake_submit_raw_response(
