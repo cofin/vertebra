@@ -143,7 +143,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         type_encoders: TypeEncodersInput = None,
     ) -> Route:
         """Return a copy of this Route merging parent prefix, dependencies, guards, and layered metadata."""
-        normalized_prefix = _normalize_prefix(prefix)
+        normalized_prefix = normalize_prefix(prefix)
         normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
             new_path = normalized_prefix if normalized_path == "/" else f"{normalized_prefix}{normalized_path}"
@@ -306,7 +306,7 @@ class Router:
         type_encoders: TypeEncodersInput = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, and layered metadata."""
-        self.path = _normalize_prefix(path)
+        self.path = normalize_prefix(path)
         self.dependencies: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         self.guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
         self.tags: tuple[str, ...] = tuple(tags)
@@ -743,9 +743,6 @@ def normalize_prefix(prefix: str) -> str:
     if not prefix.startswith("/"):
         prefix = f"/{prefix}"
     return prefix.rstrip("/")
-
-
-_normalize_prefix = normalize_prefix
 
 
 def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
