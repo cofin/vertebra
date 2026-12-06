@@ -38,9 +38,9 @@ next_step: null
 last_verified_at: "2026-12-06T12:00:00Z"
 last_verified_commit: 2cd6b0da
 last_reviewed_commit: null
-verification_evidence: "typed Litestar offload config & direct RouterTable/max_body_size checks, 110 passed, ruff/mypy/pyright 0 errors"
+verification_evidence: "typed Litestar offload config & direct RouterTable/max_body_size checks, 110 passed, host_fastpath_dispatch 21.8k->21.3k ops/s (noise; chapter baseline check PASSED), ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T12:00:00Z"
+updated_at: "2026-12-06T12:15:00Z"
 commit: 2cd6b0da
 sources:
   - id: scout

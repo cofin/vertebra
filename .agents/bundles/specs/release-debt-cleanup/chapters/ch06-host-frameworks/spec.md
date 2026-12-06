@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Host-Framework Extensions"
 description: "Remove unreachable guards, repeated FastPath skeletons, hand-written lazy host binding, and oversize modules across the Litestar, Django, Flask, FastAPI, Starlette, shared web, gRPC, and APEX extensions."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -18,12 +18,15 @@ plan_revision: 2
 plan_commit: a75234db
 state_revision: 1
 current_task: null
-last_verified_checkpoint: 3e47ca0c
-last_reviewed_commit: null
+last_verified_checkpoint: 923a5c62
+last_reviewed_commit: 923a5c62
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T12:00:00Z"
+updated_at: "2026-12-06T12:15:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
-verified: []
+verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T12:15:00Z"
+    commit: 923a5c62
 tags:
   - cleanup
   - debloat
@@ -79,7 +82,7 @@ sources:
 - Django engine wrappers share `is_usable` and `_set_autocommit` through `DatabaseWrapperMixin`; Oracle keeps `SELECT 1 FROM DUAL` [^django-backends] [^oracle-backend].
 - `grpc/__init__.py`, `litestar/fastpath.py`, `litestar/plugin.py`, and `_web/asgi_starlette.py` are split by concern as pure moves [^scout].
 - Every documented import path and public `__all__` name keeps working unless a register row approves the change; underscore names in `__all__` are private [^root-spec].
-- PA-15 (`t23`) and PA-17 (`t25`) are approved and `pending`; PA-16 (`t24`) is declined and `deferred` [^root-spec].
+- PA-15 (`t23`) and PA-17 (`t25`) are approved and `completed`; PA-16 (`t24`) is declined and `deferred` [^root-spec].
 - Hot-path tasks compare `make bench-micro` before and after, using the `host_fastpath_dispatch` case from `ch01-server-runtime:t20` where it covers the edited path [^workflow].
 <!-- truth: end -->
 
@@ -295,7 +298,7 @@ Batches that touch `grpc/`, `apex/`, or Litestar ecosystem modules add the match
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 21 active tasks in `ch06-host-frameworks` are `completed` (`3e47ca0c`, with `t24` `deferred` on declined PA-16). `ruff`, `mypy` (149 files), `pyright`, full host-extension pytest (`745 passed`), and `baseline check --baseline pre-cleanup` pass; pending independent chapter review stamp.
+All 21 active tasks in `ch06-host-frameworks` are `completed` and reviewed at `923a5c62` (`t24` remains `deferred` on declined PA-16). `ruff`, `mypy` (149 files), `pyright`, full host-extension pytest (`745+ passed`), `baseline check --baseline pre-cleanup`, and dual independent reviews pass.
 
 Provenance: [^product-guidelines], [^layout-pattern].
 
