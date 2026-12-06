@@ -946,7 +946,7 @@ def test_flask_caching_backend_live_cache_sentinel_none_and_prefix_clear() -> No
     "blocked_modules",
     [
         ("litestar", "litestar_queues", "vertebra.extensions.litestar"),
-        ("flask", "werkzeug"),
+        ("flask", "flask.json", "flask.json.provider", "flask.sessions", "werkzeug"),
         ("flask_caching", "flask_caching.backends", "flask_caching.backends.base"),
     ],
 )
@@ -986,6 +986,9 @@ def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modu
         "        lambda: pkg.attach_vite(fake_app),\n"
         "        lambda: pkg.MailBackend().init_app(fake_app),\n"
         "        lambda: pkg.QueueBackend().init_app(fake_app),\n"
+        "        lambda: getattr(pkg, 'MsgspecJSONProvider'),\n"
+        "        lambda: getattr(pkg, 'CacheSession'),\n"
+        "        lambda: getattr(pkg, 'CacheSessionInterface'),\n"
         "    ):\n"
         "        try:\n"
         "            hook()\n"

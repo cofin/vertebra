@@ -718,6 +718,7 @@ for sub in (
     "openapi",
     "plugin",
     "queues",
+    "responses",
     "router",
     "security",
     "storage",
@@ -725,6 +726,9 @@ for sub in (
     "vite",
 ):
     importlib.import_module(f"vertebra.extensions.starlette.{{sub}}")
+
+fastpath_base = importlib.import_module("vertebra.extensions._web.fastpath_base")
+assert not hasattr(fastpath_base, "FallbackStarletteRequest")
 
 for loaded_name in list(sys.modules):
     if loaded_name.startswith("vertebra.extensions.litestar"):
@@ -748,9 +752,17 @@ import importlib
 import sys
 from types import SimpleNamespace
 
-for mod in ("starlette", "starlette.routing", "starlette.responses", "starlette.middleware"):
+for mod in (
+    "starlette",
+    "starlette.routing",
+    "starlette.responses",
+    "starlette.requests",
+    "starlette.middleware",
+):
     sys.modules[mod] = None
 
+from vertebra.extensions._web import fastpath_base
+from vertebra.extensions._web.docs import mount_starlette_docs_routes
 from vertebra.extensions.starlette import (
     OpenAPIConfig,
     VertebraPlugin,
@@ -758,6 +770,7 @@ from vertebra.extensions.starlette import (
     mount_docs_routes,
     mount_mcp_routes,
 )
+from vertebra.extensions.starlette import responses as starlette_responses
 from vertebra.extensions.starlette.queues import (
     QueueService,
     attach_queue_service,
@@ -780,7 +793,10 @@ assert get_queue_service(app) is qsvc
 for fn in (
     lambda: VertebraPlugin(app),
     lambda: mount_docs_routes(app, OpenAPIConfig()),
+    lambda: mount_starlette_docs_routes(app, OpenAPIConfig()),
     lambda: mount_mcp_routes(app),
+    lambda: fastpath_base.get_starlette_request_cls(),
+    lambda: getattr(starlette_responses, "MsgspecJSONResponse"),
 ):
     try:
         fn()

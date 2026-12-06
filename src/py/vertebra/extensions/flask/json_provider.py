@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.utils.module_loader import import_optional
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.serializers import (
     decode_json,
     encode_json,
@@ -15,28 +15,8 @@ from vertebra.utils.serializers import (
 
 if TYPE_CHECKING:
     from flask.json.provider import JSONProvider as _BaseJSONProvider
-else:
-    _provider_mod = import_optional("flask.json.provider")
-    _BaseJSONProvider = getattr(_provider_mod, "JSONProvider", None) if _provider_mod is not None else None
 
 __all__ = ("MsgspecJSONProvider",)
-
-
-class _FallbackJSONProvider:
-    """Standalone JSONProvider base used when ``flask`` is not installed."""
-
-    def __init__(self, app: Any) -> None:
-        self._app = app
-
-    def _prepare_response_obj(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        if args and kwargs:
-            msg = "app.json.response() may not be called with both positional and keyword arguments."
-            raise TypeError(msg)
-        if not args:
-            return kwargs
-        if len(args) == 1:
-            return args[0]
-        return list(args)
 
 
 class _MsgspecJSONProviderMixin:
@@ -89,8 +69,17 @@ if TYPE_CHECKING:
     class MsgspecJSONProvider(_MsgspecJSONProviderMixin, _BaseJSONProvider):
         """Flask ``JSONProvider`` backed by Vertebra's centralized msgspec serializer."""
 
-else:
-    _ResolvedProviderBase: type[Any] = _BaseJSONProvider if _BaseJSONProvider is not None else _FallbackJSONProvider
 
-    class MsgspecJSONProvider(_MsgspecJSONProviderMixin, _ResolvedProviderBase):
-        """Flask ``JSONProvider`` backed by Vertebra's centralized msgspec serializer."""
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "MsgspecJSONProvider": HostBindingSpec(
+            impl_cls=_MsgspecJSONProviderMixin,
+            host_module="flask.json.provider",
+            host_attr="JSONProvider",
+            package="flask",
+            doc="Flask ``JSONProvider`` backed by Vertebra's centralized msgspec serializer.",
+        ),
+    },
+    exports=__all__,
+)

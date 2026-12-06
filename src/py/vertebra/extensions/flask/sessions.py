@@ -5,22 +5,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.cache import SyncCacheStore
-from vertebra.utils.module_loader import import_optional
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from flask.sessions import SessionInterface as _BaseSessionInterface
     from flask.sessions import SessionMixin as _BaseSessionMixin
 
     from vertebra.extensions.flask.cache import CacheBackend
-else:
-    _sessions_mod = import_optional("flask.sessions")
-    _BaseSessionInterface = getattr(_sessions_mod, "SessionInterface", None) if _sessions_mod is not None else None
-    _BaseSessionMixin = getattr(_sessions_mod, "SessionMixin", None) if _sessions_mod is not None else None
 
 __all__ = (
     "CacheSession",
@@ -28,30 +26,6 @@ __all__ = (
 )
 
 _DEFAULT_SESSION_TTL = 3600
-
-
-class _FallbackSessionMixin:
-    """Minimal SessionMixin fallback when ``flask`` is not installed."""
-
-    new: bool = False
-    modified: bool = True
-    accessed: bool = True
-
-    @property
-    def permanent(self) -> bool:
-        """Whether the session persists across browser restarts."""
-        return bool(self.get("_permanent", False))
-
-    @permanent.setter
-    def permanent(self, value: bool) -> None:
-        self["_permanent"] = bool(value)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """Dictionary get stub for static typing."""
-        raise NotImplementedError
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        raise NotImplementedError
 
 
 class _CacheSessionBase(dict[str, Any]):
@@ -131,64 +105,6 @@ class _CacheSessionBase(dict[str, Any]):
         super().update(*args, **kwargs)
 
 
-if TYPE_CHECKING:
-
-    class CacheSession(_CacheSessionBase, _BaseSessionMixin):
-        """Server-side Flask session dictionary with SID tracking."""
-
-else:
-    _ResolvedSessionMixin: type[Any] = _BaseSessionMixin if _BaseSessionMixin is not None else _FallbackSessionMixin
-
-    class CacheSession(_CacheSessionBase, _ResolvedSessionMixin):
-        """Server-side Flask session dictionary with SID tracking."""
-
-
-class _FallbackSessionInterface:
-    """Minimal SessionInterface fallback used when ``flask`` is not installed."""
-
-    pickle_based = False
-
-    def get_cookie_name(self, app: Any) -> str:
-        """Return the configured session cookie name."""
-        return str((getattr(app, "config", None) or {}).get("SESSION_COOKIE_NAME", "session"))
-
-    def get_cookie_domain(self, app: Any) -> str | None:
-        """Return the configured session cookie domain."""
-        return (getattr(app, "config", None) or {}).get("SESSION_COOKIE_DOMAIN")
-
-    def get_cookie_path(self, app: Any) -> str:
-        """Return the configured session cookie path."""
-        cfg = getattr(app, "config", None) or {}
-        return str(cfg.get("SESSION_COOKIE_PATH") or cfg.get("APPLICATION_ROOT") or "/")
-
-    def get_cookie_httponly(self, app: Any) -> bool:
-        """Return whether the session cookie sets HttpOnly."""
-        return bool((getattr(app, "config", None) or {}).get("SESSION_COOKIE_HTTPONLY", True))
-
-    def get_cookie_secure(self, app: Any) -> bool:
-        """Return whether the session cookie sets Secure."""
-        return bool((getattr(app, "config", None) or {}).get("SESSION_COOKIE_SECURE", False))
-
-    def get_cookie_samesite(self, app: Any) -> str | None:
-        """Return the configured SameSite policy."""
-        return (getattr(app, "config", None) or {}).get("SESSION_COOKIE_SAMESITE")
-
-    def get_expiration_time(self, app: Any, session: Any) -> datetime | None:
-        """Return UTC expiration datetime for permanent sessions."""
-        if getattr(session, "permanent", False):
-            lifetime = getattr(app, "permanent_session_lifetime", timedelta(seconds=_DEFAULT_SESSION_TTL))
-            return datetime.now(UTC) + lifetime
-        return None
-
-    def should_set_cookie(self, app: Any, session: Any) -> bool:
-        """Return True when the session cookie should be emitted or refreshed."""
-        cfg = getattr(app, "config", None) or {}
-        return bool(
-            getattr(session, "modified", False)
-            or (getattr(session, "permanent", False) and cfg.get("SESSION_REFRESH_EACH_REQUEST", True))
-        )
-
-
 class _CacheSessionInterfaceMixin:
     """Server-side session storage logic supporting ``SyncCacheStore`` and ``CacheBackend``."""
 
@@ -232,15 +148,16 @@ class _CacheSessionInterfaceMixin:
 
     def open_session(self, app: Any, request: Any) -> CacheSession:
         """Load an existing session from the backing cache or create a fresh one."""
+        session_cls = cast("type[CacheSession]", __getattr__("CacheSession"))
         cookie_name = self.get_cookie_name(app)
         raw_cookie = request.cookies.get(cookie_name)
         sid = self._unsign_sid(app, raw_cookie) if isinstance(raw_cookie, str) and raw_cookie else None
         if sid is not None:
             data = self._read_store(sid)
             if isinstance(data, dict):
-                return CacheSession(data, sid=sid, new=False, permanent=bool(data.get("_permanent", False)))
+                return session_cls(data, sid=sid, new=False, permanent=bool(data.get("_permanent", False)))
         new_sid = secrets.token_urlsafe(32)
-        return CacheSession(sid=new_sid, new=True, permanent=self._permanent_by_default)
+        return session_cls(sid=new_sid, new=True, permanent=self._permanent_by_default)
 
     def save_session(self, app: Any, session: Any, response: Any) -> None:
         """Persist modified sessions, refresh sliding TTLs, and delete cleared sessions."""
@@ -375,13 +292,30 @@ class _CacheSessionInterfaceMixin:
 
 if TYPE_CHECKING:
 
+    class CacheSession(_CacheSessionBase, _BaseSessionMixin):
+        """Server-side Flask session dictionary with SID tracking."""
+
     class CacheSessionInterface(_CacheSessionInterfaceMixin, _BaseSessionInterface):
         """Cache-backed Flask ``SessionInterface`` supporting ``SyncCacheStore`` and ``CacheBackend``."""
 
-else:
-    _ResolvedInterfaceBase: type[Any] = (
-        _BaseSessionInterface if _BaseSessionInterface is not None else _FallbackSessionInterface
-    )
 
-    class CacheSessionInterface(_CacheSessionInterfaceMixin, _ResolvedInterfaceBase):
-        """Cache-backed Flask ``SessionInterface`` supporting ``SyncCacheStore`` and ``CacheBackend``."""
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "CacheSession": HostBindingSpec(
+            impl_cls=_CacheSessionBase,
+            host_module="flask.sessions",
+            host_attr="SessionMixin",
+            package="flask",
+            doc="Server-side Flask session dictionary with SID tracking.",
+        ),
+        "CacheSessionInterface": HostBindingSpec(
+            impl_cls=_CacheSessionInterfaceMixin,
+            host_module="flask.sessions",
+            host_attr="SessionInterface",
+            package="flask",
+            doc="Cache-backed Flask ``SessionInterface`` supporting ``SyncCacheStore`` and ``CacheBackend``.",
+        ),
+    },
+    exports=__all__,
+)

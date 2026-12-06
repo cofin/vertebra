@@ -7,14 +7,14 @@ import weakref
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
+from vertebra.extensions.flask import json_provider as flask_json_provider
+from vertebra.extensions.flask import sessions as flask_sessions
 from vertebra.extensions.flask.config import VertebraConfig
 from vertebra.extensions.flask.fastpath import FastPath
-from vertebra.extensions.flask.json_provider import MsgspecJSONProvider
 from vertebra.extensions.flask.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes
 from vertebra.extensions.flask.offload import offload_middlewares
 from vertebra.extensions.flask.openapi import attach_openapi_docs
 from vertebra.extensions.flask.router import RouteCompiler
-from vertebra.extensions.flask.sessions import CacheSessionInterface
 from vertebra.extensions.flask.vite import ViteAssetBridge, attach_vite
 from vertebra.server._fastpath_core import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
@@ -158,13 +158,15 @@ class VertebraPlugin:
         else:
             state.plugin = self
 
-        if self._config.use_msgspec_json and hasattr(app, "json") and not isinstance(app.json, MsgspecJSONProvider):
-            with contextlib.suppress(AttributeError, TypeError):
-                app.json = MsgspecJSONProvider(app)
+        if self._config.use_msgspec_json and hasattr(app, "json"):
+            provider_cls = flask_json_provider.MsgspecJSONProvider
+            if not isinstance(app.json, provider_cls):
+                with contextlib.suppress(AttributeError, TypeError):
+                    app.json = provider_cls(app)
 
         if self._config.session_store is not None and hasattr(app, "session_interface"):
             with contextlib.suppress(AttributeError, TypeError):
-                app.session_interface = CacheSessionInterface(store=self._config.session_store)
+                app.session_interface = flask_sessions.CacheSessionInterface(store=self._config.session_store)
 
         if self._config.vite is not None:
             state.vite_bridge = attach_vite(app, self._config.vite)
