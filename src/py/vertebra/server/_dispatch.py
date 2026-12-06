@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -102,17 +101,13 @@ __all__ = (
     "_ZPAGES_HANDLER_ID",
     "_AsyncErrorStub",
     "_await_async_item",
-    "_call_handler",
     "_guard_native_coro",
-    "_handler_meta",
     "_is_potential_special_return",
     "_resolve_asgi_batch_timeout",
-    "_resolve_handler_args",
     "_runs_before_send",
     "_schedule_coros",
     "_submit_coerced",
     "_try_submit_native_special_return",
-    "build_error_response",
     "compile_handler_spec",
     "compile_handler_table",
     "dispatch_batch",
@@ -124,7 +119,6 @@ __all__ = (
 log = logging.getLogger(__name__)
 
 _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS: float = 30.0
-_UNSET_BATCH_TIMEOUT = object()
 _EXECUTOR_LOCK = threading.Lock()
 _WORKER_EXECUTOR: ThreadPoolExecutor | None = None
 _JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
@@ -1160,19 +1154,6 @@ def _resolve_exception_context(
     return resolved
 
 
-def build_error_response(
-    exc: Exception,
-    request: Any,
-    error_handler: Callable[..., Any] | None = None,
-    vr_cls: Any = Response,
-    *,
-    exception_context: ExceptionDispatchContext | None = None,
-) -> Any:
-    """Build an error Response through the centralized exception policy."""
-    resolved_ctx = _resolve_exception_context(exception_context, error_handler, None)
-    return handle_exception_sync(exc, request, resolved_ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-
-
 def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     """Return True when unmatched requests need the exception policy instead of the raw 404 fast path."""
     return (
@@ -1441,77 +1422,6 @@ def _submit_coerced(
         on_complete()
 
 
-def _invoke_sync_handler(
-    spec: HandlerSpec,
-    request: Any,
-    error_handler: Callable[..., Any] | None = None,
-    vr_cls: Any = Response,
-    *,
-    exception_context: ExceptionDispatchContext | None = None,
-) -> Any:
-    """Invoke a synchronous handler and return a coerced Response or policy error Response."""
-    ctx = _resolve_exception_context(exception_context, error_handler, spec.exception_context)
-    try:
-        raw = spec.invoker(request)
-        response = _coerce_response(raw, getattr(request, "request_id", 0), vr_cls, status_code=spec.status_code)
-    except Exception as exc:
-        return handle_exception_sync(exc, request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-    if ctx.before_send:
-        return _run_before_send_sync(response, request, ctx, vr_cls)
-    return response
-
-
-async def _invoke_async_handler(
-    spec: HandlerSpec,
-    request: Any,
-    error_handler: Callable[..., Any] | None = None,
-    vr_cls: Any = Response,
-    *,
-    exception_context: ExceptionDispatchContext | None = None,
-) -> Any:
-    """Invoke an asynchronous handler and return a coerced Response or policy error Response."""
-    req_id = getattr(request, "request_id", 0)
-    ctx = _resolve_exception_context(exception_context, error_handler, spec.exception_context)
-    try:
-        raw = await spec.invoker(request)
-        response = await _coerce_async_result(raw, req_id, vr_cls, spec.status_code)
-    except Exception as exc:
-        return await handle_exception_async(exc, request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-    if ctx.before_send:
-        return await _run_before_send_async(response, request, ctx, vr_cls)
-    return response
-
-
-async def _coerce_async_result(raw: Any, req_id: int, vr_cls: Any, status_code: int) -> Any:
-    """Coerce an awaited handler result into a Response, collecting async storage and stream bodies."""
-    if _is_async_storage_response(raw):
-        sp_status, sp_headers, sp_body = await raw.to_async_fastpath_tuple()
-        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
-        if isinstance(sp_body, memoryview) and vr_cls is Response:
-            return Response.from_buffer(sp_status, sp_body, sp_str_headers, req_id)
-        return vr_cls(
-            status=sp_status,
-            body=bytes(sp_body) if isinstance(sp_body, memoryview) else sp_body,
-            headers=sp_str_headers,
-            request_id=req_id,
-        )
-    stream_match = _extract_streaming_response(raw, default_status=status_code)
-    if stream_match is not None:
-        st_status, st_byte_headers, st_body = stream_match
-        str_headers = _to_str_header_pairs(st_byte_headers)
-        if isinstance(st_body, AsyncIterable):
-            collected = await _collect_async_stream_bytes(st_body)
-        else:
-            collected = _collect_sync_stream_bytes(st_body)
-        return vr_cls(
-            status=st_status,
-            body=collected,
-            headers=str_headers or None,
-            request_id=req_id,
-        )
-    return _coerce_response(raw, req_id, vr_cls, status_code=status_code)
-
-
 async def _await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
@@ -1674,192 +1584,21 @@ def shutdown_worker_executor(wait: bool = True) -> None:
         pool.shutdown(wait=wait)
 
 
-def _dispatch_wsgi_concurrent(
-    adapter: Any,
-    entries: list[tuple[int, Any]],
-    results: list[Any],
-    vr_cls: Any,
-    executor: ThreadPoolExecutor | None,
-    exception_context: ExceptionDispatchContext | None = None,
-) -> None:
-    """Dispatch WSGI requests concurrently via a thread pool."""
-    if len(entries) == 1:
-        idx, request = entries[0]
-        try:
-            results[idx] = adapter(request)
-        except Exception as exc:
-            results[idx] = handle_exception_sync(
-                exc, request, exception_context, vr_cls=vr_cls, coerce_response=_coerce_response
-            )
-        return
-
-    pool = executor or get_worker_executor(max(32, len(entries)))
-    indexed_futures = [(idx, req, pool.submit(adapter, req)) for idx, req in entries]
-    for idx, req, fut in indexed_futures:
-        try:
-            results[idx] = fut.result()
-        except Exception as exc:
-            results[idx] = handle_exception_sync(
-                exc, req, exception_context, vr_cls=vr_cls, coerce_response=_coerce_response
-            )
-
-
-def _handle_unmatched_buffered(
-    request: Any,
-    ctx: ExceptionDispatchContext,
-    vr_cls: Any,
-    loop: Any,
-) -> Any:
-    """Resolve an unmatched request through the exception policy in buffered dispatch."""
-    if ctx.has_async_exception_hooks and isinstance(loop, asyncio.AbstractEventLoop) and not loop.is_running():
-        return loop.run_until_complete(
-            handle_exception_async(NotFoundException(), request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-        )
-    return handle_exception_sync(NotFoundException(), request, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
-
-
 def dispatch_batch(
     partitioned: BatchDispatchPlan,
-    handlers: Mapping[int, Any],
     mount_runners: Sequence[tuple[str, Any, str]],
-    vr_cls: Any = Response,
     scheduler: EventLoopPool | None = None,
     *,
-    async_mode: bool = False,
+    vr_cls: Any = Response,
     mount_lookup: dict[str, tuple[Any, str]] | None = None,
     submit: Callable[[Any], None] | None = None,
     submit_raw: Callable[..., None] | None = None,
     error_handler: Callable[..., Any] | None = None,
     executor: ThreadPoolExecutor | None = None,
-    batch_timeout: float | None | object = _UNSET_BATCH_TIMEOUT,
     exception_context: ExceptionDispatchContext | None = None,
-) -> list[Any] | None:
+) -> None:
     """Dispatch a partitioned batch to native handlers and mounts."""
     dispatch_ctx = _resolve_exception_context(exception_context, error_handler, None)
-
-    if not async_mode:
-        buffered_scheduler: Any = scheduler
-        loop = (
-            buffered_scheduler.primary_loop
-            if hasattr(buffered_scheduler, "primary_loop")
-            else (buffered_scheduler.loop if hasattr(buffered_scheduler, "loop") else buffered_scheduler)
-        )
-        total = (
-            len(partitioned.sync_native)
-            + len(partitioned.sync_thread)
-            + len(partitioned.async_native)
-            + sum(len(v) for v in partitioned.mounts.values())
-            + len(partitioned.unmatched)
-        )
-        results: list[Any] = [None] * total
-
-        for idx, request, spec in partitioned.sync_native:
-            results[idx] = _invoke_sync_handler(
-                spec, request, error_handler, vr_cls, exception_context=exception_context
-            )
-
-        for idx, request, spec in partitioned.sync_thread:
-            results[idx] = _invoke_sync_handler(
-                spec, request, error_handler, vr_cls, exception_context=exception_context
-            )
-
-        if partitioned.async_native:
-            coros = [
-                _invoke_async_handler(spec, request, error_handler, vr_cls, exception_context=exception_context)
-                for _idx, request, spec in partitioned.async_native
-            ]
-            if hasattr(buffered_scheduler, "schedule_batch"):
-                resolved_batch_timeout: float | None = (
-                    _resolve_asgi_batch_timeout()
-                    if batch_timeout is _UNSET_BATCH_TIMEOUT
-                    else cast("float | None", batch_timeout)
-                )
-                futures = buffered_scheduler.schedule_batch(coros)
-                _done, not_done = concurrent.futures.wait(futures, timeout=resolved_batch_timeout)
-                for fut in not_done:
-                    fut.cancel()
-                for (idx, _request, _spec), fut in zip(partitioned.async_native, futures, strict=True):
-                    if fut in not_done:
-                        results[idx] = vr_cls(
-                            status=504,
-                            body=b"Gateway Timeout",
-                            request_id=getattr(_request, "request_id", 0),
-                        )
-                        continue
-                    try:
-                        results[idx] = fut.result()
-                    except Exception as exc:
-                        results[idx] = handle_exception_sync(
-                            exc,
-                            _request,
-                            _resolve_exception_context(exception_context, error_handler, _spec.exception_context),
-                            vr_cls=vr_cls,
-                            coerce_response=_coerce_response,
-                        )
-            elif isinstance(loop, asyncio.AbstractEventLoop):
-                for (idx, _request, _spec), coro in zip(partitioned.async_native, coros, strict=True):
-                    try:
-                        results[idx] = loop.run_until_complete(coro)
-                    except Exception as exc:
-                        results[idx] = handle_exception_sync(
-                            exc,
-                            _request,
-                            _resolve_exception_context(exception_context, error_handler, _spec.exception_context),
-                            vr_cls=vr_cls,
-                            coerce_response=_coerce_response,
-                        )
-
-        if partitioned.mounts:
-            resolved_lookup = mount_lookup or {
-                prefix: (adapter, protocol) for prefix, adapter, protocol in mount_runners
-            }
-            for prefix, entries in partitioned.mounts.items():
-                adapter, protocol = resolved_lookup[prefix]
-                if protocol == "asgi":
-                    requests_list = [req for _idx, req in entries]
-                    responses = adapter(requests_list)
-                    for (idx, request), resp in zip(entries, responses, strict=True):
-                        results[idx] = vr_cls(
-                            status=resp.status,
-                            body=bytes(resp.body),
-                            headers=getattr(resp, "headers", []),
-                            request_id=request.request_id,
-                        )
-                elif protocol == "rsgi":
-                    for idx, request in entries:
-                        coro = (
-                            adapter.run_single(request)
-                            if hasattr(adapter, "run_single")
-                            else adapter.handle_request(request)
-                        )
-                        if hasattr(buffered_scheduler, "schedule"):
-                            resp = buffered_scheduler.schedule(coro).result()
-                        elif isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
-                            resp = asyncio.run_coroutine_threadsafe(coro, loop).result()
-                        elif isinstance(loop, asyncio.AbstractEventLoop):
-                            resp = loop.run_until_complete(coro)
-                        else:
-                            resp = asyncio.run(coro)
-                        results[idx] = _coerce_response(resp, request.request_id, vr_cls)
-                elif protocol == "wsgi":
-                    _dispatch_wsgi_concurrent(adapter, entries, results, vr_cls, executor, dispatch_ctx)
-
-        if partitioned.unmatched:
-            custom_not_found = _has_custom_not_found(dispatch_ctx)
-            for idx, request in partitioned.unmatched:
-                if custom_not_found:
-                    results[idx] = _handle_unmatched_buffered(request, dispatch_ctx, vr_cls, loop)
-                    continue
-                req_id = getattr(request, "request_id", 0)
-                if hasattr(vr_cls, "error"):
-                    try:
-                        results[idx] = vr_cls.error(404, req_id)
-                        continue
-                    except Exception:
-                        pass
-                results[idx] = vr_cls(status=404, body=b"not found", request_id=req_id)
-
-        return results
 
     active_submit = submit or submit_response
     active_submit_raw = submit_raw if submit_raw is not None else (submit_response_raw if submit is None else None)
@@ -2155,39 +1894,6 @@ def dispatch_batch(
 
     if raw_batch:
         submit_batch_raw(raw_batch)
-
-    return None
-
-
-def _handler_meta(handler: Any) -> tuple[bool, bool]:
-    """Return has_params and is_async flags for a handler."""
-    spec = compile_handler_spec(handler)
-    return spec.has_params, spec.is_async
-
-
-def _resolve_handler_args(handler: Any, request: Any) -> tuple[Any, ...]:
-    """Resolve handler argument tuple for a request."""
-    spec = handler if isinstance(handler, HandlerSpec) else compile_handler_spec(handler)
-    if not spec.param_names:
-        return ()
-    if spec.arg_resolver is not None:
-        return spec.arg_resolver(request)
-    msg = f"Cannot synchronously resolve arguments for handler with parameters {spec.param_names!r}"
-    raise DIScopeError(msg)
-
-
-def _call_handler(handler: Any, request: Any, *, loop: asyncio.AbstractEventLoop | None = None) -> Any:
-    """Call a handler with parameter resolution."""
-    spec = handler if isinstance(handler, HandlerSpec) else compile_handler_spec(handler)
-    result = spec.invoker(request)
-    if spec.is_async:
-        if loop is None:
-            if inspect.iscoroutine(result):
-                result.close()
-            msg = "async handler called without an event loop"
-            raise RuntimeError(msg)
-        return loop.run_until_complete(result)
-    return result
 
 
 def _build_default_route_registry(

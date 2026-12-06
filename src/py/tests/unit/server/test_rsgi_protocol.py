@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 import traceback
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,8 @@ from vertebra._vertebra import (
     init_transport,
 )
 from vertebra.cli import cli
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
+from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
+from vertebra.server._loops import EventLoopPool
 from vertebra.server._protocol import detect_interface
 from vertebra.server._rsgi import RsgiAdapter, is_rsgi_app
 from vertebra.server.worker import _instantiate_mount_runners
@@ -315,30 +317,35 @@ def test_native_worker_mount_dispatch_for_rsgi() -> None:
     app = SampleRsgiApp()
     assert detect_interface(app) == "rsgi"
 
-    loop = asyncio.new_event_loop()
+    done = threading.Event()
+    submitted: list[Response] = []
+
+    def on_submit(resp: Response) -> None:
+        submitted.append(resp)
+        done.set()
+
+    pool = EventLoopPool(size=1)
     try:
-        mounts = _instantiate_mount_runners([("", app, "rsgi")], loop)
+        mounts = _instantiate_mount_runners([("", app, "rsgi")], pool)
         assert len(mounts) == 1
         assert mounts[0][2] == "rsgi"
-        assert app.initialized_with_loop is loop
+        assert app.initialized_with_loop is pool.primary_loop
 
-        req = Request.from_parts("POST", "/str", b"", request_id=77, handler_id=0)
+        req = Request.from_parts("POST", "/str", b"", request_id=77, handler_id=_MOUNT_HANDLER_MASK | 0)
         plan = BatchDispatchPlan(mounts={"": [(0, req)]})
-        results = dispatch_batch(
+        dispatch_batch(
             plan,
-            {},
             mounts,
-            Response,
-            loop,
-            async_mode=False,
+            pool,
+            submit=on_submit,
         )
-        assert results is not None
-        assert len(results) == 1
-        assert results[0].status == 200
-        assert results[0].body == b"hello:POST"
-        assert results[0].request_id == 77
+        assert done.wait(timeout=2.0)
+        assert len(submitted) == 1
+        assert submitted[0].status == 200
+        assert submitted[0].body == b"hello:POST"
+        assert submitted[0].request_id == 77
     finally:
-        loop.close()
+        pool.stop()
 
 
 def test_rsgi_scope_lazy_cached_headers_root_path_and_interning() -> None:

@@ -7,6 +7,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
 import warnings
 from collections.abc import Callable, Iterator
 from datetime import timedelta
@@ -49,6 +50,7 @@ from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._channels import ChannelBus
 from vertebra.server._dispatch import _schedule_coros
 from vertebra.server._fastpath_core import get_attached_fastpath
+from vertebra.server._loops import EventLoopPool
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
@@ -238,11 +240,10 @@ def test_asgi_runner_supports_anyio_task_group() -> None:
         runner.close()
 
 
-@pytest.mark.anyio
-async def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
+def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
     """Verify _drive_coro promotes a coroutine that yields into a real asyncio.Task for anyio compatibility."""
     observed: dict[str, Any] = {"has_task": False}
-    finished = asyncio.Event()
+    finished = threading.Event()
 
     async def yielded_then_anyio() -> None:
         try:
@@ -253,8 +254,12 @@ async def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
         finally:
             finished.set()
 
-    _schedule_coros(asyncio.get_running_loop(), [yielded_then_anyio()])
-    await asyncio.wait_for(finished.wait(), 1)
+    pool = EventLoopPool(size=1)
+    try:
+        _schedule_coros(pool, [yielded_then_anyio()])
+        assert finished.wait(timeout=2.0)
+    finally:
+        pool.stop()
 
     assert observed["has_task"] is True
 

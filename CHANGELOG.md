@@ -2,6 +2,12 @@
 
 All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
+## Unreleased
+
+### Removed
+
+- Removed buffered batch dispatch (`async_mode`, `batch_timeout`, and the unused `handlers` parameter) from `vertebra.server._dispatch.dispatch_batch`, along with the internal test-only helpers `_call_handler`, `_handler_meta`, `_resolve_handler_args`, and `build_error_response`. `dispatch_batch` now always submits responses asynchronously through `submit`, `submit_raw`, or native batch submission.
+
 ## 0.11.0
 
 ### Added

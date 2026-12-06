@@ -1255,11 +1255,8 @@ class Worker:
             partitioned = partition_batch(batch, compiled_handlers, mount_runners)
             dispatch_batch(
                 partitioned,
-                compiled_handlers,
                 mount_runners,
-                Response,
                 loop_pool,
-                async_mode=True,
                 mount_lookup=mount_lookup,
                 submit=submit_response,
                 submit_raw=submit_response_raw,
