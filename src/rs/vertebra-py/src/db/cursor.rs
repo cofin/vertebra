@@ -1,0 +1,820 @@
+//! Shared-memory and in-memory `ArrowCursor` PyO3 bindings.
+
+use std::ffi::{CStr, c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use arrow_array::RecordBatchReader;
+use arrow_array::ffi::FFI_ArrowSchema;
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyBufferError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::ffi;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyString};
+use vertebra_core::shm::{ShmCapsule, ShmRegion};
+use vertebra_db::arrow_shm::{
+    ShmArrowFrameHeader, open_shm_arrow_region, read_shm_arrow_frame,
+    release_owned_shm_arrow_region, release_shm_arrow_frame, write_shm_arrow_region,
+    write_shm_arrow_region_unregistered,
+};
+use vertebra_db::py_async::{SHM_CAPSULE_NAME, wrap_shm_region_capsule};
+
+use super::arrow_ipc::{
+    OwnedArrowIpcSlice, open_lazy_arrow_ipc_stream, parse_ipc_schema_only,
+    validate_and_summarize_ipc_bytes,
+};
+use super::arrow_py::{
+    MAX_PYLIST_ROWS, PYLIST_BATCH_SIGNAL_CHECK_MASK, PyArrowDecodeHelpers,
+    append_record_batch_to_pylist,
+};
+
+pub(super) const ARROW_ARRAY_STREAM_CAPSULE_NAME: &CStr = c"arrow_array_stream";
+pub(super) const ARROW_SCHEMA_CAPSULE_NAME: &CStr = c"arrow_schema";
+const MAX_ARROW_CURSOR_BYTE_LEN: usize = (isize::MAX as usize) - ShmArrowFrameHeader::SIZE;
+
+fn extract_ipc_buffer_arc(py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<Arc<[u8]>> {
+    if let Ok(py_bytes) = payload.cast::<PyBytes>() {
+        return Ok(Arc::<[u8]>::from(py_bytes.as_bytes()));
+    }
+    if let Ok(py_buf) = PyBuffer::<u8>::get(payload) {
+        if py_buf.is_c_contiguous() {
+            let len = py_buf.item_count();
+            if len == 0 {
+                return Ok(Arc::<[u8]>::from(&[][..]));
+            }
+            let ptr = py_buf.buf_ptr() as *const u8;
+            if !ptr.is_null() {
+                // SAFETY: The GIL is held (`py`), and `py_buf` pins a valid C-contiguous `u8`
+                // buffer of `len > 0` bytes for the duration of this copy.
+                let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+                return Ok(Arc::<[u8]>::from(slice));
+            }
+        }
+        let vec = py_buf.to_vec(py)?;
+        return Ok(Arc::<[u8]>::from(vec));
+    }
+    // SAFETY: `payload.as_ptr()` is a valid borrowed `PyObject*` while the GIL is held; fallback
+    // handles typed `memoryview` buffers (such as `int32` views) via `PyMemoryView_FromObject`.
+    let mv_ptr = unsafe { ffi::PyMemoryView_FromObject(payload.as_ptr()) };
+    if mv_ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `mv_ptr` is a non-null owned `PyObject*` returned by `PyMemoryView_FromObject`.
+    let mv = unsafe { Bound::from_owned_ptr(py, mv_ptr) };
+    let byte_mv = mv.call_method1(pyo3::intern!(py, "cast"), ("B",))?;
+    let py_buf = PyBuffer::<u8>::get(&byte_mv)?;
+    let vec = py_buf.to_vec(py)?;
+    Ok(Arc::<[u8]>::from(vec))
+}
+
+fn try_decode_requested_schema<'a, S>(ffi: &'a FFI_ArrowSchema) -> Result<S, S::Error>
+where
+    S: TryFrom<&'a FFI_ArrowSchema>,
+{
+    S::try_from(ffi)
+}
+
+#[inline]
+fn checked_arrow_frame_end(byte_len: usize) -> Option<usize> {
+    if byte_len > MAX_ARROW_CURSOR_BYTE_LEN {
+        return None;
+    }
+    ShmArrowFrameHeader::SIZE.checked_add(byte_len)
+}
+
+#[inline]
+fn normalize_optional_shm_name(shm_name: Option<String>) -> String {
+    match shm_name {
+        Some(name) if !name.is_empty() => {
+            if name.starts_with('/') {
+                name
+            } else {
+                format!("/{name}")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CapsuleBacking {
+    pub(super) ptr: *mut u8,
+    len: usize,
+    ctx: *mut c_void,
+    drop_fn: unsafe extern "C" fn(*mut c_void),
+    unlink_fn: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    unlinked: AtomicBool,
+}
+
+// SAFETY: `CapsuleBacking` exclusively owns a thread-safe `ShmCapsule` context (`Arc<ShmRegion>`)
+// claimed via atomic `AcqRel` swap, and releases it once in `Drop`.
+unsafe impl Send for CapsuleBacking {}
+// SAFETY: `ptr` references immutable published `VTBARROW` shared memory, `unlink_now` synchronizes
+// via `AtomicBool` and `ShmRegion`'s internal `Mutex`, and `ctx` is only released in `Drop`.
+unsafe impl Sync for CapsuleBacking {}
+
+impl CapsuleBacking {
+    fn unlink_now(&self) -> bool {
+        if self.ctx.is_null() || self.unlinked.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let Some(unlink_fn) = self.unlink_fn else {
+            return false;
+        };
+        // SAFETY: `self.ctx` remains live for the lifetime of `self` because `drop_fn` is only
+        // invoked in `CapsuleBacking::drop` when the last `Arc<CapsuleBacking>` reference drops.
+        unsafe { unlink_fn(self.ctx) }
+    }
+}
+
+impl Drop for CapsuleBacking {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `CapsuleBacking` exclusively owns `self.ctx` after `_from_shm_capsule`
+            // atomically clears the `PyCapsule` slot, and drops it once when the last `Arc` drops.
+            unsafe {
+                (self.drop_fn)(self.ctx);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ArrowBacking {
+    Region(Arc<ShmRegion>),
+    Capsule(Arc<CapsuleBacking>),
+    Bytes(Arc<[u8]>),
+}
+
+impl ArrowBacking {
+    #[inline]
+    pub(super) fn as_const_ptr_and_len(&self) -> (*const u8, usize) {
+        match self {
+            Self::Region(r) => (r.as_ptr().cast_const(), r.len()),
+            Self::Capsule(c) => (c.ptr.cast_const(), c.len),
+            Self::Bytes(b) => (b.as_ptr(), b.len()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn checked_bounds(&self, byte_len: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Region(_) | Self::Capsule(_) => {
+                checked_arrow_frame_end(byte_len).map(|end| (ShmArrowFrameHeader::SIZE, end))
+            }
+            Self::Bytes(_) => (byte_len <= isize::MAX as usize).then_some((0, byte_len)),
+        }
+    }
+}
+
+/// Releases the segment behind an `ArrowCursor` once, on `release()` or when the last clone drops.
+///
+/// A guard either owns the segment it wrote or received, or is attached by name to a segment
+/// some other cursor or process produced. Owners release their own region on drop. Attached
+/// handles release only on an explicit `release()`, so dropping one never removes a segment
+/// its producer still serves.
+#[derive(Debug)]
+struct ArrowCursorReleaseGuard {
+    shm_name: String,
+    backing: Option<ArrowBacking>,
+    released: AtomicBool,
+    attached_by_name: bool,
+}
+
+impl ArrowCursorReleaseGuard {
+    fn owned(shm_name: String, backing: ArrowBacking) -> Self {
+        Self {
+            shm_name,
+            backing: Some(backing),
+            released: AtomicBool::new(false),
+            attached_by_name: false,
+        }
+    }
+
+    fn attached(shm_name: String, backing: Option<ArrowBacking>) -> Self {
+        Self {
+            shm_name,
+            backing,
+            released: AtomicBool::new(false),
+            attached_by_name: true,
+        }
+    }
+
+    #[inline]
+    fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    /// Release the segment at most once and report whether this call removed anything.
+    fn release(&self) -> bool {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let release_by_name =
+            || !self.shm_name.is_empty() && release_shm_arrow_frame(&self.shm_name);
+        match &self.backing {
+            Some(ArrowBacking::Region(region)) if !self.attached_by_name => {
+                release_owned_shm_arrow_region(&self.shm_name, region)
+            }
+            Some(ArrowBacking::Region(region)) => {
+                let removed = release_by_name();
+                #[cfg(unix)]
+                let unlinked = region.unlink_now();
+                #[cfg(not(unix))]
+                let unlinked = {
+                    let _ = region;
+                    false
+                };
+                removed || unlinked
+            }
+            Some(ArrowBacking::Capsule(cap)) => {
+                let removed = release_by_name();
+                let unlinked = cap.unlink_now();
+                removed || unlinked
+            }
+            Some(ArrowBacking::Bytes(_)) => true,
+            None => release_by_name(),
+        }
+    }
+}
+
+impl Drop for ArrowCursorReleaseGuard {
+    fn drop(&mut self) {
+        if self.attached_by_name || self.is_released() {
+            return;
+        }
+        self.released.store(true, Ordering::Release);
+        match &self.backing {
+            Some(ArrowBacking::Region(region)) => {
+                let _ = release_owned_shm_arrow_region(&self.shm_name, region);
+            }
+            Some(ArrowBacking::Capsule(cap)) => {
+                let _ = cap.unlink_now();
+            }
+            Some(ArrowBacking::Bytes(_)) | None => {}
+        }
+    }
+}
+
+/// Shared-memory or in-memory Arrow IPC cursor backed by `vertebra_core::shm::ShmRegion` or `Arc<[u8]>`.
+#[pyclass(frozen, immutable_type, from_py_object)]
+#[derive(Clone, Debug)]
+pub struct ArrowCursor {
+    #[pyo3(get)]
+    pub shm_name: String,
+    #[pyo3(get)]
+    pub byte_len: usize,
+    #[pyo3(get)]
+    pub row_count: usize,
+    columns_cache: Option<Arc<[String]>>,
+    cleanup: Arc<ArrowCursorReleaseGuard>,
+    pub(super) validated: Arc<AtomicBool>,
+}
+
+impl ArrowCursor {
+    pub fn from_shm_region(
+        shm_name: String,
+        byte_len: usize,
+        row_count: usize,
+        region: Arc<ShmRegion>,
+    ) -> Self {
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
+            shm_name.clone(),
+            ArrowBacking::Region(region),
+        ));
+        Self {
+            shm_name,
+            byte_len,
+            row_count,
+            columns_cache: None,
+            cleanup,
+            validated: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[inline]
+    fn backing(&self) -> Option<&ArrowBacking> {
+        self.cleanup.backing.as_ref()
+    }
+
+    #[inline]
+    fn is_released(&self) -> bool {
+        self.cleanup.is_released()
+    }
+
+    fn resolve_arrow_backing(&self) -> PyResult<OwnedArrowIpcSlice> {
+        if self.is_released() {
+            return Err(PyValueError::new_err("ArrowCursor has been released"));
+        }
+        if let Some(backing) = self.backing() {
+            return OwnedArrowIpcSlice::try_new(backing.clone(), self.byte_len)
+                .map_err(PyValueError::new_err);
+        }
+        let end = checked_arrow_frame_end(self.byte_len)
+            .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+        if self.shm_name.is_empty() {
+            return Err(PyValueError::new_err(
+                "ArrowCursor has no shared-memory backing",
+            ));
+        }
+        let (region, header_len) =
+            open_shm_arrow_region(&self.shm_name).map_err(PyValueError::new_err)?;
+        let required = checked_arrow_frame_end(header_len)
+            .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+        if region.len() < required || region.len() < end {
+            return Err(PyValueError::new_err(
+                "ArrowCursor ShmRegion smaller than declared byte_len",
+            ));
+        }
+        OwnedArrowIpcSlice::try_new(ArrowBacking::Region(region), self.byte_len)
+            .map_err(PyValueError::new_err)
+    }
+}
+
+#[pymethods]
+impl ArrowCursor {
+    #[new]
+    #[pyo3(signature = (shm_name, byte_len, row_count=0))]
+    pub fn new(shm_name: String, byte_len: usize, row_count: usize) -> PyResult<Self> {
+        let required = checked_arrow_frame_end(byte_len)
+            .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+        let norm_name = normalize_optional_shm_name(Some(shm_name));
+        let backing = if norm_name.is_empty() {
+            None
+        } else {
+            open_shm_arrow_region(&norm_name)
+                .ok()
+                .filter(|(r, _)| r.len() >= required)
+                .map(|(r, _)| ArrowBacking::Region(r))
+        };
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::attached(
+            norm_name.clone(),
+            backing,
+        ));
+        Ok(Self {
+            shm_name: norm_name,
+            byte_len,
+            row_count,
+            columns_cache: None,
+            cleanup,
+            validated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[staticmethod]
+    pub fn from_ipc_bytes(py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let bytes = extract_ipc_buffer_arc(py, payload)?;
+        if bytes.len() > isize::MAX as usize {
+            return Err(PyValueError::new_err("ArrowCursor byte_len overflow"));
+        }
+        let byte_len = bytes.len();
+        let bytes_for_scan = Arc::clone(&bytes);
+        let (row_count, columns) = py
+            .detach(move || validate_and_summarize_ipc_bytes(bytes_for_scan))
+            .map_err(PyValueError::new_err)?;
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
+            String::new(),
+            ArrowBacking::Bytes(bytes),
+        ));
+        Ok(Self {
+            shm_name: String::new(),
+            byte_len,
+            row_count,
+            columns_cache: Some(columns),
+            cleanup,
+            validated: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    #[getter]
+    pub fn columns(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        if self.is_released() {
+            return Err(PyValueError::new_err("ArrowCursor has been released"));
+        }
+        if let Some(ref cols) = self.columns_cache {
+            return Ok(cols.to_vec());
+        }
+        let carrier = self.resolve_arrow_backing()?;
+        py.detach(move || -> Result<Vec<String>, String> {
+            let schema = parse_ipc_schema_only(carrier.as_ref())?;
+            Ok(schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect::<Vec<_>>())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (shm_name, payload, row_count=0))]
+    pub fn write_ipc_to_shm(
+        py: Python<'_>,
+        shm_name: &str,
+        payload: &[u8],
+        row_count: usize,
+    ) -> PyResult<Self> {
+        let (norm_name, len, region) = py
+            .detach(|| write_shm_arrow_region(shm_name, payload))
+            .map_err(PyRuntimeError::new_err)?;
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
+            norm_name.clone(),
+            ArrowBacking::Region(region),
+        ));
+        Ok(Self {
+            shm_name: norm_name,
+            byte_len: len,
+            row_count,
+            columns_cache: None,
+            cleanup,
+            validated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[staticmethod]
+    pub fn _allocate_shm_capsule<'py>(
+        py: Python<'py>,
+        shm_name: &str,
+        payload: &[u8],
+    ) -> PyResult<(String, usize, Bound<'py, PyAny>)> {
+        let (norm_name, len, region) = py
+            .detach(|| write_shm_arrow_region_unregistered(shm_name, payload))
+            .map_err(PyRuntimeError::new_err)?;
+        let capsule = wrap_shm_region_capsule(py, region)?;
+        Ok((norm_name, len, capsule))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (shm_name, byte_len, row_count, capsule))]
+    pub fn _from_shm_capsule(
+        py: Python<'_>,
+        shm_name: Option<String>,
+        byte_len: usize,
+        row_count: usize,
+        capsule: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        if byte_len > MAX_ARROW_CURSOR_BYTE_LEN {
+            return Err(PyValueError::new_err("ArrowCursor byte_len overflow"));
+        }
+        let required = ShmArrowFrameHeader::SIZE
+            .checked_add(byte_len)
+            .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+
+        // SAFETY: `capsule.as_ptr()` is a valid borrowed `PyObject*` and `SHM_CAPSULE_NAME` is a
+        // static NUL-terminated C string; CPython checks exact `PyCapsule` type and name.
+        let raw = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), SHM_CAPSULE_NAME.as_ptr()) }
+            .cast::<ShmCapsule>();
+        if raw.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+
+        // SAFETY: `raw` points to a valid `#[repr(C)]` `ShmCapsule` kept alive by `capsule`;
+        // shared immutable access avoids aliasing UB under concurrent free-threaded calls.
+        let cap_ref: &ShmCapsule = unsafe { &*(raw as *const ShmCapsule) };
+        if cap_ref.ptr.is_null() {
+            return Err(PyValueError::new_err("ShmCapsule mapping pointer is null"));
+        }
+        if cap_ref.len < required {
+            return Err(PyValueError::new_err(
+                "ShmCapsule mapping smaller than declared VTBARROW frame length",
+            ));
+        }
+
+        let ctx = cap_ref.ctx.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if ctx.is_null() {
+            return Err(PyValueError::new_err("ShmCapsule already consumed"));
+        }
+
+        let norm_name = normalize_optional_shm_name(shm_name);
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
+            norm_name.clone(),
+            ArrowBacking::Capsule(Arc::new(CapsuleBacking {
+                ptr: cap_ref.ptr,
+                len: cap_ref.len,
+                ctx,
+                drop_fn: cap_ref.drop_fn,
+                unlink_fn: cap_ref.unlink_fn,
+                unlinked: AtomicBool::new(false),
+            })),
+        ));
+        Ok(Self {
+            shm_name: norm_name,
+            byte_len,
+            row_count,
+            columns_cache: None,
+            cleanup,
+            validated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[staticmethod]
+    pub fn read_ipc_from_shm<'py>(
+        py: Python<'py>,
+        shm_name: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let payload = py
+            .detach(|| read_shm_arrow_frame(shm_name))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyBytes::new(py, &payload))
+    }
+
+    pub fn read_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        if self.is_released() {
+            return Err(PyValueError::new_err("ArrowCursor has been released"));
+        }
+        if let Some(backing) = self.backing() {
+            let (start, end) = backing
+                .checked_bounds(self.byte_len)
+                .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+            let (ptr, len) = backing.as_const_ptr_and_len();
+            if !ptr.is_null() && len >= end {
+                return PyBytes::new_with(py, end - start, |buf| {
+                    let carrier = OwnedArrowIpcSlice {
+                        backing: backing.clone(),
+                        start,
+                        end,
+                    };
+                    buf.copy_from_slice(carrier.as_ref());
+                    Ok(())
+                });
+            }
+        }
+        if self.shm_name.is_empty() {
+            return Err(PyValueError::new_err(
+                "ArrowCursor has no shared-memory backing",
+            ));
+        }
+        let _ = checked_arrow_frame_end(self.byte_len)
+            .ok_or_else(|| PyValueError::new_err("ArrowCursor byte_len overflow"))?;
+        Self::read_ipc_from_shm(py, &self.shm_name)
+    }
+
+    pub fn buffer_view<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        // SAFETY: `slf.as_ptr()` is a valid borrowed `PyObject*` implementing the buffer protocol.
+        let ptr = unsafe { ffi::PyMemoryView_FromObject(slf.as_ptr()) };
+        if ptr.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        // SAFETY: `ptr` is a non-null owned `PyObject*` returned by `PyMemoryView_FromObject`.
+        Ok(unsafe { Bound::from_owned_ptr(py, ptr) })
+    }
+
+    pub fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let carrier = self.resolve_arrow_backing()?;
+        let ffi_schema = py
+            .detach(move || {
+                let schema = parse_ipc_schema_only(carrier.as_ref())?;
+                FFI_ArrowSchema::try_from(schema.as_ref())
+                    .map_err(|e| format!("failed to export FFI_ArrowSchema: {e}"))
+            })
+            .map_err(PyValueError::new_err)?;
+        PyCapsule::new_with_value(py, ffi_schema, ARROW_SCHEMA_CAPSULE_NAME)
+    }
+
+    #[pyo3(signature = (requested_schema=None))]
+    pub fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let requested_ffi_schema = if let Some(req) = requested_schema {
+            let cap = req.cast::<PyCapsule>().map_err(|_| {
+                PyValueError::new_err("requested_schema must be an arrow_schema PyCapsule")
+            })?;
+            let ptr = cap
+                .pointer_checked(Some(ARROW_SCHEMA_CAPSULE_NAME))
+                .map_err(|_| {
+                    PyValueError::new_err("requested_schema PyCapsule must be named arrow_schema")
+                })?;
+            // SAFETY: `pointer_checked` verified the `arrow_schema` capsule name and a
+            // non-null `FFI_ArrowSchema*` kept alive by `cap` for this call.
+            let ffi_schema = unsafe { &*ptr.as_ptr().cast::<FFI_ArrowSchema>() };
+            if ffi_schema.release().is_none() {
+                return Err(PyValueError::new_err(
+                    "requested_schema arrow_schema PyCapsule has already been released",
+                ));
+            }
+            Some(ffi_schema)
+        } else {
+            None
+        };
+
+        let carrier = self.resolve_arrow_backing()?;
+        let skip_frame_scan = self.validated.load(Ordering::Acquire);
+        let validated_flag =
+            (!skip_frame_scan && self.backing().is_some()).then(|| Arc::clone(&self.validated));
+        let batch_reader = py
+            .detach(move || open_lazy_arrow_ipc_stream(carrier, skip_frame_scan, validated_flag))
+            .map_err(PyValueError::new_err)?;
+
+        if let Some(ffi_schema) = requested_ffi_schema {
+            let stream_schema = batch_reader.schema();
+            let requested = try_decode_requested_schema(ffi_schema).map_err(|e| {
+                PyValueError::new_err(format!("invalid requested_schema FFI_ArrowSchema: {e}"))
+            })?;
+            if *stream_schema != requested {
+                return Err(PyNotImplementedError::new_err(
+                    "ArrowCursor.__arrow_c_stream__ does not support schema casting",
+                ));
+            }
+        }
+
+        let ffi_stream = FFI_ArrowArrayStream::new(Box::new(batch_reader));
+        PyCapsule::new_with_value(py, ffi_stream, ARROW_ARRAY_STREAM_CAPSULE_NAME)
+    }
+
+    pub fn to_pyarrow<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let this = slf.get();
+        if this.is_released() {
+            return Err(PyValueError::new_err("ArrowCursor has been released"));
+        }
+        let pa = py.import(pyo3::intern!(py, "pyarrow"))?;
+        let pa_buf = if let Some(backing) = this.backing() {
+            let (start, end) = backing
+                .checked_bounds(this.byte_len)
+                .ok_or_else(|| PyBufferError::new_err("ArrowCursor byte_len overflow"))?;
+            let (base_ptr, region_len) = backing.as_const_ptr_and_len();
+            if base_ptr.is_null() || region_len < end {
+                return Err(PyBufferError::new_err(
+                    "ArrowCursor ShmRegion smaller than declared byte_len",
+                ));
+            }
+            // SAFETY: `base_ptr` is non-null with `start <= end <= region_len` and
+            // `end <= isize::MAX`; `base=slf` pins `this.backing` inside PyArrow's foreign buffer.
+            let payload_ptr = unsafe { base_ptr.add(start) };
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "base"), &slf)?;
+            pa.call_method(
+                pyo3::intern!(py, "foreign_buffer"),
+                (payload_ptr as usize, this.byte_len),
+                Some(&kwargs),
+            )?
+        } else {
+            let mv = Self::buffer_view(slf)?;
+            pa.call_method1(pyo3::intern!(py, "py_buffer"), (mv,))?
+        };
+        let reader = pa
+            .getattr(pyo3::intern!(py, "ipc"))?
+            .call_method1(pyo3::intern!(py, "open_stream"), (pa_buf,))?;
+        reader.call_method0(pyo3::intern!(py, "read_all"))
+    }
+
+    pub fn to_arrow_table<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        Self::to_pyarrow(slf)
+    }
+
+    pub fn to_polars<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        if slf.get().is_released() {
+            return Err(PyValueError::new_err("ArrowCursor has been released"));
+        }
+        let pl = py.import(pyo3::intern!(py, "polars"))?;
+        let out = pl.call_method1(pyo3::intern!(py, "from_arrow"), (slf,))?;
+        if let Ok(series_cls) = pl.getattr(pyo3::intern!(py, "Series"))
+            && out.is_instance(&series_cls)?
+        {
+            return out
+                .getattr(pyo3::intern!(py, "struct"))?
+                .call_method0(pyo3::intern!(py, "unnest"));
+        }
+        Ok(out)
+    }
+
+    pub fn to_pylist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let carrier = self.resolve_arrow_backing()?;
+        let skip_frame_scan = self.validated.load(Ordering::Acquire);
+        let validated_flag =
+            (!skip_frame_scan && self.backing().is_some()).then(|| Arc::clone(&self.validated));
+        let mut reader = py
+            .detach(move || open_lazy_arrow_ipc_stream(carrier, skip_frame_scan, validated_flag))
+            .map_err(PyValueError::new_err)?;
+        let col_keys: Vec<Bound<'py, PyString>> = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| PyString::new(py, f.name()))
+            .collect();
+        let out = PyList::empty(py);
+        let mut helpers = PyArrowDecodeHelpers::new();
+        let mut total_rows = 0usize;
+        let mut processed_rows = 0usize;
+        let mut batch_count = 0usize;
+        loop {
+            if batch_count > 0 && (batch_count & PYLIST_BATCH_SIGNAL_CHECK_MASK) == 0 {
+                py.detach(|| ());
+                py.check_signals()?;
+            }
+            batch_count += 1;
+            let next_res = py.detach(|| reader.next());
+            let Some(batch_res) = next_res else {
+                break;
+            };
+            let batch = batch_res
+                .map_err(|e| PyValueError::new_err(format!("corrupt Arrow IPC batch: {e}")))?;
+            total_rows = total_rows
+                .checked_add(batch.num_rows())
+                .filter(|&count| count <= MAX_PYLIST_ROWS)
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "ArrowCursor.to_pylist row count exceeds maximum Python list size ({MAX_PYLIST_ROWS})"
+                    ))
+                })?;
+            append_record_batch_to_pylist(
+                py,
+                &batch,
+                &col_keys,
+                &mut helpers,
+                &out,
+                &mut processed_rows,
+            )?;
+        }
+        Ok(out)
+    }
+
+    pub fn release(&self, py: Python<'_>) -> bool {
+        let cleanup = Arc::clone(&self.cleanup);
+        py.detach(move || cleanup.release())
+    }
+
+    pub fn close(&self, py: Python<'_>) -> bool {
+        self.release(py)
+    }
+
+    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (exc_type=None, exc_val=None, exc_tb=None))]
+    pub fn __exit__(
+        &self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        let _ = (exc_type, exc_val, exc_tb);
+        let _ = self.release(py);
+    }
+
+    // SAFETY: Called by CPython's buffer protocol with the GIL attached (`slf` is a live
+    // `ArrowCursor`, `view` is checked non-null). `PyBuffer_FillInfo` sets `(*view).obj` to an
+    // incremented owning reference to `slf`, pinning `this.backing` (`Arc<ShmRegion>`,
+    // `Arc<CapsuleBacking>`, or `Arc<[u8]>`) for the lifetime of any exported `memoryview`.
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        if view.is_null() {
+            return Err(PyBufferError::new_err("Py_buffer pointer is null"));
+        }
+        if (flags & ffi::PyBUF_WRITABLE) == ffi::PyBUF_WRITABLE {
+            return Err(PyBufferError::new_err("ArrowCursor buffer is read-only"));
+        }
+        let this = slf.get();
+        if this.is_released() {
+            return Err(PyBufferError::new_err("ArrowCursor has been released"));
+        }
+        let Some(backing) = this.backing() else {
+            return Err(PyBufferError::new_err(
+                "ArrowCursor has no anchored ShmRegion",
+            ));
+        };
+        let Some((start, end)) = backing.checked_bounds(this.byte_len) else {
+            return Err(PyBufferError::new_err("ArrowCursor byte_len overflow"));
+        };
+        let (base_ptr, region_len) = backing.as_const_ptr_and_len();
+        if base_ptr.is_null() || region_len < end {
+            return Err(PyBufferError::new_err(
+                "ArrowCursor ShmRegion smaller than declared byte_len",
+            ));
+        }
+        // SAFETY: `base_ptr` is non-null with `start <= end <= region_len` and
+        // `end <= isize::MAX as usize`, `view` is a valid non-null `Py_buffer*`, `readonly` is `1`,
+        // and `slf.as_ptr()` is a borrowed reference whose refcount `PyBuffer_FillInfo` increments
+        // to keep `this.backing` alive until the exported buffer is released.
+        let ret = unsafe {
+            let ptr = base_ptr.add(start).cast_mut().cast::<c_void>();
+            ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                ptr,
+                this.byte_len as ffi::Py_ssize_t,
+                1,
+                flags,
+            )
+        };
+        if ret == -1 {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(())
+    }
+
+    // SAFETY: Paired PEP 3118 release hook invoked by CPython on `PyBuffer_Release`; `ArrowCursor`
+    // allocates no per-view state and `(*view).obj` drop releases the pinned exporter reference.
+    unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
+}
