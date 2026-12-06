@@ -20,7 +20,7 @@ use vertebra_http::{
     batcher::{BatchLimit, RequestBatcher},
     body::PendingResponse,
     config::ServerConfig,
-    dispatcher::Dispatcher,
+    dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher},
     routing::{RouteTable, Router},
     server,
 };
@@ -84,8 +84,8 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
 
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
     let dispatcher = match bp {
-        Some(cfg) => Arc::new(Dispatcher::new().with_backpressure(cfg)),
-        None => Arc::new(Dispatcher::new()),
+        Some(cfg) => Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH).with_backpressure(cfg)),
+        None => Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH)),
     };
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
@@ -421,7 +421,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
     let collector_handle = tokio::spawn(collector.run());
@@ -643,7 +643,7 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 128);
     let collector_handle = tokio::spawn(collector.run());
@@ -877,7 +877,7 @@ async fn test_run_with_listener_fails_loud_without_http3_feature() {
             listener,
             cfg,
             router,
-            Arc::new(Dispatcher::new()),
+            Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH)),
             vec![tx],
             std::future::pending::<()>(),
         ),
@@ -1537,7 +1537,7 @@ async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispat
     let mut table = RouteTable::new();
     table.insert("POST", "/upload");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let (collector, collector_tx) =
         RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 64);
     let collector_handle = tokio::spawn(collector.run());

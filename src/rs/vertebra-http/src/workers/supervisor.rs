@@ -349,8 +349,12 @@ mod tests {
         assert_eq!(lease2.slot_index, 1);
         assert_eq!(factory.broker_table().stats().active_leases, 2);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64)
-            .with_lease_table(Arc::clone(factory.broker_table()));
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        )
+        .with_lease_table(Arc::clone(factory.broker_table()));
         let factory = Arc::new(Mutex::new(factory));
 
         Supervisor::handle_worker_exit(&factory, &shm, 0);
@@ -377,7 +381,11 @@ mod tests {
             .expect("lease");
         assert_eq!(factory.broker_table().stats().active_leases, 1);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
 
         let aborted = Supervisor::poll_workers(&factory, &shm).await;
@@ -421,7 +429,11 @@ mod tests {
         );
         factory.add_lifecycle(lc_transient);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
 
         let aborted = Supervisor::poll_workers(&factory, &shm).await;
@@ -457,7 +469,11 @@ mod tests {
         );
         factory.add_lifecycle(lifecycle);
 
-        let shm = ShmDispatcher::new(factory.all_ring_pairs().to_vec(), 64);
+        let shm = ShmDispatcher::new(
+            factory.all_ring_pairs().to_vec(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let factory = Arc::new(Mutex::new(factory));
         let shutdown = CancellationToken::new();
         let startup_failed = Arc::new(AtomicBool::new(false));
@@ -510,7 +526,11 @@ mod tests {
         factory.add_lifecycle(lc1);
 
         let ring_pairs = factory.all_ring_pairs().to_vec();
-        let shm = ShmDispatcher::new(ring_pairs.clone(), 64);
+        let shm = ShmDispatcher::new(
+            ring_pairs.clone(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
         let shutdown = CancellationToken::new();
         let readers = ResponseReaderRegistry::spawn_all(

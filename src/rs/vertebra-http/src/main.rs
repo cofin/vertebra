@@ -892,11 +892,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 );
 
                 let ring_pairs = factory.all_ring_pairs().to_vec();
-                let shm = ShmDispatcher::new_with_queue_depth(
-                    ring_pairs.clone(),
-                    65536,
-                    config.stream_queue_depth,
-                );
+                let shm = ShmDispatcher::new(ring_pairs.clone(), 65536, config.stream_queue_depth);
                 dispatcher = Arc::new(
                     Dispatcher::from_shm(Arc::clone(&shm))
                         .with_backpressure(config.backpressure.clone()),
@@ -948,7 +944,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 BatchBridge::init(256, 1_048_576, 16, config.thread_count.max(1))
                     .expect("failed to initialize batch bridge");
                 dispatcher = Arc::new(
-                    Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+                    Dispatcher::new(config.stream_queue_depth)
                         .with_backpressure(config.backpressure.clone()),
                 );
                 dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
@@ -961,7 +957,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
             }
         } else {
             dispatcher = Arc::new(
-                Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+                Dispatcher::new(config.stream_queue_depth)
                     .with_backpressure(config.backpressure.clone()),
             );
             dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
@@ -989,7 +985,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 .expect("failed to initialize batch bridge");
         }
         dispatcher = Arc::new(
-            Dispatcher::new_with_queue_depth(config.stream_queue_depth)
+            Dispatcher::new(config.stream_queue_depth)
                 .with_backpressure(config.backpressure.clone()),
         );
         spawn_response_reader(Arc::clone(&dispatcher));

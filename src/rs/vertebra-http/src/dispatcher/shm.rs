@@ -15,12 +15,11 @@ use vertebra_core::buffer::CacheLine;
 use vertebra_core::transport::ring_pair::RingPair;
 use vertebra_core::transport::{ShmBatchWriter, TransportNode};
 
-use super::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
+use super::streams::ResponseStreamRegistry;
 use super::types::{
     TransportRequestView, WorkerState, batch_snapshot_serialized_size, request_slab_size,
     service_unavailable_response, worker_ring_has_capacity,
 };
-use crate::batcher::Batch;
 use crate::body::PendingResponse;
 use crate::dispatcher::correlation::{CorrelationId, InFlightRequests};
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
@@ -83,7 +82,7 @@ struct StagedShmRequest {
 
 /// Reusable per-batcher scratch storage for `ShmDispatcher` to avoid per-batch heap allocations.
 #[derive(Default)]
-pub struct ShmDispatchScratch {
+pub(crate) struct ShmDispatchScratch {
     staged: Vec<StagedShmRequest>,
     nodes: Vec<TransportNode>,
     components: Vec<&'static [u8]>,
@@ -133,13 +132,8 @@ pub struct ShmDispatcher {
 }
 
 impl ShmDispatcher {
-    /// Create a new SHM dispatcher without spawning background tasks.
-    pub fn new(ring_pairs: Vec<Arc<RingPair>>, max_inflight: usize) -> Arc<Self> {
-        Self::new_with_queue_depth(ring_pairs, max_inflight, DEFAULT_STREAM_QUEUE_DEPTH)
-    }
-
     /// Create a new SHM dispatcher with a configured per-stream frame queue depth.
-    pub fn new_with_queue_depth(
+    pub fn new(
         ring_pairs: Vec<Arc<RingPair>>,
         max_inflight: usize,
         stream_queue_depth: usize,
@@ -485,16 +479,6 @@ impl ShmDispatcher {
         })
     }
 
-    /// Dispatch a batch to a worker via its MPMC ring without global scratch locks.
-    pub fn dispatch_shm(&self, mut batch: Batch) -> usize {
-        self.dispatch_shm_vec(&mut batch.requests)
-    }
-
-    /// Dispatch requests in-place while preserving `requests` vector capacity.
-    pub fn dispatch_shm_vec(&self, requests: &mut Vec<crate::batcher::PendingRequest>) -> usize {
-        self.dispatch_shm_vec_from_shard(None, requests)
-    }
-
     #[inline]
     fn select_worker(&self, batcher_shard: Option<usize>, prev_active: usize) -> Option<usize> {
         let worker_count = self.workers.len();
@@ -538,18 +522,8 @@ impl ShmDispatcher {
             .find(|&idx| worker_ring_has_capacity(&self.workers[idx]))
     }
 
-    /// Dispatch requests from an optional batcher shard, preserving sticky shard-to-worker affinity.
-    pub fn dispatch_shm_vec_from_shard(
-        &self,
-        batcher_shard: Option<usize>,
-        requests: &mut Vec<crate::batcher::PendingRequest>,
-    ) -> usize {
-        let mut scratch = ShmDispatchScratch::default();
-        self.dispatch_shm_vec_from_shard_with_scratch(batcher_shard, requests, &mut scratch)
-    }
-
     /// Dispatch requests from an optional batcher shard using caller-owned reusable scratch buffers.
-    pub fn dispatch_shm_vec_from_shard_with_scratch(
+    pub(crate) fn dispatch_shm_vec_from_shard_with_scratch(
         &self,
         batcher_shard: Option<usize>,
         requests: &mut Vec<crate::batcher::PendingRequest>,
@@ -1100,6 +1074,7 @@ impl ShmDispatcher {
 
 #[cfg(test)]
 mod tests {
+    use super::super::streams::DEFAULT_STREAM_QUEUE_DEPTH;
     use super::*;
     use bytes::Bytes;
     use http::uri::PathAndQuery;
@@ -1133,7 +1108,7 @@ mod tests {
     #[test]
     fn dispatch_with_scratch_reuses_buffers_and_completes_single_and_mixed_shards() {
         let rp = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
-        let shm = ShmDispatcher::new(vec![Arc::clone(&rp)], 64);
+        let shm = ShmDispatcher::new(vec![Arc::clone(&rp)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
         let mut scratch = ShmDispatchScratch::default();
 
         // Batch 1: single-shard dispatch + complete_many single-shard fast path.
@@ -1236,7 +1211,7 @@ mod tests {
     #[test]
     fn scratch_handles_mixed_flag_sub_batches_overflow_and_stale_single_shard_ids() {
         let rp = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
-        let shm = ShmDispatcher::new(vec![Arc::clone(&rp)], 64);
+        let shm = ShmDispatcher::new(vec![Arc::clone(&rp)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
         let mut scratch = ShmDispatchScratch::default();
 
         let (mut r_a, mut rx_a) = make_pending("/flag-a");

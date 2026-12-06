@@ -2211,7 +2211,11 @@ mod tests {
         let pairs: Vec<Arc<RingPair>> = (0..worker_count)
             .map(|_| Arc::new(RingPair::create(RingPairConfig::default()).unwrap()))
             .collect();
-        let shm = ShmDispatcher::new(pairs.clone(), 64);
+        let shm = ShmDispatcher::new(
+            pairs.clone(),
+            64,
+            crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
+        );
         let dispatcher = Dispatcher::from_shm(Arc::clone(&shm));
         let cfg = ServerConfig {
             zpages,

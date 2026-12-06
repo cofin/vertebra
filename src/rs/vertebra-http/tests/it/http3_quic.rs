@@ -17,7 +17,7 @@ use vertebra_core::tls::TlsProfile;
 use vertebra_http::batcher::PendingRequest;
 use vertebra_http::body::{FrameReceiver, PendingResponse};
 use vertebra_http::config::{ServerConfig, TlsConfig, Topology};
-use vertebra_http::dispatcher::Dispatcher;
+use vertebra_http::dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher};
 use vertebra_http::http3::{
     Http3Config, build_quic_server_config, format_alt_svc_header, inject_alt_svc_header,
     serve_http3_endpoint, serve_http3_with_webtransport, strip_hop_by_hop_headers,
@@ -341,7 +341,7 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
     table.insert("POST", "/echo");
     table.insert("GET", "/stream");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
     let listener = bind_tcp_with_free_udp_twin().await;
@@ -519,7 +519,7 @@ async fn test_strict_tls_profile_restricts_http3_key_exchange_groups() {
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
     let listener = bind_tcp_with_free_udp_twin().await;
@@ -641,7 +641,7 @@ async fn test_http3_shutdown_drains_inflight_request() {
     let mut table = RouteTable::new();
     table.insert("GET", "/drain");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
 
     let (collector_tx, mut collector_rx) = mpsc::channel::<PendingRequest>(8);
     let started_tx = Arc::new(Notify::new());
@@ -734,7 +734,7 @@ async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud
     let mut table = RouteTable::new();
     table.insert("POST", "/echo");
     let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -815,7 +815,7 @@ async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud
             fail_listener,
             invalid_cfg,
             router,
-            Arc::new(Dispatcher::new()),
+            Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH)),
             vec![tx],
             std::future::pending::<()>(),
         ),
@@ -1163,7 +1163,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
     for topology in [Topology::Shm, Topology::Embedded] {
         let (cert_file, key_file, cert_der) = generate_test_tls_files();
         let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
-        let dispatcher = Arc::new(Dispatcher::new());
+        let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
         let collector_tx = spawn_echo_and_stream_worker();
 
         let listener = bind_tcp_with_free_udp_twin().await;
@@ -1253,7 +1253,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
 
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
     let router = Arc::new(Router::from_entries(RouteTable::new().into_entries()).unwrap());
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let collector_tx = spawn_echo_and_stream_worker();
 
     let listener = bind_tcp_with_free_udp_twin().await;

@@ -10,7 +10,7 @@ use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 use vertebra_http::{
     batcher::{Batch, PendingRequest},
     body::PendingResponse,
-    dispatcher::Dispatcher,
+    dispatcher::{DEFAULT_STREAM_QUEUE_DEPTH, Dispatcher},
 };
 
 /// Ensure the global bridge is initialized (idempotent).
@@ -54,10 +54,10 @@ async fn test_dispatch_sends_to_bridge() {
     ensure_bridge();
     drain_stale();
 
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
 
-    let (batch, _receivers) = make_batch(2);
-    dispatcher.dispatch(batch);
+    let (mut batch, _receivers) = make_batch(2);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     let bridge = BatchBridge::get().unwrap();
     let received = bridge
@@ -73,10 +73,10 @@ async fn test_complete_unblocks_hyper() {
     ensure_bridge();
     drain_stale();
 
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
 
-    let (batch, mut receivers) = make_batch(1);
-    dispatcher.dispatch(batch);
+    let (mut batch, mut receivers) = make_batch(1);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     // Read the batch from the bridge to get the correlation_id
     let bridge = BatchBridge::get().unwrap();
@@ -108,7 +108,7 @@ async fn test_complete_unknown_id_is_noop() {
     ensure_bridge();
     drain_stale();
 
-    let dispatcher = Dispatcher::new();
+    let dispatcher = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     // Should not panic.
     dispatcher.complete(
         999999,
@@ -124,13 +124,13 @@ async fn test_complete_unknown_id_is_noop() {
 #[tokio::test]
 async fn test_shm_ring_full_returns_503_without_correlation_capacity() {
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
-    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 0);
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 0, DEFAULT_STREAM_QUEUE_DEPTH);
 
     let payload = vec![0u8; 1024];
     while pair.request_ring.try_send(&payload, 0).is_ok() {}
 
-    let (batch, mut receivers) = make_batch(1);
-    dispatcher.dispatch(batch);
+    let (mut batch, mut receivers) = make_batch(1);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     let resp = tokio::time::timeout(Duration::from_millis(100), receivers.remove(0))
         .await
@@ -144,10 +144,10 @@ async fn test_shm_ring_full_returns_503_without_correlation_capacity() {
 #[tokio::test]
 async fn test_shm_slab_full_returns_503_instead_of_dropping_request() {
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
-    let dispatcher = Dispatcher::new_shm(vec![pair], 0);
+    let dispatcher = Dispatcher::new_shm(vec![pair], 0, DEFAULT_STREAM_QUEUE_DEPTH);
 
-    let (batch, mut receivers) = make_batch(1);
-    dispatcher.dispatch(batch);
+    let (mut batch, mut receivers) = make_batch(1);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     let resp = tokio::time::timeout(Duration::from_millis(100), receivers.remove(0))
         .await
@@ -161,10 +161,10 @@ async fn test_shm_slab_full_returns_503_instead_of_dropping_request() {
 #[tokio::test]
 async fn test_shm_complete_many_unblocks_multiple_waiters() {
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
-    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 16);
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 16, DEFAULT_STREAM_QUEUE_DEPTH);
 
-    let (batch, receivers) = make_batch(4);
-    dispatcher.dispatch(batch);
+    let (mut batch, receivers) = make_batch(4);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     let mut correlation_ids = Vec::new();
     let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
@@ -209,10 +209,10 @@ async fn test_shm_complete_many_unblocks_multiple_waiters() {
 #[tokio::test]
 async fn test_shm_dispatch_batches_multiple_requests_into_single_ring_slot() {
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
-    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 16);
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 16, DEFAULT_STREAM_QUEUE_DEPTH);
 
-    let (batch, _receivers) = make_batch(4);
-    dispatcher.dispatch(batch);
+    let (mut batch, _receivers) = make_batch(4);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
     let len = pair
@@ -291,11 +291,11 @@ async fn shm_worker_crash_sweeps_inflight_with_502_and_reclaims_rings() {
     factory.add_lifecycle(lifecycle);
 
     let factory = Arc::new(Mutex::new(factory));
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair_0)], 16);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair_0)], 16, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Dispatcher::from_shm(Arc::clone(&shm));
 
-    let (batch, mut receivers) = make_batch(1);
-    dispatcher.dispatch(batch);
+    let (mut batch, mut receivers) = make_batch(1);
+    dispatcher.dispatch_requests(&mut batch.requests);
 
     // Verify request was put into worker's request ring
     let mut buf = vec![0u8; pair_0.request_ring.payload_capacity()];
@@ -337,7 +337,7 @@ async fn shm_reader_and_sweeper_exit_on_cancellation() {
     use vertebra_http::dispatcher::{ShmDispatcher, shm_reader};
 
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 16);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 16, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
 
     let shutdown = CancellationToken::new();
@@ -398,7 +398,7 @@ async fn shm_reader_stops_and_joins_before_reclaim_and_drains_after_respawn() {
     factory.add_lifecycle(lifecycle);
 
     let factory = Arc::new(Mutex::new(factory));
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair_0)], 16);
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair_0)], 16, DEFAULT_STREAM_QUEUE_DEPTH);
     let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
     let shutdown = CancellationToken::new();
     let readers = ResponseReaderRegistry::spawn_all(
@@ -408,8 +408,8 @@ async fn shm_reader_stops_and_joins_before_reclaim_and_drains_after_respawn() {
     );
     assert_eq!(readers.active_readers(), 1);
 
-    let (batch_pre, mut rxs_pre) = make_batch(1);
-    assert_eq!(dispatcher.dispatch(batch_pre), 1);
+    let (mut batch_pre, mut rxs_pre) = make_batch(1);
+    assert_eq!(dispatcher.dispatch_requests(&mut batch_pre.requests), 1);
     let mut buf = vec![0u8; pair_0.request_ring.payload_capacity()];
     let len = pair_0
         .request_ring
@@ -493,7 +493,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
     ensure_bridge();
     drain_stale();
 
-    let dispatcher = Arc::new(Dispatcher::new());
+    let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
     let mut all_receivers = Vec::with_capacity(256);
 
     for batch_idx in 0..8usize {
@@ -515,7 +515,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
             });
             all_receivers.push((seq, rx));
         }
-        assert_eq!(dispatcher.dispatch(Batch { requests }), 32);
+        assert_eq!(dispatcher.dispatch_requests(&mut requests), 32);
     }
 
     match dispatcher.backend() {
@@ -564,7 +564,11 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
 
     let pair_0 = Arc::new(RingPair::create(RingPairConfig::default()).expect("pair 0"));
     let pair_1 = Arc::new(RingPair::create(RingPairConfig::default()).expect("pair 1"));
-    let shm = ShmDispatcher::new(vec![Arc::clone(&pair_0), Arc::clone(&pair_1)], 32);
+    let shm = ShmDispatcher::new(
+        vec![Arc::clone(&pair_0), Arc::clone(&pair_1)],
+        32,
+        DEFAULT_STREAM_QUEUE_DEPTH,
+    );
     let dispatcher = Dispatcher::from_shm(Arc::clone(&shm));
 
     shm.set_worker_healthy(0, false);
@@ -572,8 +576,8 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
     assert!(shm.is_worker_healthy(1));
 
     for _ in 0..4 {
-        let (batch, _rxs) = make_batch(1);
-        assert_eq!(dispatcher.dispatch(batch), 1);
+        let (mut batch, _rxs) = make_batch(1);
+        assert_eq!(dispatcher.dispatch_requests(&mut batch.requests), 1);
     }
 
     assert!(pair_0.request_ring.try_recv_view().is_err());
