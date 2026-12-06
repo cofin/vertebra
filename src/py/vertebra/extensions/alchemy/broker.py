@@ -150,37 +150,19 @@ class _BaseSHMSessionBroker:
             key = self._conn_leases.pop(conn_id, None)
             lease = self._active_leases.pop(key, None) if key is not None else None
         if lease is not None:
-            self._release_sync_target(lease, generation=None)
+            self._release_sync_target(lease)
 
     @staticmethod
     def _lease_key(lease: object) -> int | str:
-        """Return a stable dictionary key for a lease object, tuple, or identifier."""
-        if isinstance(lease, (int, str)):
-            return lease
+        """Return a stable dictionary key for a lease object."""
         lease_id = getattr(lease, "lease_id", None)
         if isinstance(lease_id, str):
             return lease_id
-        if isinstance(lease, tuple) and len(lease) >= 2:
-            return f"{lease[0]}:{lease[1]}"
-        slot_idx = getattr(lease, "slot_idx", getattr(lease, "slot_index", None))
+        slot_index = getattr(lease, "slot_index", None)
         generation = getattr(lease, "generation", None)
-        if slot_idx is not None and generation is not None:
-            return f"{slot_idx}:{generation}"
+        if slot_index is not None and generation is not None:
+            return f"{slot_index}:{generation}"
         return id(lease)
-
-    @staticmethod
-    def _extract_coords(lease: object, generation: int | None = None) -> tuple[int, int]:
-        """Extract (slot_idx, generation) integers from a lease representation."""
-        if isinstance(lease, int) and generation is not None:
-            return lease, generation
-        if isinstance(lease, tuple) and len(lease) >= 2:
-            return int(lease[0]), int(lease[1])
-        if isinstance(lease, str) and ":" in lease:
-            parts = lease.split(":", 1)
-            return int(parts[0]), int(parts[1])
-        slot_idx = int(getattr(lease, "slot_idx", getattr(lease, "slot_index", 0)))
-        gen = int(getattr(lease, "generation", generation or 1))
-        return slot_idx, gen
 
     def _acquire_transport_sync(
         self,
@@ -203,30 +185,16 @@ class _BaseSHMSessionBroker:
         msg = "Underlying broker transport does not implement synchronous acquire"
         raise RuntimeError(msg)
 
-    def _release_sync_target(
-        self,
-        target_lease: object,
-        generation: int | None,
-        *,
-        in_tx: bool = False,
-    ) -> bool:
+    def _release_sync_target(self, target_lease: object) -> bool:
         """Release a tracked lease via ``lease.release()`` or transport fallback."""
         lease_release_fn = getattr(target_lease, "release", None)
         if callable(lease_release_fn) and not inspect.iscoroutinefunction(lease_release_fn):
             lease_release_fn()
             return True
 
-        release_lease_fn = getattr(self.transport, "release_lease", None)
-        if callable(release_lease_fn) and not inspect.iscoroutinefunction(release_lease_fn):
-            slot_idx, gen = self._extract_coords(target_lease, generation)
-            return bool(release_lease_fn(slot_idx, gen, in_tx=in_tx))
-
         release_fn = getattr(self.transport, "release", None)
-        if callable(release_fn) and not inspect.iscoroutinefunction(release_fn):
-            if isinstance(target_lease, str):
-                return bool(release_fn(target_lease))
-            slot_idx, gen = self._extract_coords(target_lease, generation)
-            return bool(release_fn(f"{slot_idx}:{gen}"))
+        if isinstance(target_lease, str) and callable(release_fn) and not inspect.iscoroutinefunction(release_fn):
+            return bool(release_fn(target_lease))
         return False
 
     def _acquire_lease_impl(
@@ -257,7 +225,7 @@ class _BaseSHMSessionBroker:
         pool_name: str | None = None,
     ) -> bool:
         """Release an acquired connection lease back to the underlying transport."""
-        _ = pool_name
+        _ = (in_tx, pool_name)
         key = (
             f"{lease_or_slot}:{generation}"
             if generation is not None and isinstance(lease_or_slot, int)
@@ -267,7 +235,7 @@ class _BaseSHMSessionBroker:
             tracked = self._active_leases.pop(key, None)
 
         target_lease = tracked if tracked is not None else lease_or_slot
-        return self._release_sync_target(target_lease, generation, in_tx=in_tx)
+        return self._release_sync_target(target_lease)
 
 
 class SyncSHMSessionBroker(_BaseSHMSessionBroker):
@@ -320,7 +288,7 @@ class SyncSHMSessionBroker(_BaseSHMSessionBroker):
                 if lease is not None:
                     break
         if lease is not None:
-            self._release_sync_target(lease, generation=None)
+            self._release_sync_target(lease)
 
     def acquire_lease(
         self,
@@ -442,13 +410,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
         msg = "Underlying broker transport does not implement lease acquisition"
         raise RuntimeError(msg)
 
-    async def _release_async_target(
-        self,
-        target_lease: object,
-        generation: int | None,
-        *,
-        in_tx: bool = False,
-    ) -> bool:
+    async def _release_async_target(self, target_lease: object) -> bool:
         """Release a tracked lease via ``lease.release()`` or transport fallback."""
         lease_release_fn = getattr(target_lease, "release", None)
         if callable(lease_release_fn):
@@ -457,19 +419,9 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
                 await res
             return True
 
-        release_lease_fn = getattr(self.transport, "release_lease", None)
-        if callable(release_lease_fn):
-            slot_idx, gen = self._extract_coords(target_lease, generation)
-            res = release_lease_fn(slot_idx, gen, in_tx=in_tx)
-            return bool(await res if inspect.isawaitable(res) else res)
-
         release_fn = getattr(self.transport, "release", None)
-        if callable(release_fn):
-            if isinstance(target_lease, str):
-                res = release_fn(target_lease)
-            else:
-                slot_idx, gen = self._extract_coords(target_lease, generation)
-                res = release_fn(f"{slot_idx}:{gen}")
+        if isinstance(target_lease, str) and callable(release_fn):
+            res = release_fn(target_lease)
             return bool(await res if inspect.isawaitable(res) else res)
         return False
 
@@ -501,7 +453,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
                 if lease is not None:
                     break
         if lease is not None:
-            await self._release_async_target(lease, generation=None)
+            await self._release_async_target(lease)
 
     async def acquire_lease(
         self,
@@ -531,7 +483,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
         pool_name: str | None = None,
     ) -> bool:
         """Release an acquired connection lease back to the underlying transport asynchronously."""
-        _ = pool_name
+        _ = (in_tx, pool_name)
         key = (
             f"{lease_or_slot}:{generation}"
             if generation is not None and isinstance(lease_or_slot, int)
@@ -541,7 +493,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
             tracked = self._active_leases.pop(key, None)
 
         target_lease = tracked if tracked is not None else lease_or_slot
-        return await self._release_async_target(target_lease, generation, in_tx=in_tx)
+        return await self._release_async_target(target_lease)
 
     @contextlib.asynccontextmanager
     async def provide_session(

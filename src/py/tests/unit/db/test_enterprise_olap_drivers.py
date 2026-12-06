@@ -183,21 +183,6 @@ class _MockLeaseGrant:
         self.generation = generation
 
 
-class _MockLeaseTable:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-
-    def acquire(self, worker_pid: int) -> _MockLeaseGrant:
-        _ = worker_pid
-        self.acquired += 1
-        return _MockLeaseGrant(slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        _ = (slot_index, generation)
-        self.released += 1
-
-
 class _MockStatementEntry:
     __slots__ = ("compiled_sql", "param_count", "param_plan")
 
@@ -241,7 +226,8 @@ class _MockStatementCache:
 
 class _MockBroker:
     def __init__(self) -> None:
-        self.lease_table = _MockLeaseTable()
+        self.acquired: int = 0
+        self.released: int = 0
         self._statement_cache = _MockStatementCache()
 
     def acquire(
@@ -251,11 +237,13 @@ class _MockBroker:
         timeout_ms: int = 5000,
         bind_key_hash: int = 0,
     ) -> _MockLeaseGrant:
-        _ = (ttl_ns, timeout_ms, bind_key_hash)
-        return self.lease_table.acquire(worker_pid)
+        _ = (worker_pid, ttl_ns, timeout_ms, bind_key_hash)
+        self.acquired += 1
+        return _MockLeaseGrant(slot_index=0, generation=self.acquired)
 
     def release(self, slot_index: int, generation: int) -> bool:
-        self.lease_table.release(slot_index, generation)
+        _ = (slot_index, generation)
+        self.released += 1
         return True
 
     def statement_cache(self) -> _MockStatementCache:
@@ -335,14 +323,14 @@ def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: Path) -> No
 
     rows = driver.select("SELECT id, label FROM items ORDER BY id")
     assert rows == [{"id": 1, "label": "first"}, {"id": 2, "label": "second"}]
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
 
     arrow_cur = driver.select_to_arrow("SELECT id, label FROM items ORDER BY id", threshold_rows=1)
     assert arrow_cur.shm_region is not None
     assert arrow_cur.to_pylist() == rows
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
     driver.close()
 
 
@@ -636,8 +624,8 @@ def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> Non
     assert cur.fetchone() == (1, "vtb")
     cur.close()
     conn.close()
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
 
 
 class _LedgerRow(msgspec.Struct, frozen=True, gc=False):

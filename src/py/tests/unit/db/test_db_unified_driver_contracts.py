@@ -1294,28 +1294,6 @@ class _RecordingBroker:
         self.released.append((slot_index, generation))
 
 
-class _RecordingLeaseTable:
-    """Lease table double for brokers exposing broker.lease_table."""
-
-    def __init__(self, lease: _RecordingSlotLease) -> None:
-        self.lease = lease
-        self.released: list[tuple[int, int]] = []
-
-    def acquire(self, pid: int) -> _RecordingSlotLease:
-        _ = pid
-        return self.lease
-
-    def release(self, slot_index: int, generation: int) -> None:
-        self.released.append((slot_index, generation))
-
-
-class _TableBackedBroker:
-    """Broker double delegating acquire and release to lease_table."""
-
-    def __init__(self, lease: _RecordingSlotLease) -> None:
-        self.lease_table = _RecordingLeaseTable(lease)
-
-
 class _RecordingLeaseClient:
     """Native client double recording attach_lease calls."""
 
@@ -1336,7 +1314,7 @@ def _direct_and_arg_referents(obj: Any) -> list[Any]:
     return expanded
 
 
-@pytest.mark.parametrize("shape", ["broker_release", "self_releasing", "lease_table"])
+@pytest.mark.parametrize("shape", ["broker_release", "self_releasing"])
 def test_lease_releaser_invokes_expected_broker_release_shape(shape: str) -> None:
     """_lease_releaser invokes the matching release path for every broker shape."""
     if shape == "broker_release":
@@ -1345,19 +1323,13 @@ def test_lease_releaser_invokes_expected_broker_release_shape(shape: str) -> Non
         plan = _BrokerLeasePlan(broker)
         _lease_releaser(broker, plan, lease)()
         assert broker.released == [(4, 9)]
-    elif shape == "self_releasing":
+    else:
         self_lease = _SelfReleasingLease()
         broker = _RecordingBroker(lease=self_lease)
         plan = _BrokerLeasePlan(broker)
         _lease_releaser(broker, plan, self_lease)()
         assert self_lease.releases == 1
         assert broker.released == []
-    else:
-        lease = _RecordingSlotLease(slot_index=11, generation=2)
-        table_broker = _TableBackedBroker(lease)
-        plan = _BrokerLeasePlan(table_broker)
-        _lease_releaser(table_broker, plan, lease)()
-        assert table_broker.lease_table.released == [(11, 2)]
 
 
 def test_lease_releaser_holds_no_driver_reference() -> None:
