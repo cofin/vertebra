@@ -83,39 +83,6 @@ class AsgiWebSocketRequest(msgspec.Struct, frozen=True):
     body: bytes
 
 
-class _ActiveSession:
-    """Mutable per-connection state owned exclusively by one asyncio event loop."""
-
-    __slots__ = (
-        "app_task",
-        "closed",
-        "conn_id",
-        "incoming",
-        "open_request_id",
-        "outgoing",
-        "pending_bytes",
-        "pending_chunks",
-        "pending_op",
-    )
-
-    def __init__(
-        self,
-        conn_id: int,
-        open_request_id: int,
-        incoming: asyncio.Queue[dict[str, Any]],
-        outgoing: asyncio.Queue[dict[str, Any]],
-    ) -> None:
-        self.conn_id = conn_id
-        self.open_request_id = open_request_id
-        self.incoming = incoming
-        self.outgoing = outgoing
-        self.pending_op: int = 0
-        self.pending_chunks: list[bytes] = []
-        self.pending_bytes: int = 0
-        self.closed = False
-        self.app_task: asyncio.Task[None] | None = None
-
-
 type SubmitRawFn = Callable[[int, int, bytes], None]
 type SubmitRejectionFn = Callable[[int, int, list[tuple[bytes, bytes]], bytes], None]
 type SubmitStreamFn = Callable[[int, int, int, Sequence[tuple[bytes | str, bytes | str]] | None, bytes], None]
@@ -489,6 +456,39 @@ class AsgiWebSocketRegistry:
         """Keep a strong reference to a session task until completion."""
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+
+class _ActiveSession:
+    """Mutable per-connection state owned exclusively by one asyncio event loop."""
+
+    __slots__ = (
+        "app_task",
+        "closed",
+        "conn_id",
+        "incoming",
+        "open_request_id",
+        "outgoing",
+        "pending_bytes",
+        "pending_chunks",
+        "pending_op",
+    )
+
+    def __init__(
+        self,
+        conn_id: int,
+        open_request_id: int,
+        incoming: asyncio.Queue[dict[str, Any]],
+        outgoing: asyncio.Queue[dict[str, Any]],
+    ) -> None:
+        self.conn_id = conn_id
+        self.open_request_id = open_request_id
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.pending_op: int = 0
+        self.pending_chunks: list[bytes] = []
+        self.pending_bytes: int = 0
+        self.closed = False
+        self.app_task: asyncio.Task[None] | None = None
 
 
 def _decode_open_meta(payload: bytes) -> tuple[bool, str, int, bytes] | None:

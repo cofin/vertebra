@@ -38,22 +38,6 @@ _PAYLOAD_TOO_LARGE_HEADERS: list[tuple[bytes, bytes]] = [
 ]
 
 
-class _BodyBytesFn(Protocol):
-    """Callable protocol for zero-copy prebuffered body byte extractors."""
-
-    def __call__(self) -> bytes:
-        """Return prebuffered request body bytes."""
-        ...
-
-
-class _BufferFn(Protocol):
-    """Callable protocol for deferred buffer producers cached in scope."""
-
-    def __call__(self) -> Buffer:
-        """Return a readable byte buffer."""
-        ...
-
-
 class PayloadTooLargeError(VertebraError):
     """Raised when an incoming request payload exceeds the configured byte limit."""
 
@@ -150,37 +134,6 @@ async def send_asgi_direct(
             "more_body": False,
         }
     )
-
-
-def _resolve_wrapper_max_body_size(bypass: Any, fallback_app: Any) -> int | None:
-    """Resolve an outer body ceiling from app or route configuration without clamping larger limits."""
-    app_limit: int | None = None
-    has_app_limit = False
-    for candidate in (getattr(bypass, "_app", None), fallback_app):
-        if candidate is None:
-            continue
-        if hasattr(candidate, "request_max_body_size"):
-            raw = getattr(candidate, "request_max_body_size", None)
-            has_app_limit = True
-            if raw is None:
-                return None
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                app_limit = raw
-                break
-    compiled_routes = getattr(bypass, "_compiled_routes", None)
-    if isinstance(compiled_routes, dict) and compiled_routes:
-        route_limits: list[int] = []
-        for route in compiled_routes.values():
-            r_limit = getattr(route, "max_body_size", None)
-            if r_limit is None:
-                return None
-            if isinstance(r_limit, int) and not isinstance(r_limit, bool):
-                route_limits.append(r_limit)
-        if route_limits:
-            if app_limit is not None:
-                route_limits.append(app_limit)
-            return max(route_limits)
-    return app_limit if has_app_limit else None
 
 
 def wrap_asgi_fastpath(
@@ -375,6 +328,53 @@ def attach_framework_fastpath(
         return existing_fp.wrap_asgi(fallback_asgi)
 
     return app
+
+
+class _BodyBytesFn(Protocol):
+    """Callable protocol for zero-copy prebuffered body byte extractors."""
+
+    def __call__(self) -> bytes:
+        """Return prebuffered request body bytes."""
+        ...
+
+
+class _BufferFn(Protocol):
+    """Callable protocol for deferred buffer producers cached in scope."""
+
+    def __call__(self) -> Buffer:
+        """Return a readable byte buffer."""
+        ...
+
+
+def _resolve_wrapper_max_body_size(bypass: Any, fallback_app: Any) -> int | None:
+    """Resolve an outer body ceiling from app or route configuration without clamping larger limits."""
+    app_limit: int | None = None
+    has_app_limit = False
+    for candidate in (getattr(bypass, "_app", None), fallback_app):
+        if candidate is None:
+            continue
+        if hasattr(candidate, "request_max_body_size"):
+            raw = getattr(candidate, "request_max_body_size", None)
+            has_app_limit = True
+            if raw is None:
+                return None
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                app_limit = raw
+                break
+    compiled_routes = getattr(bypass, "_compiled_routes", None)
+    if isinstance(compiled_routes, dict) and compiled_routes:
+        route_limits: list[int] = []
+        for route in compiled_routes.values():
+            r_limit = getattr(route, "max_body_size", None)
+            if r_limit is None:
+                return None
+            if isinstance(r_limit, int) and not isinstance(r_limit, bool):
+                route_limits.append(r_limit)
+        if route_limits:
+            if app_limit is not None:
+                route_limits.append(app_limit)
+            return max(route_limits)
+    return app_limit if has_app_limit else None
 
 
 def _enforce_body_limit(payload: bytes, max_body_size: int | None) -> bytes:

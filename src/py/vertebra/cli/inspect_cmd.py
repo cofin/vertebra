@@ -43,6 +43,116 @@ _PLUGIN_PROTOCOL_TAGS: tuple[tuple[str, type[Any]], ...] = (
 )
 
 
+@click.command("info")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit application information as JSON.")
+def info(env: VertebraEnv, as_json: bool = False) -> None:
+    """Display application metadata, route and mount counts, and registered plugins."""
+    payload = _build_app_info(env)
+    if as_json:
+        click.echo(format_json(payload))
+        return
+    click.echo(_format_info_text(payload))
+
+
+@click.command("routes")
+@click.option("--method", default=None, help="Filter routes by HTTP/WebSocket method (case-insensitive).")
+@click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit route entries as JSON.")
+def routes(
+    env: VertebraEnv,
+    method: str | None = None,
+    tag: str | None = None,
+    as_json: bool = False,
+) -> None:
+    """List application routes sorted by path and method."""
+    entries = _extract_routes(env.app)
+    if method is not None:
+        method_target = method.strip().upper()
+        entries = [entry for entry in entries if entry.method.upper() == method_target]
+    if tag is not None:
+        tag_target = tag.strip().lower()
+        entries = [entry for entry in entries if any(t.lower() == tag_target for t in entry.tags)]
+
+    entries.sort(key=lambda entry: (entry.path, entry.method))
+
+    if as_json:
+        click.echo(format_json(entries))
+        return
+    if not entries:
+        click.echo("No routes matched.")
+        return
+    click.echo(_format_routes_text(entries))
+
+
+@click.command("schema")
+@click.option(
+    "--type",
+    "schema_type",
+    type=click.Choice(("openapi", "asyncapi"), case_sensitive=False),
+    default="openapi",
+    show_default=True,
+    help="Specification type to emit.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(("json", "yaml"), case_sensitive=False),
+    default="json",
+    show_default=True,
+    help="Serialization format for the emitted specification.",
+)
+@click.option(
+    "--output",
+    "output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Write the rendered specification to a UTF-8 file instead of stdout.",
+)
+def schema(
+    env: VertebraEnv,
+    schema_type: str = "openapi",
+    output_format: str = "json",
+    output: Path | None = None,
+) -> None:
+    """Export the application OpenAPI or AsyncAPI specification."""
+    normalized_type = schema_type.lower()
+    if normalized_type == "openapi":
+        doc = _build_openapi_document(env.app)
+    elif normalized_type == "asyncapi":
+        doc = _build_asyncapi_document(env.app)
+    else:
+        raise CLIError(
+            f"Unsupported schema type {schema_type!r}.",
+            hint="Use --type openapi or --type asyncapi.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
+    normalized_format = output_format.lower()
+    if normalized_format == "json":
+        rendered = format_json(doc)
+    elif normalized_format == "yaml":
+        yaml_mod = import_optional("yaml")
+        if yaml_mod is None:
+            raise CLIError(
+                "YAML export requires PyYAML.",
+                hint="Install PyYAML or use --format json.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        rendered = str(yaml_mod.safe_dump(doc, sort_keys=False))
+    else:
+        raise CLIError(
+            f"Unsupported output format {output_format!r}.",
+            hint="Use --format json or --format yaml.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+        return
+    click.echo(rendered)
+
+
 class _PluginSummary(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Plugin name and implemented protocol tags reported by ``vtb info``."""
 
@@ -373,113 +483,3 @@ def _build_asyncapi_document(app: Any) -> dict[str, Any]:
     if callable(build_fn):
         return _coerce_schema_dict(build_fn())
     return AsyncAPISpecBuilder().build()
-
-
-@click.command("info")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit application information as JSON.")
-def info(env: VertebraEnv, as_json: bool = False) -> None:
-    """Display application metadata, route and mount counts, and registered plugins."""
-    payload = _build_app_info(env)
-    if as_json:
-        click.echo(format_json(payload))
-        return
-    click.echo(_format_info_text(payload))
-
-
-@click.command("routes")
-@click.option("--method", default=None, help="Filter routes by HTTP/WebSocket method (case-insensitive).")
-@click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit route entries as JSON.")
-def routes(
-    env: VertebraEnv,
-    method: str | None = None,
-    tag: str | None = None,
-    as_json: bool = False,
-) -> None:
-    """List application routes sorted by path and method."""
-    entries = _extract_routes(env.app)
-    if method is not None:
-        method_target = method.strip().upper()
-        entries = [entry for entry in entries if entry.method.upper() == method_target]
-    if tag is not None:
-        tag_target = tag.strip().lower()
-        entries = [entry for entry in entries if any(t.lower() == tag_target for t in entry.tags)]
-
-    entries.sort(key=lambda entry: (entry.path, entry.method))
-
-    if as_json:
-        click.echo(format_json(entries))
-        return
-    if not entries:
-        click.echo("No routes matched.")
-        return
-    click.echo(_format_routes_text(entries))
-
-
-@click.command("schema")
-@click.option(
-    "--type",
-    "schema_type",
-    type=click.Choice(("openapi", "asyncapi"), case_sensitive=False),
-    default="openapi",
-    show_default=True,
-    help="Specification type to emit.",
-)
-@click.option(
-    "--format",
-    "output_format",
-    type=click.Choice(("json", "yaml"), case_sensitive=False),
-    default="json",
-    show_default=True,
-    help="Serialization format for the emitted specification.",
-)
-@click.option(
-    "--output",
-    "output",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Write the rendered specification to a UTF-8 file instead of stdout.",
-)
-def schema(
-    env: VertebraEnv,
-    schema_type: str = "openapi",
-    output_format: str = "json",
-    output: Path | None = None,
-) -> None:
-    """Export the application OpenAPI or AsyncAPI specification."""
-    normalized_type = schema_type.lower()
-    if normalized_type == "openapi":
-        doc = _build_openapi_document(env.app)
-    elif normalized_type == "asyncapi":
-        doc = _build_asyncapi_document(env.app)
-    else:
-        raise CLIError(
-            f"Unsupported schema type {schema_type!r}.",
-            hint="Use --type openapi or --type asyncapi.",
-            exit_code=EXIT_CONFIG_ERROR,
-        )
-
-    normalized_format = output_format.lower()
-    if normalized_format == "json":
-        rendered = format_json(doc)
-    elif normalized_format == "yaml":
-        yaml_mod = import_optional("yaml")
-        if yaml_mod is None:
-            raise CLIError(
-                "YAML export requires PyYAML.",
-                hint="Install PyYAML or use --format json.",
-                exit_code=EXIT_CONFIG_ERROR,
-            )
-        rendered = str(yaml_mod.safe_dump(doc, sort_keys=False))
-    else:
-        raise CLIError(
-            f"Unsupported output format {output_format!r}.",
-            hint="Use --format json or --format yaml.",
-            exit_code=EXIT_CONFIG_ERROR,
-        )
-
-    if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered, encoding="utf-8")
-        return
-    click.echo(rendered)

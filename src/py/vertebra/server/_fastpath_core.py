@@ -134,19 +134,6 @@ def serialize_fastpath_special_result(
     return None
 
 
-def _loaded_buffered_response_types() -> frozenset[type]:
-    candidates: list[type] = []
-    for module_name, attr_names in _BUFFERED_RESPONSE_SPECS:
-        mod = sys.modules.get(module_name)
-        if mod is None:
-            continue
-        for attr_name in attr_names:
-            cls = getattr(mod, attr_name, None)
-            if isinstance(cls, type):
-                candidates.append(cls)
-    return frozenset(candidates)
-
-
 def serialize_buffered_response(
     response: Any,
     *,
@@ -314,30 +301,6 @@ def parse_bool_query(raw: str) -> bool:
 def parse_lenient_bool_query(raw: str) -> bool:
     """Parse a truthy boolean query token leniently."""
     return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
-def _parse_decimal_query(raw: str) -> Decimal:
-    """Parse a Decimal query parameter, normalizing ``InvalidOperation`` to ``ValueError``."""
-    try:
-        return Decimal(raw)
-    except InvalidOperation as exc:
-        msg = f"invalid decimal query parameter: {raw!r}"
-        raise ValueError(msg) from exc
-
-
-def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enum.Enum]:
-    """Return a converter mapping query strings onto ``enum_cls`` values."""
-    if issubclass(enum_cls, enum.IntEnum):
-
-        def _convert_int_enum(raw: str) -> enum.Enum:
-            return enum_cls(int(raw))
-
-        return _convert_int_enum
-
-    def _convert_enum(raw: str) -> enum.Enum:
-        return enum_cls(raw)
-
-    return _convert_enum
 
 
 def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | None:
@@ -517,6 +480,43 @@ def resolve_fastpath_provider(app: Any) -> FastPathProvider | None:
         if provider.detect(app):
             return provider
     return None
+
+
+def _loaded_buffered_response_types() -> frozenset[type]:
+    candidates: list[type] = []
+    for module_name, attr_names in _BUFFERED_RESPONSE_SPECS:
+        mod = sys.modules.get(module_name)
+        if mod is None:
+            continue
+        for attr_name in attr_names:
+            cls = getattr(mod, attr_name, None)
+            if isinstance(cls, type):
+                candidates.append(cls)
+    return frozenset(candidates)
+
+
+def _parse_decimal_query(raw: str) -> Decimal:
+    """Parse a Decimal query parameter, normalizing ``InvalidOperation`` to ``ValueError``."""
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        msg = f"invalid decimal query parameter: {raw!r}"
+        raise ValueError(msg) from exc
+
+
+def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enum.Enum]:
+    """Return a converter mapping query strings onto ``enum_cls`` values."""
+    if issubclass(enum_cls, enum.IntEnum):
+
+        def _convert_int_enum(raw: str) -> enum.Enum:
+            return enum_cls(int(raw))
+
+        return _convert_int_enum
+
+    def _convert_enum(raw: str) -> enum.Enum:
+        return enum_cls(raw)
+
+    return _convert_enum
 
 
 def _is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:

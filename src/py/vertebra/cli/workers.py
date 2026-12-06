@@ -29,68 +29,6 @@ __all__ = ("execute_worker_cli", "run_workers", "workers")
 logger = logging.getLogger(__name__)
 
 
-def _detect_loop_backend_name(loop: asyncio.AbstractEventLoop) -> str:
-    """Return the canonical backend name for a running event loop instance."""
-    module = type(loop).__module__
-    for name in ("zuvloop", "uvloop", "winloop", "rloop"):
-        if module == name or module.startswith(f"{name}."):
-            return name
-    return "asyncio"
-
-
-def _start_worker_loop_telemetry(
-    loop: asyncio.AbstractEventLoop,
-    zpages: ZPagesRegistry,
-) -> tuple[EventLoopRecorder, Callable[[], None]] | None:
-    """Start periodic scheduling-lag sampling on loop when VERTEBRA_LOOP_TELEMETRY is enabled."""
-    if not Worker._loop_telemetry_enabled():
-        return None
-    interval = Worker._loop_telemetry_interval()
-    recorder = EventLoopRecorder(emit_otel=import_optional("opentelemetry.metrics") is not None)
-    backend = _detect_loop_backend_name(loop)
-    if backend == "zuvloop":
-        recorder.configure_zuvloop(loop, metrics_interval_ms=max(1, round(interval * 1000.0)))
-    zpages.register_loop_recorder("worker", recorder)
-
-    stopped = False
-    timer_handle: asyncio.TimerHandle | None = None
-
-    def _arm() -> None:
-        nonlocal timer_handle
-        if stopped or loop.is_closed():
-            return
-        timer_handle = loop.call_later(interval, _sample, time.monotonic() + interval)
-
-    def _sample(expected_at: float) -> None:
-        nonlocal timer_handle
-        timer_handle = None
-        if stopped:
-            return
-        lag_ms = max(0.0, (time.monotonic() - expected_at) * 1000.0)
-        try:
-            recorder.record(
-                EventLoopMetricSample(
-                    shard_id=0,
-                    backend=backend,
-                    lag_ms=lag_ms,
-                    active_tasks=len(asyncio.all_tasks(loop)),
-                )
-            )
-        except Exception:
-            logger.exception("Worker event loop telemetry sample failed")
-        _arm()
-
-    def _stop() -> None:
-        nonlocal stopped, timer_handle
-        stopped = True
-        if timer_handle is not None:
-            timer_handle.cancel()
-            timer_handle = None
-
-    _arm()
-    return recorder, _stop
-
-
 def execute_worker_cli(
     app_path: str,
     *,
@@ -288,3 +226,65 @@ def run_workers(
     )
     if exit_code != 0:
         sys.exit(exit_code)
+
+
+def _detect_loop_backend_name(loop: asyncio.AbstractEventLoop) -> str:
+    """Return the canonical backend name for a running event loop instance."""
+    module = type(loop).__module__
+    for name in ("zuvloop", "uvloop", "winloop", "rloop"):
+        if module == name or module.startswith(f"{name}."):
+            return name
+    return "asyncio"
+
+
+def _start_worker_loop_telemetry(
+    loop: asyncio.AbstractEventLoop,
+    zpages: ZPagesRegistry,
+) -> tuple[EventLoopRecorder, Callable[[], None]] | None:
+    """Start periodic scheduling-lag sampling on loop when VERTEBRA_LOOP_TELEMETRY is enabled."""
+    if not Worker._loop_telemetry_enabled():
+        return None
+    interval = Worker._loop_telemetry_interval()
+    recorder = EventLoopRecorder(emit_otel=import_optional("opentelemetry.metrics") is not None)
+    backend = _detect_loop_backend_name(loop)
+    if backend == "zuvloop":
+        recorder.configure_zuvloop(loop, metrics_interval_ms=max(1, round(interval * 1000.0)))
+    zpages.register_loop_recorder("worker", recorder)
+
+    stopped = False
+    timer_handle: asyncio.TimerHandle | None = None
+
+    def _arm() -> None:
+        nonlocal timer_handle
+        if stopped or loop.is_closed():
+            return
+        timer_handle = loop.call_later(interval, _sample, time.monotonic() + interval)
+
+    def _sample(expected_at: float) -> None:
+        nonlocal timer_handle
+        timer_handle = None
+        if stopped:
+            return
+        lag_ms = max(0.0, (time.monotonic() - expected_at) * 1000.0)
+        try:
+            recorder.record(
+                EventLoopMetricSample(
+                    shard_id=0,
+                    backend=backend,
+                    lag_ms=lag_ms,
+                    active_tasks=len(asyncio.all_tasks(loop)),
+                )
+            )
+        except Exception:
+            logger.exception("Worker event loop telemetry sample failed")
+        _arm()
+
+    def _stop() -> None:
+        nonlocal stopped, timer_handle
+        stopped = True
+        if timer_handle is not None:
+            timer_handle.cancel()
+            timer_handle = None
+
+    _arm()
+    return recorder, _stop

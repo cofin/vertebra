@@ -24,20 +24,6 @@ _STARTUP_TIMEOUT = 30.0
 _SHUTDOWN_TIMEOUT = 5.0
 
 
-def _resolve_vite_argv(*args: str) -> list[str]:
-    """Resolve the command argument list for invoking Vite."""
-    vite_bin = shutil.which("vite")
-    if vite_bin:
-        return [vite_bin, *args]
-
-    npx_bin = shutil.which("npx")
-    if npx_bin:
-        return [npx_bin, "vite", *args]
-
-    msg = "Neither 'vite' nor 'npx' found on PATH (Vite not found)"
-    raise RuntimeError(msg)
-
-
 class DevServerProcess:
     """Manage a Vite dev server subprocess lifecycle."""
 
@@ -153,3 +139,17 @@ def run_vite_build(project_dir: Path) -> None:
     if result.returncode != 0:
         msg = f"Vite build exited with status {result.returncode}"
         raise RuntimeError(msg)
+
+
+def _resolve_vite_argv(*args: str) -> list[str]:
+    """Resolve the command argument list for invoking Vite."""
+    vite_bin = shutil.which("vite")
+    if vite_bin:
+        return [vite_bin, *args]
+
+    npx_bin = shutil.which("npx")
+    if npx_bin:
+        return [npx_bin, "vite", *args]
+
+    msg = "Neither 'vite' nor 'npx' found on PATH (Vite not found)"
+    raise RuntimeError(msg)

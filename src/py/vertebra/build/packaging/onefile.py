@@ -54,117 +54,6 @@ _ZSTD_LEVEL = 19
 _ZSTD_MAX_THREADS = 8
 
 
-def _zstd_threads() -> int:
-    """Return the zstd worker count: the CPU count capped at 8, never 0.
-
-    zstd output for ``threads=0`` differs from output for one or more workers, while any count of
-    one or more yields identical bytes.
-    """
-    return min(_ZSTD_MAX_THREADS, os.cpu_count() or 1)
-
-
-class _ByteCounter:
-    """Binary sink that counts bytes and discards them."""
-
-    __slots__ = ("size",)
-
-    def __init__(self) -> None:
-        self.size = 0
-
-    def write(self, data: bytes) -> int:
-        """Count ``data`` and return its length."""
-        self.size += len(data)
-        return len(data)
-
-
-class _DigestWriter:
-    """Binary sink wrapper that hashes and counts every byte it forwards."""
-
-    __slots__ = ("hasher", "sink", "size")
-
-    def __init__(self, sink: IO[bytes]) -> None:
-        self.sink = sink
-        self.hasher = hashlib.sha256()
-        self.size = 0
-
-    def write(self, data: bytes) -> int:
-        """Forward ``data`` to the sink, update the digest and length, and return the byte count."""
-        self.sink.write(data)
-        self.hasher.update(data)
-        self.size += len(data)
-        return len(data)
-
-    def flush(self) -> None:
-        """Flush the wrapped sink."""
-        self.sink.flush()
-
-
-class _ZlibWriter:
-    """Binary sink wrapper that deflates at level 9 and writes the remaining output on close."""
-
-    __slots__ = ("compressor", "sink")
-
-    def __init__(self, sink: _DigestWriter) -> None:
-        self.sink = sink
-        self.compressor = zlib.compressobj(9)
-
-    def write(self, data: bytes) -> int:
-        """Compress ``data`` into the sink and return its length."""
-        self.sink.write(self.compressor.compress(data))
-        return len(data)
-
-    def close(self) -> None:
-        """Write the end of the zlib stream."""
-        self.sink.write(self.compressor.flush())
-
-
-def _tree_manifest(directory: Path) -> bytes:
-    """Return the VTBTREE1 manifest for every directory and file under ``directory``.
-
-    Entries are sorted by path bytes. Each records the mode the sidecar launcher writes and checks:
-    ``0o700`` for directories and executable files, ``0o600`` for other files.
-
-    Args:
-        directory: Staged sidecar distribution root. The root itself has no entry.
-
-    Returns:
-        The encoded manifest.
-
-    Raises:
-        ValueError: When the tree holds a link or special file, a path longer than 65,535 bytes,
-            or more entries than the format can count.
-    """
-    entries: list[tuple[bytes, Path, os.stat_result]] = []
-    for path in directory.rglob("*"):
-        info = path.lstat()
-        relative = path.relative_to(directory)
-        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-            raise ValueError(f"Unsafe file in Tauri sidecar distribution: {relative}")
-        encoded = os.fsencode(relative.as_posix())
-        if len(encoded) > _TREE_PATH_LIMIT:
-            raise ValueError(f"Tauri sidecar path is too long for the tree manifest: {relative}")
-        entries.append((encoded, path, info))
-    if len(entries) > _TREE_COUNT_LIMIT:
-        raise ValueError("Tauri sidecar distribution has too many entries for the tree manifest")
-    entries.sort(key=lambda entry: entry[0])
-    chunks = [_TREE_MAGIC, _TREE_COUNT.pack(len(entries))]
-    for encoded, path, info in entries:
-        if stat.S_ISDIR(info.st_mode):
-            chunks.extend((_TREE_ENTRY.pack(_TREE_DIRECTORY, 0o700, len(encoded)), encoded))
-            continue
-        mode = 0o700 if info.st_mode & 0o111 else 0o600
-        with path.open("rb") as stream:
-            file_digest = hashlib.file_digest(stream, "sha256").digest()
-        chunks.extend(
-            (
-                _TREE_ENTRY.pack(_TREE_REGULAR, mode, len(encoded)),
-                encoded,
-                _TREE_FILE.pack(info.st_size, file_digest),
-            )
-        )
-    return b"".join(chunks)
-
-
 class OnefileBuilder:
     """Package a standalone distribution directory into a single-file executable with a VTB1FILE footer."""
 
@@ -275,6 +164,22 @@ class OnefileBuilder:
             native.replace(out)
         return out
 
+    @classmethod
+    def inspect_trailer(cls, binary_path: Path) -> dict[str, Any]:
+        """Read and verify the 48-byte VTB1FILE footer at the end of a onefile executable."""
+        raw = binary_path.read_bytes()
+        payload_size, stub_size, hex_digest = inspect_trailer_bytes(raw)
+        return {
+            "payload_size": payload_size,
+            "sha256": hex_digest,
+            "stub_size": stub_size,
+        }
+
+    @classmethod
+    def extract_to(cls, binary_path: Path, destination: Path) -> Path:
+        """Verify the VTB1FILE trailer and extract the embedded archive into destination."""
+        return extract_payload_archive(binary_path, destination)
+
     def _verify_sidecar_distribution(self) -> None:
         with (self.dist_dir / "manifest.json").open("rb") as stream:
             metadata: dict[str, Any] = decode_json(stream.read(), type=dict[str, Any])
@@ -341,22 +246,6 @@ class OnefileBuilder:
                 tar.add(item, arcname=item.name, filter=self._normalize_tar_member)
 
     @classmethod
-    def inspect_trailer(cls, binary_path: Path) -> dict[str, Any]:
-        """Read and verify the 48-byte VTB1FILE footer at the end of a onefile executable."""
-        raw = binary_path.read_bytes()
-        payload_size, stub_size, hex_digest = inspect_trailer_bytes(raw)
-        return {
-            "payload_size": payload_size,
-            "sha256": hex_digest,
-            "stub_size": stub_size,
-        }
-
-    @classmethod
-    def extract_to(cls, binary_path: Path, destination: Path) -> Path:
-        """Verify the VTB1FILE trailer and extract the embedded archive into destination."""
-        return extract_payload_archive(binary_path, destination)
-
-    @classmethod
     def _normalize_tar_member(cls, info: tarfile.TarInfo) -> tarfile.TarInfo:
         """Strip ownership and pin mtimes to `SOURCE_DATE_EPOCH` (or `0`) for reproducible archives."""
         info.uid = 0
@@ -398,3 +287,114 @@ class OnefileBuilder:
         """Double-quote Python source for /bin/sh -c without expanding backslashes, quotes, $, or backticks."""
         escaped = code.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
         return f'"{escaped}"'
+
+
+def _zstd_threads() -> int:
+    """Return the zstd worker count: the CPU count capped at 8, never 0.
+
+    zstd output for ``threads=0`` differs from output for one or more workers, while any count of
+    one or more yields identical bytes.
+    """
+    return min(_ZSTD_MAX_THREADS, os.cpu_count() or 1)
+
+
+class _ByteCounter:
+    """Binary sink that counts bytes and discards them."""
+
+    __slots__ = ("size",)
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        """Count ``data`` and return its length."""
+        self.size += len(data)
+        return len(data)
+
+
+class _DigestWriter:
+    """Binary sink wrapper that hashes and counts every byte it forwards."""
+
+    __slots__ = ("hasher", "sink", "size")
+
+    def __init__(self, sink: IO[bytes]) -> None:
+        self.sink = sink
+        self.hasher = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        """Forward ``data`` to the sink, update the digest and length, and return the byte count."""
+        self.sink.write(data)
+        self.hasher.update(data)
+        self.size += len(data)
+        return len(data)
+
+    def flush(self) -> None:
+        """Flush the wrapped sink."""
+        self.sink.flush()
+
+
+class _ZlibWriter:
+    """Binary sink wrapper that deflates at level 9 and writes the remaining output on close."""
+
+    __slots__ = ("compressor", "sink")
+
+    def __init__(self, sink: _DigestWriter) -> None:
+        self.sink = sink
+        self.compressor = zlib.compressobj(9)
+
+    def write(self, data: bytes) -> int:
+        """Compress ``data`` into the sink and return its length."""
+        self.sink.write(self.compressor.compress(data))
+        return len(data)
+
+    def close(self) -> None:
+        """Write the end of the zlib stream."""
+        self.sink.write(self.compressor.flush())
+
+
+def _tree_manifest(directory: Path) -> bytes:
+    """Return the VTBTREE1 manifest for every directory and file under ``directory``.
+
+    Entries are sorted by path bytes. Each records the mode the sidecar launcher writes and checks:
+    ``0o700`` for directories and executable files, ``0o600`` for other files.
+
+    Args:
+        directory: Staged sidecar distribution root. The root itself has no entry.
+
+    Returns:
+        The encoded manifest.
+
+    Raises:
+        ValueError: When the tree holds a link or special file, a path longer than 65,535 bytes,
+            or more entries than the format can count.
+    """
+    entries: list[tuple[bytes, Path, os.stat_result]] = []
+    for path in directory.rglob("*"):
+        info = path.lstat()
+        relative = path.relative_to(directory)
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"Unsafe file in Tauri sidecar distribution: {relative}")
+        encoded = os.fsencode(relative.as_posix())
+        if len(encoded) > _TREE_PATH_LIMIT:
+            raise ValueError(f"Tauri sidecar path is too long for the tree manifest: {relative}")
+        entries.append((encoded, path, info))
+    if len(entries) > _TREE_COUNT_LIMIT:
+        raise ValueError("Tauri sidecar distribution has too many entries for the tree manifest")
+    entries.sort(key=lambda entry: entry[0])
+    chunks = [_TREE_MAGIC, _TREE_COUNT.pack(len(entries))]
+    for encoded, path, info in entries:
+        if stat.S_ISDIR(info.st_mode):
+            chunks.extend((_TREE_ENTRY.pack(_TREE_DIRECTORY, 0o700, len(encoded)), encoded))
+            continue
+        mode = 0o700 if info.st_mode & 0o111 else 0o600
+        with path.open("rb") as stream:
+            file_digest = hashlib.file_digest(stream, "sha256").digest()
+        chunks.extend(
+            (
+                _TREE_ENTRY.pack(_TREE_REGULAR, mode, len(encoded)),
+                encoded,
+                _TREE_FILE.pack(info.st_size, file_digest),
+            )
+        )
+    return b"".join(chunks)

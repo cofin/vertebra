@@ -124,157 +124,6 @@ _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
 
 
-class _SharedLifespanEntry:
-    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
-
-    __slots__ = ("lock", "refcount", "stack", "state")
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.refcount = 0
-        self.stack: ExitStack | None = None
-        self.state: dict[str, Any] = {}
-
-
-_SHARED_LIFESPANS_LOCK = threading.Lock()
-_SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
-
-
-@contextmanager
-def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
-    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
-    app_key = id(app_obj)
-    with _SHARED_LIFESPANS_LOCK:
-        entry = _SHARED_LIFESPANS.get(app_key)
-        if entry is None:
-            entry = _SharedLifespanEntry()
-            _SHARED_LIFESPANS[app_key] = entry
-        entry.refcount += 1
-
-    acquired = False
-    try:
-        with entry.lock:
-            if entry.stack is None:
-                stack = ExitStack()
-                try:
-                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
-                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
-                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
-                    if callable(enter_fastapi):
-                        fastapi_cm: Any = enter_fastapi(app_obj)
-                        stack.enter_context(fastapi_cm)
-                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
-                except BaseException:
-                    stack.close()
-                    raise
-                entry.stack = stack
-                entry.state = state
-            shared_state = entry.state
-            acquired = True
-        yield shared_state
-    finally:
-        stack_to_close: ExitStack | None = None
-        with _SHARED_LIFESPANS_LOCK:
-            entry.refcount -= 1
-            if entry.refcount <= 0:
-                _SHARED_LIFESPANS.pop(app_key, None)
-                if acquired:
-                    stack_to_close = entry.stack
-                    entry.stack = None
-        if stack_to_close is not None:
-            stack_to_close.close()
-
-
-class _WorkerRuntime:
-    """Mutable per-run resources and dispatch configuration for ``Worker.run``."""
-
-    __slots__ = (
-        "all_sync_native",
-        "can_use_drive_native",
-        "colocated_drain_s",
-        "colocated_future",
-        "colocated_runner",
-        "colocated_task",
-        "compiled_handlers",
-        "executor",
-        "has_async_handlers",
-        "has_colocated_workers",
-        "has_sync_thread",
-        "lifespan_stack",
-        "loop_pool",
-        "mount_lookup",
-        "mount_runners",
-        "native_only",
-        "notify_fd",
-        "resolved_mount_protocols",
-        "resolved_mounts",
-        "single_root_asgi",
-        "single_root_rsgi",
-        "single_root_wsgi",
-        "use_inline_event_loop",
-        "worker_idx",
-    )
-
-    def __init__(
-        self,
-        *,
-        worker_idx: int,
-        compiled_handlers: dict[int, HandlerSpec],
-        resolved_mounts: list[tuple[str, Any, str]],
-        resolved_mount_protocols: list[str],
-        has_async_handlers: bool,
-        has_sync_thread: bool,
-        has_colocated_workers: bool,
-        notify_fd: int,
-        use_inline_event_loop: bool,
-        loop_pool: EventLoopPool,
-        executor: ThreadPoolExecutor | None,
-    ) -> None:
-        self.worker_idx = worker_idx
-        self.compiled_handlers = compiled_handlers
-        self.resolved_mounts = resolved_mounts
-        self.resolved_mount_protocols = resolved_mount_protocols
-        self.has_async_handlers = has_async_handlers
-        self.has_sync_thread = has_sync_thread
-        self.has_colocated_workers = has_colocated_workers
-        self.notify_fd = notify_fd
-        self.use_inline_event_loop = use_inline_event_loop
-        self.loop_pool = loop_pool
-        self.executor = executor
-        self.lifespan_stack = ExitStack()
-        self.mount_runners: list[tuple[str, Any, str]] = []
-        self.mount_lookup: dict[str, tuple[Any, str]] = {}
-        self.all_sync_native = False
-        self.native_only = False
-        self.can_use_drive_native = False
-        self.single_root_asgi: AsgiRunner | None = None
-        self.single_root_rsgi: RsgiAdapter | None = None
-        self.single_root_wsgi: WsgiAdapter | None = None
-        self.colocated_runner: WorkerRunner | None = None
-        self.colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
-        self.colocated_future: concurrent.futures.Future[Any] | None = None
-        self.colocated_task: asyncio.Task[Any] | None = None
-
-
-def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
-    """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
-
-    Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
-    ``before_send``, and ``debug`` attributes with incompatible call signatures, so only ``Vertebra`` instances
-    contribute handlers and hooks.
-    """
-    if not isinstance(app_obj, Vertebra):
-        return ExceptionDispatchContext(error_handler=error_handler)
-    return ExceptionDispatchContext(
-        exception_handlers=app_obj.exception_handlers,
-        after_exception=tuple(app_obj.after_exception),
-        before_send=tuple(app_obj.before_send),
-        debug=bool(app_obj.debug),
-        error_handler=error_handler,
-        type_encoders=app_obj.type_encoders or None,
-    )
-
-
 class Worker:
     """Single-responsibility worker orchestrating SHM validation, loop pools, and batch dispatch."""
 
@@ -1321,6 +1170,157 @@ def run_worker(
         loop_pool_name=loop_pool_name,
     )
     worker.run()
+
+
+class _SharedLifespanEntry:
+    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
+
+    __slots__ = ("lock", "refcount", "stack", "state")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refcount = 0
+        self.stack: ExitStack | None = None
+        self.state: dict[str, Any] = {}
+
+
+_SHARED_LIFESPANS_LOCK = threading.Lock()
+_SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
+
+
+@contextmanager
+def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
+    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
+    app_key = id(app_obj)
+    with _SHARED_LIFESPANS_LOCK:
+        entry = _SHARED_LIFESPANS.get(app_key)
+        if entry is None:
+            entry = _SharedLifespanEntry()
+            _SHARED_LIFESPANS[app_key] = entry
+        entry.refcount += 1
+
+    acquired = False
+    try:
+        with entry.lock:
+            if entry.stack is None:
+                stack = ExitStack()
+                try:
+                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
+                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
+                    if callable(enter_fastapi):
+                        fastapi_cm: Any = enter_fastapi(app_obj)
+                        stack.enter_context(fastapi_cm)
+                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
+                except BaseException:
+                    stack.close()
+                    raise
+                entry.stack = stack
+                entry.state = state
+            shared_state = entry.state
+            acquired = True
+        yield shared_state
+    finally:
+        stack_to_close: ExitStack | None = None
+        with _SHARED_LIFESPANS_LOCK:
+            entry.refcount -= 1
+            if entry.refcount <= 0:
+                _SHARED_LIFESPANS.pop(app_key, None)
+                if acquired:
+                    stack_to_close = entry.stack
+                    entry.stack = None
+        if stack_to_close is not None:
+            stack_to_close.close()
+
+
+class _WorkerRuntime:
+    """Mutable per-run resources and dispatch configuration for ``Worker.run``."""
+
+    __slots__ = (
+        "all_sync_native",
+        "can_use_drive_native",
+        "colocated_drain_s",
+        "colocated_future",
+        "colocated_runner",
+        "colocated_task",
+        "compiled_handlers",
+        "executor",
+        "has_async_handlers",
+        "has_colocated_workers",
+        "has_sync_thread",
+        "lifespan_stack",
+        "loop_pool",
+        "mount_lookup",
+        "mount_runners",
+        "native_only",
+        "notify_fd",
+        "resolved_mount_protocols",
+        "resolved_mounts",
+        "single_root_asgi",
+        "single_root_rsgi",
+        "single_root_wsgi",
+        "use_inline_event_loop",
+        "worker_idx",
+    )
+
+    def __init__(
+        self,
+        *,
+        worker_idx: int,
+        compiled_handlers: dict[int, HandlerSpec],
+        resolved_mounts: list[tuple[str, Any, str]],
+        resolved_mount_protocols: list[str],
+        has_async_handlers: bool,
+        has_sync_thread: bool,
+        has_colocated_workers: bool,
+        notify_fd: int,
+        use_inline_event_loop: bool,
+        loop_pool: EventLoopPool,
+        executor: ThreadPoolExecutor | None,
+    ) -> None:
+        self.worker_idx = worker_idx
+        self.compiled_handlers = compiled_handlers
+        self.resolved_mounts = resolved_mounts
+        self.resolved_mount_protocols = resolved_mount_protocols
+        self.has_async_handlers = has_async_handlers
+        self.has_sync_thread = has_sync_thread
+        self.has_colocated_workers = has_colocated_workers
+        self.notify_fd = notify_fd
+        self.use_inline_event_loop = use_inline_event_loop
+        self.loop_pool = loop_pool
+        self.executor = executor
+        self.lifespan_stack = ExitStack()
+        self.mount_runners: list[tuple[str, Any, str]] = []
+        self.mount_lookup: dict[str, tuple[Any, str]] = {}
+        self.all_sync_native = False
+        self.native_only = False
+        self.can_use_drive_native = False
+        self.single_root_asgi: AsgiRunner | None = None
+        self.single_root_rsgi: RsgiAdapter | None = None
+        self.single_root_wsgi: WsgiAdapter | None = None
+        self.colocated_runner: WorkerRunner | None = None
+        self.colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
+        self.colocated_future: concurrent.futures.Future[Any] | None = None
+        self.colocated_task: asyncio.Task[Any] | None = None
+
+
+def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
+    """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
+
+    Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
+    ``before_send``, and ``debug`` attributes with incompatible call signatures, so only ``Vertebra`` instances
+    contribute handlers and hooks.
+    """
+    if not isinstance(app_obj, Vertebra):
+        return ExceptionDispatchContext(error_handler=error_handler)
+    return ExceptionDispatchContext(
+        exception_handlers=app_obj.exception_handlers,
+        after_exception=tuple(app_obj.after_exception),
+        before_send=tuple(app_obj.before_send),
+        debug=bool(app_obj.debug),
+        error_handler=error_handler,
+        type_encoders=app_obj.type_encoders or None,
+    )
 
 
 def _resolve_colocated_drain_timeout_s() -> float:

@@ -50,38 +50,6 @@ type TypeAdapterKind = Literal[
 ]
 
 
-class _ThreadLocalArena(threading.local):
-    """Per-worker-thread reusable bytearray buffers for zero-copy response and gRPC LPM encoding."""
-
-    def __init__(self) -> None:
-        self.json_buf = bytearray(4096)
-        self.msgpack_buf = bytearray(4096)
-        self.grpc_buf = bytearray(4096)
-        self.json_encoder: msgspec.json.Encoder | None = None
-        self.msgpack_encoder: msgspec.msgpack.Encoder | None = None
-
-
-_ARENA = _ThreadLocalArena()
-
-
-def _get_thread_json_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.json.Encoder:
-    """Return the thread-local msgspec JSON Encoder."""
-    enc = _ARENA.json_encoder
-    if enc is None:
-        enc = msgspec.json.Encoder(enc_hook=enc_hook)
-        _ARENA.json_encoder = enc
-    return enc
-
-
-def _get_thread_msgpack_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.msgpack.Encoder:
-    """Return the thread-local msgspec MsgPack Encoder."""
-    enc = _ARENA.msgpack_encoder
-    if enc is None:
-        enc = msgspec.msgpack.Encoder(enc_hook=enc_hook)
-        _ARENA.msgpack_encoder = enc
-    return enc
-
-
 def encode_json_into_arena(
     value: Any,
     *,
@@ -116,24 +84,6 @@ def encode_msgpack_into_arena(
         _ARENA.msgpack_buf = buf
         enc.encode_into(value, buf, offset)
     return memoryview(buf)
-
-
-def _acquire_writable_grpc_buf(target_buf: bytearray | None) -> bytearray:
-    """Return a writable bytearray with at least 5 header bytes, rotating the thread-local buffer if locked."""
-    if target_buf is not None:
-        if len(target_buf) < GRPC_LPM_HEADER_LEN:
-            target_buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(target_buf)))
-        return target_buf
-    buf = _ARENA.grpc_buf
-    try:
-        if len(buf) < GRPC_LPM_HEADER_LEN:
-            buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(buf)))
-        else:
-            del buf[GRPC_LPM_HEADER_LEN:]
-    except BufferError:
-        buf = bytearray(GRPC_LPM_HEADER_LEN)
-        _ARENA.grpc_buf = buf
-    return buf
 
 
 def encode_grpc_frame_into(
@@ -247,21 +197,6 @@ def decode_grpc_frames(
         items.append(plan.decode_buffer(frame_mv, format=format))
         offset += GRPC_LPM_HEADER_LEN + msg_len
     return items
-
-
-def _default_zero_copy_enc_hook(val: Any) -> Any:
-    """Fallback encoder hook for Pydantic models, Protobuf messages, Arrow tables, and Polars DataFrames."""
-    model_dump = getattr(val, "model_dump", None)
-    if callable(model_dump):
-        return model_dump(mode="json")
-    to_pylist = getattr(val, "to_pylist", None)
-    if callable(to_pylist):
-        return to_pylist()
-    to_dicts = getattr(val, "to_dicts", None)
-    if callable(to_dicts):
-        return to_dicts()
-    msg = f"Object of type {type(val).__name__} is not serializable"
-    raise TypeError(msg)
 
 
 class TypeAdapterPlan(msgspec.Struct, frozen=True, gc=False):
@@ -532,3 +467,68 @@ class ZeroCopyCodecRegistry:
             json_encoder=msgspec.json.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
             msgpack_encoder=msgspec.msgpack.Encoder(enc_hook=_default_zero_copy_enc_hook).encode,
         )
+
+
+class _ThreadLocalArena(threading.local):
+    """Per-worker-thread reusable bytearray buffers for zero-copy response and gRPC LPM encoding."""
+
+    def __init__(self) -> None:
+        self.json_buf = bytearray(4096)
+        self.msgpack_buf = bytearray(4096)
+        self.grpc_buf = bytearray(4096)
+        self.json_encoder: msgspec.json.Encoder | None = None
+        self.msgpack_encoder: msgspec.msgpack.Encoder | None = None
+
+
+_ARENA = _ThreadLocalArena()
+
+
+def _get_thread_json_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.json.Encoder:
+    """Return the thread-local msgspec JSON Encoder."""
+    enc = _ARENA.json_encoder
+    if enc is None:
+        enc = msgspec.json.Encoder(enc_hook=enc_hook)
+        _ARENA.json_encoder = enc
+    return enc
+
+
+def _get_thread_msgpack_encoder(enc_hook: Callable[[Any], Any]) -> msgspec.msgpack.Encoder:
+    """Return the thread-local msgspec MsgPack Encoder."""
+    enc = _ARENA.msgpack_encoder
+    if enc is None:
+        enc = msgspec.msgpack.Encoder(enc_hook=enc_hook)
+        _ARENA.msgpack_encoder = enc
+    return enc
+
+
+def _acquire_writable_grpc_buf(target_buf: bytearray | None) -> bytearray:
+    """Return a writable bytearray with at least 5 header bytes, rotating the thread-local buffer if locked."""
+    if target_buf is not None:
+        if len(target_buf) < GRPC_LPM_HEADER_LEN:
+            target_buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(target_buf)))
+        return target_buf
+    buf = _ARENA.grpc_buf
+    try:
+        if len(buf) < GRPC_LPM_HEADER_LEN:
+            buf.extend(b"\x00" * (GRPC_LPM_HEADER_LEN - len(buf)))
+        else:
+            del buf[GRPC_LPM_HEADER_LEN:]
+    except BufferError:
+        buf = bytearray(GRPC_LPM_HEADER_LEN)
+        _ARENA.grpc_buf = buf
+    return buf
+
+
+def _default_zero_copy_enc_hook(val: Any) -> Any:
+    """Fallback encoder hook for Pydantic models, Protobuf messages, Arrow tables, and Polars DataFrames."""
+    model_dump = getattr(val, "model_dump", None)
+    if callable(model_dump):
+        return model_dump(mode="json")
+    to_pylist = getattr(val, "to_pylist", None)
+    if callable(to_pylist):
+        return to_pylist()
+    to_dicts = getattr(val, "to_dicts", None)
+    if callable(to_dicts):
+        return to_dicts()
+    msg = f"Object of type {type(val).__name__} is not serializable"
+    raise TypeError(msg)
