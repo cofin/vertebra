@@ -90,7 +90,7 @@ const angularRuntime = vi.hoisted(() => {
         }
       };
       runner();
-      return { destroy: () => {} };
+      return { destroy: () => undefined };
     },
     untracked<T>(fn: () => T): T {
       const prev = trackingEnabled;
@@ -262,7 +262,7 @@ describe("Angular, HTMX, and Vite adapters", () => {
     it("scopes headers and Content-Type for GET, JSON POST, multipart/form-data, and malformed events", () => {
       const doc = new EventTarget();
       vi.stubGlobal("document", doc);
-      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
       initHtmx({
         baseURL: "http://api.test",
@@ -386,7 +386,7 @@ describe("Angular, HTMX, and Vite adapters", () => {
     });
 
     it("falls back to frozen empty route exports when manifest server is unreachable", async () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       const mockFetch = vi.mocked(fetch);
       mockFetch.mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"));
 
@@ -406,7 +406,7 @@ describe("Angular, HTMX, and Vite adapters", () => {
 
     it("polls version on interval, cleans up timer on close, and filters handleHotUpdate to .py files", async () => {
       vi.useFakeTimers();
-      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
 
       const mockFetch = vi.mocked(fetch);
       mockFetch

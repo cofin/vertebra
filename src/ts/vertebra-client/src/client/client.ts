@@ -97,7 +97,9 @@ class HttpClient {
         if (!response.ok) {
           if (shouldRetryStatus(req, attempt, response.status)) {
             const delay = parseRetryDelay(response, req.initialDelay, attempt);
-            void response.body?.cancel().catch(() => {});
+            void response.body?.cancel().catch(() => {
+              // Body stream may already be locked or closed before retry.
+            });
             await sleep(delay, options.signal);
             continue;
           }
@@ -281,7 +283,9 @@ class HttpClient {
     if (this.config.getAccessToken && !reqHeaders.has("authorization")) {
       return response;
     }
-    void response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {
+      // Body stream may already be locked or closed before auth retry.
+    });
     signal.throwIfAborted();
     return fetchAttempt(reqHeaders);
   }
@@ -414,7 +418,7 @@ async function waitForSignal<T>(value: T | PromiseLike<T>, signal: AbortSignal):
   if (typeof (value as PromiseLike<T> | null | undefined)?.then !== "function") {
     return value as T;
   }
-  let abort = () => {};
+  let abort: (() => void) | undefined;
   const canceled = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
@@ -422,7 +426,9 @@ async function waitForSignal<T>(value: T | PromiseLike<T>, signal: AbortSignal):
   try {
     return await Promise.race([value, canceled]);
   } finally {
-    signal.removeEventListener("abort", abort);
+    if (abort) {
+      signal.removeEventListener("abort", abort);
+    }
   }
 }
 

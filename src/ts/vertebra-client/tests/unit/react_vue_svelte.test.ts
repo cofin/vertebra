@@ -10,12 +10,15 @@ interface Deferred<T> {
 }
 
 function createDeferred<T>(): Deferred<T> {
-  let resolveFn: (value: T) => void = () => {};
-  let rejectFn: (reason?: unknown) => void = () => {};
+  let resolveFn: ((value: T) => void) | undefined;
+  let rejectFn: ((reason?: unknown) => void) | undefined;
   const promise = new Promise<T>((resolve, reject) => {
     resolveFn = resolve;
     rejectFn = reject;
   });
+  if (!resolveFn || !rejectFn) {
+    throw new Error("Promise executor did not initialize deferred handlers");
+  }
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
 

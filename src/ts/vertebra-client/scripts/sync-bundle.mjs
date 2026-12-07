@@ -27,5 +27,3 @@ for (const relPath of requiredArtifacts) {
     process.exit(1);
   }
 }
-
-console.log(`Synced ${distDir} -> ${pythonBundleDir}`);

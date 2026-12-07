@@ -198,7 +198,7 @@ describe("HttpClient", () => {
 
   it("coalesces concurrent and late unauthorized requests into one refresh", async () => {
     let token = "old";
-    let releaseLate: (response: Response) => void = () => {};
+    let releaseLate: ((response: Response) => void) | undefined;
     const onUnauthorized = vi.fn(async () => {
       token = "new";
       return true;
@@ -225,6 +225,7 @@ describe("HttpClient", () => {
 
     const late = authenticated.call("GET", "/late");
     await expect(authenticated.call("GET", "/first")).resolves.toBe("ok");
+    if (!releaseLate) throw new Error("expected late response resolver");
     releaseLate(new Response(null, { status: 401 }));
     await expect(late).resolves.toBe("ok");
     expect(onUnauthorized).toHaveBeenCalledOnce();
@@ -255,7 +256,7 @@ describe("HttpClient", () => {
 
   it("refreshes the token actually rejected after a delayed credential read", async () => {
     let token = "first";
-    let release: (value: string) => void = () => {};
+    let release: ((value: string) => void) | undefined;
     const delayed = new Promise<string>((resolve) => {
       release = resolve;
     });
@@ -273,6 +274,7 @@ describe("HttpClient", () => {
 
     const slow = client.call("GET", "/slow");
     await expect(client.call("GET", "/fast")).resolves.toBe("ok");
+    if (!release) throw new Error("expected delayed credential resolver");
     release(token);
     await expect(slow).resolves.toBe("ok");
     expect(refresh).toHaveBeenCalledTimes(2);
@@ -280,7 +282,7 @@ describe("HttpClient", () => {
 
   it("lets a caller abort during a shared refresh and avoids replay after logout", async () => {
     let token: string | null = "old";
-    let complete: (refreshed: boolean) => void = () => {};
+    let complete: ((refreshed: boolean) => void) | undefined;
     const refreshing = new Promise<boolean>((resolve) => {
       complete = resolve;
     });
@@ -303,6 +305,7 @@ describe("HttpClient", () => {
     signal.abort(stop);
     await stopped;
     token = null;
+    if (!complete) throw new Error("expected refresh resolver");
     complete(true);
     await active;
     expect(mockFetch).toHaveBeenCalledTimes(2);
@@ -563,7 +566,7 @@ describe("initHtmx", () => {
   it("logs htmx:responseError details to console.error", () => {
     const doc = new EventTarget();
     vi.stubGlobal("document", doc);
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
     initHtmx({ baseURL: "http://api.test" });
 
