@@ -753,7 +753,7 @@ impl PostgresConnection {
         let mut prefetched_frames = VecDeque::new();
         let mut prefetched_bytes = 0usize;
 
-        if let Err(err) = drive_duplex_write_and_single_flush(
+        let write_res = drive_duplex_write_and_single_flush(
             &mut self.stream,
             &outbound,
             &mut self.read_buf,
@@ -761,11 +761,8 @@ impl PostgresConnection {
             &mut prefetched_bytes,
             batch.limits.max_result_bytes,
         )
-        .await
-        {
-            self.mark_closed();
-            return Err(err);
-        }
+        .await;
+        self.close_on_err(write_res)?;
 
         Ok(SubmittedPipeline {
             ops: planned_ops,

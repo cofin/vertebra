@@ -694,33 +694,26 @@ async fn execute_portal_batch_on_conn(
     frontend::sync(&mut conn.write_buf);
 
     conn.set_exchange_state(ExchangeState::InExtendedExchange);
-    if let Err(err) = conn.stream.write_all(&conn.write_buf).await {
-        conn.write_buf.clear();
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "Portal Execute write failed: {err}"
-        )));
-    }
+    let write_res = conn
+        .stream
+        .write_all(&conn.write_buf)
+        .await
+        .map_err(|err| PostgresError::Transport(format!("Portal Execute write failed: {err}")));
     conn.write_buf.clear();
-    if let Err(err) = conn.stream.flush().await {
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "Portal Execute flush failed: {err}"
-        )));
-    }
+    conn.close_on_err(write_res)?;
+    let flush_res = conn
+        .stream
+        .flush()
+        .await
+        .map_err(|err| PostgresError::Transport(format!("Portal Execute flush failed: {err}")));
+    conn.close_on_err(flush_res)?;
 
     let mut rows = Vec::new();
     let mut approx_bytes = 0usize;
 
     loop {
-        let msg = match read_message(&mut conn.stream, &mut conn.read_buf, None).await {
-            Ok(m) => m,
-            Err(err) => {
-                conn.exchange_state = ExchangeState::Idle;
-                conn.mark_closed();
-                return Err(err);
-            }
-        };
+        let msg = read_message(&mut conn.stream, &mut conn.read_buf, None).await;
+        let msg = conn.close_on_err(msg)?;
 
         match msg {
             Message::DataRow(body) => {
@@ -730,18 +723,9 @@ async fn execute_portal_batch_on_conn(
                 let mut idx = 0usize;
                 let mut decode_failure: Option<PostgresError> = None;
 
-                loop {
-                    let range_opt = match ranges.next() {
-                        Ok(Some(r)) => r,
-                        Ok(None) => break,
-                        Err(e) => {
-                            conn.exchange_state = ExchangeState::Idle;
-                            conn.mark_closed();
-                            return Err(PostgresError::Protocol(format!(
-                                "malformed Portal DataRow range: {e}"
-                            )));
-                        }
-                    };
+                while let Some(range_opt) = conn.close_on_err(ranges.next().map_err(|e| {
+                    PostgresError::Protocol(format!("malformed Portal DataRow range: {e}"))
+                }))? {
                     let Some(col) = columns.get(idx) else {
                         conn.exchange_state = ExchangeState::Idle;
                         conn.mark_closed();
@@ -797,24 +781,14 @@ async fn execute_portal_batch_on_conn(
                 return Ok((rows, false, String::new(), 0));
             }
             Message::CommandComplete(body) => {
-                let tag = match body.tag() {
-                    Ok(t) => t.to_owned(),
-                    Err(e) => {
-                        conn.exchange_state = ExchangeState::Idle;
-                        conn.mark_closed();
-                        return Err(PostgresError::Protocol(format!(
+                let tag = conn
+                    .close_on_err(body.tag().map_err(|e| {
+                        PostgresError::Protocol(format!(
                             "invalid Portal CommandComplete tag UTF-8: {e}"
-                        )));
-                    }
-                };
-                let affected_rows = match parse_command_tag_affected_rows(&tag) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        conn.exchange_state = ExchangeState::Idle;
-                        conn.mark_closed();
-                        return Err(err);
-                    }
-                };
+                        ))
+                    }))?
+                    .to_owned();
+                let affected_rows = conn.close_on_err(parse_command_tag_affected_rows(&tag))?;
                 drain_until_ready_for_query(conn).await?;
                 finish_completed_portal_on_conn(conn, portal_name, scope).await?;
                 return Ok((rows, true, tag, affected_rows));
@@ -825,14 +799,8 @@ async fn execute_portal_batch_on_conn(
                 return Ok((rows, true, String::new(), 0));
             }
             Message::ErrorResponse(body) => {
-                let server_err = match parse_error_response(&body) {
-                    Ok(s) => PostgresError::Server(s),
-                    Err(err) => {
-                        conn.exchange_state = ExchangeState::Idle;
-                        conn.mark_closed();
-                        return Err(err);
-                    }
-                };
+                let server_err =
+                    PostgresError::Server(conn.close_on_err(parse_error_response(&body))?);
                 let _ = drain_until_ready_for_query(conn).await;
                 let _ = close_and_rollback_portal_on_conn(conn, portal_name, scope, false).await;
                 return Err(server_err);
@@ -902,20 +870,19 @@ async fn send_close_portal(
         .map_err(|e| PostgresError::Protocol(format!("failed to encode Close(P): {e}")))?;
     frontend::sync(&mut conn.write_buf);
     conn.set_exchange_state(ExchangeState::InExtendedExchange);
-    if let Err(err) = conn.stream.write_all(&conn.write_buf).await {
-        conn.write_buf.clear();
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "Close(P) write failed: {err}"
-        )));
-    }
+    let write_res = conn
+        .stream
+        .write_all(&conn.write_buf)
+        .await
+        .map_err(|err| PostgresError::Transport(format!("Close(P) write failed: {err}")));
     conn.write_buf.clear();
-    if let Err(err) = conn.stream.flush().await {
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "Close(P) flush failed: {err}"
-        )));
-    }
+    conn.close_on_err(write_res)?;
+    let flush_res = conn
+        .stream
+        .flush()
+        .await
+        .map_err(|err| PostgresError::Transport(format!("Close(P) flush failed: {err}")));
+    conn.close_on_err(flush_res)?;
     drain_until_ready_for_query(conn).await
 }
 
@@ -1283,19 +1250,11 @@ async fn execute_select_to_arrow_on_conn(
                     }
                     saw_portal_describe = true;
                     row_ctx = conn.codec_context();
-                    let portal_cols = match parse_row_description(&body) {
-                        Ok(cols) => cols,
-                        Err(err) => {
-                            conn.mark_closed();
-                            return Err(err);
-                        }
-                    };
-                    if let Err(err) =
-                        validate_negotiated_result_formats(&portal_cols, &result_formats)
-                    {
-                        conn.mark_closed();
-                        return Err(err);
-                    }
+                    let portal_cols = conn.close_on_err(parse_row_description(&body))?;
+                    conn.close_on_err(validate_negotiated_result_formats(
+                        &portal_cols,
+                        &result_formats,
+                    ))?;
                     expected_col_count = portal_cols.len();
                     let col_names: Vec<String> =
                         portal_cols.iter().map(|c| c.name.clone()).collect();
@@ -1360,12 +1319,11 @@ async fn execute_select_to_arrow_on_conn(
                     let buffer = body.buffer();
                     let mut ranges = body.ranges();
                     let mut fields: Vec<Option<&[u8]>> = Vec::with_capacity(expected_col_count);
-                    while let Some(range_opt) = ranges.next().map_err(|e| {
-                        conn.mark_closed();
+                    while let Some(range_opt) = conn.close_on_err(ranges.next().map_err(|e| {
                         PostgresError::Protocol(format!(
                             "malformed DataRow field range in select_to_arrow: {e}"
                         ))
-                    })? {
+                    }))? {
                         if fields.len() >= expected_col_count {
                             conn.mark_closed();
                             return Err(PostgresError::Protocol(format!(
@@ -1408,13 +1366,12 @@ async fn execute_select_to_arrow_on_conn(
                 }
             }
             Message::CommandComplete(body) => {
-                let tag = body.tag().map_err(|e| {
-                    conn.mark_closed();
+                let tag = conn.close_on_err(body.tag().map_err(|e| {
                     PostgresError::Protocol(format!(
                         "invalid select_to_arrow CommandComplete UTF-8: {e}"
                     ))
-                })?;
-                let _ = parse_command_tag_affected_rows(tag).inspect_err(|_| conn.mark_closed())?;
+                }))?;
+                let _ = conn.close_on_err(parse_command_tag_affected_rows(tag))?;
                 if is_ddl_or_cache_clear_tag(tag) {
                     conn.statement_descriptions.clear();
                     conn.statement_cache.invalidate_all();
@@ -1427,37 +1384,26 @@ async fn execute_select_to_arrow_on_conn(
             Message::CloseComplete => {}
             Message::NoticeResponse(_) => {}
             Message::ParameterStatus(body) => {
-                if let Err(err) = conn.handle_parameter_status_frame(&body) {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                let res = conn.handle_parameter_status_frame(&body);
+                conn.close_on_err(res)?;
             }
             Message::NotificationResponse(body) => {
-                if let Err(err) = conn.handle_notification_frame(&body) {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                let res = conn.handle_notification_frame(&body);
+                conn.close_on_err(res)?;
             }
-            Message::ErrorResponse(body) => match parse_error_response(&body) {
-                Ok(srv) => {
-                    if first_server_err.is_none() {
-                        first_server_err = Some(PostgresError::Server(srv));
-                    }
-                    writer_opt = None;
-                    builder_opt = None;
-                    conn.unnamed_statement_valid = false;
-                    conn.statement_descriptions.remove(sql);
+            Message::ErrorResponse(body) => {
+                let srv = conn.close_on_err(parse_error_response(&body))?;
+                if first_server_err.is_none() {
+                    first_server_err = Some(PostgresError::Server(srv));
                 }
-                Err(err) => {
-                    conn.mark_closed();
-                    return Err(err);
-                }
-            },
+                writer_opt = None;
+                builder_opt = None;
+                conn.unnamed_statement_valid = false;
+                conn.statement_descriptions.remove(sql);
+            }
             Message::ReadyForQuery(body) => {
                 conn.set_exchange_state(ExchangeState::Idle);
-                let status = TransactionStatus::from_wire_tag(body.status()).inspect_err(|_| {
-                    conn.mark_closed();
-                })?;
+                let status = conn.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                 conn.set_transaction_status_from_wire(status);
                 conn.deadline_wire_started = false;
 
@@ -1538,9 +1484,7 @@ async fn describe_statement_preflight(
             }
             Message::ParameterDescription(body) => {
                 if first_server_err.is_none() {
-                    let oids = parse_parameter_description(&body).inspect_err(|_| {
-                        conn.mark_closed();
-                    })?;
+                    let oids = conn.close_on_err(parse_parameter_description(&body))?;
                     if oids.len() != param_oids.len() {
                         conn.mark_closed();
                         return Err(PostgresError::Protocol(format!(
@@ -1555,9 +1499,7 @@ async fn describe_statement_preflight(
             }
             Message::RowDescription(body) => {
                 if first_server_err.is_none() {
-                    let cols = parse_row_description(&body).inspect_err(|_| {
-                        conn.mark_closed();
-                    })?;
+                    let cols = conn.close_on_err(parse_row_description(&body))?;
                     desc_columns = cols;
                     saw_row_desc_or_nodata = true;
                 }
@@ -1568,36 +1510,25 @@ async fn describe_statement_preflight(
                     saw_row_desc_or_nodata = true;
                 }
             }
-            Message::ErrorResponse(body) => match parse_error_response(&body) {
-                Ok(srv) => {
-                    if first_server_err.is_none() {
-                        first_server_err = Some(PostgresError::Server(srv));
-                    }
-                    conn.unnamed_statement_valid = false;
+            Message::ErrorResponse(body) => {
+                let srv = conn.close_on_err(parse_error_response(&body))?;
+                if first_server_err.is_none() {
+                    first_server_err = Some(PostgresError::Server(srv));
                 }
-                Err(err) => {
-                    conn.mark_closed();
-                    return Err(err);
-                }
-            },
+                conn.unnamed_statement_valid = false;
+            }
             Message::NoticeResponse(_) => {}
             Message::ParameterStatus(body) => {
-                if let Err(err) = conn.handle_parameter_status_frame(&body) {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                let res = conn.handle_parameter_status_frame(&body);
+                conn.close_on_err(res)?;
             }
             Message::NotificationResponse(body) => {
-                if let Err(err) = conn.handle_notification_frame(&body) {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                let res = conn.handle_notification_frame(&body);
+                conn.close_on_err(res)?;
             }
             Message::ReadyForQuery(body) => {
                 conn.set_exchange_state(ExchangeState::Idle);
-                let status = TransactionStatus::from_wire_tag(body.status()).inspect_err(|_| {
-                    conn.mark_closed();
-                })?;
+                let status = conn.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                 conn.set_transaction_status_from_wire(status);
                 if let Some(err) = first_server_err {
                     conn.deadline_wire_started = false;
@@ -2453,20 +2384,15 @@ async fn send_portal_execute_on_conn(
         .map_err(|e| PostgresError::Protocol(format!("failed to encode Execute frame: {e}")))?;
     frontend::sync(&mut conn.write_buf);
     conn.set_exchange_state(ExchangeState::InExtendedExchange);
-    if let Err(err) = conn.stream.write_all(&conn.write_buf).await {
-        conn.write_buf.clear();
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "ArrowPortalStream Execute write failed: {err}"
-        )));
-    }
+    let write_res = conn.stream.write_all(&conn.write_buf).await.map_err(|err| {
+        PostgresError::Transport(format!("ArrowPortalStream Execute write failed: {err}"))
+    });
     conn.write_buf.clear();
-    if let Err(err) = conn.stream.flush().await {
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "ArrowPortalStream Execute flush failed: {err}"
-        )));
-    }
+    conn.close_on_err(write_res)?;
+    let flush_res = conn.stream.flush().await.map_err(|err| {
+        PostgresError::Transport(format!("ArrowPortalStream Execute flush failed: {err}"))
+    });
+    conn.close_on_err(flush_res)?;
     Ok(())
 }
 

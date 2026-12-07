@@ -2531,21 +2531,17 @@ pub(crate) async fn abort_copy_in_on_connection(
     })
     .await;
     conn.write_buf.clear();
-    match write_res {
-        Ok(Ok(())) => conn.drain_to_ready_for_query_until(Some(deadline)).await,
-        Ok(Err(e)) => {
-            conn.mark_closed();
-            Err(PostgresError::Transport(format!(
-                "CopyFail write failed: {e}"
-            )))
-        }
-        Err(_) => {
-            conn.mark_closed();
-            Err(PostgresError::Transport(
-                "CopyFail write timed out".to_string(),
-            ))
-        }
-    }
+    let write_res = match write_res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(PostgresError::Transport(format!(
+            "CopyFail write failed: {e}"
+        ))),
+        Err(_) => Err(PostgresError::Transport(
+            "CopyFail write timed out".to_string(),
+        )),
+    };
+    conn.close_on_err(write_res)?;
+    conn.drain_to_ready_for_query_until(Some(deadline)).await
 }
 
 const QUALIFIED_COPY_COLUMNS_SQL: &str = "SELECT n.nspname, c.oid, a.attname, a.atttypid, a.atttypmod, a.attnum \
