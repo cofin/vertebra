@@ -19,6 +19,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.planning import PlanNode, PlanTree, WorkflowPlanner
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.workflow import (
+    Workflow,
     WorkflowAction,
     WorkflowEngine,
     WorkflowLiveState,
@@ -27,6 +28,7 @@ from vertebra.agent.workflow import (
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
     WorkflowReservation,
+    WorkflowStep,
 )
 from vertebra.agent.workflow_store import (
     MemoryWorkflowCheckpointStore,
@@ -1003,3 +1005,71 @@ async def test_prepare_error_surfaces_after_earlier_steps_finish(owner: AgentCon
 def test_max_concurrent_steps_must_be_positive(limit: int) -> None:
     with pytest.raises(ValueError, match="max_concurrent_steps"):
         WorkflowEngine(max_concurrent_steps=limit)
+
+
+@pytest.mark.anyio
+async def test_plantree_decomposition_and_checkpoint() -> None:
+    """Verify hierarchical task decomposition, readiness, and checkpoint round-trip."""
+    tree = PlanTree(root_id="goal_project")
+    root = PlanNode(id="goal_project", title="Build Web Application", description="Root goal")
+    tree.add_node(root)
+
+    subtask_db = PlanNode(id="task_db", title="Setup Database Schema")
+    subtask_api = PlanNode(id="task_api", title="Implement REST Endpoints", depends_on=("task_db",))
+    subtask_ui = PlanNode(id="task_ui", title="Implement Frontend Views", depends_on=("task_api",))
+
+    tree.expand_subtasks("goal_project", (subtask_db, subtask_api, subtask_ui))
+
+    ready = tree.ready_nodes()
+    assert len(ready) == 1
+    assert ready[0].id == "task_db"
+
+    tree.mark_running("task_db")
+    tree.mark_completed("task_db", output={"tables": ["users", "orders"]})
+
+    ready2 = tree.ready_nodes()
+    assert len(ready2) == 1
+    assert ready2[0].id == "task_api"
+
+    checkpoint_bytes = tree.to_checkpoint_bytes()
+    restored_tree = PlanTree.from_checkpoint_bytes(checkpoint_bytes)
+    assert restored_tree.root_id == "goal_project"
+    restored_node = restored_tree.get_node("task_db")
+    assert restored_node is not None
+    assert restored_node.status == "completed"
+    assert restored_node.output == {"tables": ["users", "orders"]}
+
+    wf = tree.to_workflow()
+    assert len(wf.steps) >= 3
+
+    ergonomic = PlanTree(root_goal="Fulfill enterprise order")
+    validate = ergonomic.add_step("validate-inventory", description="Verify warehouse stock")
+    ship = ergonomic.add_step("create-shipment", description="Book carrier label", depends_on=(validate.id,))
+    assert validate.parent_id == "root"
+    assert ship.depends_on == ("validate-inventory",)
+    assert [node.id for node in ergonomic.ready_nodes()] == ["validate-inventory"]
+
+    ergonomic.mark_completed("validate-inventory", output={"ok": True})
+    assert [node.id for node in ergonomic.ready_nodes()] == ["create-shipment"]
+
+    ergonomic.mark_completed("create-shipment", output={"shipped": True})
+    root_after = ergonomic.get_node("root")
+    assert root_after is not None and root_after.status == "completed"
+    assert ergonomic.ready_nodes() == []
+
+    ergonomic_wf = ergonomic.to_workflow()
+    assert set(ergonomic_wf.steps) == {"validate-inventory", "create-shipment"}
+
+    declarative = Workflow(
+        name="order-fulfillment",
+        steps=[
+            WorkflowStep(name="validate", fn=lambda ctx: {"ok": True}),
+            WorkflowStep(
+                name="ship",
+                depends_on=("validate",),
+                fn=lambda ctx: {"shipped": ctx.get_output("validate")["ok"]},
+            ),
+        ],
+    )
+    dec_ctx = await WorkflowEngine().run(declarative)
+    assert dec_ctx.get_output("ship") == {"shipped": True}
