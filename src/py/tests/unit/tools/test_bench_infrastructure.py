@@ -162,7 +162,7 @@ def test_ft_env_prefers_315t_before_314t(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "3.15t" in env["LD_LIBRARY_PATH"]
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 
 
 @pytest.mark.parametrize(
