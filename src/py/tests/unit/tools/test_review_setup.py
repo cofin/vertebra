@@ -1,8 +1,11 @@
 """Unit tests for review infrastructure setup validator, router, and ledger checker."""
 
+import io
 import stat
+import tomllib
 from pathlib import Path
 
+import msgspec
 import pytest
 from tools.scripts.review_setup import (
     LedgerValidator,
@@ -10,6 +13,7 @@ from tools.scripts.review_setup import (
     ReviewManifest,
     ReviewRouter,
     ReviewSetupValidator,
+    main,
 )
 
 
@@ -657,3 +661,84 @@ def test_python_imports_catches_naming_violations(tmp_path: Path) -> None:
     assert any("VertebraSampleConfig" in i.message for i in issues)
     assert any("PostgresVtbDialect" in i.message for i in issues)
     assert any("NativeSampleBroker" in i.message for i in issues)
+
+
+def test_validator_raises_on_broken_areas_toml(tmp_path: Path) -> None:
+    """Verify ReviewSetupValidator raises on invalid TOML or manifest schema errors."""
+    repo = build_minimal_review_tree(tmp_path)
+    areas_path = repo / ".agents/skills/review-core/references/areas.toml"
+    areas_path.write_text("schema_version = [broken\n", encoding="utf-8")
+
+    with pytest.raises(tomllib.TOMLDecodeError):
+        ReviewSetupValidator(repo)
+
+    areas_path.write_text('schema_version = "not-an-int"\n', encoding="utf-8")
+    with pytest.raises(msgspec.ValidationError):
+        ReviewSetupValidator(repo)
+
+
+def test_markdown_document_normalizes_yaml_dates_to_iso_strings(tmp_path: Path) -> None:
+    """Verify MarkdownDocument.parse converts unquoted YAML dates and datetimes to ISO strings."""
+    md_file = tmp_path / "dates.md"
+    md_file.write_text(
+        "---\n"
+        "title: Dated Doc\n"
+        "created: 2026-12-06\n"
+        "updated: 2026-12-06T03:45:00Z\n"
+        "verified:\n"
+        "  - by: agent\n"
+        "    at: 2026-12-06\n"
+        "---\n\n"
+        "# Dated Doc\n",
+        encoding="utf-8",
+    )
+    doc = MarkdownDocument.parse(md_file)
+    assert doc.frontmatter["created"] == "2026-12-06"
+    assert doc.frontmatter["updated"] == "2026-12-06T03:45:00Z"
+    assert doc.frontmatter["verified"] == [{"by": "agent", "at": "2026-12-06"}]
+
+
+def test_cli_validate_route_and_ledger_subcommands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify argparse CLI subcommands preserve flags, output format, and exit codes."""
+    repo = build_minimal_review_tree(tmp_path)
+
+    assert main([]) == 0
+    help_out = capsys.readouterr()
+    assert "validate" in help_out.out
+    assert "route" in help_out.out
+    assert "ledger" in help_out.out
+
+    assert main(["validate", "--rules", "bundles,privacy", "--repo-root", str(repo)]) == 0
+    assert capsys.readouterr().err == ""
+
+    assert main(["route", "--base", "HEAD"]) == 0
+    _ = capsys.readouterr()
+
+    monkeypatch.chdir(repo)
+    assert main(["validate", "--rules", "bundles,privacy"]) == 0
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("src/rs/channel.rs\n"))
+    assert main(["route", "--files"]) == 0
+    routed_out = capsys.readouterr().out
+    assert routed_out == "[runtime-ipc:rings]\n  src/rs/channel.rs\n"
+
+    assert main(["ledger"]) == 1
+    assert "Usage:" in capsys.readouterr().err
+
+    ledger_path = repo / "finding-ledger.md"
+    ledger_path.write_text(
+        "### RT-01 · minor · src/rs/channel.rs:L1-L1\n"
+        "- **Finding**: Minor note.\n"
+        "- **Evidence**: Line 1.\n"
+        "- **Fix**: Keep clean.\n"
+        "- **Confidence**: verified\n"
+        "- **Status**: open\n",
+        encoding="utf-8",
+    )
+    assert main(["ledger", str(ledger_path)]) == 0
+    assert capsys.readouterr().err == ""

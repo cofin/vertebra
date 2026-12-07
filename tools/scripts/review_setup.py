@@ -5,17 +5,20 @@ shared checklists, false-positive catalogs, OKF knowledge bundles, privacy
 hygiene, and finding ledgers according to vertebra review infrastructure specs.
 """
 
+import argparse
 import ast
+import datetime
 import fnmatch
 import os
 import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import msgspec
+import yaml
 
 __all__: list[str] = [
     "AgentPolicy",
@@ -138,7 +141,9 @@ class MarkdownDocument(msgspec.Struct, frozen=True, gc=False):
                     break
                 yaml_lines.append(line)
                 idx += 1
-            frontmatter = cls._parse_simple_yaml(yaml_lines)
+            loaded = yaml.safe_load("\n".join(yaml_lines))
+            if isinstance(loaded, dict):
+                frontmatter = {str(key): _normalize_yaml_value(value) for key, value in loaded.items()}
 
         body_lines = lines[body_start_line:]
         body = "\n".join(body_lines)
@@ -207,113 +212,29 @@ class MarkdownDocument(msgspec.Struct, frozen=True, gc=False):
             total_lines=total_lines,
         )
 
-    @classmethod
-    def _parse_simple_yaml(cls, lines: list[str]) -> dict[str, object]:
-        """Parse YAML scalars, booleans, nested mappings, and lists without external dependencies."""
-        result: dict[str, object] = {}
-        current_top_key: str | None = None
-        current_list: list[object] | None = None
-        current_dict: dict[str, object] | None = None
-        current_list_item_dict: dict[str, object] | None = None
 
-        for line in lines:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
+def _normalize_yaml_value(value: object) -> object:
+    """Convert YAML date and datetime scalars back to ISO strings recursively."""
+    if isinstance(value, datetime.datetime):
+        return value.isoformat().replace("+00:00", "Z")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _normalize_yaml_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalize_yaml_value(item) for item in value]
+    return value
 
-            indent = len(line) - len(line.lstrip(" "))
 
-            if indent == 0 and not stripped.startswith("- "):
-                if current_top_key is not None:
-                    if current_list is not None:
-                        result[current_top_key] = current_list
-                    elif current_dict is not None:
-                        result[current_top_key] = current_dict
-                current_top_key = None
-                current_list = None
-                current_dict = None
-                current_list_item_dict = None
-
-                if ":" in stripped:
-                    key, rest = stripped.split(":", 1)
-                    key = key.strip()
-                    rest = rest.strip()
-                    if not rest:
-                        current_top_key = key
-                    elif rest.startswith("[") and rest.endswith("]"):
-                        inner = rest[1:-1].strip()
-                        if not inner:
-                            result[key] = []
-                        else:
-                            result[key] = [cls._parse_scalar(item.strip()) for item in inner.split(",")]
-                    else:
-                        result[key] = cls._parse_scalar(rest)
-                continue
-
-            if current_top_key is None:
-                continue
-
-            if stripped.startswith("- "):
-                if current_list is None:
-                    current_list = []
-                item_str = stripped[2:].strip()
-                if ":" in item_str and not (
-                    (item_str.startswith('"') and item_str.endswith('"'))
-                    or (item_str.startswith("'") and item_str.endswith("'"))
-                ):
-                    ik, iv = item_str.split(":", 1)
-                    current_list_item_dict = {ik.strip(): cls._parse_scalar(iv.strip())}
-                    current_list.append(current_list_item_dict)
-                else:
-                    current_list_item_dict = None
-                    current_list.append(cls._parse_scalar(item_str))
-                continue
-
-            if ":" in stripped:
-                ik, iv = stripped.split(":", 1)
-                ik = ik.strip()
-                iv = iv.strip()
-                parsed_val = cls._parse_scalar(iv)
-                if current_list_item_dict is not None:
-                    current_list_item_dict[ik] = parsed_val
-                else:
-                    if current_dict is None:
-                        current_dict = {}
-                    current_dict[ik] = parsed_val
-
-        if current_top_key is not None:
-            if current_list is not None:
-                result[current_top_key] = current_list
-            elif current_dict is not None:
-                result[current_top_key] = current_dict
-            else:
-                result[current_top_key] = []
-
-        return result
-
-    @classmethod
-    def _parse_scalar(cls, val: str) -> object:
-        """Parse primitive scalar types from string."""
-        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-            return val[1:-1]
-        lower = val.lower()
-        if lower == "true":
+def _matches_any(path: str, patterns: Sequence[str]) -> bool:
+    """Check if path matches any glob pattern."""
+    for pat in patterns:
+        cleaned_pat = _strip_leading_dot_slash(pat)
+        if fnmatch.fnmatch(path, cleaned_pat):
             return True
-        if lower == "false":
-            return False
-        if lower in ("null", "~"):
-            return None
-        if not (val.startswith("0") and len(val) > 1):
-            try:
-                return int(val)
-            except ValueError:
-                pass
-        if "." in val:
-            try:
-                return float(val)
-            except ValueError:
-                pass
-        return val
+        if cleaned_pat.endswith("/**") and (path.startswith(cleaned_pat[:-3] + "/") or path == cleaned_pat[:-3]):
+            return True
+    return False
 
 
 class ReviewRouter:
@@ -335,7 +256,7 @@ class ReviewRouter:
                 continue
             matched_area_paths: list[str] = []
             for path in normalized_paths:
-                if self._matches_any(path, area.paths):
+                if _matches_any(path, area.paths):
                     matched_area_paths.append(path)
                     any_code_matched = True
 
@@ -349,7 +270,7 @@ class ReviewRouter:
                 for shard in area.shards:
                     shard_key = f"{area_name}:{shard.name}"
                     for path in matched_area_paths:
-                        if self._matches_any(path, shard.paths):
+                        if _matches_any(path, shard.paths):
                             routed.setdefault(shard_key, []).append(path)
                             assigned_to_shard.add(path)
                 unsharded = [p for p in matched_area_paths if p not in assigned_to_shard]
@@ -362,17 +283,6 @@ class ReviewRouter:
                     routed[area_name] = list(normalized_paths)
 
         return routed
-
-    @staticmethod
-    def _matches_any(path: str, patterns: Sequence[str]) -> bool:
-        """Check if path matches any glob pattern."""
-        for pat in patterns:
-            cleaned_pat = _strip_leading_dot_slash(pat)
-            if fnmatch.fnmatch(path, cleaned_pat):
-                return True
-            if cleaned_pat.endswith("/**") and (path.startswith(cleaned_pat[:-3] + "/") or path == cleaned_pat[:-3]):
-                return True
-        return False
 
 
 class LedgerFinding(msgspec.Struct, frozen=True, gc=False):
@@ -600,48 +510,29 @@ class ReviewSetupValidator:
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
         self._manifest_path = repo_root / ".agents/skills/review-core/references/areas.toml"
-        self._manifest: ReviewManifest | None = None
-        if self._manifest_path.exists():
-            try:
-                self._manifest = ReviewManifest.from_toml(self._manifest_path)
-            except Exception:
-                self._manifest = None
+        self._manifest: ReviewManifest | None = (
+            ReviewManifest.from_toml(self._manifest_path) if self._manifest_path.exists() else None
+        )
 
     def validate(self, rules: frozenset[str] | None = None) -> list[ReviewIssue]:
         """Execute selected validator rules and collect issues."""
         active_rules = rules if rules is not None else self.DEFAULT_RULES
+        rule_checks: dict[str, Callable[[], list[ReviewIssue]]] = {
+            "manifest": self._check_manifest,
+            "checklist": self._check_checklist,
+            "suppressions": self._check_suppressions,
+            "skills": self._check_skills,
+            "agents": self._check_agents,
+            "index": self._check_index,
+            "files": self._check_files,
+            "bundles": self._check_bundles,
+            "privacy": self._check_privacy,
+            "python_imports": self._check_python_imports,
+        }
         issues: list[ReviewIssue] = []
-
-        if "manifest" in active_rules:
-            issues.extend(self._check_manifest())
-
-        if "checklist" in active_rules:
-            issues.extend(self._check_checklist())
-
-        if "suppressions" in active_rules:
-            issues.extend(self._check_suppressions())
-
-        if "skills" in active_rules:
-            issues.extend(self._check_skills())
-
-        if "agents" in active_rules:
-            issues.extend(self._check_agents())
-
-        if "index" in active_rules:
-            issues.extend(self._check_index())
-
-        if "files" in active_rules:
-            issues.extend(self._check_files())
-
-        if "bundles" in active_rules:
-            issues.extend(self._check_bundles())
-
-        if "privacy" in active_rules:
-            issues.extend(self._check_privacy())
-
-        if "python_imports" in active_rules:
-            issues.extend(self._check_python_imports())
-
+        for rule_name, check in rule_checks.items():
+            if rule_name in active_rules:
+                issues.extend(check())
         return issues
 
     def _check_manifest(self) -> list[ReviewIssue]:
@@ -707,7 +598,7 @@ class ReviewSetupValidator:
             if not area.cross_cutting:
                 area_matches = False
                 for p in area.paths:
-                    if any(ReviewRouter._matches_any(tf, [p]) for tf in tracked_files):
+                    if any(_matches_any(tf, [p]) for tf in tracked_files):
                         area_matches = True
                         break
                 if not area_matches and tracked_files:
@@ -723,7 +614,7 @@ class ReviewSetupValidator:
             for shard in area.shards:
                 shard_matches = False
                 for p in shard.paths:
-                    if any(ReviewRouter._matches_any(tf, [p]) for tf in tracked_files):
+                    if any(_matches_any(tf, [p]) for tf in tracked_files):
                         shard_matches = True
                         break
                 if not shard_matches and tracked_files:
@@ -757,7 +648,7 @@ class ReviewSetupValidator:
                     or tf.startswith("src/py/vertebra/")
                     or tf.startswith("src/ts/vertebra-client/src/")
                 ):
-                    owned = any(ReviewRouter._matches_any(tf, area.paths) for area in non_cross_cutting_areas)
+                    owned = any(_matches_any(tf, area.paths) for area in non_cross_cutting_areas)
                     if not owned:
                         orphan_source_files.append(tf)
 
@@ -883,7 +774,7 @@ class ReviewSetupValidator:
         heading_re = re.compile(r"^###\s+FP-(?P<prefix>[A-Z]{2,5})-(?P<num>\d{2}):\s+.+$")
 
         manifest_prefixes = {a.prefix for a in self._manifest.areas.values()} if self._manifest else set()
-        valid_checklist_ids, retired_ids = self._get_checklist_ids_and_retired()
+        valid_checklist_ids, retired_ids = _load_checklist_ids_and_retired(self.repo_root)
         tracked_files = self._get_tracked_files()
 
         seen_fps: set[str] = set()
@@ -982,7 +873,7 @@ class ReviewSetupValidator:
                 if scope_val and tracked_files:
                     scopes = [s.strip().strip("`").strip("'") for s in scope_val.split(",") if s.strip()]
                     for sc in scopes:
-                        if not any(ReviewRouter._matches_any(tf, [sc]) for tf in tracked_files):
+                        if not any(_matches_any(tf, [sc]) for tf in tracked_files):
                             issues.append(
                                 ReviewIssue(
                                     "suppressions",
@@ -1026,8 +917,8 @@ class ReviewSetupValidator:
         max_lines = manifest.policy.max_review_skill_lines
         max_truth = manifest.policy.max_truth_lines
 
-        existing_fp_ids = self._get_suppression_ids()
-        active_cids, retired_cids = self._get_checklist_ids_and_retired()
+        existing_fp_ids = _load_suppression_ids(self.repo_root)
+        active_cids, retired_cids = _load_checklist_ids_and_retired(self.repo_root)
         all_cids = active_cids | retired_cids
 
         for area_name, area in manifest.areas.items():
@@ -1901,6 +1792,7 @@ class ReviewSetupValidator:
 
     def _get_tracked_files(self) -> list[str]:
         """Collect tracked source files under repo root."""
+        res: subprocess.CompletedProcess[str] | None = None
         try:
             res = subprocess.run(
                 ["git", "ls-files"],
@@ -1909,10 +1801,10 @@ class ReviewSetupValidator:
                 text=True,
                 check=False,
             )
-            if res.returncode == 0 and res.stdout.strip():
-                return [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            res = None
+        if res is not None and res.returncode == 0 and res.stdout.strip():
+            return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
         ignored_parts = {
             "target",
@@ -1931,14 +1823,6 @@ class ReviewSetupValidator:
                     if f.is_file() and not any(part in f.parts for part in ignored_parts):
                         src_files.append(str(f.relative_to(self.repo_root)))
         return src_files
-
-    def _get_checklist_ids_and_retired(self) -> tuple[set[str], set[str]]:
-        """Extract checklist IDs and retired IDs from checklist.md."""
-        return _load_checklist_ids_and_retired(self.repo_root)
-
-    def _get_suppression_ids(self) -> set[str]:
-        """Extract suppression IDs from false-positive-suppressions.md."""
-        return _load_suppression_ids(self.repo_root)
 
 
 def _load_checklist_ids_and_retired(repo_root: Path) -> tuple[set[str], set[str]]:
@@ -1965,28 +1849,46 @@ def _load_suppression_ids(repo_root: Path) -> set[str]:
     return {m.group("id") for line in fp_path.read_text(encoding="utf-8").splitlines() if (m := fp_re.match(line))}
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for validate, route, and ledger subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="python -m tools.scripts.review_setup",
+        description="Manifest-driven structural validator, router, and finding ledger checker.",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand")
+
+    validate_parser = subparsers.add_parser("validate", help="Validate review setup rules.")
+    validate_parser.add_argument("--rules", default=None, help="Comma-separated rule names to execute.")
+    validate_parser.add_argument("--repo-root", default=None, help="Repository root directory.")
+
+    route_parser = subparsers.add_parser("route", help="Route changed files to review areas and shards.")
+    route_parser.add_argument("--base", default="origin/main", help="Git ref to diff against.")
+    route_parser.add_argument(
+        "--files",
+        action="store_true",
+        help="Read newline-delimited file paths from stdin instead of running git diff.",
+    )
+
+    ledger_parser = subparsers.add_parser("ledger", help="Validate a finding ledger file.")
+    ledger_parser.add_argument("path", nargs="?", default=None, help="Path to the markdown finding ledger.")
+
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint supporting validate, route, and ledger commands."""
-    args = list(argv if argv is not None else sys.argv[1:])
-    if not args or args[0] in ("-h", "--help"):
-        sys.stdout.write("Usage: python -m tools.scripts.review_setup <validate|route|ledger> [options]\n")
+    parser = _build_parser()
+    parsed = parser.parse_args(list(argv) if argv is not None else None)
+    if parsed.subcommand is None:
+        parser.print_help()
         return 0
 
-    subcommand = args[0]
     repo_root = Path.cwd()
 
-    if subcommand == "validate":
-        rules: frozenset[str] | None = None
-        idx = 1
-        while idx < len(args):
-            if args[idx] == "--rules" and idx + 1 < len(args):
-                rules = frozenset(args[idx + 1].split(","))
-                idx += 2
-            elif args[idx] == "--repo-root" and idx + 1 < len(args):
-                repo_root = Path(args[idx + 1]).resolve()
-                idx += 2
-            else:
-                idx += 1
+    if parsed.subcommand == "validate":
+        rules: frozenset[str] | None = frozenset(parsed.rules.split(",")) if parsed.rules is not None else None
+        if parsed.repo_root is not None:
+            repo_root = Path(parsed.repo_root).resolve()
 
         validator = ReviewSetupValidator(repo_root)
         issues = validator.validate(rules)
@@ -1994,7 +1896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(issue.format() + "\n")
         return 1 if issues else 0
 
-    if subcommand == "route":
+    if parsed.subcommand == "route":
         manifest_path = repo_root / ".agents/skills/review-core/references/areas.toml"
         if not manifest_path.exists():
             sys.stderr.write(f"ERROR: manifest not found at {manifest_path}\n")
@@ -2002,24 +1904,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest = ReviewManifest.from_toml(manifest_path)
         router = ReviewRouter(manifest, repo_root)
 
-        paths_to_route: list[str] = []
-        if "--files" in args:
-            for line in sys.stdin:
-                stripped = line.strip()
-                if stripped:
-                    paths_to_route.append(stripped)
+        if parsed.files:
+            paths_to_route = [stripped for line in sys.stdin if (stripped := line.strip())]
         else:
-            base_ref = "origin/main"
-            idx = 1
-            while idx < len(args):
-                if args[idx] == "--base" and idx + 1 < len(args):
-                    base_ref = args[idx + 1]
-                    idx += 2
-                else:
-                    idx += 1
-
             res = subprocess.run(
-                ["git", "diff", "--name-only", base_ref],
+                ["git", "diff", "--name-only", parsed.base],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -2033,11 +1922,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(f"  {f}\n")
         return 0
 
-    if subcommand == "ledger":
-        if len(args) < 2:
+    if parsed.subcommand == "ledger":
+        if parsed.path is None:
             sys.stderr.write("Usage: python -m tools.scripts.review_setup ledger <path>\n")
             return 1
-        ledger_path = Path(args[1]).resolve()
+        ledger_path = Path(parsed.path).resolve()
         manifest_path = repo_root / ".agents/skills/review-core/references/areas.toml"
         manifest_obj: ReviewManifest | None = (
             ReviewManifest.from_toml(manifest_path) if manifest_path.exists() else None
@@ -2048,7 +1937,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(issue.format() + "\n")
         return 1 if issues else 0
 
-    sys.stderr.write(f"Unknown subcommand: {subcommand}\n")
     return 1
 
 
