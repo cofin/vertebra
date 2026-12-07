@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -44,6 +45,7 @@ from vertebra._postgres import (
     AsyncPostgresListener,
     AsyncPostgresPool,
     SyncPostgresClient,
+    SyncPostgresListener,
     SyncPostgresPool,
 )
 from vertebra.db import CDCConfig, ChangeFeed, ConnectionFailure, DatabaseError, InterfaceError, OperationalError
@@ -51,13 +53,24 @@ from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.change_stream import MemoryPostgresCheckpointStore, PostgresChangeConfig
 from vertebra.db.adapters.postgres.config import PoolerMode, PostgreSQLConfig
-from vertebra.db.adapters.postgres.events import AsyncPostgresNotificationDriver, PostgresReplicationDriver
+from vertebra.db.adapters.postgres.events import (
+    AsyncPostgresNotificationDriver,
+    PostgresReplicationDriver,
+    SyncPostgresNotificationDriver,
+)
 from vertebra.db.adapters.postgres.notify import (
     AsyncPostgresNotificationSource,
     PostgresNotifyConfig,
+    SyncPostgresNotificationSource,
 )
 from vertebra.db.adapters.postgres.types import PostgresReplicationRecord
-from vertebra.db.driver import AsyncNotificationSource, DataError, NotificationEvent, NotSupportedError
+from vertebra.db.driver import (
+    AsyncNotificationSource,
+    DataError,
+    NotificationEvent,
+    NotSupportedError,
+    SyncNotificationSource,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 
@@ -950,6 +963,89 @@ class NativeNotificationDriverPort:
             leased.close()
 
 
+class NativeSyncNotificationDriverPort:
+    """Typed sync notification driver port backed by real SyncPostgresPool and SyncPostgresClient sessions."""
+
+    __slots__ = ("_config", "_control_client", "_open_calls", "_publish_calls", "_query_pool")
+
+    def __init__(self, config: PostgreSQLConfig) -> None:
+        """Initialize a native SyncPostgresPool for pg_notify and standalone sync listener dials."""
+        self._config = config
+        parsed = urlparse(config.dsn)
+        mode = "transaction" if config.pgbouncer else config.pooler_mode
+        kwargs = _pg_client_kwargs(
+            parsed.port or 5432,
+            host=parsed.hostname or "127.0.0.1",
+            database=parsed.path.lstrip("/") or "appdb",
+        )
+        self._query_pool = SyncPostgresPool(**kwargs, pooler_mode=mode, min_size=0, max_size=config.max_size)
+        self._control_client: SyncPostgresClient | None = None
+        self._open_calls = 0
+        self._publish_calls = 0
+
+    @property
+    def config(self) -> PostgreSQLConfig:
+        """Return the active PostgreSQLConfig inspected by SyncPostgresNotificationSource."""
+        return self._config
+
+    @property
+    def open_calls(self) -> int:
+        """Return the total count of _open_sync_notification_listener executions."""
+        return self._open_calls
+
+    @property
+    def publish_calls(self) -> int:
+        """Return the total count of _publish_notification_sync executions."""
+        return self._publish_calls
+
+    def connect_control(self) -> None:
+        """Open a single direct SyncPostgresClient used to spawn standalone sync listeners."""
+        if self._control_client is None:
+            parsed = urlparse(self._config.derive_direct_config().dsn)
+            client = SyncPostgresClient(
+                **_pg_client_kwargs(
+                    parsed.port or 5432,
+                    host=parsed.hostname or "127.0.0.1",
+                    database=parsed.path.lstrip("/") or "appdb",
+                )
+            )
+            client.connect()
+            self._control_client = client
+
+    def close(self) -> None:
+        """Close the control sync client and drain the synchronous query pool."""
+        if self._control_client is not None:
+            self._control_client.close()
+            self._control_client = None
+        self._query_pool.close()
+
+    def _open_sync_notification_listener(
+        self,
+        channels: Sequence[str],
+        *,
+        queue_capacity: int = 1024,
+        reconnect: bool = False,
+    ) -> SyncPostgresListener:
+        """Derive direct connection coordinates and open a standalone SyncPostgresListener."""
+        self._open_calls += 1
+        self.connect_control()
+        assert self._control_client is not None
+        return self._control_client.open_sync_listener(
+            channels,
+            queue_capacity=queue_capacity,
+            reconnect=reconnect,
+        )
+
+    def _publish_notification_sync(self, channel: str, payload: str) -> None:
+        """Acquire a transient SyncPostgresClient lease and emit parameterized pg_notify."""
+        self._publish_calls += 1
+        leased = self._query_pool.acquire()
+        try:
+            leased.query("SELECT pg_notify($1, $2)", (channel, payload), timeout=10.0)
+        finally:
+            leased.close()
+
+
 def test_notification_source_end_to_end_publish_subscribe_reuse_and_reconnect() -> None:
     """Verify protocol-typed publish, dynamic subscribe/unsubscribe, max_size=1 non-starvation, reuse, and reconnect."""
     with _running_pg_server() as srv:
@@ -1227,16 +1323,25 @@ def test_notification_source_pooler_mode_and_direct_dsn_validation(
             port: AsyncPostgresNotificationDriver = concrete_port
             try:
                 async with AsyncPostgresNotificationSource(port) as source:
-                    await source.subscribe(["orders"])
                     if not expect_ok:
+                        with pytest.raises(ImproperConfigurationError, match="LISTEN/NOTIFY"):
+                            await source.subscribe(["orders"])
+                        assert source.subscribed_channels == []
+                        assert srv.accept_count == 0
                         with pytest.raises(ImproperConfigurationError, match="LISTEN/NOTIFY"):
                             await anext(source.listen())
                         assert srv.accept_count == 0
                         return
 
-                    waiter = asyncio.create_task(_as_coro(anext(source.listen())))
-                    assert await srv.wait_for_accept_count_async(1, timeout=3.0)
-                    assert await srv.session(0).wait_for_query_count_async(1, timeout=3.0)
+                    await source.subscribe(["orders"])
+                    assert srv.accept_count == 1
+                    assert srv.session(0).queries == ['LISTEN "orders"']
+
+                    waiter_started = asyncio.Event()
+                    waiter = asyncio.create_task(_as_coro(anext(source.listen()), waiter_started))
+                    await asyncio.wait_for(waiter_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    assert srv.accept_count == 1
                     await source.publish("orders", "pooled-ok")
                     evt = await asyncio.wait_for(waiter, timeout=3.0)
                     assert evt.channel == "orders"
@@ -1292,12 +1397,16 @@ def test_notification_source_channel_bounds_are_atomic_without_io(bad_channel: s
 
                     await source.subscribe(["existing", max_channel])
                     assert source.subscribed_channels == ["existing", max_channel]
-
-                    waiter = asyncio.create_task(_as_coro(anext(source.listen())))
-                    assert await srv.wait_for_accept_count_async(1, timeout=3.0)
+                    assert srv.accept_count == 1
                     listener_sess = srv.session(0)
-                    assert await listener_sess.wait_for_query_count_async(2, timeout=3.0)
+                    assert listener_sess.queries == ['LISTEN "existing"', f'LISTEN "{max_channel}"']
                     baseline_queries = list(listener_sess.queries)
+
+                    waiter_started = asyncio.Event()
+                    waiter = asyncio.create_task(_as_coro(anext(source.listen()), waiter_started))
+                    await asyncio.wait_for(waiter_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    assert srv.accept_count == 1
 
                     with pytest.raises(ValueError, match="channel"):
                         await source.subscribe(["orders", bad_channel])
@@ -1390,10 +1499,13 @@ def test_notification_source_concurrent_listen_guard_and_lazy_extension_imports(
                         await bad_source.unsubscribe(b"orders")
 
                     await source.subscribe(["orders"])
+                    assert srv.accept_count == 1
+                    assert srv.session(0).queries == ['LISTEN "orders"']
                     active_stream = source.listen()
-                    first_waiter = asyncio.create_task(_as_coro(anext(active_stream)))
-                    assert await srv.wait_for_accept_count_async(1, timeout=3.0)
-                    assert await srv.session(0).wait_for_query_count_async(1, timeout=3.0)
+                    first_started = asyncio.Event()
+                    first_waiter = asyncio.create_task(_as_coro(anext(active_stream), first_started))
+                    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
 
                     with pytest.raises(InterfaceError, match="already active"):
                         await anext(source.listen())
@@ -1416,7 +1528,7 @@ def test_notification_source_concurrent_listen_guard_and_lazy_extension_imports(
 def test_notification_source_startup_reconciliation_and_concurrent_subscriptions() -> None:
     """Converge subscribe/unsubscribe mutations, channel reorderings, and source.aclose() across startup and LISTEN."""
     gate_lock = threading.Lock()
-    gated_startup_idx = 1
+    gated_startup_idx = 0
     entered_startup = threading.Event()
     release_startup = threading.Event()
     entered_listen_b = threading.Event()
@@ -1456,6 +1568,11 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
             try:
                 async with AsyncPostgresNotificationSource(port, queue_capacity=16) as source:
                     await source.subscribe(["a"])
+                    await source.aclose()
+                    entered_startup.clear()
+                    release_startup.clear()
+                    with gate_lock:
+                        gated_startup_idx = srv.accept_count + 1
                     stream = source.listen()
                     first_waiter = asyncio.create_task(_as_coro(anext(stream)))
                     try:
@@ -1476,7 +1593,7 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                         release_listen_b.set()
                         await asyncio.wait_for(resub_a, timeout=3.0)
 
-                        listener_sess = srv.session(0)
+                        listener_sess = srv.session(gated_startup_idx - 1)
                         assert await listener_sess.wait_for_query_count_async(4, timeout=3.0)
                         assert listener_sess.queries == [
                             'LISTEN "a"',
@@ -1519,6 +1636,7 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
 
                 async with AsyncPostgresNotificationSource(port, queue_capacity=16) as reorder_source:
                     await reorder_source.subscribe(["x", "y"])
+                    await reorder_source.aclose()
                     entered_startup.clear()
                     release_startup.clear()
                     with gate_lock:
@@ -1553,6 +1671,7 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
 
                 async with AsyncPostgresNotificationSource(port, queue_capacity=16) as same_set_source:
                     await same_set_source.subscribe(["m", "n"])
+                    await same_set_source.aclose()
                     entered_startup.clear()
                     release_startup.clear()
                     with gate_lock:
@@ -1582,6 +1701,7 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
 
                 closing_source = AsyncPostgresNotificationSource(port, queue_capacity=16)
                 await closing_source.subscribe(["m"])
+                await closing_source.aclose()
                 entered_startup.clear()
                 release_startup.clear()
                 with gate_lock:
@@ -1756,3 +1876,190 @@ async def test_postgres_sync_notify_binds_with_native_dollar_pool() -> None:
         ]
     finally:
         driver.close()
+
+
+def test_async_notification_source_subscribe_establishes_eager_listen_and_reuses_listener() -> None:
+    """Async subscribe establishes LISTEN before returning, reuses it in listen(), and closes cleanly on aclose."""
+    gate_lock = threading.Lock()
+    gated_idx = 0
+    entered_startup = threading.Event()
+    release_startup = threading.Event()
+
+    def _startup_hook(idx: int, _conn: socket.socket) -> bytes | None:
+        with gate_lock:
+            should_gate = idx == gated_idx
+        if should_gate:
+            entered_startup.set()
+            release_startup.wait(timeout=3.0)
+        return None
+
+    with _running_pg_server(startup_hook=_startup_hook) as srv:
+
+        async def _run() -> None:
+            nonlocal gated_idx
+            cfg = PostgreSQLConfig(dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb", max_size=1)
+            concrete_port = NativeNotificationDriverPort(cfg)
+            port: AsyncPostgresNotificationDriver = concrete_port
+            try:
+                async with AsyncPostgresNotificationSource(port, queue_capacity=16) as source:
+                    assert srv.accept_count == 0
+                    await source.subscribe(["orders"])
+                    assert srv.accept_count == 1
+                    sess = srv.session(0)
+                    assert sess.queries == ['LISTEN "orders"']
+                    assert sess.is_subscribed_to("orders") is True
+
+                    sess.push_notification(4242, "orders", b"before-listen")
+                    stream: Any = source.listen()
+                    evt = await asyncio.wait_for(anext(stream), timeout=3.0)
+                    assert evt == _expected_evt("orders", b"before-listen", 4242)
+                    assert srv.accept_count == 1
+
+                    await stream.aclose()
+                    assert await asyncio.to_thread(srv.wait_for_live_connections, 0, timeout=2.0)
+
+                    redial_waiter = asyncio.create_task(_as_coro(anext(source.listen())))
+                    assert await srv.wait_for_accept_count_async(2, timeout=3.0)
+                    redial_sess = srv.session(1)
+                    assert await redial_sess.wait_for_query_count_async(1, timeout=3.0)
+                    assert redial_sess.queries == ['LISTEN "orders"']
+                    redial_sess.push_notification(4243, "orders", b"after-redial")
+                    redial_evt = await asyncio.wait_for(redial_waiter, timeout=3.0)
+                    assert redial_evt == _expected_evt("orders", b"after-redial", 4243)
+
+                assert await asyncio.to_thread(srv.wait_for_live_connections, 0, timeout=2.0)
+
+                unused_source = AsyncPostgresNotificationSource(port, queue_capacity=16)
+                await unused_source.subscribe(["idle_channel"])
+                assert srv.accept_count == 3
+                assert srv.session(2).queries == ['LISTEN "idle_channel"']
+                await unused_source.aclose()
+                assert await asyncio.to_thread(srv.wait_for_live_connections, 0, timeout=2.0)
+
+                fenced_source = AsyncPostgresNotificationSource(port, queue_capacity=16)
+                entered_startup.clear()
+                release_startup.clear()
+                with gate_lock:
+                    gated_idx = srv.accept_count + 1
+                sub_task = asyncio.create_task(fenced_source.subscribe(["fenced"]))
+                try:
+                    assert await _wait_threading_event(entered_startup, timeout=3.0)
+                    await fenced_source.aclose()
+                    release_startup.set()
+                    await asyncio.wait_for(sub_task, timeout=3.0)
+                    assert await asyncio.to_thread(srv.wait_for_live_connections, 0, timeout=2.0)
+                finally:
+                    release_startup.set()
+                    await fenced_source.aclose()
+            finally:
+                release_startup.set()
+                await concrete_port.aclose()
+
+        asyncio.run(_run())
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+def test_sync_notification_source_subscribe_establishes_eager_listen_and_reuses_listener() -> None:
+    """Sync subscribe establishes LISTEN before returning, reuses it in listen(), and closes cleanly on close."""
+    gate_lock = threading.Lock()
+    gated_idx = 0
+    entered_startup = threading.Event()
+    release_startup = threading.Event()
+
+    def _startup_hook(idx: int, _conn: socket.socket) -> bytes | None:
+        with gate_lock:
+            should_gate = idx == gated_idx
+        if should_gate:
+            entered_startup.set()
+            release_startup.wait(timeout=3.0)
+        return None
+
+    with _running_pg_server(startup_hook=_startup_hook) as srv:
+        pooled_cfg = PostgreSQLConfig(
+            dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb",
+            pooler_mode="transaction",
+            max_size=1,
+        )
+        pooled_port = NativeSyncNotificationDriverPort(pooled_cfg)
+        try:
+            with SyncPostgresNotificationSource(pooled_port) as pooled_source:
+                assert isinstance(pooled_source, SyncNotificationSource)
+                with pytest.raises(ImproperConfigurationError, match="LISTEN/NOTIFY"):
+                    pooled_source.subscribe(["orders"])
+                assert pooled_source.subscribed_channels == []
+                assert srv.accept_count == 0
+        finally:
+            pooled_port.close()
+
+        cfg = PostgreSQLConfig(dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb", max_size=1)
+        concrete_port = NativeSyncNotificationDriverPort(cfg)
+        port: SyncPostgresNotificationDriver = concrete_port
+        try:
+            concrete_port.connect_control()
+            baseline_accepts = srv.accept_count
+            assert baseline_accepts == 1
+
+            with SyncPostgresNotificationSource(port, queue_capacity=16) as source:
+                assert concrete_port.open_calls == 0
+                source.subscribe(["orders"])
+                assert concrete_port.open_calls == 1
+                assert srv.accept_count == baseline_accepts + 1
+                sess = srv.session(-1)
+                assert sess.queries == ['LISTEN "orders"']
+                assert sess.is_subscribed_to("orders") is True
+
+                sess.push_notification(5151, "orders", b"sync-before-listen")
+                stream: Any = source.listen()
+                evt = next(stream)
+                assert evt == _expected_evt("orders", b"sync-before-listen", 5151)
+                assert concrete_port.open_calls == 1
+                assert srv.accept_count == baseline_accepts + 1
+
+                stream.close()
+                assert srv.wait_for_live_connections(1, timeout=2.0)
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    redial_future = pool.submit(next, source.listen())
+                    deadline = time.monotonic() + 3.0
+                    while srv.accept_count < baseline_accepts + 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert concrete_port.open_calls == 2
+                    assert srv.accept_count == baseline_accepts + 2
+                    redial_sess = srv.session(-1)
+                    while len(redial_sess.queries) < 1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert redial_sess.queries == ['LISTEN "orders"']
+                    redial_sess.push_notification(5152, "orders", b"sync-after-redial")
+                    assert redial_future.result(timeout=3.0) == _expected_evt("orders", b"sync-after-redial", 5152)
+
+            assert srv.wait_for_live_connections(1, timeout=2.0)
+
+            unused_source = SyncPostgresNotificationSource(port, queue_capacity=16)
+            unused_source.subscribe(["sync_idle"])
+            assert concrete_port.open_calls == 3
+            assert srv.accept_count == baseline_accepts + 3
+            assert srv.session(-1).queries == ['LISTEN "sync_idle"']
+            unused_source.close()
+            assert srv.wait_for_live_connections(1, timeout=2.0)
+
+            fenced_source = SyncPostgresNotificationSource(port, queue_capacity=16)
+            entered_startup.clear()
+            release_startup.clear()
+            with gate_lock:
+                gated_idx = srv.accept_count + 1
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                sub_future = pool.submit(fenced_source.subscribe, ["sync_fenced"])
+                try:
+                    assert entered_startup.wait(timeout=3.0)
+                    fenced_source.close()
+                    release_startup.set()
+                    sub_future.result(timeout=3.0)
+                    assert srv.wait_for_live_connections(1, timeout=2.0)
+                finally:
+                    release_startup.set()
+                    fenced_source.close()
+        finally:
+            release_startup.set()
+            concrete_port.close()
+
+        assert srv.wait_for_live_connections(0, timeout=2.0)
