@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, Self
 from urllib.parse import urlsplit
 
 __all__ = (
@@ -18,19 +18,34 @@ _FORBIDDEN_URL_CHARS: frozenset[str] = frozenset({'"', "\\", "?", "#"})
 
 
 class FrozenDict[K, V](dict[K, V]):
-    """Read-only dict subclass that raises TypeError on mutating operations.
+    """Read-only dict subclass that raises TypeError on mutation and re-initialization.
 
     Inheriting from ``dict`` allows ``msgspec`` and ``json`` encoders to serialize
     instances directly as JSON objects without custom encoding hooks.
     """
 
-    @staticmethod
-    def _reject_mutation(*_args: Any, **_kwargs: Any) -> NoReturn:
-        msg = "FrozenDict does not support item mutation"
+    __slots__ = ("_initialized",)
+
+    if not TYPE_CHECKING:
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            """Initialize the immutable mapping once and reject subsequent re-initialization."""
+            try:
+                object.__getattribute__(self, "_initialized")
+            except AttributeError:
+                dict.__init__(self, *args, **kwargs)
+                object.__setattr__(self, "_initialized", True)
+                return
+            self._reject_mutation()
+
+    def _reject_mutation(self: object, *_args: Any, **_kwargs: Any) -> NoReturn:
+        msg = "FrozenDict does not support mutation"
         raise TypeError(msg)
 
     __setitem__ = _reject_mutation
     __delitem__ = _reject_mutation
+    __setattr__ = _reject_mutation
+    __delattr__ = _reject_mutation
     clear = _reject_mutation
     pop = _reject_mutation
     popitem = _reject_mutation
@@ -45,6 +60,10 @@ class FrozenDict[K, V](dict[K, V]):
     def __repr__(self) -> str:
         """Return a developer-readable representation distinguishing FrozenDict from dict."""
         return f"FrozenDict({dict.__repr__(self)})"
+
+    def __reduce__(self) -> tuple[type[Self], tuple[dict[K, V]]]:
+        """Support pickle reconstruction without invoking blocked attribute setters."""
+        return (type(self), (dict(self),))
 
     @classmethod
     def from_mapping(cls, data: Mapping[K, V] | None) -> FrozenDict[K, V]:
@@ -97,12 +116,12 @@ def validate_https_url(
     try:
         parsed = urlsplit(url)
         port = parsed.port
-    except ValueError as exc:
+    except (UnicodeError, ValueError) as exc:
         msg = f"Invalid {label}: {exc}"
         raise ValueError(msg) from exc
 
-    if parsed.username is not None or parsed.password is not None or port == 0:
-        msg = f"{label} must not include userinfo or port 0"
+    if parsed.username is not None or parsed.password is not None or (port is not None and port < 1):
+        msg = f"{label} must not include userinfo or non-positive port"
         raise ValueError(msg)
 
     host = parsed.hostname
@@ -118,7 +137,13 @@ def validate_https_url(
         msg = f"{label} must use https://"
         raise ValueError(msg)
 
-    if origin_only and parsed.path != "":
+    formatted_host = f"[{host}]" if ":" in host else host
+    canonical = f"{formatted_host}:{port}" if port is not None else formatted_host
+    if parsed.netloc != canonical:
+        msg = f"{label} must use a canonical lowercase host and port"
+        raise ValueError(msg)
+
+    if origin_only and (parsed.path != "" or url != f"{parsed.scheme}://{canonical}"):
         msg = f"{label} must be a strict origin without a path component"
         raise ValueError(msg)
 

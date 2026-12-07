@@ -9,13 +9,29 @@ import json
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from litestar import Litestar, get
-from litestar.exceptions import TooManyRequestsException
+from litestar import Litestar, get, post
+from litestar.config.csrf import CSRFConfig
+from litestar.exceptions import ImproperlyConfiguredException, TooManyRequestsException
+from litestar.openapi.spec import SecurityScheme
 from litestar.testing import TestClient
+from litestar_mcp import LitestarMCP, MCPConfig
+from litestar_security import (
+    Authenticated,
+    AuthenticationEvidence,
+    AuthenticationMechanism,
+    InvalidCredentials,
+    NoCredentials,
+    PresentedCredential,
+    Principal,
+    SecurityConfig,
+    SecurityPlugin,
+    public,
+)
 
 from vertebra.extensions.litestar.security import (
     BearerTokenSlot,
@@ -412,3 +428,184 @@ async def test_ingress_identity_trusted_proxies_san_boundary_and_xfcc_parsing() 
 
     lookalike = {"header": "x-forwarded-client-cert", "raw": "URI=spiffe://trusted.corp.evil.com/ns/app"}
     assert type(await auth.authenticate(lookalike, trusted_conn)).__name__ == "InvalidCredentials"
+
+
+def test_jwt_mechanism_header_credential_defaults_and_overrides() -> None:
+    """JWT mechanism defaults header_credential to not session_capable and respects explicit overrides."""
+    default_mech = create_jwt_authentication_mechanism(TEST_SECRET)
+    assert default_mech.session_capable is False
+    assert default_mech.header_credential is True
+
+    session_mech = create_jwt_authentication_mechanism(TEST_SECRET, session_capable=True)
+    assert session_mech.session_capable is True
+    assert session_mech.header_credential is False
+
+    explicit_false = create_jwt_authentication_mechanism(TEST_SECRET, header_credential=False)
+    assert explicit_false.session_capable is False
+    assert explicit_false.header_credential is False
+
+    with pytest.raises(ImproperlyConfiguredException, match="header credentials"):
+        create_jwt_authentication_mechanism(TEST_SECRET, session_capable=True, header_credential=True)
+
+
+def test_ingress_mechanism_header_credential_defaults_and_overrides() -> None:
+    """Ingress identity mechanism defaults header_credential to not session_capable and respects explicit overrides."""
+    default_mech = create_ingress_identity_mechanism(trusted_san_prefixes=("spiffe://",))
+    assert default_mech.session_capable is False
+    assert default_mech.header_credential is True
+
+    session_mech = create_ingress_identity_mechanism(trusted_san_prefixes=("spiffe://",), session_capable=True)
+    assert session_mech.session_capable is True
+    assert session_mech.header_credential is False
+
+    explicit_false = create_ingress_identity_mechanism(trusted_san_prefixes=("spiffe://",), header_credential=False)
+    assert explicit_false.session_capable is False
+    assert explicit_false.header_credential is False
+
+    with pytest.raises(ImproperlyConfiguredException, match="header credentials"):
+        create_ingress_identity_mechanism(
+            trusted_san_prefixes=("spiffe://",),
+            session_capable=True,
+            header_credential=True,
+        )
+
+
+def test_csrf_exempt_header_credentials_with_jwt_and_litestar_mcp() -> None:
+    """Header-only JWT POST requests bypass CSRF while cookie-bearing requests require CSRF, composing with LitestarMCP."""
+
+    class _CookieSessionSlot:
+        name = "cookie_session"
+
+        def extract(self, connection: Any) -> Any:
+            raw = connection.cookies.get("session_id")
+            if not raw:
+                return NoCredentials()
+            return PresentedCredential(raw)
+
+    class _CookieSessionAuthenticator:
+        name = "cookie_session"
+        slot = "cookie_session"
+        participates_by_default = True
+
+        async def authenticate(self, credential: Any, connection: Any) -> Any:
+            _ = connection
+            token = getattr(credential, "value", credential)
+            if token != "valid-session":
+                return InvalidCredentials("Invalid session cookie")
+            evidence = AuthenticationEvidence(
+                mechanism=self.name,
+                slot=self.slot,
+                authenticated_at=datetime.now(UTC),
+            )
+            return Authenticated(claims={"sub": "cookie-user"}, evidence=evidence)
+
+    class _CookieSessionResolver:
+        async def resolve(self, claims: dict[str, Any]) -> Any:
+            return Principal(id=str(claims["sub"]), user=claims)
+
+    session_mechanism = AuthenticationMechanism(
+        authenticator=_CookieSessionAuthenticator(),
+        resolver=_CookieSessionResolver(),
+        scheme_name="SessionCookie",
+        security_scheme=SecurityScheme(type="apiKey", name="session_id", security_scheme_in="cookie"),
+        session_capable=True,
+    )
+
+    @get("/bootstrap", opt={"auth": public(issue_csrf_cookie=True)}, sync_to_thread=False)
+    def bootstrap() -> dict[str, str]:
+        return {"ok": "true"}
+
+    @post("/items", sync_to_thread=False)
+    def create_item() -> dict[str, str]:
+        return {"created": "true"}
+
+    @get("/ping", mcp_tool="ping", sync_to_thread=False)
+    def ping() -> dict[str, str]:
+        return {"pong": "true"}
+
+    security_plugin = SecurityPlugin(
+        SecurityConfig(
+            slots=(BearerTokenSlot(), _CookieSessionSlot()),
+            mechanisms=(create_jwt_authentication_mechanism(TEST_SECRET), session_mechanism),
+            csrf_exempt_header_credentials=True,
+        )
+    )
+    mcp_plugin = LitestarMCP(MCPConfig(name="VertebraSecurityTest", tasks=False))
+
+    app = Litestar(
+        route_handlers=[bootstrap, create_item, ping],
+        csrf_config=CSRFConfig(secret="test-csrf-secret-value-at-least-32b"),
+        plugins=[security_plugin, mcp_plugin],
+    )
+
+    jwt_token = _create_jwt_token({"sub": "api-client", "exp": int(time.time()) + 3600})
+    bearer_headers = {"Authorization": f"Bearer {jwt_token}"}
+    mcp_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test"}},
+    }
+    mcp_headers = {**bearer_headers, "Accept": "application/json, text/event-stream"}
+
+    with TestClient(app=app) as client:
+        header_only_post = client.post("/items", headers=bearer_headers)
+        assert header_only_post.status_code == 201
+        assert header_only_post.json() == {"created": "true"}
+
+        header_only_mcp = client.post("/mcp", headers=mcp_headers, json=mcp_payload)
+        assert header_only_mcp.status_code == 200
+        assert header_only_mcp.json()["result"]["protocolVersion"] == "2025-11-25"
+
+        boot = client.get("/bootstrap")
+        assert boot.status_code == 200
+        csrf_token = boot.cookies["csrftoken"]
+
+        cookie_without_csrf_header = client.post(
+            "/items",
+            headers={**bearer_headers, "Cookie": f"csrftoken={csrf_token}"},
+        )
+        assert cookie_without_csrf_header.status_code == 403
+
+        session_cookie_without_csrf = client.post(
+            "/items",
+            headers={"Cookie": f"session_id=valid-session; csrftoken={csrf_token}"},
+        )
+        assert session_cookie_without_csrf.status_code == 403
+
+        cookie_with_csrf_header = client.post(
+            "/items",
+            headers={
+                **bearer_headers,
+                "Cookie": f"csrftoken={csrf_token}",
+                "x-csrftoken": csrf_token,
+            },
+        )
+        assert cookie_with_csrf_header.status_code == 201
+
+        session_cookie_with_csrf = client.post(
+            "/items",
+            headers={
+                "Cookie": f"session_id=valid-session; csrftoken={csrf_token}",
+                "x-csrftoken": csrf_token,
+            },
+        )
+        assert session_cookie_with_csrf.status_code == 201
+
+        mcp_cookie_without_csrf = client.post(
+            "/mcp",
+            headers={**mcp_headers, "Cookie": f"csrftoken={csrf_token}"},
+            json=mcp_payload,
+        )
+        assert mcp_cookie_without_csrf.status_code == 403
+
+        mcp_cookie_with_csrf = client.post(
+            "/mcp",
+            headers={
+                **mcp_headers,
+                "Cookie": f"csrftoken={csrf_token}",
+                "x-csrftoken": csrf_token,
+            },
+            json=mcp_payload,
+        )
+        assert mcp_cookie_with_csrf.status_code == 200

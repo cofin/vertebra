@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pickle
 import threading
 import time
 from collections.abc import MutableMapping
 from typing import Any
 
 import jwt as pyjwt
+import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
@@ -90,13 +92,29 @@ def test_contains_control_or_whitespace(value: str, expected: bool) -> None:
     ("url", "origin_only", "allow_loopback_http", "valid"),
     [
         ("https://idp.example.com/jwks.json", False, False, True),
+        ("https://idp.example.com", True, False, True),
         ("https://idp.example.com:8443", True, False, True),
+        ("https://192.0.2.10:8443", True, False, True),
         ("https://[::1]:8443", True, False, True),
+        ("https://[2001:db8::1]", True, False, True),
+        ("https://[2001:db8::1]:8443", True, False, True),
         ("https://idp.example.com/", True, False, False),
         ("https://idp.example.com/path", True, False, False),
+        ("https://Api.Example.com/jwks.json", False, False, False),
+        ("https://API.EXAMPLE.COM", True, False, False),
+        ("https://[2001:DB8::1]:8443", True, False, False),
+        ("https://[2001:DB8::1]/jwks.json", False, False, False),
+        ("https://api.example.com:", True, False, False),
+        ("https://api.example.com:/jwks.json", False, False, False),
+        ("https://[::1]:", True, False, False),
+        ("https://api.example.com:0443", True, False, False),
+        ("https://api.example.com:0443/jwks.json", False, False, False),
+        ("https://[::1]:08443", True, False, False),
+        ("https://api.example.com:+443", True, False, False),
         ("http://127.0.0.1:8080/jwks", False, False, False),
         ("http://127.0.0.1:8080/jwks", False, True, True),
         ("http://localhost:9000/jwks", False, True, True),
+        ("http://LocalHost:9000/jwks", False, True, False),
         ("http://[::1]:9000/jwks", False, True, True),
         ("http://example.com/jwks", False, True, False),
         ("https://user:pass@example.com/jwks", False, False, False),
@@ -138,30 +156,55 @@ def test_validate_strict_audiences_invalid(raw: Any) -> None:
 
 
 def test_frozen_dict_prevents_mutation_and_serializes_directly() -> None:
-    """FrozenDict raises TypeError on mutation and encodes natively with msgspec and json."""
+    """FrozenDict raises TypeError on item/attribute mutation or re-init and encodes natively with msgspec and json."""
+    empty: FrozenDict[str, int] = FrozenDict()
     frozen: FrozenDict[str, int] = FrozenDict({"a": 1, "b": 2})
+
+    assert isinstance(empty, dict)
     assert isinstance(frozen, dict)
+    assert empty == {}
     assert frozen["a"] == 1
+    assert msgspec.json.encode(empty) == b"{}"
+    assert msgspec.json.encode(frozen) == b'{"a":1,"b":2}'
     assert encode_json(frozen) == '{"a":1,"b":2}'
+    assert json.loads(json.dumps(empty)) == {}
     assert json.loads(json.dumps(frozen)) == {"a": 1, "b": 2}
+    assert isinstance(empty.copy(), FrozenDict)
     assert isinstance(frozen.copy(), FrozenDict)
+    assert frozen.copy() == frozen
+    assert FrozenDict.from_mapping(None) == {}
+    assert FrozenDict.from_mapping(empty) is empty
     assert FrozenDict.from_mapping(frozen) is frozen
-    with pytest.raises(TypeError):
-        frozen["c"] = 3
-    with pytest.raises(TypeError):
-        del frozen["a"]
-    with pytest.raises(TypeError):
-        frozen.clear()
-    with pytest.raises(TypeError):
-        frozen.pop("a")
-    with pytest.raises(TypeError):
-        frozen.popitem()
-    with pytest.raises(TypeError):
-        frozen.setdefault("c", 3)
-    with pytest.raises(TypeError):
-        frozen.update({"c": 3})
-    with pytest.raises(TypeError):
-        frozen |= {"c": 3}
+    assert pickle.loads(pickle.dumps(frozen)) == frozen
+
+    for instance in (empty, frozen):
+        target: Any = instance
+        with pytest.raises(TypeError):
+            instance["c"] = 3
+        with pytest.raises(TypeError):
+            del instance["a"]
+        with pytest.raises(TypeError):
+            instance.clear()
+        with pytest.raises(TypeError):
+            instance.pop("a")
+        with pytest.raises(TypeError):
+            instance.popitem()
+        with pytest.raises(TypeError):
+            instance.setdefault("c", 3)
+        with pytest.raises(TypeError):
+            instance.update({"c": 3})
+        with pytest.raises(TypeError):
+            instance |= {"c": 3}
+        with pytest.raises(TypeError):
+            target.__init__({"z": 9})
+        with pytest.raises(TypeError):
+            target.extra = 1
+        with pytest.raises(TypeError):
+            target._initialized = False
+        with pytest.raises(TypeError):
+            del target._initialized
+        with pytest.raises(TypeError):
+            del target.extra
 
 
 @pytest.mark.parametrize(

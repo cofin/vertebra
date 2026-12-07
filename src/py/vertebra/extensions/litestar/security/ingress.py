@@ -178,6 +178,7 @@ def create_ingress_identity_mechanism(
     principal_factory: Callable[[dict[str, Any]], Any] | None = None,
     slot: str = "ingress_identity",
     session_capable: bool = False,
+    header_credential: bool | None = None,
 ) -> AuthenticationMechanism[Any, Any, Any]:
     """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
     mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
@@ -189,6 +190,7 @@ def create_ingress_identity_mechanism(
         principal_factory=principal_factory,
         slot=slot,
         session_capable=session_capable,
+        header_credential=header_credential,
     )
 
 
@@ -205,6 +207,7 @@ class _IngressIdentityMechanismImpl:
         principal_factory: Callable[[dict[str, Any]], Any] | None = None,
         slot: str = "ingress_identity",
         session_capable: bool = False,
+        header_credential: bool | None = None,
     ) -> None:
         """Initialize the ingress identity mechanism."""
         sec_mod = ensure_module("litestar_security", package="litestar-security")
@@ -225,6 +228,7 @@ class _IngressIdentityMechanismImpl:
                 description="Trusted mTLS ingress client certificate identity",
             )
         )
+        resolved_header_credential = not session_capable if header_credential is None else header_credential
         sec_mod.AuthenticationMechanism.__init__(
             self,
             authenticator=authenticator,
@@ -232,6 +236,7 @@ class _IngressIdentityMechanismImpl:
             scheme_name=scheme_name,
             security_scheme=resolved_scheme,
             session_capable=session_capable,
+            header_credential=resolved_header_credential,
         )
 
 
