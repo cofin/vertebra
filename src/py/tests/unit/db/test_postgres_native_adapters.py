@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
 import pytest
 
+from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker
 from tests.unit.db.postgres_ports import (
     FakeAsyncPostgresClient,
     FakeAsyncPostgresPool,
@@ -285,52 +286,6 @@ async def test_async_tenant_scope_copy_and_close_rollback() -> None:
     await drv.close()
     assert pool.closed is True
     assert cluster._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2
-
-
-class _RecordingLease:
-    """Minimal lease handle carrying slot and generation identifiers for recording broker tests."""
-
-    def __init__(
-        self,
-        broker: _RecordingBroker | _AsyncRecordingBroker,
-        slot_index: int,
-        generation: int,
-    ) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        """Release this lease handle back to its recording broker."""
-        self._broker.release(self.slot_index, self.generation)
-
-
-class _RecordingBroker:
-    """Recording broker double asserting checkout-level lease acquire and release counts."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self.acquire_calls: list[tuple[str | None, int | None]] = []
-        self.release_calls: list[tuple[int, int]] = []
-        self._next_slot = 0
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLease | None:
-        self.acquire_calls.append((bind_key, worker_id))
-        if self.refuse:
-            return None
-        self._next_slot += 1
-        return _RecordingLease(self, self._next_slot, 1)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        self.release_calls.append((slot_index, generation))
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
 
 
 class _StubTokenProvider:
@@ -646,7 +601,7 @@ def test_sync_cursor_method_session_and_lazy_begin_contracts() -> None:
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = FakeSyncPostgresPool(cluster, max_size=2)
-    broker = _RecordingBroker()
+    broker = RecordingBroker()
     drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
 
     try:
@@ -689,7 +644,7 @@ def test_sync_broker_checkout_lease_counts(mode: str) -> None:
     pool = FakeSyncPostgresPool(cluster, max_size=2)
 
     if mode == "no_broker":
-        unused_broker = _RecordingBroker()
+        unused_broker = RecordingBroker()
         drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
         try:
             for idx in range(10):
@@ -700,7 +655,7 @@ def test_sync_broker_checkout_lease_counts(mode: str) -> None:
             drv.close()
         return
 
-    broker = _RecordingBroker(refuse=mode == "refused")
+    broker = RecordingBroker(refuse=mode == "refused")
     drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
     try:
         if mode == "transaction":
@@ -963,35 +918,6 @@ def test_sync_single_call_closed_and_reopen_uses_pool_route(monkeypatch: pytest.
         drv.close()
 
 
-class _AsyncRecordingBroker:
-    """Async recording broker double whose ``acquire`` is a coroutine."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self.acquire_calls: list[tuple[str | None, int | None]] = []
-        self.release_calls: list[tuple[int, int]] = []
-        self._next_slot = 0
-
-    async def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLease | None:
-        await asyncio.sleep(0)
-        self.acquire_calls.append((bind_key, worker_id))
-        if self.refuse:
-            return None
-        self._next_slot += 1
-        return _RecordingLease(self, self._next_slot, 1)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        self.release_calls.append((slot_index, generation))
-
-    async def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-
 class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):
     """Async pool double whose single-call methods raise a 28P01 auth rejection while configured."""
 
@@ -1056,33 +982,6 @@ class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):
         return await super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout)
 
 
-class _CountingAwaitable:
-    """Awaitable wrapper incrementing a shared counter on ``__await__`` and delegating."""
-
-    def __init__(
-        self,
-        inner: Awaitable[Any],
-        counter: list[int],
-        *,
-        on_start: Callable[[], None] | None = None,
-        on_end: Callable[[], None] | None = None,
-    ) -> None:
-        self._inner = inner
-        self._counter = counter
-        self._on_start = on_start
-        self._on_end = on_end
-
-    def __await__(self) -> Generator[Any, None, Any]:
-        self._counter[0] += 1
-        if self._on_start is not None:
-            self._on_start()
-        try:
-            return (yield from self._inner.__await__())
-        finally:
-            if self._on_end is not None:
-                self._on_end()
-
-
 class _CountingAsyncClient(FakeAsyncPostgresClient):
     """Async client double recording single-call invocations and counting awaits."""
 
@@ -1096,7 +995,7 @@ class _CountingAsyncClient(FakeAsyncPostgresClient):
         super().__init__(cluster, release_hook=release_hook)
         self.calls: list[str] = []
         self.await_counter = await_counter
-        self.last_awaitable: _CountingAwaitable | None = None
+        self.last_awaitable: CountingAwaitable | None = None
         self._single_call_depth = 0
 
     def _enter_single_call(self) -> None:
@@ -1121,7 +1020,7 @@ class _CountingAsyncClient(FakeAsyncPostgresClient):
     ) -> Any:
         """Record a fetch_rows call and return a counting awaitable."""
         self.calls.append("fetch_rows")
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1140,7 +1039,7 @@ class _CountingAsyncClient(FakeAsyncPostgresClient):
     ) -> Any:
         """Record a fetch_dicts call and return a counting awaitable."""
         self.calls.append("fetch_dicts")
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1159,7 +1058,7 @@ class _CountingAsyncClient(FakeAsyncPostgresClient):
     ) -> Any:
         """Record a fetch_value call and return a counting awaitable."""
         self.calls.append("fetch_value")
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1178,7 +1077,7 @@ class _CountingAsyncClient(FakeAsyncPostgresClient):
     ) -> Any:
         """Record an execute_dml call and return a counting awaitable."""
         self.calls.append("execute_dml")
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1197,7 +1096,7 @@ class _CountingAsyncPool(FakeAsyncPostgresPool):
         self.recorded_calls: list[tuple[str, str, Any, Sequence[int] | None, float | None]] = []
         self.await_counter: list[int] = [0]
         self.clients: list[_CountingAsyncClient] = []
-        self.last_awaitable: _CountingAwaitable | None = None
+        self.last_awaitable: CountingAwaitable | None = None
         self._single_call_depth = 0
 
     @property
@@ -1259,7 +1158,7 @@ class _CountingAsyncPool(FakeAsyncPostgresPool):
         """Record a pool fetch_rows call and return a counting awaitable."""
         self.calls.append("fetch_rows")
         self.recorded_calls.append(("fetch_rows", sql, params, parameter_oids, timeout))
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1279,7 +1178,7 @@ class _CountingAsyncPool(FakeAsyncPostgresPool):
         """Record a pool fetch_dicts call and return a counting awaitable."""
         self.calls.append("fetch_dicts")
         self.recorded_calls.append(("fetch_dicts", sql, params, parameter_oids, timeout))
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1299,7 +1198,7 @@ class _CountingAsyncPool(FakeAsyncPostgresPool):
         """Record a pool fetch_value call and return a counting awaitable."""
         self.calls.append("fetch_value")
         self.recorded_calls.append(("fetch_value", sql, params, parameter_oids, timeout))
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1319,7 +1218,7 @@ class _CountingAsyncPool(FakeAsyncPostgresPool):
         """Record a pool execute_dml call and return a counting awaitable."""
         self.calls.append("execute_dml")
         self.recorded_calls.append(("execute_dml", sql, params, parameter_oids, timeout))
-        awaitable = _CountingAwaitable(
+        awaitable = CountingAwaitable(
             super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout),
             self.await_counter,
             on_start=self._enter_single_call,
@@ -1369,7 +1268,7 @@ async def test_async_cursor_method_session_and_lazy_begin_contracts() -> None:
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = FakeAsyncPostgresPool(cluster, max_size=2)
-    broker = _AsyncRecordingBroker()
+    broker = AsyncRecordingBroker()
     drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
 
     try:
@@ -1413,7 +1312,7 @@ async def test_async_broker_checkout_lease_counts(mode: str) -> None:
     pool = FakeAsyncPostgresPool(cluster, max_size=2)
 
     if mode == "no_broker":
-        unused_broker = _AsyncRecordingBroker()
+        unused_broker = AsyncRecordingBroker()
         drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
         try:
             for idx in range(10):
@@ -1424,7 +1323,7 @@ async def test_async_broker_checkout_lease_counts(mode: str) -> None:
             await drv.close()
         return
 
-    broker = _AsyncRecordingBroker(refuse=mode == "refused")
+    broker = AsyncRecordingBroker(refuse=mode == "refused")
     drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
     try:
         if mode == "transaction":
@@ -1738,7 +1637,7 @@ async def test_async_single_call_cancel_on_leased_route_evicts_client_and_releas
     """Cancelling a statement on the leased route releases the broker lease and evicts the tainted client."""
     cluster = FakePostgresCluster()
     pool = FakeAsyncPostgresPool(cluster, max_size=2)
-    broker = _AsyncRecordingBroker()
+    broker = AsyncRecordingBroker()
     drv = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker).connect()
 
     cluster.query_started_event = asyncio.Event()

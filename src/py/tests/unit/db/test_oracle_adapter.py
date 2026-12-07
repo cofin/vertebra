@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Generator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -20,6 +20,7 @@ import pytest
 
 import vertebra._oracle as _oracle
 import vertebra.db.adapters.oracle.core as oracle_core_mod
+from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker
 from tests.unit.db.oracle_test_doubles import (
     _MOCK_OAUTH_TOKEN,
     _build_wallet_zip_bytes,
@@ -2239,55 +2240,6 @@ def test_cursor_out_bind_no_dbapi_import_in_crate() -> None:
     assert matches == []
 
 
-class _RecordingLeaseGrant:
-    """Lease grant double with slot_index and generation attributes."""
-
-    def __init__(
-        self,
-        broker: _RecordingLeaseBroker | _AsyncRecordingLeaseBroker,
-        slot_index: int,
-        generation: int = 1,
-    ) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        """Release this lease grant back to its recording broker."""
-        self._broker.release(self.slot_index, self.generation)
-
-
-class _RecordingLeaseBroker:
-    """Recording broker double asserting checkout-level lease acquire and release counts."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.acquire_calls: list[tuple[str | None, int | None]] = []
-        self.release_calls: list[tuple[int, int]] = []
-        self.refuse = refuse
-        self._next_slot = 0
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLeaseGrant | None:
-        """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
-        self.acquire_calls.append((bind_key, worker_id))
-        if self.refuse:
-            return None
-        self._next_slot += 1
-        return _RecordingLeaseGrant(self, self._next_slot)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        """Record a release call for the given slot and generation."""
-        self.release_calls.append((slot_index, generation))
-
-    def quarantine(self, lease: Any, /) -> None:
-        """Record quarantine for protocol conformance."""
-        _ = lease
-
-
 @pytest.mark.parametrize(
     ("lowercase", "expected_rows"),
     [
@@ -2459,7 +2411,7 @@ def test_sync_oracle_driver_lease_no_broker_runs_no_lease_calls() -> None:
 
 def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None:
     """Verify pooled checkout acquires one lease per checkout and releases on commit or fatal error."""
-    broker = _RecordingLeaseBroker()
+    broker = RecordingBroker()
     raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
     driver = SyncOracleDriver(pool=pool, broker=broker)
@@ -2516,7 +2468,7 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
 
 def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     """Verify single-client lease connect/close, a refused acquire raising and closing the client, and GC drop release."""
-    broker = _RecordingLeaseBroker()
+    broker = RecordingBroker()
     stub = _StubSyncOracleClient()
     driver = SyncOracleDriver(client=stub, broker=broker)
     driver.connect()
@@ -2531,7 +2483,7 @@ def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     assert len(broker.acquire_calls) == 1
     assert len(broker.release_calls) == 1
 
-    refusing_broker = _RecordingLeaseBroker(refuse=True)
+    refusing_broker = RecordingBroker(refuse=True)
     refused_stub = _StubSyncOracleClient()
     refused_driver = SyncOracleDriver(client=refused_stub, broker=refusing_broker)
     with pytest.raises(PoolExhaustedError):
@@ -2541,7 +2493,7 @@ def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     assert len(refusing_broker.release_calls) == 0
     refused_driver.close()
 
-    gc_broker = _RecordingLeaseBroker()
+    gc_broker = RecordingBroker()
     gc_driver = SyncOracleDriver(client=_StubSyncOracleClient(), broker=gc_broker)
     gc_driver.connect()
     gc_driver.execute("UPDATE items SET n = 1")
@@ -2550,38 +2502,6 @@ def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     del gc_driver
     gc.collect()
     assert len(gc_broker.release_calls) == 1
-
-
-class _AsyncRecordingLeaseBroker:
-    """Async broker double whose `acquire` is a coroutine and `release` is synchronous."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self._next_slot = 0
-        self.acquire_calls: list[tuple[str | None, int | None]] = []
-        self.release_calls: list[tuple[int, int]] = []
-
-    async def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLeaseGrant | None:
-        """Record an async acquire attempt and return ``None`` on refusal or a grant."""
-        await asyncio.sleep(0)
-        self.acquire_calls.append((bind_key, worker_id))
-        if self.refuse:
-            return None
-        self._next_slot += 1
-        return _RecordingLeaseGrant(self, self._next_slot)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        """Record a release call for the given slot and generation."""
-        self.release_calls.append((slot_index, generation))
-
-    async def quarantine(self, lease: Any, /) -> None:
-        """Record quarantine for protocol conformance."""
-        _ = lease
 
 
 @pytest.mark.parametrize(
@@ -2741,8 +2661,8 @@ def test_async_oracle_driver_lease_no_broker_runs_no_lease_calls() -> None:
 @pytest.mark.parametrize(
     "broker_factory",
     [
-        _RecordingLeaseBroker,
-        _AsyncRecordingLeaseBroker,
+        RecordingBroker,
+        AsyncRecordingBroker,
     ],
 )
 def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
@@ -2792,7 +2712,7 @@ def test_async_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     """Verify async single-client lease connect/close, refused acquire, and GC drop release."""
 
     async def _run() -> None:
-        broker = _AsyncRecordingLeaseBroker()
+        broker = AsyncRecordingBroker()
         stub = _StubAsyncOracleClient()
         driver = AsyncOracleDriver(client=stub, broker=broker)
         await driver.connect()
@@ -2809,7 +2729,7 @@ def test_async_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
         assert len(broker.acquire_calls) == 1
         assert len(broker.release_calls) == 1
 
-        refusing_broker = _AsyncRecordingLeaseBroker(refuse=True)
+        refusing_broker = AsyncRecordingBroker(refuse=True)
         refused_stub = _StubAsyncOracleClient()
         refused_driver = AsyncOracleDriver(client=refused_stub, broker=refusing_broker)
         with pytest.raises(PoolExhaustedError):
@@ -2818,7 +2738,7 @@ def test_async_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
         assert len(refusing_broker.release_calls) == 0
         await refused_driver.close()
 
-        gc_broker = _AsyncRecordingLeaseBroker()
+        gc_broker = AsyncRecordingBroker()
         gc_driver = AsyncOracleDriver(client=_StubAsyncOracleClient(), broker=gc_broker)
         await gc_driver.connect()
         await gc_driver.execute("UPDATE items SET n = 1")
@@ -3112,7 +3032,7 @@ def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify pooled driver with broker acquires one lease per autocommit statement and discards on ORA-03113."""
-    broker = _RecordingLeaseBroker()
+    broker = RecordingBroker()
     raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
     driver = SyncOracleDriver(pool=pool, broker=broker)
@@ -3157,20 +3077,8 @@ def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
     pool.close()
 
 
-class _CountingAwaitable:
-    """Awaitable wrapper that increments a shared counter each time it is awaited."""
-
-    def __init__(self, inner: Awaitable[Any], counter: list[int]) -> None:
-        self._inner = inner
-        self._counter = counter
-
-    def __await__(self) -> Generator[Any, None, Any]:
-        self._counter[0] += 1
-        return self._inner.__await__()
-
-
 class _CountingAsyncOracleClient(_StubAsyncOracleClient):
-    """Async client double returning `_CountingAwaitable` from plain `def` single-call methods."""
+    """Async client double returning `CountingAwaitable` from plain `def` single-call methods."""
 
     def __init__(self, *, counter: list[int] | None = None) -> None:
         super().__init__()
@@ -3188,7 +3096,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_rows`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_rows(
                 sql,
                 params,
@@ -3213,7 +3121,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_dicts`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_dicts(
                 sql,
                 params,
@@ -3238,7 +3146,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_value`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_value(
                 sql,
                 params,
@@ -3263,7 +3171,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOracleClient.execute_dml`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().execute_dml(
                 sql,
                 params,
@@ -3278,7 +3186,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
 
 
 class _CountingAsyncOraclePool(_StubAsyncOraclePool):
-    """Async pool double returning `_CountingAwaitable` from plain `def` single-call methods."""
+    """Async pool double returning `CountingAwaitable` from plain `def` single-call methods."""
 
     def __init__(self, *, min_size: int = 0, max_size: int = 2) -> None:
         super().__init__(min_size=min_size, max_size=max_size)
@@ -3296,7 +3204,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_rows`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_rows(
                 sql,
                 params,
@@ -3321,7 +3229,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_dicts`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_dicts(
                 sql,
                 params,
@@ -3346,7 +3254,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_value`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().fetch_value(
                 sql,
                 params,
@@ -3371,7 +3279,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         enable_lowercase_column_names: bool = True,
     ) -> Any:
         """Return a counted awaitable delegating to `_StubAsyncOraclePool.execute_dml`."""
-        return _CountingAwaitable(
+        return CountingAwaitable(
             super().execute_dml(
                 sql,
                 params,
@@ -3815,7 +3723,7 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
     """Verify pooled async broker leases per autocommit statement, cancel cleanup, and ORA-03113 discard."""
 
     async def _run() -> None:
-        broker = _AsyncRecordingLeaseBroker()
+        broker = AsyncRecordingBroker()
         raw_pool = _StubAsyncOraclePool(min_size=0, max_size=2)
         pool = AsyncOraclePool(native_pool=raw_pool)
         driver = AsyncOracleDriver(pool=pool, broker=broker)

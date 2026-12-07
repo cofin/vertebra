@@ -29,6 +29,7 @@ import pytest
 
 import vertebra.db as db_pkg
 import vertebra.db.dialer as dialer_pkg
+from tests.unit.db._doubles import FakeReader, FakeWriter
 from vertebra._vertebra import (
     AwsAuroraDsqlDialer,
     AwsRdsDialer,
@@ -2883,35 +2884,15 @@ async def test_dialer_connect_retries_and_closes_leaked_sockets(monkeypatch: pyt
     writer_closes = 0
     open_calls = 0
 
-    class _FakeWriter:
-        def write(self, _data: bytes) -> None:
-            pass
+    def _on_writer_close() -> None:
+        nonlocal writer_closes
+        writer_closes += 1
 
-        async def drain(self) -> None:
-            pass
-
-        def close(self) -> None:
-            nonlocal writer_closes
-            writer_closes += 1
-
-        async def wait_closed(self) -> None:
-            pass
-
-    class _FakeReader:
-        def __init__(self, fail: bool) -> None:
-            self._fail = fail
-
-        async def readexactly(self, n: int) -> bytes:
-            if self._fail:
-                raise asyncio.IncompleteReadError(b"", 4)
-            resp = AsyncAlloyDBDialer.encode_metadata_exchange_response(1)
-            return resp[:4] if n == 4 else resp[4:]
-
-    async def fake_open_connection(_host: str, _port: int, *, ssl: Any = None) -> tuple[_FakeReader, _FakeWriter]:
+    async def fake_open_connection(_host: str, _port: int, *, ssl: Any = None) -> tuple[FakeReader, FakeWriter]:
         nonlocal open_calls
         _ = ssl
         open_calls += 1
-        return _FakeReader(fail=(open_calls == 1)), _FakeWriter()
+        return FakeReader(fail=(open_calls == 1)), FakeWriter(on_close=_on_writer_close)
 
     monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
     adb_async = AsyncAlloyDBDialer(

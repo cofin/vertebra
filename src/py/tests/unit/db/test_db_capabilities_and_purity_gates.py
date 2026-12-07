@@ -8,7 +8,7 @@ import importlib
 import re
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -20,6 +20,7 @@ import vertebra._vertebra as vertebra_native
 import vertebra.db as vertebra_db
 import vertebra.db.dbapi as vertebra_dbapi
 import vertebra.db.driver as vertebra_db_driver
+from tests.unit.db._doubles import ConformingAsyncChangeSource, ConformingNotificationSource
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db import (
     AlloyDBConfig,
@@ -154,49 +155,6 @@ class _ConformingAsyncPipelineDriver:
         return _ConformingAsyncPipeline()
 
 
-class _ConformingNotificationSource:
-    """Minimal conforming stand-in for `AsyncNotificationSource`."""
-
-    __slots__ = ("_events", "_subscribed")
-
-    def __init__(self) -> None:
-        self._subscribed: set[str] = set()
-        self._events: list[NotificationEvent] = []
-
-    @property
-    def subscribed_channels(self) -> list[str]:
-        return list(self._subscribed)
-
-    async def publish(self, channel: str, payload: bytes | str) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
-        if channel in self._subscribed:
-            self._events.append(NotificationEvent(channel=channel, payload=raw, sender_id="standin"))
-
-    async def subscribe(self, channels: Sequence[str]) -> None:
-        self._subscribed.update(channels)
-
-    async def unsubscribe(self, channels: Sequence[str]) -> None:
-        self._subscribed.difference_update(channels)
-
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
-        for event in tuple(self._events):
-            yield event
-
-    async def aclose(self) -> None:
-        pass
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None = None,
-        exc_val: BaseException | None = None,
-        exc_tb: TracebackType | None = None,
-    ) -> None:
-        pass
-
-
 class _ConformingSyncNotificationSource:
     """Minimal conforming stand-in for `SyncNotificationSource`."""
 
@@ -244,13 +202,6 @@ class _ConformingSyncChangeSource:
 
     def stream(self) -> Iterator[ChangeEvent]:
         yield ChangeEvent(event_id=1, channel="orders", operation="INSERT", payload={"id": 1})
-
-
-class _ConformingAsyncChangeSource:
-    """Minimal conforming stand-in for `AsyncChangeSource`."""
-
-    async def stream(self) -> AsyncIterator[ChangeEvent]:
-        yield ChangeEvent(event_id=2, channel="orders", operation="UPDATE", payload={"id": 1})
 
 
 class _ConformingSyncQueueStore:
@@ -733,10 +684,10 @@ def test_capability_records_frozen_gc_untracked_and_serializer_roundtrip(
         (_ConformingAsyncPipeline, AsyncPipeline),
         (_ConformingSyncPipelineDriver, SyncPipelineCapable),
         (_ConformingAsyncPipelineDriver, AsyncPipelineCapable),
-        (_ConformingNotificationSource, AsyncNotificationSource),
+        (ConformingNotificationSource, AsyncNotificationSource),
         (_ConformingSyncNotificationSource, SyncNotificationSource),
         (_ConformingSyncChangeSource, SyncChangeSource),
-        (_ConformingAsyncChangeSource, AsyncChangeSource),
+        (ConformingAsyncChangeSource, AsyncChangeSource),
         (_ConformingSyncQueueStore, SyncQueueStore),
         (_ConformingAsyncQueueStore, AsyncQueueStore),
         (_ConformingEmbeddingPushdown, EmbeddingPushdown),
@@ -811,10 +762,10 @@ async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -
     """Verify static structural typing and end-to-end execution across all capability protocols."""
     sync_capable: SyncPipelineCapable = _ConformingSyncPipelineDriver()
     async_capable: AsyncPipelineCapable = _ConformingAsyncPipelineDriver()
-    async_notif_source: AsyncNotificationSource = _ConformingNotificationSource()
+    async_notif_source: AsyncNotificationSource = ConformingNotificationSource()
     sync_notif_source: SyncNotificationSource = _ConformingSyncNotificationSource()
     sync_cdc: SyncChangeSource = _ConformingSyncChangeSource()
-    async_cdc: AsyncChangeSource = _ConformingAsyncChangeSource()
+    async_cdc: AsyncChangeSource = ConformingAsyncChangeSource()
     sync_queue_store: SyncQueueStore = _ConformingSyncQueueStore()
     async_queue_store: AsyncQueueStore = _ConformingAsyncQueueStore()
     pushdown: EmbeddingPushdown = _ConformingEmbeddingPushdown()

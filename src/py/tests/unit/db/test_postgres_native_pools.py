@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from tests.unit.db._doubles import CountingAwaitable
 from tests.unit.db.postgres_data_peers import (
     _bind_frame_stmt_params_and_formats,
     _parse_frame_stmt_and_sql,
@@ -1053,18 +1054,6 @@ def test_sync_single_call_pool_closed_raises_interface_error(method_name: str) -
         srv.stop()
 
 
-class _CountingAwaitable:
-    """Wrapper whose __await__ counts how many times an awaitable is awaited."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.await_count = 0
-
-    def __await__(self) -> Any:
-        self.await_count += 1
-        return self._inner.__await__()
-
-
 def test_async_pool_single_call_one_awaitable_and_matrix_shapes() -> None:
     """Verify AsyncPostgresPool single-call methods return one non-coroutine awaitable and match the t11 matrix."""
     srv = _ScriptedSingleCallPoolServer()
@@ -1075,7 +1064,7 @@ def test_async_pool_single_call_one_awaitable_and_matrix_shapes() -> None:
             try:
                 aw = pool.fetch_rows("SELECT 1 AS a")
                 assert not inspect.iscoroutine(aw)
-                counted = _CountingAwaitable(aw)
+                counted = CountingAwaitable(aw)
                 assert await counted == ([(1,)], ("a",))
                 assert counted.await_count == 1
 

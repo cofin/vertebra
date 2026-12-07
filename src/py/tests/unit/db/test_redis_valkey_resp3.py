@@ -21,6 +21,7 @@ import vertebra._valkey as native_valkey
 import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.driver._resp as shared_resp_mod
+from tests.unit.db._doubles import RecordingBroker
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
     AsyncRedisNotificationSource,
@@ -55,30 +56,6 @@ from vertebra.utils.module_loader import reset_dependency_cache
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
-
-
-class _RecordingBroker:
-    """In-memory broker stub recording published pub/sub and invalidation events."""
-
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-        self.invalidated: list[list[str]] = []
-
-    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> None:
-        """Satisfy SyncBrokerLeaseSource without issuing a lease."""
-        _ = (bind_key, worker_id)
-
-    def quarantine(self, lease: object, /) -> None:
-        """Satisfy SyncBrokerLeaseSource without quarantining."""
-        _ = lease
-
-    def publish(self, channel: str, payload: bytes) -> None:
-        """Record a published message on channel."""
-        self.published.append((channel, bytes(payload)))
-
-    def publish_invalidation(self, keys: list[str]) -> None:
-        """Record an invalidation push batch."""
-        self.invalidated.append(list(keys))
 
 
 def test_crc16_xmodem_and_hash_slot_vectors() -> None:
@@ -287,7 +264,7 @@ def test_bounded_lru_client_cache_and_live_socket_push_invalidation() -> None:
     th = threading.Thread(target=server_accept_loop, daemon=True)
     th.start()
 
-    broker = _RecordingBroker()
+    broker = RecordingBroker()
     cfg = ValkeyConfig(
         url=f"valkey://127.0.0.1:{port}/0",
         client_cache_capacity=2,
@@ -604,7 +581,7 @@ async def test_multiplexed_resp3_pubsub_and_broker_forwarding() -> None:
     server = await asyncio.start_server(handle_pubsub_server, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
 
-    broker = _RecordingBroker()
+    broker = RecordingBroker()
     driver = AsyncValkeyDriver(
         ValkeyConfig(url=f"valkey://127.0.0.1:{port}/0", enable_client_tracking=True),
         broker=broker,
@@ -640,7 +617,7 @@ async def test_multiplexed_resp3_pubsub_and_broker_forwarding() -> None:
 
 def test_sync_multiplexed_pubsub_and_cluster_moved_ask(resp3_server: Resp3FakeServer) -> None:
     """SyncRedisDriver must support subscribe, psubscribe, ssubscribe, drain_messages, and Cluster MOVED/ASK."""
-    broker = _RecordingBroker()
+    broker = RecordingBroker()
     driver = SyncRedisDriver(RedisConfig(url=resp3_server.redis_url), broker=broker)
     try:
         driver.subscribe("alpha")

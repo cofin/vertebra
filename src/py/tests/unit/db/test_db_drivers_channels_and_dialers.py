@@ -24,9 +24,11 @@ import vertebra
 import vertebra._vertebra as native_vertebra
 import vertebra.db as vertebra_db
 import vertebra.db.driver as vertebra_db_driver
-from tests.unit.db.test_db_capabilities_and_purity_gates import (
-    _ConformingAsyncChangeSource,
-    _ConformingNotificationSource,
+from tests.unit.db._doubles import (
+    ConformingAsyncChangeSource,
+    ConformingNotificationSource,
+    FakeReader,
+    FakeWriter,
 )
 from tests.unit.shm_test_support import shm_exists
 from vertebra.db import (
@@ -410,26 +412,8 @@ async def test_cloudsql_and_alloydb_dialers_unwrap_gcp_token_snapshot(monkeypatc
     assert sync_alloy_connect._cached_token == "snap-oauth-token-xyz"
     assert SyncAlloyDBDialer.decode_metadata_exchange(sent_frames[-1])["oauth2_token"] == "snap-oauth-token-xyz"
 
-    class _FakeReader:
-        async def readexactly(self, n: int) -> bytes:
-            resp = AsyncAlloyDBDialer.encode_metadata_exchange_response(1)
-            return resp[:4] if n == 4 else resp[4:]
-
-    class _FakeWriter:
-        def write(self, data: bytes) -> None:
-            sent_frames.append(data)
-
-        async def drain(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-        async def wait_closed(self) -> None:
-            pass
-
-    async def _fake_open_connection(*_a: object, **_kw: object) -> tuple[_FakeReader, _FakeWriter]:
-        return _FakeReader(), _FakeWriter()
+    async def _fake_open_connection(*_a: object, **_kw: object) -> tuple[FakeReader, FakeWriter]:
+        return FakeReader(), FakeWriter(written=sent_frames)
 
     monkeypatch.setattr("asyncio.open_connection", _fake_open_connection)
     async_alloy_connect = AsyncAlloyDBDialer(alloy_cfg, token_cache=_AsyncFakeTokenCache())
@@ -621,7 +605,7 @@ async def test_channel_bus_fanout_history_and_lifecycle() -> None:
 @pytest.mark.anyio
 async def test_channel_bus_notification_without_feed_keeps_local_fanout() -> None:
     """Absent feeds do not suppress local publications and protocols receive subscriptions."""
-    source = _ConformingNotificationSource()
+    source = ConformingNotificationSource()
     bus = ChannelBus(notification_source=source, history=4)
     await bus.on_startup()
     await bus.subscribe(iter(["orders"]))
@@ -661,12 +645,12 @@ async def test_channel_bus_shared_feed_publish_and_notification_hydration() -> N
     await bus.publish(payload, ["orders"])
     assert await bus.get_history("orders") == [payload]
     assert bus.change_feed is feed
-    remote = _ConformingNotificationSource()
+    remote = ConformingNotificationSource()
     await remote.subscribe(["orders"])
     await remote.publish("orders", driver.parameters[1])
     await bus.pump_notifications(remote)
     assert await bus.get_history("orders") == [payload, payload]
-    remote = _ConformingNotificationSource()
+    remote = ConformingNotificationSource()
     await remote.subscribe(["orders"])
     await remote.publish("orders", b"b64:" + base64.b64encode(b"\xffbinary"))
     await bus.pump_notifications(remote)
@@ -678,7 +662,7 @@ async def test_channel_bus_shared_feed_publish_and_notification_hydration() -> N
 async def test_channel_bus_change_feed_and_async_source() -> None:
     """Feed listeners and async source pumps preserve serialized CDC and PUBLISH bytes."""
     feed = ChangeFeed(CDCConfig(channel="orders"))
-    source = _ConformingAsyncChangeSource()
+    source = ConformingAsyncChangeSource()
     bus = ChannelBus(change_source=source, change_feed=feed, history=5)
     assert bus.change_source is source
     await bus.on_startup()
@@ -818,7 +802,7 @@ async def test_channel_bus_spanner_source_delivers_once_per_output_channel(
 @pytest.mark.anyio
 async def test_channel_bus_change_source_without_feeds_keeps_local_delivery() -> None:
     """A source without a feed still forwards events when the bus also has no feed."""
-    bus = ChannelBus(change_source=_ConformingAsyncChangeSource(), history=5)
+    bus = ChannelBus(change_source=ConformingAsyncChangeSource(), history=5)
     await bus.pump_change_source()
     history = await bus.get_history("orders")
     assert len(history) == 1
@@ -828,7 +812,7 @@ async def test_channel_bus_change_source_without_feeds_keeps_local_delivery() ->
 @pytest.mark.anyio
 async def test_channel_bus_pumps_decode_binary_and_preserve_raw_payloads() -> None:
     """Notification and CDC pumps decode wrappers without treating plain JSON as a feed."""
-    source = _ConformingNotificationSource()
+    source = ConformingNotificationSource()
     bus = ChannelBus(notification_source=source, history=8)
     await bus.subscribe(["orders"])
     await source.publish("orders", b"b64:" + base64.b64encode(b"\x00\xff"))
@@ -836,7 +820,7 @@ async def test_channel_bus_pumps_decode_binary_and_preserve_raw_payloads() -> No
     await bus.pump_notifications()
     assert await bus.get_history("orders") == [b"\x00\xff", b"raw"]
     feed_bus = ChannelBus(change_feed=ChangeFeed(), history=8)
-    remote = _ConformingNotificationSource()
+    remote = ConformingNotificationSource()
     await remote.subscribe(["orders"])
     await remote.publish("orders", b'{"id":1}')
     await remote.publish("orders", b"{raw")
@@ -860,7 +844,7 @@ async def test_channel_bus_pumps_decode_binary_and_preserve_raw_payloads() -> No
 async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
     """Explicit pumps expose transport failures and release cancelled source generators."""
 
-    class FailingSource(_ConformingNotificationSource):
+    class FailingSource(ConformingNotificationSource):
         async def listen(self) -> AsyncIterator[NotificationEvent]:
             raise RuntimeError("notification reader failed")
             yield
@@ -891,7 +875,7 @@ async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
     feed = ChangeFeed(CDCConfig(spill_threshold_bytes=1, max_memory_spills=1))
     wire, _ = feed.publish_event("PUBLISH", {"channel": "orders", "data_b64": "YQ=="})
     feed.publish_event("PUBLISH", {"channel": "orders", "data_b64": "Yg=="})
-    remote = _ConformingNotificationSource()
+    remote = ConformingNotificationSource()
     await remote.subscribe(["orders"])
     await remote.publish("orders", wire)
     with pytest.raises(KeyError, match="Evicted or unknown"):

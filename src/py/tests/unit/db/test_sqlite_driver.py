@@ -14,6 +14,7 @@ import pyarrow as pa
 import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
+from tests.unit.db._doubles import CountingClient
 from vertebra._sqlite import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra._vertebra import (
     DatabaseError,
@@ -1668,25 +1669,6 @@ async def test_async_single_call_cancel_recovers() -> None:
         await client.close()
 
 
-class _CountingClient:
-    """Forward to a real client and record the name of each method call."""
-
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-        self.calls: list[str] = []
-
-    def __getattr__(self, name: str) -> Any:
-        attr = getattr(self.inner, name)
-        if not callable(attr):
-            return attr
-
-        def counted(*args: Any, **kwargs: Any) -> Any:
-            self.calls.append(name)
-            return attr(*args, **kwargs)
-
-        return counted
-
-
 class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
     """Typed row schema for SQLite single-call hydration tests."""
 
@@ -1696,7 +1678,7 @@ class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
 
 def test_sync_sqlite_driver_single_call_dispatch_and_hydration() -> None:
     """Each SyncSQLiteDriver query method dispatches through one bound native client call."""
-    counter = _CountingClient(SyncSQLiteClient(":memory:"))
+    counter = CountingClient(SyncSQLiteClient(":memory:"))
     driver = SyncSQLiteDriver(_client=cast("SyncSQLiteClient", counter))
     try:
         counter.calls.clear()
@@ -1767,7 +1749,7 @@ def test_sync_sqlite_driver_single_call_dispatch_and_hydration() -> None:
 @pytest.mark.anyio
 async def test_async_sqlite_driver_single_call_dispatch_and_hydration() -> None:
     """Each AsyncSQLiteDriver query method dispatches through one bound native client call."""
-    counter = _CountingClient(AsyncSQLiteClient(":memory:"))
+    counter = CountingClient(AsyncSQLiteClient(":memory:"))
     driver = AsyncSQLiteDriver(_client=cast("AsyncSQLiteClient", counter))
     try:
         counter.calls.clear()

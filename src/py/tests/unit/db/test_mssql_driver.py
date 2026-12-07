@@ -19,6 +19,7 @@ import pyarrow as pa
 import pytest
 
 import vertebra._mssql as mssql_native
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -1825,88 +1826,6 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
     asyncio.run(_run())
 
 
-class _RecordingLeaseGrant:
-    """Minimal lease grant returned by `_RecordingBroker`."""
-
-    def __init__(self, broker: _RecordingBroker, slot_index: int, generation: int) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        """Release this lease grant back to its recording broker."""
-        self._broker.release(self.slot_index, self.generation)
-
-
-class _RecordingBroker:
-    """Recording broker double asserting exact acquire and release counts."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self.acquire_calls: int = 0
-        self.release_calls: int = 0
-        self._generation: int = 0
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLeaseGrant | None:
-        """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
-        _ = (bind_key, worker_id)
-        self.acquire_calls += 1
-        if self.refuse:
-            return None
-        self._generation += 1
-        return _RecordingLeaseGrant(self, slot_index=0, generation=self._generation)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        """Record a release call."""
-        _ = (slot_index, generation)
-        self.release_calls += 1
-
-    def quarantine(self, lease: Any, /) -> None:
-        """Record quarantine for protocol conformance."""
-        _ = lease
-
-
-class _AsyncRecordingBroker:
-    """Async recording broker double whose `acquire` is a coroutine."""
-
-    def __init__(self, *, refuse: bool = False) -> None:
-        """Initialize the inner recording broker."""
-        self._inner = _RecordingBroker(refuse=refuse)
-
-    @property
-    def acquire_calls(self) -> int:
-        """Return the number of recorded acquire attempts."""
-        return self._inner.acquire_calls
-
-    @property
-    def release_calls(self) -> int:
-        """Return the number of recorded release calls."""
-        return self._inner.release_calls
-
-    async def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLeaseGrant | None:
-        """Record an async acquire attempt and return ``None`` on refusal or a grant."""
-        await asyncio.sleep(0)
-        return self._inner.acquire(bind_key=bind_key, worker_id=worker_id)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        """Record a release call."""
-        self._inner.release(slot_index, generation)
-
-    async def quarantine(self, lease: Any, /) -> None:
-        """Record quarantine for protocol conformance."""
-        self._inner.quarantine(lease)
-
-
 def test_sync_mssql_driver_native_cursor_query_matrix() -> None:
     """Verify `SyncMSSQLDriver` query methods, `cursor()`, `lazy_begin`, and closed checks run on the native cursor."""
     server = _LoopbackTdsServer()
@@ -2006,58 +1925,58 @@ def test_sync_mssql_driver_checkout_lease_lifecycle(scenario: str) -> None:
     server = _LoopbackTdsServer()
     try:
         if scenario == "no_broker":
-            unused_broker = _RecordingBroker()
+            unused_broker = RecordingBroker()
             driver = SyncMSSQLDriver(server.dsn, broker=None)
             driver.connect()
             for _ in range(10):
                 assert driver.select("SELECT 1 AS a") == [{"a": 1}]
             driver.close()
-            assert unused_broker.acquire_calls == 0
-            assert unused_broker.release_calls == 0
+            assert len(unused_broker.acquire_calls) == 0
+            assert len(unused_broker.release_calls) == 0
         elif scenario == "one_lease":
-            broker = _RecordingBroker()
+            broker = RecordingBroker()
             driver = SyncMSSQLDriver(server.dsn, broker=broker)
             driver.connect()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
             for _ in range(10):
                 assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
             driver.close()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 1
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 1
         elif scenario == "refused":
-            broker = _RecordingBroker(refuse=True)
+            broker = RecordingBroker(refuse=True)
             driver = SyncMSSQLDriver(server.dsn, broker=broker)
             with pytest.raises(PoolExhaustedError):
                 driver.connect()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
             broker.refuse = False
             driver.connect()
             assert driver.select("SELECT 1 AS a") == [{"a": 1}]
             driver.close()
-            assert broker.release_calls == 1
+            assert len(broker.release_calls) == 1
         else:
-            broker = _RecordingBroker()
+            broker = RecordingBroker()
             dropped_driver: Any = SyncMSSQLDriver(server.dsn, broker=broker)
             dropped_driver.connect()
-            assert broker.acquire_calls == 1
+            assert len(broker.acquire_calls) == 1
             assert dropped_driver.select("SELECT 1 AS a") == [{"a": 1}]
             del dropped_driver
             gc.collect()
-            assert broker.release_calls == 1
+            assert len(broker.release_calls) == 1
     finally:
         server.close()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("scenario", ["no_broker", "one_lease", "refused", "dropped"])
-@pytest.mark.parametrize("broker_cls", [_RecordingBroker, _AsyncRecordingBroker])
+@pytest.mark.parametrize("broker_cls", [RecordingBroker, AsyncRecordingBroker])
 async def test_async_mssql_driver_checkout_lease_lifecycle(
     scenario: str,
-    broker_cls: type[_RecordingBroker] | type[_AsyncRecordingBroker],
+    broker_cls: type[RecordingBroker] | type[AsyncRecordingBroker],
 ) -> None:
     """Verify `AsyncMSSQLDriver` acquires one broker lease at connect and releases at close or GC drop."""
     server = _LoopbackTdsServer()
@@ -2069,50 +1988,44 @@ async def test_async_mssql_driver_checkout_lease_lifecycle(
             for _ in range(10):
                 assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
             await driver.close()
-            assert unused_broker.acquire_calls == 0
-            assert unused_broker.release_calls == 0
+            assert len(unused_broker.acquire_calls) == 0
+            assert len(unused_broker.release_calls) == 0
         elif scenario == "one_lease":
             broker = broker_cls()
             driver = AsyncMSSQLDriver(server.dsn, broker=broker)
             await driver.connect()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
             for _ in range(10):
                 assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
             await driver.close()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 1
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 1
         elif scenario == "refused":
             broker = broker_cls(refuse=True)
             driver = AsyncMSSQLDriver(server.dsn, broker=broker)
             with pytest.raises(PoolExhaustedError):
                 await driver.connect()
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
-            _set_refuse(broker, refuse=False)
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
+            broker.refuse = False
             await driver.connect()
             assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
             await driver.close()
-            assert broker.release_calls == 1
+            assert len(broker.release_calls) == 1
         else:
             broker = broker_cls()
             dropped_driver: Any = AsyncMSSQLDriver(server.dsn, broker=broker)
             await dropped_driver.connect()
-            assert broker.acquire_calls == 1
+            assert len(broker.acquire_calls) == 1
             assert await dropped_driver.select("SELECT 1 AS a") == [{"a": 1}]
             del dropped_driver
             gc.collect()
-            assert broker.release_calls == 1
+            assert len(broker.release_calls) == 1
     finally:
         server.close()
-
-
-def _set_refuse(broker: Any, *, refuse: bool) -> None:
-    """Toggle refusal on a sync or async recording broker double."""
-    target = getattr(broker, "_inner", broker)
-    target.refuse = refuse
 
 
 def test_mssql_entra_token_provider_reexport_and_ropc_doc() -> None:
@@ -2316,7 +2229,7 @@ async def test_mssql_driver_close_calls_release_lease_and_close_directly() -> No
     cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master")
     sync_driver = SyncMSSQLDriver(
         cfg,
-        broker=_RecordingBroker(),
+        broker=RecordingBroker(),
         client=cast("Any", _RecordingSyncClient()),
     )
     assert sync_driver.routing_destination == ("routed.internal", 1435)
@@ -2331,7 +2244,7 @@ async def test_mssql_driver_close_calls_release_lease_and_close_directly() -> No
 
     async_driver = AsyncMSSQLDriver(
         cfg,
-        broker=_AsyncRecordingBroker(),
+        broker=AsyncRecordingBroker(),
         client=cast("Any", _RecordingAsyncClient()),
     )
     assert async_driver.routing_destination == ("routed-async.internal", 1436)

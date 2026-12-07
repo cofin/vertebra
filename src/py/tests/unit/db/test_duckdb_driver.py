@@ -30,6 +30,7 @@ import vertebra.db.adapters.duckdb.core as duckdb_core_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_driver_mod
 import vertebra.db.adapters.duckdb.pipeline as duckdb_pipeline_mod
 import vertebra.db.dbapi as dbapi_mod
+from tests.unit.db._doubles import CountingClient
 from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (
     ArrowCursor,
@@ -643,25 +644,6 @@ class _FaultInjectingSyncCursor:
             raise self._owner._query_error
         self._inner.execute(sql, params)
         return self
-
-
-class _CountingClient:
-    """Proxy forwarding attributes to a native client while recording method call names."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.calls: list[str] = []
-
-    def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._inner, name)
-        if not callable(attr):
-            return attr
-
-        def _record(*args: Any, **kwargs: Any) -> Any:
-            self.calls.append(name)
-            return attr(*args, **kwargs)
-
-        return _record
 
 
 class _FaultInjectingSyncClient:
@@ -2321,7 +2303,7 @@ class _SingleCallRow(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 def test_duckdb_sync_driver_single_call_counts_and_schema_hydration() -> None:
     """Every sync query method invokes exactly one native single-call client method."""
-    counter = _CountingClient(SyncDuckDBClient(":memory:"))
+    counter = CountingClient(SyncDuckDBClient(":memory:"))
     driver = SyncDuckDBDriver(_client=cast("SyncDuckDBClient", counter))
     try:
         counter.calls.clear()
@@ -2413,7 +2395,7 @@ def test_duckdb_sync_driver_single_call_counts_and_schema_hydration() -> None:
 @pytest.mark.anyio
 async def test_duckdb_async_driver_single_call_counts_and_schema_hydration() -> None:
     """Every async query method invokes exactly one native single-call client method."""
-    counter = _CountingClient(AsyncDuckDBClient(":memory:"))
+    counter = CountingClient(AsyncDuckDBClient(":memory:"))
     driver = AsyncDuckDBDriver(_client=cast("AsyncDuckDBClient", counter))
     try:
         counter.calls.clear()

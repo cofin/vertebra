@@ -27,6 +27,7 @@ import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
 from vertebra._mysql import (
     AsyncMySQLClient,
     AsyncMySQLCursor,
@@ -2783,64 +2784,6 @@ class _MySQLSchemaRow(msgspec.Struct, frozen=True):
     b: str = ""
 
 
-class _RecordingLease:
-    def __init__(self, broker: _RecordingBroker | _AsyncRecordingBroker) -> None:
-        self._broker = broker
-
-    def release(self) -> None:
-        self._broker.release_calls += 1
-        self._broker.events.append("release")
-
-
-class _RecordingBroker:
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self.acquire_calls = 0
-        self.release_calls = 0
-        self.events: list[str] = []
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLease | None:
-        _ = (bind_key, worker_id)
-        self.acquire_calls += 1
-        self.events.append("acquire")
-        if self.refuse:
-            return None
-        return _RecordingLease(self)
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-
-class _AsyncRecordingBroker:
-    def __init__(self, *, refuse: bool = False) -> None:
-        self.refuse = refuse
-        self.acquire_calls = 0
-        self.release_calls = 0
-        self.events: list[str] = []
-
-    async def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _RecordingLease | None:
-        _ = (bind_key, worker_id)
-        await asyncio.sleep(0)
-        self.acquire_calls += 1
-        self.events.append("acquire")
-        if self.refuse:
-            return None
-        return _RecordingLease(self)
-
-    async def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_driver_native_cursor_query_matrix(
@@ -3012,7 +2955,7 @@ async def test_mysql_driver_broker_lease_lifecycle(
 ) -> None:
     """Verify broker leases are acquired once per client, released on close or drop, skipped when absent; refusals raise."""
     cfg = MySQLConfig.from_url(mysql_server.dsn)
-    unused_broker = _RecordingBroker()
+    unused_broker = RecordingBroker()
 
     if mode == "sync":
         no_broker_drv = SyncMySQLDriver(cfg, broker=None)
@@ -3021,43 +2964,43 @@ async def test_mysql_driver_broker_lease_lifecycle(
                 assert no_broker_drv.select("SELECT :a AS a", {"a": i}) == [{"a": i}]
         finally:
             no_broker_drv.close()
-        assert unused_broker.acquire_calls == 0
-        assert unused_broker.release_calls == 0
+        assert len(unused_broker.acquire_calls) == 0
+        assert len(unused_broker.release_calls) == 0
 
-        broker = _RecordingBroker()
+        broker = RecordingBroker()
         drv = SyncMySQLDriver(cfg, broker=broker)
         try:
             for i in range(10):
                 assert drv.select("SELECT :a AS a", {"a": i}) == [{"a": i}]
-            assert broker.acquire_calls == 1
-            assert broker.release_calls == 0
+            assert len(broker.acquire_calls) == 1
+            assert len(broker.release_calls) == 0
         finally:
             drv.close()
-        assert broker.acquire_calls == 1
-        assert broker.release_calls == 1
+        assert len(broker.acquire_calls) == 1
+        assert len(broker.release_calls) == 1
 
-        refused_broker = _RecordingBroker(refuse=True)
+        refused_broker = RecordingBroker(refuse=True)
         refused_drv = SyncMySQLDriver(cfg, broker=refused_broker)
         try:
             with pytest.raises(PoolExhaustedError):
                 refused_drv.connect()
-            assert refused_broker.acquire_calls == 1
+            assert len(refused_broker.acquire_calls) == 1
             refused_broker.refuse = False
             assert refused_drv.select("SELECT 1 AS a") == [{"a": 1}]
-            assert refused_broker.acquire_calls == 2
+            assert len(refused_broker.acquire_calls) == 2
         finally:
             refused_drv.close()
-        assert refused_broker.release_calls == 1
+        assert len(refused_broker.release_calls) == 1
 
-        drop_broker = _RecordingBroker()
+        drop_broker = RecordingBroker()
         ephemeral = SyncMySQLDriver(cfg, broker=drop_broker)
         ephemeral.connect()
         assert ephemeral.select("SELECT 1 AS a") == [{"a": 1}]
-        assert drop_broker.acquire_calls == 1
-        assert drop_broker.release_calls == 0
+        assert len(drop_broker.acquire_calls) == 1
+        assert len(drop_broker.release_calls) == 0
         del ephemeral
         gc.collect()
-        assert drop_broker.release_calls == 1
+        assert len(drop_broker.release_calls) == 1
     else:
         no_broker_async = AsyncMySQLDriver(cfg, broker=None)
         try:
@@ -3065,44 +3008,44 @@ async def test_mysql_driver_broker_lease_lifecycle(
                 assert await no_broker_async.select("SELECT :a AS a", {"a": i}) == [{"a": i}]
         finally:
             await no_broker_async.close()
-        assert unused_broker.acquire_calls == 0
-        assert unused_broker.release_calls == 0
+        assert len(unused_broker.acquire_calls) == 0
+        assert len(unused_broker.release_calls) == 0
 
-        async_broker = _AsyncRecordingBroker()
+        async_broker = AsyncRecordingBroker()
         async_drv = AsyncMySQLDriver(cfg, broker=async_broker)
         try:
             for i in range(10):
                 assert await async_drv.select("SELECT :a AS a", {"a": i}) == [{"a": i}]
-            assert async_broker.acquire_calls == 1
-            assert async_broker.release_calls == 0
+            assert len(async_broker.acquire_calls) == 1
+            assert len(async_broker.release_calls) == 0
         finally:
             await async_drv.close()
-        assert async_broker.acquire_calls == 1
-        assert async_broker.release_calls == 1
+        assert len(async_broker.acquire_calls) == 1
+        assert len(async_broker.release_calls) == 1
 
-        refused_async_broker = _AsyncRecordingBroker(refuse=True)
+        refused_async_broker = AsyncRecordingBroker(refuse=True)
         refused_async_drv = AsyncMySQLDriver(cfg, broker=refused_async_broker)
         try:
             with pytest.raises(PoolExhaustedError):
                 await refused_async_drv.connect()
-            assert refused_async_broker.acquire_calls == 1
+            assert len(refused_async_broker.acquire_calls) == 1
             refused_async_broker.refuse = False
             await refused_async_drv.connect()
             assert await refused_async_drv.select("SELECT 1 AS a") == [{"a": 1}]
-            assert refused_async_broker.acquire_calls == 2
+            assert len(refused_async_broker.acquire_calls) == 2
         finally:
             await refused_async_drv.close()
-        assert refused_async_broker.release_calls == 1
+        assert len(refused_async_broker.release_calls) == 1
 
-        drop_async_broker = _AsyncRecordingBroker()
+        drop_async_broker = AsyncRecordingBroker()
         ephemeral_async = AsyncMySQLDriver(cfg, broker=drop_async_broker)
         await ephemeral_async.connect()
         assert await ephemeral_async.select("SELECT 1 AS a") == [{"a": 1}]
-        assert drop_async_broker.acquire_calls == 1
-        assert drop_async_broker.release_calls == 0
+        assert len(drop_async_broker.acquire_calls) == 1
+        assert len(drop_async_broker.release_calls) == 0
         del ephemeral_async
         gc.collect()
-        assert drop_async_broker.release_calls == 1
+        assert len(drop_async_broker.release_calls) == 1
 
 
 @pytest.mark.anyio
@@ -3187,7 +3130,7 @@ async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
         )
         try:
             if mode == "sync":
-                broker = _RecordingBroker()
+                broker = RecordingBroker()
                 drv = SyncMySQLDriver(cfg, broker=broker)
                 try:
                     assert drv.execute("DO 1") == 0
@@ -3196,7 +3139,7 @@ async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
                     drv.close()
                 assert broker.events == ["acquire", "release", "acquire", "release"]
             else:
-                async_broker = _AsyncRecordingBroker()
+                async_broker = AsyncRecordingBroker()
                 async_drv = AsyncMySQLDriver(cfg, broker=async_broker)
                 try:
                     assert await async_drv.execute("DO 1") == 0
@@ -3386,14 +3329,14 @@ async def test_mysql_driver_statement_cache_len_and_direct_client_calls() -> Non
 async def test_mysql_driver_close_releases_lease_then_closes_directly() -> None:
     """Verify `close()` invokes `release_lease()` then `close()` once each directly when a broker is attached."""
     sync_fake = _SyncDirectCallFakeMySQLClient()
-    sync_drv = SyncMySQLDriver(client=cast("SyncMySQLClient", sync_fake), broker=_RecordingBroker())
+    sync_drv = SyncMySQLDriver(client=cast("SyncMySQLClient", sync_fake), broker=RecordingBroker())
     sync_drv.close()
     sync_drv.close()
     assert sync_fake.events == ["release_lease", "close"]
     assert sync_drv.closed is True
 
     async_fake = _AsyncDirectCallFakeMySQLClient()
-    async_drv = AsyncMySQLDriver(client=cast("AsyncMySQLClient", async_fake), broker=_AsyncRecordingBroker())
+    async_drv = AsyncMySQLDriver(client=cast("AsyncMySQLClient", async_fake), broker=AsyncRecordingBroker())
     await async_drv.close()
     await async_drv.close()
     assert async_fake.events == ["release_lease", "close"]
@@ -3457,12 +3400,12 @@ async def test_mysql_driver_cleanup_surfaces_normal_close_errors_and_preserves_p
     monkeypatch.setattr(SyncMySQLDriver, "_attach_checkout_lease", _fail_sync_lease)
     monkeypatch.setattr(AsyncMySQLDriver, "_attach_checkout_lease_async", _fail_async_lease)
 
-    sync_lease_drv = SyncMySQLDriver(broker=_RecordingBroker())
+    sync_lease_drv = SyncMySQLDriver(broker=RecordingBroker())
     with pytest.raises(PoolExhaustedError, match="sync lease exhausted"):
         sync_lease_drv.connect()
     assert sync_lease_fake.events == ["close"]
 
-    async_lease_drv = AsyncMySQLDriver(broker=_AsyncRecordingBroker())
+    async_lease_drv = AsyncMySQLDriver(broker=AsyncRecordingBroker())
     with pytest.raises(PoolExhaustedError, match="async lease exhausted"):
         await async_lease_drv.connect()
     assert async_lease_fake.events == ["close"]
