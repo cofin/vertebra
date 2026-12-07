@@ -10,8 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -21,6 +20,7 @@ use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{
     TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
+use vertebra_db::py_bytes::copy_contiguous_buffer;
 
 use crate::client::{BigQueryClient as NativeBigQueryClient, BigQueryClientConfig};
 use crate::codec::{
@@ -152,13 +152,23 @@ fn extract_arrow_ipc_bytes(arrow_ipc_bytes: &Bound<'_, PyAny>) -> PyResult<Bytes
     if let Ok(backed) = arrow_ipc_bytes.extract::<PyBackedBytes>() {
         return Ok(Bytes::from_owner(backed));
     }
-    let buf = PyBuffer::<u8>::get(arrow_ipc_bytes)?;
-    if !buf.is_c_contiguous() {
-        return Err(PyValueError::new_err(
-            "arrow_ipc_bytes buffer must be C-contiguous",
-        ));
-    }
-    Ok(Bytes::from(buf.to_vec(arrow_ipc_bytes.py())?))
+    let py = arrow_ipc_bytes.py();
+    let bytes = match copy_contiguous_buffer(arrow_ipc_bytes) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(PyTypeError::new_err(format!(
+                "a bytes-like object is required, not '{}'",
+                arrow_ipc_bytes.get_type().name()?
+            )));
+        }
+        Err(err) if err.is_instance_of::<PyValueError>(py) => {
+            return Err(PyValueError::new_err(
+                "arrow_ipc_bytes buffer must be C-contiguous",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Bytes::from(bytes))
 }
 
 #[allow(clippy::too_many_arguments)]

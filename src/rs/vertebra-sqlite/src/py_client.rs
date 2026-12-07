@@ -5,9 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use parking_lot::Mutex;
-use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
@@ -22,6 +21,7 @@ use vertebra_db::py_async::{
     spawn_rust_db_task_with_attr_and_cancel,
 };
 use vertebra_db::py_broker::{BrokerPoolRegistry, next_shm_name};
+use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::{
     DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle, decode_dbrpc_request_frame,
     encode_dbrpc_response_frame, new_broker_engine_pycapsule, normalize_placeholders,
@@ -48,15 +48,7 @@ fn extract_sqlite_arrow_input(
     {
         return Ok(ffi_input);
     }
-    if let Ok(b) = source.cast::<PyBytes>() {
-        return decode_arrow_ipc_or_vtbarrow(b.as_bytes());
-    }
-    if let Ok(ba) = source.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = copy_bytes_like(source) {
         return decode_arrow_ipc_or_vtbarrow(&bytes);
     }
     if source.hasattr("read_bytes").unwrap_or(false) {
@@ -70,12 +62,11 @@ fn extract_sqlite_arrow_input(
             })?;
         return decode_arrow_ipc_or_vtbarrow(&raw);
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = buf.to_vec(py).map_err(|e| SqliteClientError::Data {
-            message: e.to_string(),
-            code: None,
-            sqlstate: Some("22000"),
-        })?;
+    if let Some(bytes) = copy_contiguous_buffer(source).map_err(|e| SqliteClientError::Data {
+        message: e.to_string(),
+        code: None,
+        sqlstate: Some("22000"),
+    })? {
         return decode_arrow_ipc_or_vtbarrow(&bytes);
     }
     Err(SqliteClientError::Programming {

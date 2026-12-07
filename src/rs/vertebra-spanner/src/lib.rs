@@ -10,8 +10,7 @@ pub mod rw_tx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -19,6 +18,7 @@ use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
+use vertebra_db::py_bytes::copy_contiguous_buffer;
 
 use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
 
@@ -51,13 +51,21 @@ fn extract_spanner_arrow_input(
     if let Ok(backed) = source.extract::<PyBackedBytes>() {
         return decode_arrow_ipc_to_ffi_input(&backed).map_err(|e| spanner_error_to_py(py, e));
     }
-    let buf = PyBuffer::<u8>::get(source)?;
-    if !buf.is_c_contiguous() {
-        return Err(PyValueError::new_err(
-            "Arrow IPC buffer must be C-contiguous",
-        ));
-    }
-    let bytes = buf.to_vec(py)?;
+    let bytes = match copy_contiguous_buffer(source) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(PyTypeError::new_err(format!(
+                "a bytes-like object is required, not '{}'",
+                source.get_type().name()?
+            )));
+        }
+        Err(err) if err.is_instance_of::<PyValueError>(py) => {
+            return Err(PyValueError::new_err(
+                "Arrow IPC buffer must be C-contiguous",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     decode_arrow_ipc_to_ffi_input(&bytes).map_err(|e| spanner_error_to_py(py, e))
 }
 

@@ -21,14 +21,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyString};
 use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::py_async::{
     TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle, spawn_rust_db_task_with_attr,
 };
+use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::{
     AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile, new_broker_engine_pycapsule,
     rewrite_mssql_placeholders,
@@ -81,25 +81,16 @@ fn extract_arrow_ingest_source(
     {
         return Ok(ArrowIngestSource::FfiStream(ffi_input));
     }
-    if let Ok(b) = source.cast::<PyBytes>() {
-        return Ok(ArrowIngestSource::IpcBytes(b.as_bytes().to_vec()));
-    }
-    if let Ok(ba) = source.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = copy_bytes_like(source) {
         return Ok(ArrowIngestSource::IpcBytes(bytes));
     }
     if let Ok(s) = source.cast::<PyString>() {
         let name = s.to_str().map_err(|e| MssqlError::data(e.to_string()))?;
         return Ok(ArrowIngestSource::ShmName(name.to_string()));
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = buf
-            .to_vec(py)
-            .map_err(|e| MssqlError::data(e.to_string()))?;
+    if let Some(bytes) =
+        copy_contiguous_buffer(source).map_err(|e| MssqlError::data(e.to_string()))?
+    {
         return Ok(ArrowIngestSource::IpcBytes(bytes));
     }
     if let Ok(ipc_obj) = source.call_method0("to_ipc_bytes")

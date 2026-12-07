@@ -42,6 +42,8 @@ pub mod py_async;
 #[cfg(feature = "pyo3")]
 pub mod py_broker;
 #[cfg(feature = "pyo3")]
+pub mod py_bytes;
+#[cfg(feature = "pyo3")]
 pub mod py_cursor;
 #[cfg(feature = "pyo3")]
 pub mod py_errors;

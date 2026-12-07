@@ -7,7 +7,6 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use tokio::sync::oneshot;
@@ -20,6 +19,7 @@ use vertebra_db::py_async::{
     TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_broker::next_shm_name;
+use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache};
 
 use crate::config::{NativeOracleConfig, RawOracleOptions};
@@ -621,15 +621,7 @@ pub(crate) fn extract_oracle_arrow_input(
     {
         return Ok(ffi_input);
     }
-    if let Ok(b) = source.cast::<PyBytes>() {
-        return crate::arrow::decode_arrow_ipc_or_vtbarrow(b.as_bytes());
-    }
-    if let Ok(ba) = source.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = copy_bytes_like(source) {
         return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
     }
     if source.hasattr("read_bytes").unwrap_or(false) {
@@ -639,10 +631,9 @@ pub(crate) fn extract_oracle_arrow_input(
             .map_err(|e: PyErr| OracleError::data_error(e.to_string()))?;
         return crate::arrow::decode_arrow_ipc_or_vtbarrow(&raw);
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = buf
-            .to_vec(py)
-            .map_err(|e| OracleError::data_error(e.to_string()))?;
+    if let Some(bytes) =
+        copy_contiguous_buffer(source).map_err(|e| OracleError::data_error(e.to_string()))?
+    {
         return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
     }
     Err(OracleError::Interface(

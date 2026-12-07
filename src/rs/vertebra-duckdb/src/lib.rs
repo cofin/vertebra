@@ -21,7 +21,6 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
 use duckdb::{AccessMode, Config, Connection, InterruptHandle, params_from_iter};
-use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString,
@@ -43,6 +42,7 @@ use vertebra_db::py_async::{
 };
 pub use vertebra_db::py_broker::FREE_THREADED;
 use vertebra_db::py_broker::{BrokerPoolRegistry, next_shm_name};
+use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
     decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
@@ -2534,15 +2534,7 @@ fn extract_bulk_load_source(
     {
         return Ok(BulkLoadSource::ArrowStream(ffi_input));
     }
-    if let Ok(b) = source.cast::<PyBytes>() {
-        return Ok(BulkLoadSource::ArrowIpc(b.as_bytes().to_vec()));
-    }
-    if let Ok(ba) = source.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = copy_bytes_like(source) {
         return Ok(BulkLoadSource::ArrowIpc(bytes));
     }
     if source.hasattr("read_bytes").unwrap_or(false) {
@@ -2552,10 +2544,9 @@ fn extract_bulk_load_source(
             .map_err(|e: PyErr| DuckDBClientError::Data(e.to_string()))?;
         return Ok(BulkLoadSource::ArrowIpc(raw));
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = buf
-            .to_vec(py)
-            .map_err(|e| DuckDBClientError::Data(e.to_string()))?;
+    if let Some(bytes) =
+        copy_contiguous_buffer(source).map_err(|e| DuckDBClientError::Data(e.to_string()))?
+    {
         return Ok(BulkLoadSource::ArrowIpc(bytes));
     }
     if source.hasattr("schema").unwrap_or(false)
