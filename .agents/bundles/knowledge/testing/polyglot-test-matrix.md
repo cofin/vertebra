@@ -200,6 +200,15 @@ sources:
   - id: src-postgres-arrow-streams-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py
     title: PostgreSQL native Arrow stream unit tests
+  - id: src-db-doubles
+    resource: src/py/tests/unit/db/_doubles.py
+    title: Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper
+  - id: src-db-pipeline-contract
+    resource: src/py/tests/unit/db/_pipeline_contract.py
+    title: Shared cross-engine pipeline exit contract scenarios
+  - id: src-ext-import-boundary-tests
+    resource: src/py/tests/unit/extensions/test_import_boundaries.py
+    title: Extension AST import-boundary and SQLSpec public-seam gate tests
   - id: src-postgres-notify-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
@@ -259,7 +268,21 @@ Two rules keep the jobs behind `build-native` running and fast:
 - **Matching uv cache inputs**: the `astral-sh/setup-uv` cache key includes `prune-cache` and `cache-python` along with the Python version and the `uv.lock` hash, and the action restores exact keys only. `build-native` saves the free-threaded caches unpruned with the toolchain, so `test-python` and `test-db-conformance` pass the same two inputs with `save-cache: false`. A job with different inputs misses the cache and rebuilds every dependency that ships no free-threaded wheel (`grpcio` takes 13 to 20 minutes), which exceeds the `test-python` timeout on `3.15t`. A `uv.lock` change still costs one cold `build-native` per free-threaded version.
 - **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends, so a request sent straight after the previous one can open a second connection on a busy runner. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
 
-## 4. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
+## 4. Database & Extension Unit Test Layout
+
+Unit tests under `src/py/tests/unit/db/` and `src/py/tests/unit/extensions/` mirror `src/py/vertebra/db/` and `src/py/vertebra/extensions/` with an `__init__.py` in every package directory so pytest never shadows host packages (`django`, `flask`, `litestar`).
+
+| Path | Role |
+|---|---|
+| `src/py/tests/unit/db/adapters/<engine>/` | Per-engine suites (`postgres`, `oracle`, `spanner`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery`, `datafusion`, `redis_valkey`) with module-mirrored `test_<module>.py` files plus package-local `_doubles.py` or `conftest.py` where shared. |
+| `src/py/tests/unit/db/{driver,dialer,dbapi}/` | Core driver capabilities, unified contracts, leases, cloud auth, errors, cloud dialers, and DB-API suites. |
+| `src/py/tests/unit/db/_doubles.py`, `_pipeline_contract.py` | Shared broker/lease/awaitable doubles, the `settle(mode, value)` sync/async twin helper[^src-db-doubles], and the shared pipeline exit contract exercised across engines[^src-db-pipeline-contract]. |
+| `src/py/tests/unit/extensions/<package>/` | Package-mirrored suites (`sqlspec/`, `sqlspec/adapters/`, `sqlalchemy/`, `alchemy/`, `broker/`, `django/`, `fastapi/`, `flask/`, `starlette/`, `litestar/`, `grpc/`, `apex/`), with shared SQLSpec doubles under `sqlspec/_doubles.py` and `sqlspec/adapters/_doubles.py`. |
+| `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates for database purity, adapter isolation, and SQLSpec public-seam rules[^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
+
+Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared doubles live in `_doubles.py` modules rather than importing another `test_*.py` file.
+
+## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
 The docs example harness imports native `App` entry points or runs workflow `main()` entry points and checks their output. It parses named snippets and checks workflow launch guards. Native dispatch coverage includes guarded inventory, independent SSE subscriptions, and WebAssembly MIME and magic bytes. [^src-docs-example-tests]
 
@@ -336,5 +359,8 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-postgres-transaction-tests]: `src/py/tests/unit/db/adapters/postgres/test_driver.py` — PostgreSQL transaction and affected-count regressions.
 [^src-postgres-copy-tests]: `src/py/tests/unit/db/adapters/postgres/test_copy.py` — PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests.
 [^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
+[^src-db-doubles]: `src/py/tests/unit/db/_doubles.py` — Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper.
+[^src-db-pipeline-contract]: `src/py/tests/unit/db/_pipeline_contract.py` — Shared cross-engine pipeline exit contract scenarios.
+[^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

@@ -301,7 +301,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 | `.agents/bundles/product/product-guidelines.md` | ch12 | Add the boundary-only validation rule and the approval rule for public changes. |
 | `.agents/bundles/knowledge/patterns/python/hot-path-and-async-dispatch.md` | ch01 | Remove references to deleted dispatch helpers. |
 | `.agents/bundles/knowledge/patterns/python/serialization-and-utils.md` | ch01 | Remove deleted utils. |
-| `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` | ch10, ch11 | New test layout and paths. |
+| `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` | ch10 (done), ch11 | New test layout and paths. |
 | `.agents/bundles/knowledge/workflow.md` | ch12 | New lint rules and Makefile composition. |
 | `.agents/skills/review-core/references/checklist.md` | ch12 | Add over-check and swallowed-error items. |
 | `.agents/bundles/knowledge/domains/{data,storage,extensions}/**` | ch03, ch04, ch05, ch06, ch09 | Repoint sources and names changed by splits and removals. |
