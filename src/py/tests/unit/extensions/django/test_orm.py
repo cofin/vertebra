@@ -1,23 +1,70 @@
-"""Unit tests for Django Spanner database backend and shared multi-framework driver provider."""
+"""Unit tests for Django ORM bridges, ArrowQuerySet, and native database backends."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
+import django
+import msgspec
+import pyarrow as pa
 import pytest
+from django.conf import settings
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from vertebra.db import DatabaseRegistry, provide_driver
 from vertebra.db.adapters.bigquery import BigQueryConfig
 from vertebra.db.adapters.spanner import SpannerConfig, SyncSpannerDriver
+from vertebra.db.dbapi import SyncDBAPIConnection
+from vertebra.extensions.django import ArrowManager, ArrowQuerySet, ORMBridge
+from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
+from vertebra.extensions.django.db.backends.mysql.base import _format_to_qmark
+from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
+from vertebra.extensions.django.db.backends.oracle.base import OracleCursorWrapper, _format_to_named
+from vertebra.extensions.django.db.backends.postgresql import DatabaseWrapper as PostgresDatabaseWrapper
+from vertebra.extensions.django.db.backends.spanner.base import (
+    DatabaseWrapper as SpannerDatabaseWrapper,
+)
 from vertebra.extensions.django.db.backends.spanner.base import (
     DatabaseWrapper as SpannerDjangoDatabaseWrapper,
 )
+from vertebra.extensions.django.db.backends.spanner.base import (
+    SpannerCursorWrapper,
+    _format_to_spanner,
+)
+from vertebra.extensions.django.db.backends.sqlite3 import DatabaseWrapper as SQLiteDatabaseWrapper
 from vertebra.extensions.fastapi import provide_driver as fastapi_provide_driver
 from vertebra.extensions.flask import provide_driver as flask_provide_driver
 from vertebra.extensions.litestar import provide_driver as litestar_provide_driver
+from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
 from vertebra.extensions.starlette import provide_driver as starlette_provide_driver
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=[
+            "vertebra.extensions.django",
+        ],
+        TASKS={
+            "default": {
+                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
+            }
+        },
+    )
+    django.setup()
+
+
+class OrderRecord(msgspec.Struct, frozen=True, gc=False):
+    """Hydrated order DTO."""
+
+    id: int
+    sku: str
+    qty: int
 
 
 def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,3 +140,489 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
     s4 = starlette_provide_driver(sp_cfg, sync=True, registry=registry)
     s5 = flask_provide_driver(sp_cfg, sync=True, registry=registry)
     assert s1 is s2 is s3 is s4 is s5
+
+
+def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
+    """Verify ArrowQuerySet, ORMBridge, and all 6 native Django database backends."""
+    records = [
+        {"id": 1, "sku": "A-100", "qty": 10},
+        {"id": 2, "sku": "B-200", "qty": 25},
+    ]
+    manager = ArrowManager(records)
+    qs: ArrowQuerySet = manager.get_queryset()
+
+    table = qs.to_arrow()
+    assert isinstance(table, pa.Table)
+    assert table.num_rows == 2
+    assert table.column("sku").to_pylist() == ["A-100", "B-200"]
+
+    dtos = qs.to_schema(OrderRecord)
+    assert dtos == [
+        OrderRecord(id=1, sku="A-100", qty=10),
+        OrderRecord(id=2, sku="B-200", qty=25),
+    ]
+
+    reloaded_Manager = ArrowManager()
+    loaded_rows = reloaded_Manager.from_arrow(table)
+    assert loaded_rows == records
+
+    single_struct = ORMBridge.to_struct(records[0], OrderRecord)
+    assert single_struct == OrderRecord(id=1, sku="A-100", qty=10)
+    many_structs = ORMBridge.to_structs(records, OrderRecord)
+    assert len(many_structs) == 2
+
+    pg_wrapper = PostgresDatabaseWrapper(
+        {
+            "HOST": "10.0.0.5",
+            "PORT": 6432,
+            "NAME": "appdb",
+            "OPTIONS": {
+                "pgbouncer": True,
+                "pooler_mode": "transaction",
+                "direct_host": "10.0.0.6",
+                "direct_port": 5432,
+                "alloydb_instance_uri": "projects/p/locations/us-central1/clusters/c/instances/i",
+            },
+        },
+        alias="default",
+    )
+    assert pg_wrapper.engine == "postgresql"
+    assert isinstance(pg_wrapper, BaseDatabaseWrapper)
+    assert pg_wrapper.pooler_config.pgbouncer is True
+    assert pg_wrapper.pooler_config.pooler_mode == "transaction"
+    assert pg_wrapper.build_alloydb_dialer() is not None
+    direct_settings = pg_wrapper.derive_direct_settings()
+    assert direct_settings["HOST"] == "10.0.0.6"
+    assert direct_settings["PORT"] == 5432
+    assert direct_settings["OPTIONS"]["pooler_mode"] == "session"
+
+    with pg_wrapper.schema_editor(atomic=False) as editor:
+        assert isinstance(editor, pg_wrapper.SchemaEditorClass)
+        assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
+        assert pg_wrapper.settings_dict["PORT"] == 5432
+        assert pg_wrapper.pooler_config.pooler_mode == "session"
+        assert pg_wrapper.pooler_config.pgbouncer is False
+    assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"
+    assert pg_wrapper.settings_dict["PORT"] == 6432
+    assert pg_wrapper.pooler_config.pooler_mode == "transaction"
+    assert pg_wrapper.pooler_config.pgbouncer is True
+
+    lease_id = pg_wrapper.acquire_lease()
+    assert lease_id >= 0
+    pg_wrapper.release_lease()
+
+    mysql_wrapper = MySQLDatabaseWrapper(
+        {
+            "NAME": "mydb",
+            "OPTIONS": {"cloud_sql_instance": "proj:us-central1:mysql-inst"},
+        }
+    )
+    assert mysql_wrapper.engine == "mysql"
+    assert isinstance(mysql_wrapper, BaseDatabaseWrapper)
+    assert mysql_wrapper.display_name == "MySQL (Vertebra)"
+    assert mysql_wrapper.Database.paramstyle == "format"
+    assert mysql_wrapper.build_cloud_sql_dialer() is not None
+
+    sqlite_wrapper = SQLiteDatabaseWrapper({"NAME": ":memory:"})
+    assert sqlite_wrapper.engine == "sqlite3"
+    assert isinstance(sqlite_wrapper, BaseDatabaseWrapper)
+
+    oracle_wrapper = OracleDatabaseWrapper(
+        {
+            "NAME": "FREEPDB1",
+            "OPTIONS": {"wallet_zip": b"PK\x03\x04", "vector_dimensions": 1536},
+        }
+    )
+    assert oracle_wrapper.engine == "oracle"
+    assert isinstance(oracle_wrapper, BaseDatabaseWrapper)
+    assert oracle_wrapper.display_name == "Oracle (Vertebra)"
+    assert oracle_wrapper.Database.paramstyle == "named"
+    assert oracle_wrapper.wallet_zip == b"PK\x03\x04"
+
+
+def test_django_db_backends_never_inject_driver_shims() -> None:
+    """Importing all Django DB backends leaves MySQLdb and oracledb absent from sys.modules."""
+    assert "MySQLdb" not in sys.modules
+    assert "oracledb" not in sys.modules
+    script = (
+        "import importlib, sys\n"
+        "sys.modules['psycopg'] = None\n"
+        "sys.modules['psycopg2'] = None\n"
+        "before = set(sys.modules)\n"
+        "for name in (\n"
+        "    'vertebra.extensions.django.db.backends',\n"
+        "    'vertebra.extensions.django.db.backends.postgresql',\n"
+        "    'vertebra.extensions.django.db.backends.mysql',\n"
+        "    'vertebra.extensions.django.db.backends.oracle',\n"
+        "    'vertebra.extensions.django.db.backends.sqlite3',\n"
+        "    'vertebra.extensions.django.db.backends.spanner.base',\n"
+        "):\n"
+        "    importlib.import_module(name)\n"
+        "added = set(sys.modules) - before\n"
+        "assert 'MySQLdb' not in sys.modules, added\n"
+        "assert 'oracledb' not in sys.modules, added\n"
+        "assert not any(m.startswith(('MySQLdb.', 'oracledb.', 'psycopg.', 'psycopg2.')) for m in added), added\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("version_output", "expected"),
+    [
+        ("8.4.3", (8, 4, 3)),
+        ("11.4.2-MariaDB", (11, 4, 2)),
+    ],
+)
+def test_mysql_get_database_version_parses_server_strings(
+    version_output: str,
+    expected: tuple[int, int, int],
+) -> None:
+    """MySQL DatabaseWrapper.get_database_version parses MySQL and MariaDB SELECT VERSION() strings."""
+
+    class _VersionCursor:
+        def __init__(self) -> None:
+            self.executed_sql = ""
+
+        def execute(self, sql: str, params: Any = ()) -> None:
+            _ = params
+            self.executed_sql = sql
+
+        def fetchone(self) -> tuple[str]:
+            return (version_output,)
+
+        def close(self) -> None:
+            return None
+
+    class _VersionConnection:
+        def cursor(self) -> _VersionCursor:
+            return _VersionCursor()
+
+    wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
+    wrapper.connection = cast("Any", _VersionConnection())
+    assert wrapper.get_database_version() == expected
+
+
+@pytest.mark.parametrize("bad_row", [("unknown-server",), ("",), (None,), ()])
+def test_mysql_get_database_version_rejects_malformed_output(bad_row: tuple[Any, ...]) -> None:
+    """MySQL DatabaseWrapper.get_database_version raises ValueError when SELECT VERSION() has no version tuple."""
+
+    class _BadCursor:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            _ = (sql, params)
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return bad_row
+
+        def close(self) -> None:
+            return None
+
+    class _BadConnection:
+        def cursor(self) -> _BadCursor:
+            return _BadCursor()
+
+    wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
+    wrapper.connection = cast("Any", _BadConnection())
+    with pytest.raises(ValueError, match="Unable to determine MySQL version"):
+        wrapper.get_database_version()
+
+
+def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> None:
+    """Verify Django, SQLSpec, and SQLAlchemy (+vtb) share the same native driver pool, Cloud Dialer, and LeaseBroker."""
+    alloy_uri = "projects/p/locations/us-central1/clusters/c/instances/i"
+    dj_pg = PostgresDatabaseWrapper(
+        {
+            "HOST": "10.0.0.5",
+            "PORT": 6432,
+            "NAME": "appdb",
+            "USER": "postgres",
+            "OPTIONS": {
+                "pgbouncer": True,
+                "pooler_mode": "transaction",
+                "alloydb_instance_uri": alloy_uri,
+            },
+        },
+        alias="default",
+    )
+    sqlspec_pg = PostgresSyncConfig(
+        dsn="postgresql://postgres@10.0.0.5:6432/appdb",
+        pgbouncer=True,
+        pooler_mode="transaction",
+        alloydb_instance_uri=alloy_uri,
+    )
+    sa_pg = SyncDBAPIConnection(
+        f"postgresql+vtb://postgres@10.0.0.5:6432/appdb?pgbouncer=true&pooler_mode=transaction&alloydb_instance_uri={alloy_uri}"
+    )
+
+    assert dj_pg.native_driver is sqlspec_pg.create_driver().native_driver
+    assert dj_pg.native_driver is sa_pg.driver
+    assert dj_pg.broker is DatabaseRegistry.default_broker()
+    assert sa_pg.broker is DatabaseRegistry.default_broker()
+    assert dj_pg.native_driver is not None
+    assert getattr(dj_pg.native_driver, "_dialer", None) is not None
+
+    db_file = tmp_path / "shared_cross_fw.db"
+    dj_sqlite = SQLiteDatabaseWrapper({"NAME": str(db_file)})
+    sqlspec_sqlite = SQLiteSyncConfig(path=str(db_file))
+    sa_sqlite = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}")
+
+    assert dj_sqlite.native_driver is sqlspec_sqlite.create_driver().native_driver
+    assert dj_sqlite.native_driver is sa_sqlite.driver
+    assert dj_sqlite.broker is DatabaseRegistry.default_broker()
+
+    isolated_dj = SQLiteDatabaseWrapper(
+        {
+            "NAME": str(db_file),
+            "OPTIONS": {"share_pool": False},
+        }
+    )
+    isolated_sqlspec = SQLiteSyncConfig(path=str(db_file), share_pool=False)
+    isolated_sa = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}", share_pool=False)
+
+    assert isolated_dj.native_driver is not dj_sqlite.native_driver
+    assert isolated_dj.broker is not DatabaseRegistry.default_broker()
+    assert isolated_sqlspec.create_driver().native_driver is not dj_sqlite.native_driver
+    assert isolated_sa.driver is not dj_sqlite.native_driver
+
+
+def test_django_database_wrapper_cursor_select_to_arrow_and_schema(tmp_path: Path) -> None:
+    """select_to_arrow and select_to_schema execute SQL via self.cursor() when rows is None."""
+    sqlite_wrapper = SQLiteDatabaseWrapper({"NAME": str(tmp_path / "django_select_cursor.db")})
+    try:
+        with sqlite_wrapper.cursor() as cur:
+            cur.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL)")
+            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [1, "A-100", 10])
+            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [2, "B-200", 5])
+            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [3, "C-300", 1])
+
+        arrow_tbl = sqlite_wrapper.select_to_arrow(
+            "SELECT id, sku, qty FROM orders WHERE qty >= ? ORDER BY id",
+            [5],
+        )
+        assert isinstance(arrow_tbl, pa.Table)
+        assert arrow_tbl.num_rows == 2
+        assert arrow_tbl.column_names == ["id", "sku", "qty"]
+        assert arrow_tbl.to_pylist() == [
+            {"id": 1, "sku": "A-100", "qty": 10},
+            {"id": 2, "sku": "B-200", "qty": 5},
+        ]
+
+        empty_tbl = sqlite_wrapper.select_to_arrow(
+            "SELECT id, sku, qty FROM orders WHERE qty > ?",
+            [999],
+        )
+        assert isinstance(empty_tbl, pa.Table)
+        assert empty_tbl.num_rows == 0
+        assert empty_tbl.column_names == ["id", "sku", "qty"]
+
+        structs = sqlite_wrapper.select_to_schema(
+            "SELECT id, sku, qty FROM orders WHERE qty >= ? ORDER BY id",
+            [5],
+            schema_type=OrderRecord,
+        )
+        assert structs == [
+            OrderRecord(id=1, sku="A-100", qty=10),
+            OrderRecord(id=2, sku="B-200", qty=5),
+        ]
+    finally:
+        sqlite_wrapper.close()
+
+
+def test_django_db_backends_escape_credentials_unix_sockets_and_options() -> None:
+    """PostgreSQL, MySQL, Oracle, and Spanner backends escape DSN credentials, handle sockets, and apply options."""
+    pg = PostgresDatabaseWrapper(
+        {
+            "USER": "app@user",
+            "PASSWORD": "p:a/s#s%w",
+            "HOST": "/var/run/postgresql",
+            "PORT": 5432,
+            "NAME": "my db",
+            "TIME_ZONE": "UTC",
+            "OPTIONS": {"sslmode": "require", "connect_timeout": 5, "application_name": "dj-app"},
+        }
+    )
+    pg_cfg = pg.get_connection_params()["config"]
+    assert "app%40user:p%3Aa%2Fs%23s%25w@" in pg_cfg.dsn
+    assert "host=%2Fvar%2Frun%2Fpostgresql" in pg_cfg.dsn
+    assert "sslmode=require" in pg_cfg.dsn
+    assert "connect_timeout=5" in pg_cfg.dsn
+    assert pg_cfg.application_name == "dj-app"
+    assert pg_cfg.session_gucs["TimeZone"] == "UTC"
+
+    pg_direct = PostgresDatabaseWrapper(
+        {
+            "HOST": "ignored-host",
+            "OPTIONS": {"dsn": "postgresql://direct-user@10.9.8.7:5432/directdb"},
+        }
+    )
+    assert pg_direct.get_connection_params()["config"].dsn == "postgresql://direct-user@10.9.8.7:5432/directdb"
+
+    my = MySQLDatabaseWrapper(
+        {
+            "USER": "u@1",
+            "PASSWORD": "p:2/3",
+            "HOST": "/tmp/mysql.sock",
+            "NAME": "shop",
+            "OPTIONS": {"sslmode": "require", "connect_timeout": 7},
+        }
+    )
+    my_cfg = my.get_connection_params()["config"]
+    assert "u%401:p%3A2%2F3@" in my_cfg.dsn
+    assert my_cfg.unix_socket == "/tmp/mysql.sock"
+    assert my_cfg.ssl_mode == "require"
+    assert my_cfg.connect_timeout == 7.0
+
+    ora = OracleDatabaseWrapper(
+        {"USER": "o@user", "PASSWORD": "s:e/c#r", "HOST": "ora.test", "PORT": 1521, "NAME": "PDB1"}
+    )
+    ora_cfg = ora.get_connection_params()["config"]
+    assert "o%40user:s%3Ae%2Fc%23r@" in ora_cfg.dsn
+    assert ora.ops.max_name_length() == 128
+
+    spanner = object.__new__(SpannerDatabaseWrapper)
+    spanner.settings_dict = {"NAME": "projects/p1/instances/i1/databases/d1", "OPTIONS": {}}
+    spanner._share_pool = True
+    sentinel_broker = object()
+    spanner._broker = sentinel_broker
+    assert spanner.get_connection_params()["config"].broker is sentinel_broker
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected"),
+    [
+        ("SELECT %s, 10 %% 3", "SELECT ?, 10 % 3"),
+        ("SELECT CONCAT('%%', %s, '%%')", "SELECT CONCAT('%', ?, '%')"),
+        ("SELECT 'literal %s', %s", "SELECT 'literal %s', ?"),
+        ("SELECT %s -- comment %s\n# hash %s\n/* block %s */", "SELECT ? -- comment %s\n# hash %s\n/* block %s */"),
+    ],
+    ids=["mod-unescape", "like-concat", "quoted-literal", "comments"],
+)
+def test_mysql_format_to_qmark_escaping_and_comments(raw_sql: str, expected: str) -> None:
+    """MySQL _format_to_qmark translates unquoted %s, unescapes %%, and preserves comments and literals."""
+    assert _format_to_qmark(raw_sql) == expected
+    assert _format_to_qmark.cache_info().maxsize == 2048
+
+
+def test_oracle_and_spanner_placeholder_cursor_wrappers() -> None:
+    """Oracle (:arg0) and Spanner (@p0) cursor wrappers translate positional %s binds with LRU caching."""
+    ora_sql, ora_count = _format_to_named("SELECT * FROM t WHERE a = %s AND b = %s -- %s\nAND c LIKE '%%x'")
+    assert ora_sql == "SELECT * FROM t WHERE a = :arg0 AND b = :arg1 -- %s\nAND c LIKE '%x'"
+    assert ora_count == 2
+
+    recorded_ora: list[tuple[str, Any]] = []
+
+    class _RecCursor:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            recorded_ora.append((sql, params))
+
+        def executemany(self, sql: str, params: Any) -> None:
+            recorded_ora.append((sql, params))
+
+        def close(self) -> None:
+            return None
+
+    OracleCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [10, "hi"])
+    assert recorded_ora[-1] == ("SELECT :arg0, :arg1", {"arg0": 10, "arg1": "hi"})
+
+    sp_sql, sp_count = _format_to_spanner("SELECT * FROM t WHERE a = %s # %s\nAND b = %s")
+    assert sp_sql == "SELECT * FROM t WHERE a = @p0 # %s\nAND b = @p1"
+    assert sp_count == 2
+    SpannerCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [1, 2])
+    assert recorded_ora[-1] == ("SELECT @p0, @p1", {"p0": 1, "p1": 2})
+
+
+def test_django_select_to_arrow_uses_native_driver_when_available() -> None:
+    """DatabaseWrapperMixin.select_to_arrow delegates directly to native driver select_to_arrow()."""
+    expected_table = pa.table({"id": [1, 2], "name": ["a", "b"]})
+    calls: list[tuple[str, Any]] = []
+
+    class _NativeArrowDriver:
+        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            calls.append((sql, params))
+            return expected_table
+
+    wrapper = PostgresDatabaseWrapper({"NAME": "appdb"})
+    wrapper.connection = cast("Any", SimpleNamespace(driver=_NativeArrowDriver()))
+    result = wrapper.select_to_arrow("SELECT id, name FROM items WHERE id > %s", [0])
+    assert result is expected_table
+    assert calls == [("SELECT id, name FROM items WHERE id > %s", [0])]
+
+
+@pytest.mark.parametrize(
+    ("wrapper_cls", "expected_ping_sql"),
+    [
+        (PostgresDatabaseWrapper, "SELECT 1"),
+        (MySQLDatabaseWrapper, "SELECT 1"),
+        (OracleDatabaseWrapper, "SELECT 1 FROM DUAL"),
+        (SQLiteDatabaseWrapper, "SELECT 1"),
+        (SpannerDatabaseWrapper, "SELECT 1"),
+    ],
+    ids=["postgresql", "mysql", "oracle", "sqlite3", "spanner"],
+)
+def test_django_db_wrapper_is_usable_and_set_autocommit(
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper_cls: type[Any],
+    expected_ping_sql: str,
+) -> None:
+    """Verify is_usable ping SQL, closed/missing/failing guards, and _set_autocommit across all five Django wrappers."""
+    if wrapper_cls is SpannerDatabaseWrapper:
+        monkeypatch.setitem(sys.modules, "django_spanner", ModuleType("django_spanner"))
+        monkeypatch.setitem(sys.modules, "django_spanner.base", ModuleType("django_spanner.base"))
+
+    executed_sql: list[str] = []
+    cursor_calls = 0
+    raise_on_execute = False
+
+    class _FakeCursor:
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            executed_sql.append(sql)
+            if raise_on_execute:
+                msg = "ping failed"
+                raise RuntimeError(msg)
+
+    class _FakeConnection:
+        def __init__(self, *, closed: bool = False) -> None:
+            self.closed = closed
+            self.autocommit = True
+
+        def cursor(self) -> _FakeCursor:
+            nonlocal cursor_calls
+            cursor_calls += 1
+            return _FakeCursor()
+
+    wrapper = wrapper_cls({"NAME": ":memory:" if wrapper_cls is SQLiteDatabaseWrapper else "testdb"})
+
+    wrapper.connection = None
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 0
+
+    wrapper.connection = cast("Any", _FakeConnection(closed=True))
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 0
+
+    conn = _FakeConnection(closed=False)
+    wrapper.connection = cast("Any", conn)
+    assert wrapper.is_usable() is True
+    assert cursor_calls == 1
+    assert executed_sql == [expected_ping_sql]
+
+    raise_on_execute = True
+    assert wrapper.is_usable() is False
+    assert cursor_calls == 2
+    assert executed_sql == [expected_ping_sql, expected_ping_sql]
+
+    wrapper._set_autocommit(False)
+    assert conn.autocommit is False
+    wrapper._set_autocommit(True)
+    assert conn.autocommit is True

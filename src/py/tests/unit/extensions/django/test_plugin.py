@@ -1,9 +1,8 @@
-"""Unit tests for the standalone Django Vertebra extension and native DB backends."""
+"""Unit tests for the standalone Django Vertebra plugin, fastpath, MCP, mail, channels, and middleware."""
 
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 import io
 import subprocess
 import sys
@@ -11,36 +10,20 @@ import threading
 import time
 import warnings
 from email.message import MIMEPart
-from importlib import import_module
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, cast, get_type_hints
-from urllib.parse import parse_qs, urlparse
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import django
 import jwt
 import msgspec
-import pyarrow as pa
 import pydantic
 import pytest
 from django.apps import AppConfig, apps
 from django.conf import settings
-from django.core.cache.backends.base import DEFAULT_TIMEOUT
-from django.core.exceptions import SuspiciousFileOperation
-from django.core.files.base import ContentFile, File
-from django.core.files.storage import Storage
-from django.core.files.uploadedfile import UploadedFile
 from django.core.mail import EmailMessage as DjangoEmailMessage
 from django.core.mail import EmailMultiAlternatives
 from django.core.mail.backends.base import BaseEmailBackend
-from django.core.management import call_command
-from django.core.management.base import BaseCommand
-from django.db.backends.base.base import BaseDatabaseWrapper
-from django.db.migrations.writer import MigrationWriter
-from django.db.models import FileField
-from django.db.models.fields.files import FieldFile
 from django.http import HttpResponse, StreamingHttpResponse
-from django.tasks import TaskResultStatus, task, task_backends
 from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
@@ -50,11 +33,7 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
 from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import WsgiMCPApp
-from vertebra.db.dbapi import SyncDBAPIConnection
-from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.django import (
-    ArrowManager,
-    ArrowQuerySet,
     AsyncAPIDocsConfig,
     AsyncStorageRegistry,
     CacheBackend,
@@ -71,7 +50,6 @@ from vertebra.extensions.django import (
     NinjaMsgspecParser,
     NinjaMsgspecRenderer,
     OpenAPIConfig,
-    ORMBridge,
     RouteCompiler,
     SecurityBridge,
     SwaggerDocsConfig,
@@ -92,75 +70,38 @@ from vertebra.extensions.django import (
     offload_middlewares,
     vertebra_view,
 )
-from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
-from vertebra.extensions.django.db.backends.mysql.base import _format_to_qmark
-from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
-from vertebra.extensions.django.db.backends.oracle.base import OracleCursorWrapper, _format_to_named
-from vertebra.extensions.django.db.backends.postgresql import (
-    DatabaseWrapper as PostgresDatabaseWrapper,
-)
-from vertebra.extensions.django.db.backends.spanner.base import (
-    DatabaseWrapper as SpannerDatabaseWrapper,
-)
-from vertebra.extensions.django.db.backends.spanner.base import (
-    SpannerCursorWrapper,
-    _format_to_spanner,
-)
-from vertebra.extensions.django.db.backends.sqlite3 import (
-    DatabaseWrapper as SQLiteDatabaseWrapper,
-)
 from vertebra.extensions.django.fastpath import http_status_line
 from vertebra.extensions.django.mail import EmailConfig
-from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
 from vertebra.extensions.django.mcp import ToolRegistry, dispatch_mcp_request
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
 from vertebra.extensions.django.vite import clear_vite_bridges
-from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
-from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSUnavailableError
 from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
-from vertebra.framework.storage import (
-    AsyncStorageRegistry as NeutralAsyncStorageRegistry,
-)
-from vertebra.framework.storage import (
-    SyncStorageRegistry as NeutralSyncStorageRegistry,
-)
+from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStorageRegistry
+from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.framework.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.vite import ViteConfig as NeutralViteConfig
 from vertebra.server._channels import ChannelBus
-from vertebra.storage import (
-    AsyncObjectStore,
-    LocalConfig,
-    MemoryConfig,
-    S3Config,
-    SigningConfig,
-    SyncObjectStore,
-)
+from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
+    from pathlib import Path
 
-    _UploadedFileBase = UploadedFile[bytes]
-else:
-    _UploadedFileBase = UploadedFile
-
-
-class _ChunkRecordingUpload(_UploadedFileBase):
-    """Uploaded file with a tiny chunk size that records every chunk handed to storage."""
-
-    DEFAULT_CHUNK_SIZE = 4
-
-    def __init__(self, payload: bytes) -> None:
-        super().__init__(io.BytesIO(payload), name="upload.bin", size=len(payload))
-        self.consumed: list[bytes] = []
-
-    def chunks(self, chunk_size: int | None = None) -> Iterator[bytes]:
-        """Yield the parent chunks while recording each one."""
-        for chunk in super().chunks(chunk_size):
-            self.consumed.append(chunk)
-            yield chunk
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=[
+            "vertebra.extensions.django",
+        ],
+        TASKS={
+            "default": {
+                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
+            }
+        },
+    )
+    django.setup()
 
 
 class OrderInput(msgspec.Struct, frozen=True, gc=False):
@@ -232,6 +173,24 @@ class _MockDjangoSettings:
         self.CORS_ALLOW_CREDENTIALS = True
         self.STATIC_URL = "/static/"
         self.STATIC_ROOT = static_root
+
+
+def _stateless_mcp_request(
+    method: str,
+    *,
+    request_id: int | None = 1,
+    params: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    frame: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {**(params or {}), "_meta": stateless_request_meta()},
+    }
+    if request_id is not None:
+        frame["id"] = request_id
+    headers = {**mcp_request_headers(frame), **(extra_headers or {})}
+    return [(key.lower().encode(), value.encode()) for key, value in headers.items()], encode_json_bytes(frame)
 
 
 def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
@@ -376,196 +335,6 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         clear_vite_bridges()
 
 
-def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
-    """Verify ArrowQuerySet, ORMBridge, and all 6 native Django database backends."""
-    records = [
-        {"id": 1, "sku": "A-100", "qty": 10},
-        {"id": 2, "sku": "B-200", "qty": 25},
-    ]
-    manager = ArrowManager(records)
-    qs: ArrowQuerySet = manager.get_queryset()
-
-    table = qs.to_arrow()
-    assert isinstance(table, pa.Table)
-    assert table.num_rows == 2
-    assert table.column("sku").to_pylist() == ["A-100", "B-200"]
-
-    dtos = qs.to_schema(OrderRecord)
-    assert dtos == [
-        OrderRecord(id=1, sku="A-100", qty=10),
-        OrderRecord(id=2, sku="B-200", qty=25),
-    ]
-
-    reloaded_Manager = ArrowManager()
-    loaded_rows = reloaded_Manager.from_arrow(table)
-    assert loaded_rows == records
-
-    single_struct = ORMBridge.to_struct(records[0], OrderRecord)
-    assert single_struct == OrderRecord(id=1, sku="A-100", qty=10)
-    many_structs = ORMBridge.to_structs(records, OrderRecord)
-    assert len(many_structs) == 2
-
-    pg_wrapper = PostgresDatabaseWrapper(
-        {
-            "HOST": "10.0.0.5",
-            "PORT": 6432,
-            "NAME": "appdb",
-            "OPTIONS": {
-                "pgbouncer": True,
-                "pooler_mode": "transaction",
-                "direct_host": "10.0.0.6",
-                "direct_port": 5432,
-                "alloydb_instance_uri": "projects/p/locations/us-central1/clusters/c/instances/i",
-            },
-        },
-        alias="default",
-    )
-    assert pg_wrapper.engine == "postgresql"
-    assert isinstance(pg_wrapper, BaseDatabaseWrapper)
-    assert pg_wrapper.pooler_config.pgbouncer is True
-    assert pg_wrapper.pooler_config.pooler_mode == "transaction"
-    assert pg_wrapper.build_alloydb_dialer() is not None
-    direct_settings = pg_wrapper.derive_direct_settings()
-    assert direct_settings["HOST"] == "10.0.0.6"
-    assert direct_settings["PORT"] == 5432
-    assert direct_settings["OPTIONS"]["pooler_mode"] == "session"
-
-    with pg_wrapper.schema_editor(atomic=False) as editor:
-        assert isinstance(editor, pg_wrapper.SchemaEditorClass)
-        assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
-        assert pg_wrapper.settings_dict["PORT"] == 5432
-        assert pg_wrapper.pooler_config.pooler_mode == "session"
-        assert pg_wrapper.pooler_config.pgbouncer is False
-    assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"
-    assert pg_wrapper.settings_dict["PORT"] == 6432
-    assert pg_wrapper.pooler_config.pooler_mode == "transaction"
-    assert pg_wrapper.pooler_config.pgbouncer is True
-
-    lease_id = pg_wrapper.acquire_lease()
-    assert lease_id >= 0
-    pg_wrapper.release_lease()
-
-    mysql_wrapper = MySQLDatabaseWrapper(
-        {
-            "NAME": "mydb",
-            "OPTIONS": {"cloud_sql_instance": "proj:us-central1:mysql-inst"},
-        }
-    )
-    assert mysql_wrapper.engine == "mysql"
-    assert isinstance(mysql_wrapper, BaseDatabaseWrapper)
-    assert mysql_wrapper.display_name == "MySQL (Vertebra)"
-    assert mysql_wrapper.Database.paramstyle == "format"
-    assert mysql_wrapper.build_cloud_sql_dialer() is not None
-
-    sqlite_wrapper = SQLiteDatabaseWrapper({"NAME": ":memory:"})
-    assert sqlite_wrapper.engine == "sqlite3"
-    assert isinstance(sqlite_wrapper, BaseDatabaseWrapper)
-
-    oracle_wrapper = OracleDatabaseWrapper(
-        {
-            "NAME": "FREEPDB1",
-            "OPTIONS": {"wallet_zip": b"PK\x03\x04", "vector_dimensions": 1536},
-        }
-    )
-    assert oracle_wrapper.engine == "oracle"
-    assert isinstance(oracle_wrapper, BaseDatabaseWrapper)
-    assert oracle_wrapper.display_name == "Oracle (Vertebra)"
-    assert oracle_wrapper.Database.paramstyle == "named"
-    assert oracle_wrapper.wallet_zip == b"PK\x03\x04"
-
-
-def test_django_db_backends_never_inject_driver_shims() -> None:
-    """Importing all Django DB backends leaves MySQLdb and oracledb absent from sys.modules."""
-    assert "MySQLdb" not in sys.modules
-    assert "oracledb" not in sys.modules
-    script = (
-        "import importlib, sys\n"
-        "sys.modules['psycopg'] = None\n"
-        "sys.modules['psycopg2'] = None\n"
-        "before = set(sys.modules)\n"
-        "for name in (\n"
-        "    'vertebra.extensions.django.db.backends',\n"
-        "    'vertebra.extensions.django.db.backends.postgresql',\n"
-        "    'vertebra.extensions.django.db.backends.mysql',\n"
-        "    'vertebra.extensions.django.db.backends.oracle',\n"
-        "    'vertebra.extensions.django.db.backends.sqlite3',\n"
-        "    'vertebra.extensions.django.db.backends.spanner.base',\n"
-        "):\n"
-        "    importlib.import_module(name)\n"
-        "added = set(sys.modules) - before\n"
-        "assert 'MySQLdb' not in sys.modules, added\n"
-        "assert 'oracledb' not in sys.modules, added\n"
-        "assert not any(m.startswith(('MySQLdb.', 'oracledb.', 'psycopg.', 'psycopg2.')) for m in added), added\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
-@pytest.mark.parametrize(
-    ("version_output", "expected"),
-    [
-        ("8.4.3", (8, 4, 3)),
-        ("11.4.2-MariaDB", (11, 4, 2)),
-    ],
-)
-def test_mysql_get_database_version_parses_server_strings(
-    version_output: str,
-    expected: tuple[int, int, int],
-) -> None:
-    """MySQL DatabaseWrapper.get_database_version parses MySQL and MariaDB SELECT VERSION() strings."""
-
-    class _VersionCursor:
-        def __init__(self) -> None:
-            self.executed_sql = ""
-
-        def execute(self, sql: str, params: Any = ()) -> None:
-            _ = params
-            self.executed_sql = sql
-
-        def fetchone(self) -> tuple[str]:
-            return (version_output,)
-
-        def close(self) -> None:
-            return None
-
-    class _VersionConnection:
-        def cursor(self) -> _VersionCursor:
-            return _VersionCursor()
-
-    wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
-    wrapper.connection = cast("Any", _VersionConnection())
-    assert wrapper.get_database_version() == expected
-
-
-@pytest.mark.parametrize("bad_row", [("unknown-server",), ("",), (None,), ()])
-def test_mysql_get_database_version_rejects_malformed_output(bad_row: tuple[Any, ...]) -> None:
-    """MySQL DatabaseWrapper.get_database_version raises ValueError when SELECT VERSION() has no version tuple."""
-
-    class _BadCursor:
-        def execute(self, sql: str, params: Any = ()) -> None:
-            _ = (sql, params)
-
-        def fetchone(self) -> tuple[Any, ...]:
-            return bad_row
-
-        def close(self) -> None:
-            return None
-
-    class _BadConnection:
-        def cursor(self) -> _BadCursor:
-            return _BadCursor()
-
-    wrapper = MySQLDatabaseWrapper({"NAME": "mydb"})
-    wrapper.connection = cast("Any", _BadConnection())
-    with pytest.raises(ValueError, match="Unable to determine MySQL version"):
-        wrapper.get_database_version()
-
-
 @pytest.mark.parametrize("backend", ["bigquery", "duckdb", "mssql"])
 def test_unsupported_django_backends_raise_error(backend: str) -> None:
     """Unsupported Django database backends raise ImproperConfigurationError in plugin."""
@@ -573,71 +342,6 @@ def test_unsupported_django_backends_raise_error(backend: str) -> None:
         VertebraPlugin(
             settings={"DATABASES": {"default": {"ENGINE": f"vertebra.extensions.django.db.backends.{backend}"}}}
         )
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("scheme", ["shm", "memory", "file"])
-async def test_django_cache_backend_sync_and_async_matrix(scheme: str, tmp_path: Path) -> None:
-    """CacheBackend executes full sync and async operations across multiple backends with L1 SHM."""
-    if scheme == "file":
-        location = f"file://{tmp_path / 'cache'}"
-    elif scheme == "shm":
-        location = f"shm://dj_test_{time.time_ns()}"
-    else:
-        location = "memory://"
-    params = {"TIMEOUT": 60, "OPTIONS": {"L1_LOCATION": f"shm://dj_l1_{time.time_ns()}"}}
-    cache = CacheBackend(location, params)
-    try:
-        cache.set("k_sync", "v_sync")
-        assert cache.get("k_sync") == "v_sync"
-        assert cache.has_key("k_sync") is True
-        assert cache.add("k_sync", "v_dup") is False
-        assert cache.add("k_sync2", "v_add") is True
-        assert cache.get_many(["k_sync", "k_sync2"]) == {"k_sync": "v_sync", "k_sync2": "v_add"}
-        cache.set_many({"k_m1": "v1", "k_m2": "v2"})
-        assert cache.get("k_m1") == "v1"
-        assert cache.touch("k_sync", timeout=120) is True
-        cache.delete_many(["k_m1", "k_m2"])
-        assert cache.get("k_m1") is None
-        assert cache.delete("k_sync2") is True
-        assert cache.delete("k_missing") is False
-
-        await cache.aset("k_async", "v_async")
-        assert await cache.aget("k_async") == "v_async"
-        assert await cache.ahas_key("k_async") is True
-        assert await cache.aadd("k_async", "v_dup") is False
-        assert await cache.aadd("k_async2", "v_add") is True
-        assert await cache.aget_many(["k_async", "k_async2"]) == {"k_async": "v_async", "k_async2": "v_add"}
-        await cache.aset_many({"k_am1": "av1", "k_am2": "av2"})
-        assert await cache.aget("k_am1") == "av1"
-        assert await cache.atouch("k_async", timeout=120) is True
-        await cache.adelete_many(["k_am1", "k_am2"])
-        assert await cache.aget("k_am1") is None
-        assert await cache.adelete("k_async2") is True
-
-        with pytest.raises(ValueError, match="Key 'num_sync' not found"):
-            cache.incr("num_sync", delta=10)
-        with pytest.raises(ValueError, match="Key 'num_sync' not found"):
-            cache.decr("num_sync", delta=3)
-        with pytest.raises(ValueError, match="Key 'num_async' not found"):
-            await cache.aincr("num_async", delta=20)
-        with pytest.raises(ValueError, match="Key 'num_async' not found"):
-            await cache.adecr("num_async", delta=5)
-
-        cache.set("num_sync", 0)
-        await cache.aset("num_async", 0)
-        assert cache.incr("num_sync", delta=10) == 10
-        assert cache.decr("num_sync", delta=3) == 7
-        assert await cache.aincr("num_async", delta=20) == 20
-        assert await cache.adecr("num_async", delta=5) == 15
-
-        cache.clear()
-        assert cache.get("k_sync") is None
-        await cache.aclear()
-        assert await cache.aget("k_async") is None
-    finally:
-        cache.close()
-        await cache.aclose()
 
 
 @pytest.mark.anyio
@@ -840,82 +544,6 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
     assert decode_json(proto.take_response().body) == {"id": 55, "sku": "ASGI-DJ", "qty": 9}
 
 
-def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> None:
-    """Verify Django, SQLSpec, and SQLAlchemy (+vtb) share the same native driver pool, Cloud Dialer, and LeaseBroker."""
-    alloy_uri = "projects/p/locations/us-central1/clusters/c/instances/i"
-    dj_pg = PostgresDatabaseWrapper(
-        {
-            "HOST": "10.0.0.5",
-            "PORT": 6432,
-            "NAME": "appdb",
-            "USER": "postgres",
-            "OPTIONS": {
-                "pgbouncer": True,
-                "pooler_mode": "transaction",
-                "alloydb_instance_uri": alloy_uri,
-            },
-        },
-        alias="default",
-    )
-    sqlspec_pg = PostgresSyncConfig(
-        dsn="postgresql://postgres@10.0.0.5:6432/appdb",
-        pgbouncer=True,
-        pooler_mode="transaction",
-        alloydb_instance_uri=alloy_uri,
-    )
-    sa_pg = SyncDBAPIConnection(
-        f"postgresql+vtb://postgres@10.0.0.5:6432/appdb?pgbouncer=true&pooler_mode=transaction&alloydb_instance_uri={alloy_uri}"
-    )
-
-    assert dj_pg.native_driver is sqlspec_pg.create_driver().native_driver
-    assert dj_pg.native_driver is sa_pg.driver
-    assert dj_pg.broker is DatabaseRegistry.default_broker()
-    assert sa_pg.broker is DatabaseRegistry.default_broker()
-    assert dj_pg.native_driver is not None
-    assert getattr(dj_pg.native_driver, "_dialer", None) is not None
-
-    db_file = tmp_path / "shared_cross_fw.db"
-    dj_sqlite = SQLiteDatabaseWrapper({"NAME": str(db_file)})
-    sqlspec_sqlite = SQLiteSyncConfig(path=str(db_file))
-    sa_sqlite = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}")
-
-    assert dj_sqlite.native_driver is sqlspec_sqlite.create_driver().native_driver
-    assert dj_sqlite.native_driver is sa_sqlite.driver
-    assert dj_sqlite.broker is DatabaseRegistry.default_broker()
-
-    isolated_dj = SQLiteDatabaseWrapper(
-        {
-            "NAME": str(db_file),
-            "OPTIONS": {"share_pool": False},
-        }
-    )
-    isolated_sqlspec = SQLiteSyncConfig(path=str(db_file), share_pool=False)
-    isolated_sa = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}", share_pool=False)
-
-    assert isolated_dj.native_driver is not dj_sqlite.native_driver
-    assert isolated_dj.broker is not DatabaseRegistry.default_broker()
-    assert isolated_sqlspec.create_driver().native_driver is not dj_sqlite.native_driver
-    assert isolated_sa.driver is not dj_sqlite.native_driver
-
-
-def _stateless_mcp_request(
-    method: str,
-    *,
-    request_id: int | None = 1,
-    params: dict[str, Any] | None = None,
-    extra_headers: dict[str, str] | None = None,
-) -> tuple[list[tuple[bytes, bytes]], bytes]:
-    frame: dict[str, Any] = {
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": {**(params or {}), "_meta": stateless_request_meta()},
-    }
-    if request_id is not None:
-        frame["id"] = request_id
-    headers = {**mcp_request_headers(frame), **(extra_headers or {})}
-    return [(key.lower().encode(), value.encode()) for key, value in headers.items()], encode_json_bytes(frame)
-
-
 @pytest.mark.parametrize(
     ("method", "packet", "expected_status", "check_kind", "expected_value"),
     [
@@ -1016,542 +644,6 @@ def test_django_mcp_shares_wsgi_mcp_app_and_reuses_persistent_portal() -> None:
     assert observed_loops[0] == observed_loops[1]
 
 
-def test_django_storage_deconstructs_and_requires_configuration(tmp_path: Path) -> None:
-    """Django storage reconstructs through its public migration constructor."""
-    with pytest.raises(ImproperConfigurationError):
-        DjangoStorage()
-    storage = DjangoStorage(LocalConfig(root=tmp_path), base_url="/media/")
-    assert isinstance(storage, Storage)
-    path, args, kwargs = cast("Any", storage).deconstruct()
-    module, _, name = path.rpartition(".")
-    restored = getattr(import_module(module), name)(*args, **kwargs)
-    saved = restored.save("readme.txt", ContentFile(b"hello"))
-    with restored.open(saved) as handle:
-        assert isinstance(handle, File)
-        assert handle.read() == b"hello"
-
-
-@pytest.mark.parametrize("method", [DjangoStorage.aopen, DjangoStorage._open])
-def test_django_storage_file_annotations_support_runtime_introspection(method: Any) -> None:
-    """Runtime annotation resolution uses Django's concrete unsubscriptable File."""
-    assert get_type_hints(method)["return"] is File
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("backend", ["memory", "local"])
-@pytest.mark.parametrize("consumer", ["field", "async"])
-@pytest.mark.parametrize("name", ["pyproject.toml", "missing-from-cwd.txt"])
-async def test_django_storage_reopens_through_native_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, consumer: str, name: str
-) -> None:
-    """Closed Django files reopen their native key, including cwd name collisions."""
-    directory = tmp_path / "cwd"
-    directory.mkdir()
-    (directory / "pyproject.toml").write_bytes(b"unrelated local file")
-    monkeypatch.chdir(directory)
-    config = MemoryConfig(namespace="field-reopen") if backend == "memory" else LocalConfig(root=tmp_path / "objects")
-    storage = DjangoStorage(config, location="uploads")
-    storage.save(name, b"native payload")
-    handle = (
-        FieldFile(cast("Any", None), FileField(storage=storage), name)
-        if consumer == "field"
-        else await storage.aopen(name)
-    )
-    handle.open("rb")
-    assert handle.read() == b"native payload"
-    handle.close()
-    handle.open("rb")
-    assert handle.read() == b"native payload"
-    handle.close()
-
-
-@pytest.mark.parametrize("backend", ["memory", "local"])
-def test_django_storage_migration_writer_round_trips_configuration(tmp_path: Path, backend: str) -> None:
-    """Django's migration serializer preserves config fields and storage options."""
-    config = (
-        MemoryConfig(namespace="migration-namespace")
-        if backend == "memory"
-        else LocalConfig(root=tmp_path, create_dirs=False)
-    )
-    storage = DjangoStorage(config, location="uploads", base_url="/media/", file_overwrite=True, expires_in=71)
-    expression, imports = MigrationWriter.serialize(storage)
-    namespace: dict[str, Any] = {}
-    exec("\n".join(sorted(imports)), namespace)
-    restored = eval(expression, namespace)
-    assert isinstance(restored, Storage)
-    assert isinstance(restored, DjangoStorage)
-    _, args, kwargs = cast("Any", restored).deconstruct()
-    assert args == (config,)
-    assert kwargs == {"location": "uploads", "base_url": "/media/", "file_overwrite": True, "expires_in": 71}
-    assert restored.store.options == storage.store.options
-    saved = restored.save("migration.txt", ContentFile(b"migrated"))
-    with restored.open(saved) as handle:
-        assert handle.read() == b"migrated"
-    assert restored.url(saved) == "/media/uploads/migration.txt"
-
-
-def test_django_storage_migration_writer_preserves_provider_options() -> None:
-    """Public config serialization retains provider options without contacting a cloud."""
-    config = S3Config(
-        bucket="migration-tests",
-        region="eu-west-2",
-        endpoint="http://storage.test:9000",
-        access_key_id="fixture-access-key",
-        secret_access_key="fixture-secret-key",
-        session_token="fixture-session-token",
-        virtual_hosted_style=True,
-        allow_http=True,
-    )
-    expression, imports = MigrationWriter.serialize(config)
-    namespace: dict[str, Any] = {}
-    exec("\n".join(sorted(imports)), namespace)
-    restored = eval(expression, namespace)
-    assert restored == config
-    assert restored.to_url_and_options() == config.to_url_and_options()
-
-
-@pytest.mark.parametrize("config", [None, "", "   "])
-def test_django_storage_rejects_empty_configuration(config: str | None) -> None:
-    """Missing or blank configuration never creates an implicit memory store."""
-    with pytest.raises(ImproperConfigurationError):
-        DjangoStorage(config)
-
-
-@pytest.mark.parametrize("target", ["uri", "sync", "async", "async_keyword", "precedence"])
-def test_django_storage_explicit_targets_share_native_data(tmp_path: Path, target: str) -> None:
-    """URI and explicit handle constructor forms use the selected native engine."""
-    native = SyncObjectStore.from_local(tmp_path)
-    if target == "uri":
-        storage = DjangoStorage(native.url)
-    elif target == "sync":
-        storage = DjangoStorage(native)
-    elif target == "async":
-        storage = DjangoStorage(native.to_async())
-    elif target == "async_keyword":
-        storage = DjangoStorage(async_store=native.to_async())
-    else:
-        storage = DjangoStorage("", store=native, async_store=SyncObjectStore("memory://").to_async())
-    assert storage.save("empty.bin", b"") == "empty.bin"
-    assert native.exists("empty.bin")
-    with storage.open("empty.bin") as handle:
-        assert handle.read() == b""
-
-
-def test_django_storage_named_text_content_file() -> None:
-    """Django text files retain named-content saving and UTF-8 payloads."""
-    storage = DjangoStorage(MemoryConfig())
-    name = storage.save(None, ContentFile("héllo", name="named.txt"))
-    assert name == "named.txt"
-    with storage.open(name) as handle:
-        assert handle.read() == "héllo".encode()
-
-
-@pytest.mark.parametrize("module_name", ["vertebra.extensions.django", "vertebra.extensions.django.storage"])
-def test_django_extension_modules_export_storage_adapter(module_name: str) -> None:
-    """Django extension modules export the storage adapter and its registries."""
-    exported = set(import_module(module_name).__all__)
-    assert {"DjangoStorage", "SyncStorageRegistry", "AsyncStorageRegistry"} <= exported
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        (b"raw-bytes", b"raw-bytes"),
-        (bytearray(b"mutable-buffer"), b"mutable-buffer"),
-        (memoryview(b"zero-copy-view"), b"zero-copy-view"),
-        ("text-é", "text-é".encode()),
-    ],
-    ids=["bytes", "bytearray", "memoryview", "str"],
-)
-def test_django_storage_save_writes_buffers_and_text_directly(content: Any, expected: bytes) -> None:
-    """Buffer and text payloads allocate a Django name and land in the store byte-for-byte."""
-    storage = DjangoStorage(MemoryConfig(), location="uploads")
-    first = storage.save("payload.bin", content)
-    second = storage.save("payload.bin", content)
-    assert first == "payload.bin"
-    assert second != first
-    assert storage.store.get("uploads/payload.bin") == expected
-    with storage.open(second) as handle:
-        assert handle.read() == expected
-
-
-def test_django_storage_save_requires_name_for_buffer_payloads() -> None:
-    """Anonymous buffer payloads fail before touching the store."""
-    storage = DjangoStorage(MemoryConfig())
-    with pytest.raises(ValueError, match="file name is required"):
-        storage.save(None, b"anonymous")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "payload", [b"anonymous", bytearray(b"anonymous"), "anonymous"], ids=["bytes", "bytearray", "str"]
-)
-async def test_django_storage_asave_requires_name_for_buffer_payloads(payload: bytes | bytearray | str) -> None:
-    """Async anonymous buffer and text payloads fail with the same error as the sync path and write nothing."""
-    store = SyncObjectStore("memory://")
-    storage = DjangoStorage(store)
-    with pytest.raises(ValueError, match="file name is required"):
-        await storage.asave(None, payload)
-    assert store.list() == []
-
-
-def test_django_storage_save_streams_multi_chunk_uploads() -> None:
-    """Multi-chunk uploads stream chunk by chunk and read back the exact concatenated bytes."""
-    upload = _ChunkRecordingUpload(b"abcdefghijkl")
-    assert upload.multiple_chunks() is True
-    storage = DjangoStorage(MemoryConfig(), location="uploads")
-    name = storage.save(None, upload)
-    assert name == "upload.bin"
-    assert upload.consumed == [b"abcd", b"efgh", b"ijkl"]
-    with storage.open(name) as handle:
-        assert handle.read() == b"abcdefghijkl"
-
-
-def test_django_storage_naming_files_and_metadata(tmp_path: Path) -> None:
-    """Native-backed files honor Django collision, namespace, and metadata contracts."""
-    storage = DjangoStorage(LocalConfig(root=tmp_path), location="uploads", base_url="/media/")
-    first = storage.save("sub/readme.txt", ContentFile(b"hello"))
-    second = storage.save("sub/readme.txt", b"another")
-    assert first != second
-    with storage.open(first) as handle:
-        assert isinstance(handle, File)
-        assert handle.size == 5
-        assert handle.read(2) == b"he"
-        assert handle.seek(0) == 0
-        assert handle.read() == b"hello"
-    storage.save("root.txt", ContentFile(b"root"))
-    storage.store.put("uploads-neighbor/outside.txt", b"outside")
-    assert storage.listdir("") == (["sub"], ["root.txt"])
-    assert storage.listdir("sub")[0] == []
-    assert sorted(storage.listdir("sub")[1]) == sorted([Path(first).name, Path(second).name])
-    assert storage.path("root.txt") == str(tmp_path / "uploads" / "root.txt")
-    modified = storage.get_modified_time("root.txt")
-    assert modified.tzinfo is not None
-    offset = modified.utcoffset()
-    assert offset is not None
-    assert offset.total_seconds() == 0
-    with pytest.raises(NotImplementedError):
-        storage.get_created_time("root.txt")
-    with pytest.raises(NotImplementedError):
-        storage.get_accessed_time("root.txt")
-    assert storage.url("a b.txt") == "/media/uploads/a%20b.txt"
-    short = storage.save("a-very-long-filename.txt", b"short", max_length=18)
-    assert len(short) <= 18
-    with pytest.raises(SuspiciousFileOperation):
-        storage.save("long.txt", b"short", max_length=2)
-    overwrite = DjangoStorage(store=storage.store, location="uploads", file_overwrite=True)
-    assert overwrite.save(first, ContentFile(b"new")) == first
-    with overwrite.open(first) as handle:
-        assert handle.read() == b"new"
-    with pytest.raises(ValueError):
-        storage.open(first, "wb")
-    with pytest.raises(NotImplementedError):
-        DjangoStorage(MemoryConfig()).path("root.txt")
-    with pytest.raises(ValueError):
-        DjangoStorage(MemoryConfig()).url("root.txt")
-
-
-@pytest.mark.parametrize("name", ["../outside.txt", "sub/../../outside.txt", "/absolute.txt", r"..\outside.txt"])
-@pytest.mark.parametrize("operation", ["open", "save", "delete", "exists", "size", "url", "path", "listdir"])
-def test_django_storage_rejects_namespace_escape(tmp_path: Path, name: str, operation: str) -> None:
-    """Every public file operation rejects traversal before adding its location."""
-    storage = DjangoStorage(LocalConfig(root=tmp_path), location="uploads", base_url="/media/")
-    args = (name, b"payload") if operation == "save" else (name,)
-    with pytest.raises(SuspiciousFileOperation):
-        getattr(storage, operation)(*args)
-
-
-@pytest.mark.anyio
-async def test_django_storage_async_files_collisions_streams_and_urls(tmp_path: Path) -> None:
-    """Async operations preserve native writes and return seekable Django handles."""
-    storage = DjangoStorage(LocalConfig(root=tmp_path), location="uploads", base_url="/media/")
-    first = await storage.asave("async.bin", ContentFile(b"xyz"))
-    second = await storage.asave("async.bin", b"second")
-    assert first != second
-    with await storage.aopen(first) as handle:
-        assert isinstance(handle, File)
-        assert handle.read() == b"xyz"
-    assert await storage.aexists(first)
-    assert await storage.asize(first) == 3
-    assert await storage.aurl("a b.txt") == "/media/uploads/a%20b.txt"
-    await storage.adelete(first)
-    assert not await storage.aexists(first)
-    short = await storage.asave("very-long-filename.txt", b"short", max_length=18)
-    assert len(short) <= 18
-    with pytest.raises(SuspiciousFileOperation):
-        await storage.asave("long.txt", b"short", max_length=2)
-    with pytest.raises(SuspiciousFileOperation):
-        await storage.asave("../outside", b"bad")
-    with pytest.raises(ValueError):
-        await storage.aopen(second, "wb")
-
-    async def chunks() -> Any:
-        yield b"one"
-        yield b"two"
-
-    streamed = await storage.asave("stream.bin", chunks())
-    with storage.open(streamed) as handle:
-        assert handle.read() == b"onetwo"
-    overwrite = DjangoStorage(async_store=storage.async_store, location="uploads", file_overwrite=True)
-    assert await overwrite.asave(second, b"replaced") == second
-    with await overwrite.aopen(second) as handle:
-        assert handle.read() == b"replaced"
-    text_name = await storage.asave(None, ContentFile("héllo", name="named.txt"))
-    with await storage.aopen(text_name) as handle:
-        assert handle.read() == "héllo".encode()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("operation", ["aopen", "asave", "adelete", "aexists", "asize", "aurl"])
-async def test_django_storage_async_rejects_namespace_escape(operation: str) -> None:
-    """Async file operations reject traversal without uploading or probing it."""
-    storage = DjangoStorage(MemoryConfig(), location="uploads", base_url="/media/")
-    args = ("../outside", b"bad") if operation == "asave" else ("../outside",)
-    with pytest.raises(SuspiciousFileOperation):
-        await getattr(storage, operation)(*args)
-
-
-@pytest.mark.anyio
-async def test_django_storage_signs_qualified_keys() -> None:
-    """Configured native signing takes precedence and honors URL expiry."""
-    store = SyncObjectStore(
-        "memory://", signing=SigningConfig(hmac_secret="django-secret", endpoint="https://files.test")
-    )
-    storage = DjangoStorage(store=store, location="uploads", expires_in=37)
-    before = int(time.time())
-    signed = storage.url("a b.txt")
-    assert store.verify_presigned_url(signed)
-    assert "/uploads/a%20b.txt" in signed
-    expiry = int(parse_qs(urlparse(signed).query)["X-Vtb-Expires"][0])
-    assert before + 37 <= expiry <= int(time.time()) + 37
-    before = int(time.time())
-    async_signed = await storage.aurl("a b.txt", expire=71)
-    assert store.verify_presigned_url(async_signed)
-    expiry = int(parse_qs(urlparse(async_signed).query)["X-Vtb-Expires"][0])
-    assert before + 71 <= expiry <= int(time.time()) + 71
-    assert signed != async_signed
-
-
-def test_django_storage_import_without_optional_django() -> None:
-    """A missing optional Django dependency fails only when constructing storage."""
-    script = """
-import sys
-sys.modules['django'] = None
-from vertebra.extensions.django.storage import DjangoStorage
-from vertebra.typing import MissingDependencyError
-try:
-    DjangoStorage('memory://')
-except MissingDependencyError as exc:
-    assert 'django' in str(exc)
-else:
-    raise AssertionError('missing Django accepted')
-"""
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-
-
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
-
-
-class MultiplierService:
-    def calc(self, x: int, y: int) -> int:
-        return x * y
-
-
-@task
-def compute_sum_task(a: int, b: int) -> int:
-    return a + b
-
-
-_UNSET_MULTIPLIER_SERVICE: MultiplierService = cast("MultiplierService", None)
-
-
-@task
-async def async_mult_task(
-    a: int,
-    b: int,
-    service: NamedDependency[MultiplierService] = _UNSET_MULTIPLIER_SERVICE,
-) -> int:
-    return service.calc(a, b)
-
-
-def test_django_tasks_backend_and_worker_command() -> None:
-    """Verify Django 6.0+ TaskBackend and vertebra_worker management command."""
-    res = compute_sum_task.enqueue(15, 25)
-    assert res.status == TaskResultStatus.READY
-
-    call_command("vertebra_worker", "--once")
-
-    updated = compute_sum_task.get_result(res.id)
-    assert updated.status == TaskResultStatus.SUCCESSFUL
-    assert updated.return_value == 40
-
-    default_backend = cast(TaskBackend, task_backends["default"])
-    previous_registry = default_backend._di_registry
-    di_registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
-    default_backend._di_registry = di_registry
-    try:
-        res_async = asyncio.run(async_mult_task.aenqueue(6, 7))
-        assert res_async.status == TaskResultStatus.READY
-
-        call_command("vertebra_worker", "--once")
-
-        updated_async = async_mult_task.get_result(res_async.id)
-        assert updated_async.status == TaskResultStatus.SUCCESSFUL
-        assert cast(Any, updated_async.return_value) == 42
-    finally:
-        default_backend._di_registry = previous_registry
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("provide_app_context", [False, True])
-async def test_django_task_backend_di_options_and_arun_next(provide_app_context: bool) -> None:
-    """TaskBackend forwards di_registry and app_di_context options to QueueService and resolves task DI."""
-    registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
-    registry.freeze()
-    app_ctx = DIContext(registry, "app") if provide_app_context else None
-    options: dict[str, Any] = {"di_registry": registry}
-    if app_ctx is not None:
-        options["app_di_context"] = app_ctx
-
-    backend = TaskBackend(alias=f"di-test-{provide_app_context}", params={"OPTIONS": options})
-    assert backend.di_registry is registry
-    assert backend.app_di_context is app_ctx
-    assert backend.queue_service.di_registry is registry
-    assert backend.queue_service.app_di_context is app_ctx
-
-    @backend.task("multiply_di")
-    async def multiply_di(x: int, y: int, service: NamedDependency[MultiplierService]) -> int:
-        return service.calc(x, y)
-
-    if app_ctx is not None:
-        async with app_ctx:
-            await backend.aenqueue("multiply_di", 5, 9)
-            result = await backend.arun_next()
-            assert result == 45
-    else:
-        await backend.aenqueue("multiply_di", 5, 9)
-        result = await backend.arun_next()
-        assert result == 45
-        await backend.queue_service.close()
-
-
-@pytest.mark.anyio
-async def test_django_cache_relative_ttl_and_zero_timeout_semantics() -> None:
-    """CacheBackend passes relative TTL durations rather than epoch timestamps and honors <=0/None timeouts."""
-    cache = CacheBackend("memory://", {"TIMEOUT": 60, "KEY_PREFIX": "ttltest"})
-    recorded_ttls: list[float | None] = []
-    orig_sync_store = cache._sync_store
-
-    class _ProxySyncStore:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-            recorded_ttls.append(ttl)
-            self._inner.set(key, value, ttl=ttl)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._inner, name)
-
-    cast(Any, cache)._sync_store = _ProxySyncStore(orig_sync_store)
-    try:
-        cache.set("default_ttl", "v1", timeout=DEFAULT_TIMEOUT)
-        cache.set("explicit_ttl", "v2", timeout=30)
-        cache.set("delta_ttl", "v3", timeout=dt.timedelta(seconds=45))
-        cache.set("forever_ttl", "v4", timeout=None)
-
-        assert recorded_ttls == [60.0, 30.0, 45.0, None]
-        assert cache.get("forever_ttl") == "v4"
-
-        cache.set("default_ttl", "expired", timeout=0)
-        assert cache.get("default_ttl") is None
-
-        cache.set("explicit_ttl", "expired", timeout=-5)
-        assert cache.get("explicit_ttl") is None
-
-        assert cache.add("forever_ttl", "dup", timeout=0) is False
-        assert cache.get("forever_ttl") == "v4"
-        assert cache.add("never_stored", "skip", timeout=0) is True
-        assert cache.get("never_stored") is None
-
-        assert cache.touch("forever_ttl", timeout=0) is True
-        assert cache.get("forever_ttl") is None
-        assert cache.touch("forever_ttl", timeout=0) is False
-
-        cache.set_many({"m1": 1, "m2": 2}, timeout=30)
-        assert cache.get("m1") == 1
-        cache.set_many({"m1": 10, "m2": 20}, timeout=0)
-        assert cache.get("m1") is None
-        assert cache.get("m2") is None
-
-        await cache.aset("async_forever", "av", timeout=None)
-        assert await cache.aget("async_forever") == "av"
-        assert await cache.aadd("async_forever", "dup", timeout=0) is False
-        assert await cache.aadd("async_skip", "skip", timeout=-1) is True
-        assert await cache.aget("async_skip") is None
-        assert await cache.atouch("async_forever", timeout=0) is True
-        assert await cache.aget("async_forever") is None
-        assert await cache.atouch("async_forever", timeout=0) is False
-    finally:
-        cache.close()
-        await cache.aclose()
-
-
-def test_django_database_wrapper_cursor_select_to_arrow_and_schema(tmp_path: Path) -> None:
-    """select_to_arrow and select_to_schema execute SQL via self.cursor() when rows is None."""
-    sqlite_wrapper = SQLiteDatabaseWrapper({"NAME": str(tmp_path / "django_select_cursor.db")})
-    try:
-        with sqlite_wrapper.cursor() as cur:
-            cur.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL)")
-            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [1, "A-100", 10])
-            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [2, "B-200", 5])
-            cur.execute("INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)", [3, "C-300", 1])
-
-        arrow_tbl = sqlite_wrapper.select_to_arrow(
-            "SELECT id, sku, qty FROM orders WHERE qty >= ? ORDER BY id",
-            [5],
-        )
-        assert isinstance(arrow_tbl, pa.Table)
-        assert arrow_tbl.num_rows == 2
-        assert arrow_tbl.column_names == ["id", "sku", "qty"]
-        assert arrow_tbl.to_pylist() == [
-            {"id": 1, "sku": "A-100", "qty": 10},
-            {"id": 2, "sku": "B-200", "qty": 5},
-        ]
-
-        empty_tbl = sqlite_wrapper.select_to_arrow(
-            "SELECT id, sku, qty FROM orders WHERE qty > ?",
-            [999],
-        )
-        assert isinstance(empty_tbl, pa.Table)
-        assert empty_tbl.num_rows == 0
-        assert empty_tbl.column_names == ["id", "sku", "qty"]
-
-        structs = sqlite_wrapper.select_to_schema(
-            "SELECT id, sku, qty FROM orders WHERE qty >= ? ORDER BY id",
-            [5],
-            schema_type=OrderRecord,
-        )
-        assert structs == [
-            OrderRecord(id=1, sku="A-100", qty=10),
-            OrderRecord(id=2, sku="B-200", qty=5),
-        ]
-    finally:
-        sqlite_wrapper.close()
-
-
 def test_django_app_config_create_setup_and_root_urlconf_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify AppConfig.create, django.setup registry entry, zero-arg init, and ROOT_URLCONF plugin dispatch."""
     live_cfg = cast("VertebraAppConfig", apps.get_app_config("vertebra_django"))
@@ -1630,36 +722,6 @@ def test_django_email_backend_base_class_open_close_and_zero_deprecation_warning
     live_backend.close()
     assert live_backend.open() is True
     live_backend.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("timeout", "expected_present"),
-    [
-        (0.5, True),
-        (30, True),
-        (dt.timedelta(seconds=45), True),
-        (None, True),
-        (0, False),
-        (-1, False),
-    ],
-    ids=["float", "int", "timedelta", "none", "zero", "negative"],
-)
-async def test_django_cache_backend_ttl_variants_and_shared_memory_consistency(
-    timeout: float | int | dt.timedelta | None,
-    expected_present: bool,
-) -> None:
-    """Verify CacheBackend accepts float, int, timedelta, and None TTLs and shares memory:// state."""
-    cache = CacheBackend("memory://", {"TIMEOUT": 0.5, "KEY_PREFIX": "ttl_variant"})
-    try:
-        assert cache.default_timeout == 0.5
-        cache.set("sync_key", {"ok": True}, timeout=timeout)
-        assert (await cache.aget("sync_key") is not None) is expected_present
-        await cache.aset("async_key", {"ok": "async"}, timeout=timeout)
-        assert (cache.get("async_key") is not None) is expected_present
-    finally:
-        cache.close()
-        await cache.aclose()
 
 
 @pytest.mark.anyio
@@ -1763,13 +825,6 @@ else:
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
-
-
-def test_django_worker_command_inherits_base_command() -> None:
-    """Vertebra worker Command inherits from Django BaseCommand when Django is installed."""
-    assert issubclass(VertebraWorkerCommand, BaseCommand)
-    cmd = VertebraWorkerCommand()
-    assert isinstance(cmd, BaseCommand)
 
 
 @pytest.mark.parametrize(
@@ -2136,181 +1191,6 @@ async def test_django_security_bridge_enforces_jwks_verifier() -> None:
     assert async_ok.sub == "jwks-user"
 
 
-def test_django_db_backends_escape_credentials_unix_sockets_and_options() -> None:
-    """PostgreSQL, MySQL, Oracle, and Spanner backends escape DSN credentials, handle sockets, and apply options."""
-    pg = PostgresDatabaseWrapper(
-        {
-            "USER": "app@user",
-            "PASSWORD": "p:a/s#s%w",
-            "HOST": "/var/run/postgresql",
-            "PORT": 5432,
-            "NAME": "my db",
-            "TIME_ZONE": "UTC",
-            "OPTIONS": {"sslmode": "require", "connect_timeout": 5, "application_name": "dj-app"},
-        }
-    )
-    pg_cfg = pg.get_connection_params()["config"]
-    assert "app%40user:p%3Aa%2Fs%23s%25w@" in pg_cfg.dsn
-    assert "host=%2Fvar%2Frun%2Fpostgresql" in pg_cfg.dsn
-    assert "sslmode=require" in pg_cfg.dsn
-    assert "connect_timeout=5" in pg_cfg.dsn
-    assert pg_cfg.application_name == "dj-app"
-    assert pg_cfg.session_gucs["TimeZone"] == "UTC"
-
-    pg_direct = PostgresDatabaseWrapper(
-        {
-            "HOST": "ignored-host",
-            "OPTIONS": {"dsn": "postgresql://direct-user@10.9.8.7:5432/directdb"},
-        }
-    )
-    assert pg_direct.get_connection_params()["config"].dsn == "postgresql://direct-user@10.9.8.7:5432/directdb"
-
-    my = MySQLDatabaseWrapper(
-        {
-            "USER": "u@1",
-            "PASSWORD": "p:2/3",
-            "HOST": "/tmp/mysql.sock",
-            "NAME": "shop",
-            "OPTIONS": {"sslmode": "require", "connect_timeout": 7},
-        }
-    )
-    my_cfg = my.get_connection_params()["config"]
-    assert "u%401:p%3A2%2F3@" in my_cfg.dsn
-    assert my_cfg.unix_socket == "/tmp/mysql.sock"
-    assert my_cfg.ssl_mode == "require"
-    assert my_cfg.connect_timeout == 7.0
-
-    ora = OracleDatabaseWrapper(
-        {"USER": "o@user", "PASSWORD": "s:e/c#r", "HOST": "ora.test", "PORT": 1521, "NAME": "PDB1"}
-    )
-    ora_cfg = ora.get_connection_params()["config"]
-    assert "o%40user:s%3Ae%2Fc%23r@" in ora_cfg.dsn
-    assert ora.ops.max_name_length() == 128
-
-    spanner = object.__new__(SpannerDatabaseWrapper)
-    spanner.settings_dict = {"NAME": "projects/p1/instances/i1/databases/d1", "OPTIONS": {}}
-    spanner._share_pool = True
-    sentinel_broker = object()
-    spanner._broker = sentinel_broker
-    assert spanner.get_connection_params()["config"].broker is sentinel_broker
-
-
-@pytest.mark.parametrize(
-    ("raw_sql", "expected"),
-    [
-        ("SELECT %s, 10 %% 3", "SELECT ?, 10 % 3"),
-        ("SELECT CONCAT('%%', %s, '%%')", "SELECT CONCAT('%', ?, '%')"),
-        ("SELECT 'literal %s', %s", "SELECT 'literal %s', ?"),
-        ("SELECT %s -- comment %s\n# hash %s\n/* block %s */", "SELECT ? -- comment %s\n# hash %s\n/* block %s */"),
-    ],
-    ids=["mod-unescape", "like-concat", "quoted-literal", "comments"],
-)
-def test_mysql_format_to_qmark_escaping_and_comments(raw_sql: str, expected: str) -> None:
-    """MySQL _format_to_qmark translates unquoted %s, unescapes %%, and preserves comments and literals."""
-    assert _format_to_qmark(raw_sql) == expected
-    assert _format_to_qmark.cache_info().maxsize == 2048
-
-
-def test_oracle_and_spanner_placeholder_cursor_wrappers() -> None:
-    """Oracle (:arg0) and Spanner (@p0) cursor wrappers translate positional %s binds with LRU caching."""
-    ora_sql, ora_count = _format_to_named("SELECT * FROM t WHERE a = %s AND b = %s -- %s\nAND c LIKE '%%x'")
-    assert ora_sql == "SELECT * FROM t WHERE a = :arg0 AND b = :arg1 -- %s\nAND c LIKE '%x'"
-    assert ora_count == 2
-
-    recorded_ora: list[tuple[str, Any]] = []
-
-    class _RecCursor:
-        def execute(self, sql: str, params: Any = ()) -> None:
-            recorded_ora.append((sql, params))
-
-        def executemany(self, sql: str, params: Any) -> None:
-            recorded_ora.append((sql, params))
-
-        def close(self) -> None:
-            return None
-
-    OracleCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [10, "hi"])
-    assert recorded_ora[-1] == ("SELECT :arg0, :arg1", {"arg0": 10, "arg1": "hi"})
-
-    sp_sql, sp_count = _format_to_spanner("SELECT * FROM t WHERE a = %s # %s\nAND b = %s")
-    assert sp_sql == "SELECT * FROM t WHERE a = @p0 # %s\nAND b = @p1"
-    assert sp_count == 2
-    SpannerCursorWrapper(_RecCursor()).execute("SELECT %s, %s", [1, 2])
-    assert recorded_ora[-1] == ("SELECT @p0, @p1", {"p0": 1, "p1": 2})
-
-
-def test_django_select_to_arrow_uses_native_driver_when_available() -> None:
-    """DatabaseWrapperMixin.select_to_arrow delegates directly to native driver select_to_arrow()."""
-    expected_table = pa.table({"id": [1, 2], "name": ["a", "b"]})
-    calls: list[tuple[str, Any]] = []
-
-    class _NativeArrowDriver:
-        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
-            calls.append((sql, params))
-            return expected_table
-
-    wrapper = PostgresDatabaseWrapper({"NAME": "appdb"})
-    wrapper.connection = cast("Any", SimpleNamespace(driver=_NativeArrowDriver()))
-    result = wrapper.select_to_arrow("SELECT id, name FROM items WHERE id > %s", [0])
-    assert result is expected_table
-    assert calls == [("SELECT id, name FROM items WHERE id > %s", [0])]
-
-
-@pytest.mark.anyio
-async def test_django_cache_batching_serializers_list_location_and_atomic_add() -> None:
-    """CacheBackend supports batched *_many, list LOCATION, configurable SERIALIZER, and single-RTT add()."""
-    cache_list = CacheBackend(["memory://", "memory://secondary"], {"KEY_PREFIX": "batch"})
-    batch_calls: list[str] = []
-    orig_sync = cache_list._sync_store
-    has_calls = 0
-
-    class _SpySyncStore:
-        def get_many(self, keys: Any) -> dict[str, bytes]:
-            batch_calls.append("get_many")
-            return orig_sync.get_many(keys)
-
-        def set_many(self, entries: Any, *, ttl: float | None = None) -> None:
-            batch_calls.append("set_many")
-            orig_sync.set_many(entries, ttl=ttl)
-
-        def delete_many(self, keys: Any) -> int:
-            batch_calls.append("delete_many")
-            return orig_sync.delete_many(keys)
-
-        def has(self, key: str) -> bool:
-            nonlocal has_calls
-            has_calls += 1
-            return orig_sync.has(key)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(orig_sync, name)
-
-    cast("Any", cache_list)._sync_store = _SpySyncStore()
-    cache_list.set_many({"a": 1, "b": "two"})
-    assert cache_list.get_many(["a", "b"]) == {"a": 1, "b": "two"}
-    cache_list.delete_many(["a", "b"])
-    assert batch_calls == ["set_many", "get_many", "delete_many"]
-
-    assert cache_list.add("once", "val", timeout=60) is True
-    assert cache_list.add("once", "dup", timeout=60) is False
-    assert has_calls == 0
-    cache_list.close()
-
-    json_cache = CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "json"}})
-    json_cache.set("doc", {"k": [1, 2]})
-    assert json_cache.get("doc") == {"k": [1, 2]}
-    json_cache.close()
-
-    pickle_cache = CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "pickle"}})
-    payload = {"tags": {"alpha", "beta"}, "pair": (1, 2)}
-    pickle_cache.set("obj", payload)
-    assert pickle_cache.get("obj") == payload
-    pickle_cache.close()
-
-    with pytest.raises(ImproperConfigurationError, match="Unsupported cache serializer"):
-        CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "yaml"}})
-
-
 def test_django_email_backend_settings_tls_attachments_and_single_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2425,103 +1305,6 @@ async def test_django_channel_layer_capacity_binary_separator_subscribe_and_flus
         await layer.aclose()
 
 
-def _module_level_burst_job(tag: str) -> str:
-    return f"done:{tag}"
-
-
-def test_django_task_backend_lru_cap_persistence_and_burst_queue_filtering() -> None:
-    """TaskBackend bounds in-memory results with LRU, persists to result_store, and --burst skips mismatched queues."""
-    persisted: dict[str, Any] = {}
-
-    class _ResultStore:
-        def store_result(self, task_id: str, record: Any) -> None:
-            persisted[task_id] = record
-
-        def get_result(self, task_id: str) -> Any:
-            return persisted.get(task_id)
-
-    backend = TaskBackend(
-        alias="lru-burst-test",
-        params={"OPTIONS": {"MAX_RESULTS": 2, "result_store": _ResultStore()}},
-    )
-
-    @backend.task("echo")
-    def echo(val: str) -> str:
-        return val
-
-    r1 = backend.enqueue("echo", "one")
-    r2 = backend.enqueue("echo", "two")
-    r3 = backend.enqueue("echo", "three")
-    assert len(backend._results) == 2
-    assert r1.id not in backend._results
-    assert backend.get_result(r1.id).id == r1.id
-    assert {r2.id, r3.id} <= set(backend._results)
-
-    burst_backend = TaskBackend(alias="burst-filter-test", params={"QUEUES": ["emails", "billing"]})
-    burst_backend.task("job")(_module_level_burst_job)
-
-    other_task = SimpleNamespace(
-        module_path="job",
-        func=_module_level_burst_job,
-        queue_name="billing",
-        priority=1,
-        run_after=None,
-        takes_context=False,
-    )
-    target_task = SimpleNamespace(
-        module_path="job",
-        func=_module_level_burst_job,
-        queue_name="emails",
-        priority=9,
-        run_after=None,
-        takes_context=False,
-    )
-    res_other = burst_backend.enqueue(other_task, "bill-1")
-    res_target = burst_backend.enqueue(target_task, "mail-1")
-    assert burst_backend.get_task_priority(res_target.id) == 9
-    assert burst_backend.get_task_queue_name(res_target.id) == "emails"
-
-    cmd = VertebraWorkerCommand()
-    asyncio.run(
-        cmd._run_async(
-            backend=burst_backend,
-            queues=["emails"],
-            explicit_queues=True,
-            concurrency=1,
-            once=False,
-            burst=True,
-            di_registry=DIRegistry(),
-        )
-    )
-    assert burst_backend.get_result(res_target.id).status == TaskResultStatus.SUCCESSFUL
-    assert burst_backend.get_result(res_target.id).return_value == "done:mail-1"
-    assert burst_backend.get_result(res_other.id).status == TaskResultStatus.READY
-
-
-@pytest.mark.anyio
-async def test_django_storage_text_mode_and_querystring_auth_false() -> None:
-    """DjangoStorage decodes UTF-8 in text mode 'r' and honors querystring_auth=False for CDN URLs."""
-    store = SyncObjectStore(
-        "memory://",
-        signing=SigningConfig(hmac_secret="cdn-secret", endpoint="https://files.test"),
-    )
-    storage = DjangoStorage(
-        store=store,
-        base_url="https://cdn.example.test/media",
-        location="docs",
-        querystring_auth=False,
-    )
-    saved = storage.save("hello.txt", "héllo world")
-    assert storage.url(saved) == "https://cdn.example.test/media/docs/hello.txt"
-    assert await storage.aurl(saved) == "https://cdn.example.test/media/docs/hello.txt"
-    with storage.open(saved, "r") as handle:
-        text = handle.read()
-        assert isinstance(text, str)
-        assert text == "héllo world"
-        handle.open("rb")
-        assert handle.read() == "héllo world".encode()
-
-
 def test_django_vite_template_tags_propagate_csp_nonce() -> None:
     """vertebra_vite template tags propagate Django 6.0 request.csp_nonce onto rendered tags."""
     clear_vite_bridges()
@@ -2612,78 +1395,3 @@ def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) 
     assert apply_ninja_acceleration(api=fake_api) is True
     assert isinstance(fake_api.renderer, NinjaMsgspecRenderer)
     assert isinstance(fake_api.parser, NinjaMsgspecParser)
-
-
-@pytest.mark.parametrize(
-    ("wrapper_cls", "expected_ping_sql"),
-    [
-        (PostgresDatabaseWrapper, "SELECT 1"),
-        (MySQLDatabaseWrapper, "SELECT 1"),
-        (OracleDatabaseWrapper, "SELECT 1 FROM DUAL"),
-        (SQLiteDatabaseWrapper, "SELECT 1"),
-        (SpannerDatabaseWrapper, "SELECT 1"),
-    ],
-    ids=["postgresql", "mysql", "oracle", "sqlite3", "spanner"],
-)
-def test_django_db_wrapper_is_usable_and_set_autocommit(
-    monkeypatch: pytest.MonkeyPatch,
-    wrapper_cls: type[Any],
-    expected_ping_sql: str,
-) -> None:
-    """Verify is_usable ping SQL, closed/missing/failing guards, and _set_autocommit across all five Django wrappers."""
-    if wrapper_cls is SpannerDatabaseWrapper:
-        monkeypatch.setitem(sys.modules, "django_spanner", ModuleType("django_spanner"))
-        monkeypatch.setitem(sys.modules, "django_spanner.base", ModuleType("django_spanner.base"))
-
-    executed_sql: list[str] = []
-    cursor_calls = 0
-    raise_on_execute = False
-
-    class _FakeCursor:
-        def __enter__(self) -> _FakeCursor:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-            return None
-
-        def execute(self, sql: str) -> None:
-            executed_sql.append(sql)
-            if raise_on_execute:
-                msg = "ping failed"
-                raise RuntimeError(msg)
-
-    class _FakeConnection:
-        def __init__(self, *, closed: bool = False) -> None:
-            self.closed = closed
-            self.autocommit = True
-
-        def cursor(self) -> _FakeCursor:
-            nonlocal cursor_calls
-            cursor_calls += 1
-            return _FakeCursor()
-
-    wrapper = wrapper_cls({"NAME": ":memory:" if wrapper_cls is SQLiteDatabaseWrapper else "testdb"})
-
-    wrapper.connection = None
-    assert wrapper.is_usable() is False
-    assert cursor_calls == 0
-
-    wrapper.connection = cast("Any", _FakeConnection(closed=True))
-    assert wrapper.is_usable() is False
-    assert cursor_calls == 0
-
-    conn = _FakeConnection(closed=False)
-    wrapper.connection = cast("Any", conn)
-    assert wrapper.is_usable() is True
-    assert cursor_calls == 1
-    assert executed_sql == [expected_ping_sql]
-
-    raise_on_execute = True
-    assert wrapper.is_usable() is False
-    assert cursor_calls == 2
-    assert executed_sql == [expected_ping_sql, expected_ping_sql]
-
-    wrapper._set_autocommit(False)
-    assert conn.autocommit is False
-    wrapper._set_autocommit(True)
-    assert conn.autocommit is True
