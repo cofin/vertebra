@@ -32,8 +32,7 @@ use crate::codec::{
     parse_mutation_groups_json, parse_mutations_json, parse_spanner_parameters_json,
 };
 use crate::cursor::{
-    CursorRpcOptions, CursorSource, PyAsyncSpannerCursor, PySyncSpannerCursor,
-    cursor_not_supported_err,
+    AsyncSpannerCursor, CursorRpcOptions, CursorSource, SyncSpannerCursor, cursor_not_supported_err,
 };
 use crate::errors::spanner_error_to_py;
 
@@ -212,18 +211,18 @@ fn build_spanner_config(
     immutable_type,
     weakref
 )]
-pub struct PySyncSpannerClient {
+pub struct SyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
-impl PySyncSpannerClient {
+impl SyncSpannerClient {
     pub fn inner(&self) -> &Arc<NativeSpannerClient> {
         &self.inner
     }
 }
 
 #[pymethods]
-impl PySyncSpannerClient {
+impl SyncSpannerClient {
     #[new]
     #[pyo3(signature = (
         database,
@@ -568,7 +567,7 @@ impl PySyncSpannerClient {
         previous_transaction_id: Option<Vec<u8>>,
         exclude_txn_from_change_streams: bool,
         max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<PySyncSpannerReadWriteTransaction> {
+    ) -> PyResult<SyncSpannerReadWriteTransaction> {
         self.inner
             .ensure_open()
             .map_err(|e| spanner_error_to_py(py, e))?;
@@ -581,7 +580,7 @@ impl PySyncSpannerClient {
         let tx = py
             .detach(|| block_on_db(self.inner.begin_read_write_transaction(options)))
             .map_err(|e| spanner_error_to_py(py, e))?;
-        Ok(PySyncSpannerReadWriteTransaction { inner: tx })
+        Ok(SyncSpannerReadWriteTransaction { inner: tx })
     }
 
     #[pyo3(signature = (
@@ -603,7 +602,7 @@ impl PySyncSpannerClient {
         transaction_tag: Option<String>,
         param_encoder: Option<Py<PyAny>>,
         lazy_begin: bool,
-    ) -> PyResult<PySyncSpannerCursor> {
+    ) -> PyResult<SyncSpannerCursor> {
         if lazy_begin {
             return Err(cursor_not_supported_err(
                 py,
@@ -615,7 +614,7 @@ impl PySyncSpannerClient {
             request_tag,
             transaction_tag,
         };
-        Ok(PySyncSpannerCursor::new(
+        Ok(SyncSpannerCursor::new(
             CursorSource::Client(Arc::clone(&self.inner)),
             options,
             param_encoder,
@@ -631,18 +630,18 @@ impl PySyncSpannerClient {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncSpannerClient {
+pub struct AsyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
-impl PyAsyncSpannerClient {
+impl AsyncSpannerClient {
     pub fn inner(&self) -> &Arc<NativeSpannerClient> {
         &self.inner
     }
 }
 
 #[pymethods]
-impl PyAsyncSpannerClient {
+impl AsyncSpannerClient {
     #[new]
     #[pyo3(signature = (
         database,
@@ -1056,7 +1055,7 @@ impl PyAsyncSpannerClient {
             py,
             async move { client.begin_read_write_transaction(options).await },
             |py, tx| {
-                let handle = Py::new(py, PyAsyncSpannerReadWriteTransaction { inner: tx })?;
+                let handle = Py::new(py, AsyncSpannerReadWriteTransaction { inner: tx })?;
                 Ok(handle.into_any())
             },
             spanner_error_to_py,
@@ -1083,7 +1082,7 @@ impl PyAsyncSpannerClient {
         transaction_tag: Option<String>,
         param_encoder: Option<Py<PyAny>>,
         lazy_begin: bool,
-    ) -> PyResult<PyAsyncSpannerCursor> {
+    ) -> PyResult<AsyncSpannerCursor> {
         if lazy_begin {
             return Err(cursor_not_supported_err(
                 py,
@@ -1095,7 +1094,7 @@ impl PyAsyncSpannerClient {
             request_tag,
             transaction_tag,
         };
-        Ok(PyAsyncSpannerCursor::new(
+        Ok(AsyncSpannerCursor::new(
             CursorSource::Client(Arc::clone(&self.inner)),
             options,
             param_encoder,
@@ -1110,12 +1109,12 @@ impl PyAsyncSpannerClient {
     frozen,
     immutable_type
 )]
-pub struct PySyncSpannerReadWriteTransaction {
+pub struct SyncSpannerReadWriteTransaction {
     inner: SpannerReadWriteTx,
 }
 
 #[pymethods]
-impl PySyncSpannerReadWriteTransaction {
+impl SyncSpannerReadWriteTransaction {
     #[getter]
     fn transaction_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.transaction_id())
@@ -1186,13 +1185,13 @@ impl PySyncSpannerReadWriteTransaction {
         &self,
         request_tag: Option<String>,
         param_encoder: Option<Py<PyAny>>,
-    ) -> PySyncSpannerCursor {
+    ) -> SyncSpannerCursor {
         let options = CursorRpcOptions {
             staleness: SpannerStaleness::Strong,
             request_tag,
             transaction_tag: None,
         };
-        PySyncSpannerCursor::new(
+        SyncSpannerCursor::new(
             CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
             options,
             param_encoder,
@@ -1207,12 +1206,12 @@ impl PySyncSpannerReadWriteTransaction {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncSpannerReadWriteTransaction {
+pub struct AsyncSpannerReadWriteTransaction {
     inner: SpannerReadWriteTx,
 }
 
 #[pymethods]
-impl PyAsyncSpannerReadWriteTransaction {
+impl AsyncSpannerReadWriteTransaction {
     #[getter]
     fn transaction_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.transaction_id())
@@ -1309,13 +1308,13 @@ impl PyAsyncSpannerReadWriteTransaction {
         &self,
         request_tag: Option<String>,
         param_encoder: Option<Py<PyAny>>,
-    ) -> PyAsyncSpannerCursor {
+    ) -> AsyncSpannerCursor {
         let options = CursorRpcOptions {
             staleness: SpannerStaleness::Strong,
             request_tag,
             transaction_tag: None,
         };
-        PyAsyncSpannerCursor::new(
+        AsyncSpannerCursor::new(
             CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
             options,
             param_encoder,
@@ -1328,10 +1327,10 @@ pub fn _spanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
-    m.add_class::<PySyncSpannerClient>()?;
-    m.add_class::<PyAsyncSpannerClient>()?;
-    m.add_class::<PySyncSpannerReadWriteTransaction>()?;
-    m.add_class::<PyAsyncSpannerReadWriteTransaction>()?;
+    m.add_class::<SyncSpannerClient>()?;
+    m.add_class::<AsyncSpannerClient>()?;
+    m.add_class::<SyncSpannerReadWriteTransaction>()?;
+    m.add_class::<AsyncSpannerReadWriteTransaction>()?;
     cursor::register(m)?;
     Ok(())
 }

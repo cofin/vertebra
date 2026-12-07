@@ -658,12 +658,12 @@ impl SpannerCursorCore {
     immutable_type,
     weakref
 )]
-pub struct PySyncSpannerCursor {
+pub struct SyncSpannerCursor {
     core: SpannerCursorCore,
     execute_lock: Mutex<()>,
 }
 
-impl PySyncSpannerCursor {
+impl SyncSpannerCursor {
     pub(crate) fn new(
         source: CursorSource,
         options: CursorRpcOptions,
@@ -699,7 +699,7 @@ impl PySyncSpannerCursor {
 }
 
 #[pymethods]
-impl PySyncSpannerCursor {
+impl SyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -798,12 +798,12 @@ impl PySyncSpannerCursor {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncSpannerCursor {
+pub struct AsyncSpannerCursor {
     core: SpannerCursorCore,
     executing: Arc<AtomicBool>,
 }
 
-impl PyAsyncSpannerCursor {
+impl AsyncSpannerCursor {
     pub(crate) fn new(
         source: CursorSource,
         options: CursorRpcOptions,
@@ -859,7 +859,7 @@ impl PyAsyncSpannerCursor {
 }
 
 #[pymethods]
-impl PyAsyncSpannerCursor {
+impl AsyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -940,8 +940,8 @@ impl PyAsyncSpannerCursor {
 
 /// Register Spanner cursor classes on `vertebra._spanner`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncSpannerCursor>()?;
-    m.add_class::<PyAsyncSpannerCursor>()?;
+    m.add_class::<SyncSpannerCursor>()?;
+    m.add_class::<AsyncSpannerCursor>()?;
     Ok(())
 }
 

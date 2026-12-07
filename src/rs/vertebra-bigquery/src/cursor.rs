@@ -527,12 +527,12 @@ impl BigQueryCursorCore {
     immutable_type,
     weakref
 )]
-pub struct PySyncBigQueryCursor {
+pub struct SyncBigQueryCursor {
     core: BigQueryCursorCore,
     execute_lock: Mutex<()>,
 }
 
-impl PySyncBigQueryCursor {
+impl SyncBigQueryCursor {
     pub(crate) fn new(
         client: Arc<NativeBigQueryClient>,
         session_id: Option<String>,
@@ -571,7 +571,7 @@ impl PySyncBigQueryCursor {
 }
 
 #[pymethods]
-impl PySyncBigQueryCursor {
+impl SyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -677,12 +677,12 @@ impl PySyncBigQueryCursor {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncBigQueryCursor {
+pub struct AsyncBigQueryCursor {
     core: BigQueryCursorCore,
     executing: Arc<AtomicBool>,
 }
 
-impl PyAsyncBigQueryCursor {
+impl AsyncBigQueryCursor {
     pub(crate) fn new(
         client: Arc<NativeBigQueryClient>,
         session_id: Option<String>,
@@ -739,7 +739,7 @@ impl PyAsyncBigQueryCursor {
 }
 
 #[pymethods]
-impl PyAsyncBigQueryCursor {
+impl AsyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -831,8 +831,8 @@ impl PyAsyncBigQueryCursor {
 
 /// Register BigQuery cursor classes on `vertebra._bigquery`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncBigQueryCursor>()?;
-    m.add_class::<PyAsyncBigQueryCursor>()?;
+    m.add_class::<SyncBigQueryCursor>()?;
+    m.add_class::<AsyncBigQueryCursor>()?;
     Ok(())
 }
 

@@ -272,12 +272,12 @@ fn stmt_cache_stats_to_py(py: Python<'_>, client: &MssqlClient) -> PyResult<Py<P
     immutable_type,
     weakref
 )]
-pub struct PySyncMSSQLClient {
+pub struct SyncMSSQLClient {
     inner: Arc<MssqlClient>,
     lease: Arc<Mutex<Option<LeaseGuard>>>,
 }
 
-impl PySyncMSSQLClient {
+impl SyncMSSQLClient {
     /// Borrow the underlying [`MssqlClient`].
     pub fn inner(&self) -> &Arc<MssqlClient> {
         &self.inner
@@ -285,7 +285,7 @@ impl PySyncMSSQLClient {
 }
 
 #[pymethods]
-impl PySyncMSSQLClient {
+impl SyncMSSQLClient {
     #[new]
     #[pyo3(signature = (
         dsn="mssql://localhost:1433/master",
@@ -540,8 +540,8 @@ impl PySyncMSSQLClient {
     }
 
     #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, lazy_begin: bool) -> cursor::PySyncMSSQLCursor {
-        cursor::PySyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
+    fn cursor(&self, lazy_begin: bool) -> cursor::SyncMSSQLCursor {
+        cursor::SyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
     }
 
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
@@ -704,12 +704,12 @@ impl PySyncMSSQLClient {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncMSSQLClient {
+pub struct AsyncMSSQLClient {
     inner: Arc<MssqlClient>,
     lease: Arc<Mutex<Option<LeaseGuard>>>,
 }
 
-impl PyAsyncMSSQLClient {
+impl AsyncMSSQLClient {
     /// Borrow the underlying [`MssqlClient`].
     pub fn inner(&self) -> &Arc<MssqlClient> {
         &self.inner
@@ -717,7 +717,7 @@ impl PyAsyncMSSQLClient {
 }
 
 #[pymethods]
-impl PyAsyncMSSQLClient {
+impl AsyncMSSQLClient {
     #[new]
     #[pyo3(signature = (
         dsn="mssql://localhost:1433/master",
@@ -994,8 +994,8 @@ impl PyAsyncMSSQLClient {
     }
 
     #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, lazy_begin: bool) -> cursor::PyAsyncMSSQLCursor {
-        cursor::PyAsyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
+    fn cursor(&self, lazy_begin: bool) -> cursor::AsyncMSSQLCursor {
+        cursor::AsyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
     }
 
     fn cancel(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
@@ -1225,8 +1225,8 @@ pub fn _mssql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GIL_USED", false)?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add_function(wrap_pyfunction!(py_rewrite_mssql_placeholders, m)?)?;
-    m.add_class::<PySyncMSSQLClient>()?;
-    m.add_class::<PyAsyncMSSQLClient>()?;
+    m.add_class::<SyncMSSQLClient>()?;
+    m.add_class::<AsyncMSSQLClient>()?;
     cursor::register(m)?;
     Ok(())
 }

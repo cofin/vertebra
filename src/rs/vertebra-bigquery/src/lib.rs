@@ -28,7 +28,7 @@ use crate::codec::{
     BigQueryFieldSchema, BigQueryQueryOptions, BigQueryQueryResult, parse_query_parameters_json,
 };
 use crate::cursor::{
-    CursorQueryOptions, PyAsyncBigQueryCursor, PySyncBigQueryCursor, cursor_not_supported_err,
+    AsyncBigQueryCursor, CursorQueryOptions, SyncBigQueryCursor, cursor_not_supported_err,
     extract_labels,
 };
 use crate::errors::bigquery_error_to_py;
@@ -219,18 +219,18 @@ fn build_bigquery_config(
     immutable_type,
     weakref
 )]
-pub struct PySyncBigQueryClient {
+pub struct SyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
-impl PySyncBigQueryClient {
+impl SyncBigQueryClient {
     pub fn inner(&self) -> &Arc<NativeBigQueryClient> {
         &self.inner
     }
 }
 
 #[pymethods]
-impl PySyncBigQueryClient {
+impl SyncBigQueryClient {
     #[new]
     #[pyo3(signature = (
         project_id,
@@ -364,7 +364,7 @@ impl PySyncBigQueryClient {
         labels: Option<&Bound<'_, PyAny>>,
         param_encoder: Option<Py<PyAny>>,
         lazy_begin: bool,
-    ) -> PyResult<PySyncBigQueryCursor> {
+    ) -> PyResult<SyncBigQueryCursor> {
         if lazy_begin {
             return Err(cursor_not_supported_err(
                 py,
@@ -379,7 +379,7 @@ impl PySyncBigQueryClient {
             priority,
             labels: extract_labels(labels)?,
         };
-        Ok(PySyncBigQueryCursor::new(
+        Ok(SyncBigQueryCursor::new(
             Arc::clone(&self.inner),
             session_id,
             options,
@@ -535,18 +535,18 @@ impl PySyncBigQueryClient {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncBigQueryClient {
+pub struct AsyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
-impl PyAsyncBigQueryClient {
+impl AsyncBigQueryClient {
     pub fn inner(&self) -> &Arc<NativeBigQueryClient> {
         &self.inner
     }
 }
 
 #[pymethods]
-impl PyAsyncBigQueryClient {
+impl AsyncBigQueryClient {
     #[new]
     #[pyo3(signature = (
         project_id,
@@ -680,7 +680,7 @@ impl PyAsyncBigQueryClient {
         labels: Option<&Bound<'_, PyAny>>,
         param_encoder: Option<Py<PyAny>>,
         lazy_begin: bool,
-    ) -> PyResult<PyAsyncBigQueryCursor> {
+    ) -> PyResult<AsyncBigQueryCursor> {
         if lazy_begin {
             return Err(cursor_not_supported_err(
                 py,
@@ -695,7 +695,7 @@ impl PyAsyncBigQueryClient {
             priority,
             labels: extract_labels(labels)?,
         };
-        Ok(PyAsyncBigQueryCursor::new(
+        Ok(AsyncBigQueryCursor::new(
             Arc::clone(&self.inner),
             session_id,
             options,
@@ -877,8 +877,8 @@ pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
-    m.add_class::<PySyncBigQueryClient>()?;
-    m.add_class::<PyAsyncBigQueryClient>()?;
+    m.add_class::<SyncBigQueryClient>()?;
+    m.add_class::<AsyncBigQueryClient>()?;
     cursor::register(m)?;
     Ok(())
 }

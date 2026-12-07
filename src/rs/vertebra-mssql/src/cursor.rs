@@ -402,12 +402,12 @@ async fn run_mssql_execute_many(
     immutable_type,
     weakref
 )]
-pub struct PySyncMSSQLCursor {
+pub struct SyncMSSQLCursor {
     core: MssqlCursorCore,
     exec_lock: Arc<AsyncMutex<()>>,
 }
 
-impl PySyncMSSQLCursor {
+impl SyncMSSQLCursor {
     /// Construct a new synchronous cursor over `client`.
     pub(crate) fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
         Self {
@@ -418,7 +418,7 @@ impl PySyncMSSQLCursor {
 }
 
 #[pymethods]
-impl PySyncMSSQLCursor {
+impl SyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -552,12 +552,12 @@ impl PySyncMSSQLCursor {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncMSSQLCursor {
+pub struct AsyncMSSQLCursor {
     core: MssqlCursorCore,
     in_flight: Arc<AtomicBool>,
 }
 
-impl PyAsyncMSSQLCursor {
+impl AsyncMSSQLCursor {
     /// Construct a new asynchronous cursor over `client`.
     pub(crate) fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
         Self {
@@ -583,7 +583,7 @@ impl PyAsyncMSSQLCursor {
 }
 
 #[pymethods]
-impl PyAsyncMSSQLCursor {
+impl AsyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.core.description(py)
@@ -708,8 +708,8 @@ impl PyAsyncMSSQLCursor {
 
 /// Register `SyncMSSQLCursor` and `AsyncMSSQLCursor` on `vertebra._mssql`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncMSSQLCursor>()?;
-    m.add_class::<PyAsyncMSSQLCursor>()?;
+    m.add_class::<SyncMSSQLCursor>()?;
+    m.add_class::<AsyncMSSQLCursor>()?;
     Ok(())
 }
 
