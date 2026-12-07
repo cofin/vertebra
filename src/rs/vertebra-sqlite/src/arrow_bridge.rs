@@ -1,7 +1,6 @@
 //! Zero-copy VTBARROW shared-memory Arrow IPC streaming and bulk Arrow table ingestion.
 
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -23,15 +22,12 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
-use vertebra_db::arrow_shm::{
-    SHM_ARROW_MAGIC, ShmArrowFrameHeader, write_shm_arrow_region_unregistered,
-};
+use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::SqliteClientError;
@@ -749,76 +745,13 @@ impl<'a> SqliteColumnBinder<'a> {
 
 /// Decode raw Arrow IPC stream/file bytes or a `VTBARROW` frame into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_or_vtbarrow(bytes: &[u8]) -> Result<ArrowFfiInput, SqliteClientError> {
-    if bytes.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let payload = if bytes.starts_with(SHM_ARROW_MAGIC) {
-        let header =
-            ShmArrowFrameHeader::from_slice(bytes).map_err(|msg| SqliteClientError::Data {
-                message: msg,
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-        let byte_len = usize::try_from(header.byte_len).map_err(|_| SqliteClientError::Data {
-            message: "VTBARROW frame byte_len overflows usize".to_string(),
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(bytes).map_err(|message| {
+        SqliteClientError::Data {
+            message,
             code: None,
             sqlstate: Some("22000"),
-        })?;
-        let end = ShmArrowFrameHeader::SIZE
-            .checked_add(byte_len)
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| SqliteClientError::Data {
-                message: "VTBARROW frame exceeds buffer length".to_string(),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-        &bytes[ShmArrowFrameHeader::SIZE..end]
-    } else {
-        bytes
-    };
-
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None).map_err(|e| {
-            SqliteClientError::Data {
-                message: format!("invalid Arrow IPC file: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            }
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| SqliteClientError::Data {
-                message: format!("failed to decode Arrow RecordBatch: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-            batches.push(batch);
         }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None).map_err(|e| {
-            SqliteClientError::Data {
-                message: format!("invalid Arrow IPC stream: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            }
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| SqliteClientError::Data {
-                message: format!("failed to decode Arrow RecordBatch: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    }
+    })
 }
 
 fn load_arrow_batches_on_conn(

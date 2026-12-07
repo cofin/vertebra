@@ -1,7 +1,6 @@
 //! Shared-memory `VTBARROW` Arrow IPC segment naming, framing, and direct Arrow-to-Mutation
 //! columnar encoders for `vertebra-spanner`.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -12,17 +11,14 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::reader::StreamReader;
-use arrow_schema::{DataType, Schema, TimeUnit};
+use arrow_schema::{DataType, TimeUnit};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use google_cloud_spanner::mutation::Mutation as OfficialMutation;
 use google_cloud_spanner::value::Value as OfficialValue;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::{
-    SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter, write_shm_arrow_region_unregistered,
-};
+use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::SpannerError;
@@ -92,47 +88,8 @@ pub fn write_spanner_shm_frame(
 pub fn decode_arrow_ipc_to_ffi_input(
     ipc_or_vtbarrow: &[u8],
 ) -> Result<ArrowFfiInput, SpannerError> {
-    if ipc_or_vtbarrow.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let payload = if ipc_or_vtbarrow.starts_with(SHM_ARROW_MAGIC) {
-        let header = ShmArrowFrameHeader::from_slice(ipc_or_vtbarrow).map_err(|e| {
-            SpannerError::InvalidArgument(format!("invalid VTBARROW frame header: {e}"))
-        })?;
-        let byte_len = usize::try_from(header.byte_len).map_err(|_| {
-            SpannerError::InvalidArgument("VTBARROW frame length overflows usize".to_string())
-        })?;
-        let end = ShmArrowFrameHeader::SIZE
-            .checked_add(byte_len)
-            .filter(|&n| n <= ipc_or_vtbarrow.len())
-            .ok_or_else(|| {
-                SpannerError::InvalidArgument(format!(
-                    "truncated VTBARROW frame: declared {byte_len} bytes"
-                ))
-            })?;
-        &ipc_or_vtbarrow[ShmArrowFrameHeader::SIZE..end]
-    } else {
-        ipc_or_vtbarrow
-    };
-    if payload.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let reader = StreamReader::try_new(Cursor::new(payload), None)
-        .map_err(|e| SpannerError::InvalidArgument(format!("invalid Arrow IPC stream: {e}")))?;
-    let schema = reader.schema();
-    let mut batches = Vec::new();
-    for batch in reader {
-        let batch = batch
-            .map_err(|e| SpannerError::InvalidArgument(format!("Arrow IPC batch error: {e}")))?;
-        batches.push(batch);
-    }
-    Ok(ArrowFfiInput::from_batches(schema, batches))
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(ipc_or_vtbarrow)
+        .map_err(SpannerError::InvalidArgument)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

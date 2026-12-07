@@ -52,13 +52,15 @@ pub fn install_rustls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+#[cfg(all(feature = "arrow-ffi", feature = "arrow-shm"))]
+pub use arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 #[cfg(all(feature = "arrow-ffi", feature = "pyo3"))]
 pub use arrow_ffi::try_extract_arrow_ffi;
 #[cfg(feature = "arrow-ffi")]
 pub use arrow_ffi::{
     ARROW_ARRAY_CAPSULE_NAME, ARROW_ARRAY_STREAM_CAPSULE_NAME, ARROW_SCHEMA_CAPSULE_NAME,
-    ArrowFfiInput, project_record_batch, record_batch_logical_memory_size, resolve_column_indices,
-    unpack_dictionary_batch,
+    ArrowFfiInput, decode_arrow_ipc, project_record_batch, record_batch_logical_memory_size,
+    resolve_column_indices, unpack_dictionary_batch,
 };
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{

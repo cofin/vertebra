@@ -1,7 +1,6 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC serialization and bulk-load decoding for `vertebra-mysql`.
 
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -24,16 +23,13 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::{
-    SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter, write_shm_arrow_region_unregistered,
-};
+use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::DecodedCell;
@@ -950,51 +946,8 @@ impl<'a> MysqlBatchReader<'a> {
 
 /// Decode an Arrow IPC stream/file (or `VTBARROW`-prefixed shared-memory frame) into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_to_ffi_input(ipc_or_vtbarrow: &[u8]) -> Result<ArrowFfiInput, MySQLError> {
-    if ipc_or_vtbarrow.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let payload = if ipc_or_vtbarrow.starts_with(SHM_ARROW_MAGIC) {
-        let header =
-            ShmArrowFrameHeader::from_slice(ipc_or_vtbarrow).map_err(MySQLError::protocol)?;
-        let len = usize::try_from(header.byte_len)
-            .map_err(|_| MySQLError::protocol("VTBARROW byte_len overflow"))?;
-        let end = ShmArrowFrameHeader::SIZE
-            .checked_add(len)
-            .filter(|&e| e <= ipc_or_vtbarrow.len())
-            .ok_or_else(|| MySQLError::protocol("VTBARROW frame exceeds buffer length"))?;
-        &ipc_or_vtbarrow[ShmArrowFrameHeader::SIZE..end]
-    } else {
-        ipc_or_vtbarrow
-    };
-
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC file: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| {
-                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC stream: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| {
-                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    }
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(ipc_or_vtbarrow)
+        .map_err(MySQLError::protocol)
 }
 
 /// Resolve target MySQL column names and their positions in an Arrow `schema`.
@@ -1047,6 +1000,8 @@ pub fn decode_arrow_ipc_to_mysql_rows(
 
 #[cfg(test)]
 mod tests {
+    use vertebra_db::arrow_shm::ShmArrowFrameHeader;
+
     use super::*;
 
     #[test]

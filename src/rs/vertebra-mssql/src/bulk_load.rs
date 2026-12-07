@@ -1,7 +1,6 @@
 //! Arrow IPC to TDS `BulkLoadRequest` (`0x07` `BULK_LOAD`) ingestion for `vertebra-mssql`.
 
 use std::borrow::Cow;
-use std::io::Cursor;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -18,12 +17,11 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{DateTime, NaiveDate};
 use tiberius::numeric::Numeric;
 use tiberius::{ColumnData, TokenRow};
-use vertebra_db::arrow_ffi::ArrowFfiInput;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, decode_arrow_ipc};
 use vertebra_db::arrow_shm::read_shm_arrow_frame_with;
 
 use crate::errors::MssqlError;
@@ -32,68 +30,15 @@ const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 
 /// Decode an Arrow IPC stream or file byte slice into a vector of [`RecordBatch`]es.
 pub fn decode_arrow_ipc_batches(ipc_bytes: &[u8]) -> Result<Vec<RecordBatch>, MssqlError> {
-    if ipc_bytes.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(ipc_bytes), None).map_err(|e| {
-            MssqlError::data(format!(
-                "failed to decode Arrow IPC file for bulk load: {e}"
-            ))
-        })?;
-        let mut batches = Vec::new();
-        for item in reader {
-            let batch = item.map_err(|e| {
-                MssqlError::data(format!("corrupted RecordBatch in Arrow IPC file: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        return Ok(batches);
-    }
-    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).map_err(|e| {
-        MssqlError::data(format!(
-            "failed to decode Arrow IPC stream for bulk load: {e}"
-        ))
-    })?;
-    let mut batches = Vec::new();
-    for item in reader {
-        let batch = item.map_err(|e| {
-            MssqlError::data(format!("corrupted RecordBatch in Arrow IPC stream: {e}"))
-        })?;
-        batches.push(batch);
-    }
-    Ok(batches)
+    decode_arrow_ipc_input(ipc_bytes)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| MssqlError::data(format!("corrupted RecordBatch in Arrow IPC: {e}")))
 }
 
 /// Decode an Arrow IPC stream or file byte slice into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_input(ipc_bytes: &[u8]) -> Result<ArrowFfiInput, MssqlError> {
-    if ipc_bytes.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(ipc_bytes), None).map_err(|e| {
-            MssqlError::data(format!(
-                "failed to decode Arrow IPC file for bulk load: {e}"
-            ))
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for item in reader {
-            let batch = item.map_err(|e| {
-                MssqlError::data(format!("corrupted RecordBatch in Arrow IPC file: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        return Ok(ArrowFfiInput::from_batches(schema, batches));
-    }
-    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).map_err(|e| {
-        MssqlError::data(format!(
-            "failed to decode Arrow IPC stream for bulk load: {e}"
-        ))
-    })?;
-    let schema = reader.schema();
-    let mut batches = Vec::new();
-    for item in reader {
-        let batch = item.map_err(|e| {
-            MssqlError::data(format!("corrupted RecordBatch in Arrow IPC stream: {e}"))
-        })?;
-        batches.push(batch);
-    }
-    Ok(ArrowFfiInput::from_batches(schema, batches))
+    decode_arrow_ipc(ipc_bytes)
+        .map_err(|e| MssqlError::data(format!("failed to decode Arrow IPC for bulk load: {e}")))
 }
 
 /// Read an Arrow IPC stream from a `VTBARROW` shared-memory segment (`shm_name`) and decode its [`RecordBatch`]es.

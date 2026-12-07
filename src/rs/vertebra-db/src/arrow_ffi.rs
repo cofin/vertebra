@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::ffi::CStr;
+use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::ffi_stream::RecordBatchStreamReader;
@@ -18,6 +19,7 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType;
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
+use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, UnionMode};
 
 #[cfg(feature = "pyo3")]
@@ -112,6 +114,72 @@ impl RecordBatchReader for ArrowFfiInput {
     fn schema(&self) -> SchemaRef {
         ArrowFfiInput::schema(self)
     }
+}
+
+/// Decode raw Arrow IPC stream or file bytes into an [`ArrowFfiInput`].
+///
+/// Empty input yields an empty [`ArrowFfiInput`] with an empty schema and zero batches.
+pub fn decode_arrow_ipc(bytes: &[u8]) -> Result<ArrowFfiInput, String> {
+    if bytes.is_empty() {
+        return Ok(ArrowFfiInput::from_batches(
+            Arc::new(Schema::empty()),
+            Vec::new(),
+        ));
+    }
+    if bytes.starts_with(b"ARROW1") {
+        let reader = FileReader::try_new(Cursor::new(bytes), None)
+            .map_err(|e| format!("invalid Arrow IPC file: {e}"))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    } else {
+        let reader = StreamReader::try_new(Cursor::new(bytes), None)
+            .map_err(|e| format!("invalid Arrow IPC stream: {e}"))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    }
+}
+
+/// Decode raw Arrow IPC stream/file bytes or a `VTBARROW`-framed buffer into an [`ArrowFfiInput`].
+///
+/// Empty input (or a `VTBARROW` frame with zero payload bytes) yields an empty [`ArrowFfiInput`]
+/// with an empty schema and zero batches.
+#[cfg(feature = "arrow-shm")]
+pub fn decode_arrow_ipc_or_vtbarrow(bytes: &[u8]) -> Result<ArrowFfiInput, String> {
+    if bytes.is_empty() {
+        return Ok(ArrowFfiInput::from_batches(
+            Arc::new(Schema::empty()),
+            Vec::new(),
+        ));
+    }
+    let payload = if bytes.starts_with(crate::arrow_shm::SHM_ARROW_MAGIC) {
+        let header = crate::arrow_shm::ShmArrowFrameHeader::from_slice(bytes)?;
+        let byte_len = usize::try_from(header.byte_len)
+            .map_err(|_| "VTBARROW frame byte_len overflows usize".to_string())?;
+        let frame_end = crate::arrow_shm::ShmArrowFrameHeader::SIZE
+            .checked_add(byte_len)
+            .ok_or_else(|| "VTBARROW frame size overflow".to_string())?;
+        bytes
+            .get(crate::arrow_shm::ShmArrowFrameHeader::SIZE..frame_end)
+            .ok_or_else(|| {
+                format!(
+                    "VTBARROW frame declares {frame_end} bytes but buffer holds {}",
+                    bytes.len()
+                )
+            })?
+    } else {
+        bytes
+    };
+    decode_arrow_ipc(payload)
 }
 
 fn contains_variadic_type(data_type: &DataType) -> bool {
