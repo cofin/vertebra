@@ -47,7 +47,7 @@ sources:
 | Signing | `sigv4.rs`, `util.rs`, `outbound/sigv4.rs` | Shared ungated SigV4 primitives (`sigv4.rs`), HMAC/SHA-256/clock helpers (`util.rs`), and the `outbound-http` SigV4 header signer (`outbound/sigv4.rs`); `vertebra-storage` delegates to them |
 | Provider streams | `outbound/provider/` | Driver, queue, and seven dialect state machines [^core-provider] |
 | Bindings | `vertebra-py/src/http_client.rs`, `provider_stream.rs` | Python classes and exception mapping [^py-http] [^py-provider] |
-| Adapters | `src/py/vertebra/agent/providers/`, `agent/runtime.py::GoogleGenAIProvider` | Request building, history, replay keys, auth headers [^py-transport] |
+| Adapters | `src/py/vertebra/agent/providers/` (including `google.py::GoogleGenAIProvider`) | Request building, history, replay keys, auth headers [^py-transport] |
 
 Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest`.
 
