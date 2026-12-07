@@ -12,8 +12,8 @@ import pytest
 import vertebra.agent
 import vertebra.agent.mcp
 import vertebra.agent.providers
-from vertebra._typing import MissingDependencyError
 from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.typing import MissingDependencyError
 
 _AGENT_PACKAGES: tuple[types.ModuleType, ...] = (
     vertebra.agent,

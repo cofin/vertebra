@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from vertebra._typing import MissingDependencyError
+from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import lazy_exports
 
 __all__ = ("agent_lazy_exports",)
@@ -19,7 +19,7 @@ def agent_lazy_exports(
     """Create PEP 562 ``__getattr__`` and ``__dir__`` hooks for agent packages.
 
     Wraps :func:`vertebra.utils.module_loader.lazy_exports` so failed submodule
-    imports raise :class:`~vertebra._typing.MissingDependencyError` naming the
+    imports raise :class:`~vertebra.typing.MissingDependencyError` naming the
     target module instead of a bare ``ImportError``. Existing
     ``MissingDependencyError`` instances and ``AttributeError`` lookups for
     unknown names propagate unchanged.
