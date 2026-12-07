@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Agent and Embeddings"
 description: "Remove over-checking, duplicated idioms, dead paths, and layout debt from src/py/vertebra/agent and src/py/vertebra/embeddings, and split the oversize MCP, A2A, runtime, and SSE modules."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,12 +14,12 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
-current_task: ch07-agent:t01
-last_verified_checkpoint: null
+state_revision: 2
+current_task: null
+last_verified_checkpoint: f112e766
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-07T00:25:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -159,7 +159,7 @@ This chapter applies R1 to R6 and R9 from the root spec [^root-spec]. R7 test re
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/12 files documented]`
+`[10/10 active files documented; 2 deferred]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -224,41 +224,41 @@ Ready at start: `t01`, `t03`, `t07`, `t14`, `t15`. Logic cuts land before the `t
 
 ### Logic Cuts
 
-- [ ] t01 — Share await, stream-close, and identity helpers (tasks/t01-shared-async-helpers.md)
-- [ ] t02 — Replace cold-path await idioms and clean MCP auth leaf (tasks/t02-await-idiom-leaf-modules.md)
-- [ ] t03 — Type MCP handlers and drop context re-checks (tasks/t03-mcp-handler-signatures.md)
-- [ ] t04 — Remove MCP internal re-checks and private reach-ins (tasks/t04-mcp-internal-rechecks.md)
-- [ ] t05 — Remove A2A re-checks and task-id copies (tasks/t05-a2a-service-rechecks.md)
-- [ ] t06 — Share stream-host methods across services (tasks/t06-stream-host-mixin.md)
-- [ ] t07 — Share provider `stream_chat` through one mixin (tasks/t07-provider-stream-mixin.md)
-- [ ] t08 — Split the `AgentRuntime` turn loop into steps (tasks/t08-runtime-turn-loop-split.md)
+- [x] [9a2c359a] t01 — Share await, stream-close, and identity helpers (tasks/t01-shared-async-helpers.md)
+- [x] [4b25cc92] t02 — Replace cold-path await idioms and clean MCP auth leaf (tasks/t02-await-idiom-leaf-modules.md)
+- [x] [ff25a898] t03 — Type MCP handlers and drop context re-checks (tasks/t03-mcp-handler-signatures.md)
+- [x] [7b019b47] t04 — Remove MCP internal re-checks and private reach-ins (tasks/t04-mcp-internal-rechecks.md)
+- [x] [567dbd2a] t05 — Remove A2A re-checks and task-id copies (tasks/t05-a2a-service-rechecks.md)
+- [x] [6b833fb2] t06 — Share stream-host methods across services (tasks/t06-stream-host-mixin.md)
+- [x] [12d853b0] t07 — Share provider `stream_chat` through one mixin (tasks/t07-provider-stream-mixin.md)
+- [x] [b0c3dda9] t08 — Split the `AgentRuntime` turn loop into steps (tasks/t08-runtime-turn-loop-split.md)
 - [-] t09 — Declare provider attributes instead of probing them; PA-34 declined (tasks/t09-runtime-provider-attributes.md)
-- [ ] t10 — Turn the stdio bridge relay into a class (tasks/t10-stdio-bridge-relay-class.md)
+- [x] [5eef83ae] t10 — Turn the stdio bridge relay into a class (tasks/t10-stdio-bridge-relay-class.md)
 
 ### Leaf Cuts
 
-- [ ] t11 — Cut workflow step duplication and planning PlanNode copies (tasks/t11-audit-workflow-telemetry.md)
-- [ ] t13 — Cut A2A SDK, signing, and gRPC route leaf debt (tasks/t13-audit-a2a-leaf-modules.md)
-- [ ] t14 — Cut embeddings Google and remote backend debt (tasks/t14-audit-embeddings-leaf-modules.md)
+- [x] [174c3534] t11 — Cut workflow step duplication and planning PlanNode copies (tasks/t11-audit-workflow-telemetry.md)
+- [x] [80c7872a] t13 — Cut A2A SDK, signing, and gRPC route leaf debt (tasks/t13-audit-a2a-leaf-modules.md)
+- [x] [18af67bd] t14 — Cut embeddings Google and remote backend debt (tasks/t14-audit-embeddings-leaf-modules.md)
 
 ### Moves and Layout
 
-- [ ] t15 — Replace hand-rolled package getattr with `lazy_exports` (tasks/t15-lazy-exports.md)
-- [ ] t16 — Split `MCPCore` private handlers into mixin modules (tasks/t16-mcpcore-split.md)
-- [ ] t17 — Reorder the A2A package layout (tasks/t17-layout-a2a.md)
-- [ ] t18 — Reorder the MCP package layout (tasks/t18-layout-mcp.md)
-- [ ] t19 — Reorder core, runtime, provider, and session layout (tasks/t19-layout-core-and-runtime.md)
+- [x] [f87a0b12] t15 — Replace hand-rolled package getattr with `lazy_exports` (tasks/t15-lazy-exports.md)
+- [x] [466285ac] t16 — Split `MCPCore` private handlers into mixin modules (tasks/t16-mcpcore-split.md)
+- [x] [bd47f5ec] t17 — Reorder the A2A package layout (tasks/t17-layout-a2a.md)
+- [x] [56de695b] t18 — Reorder the MCP package layout (tasks/t18-layout-mcp.md)
+- [x] [763494f3] t19 — Reorder core, runtime, provider, and session layout (tasks/t19-layout-core-and-runtime.md)
 
 ### Approved Public Changes
 
-- [ ] t20 — Move provider, confirmation, and A2A classes to modules; PA-18 (tasks/t20-move-public-agent-classes.md)
-- [ ] t21 — Fix session store contracts and wire WebMCP/skills helpers; PA-19 (tasks/t21-session-contracts-dead-methods.md)
+- [x] [d0626b8f] t20 — Move provider, confirmation, and A2A classes to modules; PA-18 (tasks/t20-move-public-agent-classes.md)
+- [x] [2c170cd3] t21 — Fix session store contracts and wire WebMCP/skills helpers; PA-19 (tasks/t21-session-contracts-dead-methods.md)
 - [-] t22 — Replace the `Embedder` factory and sync twins; PA-20 declined (tasks/t22-embedder-factory-and-sync-twins.md)
-- [ ] t23 — Move the cache SSE broker and rename the stdio bridge; PA-35 (tasks/t23-sse-cache-and-stdio-bridge-modules.md)
+- [x] [5ed213ce] t23 — Move the cache SSE broker and rename the stdio bridge; PA-35 (tasks/t23-sse-cache-and-stdio-bridge-modules.md)
 
 ### Docs
 
-- [ ] t24 — Sync agent docs, knowledge, and changelog (tasks/t24-docs-and-changelog.md)
+- [x] [77c6d15d] t24 — Sync agent docs, knowledge, and changelog (tasks/t24-docs-and-changelog.md)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -276,10 +276,11 @@ Batches that include `t04` or `t16` also run `make bench-micro` before and after
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `planned` (`planning_status: complete`, `plan_revision: 2`).
+- **Status / State:** `stable` / `in_progress` (`planning_status: complete`, `plan_revision: 2`).
 - **Depends On:** none.
-- **Completed Tasks:** 0 of 23; 21 pending, 0 blocked, 2 deferred (`t09`, `t22`).
-- **Current Task:** `ch07-agent:t01`.
+- **Completed Tasks:** 21 of 23; 0 pending, 0 blocked, 2 deferred (`t09`, `t22`).
+- **Current Task:** none (ready for dual review before chapter completion).
+- **Last Verified Checkpoint:** `f112e766` (Ruff, Mypy, Pyright, `review_setup validate`, `1,996 passed, 13 skipped`, and `baseline check --baseline pre-cleanup` PASSED).
 - **Last Reviewed Commit:** none.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification contract, and Owner Approval Register.

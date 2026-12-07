@@ -63,3 +63,10 @@
 
 - `make bench-micro` has no MCP or A2A benchmark, so it does not measure the `t04` and `t16` per-request paths directly. The worksheets also compare `test_mcp_native_mount.py` wall time. Adding an MCP micro-benchmark belongs to `ch12-tooling-enforcement` if the owner wants one.
 - Four agent unit tests fail on the baseline checkout because the native extensions are stale. `make dev` must run before the first Fast Chapter Gate.
+
+## Execution Notes
+
+- **`t05` (`CacheA2ATaskStore._find`):** `CacheA2ATaskStore` inherits from `A2ATaskStore`, whose `save`/`reserve`/`_owned` call `self._find(task_id)`. Inlined `_load_entry` into `CacheA2ATaskStore._find` and deleted `_load_entry` instead of deleting `_find`.
+- **`t06` (`MCPCore` stream-host overrides):** `MCPCore.mark_native_mount` and `MCPCore.require_python_streams` retain their locked `_broker_lock` validation overrides ahead of `StreamHostMixin` because their conflict-guard bodies differ from `A2AService` and `AgentChatController`.
+- **`t17` (`_scoped_owner` in `a2a/service.py`):** Retained at module level because `src/py/tests/unit/agent/test_a2a_http_bindings.py` imports `_scoped_owner` directly.
+- **`t20` (`runtime.py` line count):** `runtime.py` sits at 1,187 lines after moving `GoogleGenAIProvider` and confirmation types (-643 lines) because `t08` had previously added +177 lines (`_TurnState`, `_ModelAttempt`, and extracted step helpers) relative to the pre-`t08` 1,667-line estimate. No extra classes were moved out beyond the PA-18 list.
