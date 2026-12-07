@@ -40,6 +40,29 @@ interface ManifestPayload {
 const EMPTY_MANIFEST_MODULE =
   "export const routes = Object.freeze({});\nexport const websocketRoutes = Object.freeze({});\n";
 
+function normalizeManifestRoutes(
+  rawRoutes: ManifestPayload["routes"],
+  fixedMethod?: string,
+): Record<string, { method: string; path: string }> {
+  const routes: Record<string, { method: string; path: string }> = {};
+  if (!rawRoutes || typeof rawRoutes !== "object") {
+    return routes;
+  }
+  for (const [name, entry] of Object.entries(rawRoutes)) {
+    routes[name] = {
+      method: fixedMethod ?? (typeof entry?.method === "string" ? entry.method : "GET"),
+      path: typeof entry?.route === "string" ? entry.route : "",
+    };
+  }
+  return routes;
+}
+
+function buildManifestModule(manifest: ManifestPayload): string {
+  const routes = normalizeManifestRoutes(manifest.routes);
+  const websocketRoutes = normalizeManifestRoutes(manifest.websocketRoutes, "WS");
+  return `export const routes = Object.freeze(${JSON.stringify(routes)});\nexport const websocketRoutes = Object.freeze(${JSON.stringify(websocketRoutes)});\n`;
+}
+
 export function vitePlugin(options: VitePluginOptions = {}): Plugin {
   const { serverUrl = "http://localhost:8000", hmr = true, virtualModuleName = "virtual:vertebra-types" } = options;
   const cleanServerUrl = serverUrl.replace(/\/+$/, "");
@@ -88,36 +111,18 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     },
 
     async load(id) {
-      if (id === resolvedVirtualModuleId) {
-        try {
-          const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`);
-          if (!response.ok) throw new Error(`Server returned ${response.status}`);
-          const manifest = (await response.json()) as ManifestPayload;
-          const routes: Record<string, { method: string; path: string }> = {};
-          if (manifest.routes && typeof manifest.routes === "object") {
-            for (const [name, entry] of Object.entries(manifest.routes)) {
-              routes[name] = {
-                method: typeof entry?.method === "string" ? entry.method : "GET",
-                path: typeof entry?.route === "string" ? entry.route : "",
-              };
-            }
-          }
-          const websocketRoutes: Record<string, { method: string; path: string }> = {};
-          if (manifest.websocketRoutes && typeof manifest.websocketRoutes === "object") {
-            for (const [name, entry] of Object.entries(manifest.websocketRoutes)) {
-              websocketRoutes[name] = {
-                method: "WS",
-                path: typeof entry?.route === "string" ? entry.route : "",
-              };
-            }
-          }
-          return `export const routes = Object.freeze(${JSON.stringify(routes)});\nexport const websocketRoutes = Object.freeze(${JSON.stringify(websocketRoutes)});\n`;
-        } catch (err) {
-          console.warn("[vertebra] Failed to fetch manifest, using empty stubs:", err);
-          return EMPTY_MANIFEST_MODULE;
-        }
+      if (id !== resolvedVirtualModuleId) {
+        return null;
       }
-      return null;
+      try {
+        const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`);
+        if (!response.ok) throw new Error(`Server returned ${response.status}`);
+        const manifest = (await response.json()) as ManifestPayload;
+        return buildManifestModule(manifest);
+      } catch (err) {
+        console.warn("[vertebra] Failed to fetch manifest, using empty stubs:", err);
+        return EMPTY_MANIFEST_MODULE;
+      }
     },
 
     configureServer(server) {
