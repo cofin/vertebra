@@ -24,6 +24,7 @@ mod connection;
 mod connection_copy;
 mod connection_query;
 mod connection_tx;
+mod copy;
 mod copy_sql;
 mod deadline;
 mod handle;
