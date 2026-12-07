@@ -5165,9 +5165,9 @@ class _DuckDBInventoryRow(msgspec.Struct, frozen=True):
     item: _DuckDBNestedItem
 
 
-def test_sqlspec_0722_nested_msgspec_schema_and_builder_pushdown() -> None:
-    """Verify SQLSpec 0.72.2 driver.to_schema default normalize_nested=True, ASOF join preservation, and scope hashing."""
-    cfg = DuckDBSyncConfig(database=":memory:duck_0722_schema")
+def test_nested_msgspec_schema_and_builder_pushdown() -> None:
+    """Verify SQLSpec driver.to_schema default normalize_nested=True, ASOF join preservation, and scope hashing."""
+    cfg = DuckDBSyncConfig(database=":memory:duck_nested_schema")
     try:
         with cfg.provide_session() as session:
             row = session.select_one(

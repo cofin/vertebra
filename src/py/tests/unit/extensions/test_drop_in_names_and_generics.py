@@ -751,61 +751,61 @@ async def test_database_service_and_stored_object_delegation() -> None:
     assert sync_cfg.engine_config.pool_pre_ping is True
 
 
-class _R209Author(BigIntAuditBase):
-    __tablename__ = "r209_authors"
+class _CatalogAuthor(BigIntAuditBase):
+    __tablename__ = "catalog_authors"
 
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(128))
     bio: Mapped[str | None] = mapped_column(String(256), default=None, nullable=True)
-    books: Mapped[list[_R209Book]] = relationship(back_populates="author")
+    books: Mapped[list[_CatalogBook]] = relationship(back_populates="author")
 
 
-class _R209Book(BigIntAuditBase):
-    __tablename__ = "r209_books"
+class _CatalogBook(BigIntAuditBase):
+    __tablename__ = "catalog_books"
 
     title: Mapped[str] = mapped_column(String(128))
-    author_id: Mapped[int] = mapped_column(ForeignKey("r209_authors.id"))
-    author: Mapped[_R209Author] = relationship(back_populates="books")
+    author_id: Mapped[int] = mapped_column(ForeignKey("catalog_authors.id"))
+    author: Mapped[_CatalogAuthor] = relationship(back_populates="books")
 
 
-class _R209StoreItem(StoreModelMixin):
-    __tablename__ = "r209_store_items"
+class _ExpiredStoreItem(StoreModelMixin):
+    __tablename__ = "expired_store_items"
 
 
-class _R209AuthorRepo(SQLAlchemySyncRepository[_R209Author]):
-    model_type = _R209Author
+class _CatalogAuthorRepo(SQLAlchemySyncRepository[_CatalogAuthor]):
+    model_type = _CatalogAuthor
 
 
-class _R209BookRepo(SQLAlchemySyncRepository[_R209Book]):
-    model_type = _R209Book
+class _CatalogBookRepo(SQLAlchemySyncRepository[_CatalogBook]):
+    model_type = _CatalogBook
 
 
-class _R209AuthorService(SQLAlchemySyncRepositoryService[_R209Author, _R209AuthorRepo]):
-    repository_type = _R209AuthorRepo
+class _CatalogAuthorService(SQLAlchemySyncRepositoryService[_CatalogAuthor, _CatalogAuthorRepo]):
+    repository_type = _CatalogAuthorRepo
 
 
-class _R209BookService(SQLAlchemySyncRepositoryService[_R209Book, _R209BookRepo]):
-    repository_type = _R209BookRepo
+class _CatalogBookService(SQLAlchemySyncRepositoryService[_CatalogBook, _CatalogBookRepo]):
+    repository_type = _CatalogBookRepo
 
 
-class _R209CatalogServices(ServiceGroup):
-    authors: _R209AuthorService
-    books: _R209BookService
+class _CatalogServices(ServiceGroup):
+    authors: _CatalogAuthorService
+    books: _CatalogBookService
 
 
-class _R209AuthorFilterSet(FilterSet[_R209Author]):
+class _CatalogAuthorFilterSet(FilterSet[_CatalogAuthor]):
     filter_fields = ("name", "books.title")
 
 
-class _R209AuthorPatch(msgspec.Struct, kw_only=True):
+class _CatalogAuthorPatch(msgspec.Struct, kw_only=True):
     slug: str
     name: str
     bio: str | None | msgspec.UnsetType = msgspec.UNSET
     rank: int = 0
 
 
-def test_r209_upstream_alchemy_exports_identity() -> None:
-    """Verify R2.09 upstream Advanced Alchemy symbols are exported with exact identity."""
+def test_upstream_alchemy_exports_identity() -> None:
+    """Verify upstream Advanced Alchemy symbols are exported with exact identity."""
     assert FilterSet is UpstreamFilterSet
     assert RelationshipFilter is UpstreamRelationshipFilter
     assert SchemaDumpConfig is UpstreamSchemaDumpConfig
@@ -814,12 +814,12 @@ def test_r209_upstream_alchemy_exports_identity() -> None:
         assert name in alchemy_ext.__all__
 
 
-def test_r209_service_group_get_or_none_upsert_many_and_schema_dump_config() -> None:
+def test_service_group_get_or_none_upsert_many_and_schema_dump_config() -> None:
     """Verify ServiceGroup shared session, get_or_none, upsert_many with no_merge, and SchemaDumpConfig."""
     engine = create_engine("sqlite:///:memory:")
     BigIntAuditBase.metadata.create_all(engine)
 
-    unset_patch = _R209AuthorPatch(slug="ada", name="Ada Lovelace")
+    unset_patch = _CatalogAuthorPatch(slug="ada", name="Ada Lovelace")
     dumped_filtered = schema_dump(
         unset_patch,
         config=SchemaDumpConfig(
@@ -832,7 +832,7 @@ def test_r209_service_group_get_or_none_upsert_many_and_schema_dump_config() -> 
     assert dumped_filtered == {"slug": "ada", "name": "Ada Lovelace"}
 
     dumped_full = schema_dump(
-        _R209AuthorPatch(slug="ada", name="Ada Lovelace", bio=None, rank=0),
+        _CatalogAuthorPatch(slug="ada", name="Ada Lovelace", bio=None, rank=0),
         config=SchemaDumpConfig(
             exclude_unset=False,
             exclude_none=False,
@@ -843,15 +843,15 @@ def test_r209_service_group_get_or_none_upsert_many_and_schema_dump_config() -> 
     assert dumped_full == {"slug": "ada", "name": "Ada Lovelace", "bio": None, "rank": 0}
 
     with Session(engine) as session:
-        services = _R209CatalogServices(session)
+        services = _CatalogServices(session)
         assert services.authors.repository.session is session
         assert services.books.repository.session is session
         assert services.authors.get_or_none(999_999) is None
 
         created = services.authors.upsert_many(
             [
-                _R209AuthorPatch(slug="ada", name="Ada", bio="Initial bio"),
-                _R209AuthorPatch(slug="grace", name="Grace Hopper"),
+                _CatalogAuthorPatch(slug="ada", name="Ada", bio="Initial bio"),
+                _CatalogAuthorPatch(slug="grace", name="Grace Hopper"),
             ],
             match_fields="slug",
             no_merge=True,
@@ -865,7 +865,7 @@ def test_r209_service_group_get_or_none_upsert_many_and_schema_dump_config() -> 
         assert fetched.name == "Ada"
 
         updated = services.authors.upsert_many(
-            [_R209AuthorPatch(slug="ada", name="Ada Lovelace")],
+            [_CatalogAuthorPatch(slug="ada", name="Ada Lovelace")],
             match_fields="slug",
             no_merge=True,
             auto_commit=True,
@@ -876,59 +876,59 @@ def test_r209_service_group_get_or_none_upsert_many_and_schema_dump_config() -> 
         assert updated[0].bio == "Initial bio"
 
 
-def test_r209_filterset_and_relationship_filter() -> None:
+def test_filterset_and_relationship_filter() -> None:
     """Verify FilterSet query parsing and RelationshipFilter existence predicates."""
     engine = create_engine("sqlite:///:memory:")
     BigIntAuditBase.metadata.create_all(engine)
 
     with Session(engine) as session:
-        ada = _R209Author(slug="ada", name="Ada Lovelace")
-        grace = _R209Author(slug="grace", name="Grace Hopper")
+        ada = _CatalogAuthor(slug="ada", name="Ada Lovelace")
+        grace = _CatalogAuthor(slug="grace", name="Grace Hopper")
         session.add_all([ada, grace])
         session.flush()
         session.add_all(
             [
-                _R209Book(title="Notes on the Analytical Engine", author_id=ada.id),
-                _R209Book(title="COBOL Manual", author_id=grace.id),
+                _CatalogBook(title="Notes on the Analytical Engine", author_id=ada.id),
+                _CatalogBook(title="COBOL Manual", author_id=grace.id),
             ]
         )
         session.commit()
 
-        fs = _R209AuthorFilterSet(
+        fs = _CatalogAuthorFilterSet(
             name__eq="Ada Lovelace",
             books__title__eq="Notes on the Analytical Engine",
         )
-        fs_stmt = fs.append_to_statement(select(_R209Author), _R209Author)
+        fs_stmt = fs.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
         fs_rows = list(session.scalars(fs_stmt))
         assert [author.slug for author in fs_rows] == ["ada"]
 
-        rel_filter = RelationshipFilter(_R209Author.books, [_R209Book.title == "COBOL Manual"])
-        rel_stmt = rel_filter.append_to_statement(select(_R209Author), _R209Author)
+        rel_filter = RelationshipFilter(_CatalogAuthor.books, [_CatalogBook.title == "COBOL Manual"])
+        rel_stmt = rel_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
         assert "EXISTS" in str(rel_stmt)
         rel_rows = list(session.scalars(rel_stmt))
         assert [author.slug for author in rel_rows] == ["grace"]
 
         neg_filter = RelationshipFilter(
-            _R209Author.books,
-            [_R209Book.title == "COBOL Manual"],
+            _CatalogAuthor.books,
+            [_CatalogBook.title == "COBOL Manual"],
             negate=True,
         )
-        neg_rows = list(session.scalars(neg_filter.append_to_statement(select(_R209Author), _R209Author)))
+        neg_rows = list(session.scalars(neg_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)))
         assert [author.slug for author in neg_rows] == ["ada"]
 
 
 @pytest.mark.anyio
-async def test_r209_sqlalchemy_store_delete_expired() -> None:
+async def test_sqlalchemy_store_delete_expired() -> None:
     """Verify SQLAlchemyStore.delete_expired purges expired rows while preserving live and foreign-namespace rows."""
     sync_cfg = create_sync_alchemy_config(
         connection_string="sqlite:///:memory:",
         engine_config={"poolclass": StaticPool},
     )
     with sync_cfg.get_engine().begin() as conn:
-        _R209StoreItem.metadata.create_all(conn)
+        _ExpiredStoreItem.metadata.create_all(conn)
 
-    store = SQLAlchemyStore(config=sync_cfg, model=_R209StoreItem, namespace="r209")
-    other_store = SQLAlchemyStore(config=sync_cfg, model=_R209StoreItem, namespace="other")
+    store = SQLAlchemyStore(config=sync_cfg, model=_ExpiredStoreItem, namespace="primary")
+    other_store = SQLAlchemyStore(config=sync_cfg, model=_ExpiredStoreItem, namespace="other")
 
     await store.set("expired-key", b"stale", expires_in=datetime.timedelta(seconds=-10))
     await store.set("live-key", b"fresh", expires_in=3600)
@@ -938,11 +938,11 @@ async def test_r209_sqlalchemy_store_delete_expired() -> None:
 
     assert await store.get("live-key") == b"fresh"
     with Session(sync_cfg.get_engine()) as session:
-        remaining = list(session.scalars(select(_R209StoreItem.key).order_by(_R209StoreItem.key)))
+        remaining = list(session.scalars(select(_ExpiredStoreItem.key).order_by(_ExpiredStoreItem.key)))
         assert remaining == ["live-key", "other-expired"]
 
 
-def test_r209_routing_session_maker_listeners() -> None:
+def test_routing_session_maker_listeners() -> None:
     """Verify RoutingSyncSessionMaker and RoutingAsyncSessionMaker attach listeners and update timestamps."""
     sync_cfg = create_sync_alchemy_config(
         routing_config=RoutingConfig(engines={"default": ["sqlite:///:memory:"]}),
@@ -955,7 +955,7 @@ def test_r209_routing_session_maker_listeners() -> None:
 
     with sync_maker() as session:
         BigIntAuditBase.metadata.create_all(session.connection())
-        author = _R209Author(slug="barbara", name="Barbara Liskov")
+        author = _CatalogAuthor(slug="barbara", name="Barbara Liskov")
         session.add(author)
         session.flush()
         assert author.created_at is not None
@@ -1017,7 +1017,7 @@ class AlreadyExists(Exception):
         "cockroachdb-23503-fk",
     ],
 )
-def test_r209_spanner_and_cockroach_integrity_classification(
+def test_spanner_and_cockroach_integrity_classification(
     dialect_name: str,
     orig_factory: Callable[[], BaseException],
     expected_error: type[Exception],
@@ -1672,8 +1672,8 @@ def test_sqlspec_mysql_cloud_iam_ssl_mode_across_derive_pool_and_replicas(
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_ca"] == expected_ca
 
 
-def test_advanced_alchemy_1130b3_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify late-bound engine lookup in 1.13.0b3 picks up post-import sqlalchemy factory patches."""
+def test_alchemy_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify late-bound engine lookup picks up post-import sqlalchemy factory patches."""
     real_create_engine = sqlalchemy.create_engine
     real_create_async_engine = sqlalchemy.ext.asyncio.create_async_engine
     sync_urls: list[str] = []
@@ -1723,13 +1723,13 @@ def test_advanced_alchemy_1130b3_late_bound_engine_factories(monkeypatch: pytest
 
 
 class _CursorItem(BigIntAuditBase):
-    __tablename__ = "r209_cursor_item"
+    __tablename__ = "cursor_items"
 
     score: Mapped[int] = mapped_column(Integer, default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
-def test_advanced_alchemy_1130b3_cursor_filter_encryption_and_validation() -> None:
+def test_alchemy_cursor_filter_encryption_and_validation() -> None:
     """Verify AES-256-GCM cursor encryption, derived signing-key parity, and bool column checks."""
     secret = "test-cursor-secret-v1"
     direct_signed = CursorFilter([("id", "asc")], limit=2, secret=secret)
@@ -1955,14 +1955,14 @@ class _IndexedAuditBase(DeclarativeBase):
 
 
 class _IndexedAuditItem(_IndexedAuditBase, AuditColumnsIndexed):
-    __tablename__ = "aa_1130b5_indexed_audit_item"
+    __tablename__ = "indexed_audit_items"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     flag: Mapped[bool] = mapped_column(Bool(), default=False)
 
 
-def test_advanced_alchemy_1130b5_and_sqlspec_0750_compatibility() -> None:
-    """Verify AA 1.13.0b5 exports, AuditColumnsIndexed, Bool, StatementError wrapping, and ArrowResult single-pass consumption."""
+def test_alchemy_audit_bool_cache_and_sqlspec_arrow_compatibility() -> None:
+    """Verify AuditColumnsIndexed, Bool, cache region protocols, StatementError wrapping, and ArrowResult single-pass consumption."""
     assert _IndexedAuditItem.__table__.c.created_at.index is True
     assert _IndexedAuditItem.__table__.c.updated_at.index is True
 
