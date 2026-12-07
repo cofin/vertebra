@@ -20,7 +20,7 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import (
     UniqueViolationError,
 )
-from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
+from sqlspec.utils.adapters import resolve_adapter_name
 
 from tests.unit.extensions.sqlspec._doubles import (
     CountingAsyncCursor,
@@ -44,9 +44,6 @@ from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
-    SpannerAsyncADKArtifactStore,
-    SpannerAsyncADKMemoryStore,
-    SpannerAsyncADKStore,
     SpannerAsyncConfig,
     SpannerAsyncDataDictionary,
     SpannerAsyncDriver,
@@ -402,66 +399,6 @@ def test_spanner_and_spangres_config_and_store_resolution() -> None:
     assert pg_via_flag.spanner_dialect == "spangres"
 
     assert resolve_adapter_name(pg_sync_cfg) == "vertebra_spanner"
-    assert (
-        resolve_extension_store_class(
-            sync_cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is SpannerSyncADKMemoryStore
-    )
-    assert (
-        resolve_extension_store_class(
-            pg_async_cfg, extension="adk", store_attr="adk_store_class", store_suffix="ADKStore"
-        )
-        is SpannerAsyncADKStore
-    )
-    assert (
-        resolve_extension_store_class(
-            pg_async_cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is SpannerAsyncADKMemoryStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is SpannerSyncADKArtifactStore
-    )
-    assert (
-        resolve_extension_store_class(
-            async_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is SpannerAsyncADKArtifactStore
-    )
-    assert (
-        resolve_extension_store_class(
-            pg_sync_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is SpannerSyncADKArtifactStore
-    )
-    assert (
-        resolve_extension_store_class(
-            pg_async_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is SpannerAsyncADKArtifactStore
-    )
 
 
 @pytest.mark.parametrize(

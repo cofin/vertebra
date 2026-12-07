@@ -20,10 +20,8 @@ from sqlspec.core import StatementConfig
 from sqlspec.data_dictionary import VersionInfo
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, MigrationError
-from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.loaders import load_reconcile_callable, load_reconcile_downgrade_callable
-from sqlspec.migrations.schema import DropStatement
 from sqlspec.utils.serializers import from_json
 
 from vertebra.db.cdc import CDCConfig, ChangeFeed
@@ -1626,83 +1624,6 @@ def test_postgres_and_oracle_event_litestar_stores_declare_slots(cls: type[Any])
     tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     future_imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"]
     assert any(alias.name == "annotations" for node in future_imports for alias in node.names)
-
-
-@pytest.mark.parametrize(
-    ("engine", "store_cls", "ext_key", "table_key", "table_name", "expected_schema", "expected_table"),
-    [
-        (
-            "postgres",
-            PostgresEventQueueStore,
-            "events",
-            "queue_table",
-            "sqlspec_event_queue",
-            None,
-            "sqlspec_event_queue",
-        ),
-        ("postgres", PostgresEventQueueStore, "events", "queue_table", "app_schema.event_q", "app_schema", "event_q"),
-        ("postgres", PostgresLitestarStore, "litestar", "session_table", "litestar_session", None, "litestar_session"),
-        (
-            "postgres",
-            PostgresLitestarStore,
-            "litestar",
-            "session_table",
-            "app_schema.sess_tbl",
-            "app_schema",
-            "sess_tbl",
-        ),
-        ("oracle", OracleEventQueueStore, "events", "queue_table", "sqlspec_event_queue", None, "sqlspec_event_queue"),
-        ("oracle", OracleEventQueueStore, "events", "queue_table", "app_schema.event_q", "app_schema", "event_q"),
-        ("oracle", OracleLitestarStore, "litestar", "session_table", "litestar_session", None, "litestar_session"),
-        ("oracle", OracleLitestarStore, "litestar", "session_table", "app_schema.sess_tbl", "app_schema", "sess_tbl"),
-    ],
-)
-def test_postgres_and_oracle_store_schema_targets_companions_and_drops(
-    engine: str,
-    store_cls: type[Any],
-    ext_key: str,
-    table_key: str,
-    table_name: str,
-    expected_schema: str | None,
-    expected_table: str,
-) -> None:
-    """Verify get_schema_targets, CompanionIndex definitions, and downgrade_drops for bare and qualified tables."""
-    if engine == "postgres":
-        cfg: Any = PostgresSyncConfig(
-            dsn="postgresql://localhost:5432/app",
-            share_pool=False,
-            extension_config={ext_key: {table_key: table_name}},
-        )
-    else:
-        cfg = OracleSyncConfig(
-            dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
-            share_pool=False,
-            extension_config={ext_key: {table_key: table_name}},
-        )
-
-    store = store_cls(cfg)
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    assert targets[0].table_name == expected_table
-    assert targets[0].schema == expected_schema
-
-    companions = store.get_companion_indexes()
-    assert len(companions) == 1
-    assert isinstance(companions[0], CompanionIndex)
-    assert companions[0].table == expected_table
-    assert companions[0].schema == expected_schema
-    if engine == "postgres":
-        expected_predicate = "WHERE expires_at IS NOT NULL" if ext_key == "litestar" else "WHERE status = 'pending'"
-        assert expected_predicate in companions[0].ddl
-    else:
-        assert "IF NOT EXISTS" not in companions[0].ddl
-        assert "SQLCODE NOT IN (-955, -1408)" in companions[0].ddl
-
-    drops = store.downgrade_drops()
-    assert len(drops) == 2
-    assert all(isinstance(item, DropStatement) for item in drops)
-    assert "DROP INDEX" in drops[0].statement
-    assert "DROP TABLE" in drops[1].statement
 
 
 def test_oracle_event_queue_store_native_backend_targets() -> None:

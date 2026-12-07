@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import subprocess
+import sys
+from dataclasses import dataclass, field
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
@@ -28,8 +30,10 @@ from sqlspec.exceptions import (
     SQLSpecError,
     UniqueViolationError,
 )
+from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import AsyncMigrationRunner, SyncMigrationRunner
+from sqlspec.migrations.schema import DropStatement
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 
 from vertebra._vertebra import (
@@ -204,6 +208,50 @@ def _spanner_exception_cases() -> tuple[tuple[BaseException, type[Exception] | N
 
 
 @dataclass(frozen=True, slots=True)
+class ADKStoreContract:
+    """Declarative ADK store class names resolved through sync and async configs."""
+
+    sync_session: str
+    async_session: str
+    sync_memory: str
+    async_memory: str
+    sync_artifact: str
+    async_artifact: str
+    extra_sync_config: str | None = None
+    extra_async_config: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileVariantExpectation:
+    """Declarative expectations for one events/Litestar store reconcile hook variant."""
+
+    config_class: str | None = None
+    extension_config: Mapping[str, Any] = field(default_factory=dict)
+    expected_events_schema: str | None = None
+    expected_events_table: str | None = None
+    expected_litestar_schema: str | None = None
+    expected_litestar_table: str | None = None
+    events_create_substrings: tuple[str, ...] = ()
+    litestar_create_substrings: tuple[str, ...] = ()
+    events_drop_substrings: tuple[str, ...] = ("DROP TABLE IF EXISTS",)
+    litestar_drop_substrings: tuple[str, ...] = ("DROP TABLE IF EXISTS",)
+    expected_drop_count: int | None = None
+    ordered_drop_index_first: bool = False
+    expected_events_drops: tuple[str, ...] = ()
+    expected_litestar_drops: tuple[str, ...] = ()
+    events_index_target: tuple[str | None, str] | None = None
+    events_table_ddl_substrings: tuple[str, ...] = ()
+    events_companion_statement_substrings: tuple[str, ...] | None = ()
+    events_companion_index_count: int | None = None
+    events_companion_ddl_substrings: tuple[str, ...] = ()
+    events_companion_ddl_forbidden: tuple[str, ...] = ()
+    litestar_companion_index_count: int = 1
+    litestar_companion_name: str | None = None
+    litestar_companion_ddl_substrings: tuple[str, ...] = ()
+    litestar_companion_ddl_forbidden: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class AdapterContractCase:
     """Declarative per-engine contract specification shared across SQLSpec adapter tests."""
 
@@ -215,6 +263,19 @@ class AdapterContractCase:
     sync_config_kwargs: Mapping[str, Any]
     async_config_kwargs: Mapping[str, Any]
     exception_cases_factory: Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]
+    adk_stores: ADKStoreContract
+    reconcile_variants: tuple[ReconcileVariantExpectation, ...]
+    reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade", "down")
+    events_reconcile_hooks: tuple[str, ...] = (
+        "get_schema_targets",
+        "companion_index_statement",
+        "downgrade_drops",
+    )
+    litestar_reconcile_hooks: tuple[str, ...] = (
+        "get_schema_targets",
+        "get_companion_indexes",
+        "downgrade_drops",
+    )
     extra_lazy_exports: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -272,14 +333,14 @@ class AdapterContractCase:
         """Import and return ``name`` from ``<module_path>.<submodule>``."""
         return getattr(import_module(f"{self.module_path}.{submodule}"), name)
 
-    def make_sync_config(self, **overrides: Any) -> Any:
+    def make_sync_config(self, config_class: str | None = None, **overrides: Any) -> Any:
         """Instantiate the engine's synchronous SQLSpec config with optional overrides."""
-        config_cls = self.load_symbol("config", f"{self.prefix}SyncConfig")
+        config_cls = self.load_symbol("config", config_class or f"{self.prefix}SyncConfig")
         return config_cls(**{**self.sync_config_kwargs, **overrides})
 
-    def make_async_config(self, **overrides: Any) -> Any:
+    def make_async_config(self, config_class: str | None = None, **overrides: Any) -> Any:
         """Instantiate the engine's asynchronous SQLSpec config with optional overrides."""
-        config_cls = self.load_symbol("config", f"{self.prefix}AsyncConfig")
+        config_cls = self.load_symbol("config", config_class or f"{self.prefix}AsyncConfig")
         return config_cls(**{**self.async_config_kwargs, **overrides})
 
     def make_sync_driver(self, connection: Any) -> Any:
@@ -305,6 +366,57 @@ class AdapterContractCase:
         return mapper
 
 
+def _postgres_or_oracle_reconcile_variants(
+    *,
+    events_ddl_substrings: tuple[str, ...],
+    litestar_ddl_substrings: tuple[str, ...],
+    ddl_forbidden: tuple[str, ...] = (),
+) -> tuple[ReconcileVariantExpectation, ...]:
+    """Build bare and schema-qualified reconcile expectations shared by Postgres and Oracle."""
+    return (
+        ReconcileVariantExpectation(
+            extension_config={
+                "events": {"queue_table": "sqlspec_event_queue"},
+                "litestar": {"session_table": "litestar_session"},
+            },
+            expected_events_schema=None,
+            expected_events_table="sqlspec_event_queue",
+            expected_litestar_schema=None,
+            expected_litestar_table="litestar_session",
+            expected_drop_count=2,
+            ordered_drop_index_first=True,
+            events_drop_substrings=("DROP INDEX", "DROP TABLE"),
+            litestar_drop_substrings=("DROP INDEX", "DROP TABLE"),
+            events_companion_index_count=1,
+            events_companion_ddl_substrings=events_ddl_substrings,
+            events_companion_ddl_forbidden=ddl_forbidden,
+            litestar_companion_index_count=1,
+            litestar_companion_ddl_substrings=litestar_ddl_substrings,
+            litestar_companion_ddl_forbidden=ddl_forbidden,
+        ),
+        ReconcileVariantExpectation(
+            extension_config={
+                "events": {"queue_table": "app_schema.event_q"},
+                "litestar": {"session_table": "app_schema.sess_tbl"},
+            },
+            expected_events_schema="app_schema",
+            expected_events_table="event_q",
+            expected_litestar_schema="app_schema",
+            expected_litestar_table="sess_tbl",
+            expected_drop_count=2,
+            ordered_drop_index_first=True,
+            events_drop_substrings=("DROP INDEX", "DROP TABLE"),
+            litestar_drop_substrings=("DROP INDEX", "DROP TABLE"),
+            events_companion_index_count=1,
+            events_companion_ddl_substrings=events_ddl_substrings,
+            events_companion_ddl_forbidden=ddl_forbidden,
+            litestar_companion_index_count=1,
+            litestar_companion_ddl_substrings=litestar_ddl_substrings,
+            litestar_companion_ddl_forbidden=ddl_forbidden,
+        ),
+    )
+
+
 ENGINE_CASES: dict[str, AdapterContractCase] = {
     "sqlite": AdapterContractCase(
         engine="sqlite",
@@ -315,6 +427,19 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"database": ":memory:"},
         async_config_kwargs={"database": ":memory:"},
         exception_cases_factory=_sqlite_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="SQLiteSyncADKStore",
+            async_session="SQLiteAsyncADKStore",
+            sync_memory="SQLiteSyncADKMemoryStore",
+            async_memory="SQLiteAsyncADKMemoryStore",
+            sync_artifact="SQLiteSyncADKArtifactStore",
+            async_artifact="SQLiteAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                litestar_companion_ddl_substrings=("WHERE expires_at IS NOT NULL",),
+            ),
+        ),
     ),
     "mysql": AdapterContractCase(
         engine="mysql",
@@ -325,6 +450,30 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "mysql://user:pw@127.0.0.1:3306/appdb"},
         async_config_kwargs={"url": "mysql://user:pw@127.0.0.1:3306/appdb"},
         exception_cases_factory=_mysql_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="MySQLSyncADKStore",
+            async_session="MySQLAsyncADKStore",
+            sync_memory="MySQLSyncADKMemoryStore",
+            async_memory="MySQLAsyncADKMemoryStore",
+            sync_artifact="MySQLSyncADKArtifactStore",
+            async_artifact="MySQLAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"table_options": "ROW_FORMAT=DYNAMIC", "index_options": "USING BTREE"},
+                    "events": {"queue_table": "app.vtb_events", "table_options": "ENGINE=InnoDB"},
+                },
+                events_index_target=("app", "vtb_events"),
+                events_table_ddl_substrings=("ENGINE=InnoDB",),
+                events_companion_statement_substrings=(
+                    "ALTER TABLE app.vtb_events ADD INDEX idx_app_vtb_events_channel_status",
+                ),
+                litestar_companion_ddl_substrings=(
+                    "CREATE INDEX idx_litestar_session_expires_at ON litestar_session (expires_at) USING BTREE",
+                ),
+            ),
+        ),
     ),
     "mssql": AdapterContractCase(
         engine="mssql",
@@ -335,6 +484,38 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "mssql://sa:Passw0rd@127.0.0.1:1433/appdb"},
         async_config_kwargs={"url": "mssql://sa:Passw0rd@127.0.0.1:1433/appdb"},
         exception_cases_factory=_mssql_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="MSSQLSyncADKStore",
+            async_session="MSSQLAsyncADKStore",
+            sync_memory="MSSQLSyncADKMemoryStore",
+            async_memory="MSSQLAsyncADKMemoryStore",
+            sync_artifact="MSSQLSyncADKArtifactStore",
+            async_artifact="MSSQLAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"session_table": "app.vtb_sessions"},
+                    "events": {"queue_table": "app.vtb_events"},
+                },
+                expected_events_schema="app",
+                expected_events_table="vtb_events",
+                expected_litestar_schema="app",
+                expected_litestar_table="vtb_sessions",
+                events_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
+                litestar_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
+                events_index_target=("app", "vtb_events"),
+                events_companion_statement_substrings=(
+                    "IF NOT EXISTS (SELECT 1 FROM sys.indexes",
+                    "CREATE INDEX idx_app_vtb_events_channel_status",
+                ),
+                litestar_companion_name="IX_vtb_sessions_expires_at",
+                litestar_companion_ddl_substrings=(
+                    "IF NOT EXISTS (SELECT 1 FROM sys.indexes",
+                    "WHERE expires_at IS NOT NULL",
+                ),
+            ),
+        ),
     ),
     "duckdb": AdapterContractCase(
         engine="duckdb",
@@ -345,6 +526,19 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"database": ":memory:contract_sync"},
         async_config_kwargs={"database": ":memory:contract_async"},
         exception_cases_factory=_duckdb_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="DuckDBSyncADKStore",
+            async_session="DuckDBAsyncADKStore",
+            sync_memory="DuckDBSyncADKMemoryStore",
+            async_memory="DuckDBAsyncADKMemoryStore",
+            sync_artifact="DuckDBSyncADKArtifactStore",
+            async_artifact="DuckDBAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                litestar_companion_name="idx_litestar_session_expires_at",
+            ),
+        ),
     ),
     "postgres": AdapterContractCase(
         engine="postgres",
@@ -355,6 +549,24 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"dsn": "postgresql://user:pw@127.0.0.1:5432/appdb"},
         async_config_kwargs={"dsn": "postgresql://user:pw@127.0.0.1:5432/appdb"},
         exception_cases_factory=_postgres_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="PostgresSyncADKStore",
+            async_session="PostgresAsyncADKStore",
+            sync_memory="PostgresSyncADKMemoryStore",
+            async_memory="PostgresAsyncADKMemoryStore",
+            sync_artifact="PostgresSyncADKArtifactStore",
+            async_artifact="PostgresAsyncADKArtifactStore",
+        ),
+        events_reconcile_hooks=(
+            "get_schema_targets",
+            "get_companion_indexes",
+            "companion_index_statement",
+            "downgrade_drops",
+        ),
+        reconcile_variants=_postgres_or_oracle_reconcile_variants(
+            events_ddl_substrings=("WHERE status = 'pending'",),
+            litestar_ddl_substrings=("WHERE expires_at IS NOT NULL",),
+        ),
     ),
     "oracle": AdapterContractCase(
         engine="oracle",
@@ -365,6 +577,25 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"dsn": "oracle://user:pw@127.0.0.1:1521/FREEPDB1"},
         async_config_kwargs={"dsn": "oracle://user:pw@127.0.0.1:1521/FREEPDB1"},
         exception_cases_factory=_oracle_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="OracleSyncADKStore",
+            async_session="OracleAsyncADKStore",
+            sync_memory="OracleSyncADKMemoryStore",
+            async_memory="OracleAsyncADKMemoryStore",
+            sync_artifact="OracleSyncADKArtifactStore",
+            async_artifact="OracleAsyncADKArtifactStore",
+        ),
+        events_reconcile_hooks=(
+            "get_schema_targets",
+            "get_companion_indexes",
+            "companion_index_statement",
+            "downgrade_drops",
+        ),
+        reconcile_variants=_postgres_or_oracle_reconcile_variants(
+            events_ddl_substrings=("SQLCODE NOT IN (-955, -1408)",),
+            litestar_ddl_substrings=("SQLCODE NOT IN (-955, -1408)",),
+            ddl_forbidden=("IF NOT EXISTS",),
+        ),
     ),
     "bigquery": AdapterContractCase(
         engine="bigquery",
@@ -375,6 +606,39 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"project_id": "proj-test", "dataset_id": "ds_test"},
         async_config_kwargs={"project_id": "proj-async", "dataset_id": "ds_async"},
         exception_cases_factory=_bigquery_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="BigQuerySyncADKStore",
+            async_session="BigQueryAsyncADKStore",
+            sync_memory="BigQuerySyncADKMemoryStore",
+            async_memory="BigQueryAsyncADKMemoryStore",
+            sync_artifact="BigQuerySyncADKArtifactStore",
+            async_artifact="BigQueryAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"session_table": "vtb_sessions", "partition_expiration_days": 7},
+                    "events": {"queue_table": "vtb_events", "require_partition_filter": True},
+                },
+                expected_events_schema="ds_test",
+                expected_litestar_schema="ds_test",
+                events_create_substrings=(
+                    "CREATE TABLE IF NOT EXISTS `proj-test`.`ds_test`.",
+                    "CLUSTER BY ",
+                    "PARTITION BY DATE(",
+                ),
+                litestar_create_substrings=(
+                    "CREATE TABLE IF NOT EXISTS `proj-test`.`ds_test`.",
+                    "CLUSTER BY ",
+                    "PARTITION BY DATE(",
+                ),
+                expected_drop_count=1,
+                events_drop_substrings=("DROP TABLE IF EXISTS `proj-test`.`ds_test`.",),
+                litestar_drop_substrings=("DROP TABLE IF EXISTS `proj-test`.`ds_test`.",),
+                events_companion_statement_substrings=None,
+                litestar_companion_index_count=0,
+            ),
+        ),
         extra_lazy_exports=(("BigQueryConnectionShim", "core"),),
     ),
     "spanner": AdapterContractCase(
@@ -386,6 +650,65 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"project_id": "proj-spanner", "instance_id": "inst-spanner", "database_id": "db-spanner"},
         async_config_kwargs={"project_id": "proj-async", "instance_id": "inst-async", "database_id": "db-async"},
         exception_cases_factory=_spanner_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="SpannerSyncADKStore",
+            async_session="SpannerAsyncADKStore",
+            sync_memory="SpannerSyncADKMemoryStore",
+            async_memory="SpannerAsyncADKMemoryStore",
+            sync_artifact="SpannerSyncADKArtifactStore",
+            async_artifact="SpannerAsyncADKArtifactStore",
+            extra_sync_config="SpangresSyncConfig",
+            extra_async_config="SpangresAsyncConfig",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"session_table": "vtb_sessions"},
+                    "events": {"queue_table": "vtb_events"},
+                },
+                expected_events_table="vtb_events",
+                expected_litestar_table="vtb_sessions",
+                events_create_substrings=("ROW DELETION POLICY",),
+                litestar_create_substrings=("ROW DELETION POLICY",),
+                expected_drop_count=2,
+                ordered_drop_index_first=True,
+                expected_events_drops=(
+                    "DROP INDEX IF EXISTS idx_vtb_events_channel_status",
+                    "DROP TABLE IF EXISTS vtb_events",
+                ),
+                expected_litestar_drops=(
+                    "DROP INDEX IF EXISTS idx_vtb_sessions_expires_at",
+                    "DROP TABLE IF EXISTS vtb_sessions",
+                ),
+                events_companion_statement_substrings=("STORING (",),
+                litestar_companion_name="idx_vtb_sessions_expires_at",
+                litestar_companion_ddl_substrings=("CREATE NULL_FILTERED INDEX IF NOT EXISTS",),
+            ),
+            ReconcileVariantExpectation(
+                config_class="SpangresSyncConfig",
+                extension_config={
+                    "litestar": {"session_table": "vtb_sessions"},
+                    "events": {"queue_table": "vtb_events"},
+                },
+                expected_events_table="vtb_events",
+                expected_litestar_table="vtb_sessions",
+                events_create_substrings=("TTL INTERVAL",),
+                litestar_create_substrings=("TTL INTERVAL",),
+                expected_drop_count=2,
+                ordered_drop_index_first=True,
+                expected_events_drops=(
+                    "DROP INDEX IF EXISTS idx_vtb_events_channel_status",
+                    "DROP TABLE IF EXISTS vtb_events",
+                ),
+                expected_litestar_drops=(
+                    "DROP INDEX IF EXISTS idx_vtb_sessions_expires_at",
+                    "DROP TABLE IF EXISTS vtb_sessions",
+                ),
+                events_companion_statement_substrings=("INCLUDE (",),
+                litestar_companion_name="idx_vtb_sessions_expires_at",
+                litestar_companion_ddl_substrings=("WHERE expires_at IS NOT NULL",),
+            ),
+        ),
         extra_lazy_exports=(
             ("SpangresSyncConfig", "config"),
             ("SpangresAsyncConfig", "config"),
@@ -416,21 +739,12 @@ def test_adapter_registration_and_lazy_exports(engine: str) -> None:
     with pytest.raises(AttributeError):
         _ = pkg.NonExistentAdapterSymbol
 
-    sync_adk_cls = case.load_symbol("adk", f"{case.prefix}SyncADKStore")
-    async_adk_cls = case.load_symbol("adk", f"{case.prefix}AsyncADKStore")
     events_cls = case.load_symbol("events", f"{case.prefix}EventQueueStore")
     litestar_cls = case.load_symbol("litestar", f"{case.prefix}LitestarStore")
 
-    for cfg, expected_adk_cls in (
-        (case.make_sync_config(), sync_adk_cls),
-        (case.make_async_config(), async_adk_cls),
-    ):
+    for cfg in (case.make_sync_config(), case.make_async_config()):
         assert resolve_adapter_name(cfg) == case.adapter_name
         assert cfg.dialect == case.dialect
-        assert (
-            resolve_extension_store_class(cfg, extension="adk", store_attr="adk_store_class", store_suffix="ADKStore")
-            is expected_adk_cls
-        )
         assert (
             resolve_extension_store_class(
                 cfg,
@@ -449,6 +763,196 @@ def test_adapter_registration_and_lazy_exports(engine: str) -> None:
             )
             is litestar_cls
         )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_adapter_adk_store_resolution(engine: str) -> None:
+    """Verify sync and async configs resolve ADK session, memory, and artifact store classes."""
+    case = _get_case(engine)
+    stores = case.adk_stores
+    expected_sync = (
+        case.load_symbol("adk", stores.sync_session),
+        case.load_symbol("adk", stores.sync_memory),
+        case.load_symbol("adk", stores.sync_artifact),
+    )
+    expected_async = (
+        case.load_symbol("adk", stores.async_session),
+        case.load_symbol("adk", stores.async_memory),
+        case.load_symbol("adk", stores.async_artifact),
+    )
+
+    config_pairs: list[tuple[Any, tuple[type[Any], type[Any], type[Any]]]] = [
+        (case.make_sync_config(), expected_sync),
+        (case.make_async_config(), expected_async),
+    ]
+    if stores.extra_sync_config is not None:
+        config_pairs.append((case.make_sync_config(config_class=stores.extra_sync_config), expected_sync))
+    if stores.extra_async_config is not None:
+        config_pairs.append((case.make_async_config(config_class=stores.extra_async_config), expected_async))
+
+    for cfg, (session_cls, memory_cls, artifact_cls) in config_pairs:
+        assert (
+            resolve_extension_store_class(
+                cfg,
+                extension="adk",
+                store_attr="adk_store_class",
+                store_suffix="ADKStore",
+            )
+            is session_cls
+        )
+        assert (
+            resolve_extension_store_class(
+                cfg,
+                extension="adk",
+                store_attr="adk_memory_store_class",
+                store_suffix="ADKMemoryStore",
+            )
+            is memory_cls
+        )
+        assert (
+            resolve_extension_store_class(
+                cfg,
+                extension="adk",
+                store_attr="adk_artifact_store_class",
+                store_suffix="ADKArtifactStore",
+            )
+            is artifact_cls
+        )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_adapter_reconcile_hooks(engine: str) -> None:
+    """Verify events and Litestar store reconcile hooks, companion indexes, drops, and lazy ADK isolation."""
+    case = _get_case(engine)
+    reconcile_mod = case.load_reconcile_module()
+    for hook_name in case.reconcile_module_hooks:
+        assert callable(getattr(reconcile_mod, hook_name))
+    assert reconcile_mod.down is reconcile_mod.downgrade
+
+    events_cls = case.load_symbol("events", f"{case.prefix}EventQueueStore")
+    litestar_cls = case.load_symbol("litestar", f"{case.prefix}LitestarStore")
+
+    for variant in case.reconcile_variants:
+        cfg_overrides: dict[str, Any] = {}
+        if variant.extension_config:
+            cfg_overrides["extension_config"] = dict(variant.extension_config)
+        cfg = case.make_sync_config(config_class=variant.config_class, **cfg_overrides)
+
+        events_store = events_cls(cfg)
+        for hook_name in case.events_reconcile_hooks:
+            assert callable(getattr(events_store, hook_name))
+        events_targets = events_store.get_schema_targets()
+        assert len(events_targets) == 1
+        events_target = events_targets[0]
+        if variant.expected_events_table is not None:
+            assert events_target.table_name == variant.expected_events_table
+            assert events_target.schema == variant.expected_events_schema
+        elif variant.expected_events_schema is not None:
+            assert events_target.schema == variant.expected_events_schema
+        if variant.events_create_substrings:
+            assert isinstance(events_target.create_statement, str)
+            for snippet in variant.events_create_substrings:
+                assert snippet in events_target.create_statement
+
+        events_drops = events_store.downgrade_drops()
+        assert all(isinstance(item, DropStatement) for item in events_drops)
+        if variant.expected_drop_count is not None:
+            assert len(events_drops) == variant.expected_drop_count
+        if variant.expected_events_drops:
+            assert [item.statement for item in events_drops] == list(variant.expected_events_drops)
+        else:
+            for snippet in variant.events_drop_substrings:
+                assert any(snippet in item.statement for item in events_drops)
+        if variant.ordered_drop_index_first:
+            assert "DROP INDEX" in events_drops[0].statement
+            assert "DROP TABLE" in events_drops[1].statement
+
+        if variant.events_index_target is not None:
+            assert events_store._index_existence_target() == variant.events_index_target
+        if variant.events_table_ddl_substrings:
+            table_ddl = events_store._table_ddl()
+            for snippet in variant.events_table_ddl_substrings:
+                assert snippet in table_ddl
+        if variant.events_companion_statement_substrings is None:
+            assert events_store.companion_index_statement() is None
+        elif variant.events_companion_statement_substrings:
+            companion_stmt = events_store.companion_index_statement()
+            assert companion_stmt is not None
+            for snippet in variant.events_companion_statement_substrings:
+                assert snippet in companion_stmt
+        if variant.events_companion_index_count is not None:
+            events_companions = events_store.get_companion_indexes()
+            assert len(events_companions) == variant.events_companion_index_count
+            if events_companions:
+                assert isinstance(events_companions[0], CompanionIndex)
+                if variant.expected_events_table is not None:
+                    assert events_companions[0].table == variant.expected_events_table
+                    assert events_companions[0].schema == variant.expected_events_schema
+                for snippet in variant.events_companion_ddl_substrings:
+                    assert snippet in events_companions[0].ddl
+                for forbidden in variant.events_companion_ddl_forbidden:
+                    assert forbidden not in events_companions[0].ddl
+
+        litestar_store = litestar_cls(cfg)
+        for hook_name in case.litestar_reconcile_hooks:
+            assert callable(getattr(litestar_store, hook_name))
+        litestar_targets = litestar_store.get_schema_targets()
+        assert len(litestar_targets) == 1
+        litestar_target = litestar_targets[0]
+        if variant.expected_litestar_table is not None:
+            assert litestar_target.table_name == variant.expected_litestar_table
+            assert litestar_target.schema == variant.expected_litestar_schema
+        elif variant.expected_litestar_schema is not None:
+            assert litestar_target.schema == variant.expected_litestar_schema
+        if variant.litestar_create_substrings:
+            assert isinstance(litestar_target.create_statement, str)
+            for snippet in variant.litestar_create_substrings:
+                assert snippet in litestar_target.create_statement
+
+        litestar_drops = litestar_store.downgrade_drops()
+        assert all(isinstance(item, DropStatement) for item in litestar_drops)
+        if variant.expected_drop_count is not None:
+            assert len(litestar_drops) == variant.expected_drop_count
+        if variant.expected_litestar_drops:
+            assert [item.statement for item in litestar_drops] == list(variant.expected_litestar_drops)
+        else:
+            for snippet in variant.litestar_drop_substrings:
+                assert any(snippet in item.statement for item in litestar_drops)
+        if variant.ordered_drop_index_first:
+            assert "DROP INDEX" in litestar_drops[0].statement
+            assert "DROP TABLE" in litestar_drops[1].statement
+
+        litestar_companions = litestar_store.get_companion_indexes()
+        assert len(litestar_companions) == variant.litestar_companion_index_count
+        if litestar_companions:
+            companion = litestar_companions[0]
+            assert isinstance(companion, CompanionIndex)
+            if variant.litestar_companion_name is not None:
+                assert companion.name == variant.litestar_companion_name
+            if variant.expected_litestar_table is not None:
+                assert companion.table == variant.expected_litestar_table
+                assert companion.schema == variant.expected_litestar_schema
+            for snippet in variant.litestar_companion_ddl_substrings:
+                assert snippet in companion.ddl
+            for forbidden in variant.litestar_companion_ddl_forbidden:
+                assert forbidden not in companion.ddl
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                f"import {case.module_path}.reconcile; "
+                "assert 'google.adk' not in sys.modules; "
+                f"assert '{case.module_path}.adk' not in sys.modules"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
 
 
 @pytest.mark.parametrize("engine", ENGINES)

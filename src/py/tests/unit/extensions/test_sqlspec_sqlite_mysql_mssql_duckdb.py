@@ -3,7 +3,6 @@
 import asyncio
 import importlib.util
 import sqlite3
-import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -27,9 +26,7 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import (
     ImproperConfigurationError as SQLSpecImproperConfigurationError,
 )
-from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.utils.adapters import resolve_extension_store_class
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
 from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
@@ -682,48 +679,6 @@ async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
             assert arrow_result.to_dict() == [{"a": 7}]
 
 
-@pytest.mark.parametrize(
-    ("config_factory", "expected_memory_cls", "expected_artifact_cls"),
-    [
-        (
-            lambda: SQLiteSyncConfig(database=":memory:", share_pool=False),
-            SQLiteSyncADKMemoryStore,
-            SQLiteSyncADKArtifactStore,
-        ),
-        (
-            lambda: SQLiteAsyncConfig(database=":memory:", share_pool=False),
-            SQLiteAsyncADKMemoryStore,
-            SQLiteAsyncADKArtifactStore,
-        ),
-    ],
-)
-def test_sqlite_resolves_adk_memory_and_artifact_store_classes(
-    config_factory: Any,
-    expected_memory_cls: type[Any],
-    expected_artifact_cls: type[Any],
-) -> None:
-    """Verify `resolve_extension_store_class` resolves lazy ADK memory and artifact store classes."""
-    cfg = config_factory()
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is expected_memory_cls
-    )
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is expected_artifact_cls
-    )
-
-
 @pytest.mark.anyio
 async def test_sqlite_concurrent_sessions_yield_distinct_drivers_and_share_shared_memory_broker() -> None:
     """Verify concurrent sessions yield distinct drivers while shared `:memory:` URIs reuse the registry broker."""
@@ -1328,44 +1283,6 @@ async def test_sqlite_adk_artifact_versioning_and_retention(tmp_path: Path, is_a
     await acfg.close()
 
 
-@pytest.mark.parametrize(
-    "store_cls",
-    [SQLiteEventQueueStore, SQLiteLitestarStore],
-)
-def test_sqlite_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify SQLite event/Litestar store hooks and lazy ADK import isolation."""
-    cfg = SQLiteSyncConfig(database=":memory:")
-    store = store_cls(cfg)
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    drops = store.downgrade_drops()
-    assert any("DROP TABLE IF EXISTS" in d.statement for d in drops)
-
-    if store_cls is SQLiteLitestarStore:
-        companions = store.get_companion_indexes()
-        assert len(companions) == 1
-        assert isinstance(companions[0], CompanionIndex)
-        assert "WHERE expires_at IS NOT NULL" in companions[0].ddl
-
-    assert sqlite_reconcile.down is sqlite_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.sqlite.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.sqlite.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_sqlite_reconcile_and_downgrade_live_stores(tmp_path: Path, is_async_mode: bool) -> None:
@@ -1818,48 +1735,6 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             dbapi_sync.close()
     finally:
         native_sync.close()
-
-
-@pytest.mark.parametrize(
-    ("config_factory", "expected_memory_cls", "expected_artifact_cls"),
-    [
-        (
-            lambda: MySQLSyncConfig(url="mysql://user:pw@127.0.0.1:3306/appdb", share_pool=False),
-            MySQLSyncADKMemoryStore,
-            MySQLSyncADKArtifactStore,
-        ),
-        (
-            lambda: MySQLAsyncConfig(url="mysql://user:pw@127.0.0.1:3306/appdb", share_pool=False),
-            MySQLAsyncADKMemoryStore,
-            MySQLAsyncADKArtifactStore,
-        ),
-    ],
-)
-def test_mysql_resolves_adk_memory_and_artifact_store_classes(
-    config_factory: Any,
-    expected_memory_cls: type[Any],
-    expected_artifact_cls: type[Any],
-) -> None:
-    """Verify `resolve_extension_store_class` resolves lazy MySQL ADK memory and artifact store classes."""
-    cfg = config_factory()
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is expected_memory_cls
-    )
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is expected_artifact_cls
-    )
 
 
 @pytest.mark.anyio
@@ -2866,58 +2741,6 @@ class _RecordingMySQLReconcileAsyncConn(_RecordingAsyncConn):
         return [("8.4.3",)], ["version"]
 
 
-@pytest.mark.parametrize(
-    "store_cls",
-    [MySQLEventQueueStore, MySQLLitestarStore],
-)
-def test_mysql_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify MySQL event/Litestar store hooks and lazy ADK import isolation."""
-    cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/app",
-        extension_config={
-            "litestar": {"table_options": "ROW_FORMAT=DYNAMIC", "index_options": "USING BTREE"},
-            "events": {"queue_table": "app.vtb_events", "table_options": "ENGINE=InnoDB"},
-        },
-    )
-    store = store_cls(cfg)
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    drops = store.downgrade_drops()
-    assert any("DROP TABLE IF EXISTS" in d.statement for d in drops)
-
-    if store_cls is MySQLEventQueueStore:
-        assert store._index_existence_target() == ("app", "vtb_events")
-        assert "ENGINE=InnoDB" in store._table_ddl()
-        companion_stmt = store.companion_index_statement()
-        assert companion_stmt is not None
-        assert "ALTER TABLE app.vtb_events ADD INDEX idx_app_vtb_events_channel_status" in companion_stmt
-    else:
-        companions = store.get_companion_indexes()
-        assert len(companions) == 1
-        assert isinstance(companions[0], CompanionIndex)
-        assert "CREATE INDEX idx_litestar_session_expires_at ON litestar_session (expires_at) USING BTREE" in (
-            companions[0].ddl
-        )
-
-    assert mysql_reconcile.down is mysql_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.mysql.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.mysql.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async_mode", "index_already_present"),
@@ -3257,48 +3080,6 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             dbapi_sync.close()
     finally:
         native_sync.close()
-
-
-@pytest.mark.parametrize(
-    ("config_factory", "expected_memory_cls", "expected_artifact_cls"),
-    [
-        (
-            lambda: MSSQLSyncConfig(url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb", share_pool=False),
-            MSSQLSyncADKMemoryStore,
-            MSSQLSyncADKArtifactStore,
-        ),
-        (
-            lambda: MSSQLAsyncConfig(url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb", share_pool=False),
-            MSSQLAsyncADKMemoryStore,
-            MSSQLAsyncADKArtifactStore,
-        ),
-    ],
-)
-def test_mssql_resolves_adk_memory_and_artifact_store_classes(
-    config_factory: Any,
-    expected_memory_cls: type[Any],
-    expected_artifact_cls: type[Any],
-) -> None:
-    """Verify `resolve_extension_store_class` resolves lazy MSSQL ADK memory and artifact store classes."""
-    cfg = config_factory()
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is expected_memory_cls
-    )
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is expected_artifact_cls
-    )
 
 
 @pytest.mark.anyio
@@ -4265,6 +4046,12 @@ def test_duckdb_copy_ordering_arrow_divergence_savepoints_and_stores() -> None:
     lit_store = DuckDBLitestarStore(cfg)
     assert "CREATE TABLE IF NOT EXISTS" in lit_store._table_ddl()
 
+    for namespace_cfg in (cfg, DuckDBAsyncConfig(database=":memory:analytics_async_ns", share_pool=False)):
+        namespace = namespace_cfg.get_signature_namespace()
+        assert namespace["DuckDBConnectionParams"] is DuckDBConnectionParams
+        assert namespace["DuckDBPoolParams"] is DuckDBPoolParams
+        assert namespace["DuckDBDriverFeatures"] is DuckDBDriverFeatures
+
 
 @pytest.mark.anyio
 async def test_duckdb_async_driver_dictionary() -> None:
@@ -4329,52 +4116,6 @@ def test_duckdb_prepare_copy_to_query_orders_parameters(mode: str) -> None:
     )
     assert "FORMAT PARQUET" in copy_sql_no_param.upper()
     assert params_no_param == (destination,)
-
-
-@pytest.mark.parametrize(
-    ("config_factory", "expected_memory_cls", "expected_artifact_cls"),
-    [
-        (
-            lambda: DuckDBSyncConfig(database=":memory:unit_sync_adk", share_pool=False),
-            DuckDBSyncADKMemoryStore,
-            DuckDBSyncADKArtifactStore,
-        ),
-        (
-            lambda: DuckDBAsyncConfig(database=":memory:unit_async_adk", share_pool=False),
-            DuckDBAsyncADKMemoryStore,
-            DuckDBAsyncADKArtifactStore,
-        ),
-    ],
-)
-def test_duckdb_resolves_adk_memory_and_artifact_store_classes(
-    config_factory: Any,
-    expected_memory_cls: type[Any],
-    expected_artifact_cls: type[Any],
-) -> None:
-    """Verify `resolve_extension_store_class` resolves lazy DuckDB ADK memory and artifact store classes."""
-    cfg = config_factory()
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_memory_store_class",
-            store_suffix="ADKMemoryStore",
-        )
-        is expected_memory_cls
-    )
-    assert (
-        resolve_extension_store_class(
-            cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is expected_artifact_cls
-    )
-    namespace = cfg.get_signature_namespace()
-    assert namespace["DuckDBConnectionParams"] is DuckDBConnectionParams
-    assert namespace["DuckDBPoolParams"] is DuckDBPoolParams
-    assert namespace["DuckDBDriverFeatures"] is DuckDBDriverFeatures
 
 
 @pytest.mark.anyio
@@ -5115,61 +4856,6 @@ class _RecordingMSSQLReconcileAsyncConn(_RecordingAsyncConn):
         return [], ["value"]
 
 
-@pytest.mark.parametrize(
-    "store_cls",
-    [MSSQLEventQueueStore, MSSQLLitestarStore],
-)
-def test_mssql_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify MSSQL event/Litestar store T-SQL hooks and lazy ADK import isolation."""
-    cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/app",
-        extension_config={
-            "litestar": {"session_table": "app.vtb_sessions"},
-            "events": {"queue_table": "app.vtb_events"},
-        },
-    )
-    store = store_cls(cfg)
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    assert targets[0].schema == "app"
-    drops = store.downgrade_drops()
-    assert any("IF OBJECT_ID" in d.statement and "DROP TABLE" in d.statement for d in drops)
-
-    if store_cls is MSSQLEventQueueStore:
-        assert store._index_existence_target() == ("app", "vtb_events")
-        companion_stmt = store.companion_index_statement()
-        assert companion_stmt is not None
-        assert "IF NOT EXISTS (SELECT 1 FROM sys.indexes" in companion_stmt
-        assert "CREATE INDEX idx_app_vtb_events_channel_status" in companion_stmt
-    else:
-        companions = store.get_companion_indexes()
-        assert len(companions) == 1
-        assert isinstance(companions[0], CompanionIndex)
-        assert companions[0].name == "IX_vtb_sessions_expires_at"
-        assert companions[0].schema == "app"
-        assert companions[0].table == "vtb_sessions"
-        assert "IF NOT EXISTS (SELECT 1 FROM sys.indexes" in companions[0].ddl
-        assert "WHERE expires_at IS NOT NULL" in companions[0].ddl
-
-    assert mssql_reconcile.down is mssql_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.mssql.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.mssql.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async_mode", "index_already_present"),
@@ -5279,44 +4965,6 @@ async def test_mssql_reconcile_companion_index_metadata_and_downgrade(
     assert len(drop_sql) == 2
     assert "[dbo].[vtb_events]" in drop_sql[0]
     assert "[dbo].[vtb_sessions]" in drop_sql[1]
-
-
-@pytest.mark.parametrize(
-    "store_cls",
-    [DuckDBEventQueueStore, DuckDBLitestarStore],
-)
-def test_duckdb_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify DuckDB event/Litestar store hooks and lazy ADK import isolation."""
-    cfg = DuckDBSyncConfig(database=":memory:duck_hooks")
-    store = store_cls(cfg)
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    drops = store.downgrade_drops()
-    assert any("DROP TABLE IF EXISTS" in d.statement for d in drops)
-
-    if store_cls is DuckDBLitestarStore:
-        companions = store.get_companion_indexes()
-        assert len(companions) == 1
-        assert isinstance(companions[0], CompanionIndex)
-        assert companions[0].name == "idx_litestar_session_expires_at"
-
-    assert duckdb_reconcile.down is duckdb_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.duckdb.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.duckdb.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
 
 
 @pytest.mark.anyio

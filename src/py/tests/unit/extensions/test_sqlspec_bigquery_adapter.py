@@ -13,7 +13,6 @@ from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConf
 from sqlspec.exceptions import (
     SQLParsingError,
 )
-from sqlspec.utils.adapters import resolve_extension_store_class
 
 from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
 from vertebra._bigquery import SyncBigQueryCursor
@@ -26,7 +25,6 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.bigquery import (
-    BigQueryAsyncADKArtifactStore,
     BigQueryAsyncConfig,
     BigQueryAsyncConnectionContext,
     BigQueryAsyncDataDictionary,
@@ -318,46 +316,12 @@ def test_bigquery_pep562_exports_and_zero_sdk_import_isolation() -> None:
 
 
 def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> None:
-    """Verify BigQuery ADK memory/artifact resolution, `connection_instance` preservation, and tenant rejection."""
-    from vertebra.extensions.sqlspec.adapters.bigquery.adk import (
-        BigQuerySyncADKMemoryStore,
-    )
-
+    """Verify BigQuery ``connection_instance`` preservation, connection shim metadata, and tenant rejection."""
     native = _RecordingBigQuerySyncNative()
     sync_cfg = BigQuerySyncConfig(
         project_id="proj-test",
         dataset_id="ds_test",
         connection_instance=native,
-    )
-    async_cfg = BigQueryAsyncConfig(
-        project_id="proj-async",
-        dataset_id="ds_async",
-        connection_instance=_RecordingBigQueryAsyncNative(),
-    )
-
-    assert (
-        resolve_extension_store_class(
-            sync_cfg, extension="adk", store_attr="adk_memory_store_class", store_suffix="ADKMemoryStore"
-        )
-        is BigQuerySyncADKMemoryStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is BigQuerySyncADKArtifactStore
-    )
-    assert (
-        resolve_extension_store_class(
-            async_cfg,
-            extension="adk",
-            store_attr="adk_artifact_store_class",
-            store_suffix="ADKArtifactStore",
-        )
-        is BigQueryAsyncADKArtifactStore
     )
 
     drv = sync_cfg.create_driver()

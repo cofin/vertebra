@@ -21,7 +21,6 @@ from sqlspec import StatementStack
 from sqlspec.config import ADKConfig
 from sqlspec.data_dictionary import get_data_dictionary_loader
 from sqlspec.exceptions import NotFoundError
-from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 
 from tests.unit.db.adapters.spanner._doubles import (
@@ -1526,79 +1525,6 @@ class _ReconcileFakeSpannerClient(_StoreFakeSpannerClient):
                 "rows": rows_out,
             }
         return super()._try_information_schema(sql, params_json)
-
-
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-@pytest.mark.parametrize("store_cls", [SpannerEventQueueStore, SpannerLitestarStore])
-def test_spanner_events_litestar_reconcile_hooks(
-    store_cls: type[Any],
-    dialect: Literal["googlesql", "spangres"],
-) -> None:
-    """Verify Spanner event/Litestar store schema targets, indexes, and drops."""
-    cfg_cls = SpangresSyncConfig if dialect == "spangres" else SpannerSyncConfig
-    cfg = cfg_cls(
-        project_id="test-proj",
-        instance_id="test-inst",
-        database_id="test-db",
-        extension_config={
-            "litestar": {"session_table": "vtb_sessions"},
-            "events": {"queue_table": "vtb_events"},
-        },
-    )
-    store = store_cls(cfg)
-
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    target = targets[0]
-    assert isinstance(target.create_statement, str)
-
-    drops = [d.statement for d in store.downgrade_drops()]
-    assert len(drops) == 2
-    assert drops[0].startswith("DROP INDEX IF EXISTS ")
-    assert drops[1].startswith("DROP TABLE IF EXISTS ")
-
-    if store_cls is SpannerEventQueueStore:
-        assert target.table_name == "vtb_events"
-        companion = store.companion_index_statement()
-        assert companion is not None
-        if dialect == "spangres":
-            assert "INCLUDE (" in companion
-            assert "TTL INTERVAL" in target.create_statement
-        else:
-            assert "STORING (" in companion
-            assert "ROW DELETION POLICY" in target.create_statement
-        assert drops == ["DROP INDEX IF EXISTS idx_vtb_events_channel_status", "DROP TABLE IF EXISTS vtb_events"]
-    else:
-        assert target.table_name == "vtb_sessions"
-        indexes = store.get_companion_indexes()
-        assert len(indexes) == 1
-        assert isinstance(indexes[0], CompanionIndex)
-        assert indexes[0].name == "idx_vtb_sessions_expires_at"
-        if dialect == "spangres":
-            assert "WHERE expires_at IS NOT NULL" in indexes[0].ddl
-            assert "TTL INTERVAL" in target.create_statement
-        else:
-            assert "CREATE NULL_FILTERED INDEX IF NOT EXISTS" in indexes[0].ddl
-            assert "ROW DELETION POLICY" in target.create_statement
-        assert drops == ["DROP INDEX IF EXISTS idx_vtb_sessions_expires_at", "DROP TABLE IF EXISTS vtb_sessions"]
-
-    assert spanner_reconcile.down is spanner_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.spanner.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.spanner.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
 
 
 @pytest.mark.anyio

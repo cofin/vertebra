@@ -2045,56 +2045,6 @@ async def test_bigquery_adk_missing_table_returns_empty_results(is_async_mode: b
         assert sync_art.list_artifact_keys("app", "user") == []
 
 
-@pytest.mark.parametrize("store_cls", [BigQueryEventQueueStore, BigQueryLitestarStore])
-def test_bigquery_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify BigQuery event/Litestar store schema targets, drops, and lazy ADK import."""
-    cfg = BigQuerySyncConfig(
-        project_id="test-proj",
-        dataset_id="app_ds",
-        extension_config={
-            "litestar": {"session_table": "vtb_sessions", "partition_expiration_days": 7},
-            "events": {"queue_table": "vtb_events", "require_partition_filter": True},
-        },
-    )
-    store = store_cls(cfg)
-
-    targets = store.get_schema_targets()
-    assert len(targets) == 1
-    target = targets[0]
-    assert target.schema == "app_ds"
-    assert isinstance(target.create_statement, str)
-    assert "CREATE TABLE IF NOT EXISTS `test-proj`.`app_ds`." in target.create_statement
-    assert "CLUSTER BY " in target.create_statement
-    assert "PARTITION BY DATE(" in target.create_statement
-
-    drops = store.downgrade_drops()
-    assert len(drops) == 1
-    assert "DROP TABLE IF EXISTS `test-proj`.`app_ds`." in drops[0].statement
-
-    if store_cls is BigQueryEventQueueStore:
-        assert store.companion_index_statement() is None
-    else:
-        assert store.get_companion_indexes() == []
-
-    assert bigquery_reconcile.down is bigquery_reconcile.downgrade
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import vertebra.extensions.sqlspec.adapters.bigquery.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                "assert 'vertebra.extensions.sqlspec.adapters.bigquery.adk' not in sys.modules"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_bigquery_reconcile_and_downgrade_litestar_events_adk(is_async_mode: bool) -> None:
