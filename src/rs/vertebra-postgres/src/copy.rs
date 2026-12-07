@@ -1506,7 +1506,7 @@ pub struct CopyFromStream {
     arrow_plan: Option<Arc<crate::arrow::PostgresArrowImportPlan>>,
     column_count: usize,
     owns_transaction: bool,
-    codec_context: CodecContext,
+    codec_context: Arc<CodecContext>,
     type_catalog: TypeCatalog,
     row_buf: BytesMut,
     chunk_frame_buf: BytesMut,
@@ -1530,7 +1530,7 @@ impl CopyFromStream {
         lease: CopySessionLease,
         column_count: usize,
         owns_transaction: bool,
-        codec_context: CodecContext,
+        codec_context: Arc<CodecContext>,
         type_catalog: TypeCatalog,
     ) -> Result<Self, PostgresError> {
         let encoder = BinaryCopyEncoder::new(column_count)?;
@@ -1549,7 +1549,7 @@ impl CopyFromStream {
         mut lease: CopySessionLease,
         column_count: usize,
         owns_transaction: bool,
-        codec_context: CodecContext,
+        codec_context: Arc<CodecContext>,
         type_catalog: TypeCatalog,
         encoder: BinaryCopyEncoder,
         arrow_plan: Option<Arc<crate::arrow::PostgresArrowImportPlan>>,
@@ -1902,7 +1902,7 @@ impl CopyFromStream {
 
         let max_field_bytes = self.encoder.max_field_bytes();
         let max_row_bytes = self.encoder.max_row_bytes();
-        let mut field_ctx = self.codec_context.clone();
+        let mut field_ctx = (*self.codec_context).clone();
         field_ctx.max_field_bytes = field_ctx.max_field_bytes.min(max_field_bytes);
 
         let mut buf = std::mem::take(&mut self.row_buf);
@@ -2861,7 +2861,7 @@ impl SessionHandle {
                         &conn.type_catalog,
                     )?;
                     let mut encoder = BinaryCopyEncoder::new(target_cols.len())?;
-                    let ctx = CodecContext::from_parameters(&conn.parameters);
+                    let ctx = conn.codec_context();
                     let mut payload = BytesMut::new();
                     for batch in &first_batches {
                         plan.encode_batch(
@@ -2918,7 +2918,7 @@ impl SessionHandle {
                     let conn = lease.connection_mut();
                     let owns = conn.copy_in_owned_tx;
                     conn.copy_in_owned_tx = false;
-                    let ctx = CodecContext::from_parameters(&conn.parameters);
+                    let ctx = conn.codec_context();
                     let cat = conn.type_catalog.clone();
                     (owns, ctx, cat)
                 };
@@ -3069,7 +3069,7 @@ impl SessionHandle {
                     let conn = lease.connection_mut();
                     let owns = conn.copy_in_owned_tx;
                     conn.copy_in_owned_tx = false;
-                    let ctx = CodecContext::from_parameters(&conn.parameters);
+                    let ctx = conn.codec_context();
                     let cat = conn.type_catalog.clone();
                     (owns, ctx, cat)
                 };

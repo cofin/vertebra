@@ -1201,7 +1201,7 @@ async fn execute_select_to_arrow_on_conn(
         .collect();
 
     let need_parse = !preflight_unnamed_ready;
-    let ctx = CodecContext::from_parameters(&conn.parameters);
+    let ctx = conn.codec_context();
     conn.write_buf.clear();
     if need_parse {
         frontend::parse(
@@ -1282,7 +1282,7 @@ async fn execute_select_to_arrow_on_conn(
                         ));
                     }
                     saw_portal_describe = true;
-                    row_ctx = CodecContext::from_parameters(&conn.parameters);
+                    row_ctx = conn.codec_context();
                     let portal_cols = match parse_row_description(&body) {
                         Ok(cols) => cols,
                         Err(err) => {

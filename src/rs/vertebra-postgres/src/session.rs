@@ -232,7 +232,7 @@ pub struct NotificationEvent {
 pub(crate) struct LoopCachedExchange {
     pub(crate) sql: String,
     collector: Option<crate::extended::ExtendedQueryCollector>,
-    ctx: crate::codecs::CodecContext,
+    ctx: Arc<crate::codecs::CodecContext>,
     pub(crate) saw_session_change: bool,
 }
 
@@ -392,6 +392,7 @@ pub struct PostgresConnection {
     pub(crate) read_buf: BytesMut,
     pub(crate) write_buf: BytesMut,
     pub(crate) parameters: BTreeMap<String, String>,
+    pub(crate) codec_ctx: Arc<crate::codecs::CodecContext>,
     pub(crate) startup_parameters: BTreeMap<String, String>,
     pub(crate) configured_session_gucs: BTreeMap<String, String>,
     pub(crate) baseline_application_name: String,
@@ -472,6 +473,7 @@ impl PostgresConnection {
             &parameters,
         );
         let statement_cache = StatementCache::new(pooler_capabilities.effective_capacity);
+        let codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(&parameters));
         let startup_parameters = parameters.clone();
         let configured_session_gucs: BTreeMap<String, String> = config
             .session_gucs
@@ -491,6 +493,7 @@ impl PostgresConnection {
             read_buf: BytesMut::with_capacity(8192),
             write_buf: BytesMut::with_capacity(1024),
             parameters,
+            codec_ctx,
             startup_parameters,
             configured_session_gucs,
             baseline_application_name: config.application_name.clone(),
@@ -767,6 +770,12 @@ impl PostgresConnection {
         &self.parameters
     }
 
+    /// Return a reference-counted handle to the cached session [`crate::codecs::CodecContext`].
+    #[inline]
+    pub(crate) fn codec_context(&self) -> Arc<crate::codecs::CodecContext> {
+        Arc::clone(&self.codec_ctx)
+    }
+
     /// Return `true` once [`PostgresConnection::close`] has completed or the socket is closed.
     pub const fn is_closed(&self) -> bool {
         self.closed
@@ -961,8 +970,14 @@ impl PostgresConnection {
             self.statement_descriptions.clear();
             self.statement_cache.invalidate_all();
         }
+        let is_codec_key = is_codec_context_parameter(&name);
         let is_pooler_key = statements::is_pooler_banner_parameter(&name);
         self.parameters.insert(name, val);
+        if is_codec_key {
+            self.codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
+                &self.parameters,
+            ));
+        }
         if is_pooler_key {
             self.pooler_capabilities = PoolerCapabilities::resolve(
                 self.configured_pooler_mode,
@@ -1291,6 +1306,9 @@ impl PostgresConnection {
             for (k, v) in &self.startup_parameters {
                 self.parameters.insert(k.clone(), v.clone());
             }
+            self.codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
+                &self.parameters,
+            ));
             let reset_sql = if self.is_cockroachdb() {
                 "RESET ALL"
             } else {
@@ -1332,6 +1350,9 @@ impl PostgresConnection {
                         self.parameters.insert(k.clone(), v.clone());
                     }
                 }
+                self.codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
+                    &self.parameters,
+                ));
             }
         }
 
@@ -1395,22 +1416,7 @@ impl PostgresConnection {
         &mut self,
         sql: &str,
     ) -> Result<Vec<crate::result::QueryResult>, PostgresError> {
-        if self.closed {
-            return Err(PostgresError::Interface(
-                "cannot execute simple_query on a closed PostgresConnection".to_string(),
-            ));
-        }
-        if self.exchange_state != ExchangeState::Idle {
-            return Err(PostgresError::Interface(format!(
-                "cannot execute simple_query while exchange_state is {:?}",
-                self.exchange_state
-            )));
-        }
-        if sql.as_bytes().contains(&0) {
-            return Err(PostgresError::Data(
-                "SQL query string cannot contain embedded NUL byte".to_string(),
-            ));
-        }
+        self.ensure_idle_query_ready("simple_query", sql)?;
 
         let prev_unnamed = self.unnamed_statement_valid;
         self.unnamed_statement_valid = false;
@@ -1451,13 +1457,7 @@ impl PostgresConnection {
                     let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
                     }))?;
-                    if tag.starts_with("ALTER ")
-                        || tag.starts_with("DROP ")
-                        || tag.starts_with("CREATE ")
-                        || tag.eq_ignore_ascii_case("DISCARD ALL")
-                        || tag.eq_ignore_ascii_case("RESET ALL")
-                        || tag.starts_with("DEALLOCATE")
-                    {
+                    if is_ddl_or_session_reset_tag(tag) {
                         self.statement_descriptions.clear();
                         self.statement_cache.invalidate_all();
                     }
@@ -1508,26 +1508,15 @@ impl PostgresConnection {
         }
     }
 
-    /// Execute a single-statement extended query and stream each `DataRow` frame into `on_row` without materializing `Vec<Vec<PgValue>>`.
-    pub async fn query_with_row_sink<F>(
-        &mut self,
-        sql: &str,
-        params: &[crate::extended::Parameter],
-        result_formats: &[crate::result::Format],
-        on_columns: impl FnOnce(&[crate::result::Column]) -> Result<(), PostgresError>,
-        mut on_row: F,
-    ) -> Result<String, PostgresError>
-    where
-        F: FnMut(&DataRowBody) -> Result<(), PostgresError>,
-    {
+    fn ensure_idle_query_ready(&self, op_name: &str, sql: &str) -> Result<(), PostgresError> {
         if self.closed {
-            return Err(PostgresError::Interface(
-                "cannot execute query_with_row_sink on a closed PostgresConnection".to_string(),
-            ));
+            return Err(PostgresError::Interface(format!(
+                "cannot execute {op_name} on a closed PostgresConnection"
+            )));
         }
         if self.exchange_state != ExchangeState::Idle {
             return Err(PostgresError::Interface(format!(
-                "cannot execute query_with_row_sink while exchange_state is {:?}",
+                "cannot execute {op_name} while exchange_state is {:?}",
                 self.exchange_state
             )));
         }
@@ -1536,6 +1525,237 @@ impl PostgresConnection {
                 "SQL query string cannot contain embedded NUL byte".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn negotiate_described_formats(
+        &self,
+        description: &crate::extended::PreparedDescription,
+        resolved: &crate::metadata::ResolvedParameters,
+    ) -> (
+        Vec<u32>,
+        Vec<crate::result::Format>,
+        Vec<crate::result::Format>,
+    ) {
+        let effective_param_oids: Vec<u32> = resolved
+            .parameter_oids
+            .iter()
+            .enumerate()
+            .map(|(i, &oid)| {
+                if oid != 0 {
+                    oid
+                } else {
+                    description.parameter_oids.get(i).copied().unwrap_or(0)
+                }
+            })
+            .collect();
+        let param_formats: Vec<crate::result::Format> = effective_param_oids
+            .iter()
+            .map(|&oid| {
+                if oid != 0 {
+                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
+                } else {
+                    crate::result::Format::Text
+                }
+            })
+            .collect();
+        let result_formats: Vec<crate::result::Format> = description
+            .result_columns
+            .iter()
+            .map(|col| crate::codecs::format_for_oid_with_catalog(col.type_oid, &self.type_catalog))
+            .collect();
+        (effective_param_oids, param_formats, result_formats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_parse_describe_execute_sync(
+        &mut self,
+        evicted: &[String],
+        stmt_name: &str,
+        sql: &str,
+        parameters: &[crate::extended::Parameter],
+        parameter_oids: &[u32],
+        param_formats: &[crate::result::Format],
+        result_formats: &[crate::result::Format],
+        ctx: &crate::codecs::CodecContext,
+    ) -> Result<(), PostgresError> {
+        self.write_buf.clear();
+        for ev_name in evicted {
+            frontend::close(b'S', ev_name, &mut self.write_buf).map_err(|e| {
+                PostgresError::Protocol(format!("failed to encode Close(S) frame: {e}"))
+            })?;
+        }
+        frontend::parse(
+            stmt_name,
+            sql,
+            parameter_oids.iter().copied(),
+            &mut self.write_buf,
+        )
+        .map_err(|e| PostgresError::Protocol(format!("failed to encode Parse frame: {e}")))?;
+        frontend::describe(b'S', stmt_name, &mut self.write_buf)
+            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(S): {e}")))?;
+        crate::extended::encode_bind(
+            "",
+            stmt_name,
+            parameters,
+            parameter_oids,
+            param_formats,
+            result_formats,
+            ctx,
+            &self.type_catalog,
+            &mut self.write_buf,
+        )?;
+        frontend::describe(b'P', "", &mut self.write_buf)
+            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(P): {e}")))?;
+        frontend::execute("", 0, &mut self.write_buf)
+            .map_err(|e| PostgresError::Protocol(format!("failed to encode Execute frame: {e}")))?;
+        frontend::close(b'P', "", &mut self.write_buf)
+            .map_err(|e| PostgresError::Protocol(format!("failed to encode Close(P): {e}")))?;
+        frontend::sync(&mut self.write_buf);
+        Ok(())
+    }
+
+    async fn drive_extended_response_loop<S: ExtendedRowSink>(
+        &mut self,
+        mut collector: crate::extended::ExtendedQueryCollector,
+        mut sink: S,
+        mut row_ctx: Arc<crate::codecs::CodecContext>,
+        mut pending_closes: Option<usize>,
+        cfg: ExtendedLoopConfig,
+    ) -> Result<ExtendedExchangeResult<S>, PostgresError> {
+        loop {
+            let msg = self.read_command_frame().await?;
+
+            match msg {
+                Message::ParseComplete if cfg.expect_parse_and_describe => {
+                    self.close_on_err(collector.handle_parse_complete())?;
+                }
+                Message::ParameterDescription(body) if cfg.expect_parse_and_describe => {
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_parameter_description(&body))?;
+                    }
+                }
+                Message::BindComplete => {
+                    self.close_on_err(collector.handle_bind_complete())?;
+                }
+                Message::RowDescription(body) if cfg.expect_parse_and_describe => {
+                    if !collector.has_error() {
+                        row_ctx = self.codec_context();
+                        self.close_on_err(collector.handle_row_description(&body))?;
+                        sink.on_row_description(&mut collector);
+                    }
+                }
+                Message::NoData if cfg.expect_parse_and_describe => {
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_no_data())?;
+                    }
+                }
+                Message::DataRow(body) => {
+                    if !collector.has_error() {
+                        sink.on_data_row(self, &mut collector, &body, &row_ctx)?;
+                    }
+                }
+                Message::CommandComplete(body) => {
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
+                        PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
+                    }))?;
+                    if cfg.invalidate_on_ddl_tag && is_ddl_or_session_reset_tag(tag) {
+                        self.statement_descriptions.clear();
+                        self.statement_cache.invalidate_all();
+                    }
+                    sink.on_command_complete(&mut collector);
+                    self.close_on_err(collector.handle_command_complete(tag))?;
+                }
+                Message::EmptyQueryResponse => {
+                    sink.on_empty_query(&mut collector);
+                    self.close_on_err(collector.handle_empty_query())?;
+                }
+                Message::CloseComplete
+                    if match &mut pending_closes {
+                        None => true,
+                        Some(rem) if *rem > 0 => {
+                            *rem -= 1;
+                            true
+                        }
+                        Some(_) => false,
+                    } => {}
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    if cfg.invalidate_on_error_sqlstate
+                        && statements::is_statement_invalidation_sqlstate(&server_err.sqlstate)
+                    {
+                        self.statement_cache.invalidate_all();
+                        self.statement_descriptions.clear();
+                    }
+                    collector.handle_error_response(server_err);
+                }
+                Message::NoticeResponse(_) => {}
+                Message::ParameterStatus(body) => {
+                    self.handle_parameter_status_frame(&body)?;
+                }
+                Message::NotificationResponse(body) => {
+                    self.handle_notification_frame(&body)?;
+                }
+                Message::ReadyForQuery(body) => {
+                    self.set_exchange_state(ExchangeState::Idle);
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
+                    self.set_transaction_status_from_wire(status);
+                    let description = cfg
+                        .capture_description
+                        .then(|| collector.prepared_description());
+                    let portal_columns = if cfg.capture_portal_columns {
+                        collector.portal_columns().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    match collector.finish(status) {
+                        Ok(result) => {
+                            return Ok(ExtendedExchangeResult {
+                                result,
+                                sink,
+                                row_ctx,
+                                description,
+                                portal_columns,
+                                status,
+                            });
+                        }
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                PostgresError::Protocol(_) | PostgresError::Transport(_)
+                            ) {
+                                self.mark_closed();
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                _ => {
+                    self.mark_closed();
+                    return Err(PostgresError::Protocol(format!(
+                        "unexpected backend message frame during {}",
+                        cfg.unexpected_frame_label
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Execute a single-statement extended query and stream each `DataRow` frame into `on_row` without materializing `Vec<Vec<PgValue>>`.
+    pub async fn query_with_row_sink<F>(
+        &mut self,
+        sql: &str,
+        params: &[crate::extended::Parameter],
+        result_formats: &[crate::result::Format],
+        on_columns: impl FnOnce(&[crate::result::Column]) -> Result<(), PostgresError>,
+        on_row: F,
+    ) -> Result<String, PostgresError>
+    where
+        F: FnMut(&DataRowBody) -> Result<(), PostgresError>,
+    {
+        self.ensure_idle_query_ready("query_with_row_sink", sql)?;
 
         let resolved = crate::metadata::resolve_parameter_metadata(self, params, None).await?;
         let param_formats: Vec<crate::result::Format> = resolved
@@ -1564,35 +1784,17 @@ impl PostgresConnection {
             result_formats.to_vec()
         };
 
-        let ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
-        self.write_buf.clear();
-        postgres_protocol::message::frontend::parse(
+        let ctx = self.codec_context();
+        self.encode_parse_describe_execute_sync(
+            &[],
             "",
             sql,
-            resolved.parameter_oids.iter().copied(),
-            &mut self.write_buf,
-        )
-        .map_err(|e| PostgresError::Protocol(format!("failed to encode Parse frame: {e}")))?;
-        postgres_protocol::message::frontend::describe(b'S', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(S): {e}")))?;
-        crate::extended::encode_bind(
-            "",
-            "",
             &resolved.parameters,
             &resolved.parameter_oids,
             &param_formats,
             &req_result_formats,
             &ctx,
-            &self.type_catalog,
-            &mut self.write_buf,
         )?;
-        postgres_protocol::message::frontend::describe(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(P): {e}")))?;
-        postgres_protocol::message::frontend::execute("", 0, &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Execute frame: {e}")))?;
-        postgres_protocol::message::frontend::close(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Close(P): {e}")))?;
-        postgres_protocol::message::frontend::sync(&mut self.write_buf);
 
         let prev_unnamed = self.unnamed_statement_valid;
         self.unnamed_statement_valid = true;
@@ -1600,126 +1802,35 @@ impl PostgresConnection {
         self.write_command_buf("extended query", !prev_unnamed)
             .await?;
 
-        let mut collector = crate::extended::ExtendedQueryCollector::new(
+        let collector = crate::extended::ExtendedQueryCollector::new(
             resolved.parameters.len(),
             req_result_formats,
             true,
             true,
         );
-        let mut on_columns_opt = Some(on_columns);
-        let mut command_tag: Option<String> = None;
-
-        loop {
-            let msg = self.read_command_frame().await?;
-
-            match msg {
-                Message::ParseComplete => {
-                    self.close_on_err(collector.handle_parse_complete())?;
-                }
-                Message::ParameterDescription(body) => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_parameter_description(&body))?;
-                    }
-                }
-                Message::BindComplete => {
-                    self.close_on_err(collector.handle_bind_complete())?;
-                }
-                Message::RowDescription(body) => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_row_description(&body))?;
-                        if !collector.portal_columns().is_empty()
-                            && let Some(cb) = on_columns_opt.take()
-                            && let Err(err) = cb(collector.portal_columns())
-                        {
-                            collector.handle_error(err);
-                        }
-                    }
-                }
-                Message::NoData => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_no_data())?;
-                    }
-                }
-                Message::DataRow(body) => {
-                    if !collector.has_error() {
-                        if let Some(cb) = on_columns_opt.take()
-                            && let Err(err) = cb(collector.portal_columns())
-                        {
-                            collector.handle_error(err);
-                        }
-                        if !collector.has_error()
-                            && let Err(err) = on_row(&body)
-                        {
-                            collector.handle_error(err);
-                        }
-                    }
-                }
-                Message::CommandComplete(body) => {
-                    let tag = self.close_on_err(body.tag().map_err(|e| {
-                        PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    }))?;
-                    if !collector.has_error()
-                        && let Some(cb) = on_columns_opt.take()
-                        && let Err(err) = cb(collector.portal_columns())
-                    {
-                        collector.handle_error(err);
-                    }
-                    self.close_on_err(collector.handle_command_complete(tag))?;
-                    command_tag = Some(tag.to_owned());
-                }
-                Message::EmptyQueryResponse => {
-                    if !collector.has_error()
-                        && let Some(cb) = on_columns_opt.take()
-                        && let Err(err) = cb(&[])
-                    {
-                        collector.handle_error(err);
-                    }
-                    self.close_on_err(collector.handle_empty_query())?;
-                    command_tag = Some(String::new());
-                }
-                Message::CloseComplete => {}
-                Message::ErrorResponse(body) => {
-                    let server_err =
-                        self.close_on_err(crate::query::parse_error_response(&body))?;
-                    collector.handle_error_response(server_err);
-                }
-                Message::NoticeResponse(_) => {}
-                Message::ParameterStatus(body) => {
-                    self.handle_parameter_status_frame(&body)?;
-                }
-                Message::NotificationResponse(body) => {
-                    self.handle_notification_frame(&body)?;
-                }
-                Message::ReadyForQuery(body) => {
-                    self.set_exchange_state(ExchangeState::Idle);
-                    let status =
-                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
-                    self.set_transaction_status_from_wire(status);
-                    let desc = collector.prepared_description();
-                    match collector.finish(status) {
-                        Ok(_) => {
-                            self.statement_descriptions.insert(sql.to_owned(), desc);
-                            return Ok(command_tag.unwrap_or_default());
-                        }
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                PostgresError::Protocol(_) | PostgresError::Transport(_)
-                            ) {
-                                self.mark_closed();
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                _ => {
-                    self.mark_closed();
-                    return Err(PostgresError::Protocol(
-                        "unexpected backend message frame during extended query".to_string(),
-                    ));
-                }
-            }
+        let done = self
+            .drive_extended_response_loop(
+                collector,
+                CallbackRowSink {
+                    on_columns: Some(on_columns),
+                    on_row,
+                },
+                ctx,
+                None,
+                ExtendedLoopConfig {
+                    expect_parse_and_describe: true,
+                    invalidate_on_error_sqlstate: false,
+                    invalidate_on_ddl_tag: false,
+                    capture_description: true,
+                    capture_portal_columns: false,
+                    unexpected_frame_label: "extended query",
+                },
+            )
+            .await?;
+        if let Some(desc) = done.description {
+            self.statement_descriptions.insert(sql.to_owned(), desc);
         }
+        Ok(done.result.command_tag)
     }
 
     /// Execute a single-statement PostgreSQL Protocol 3.0 extended query (`Parse`/`Describe`/`Bind`/`Execute`/`Close`/`Sync` or warm named `Bind`).
@@ -1729,22 +1840,7 @@ impl PostgresConnection {
         parameters: &[crate::extended::Parameter],
         parameter_oids: Option<&[u32]>,
     ) -> Result<crate::result::QueryResult, PostgresError> {
-        if self.closed {
-            return Err(PostgresError::Interface(
-                "cannot execute query on a closed PostgresConnection".to_string(),
-            ));
-        }
-        if self.exchange_state != ExchangeState::Idle {
-            return Err(PostgresError::Interface(format!(
-                "cannot execute query while exchange_state is {:?}",
-                self.exchange_state
-            )));
-        }
-        if sql.as_bytes().contains(&0) {
-            return Err(PostgresError::Data(
-                "SQL query string cannot contain embedded NUL byte".to_string(),
-            ));
-        }
+        self.ensure_idle_query_ready("query", sql)?;
 
         let resolved =
             crate::metadata::resolve_parameter_metadata(self, parameters, parameter_oids).await?;
@@ -1772,229 +1868,87 @@ impl PostgresConnection {
         let evicted = self.statement_cache.take_evicted_names();
         let param_formats = vec![crate::result::Format::Text; resolved.parameters.len()];
         let result_formats = vec![crate::result::Format::Text];
-        let captured_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
-            &self.parameters,
-        ));
+        let captured_ctx = self.codec_context();
 
-        self.write_buf.clear();
-        for ev_name in &evicted {
-            frontend::close(b'S', ev_name, &mut self.write_buf).map_err(|e| {
-                PostgresError::Protocol(format!("failed to encode Close(S) frame: {e}"))
-            })?;
-        }
-        frontend::parse(
+        self.encode_parse_describe_execute_sync(
+            &evicted,
             &stmt_name,
             sql,
-            resolved.parameter_oids.iter().copied(),
-            &mut self.write_buf,
-        )
-        .map_err(|e| PostgresError::Protocol(format!("failed to encode Parse frame: {e}")))?;
-        frontend::describe(b'S', &stmt_name, &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(S): {e}")))?;
-        crate::extended::encode_bind(
-            "",
-            &stmt_name,
             &resolved.parameters,
             &resolved.parameter_oids,
             &param_formats,
             &result_formats,
             &captured_ctx,
-            &self.type_catalog,
-            &mut self.write_buf,
         )?;
-        frontend::describe(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(P): {e}")))?;
-        frontend::execute("", 0, &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Execute frame: {e}")))?;
-        frontend::close(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Close(P): {e}")))?;
-        frontend::sync(&mut self.write_buf);
 
         self.set_exchange_state(ExchangeState::InExtendedExchange);
         self.write_command_buf("extended query", !cache_enabled && !prev_unnamed)
             .await?;
 
-        let mut collector = crate::extended::ExtendedQueryCollector::new(
+        let collector = crate::extended::ExtendedQueryCollector::new(
             resolved.parameters.len(),
             result_formats,
             true,
             true,
         );
-        let mut raw_rows: Vec<Vec<crate::metadata::OwnedTextField>> = Vec::new();
-        let mut row_ctx = Arc::clone(&captured_ctx);
-        let mut command_tag: Option<String> = None;
-        let mut affected_rows = 0u64;
+        let done = self
+            .drive_extended_response_loop(
+                collector,
+                CollectTextRowsSink(Vec::new()),
+                captured_ctx,
+                None,
+                ExtendedLoopConfig {
+                    expect_parse_and_describe: true,
+                    invalidate_on_error_sqlstate: true,
+                    invalidate_on_ddl_tag: false,
+                    capture_description: true,
+                    capture_portal_columns: true,
+                    unexpected_frame_label: "extended query",
+                },
+            )
+            .await?;
 
-        loop {
-            let msg = self.read_command_frame().await?;
-
-            match msg {
-                Message::ParseComplete => {
-                    self.close_on_err(collector.handle_parse_complete())?;
-                }
-                Message::ParameterDescription(body) => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_parameter_description(&body))?;
-                    }
-                }
-                Message::BindComplete => {
-                    self.close_on_err(collector.handle_bind_complete())?;
-                }
-                Message::RowDescription(body) => {
-                    if !collector.has_error() {
-                        row_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
-                            &self.parameters,
-                        ));
-                        self.close_on_err(collector.handle_row_description(&body))?;
-                    }
-                }
-                Message::NoData => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_no_data())?;
-                    }
-                }
-                Message::DataRow(body) => {
-                    if !collector.has_error() {
-                        let cols = collector.portal_columns();
-                        if cols.is_empty() {
-                            self.mark_closed();
-                            return Err(PostgresError::Protocol(
-                                "received DataRow without preceding RowDescription".to_string(),
-                            ));
-                        }
-                        let buffer = body.buffer();
-                        let mut ranges = body.ranges();
-                        let mut owned_row = Vec::with_capacity(cols.len());
-                        while let Some(range_opt) =
-                            self.close_on_err(ranges.next().map_err(|e| {
-                                PostgresError::Protocol(format!(
-                                    "malformed DataRow field range: {e}"
-                                ))
-                            }))?
-                        {
-                            owned_row.push(crate::metadata::OwnedTextField {
-                                bytes: range_opt.map(|r| buffer[r].to_vec()),
-                            });
-                        }
-                        if owned_row.len() != cols.len() {
-                            self.mark_closed();
-                            return Err(PostgresError::Protocol(format!(
-                                "DataRow field count {} does not match column count {}",
-                                owned_row.len(),
-                                cols.len()
-                            )));
-                        }
-                        raw_rows.push(owned_row);
-                    }
-                }
-                Message::CommandComplete(body) => {
-                    let tag = self.close_on_err(body.tag().map_err(|e| {
-                        PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    }))?;
-                    affected_rows =
-                        self.close_on_err(crate::query::parse_command_tag_affected_rows(tag))?;
-                    self.close_on_err(collector.handle_command_complete(tag))?;
-                    command_tag = Some(tag.to_owned());
-                }
-                Message::EmptyQueryResponse => {
-                    self.close_on_err(collector.handle_empty_query())?;
-                    affected_rows = 0;
-                    command_tag = Some(String::new());
-                }
-                Message::CloseComplete => {}
-                Message::ErrorResponse(body) => {
-                    let server_err =
-                        self.close_on_err(crate::query::parse_error_response(&body))?;
-                    if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
-                        self.statement_cache.invalidate_all();
-                        self.statement_descriptions.clear();
-                    }
-                    collector.handle_error_response(server_err);
-                }
-                Message::NoticeResponse(_) => {}
-                Message::ParameterStatus(body) => {
-                    self.handle_parameter_status_frame(&body)?;
-                }
-                Message::NotificationResponse(body) => {
-                    self.handle_notification_frame(&body)?;
-                }
-                Message::ReadyForQuery(body) => {
-                    self.set_exchange_state(ExchangeState::Idle);
-                    let status =
-                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
-                    self.set_transaction_status_from_wire(status);
-                    let desc = collector.prepared_description();
-                    let portal_cols = collector.portal_columns().to_vec();
-                    match collector.finish(status) {
-                        Ok(_) => {
-                            let tag = command_tag.unwrap_or_default();
-                            if tag.starts_with("ALTER ")
-                                || tag.starts_with("DROP ")
-                                || tag.starts_with("CREATE ")
-                                || tag.eq_ignore_ascii_case("DISCARD ALL")
-                                || tag.eq_ignore_ascii_case("RESET ALL")
-                                || tag.starts_with("DEALLOCATE")
-                            {
-                                self.statement_descriptions.clear();
-                                self.statement_cache.invalidate_all();
-                            } else {
-                                self.statement_descriptions
-                                    .insert(sql.to_owned(), desc.clone());
-                                if cache_enabled {
-                                    self.statement_cache.insert_named(
-                                        stmt_name,
-                                        stmt_key.sql,
-                                        stmt_key.param_oids,
-                                        desc,
-                                    );
-                                }
-                            }
-                            let mut owned = crate::metadata::OwnedTextResult::new(
-                                portal_cols,
-                                raw_rows,
-                                affected_rows,
-                                tag,
-                                row_ctx,
-                            );
-                            owned.mark_completed(status);
-                            self.deadline_wire_started = false;
-                            if self.active_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                                return crate::extended::decode_completed_text_result_without_enrichment(
-                                    owned,
-                                    &self.type_catalog,
-                                );
-                            }
-                            return match crate::metadata::normalize_materialized_result(self, owned)
-                                .await
-                            {
-                                Err(PostgresError::AfterCompletion {
-                                    completed_result, ..
-                                }) if self.deadline_timed_out && !self.deadline_wire_started => {
-                                    self.closed = false;
-                                    self.deadline_timed_out = false;
-                                    Ok(completed_result)
-                                }
-                                other => other,
-                            };
-                        }
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                PostgresError::Protocol(_) | PostgresError::Transport(_)
-                            ) {
-                                self.mark_closed();
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                _ => {
-                    self.mark_closed();
-                    return Err(PostgresError::Protocol(
-                        "unexpected backend message frame during extended query".to_string(),
-                    ));
-                }
+        let tag = done.result.command_tag;
+        if is_ddl_or_session_reset_tag(&tag) {
+            self.statement_descriptions.clear();
+            self.statement_cache.invalidate_all();
+        } else if let Some(desc) = done.description {
+            self.statement_descriptions
+                .insert(sql.to_owned(), desc.clone());
+            if cache_enabled {
+                self.statement_cache.insert_named(
+                    stmt_name,
+                    stmt_key.sql,
+                    stmt_key.param_oids,
+                    desc,
+                );
             }
+        }
+        let mut owned = crate::metadata::OwnedTextResult::new(
+            done.portal_columns,
+            done.sink.0,
+            done.result.affected_rows,
+            tag,
+            done.row_ctx,
+        );
+        owned.mark_completed(done.status);
+
+        self.deadline_wire_started = false;
+        if self.active_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return crate::extended::decode_completed_text_result_without_enrichment(
+                owned,
+                &self.type_catalog,
+            );
+        }
+        match crate::metadata::normalize_materialized_result(self, owned).await {
+            Err(PostgresError::AfterCompletion {
+                completed_result, ..
+            }) if self.deadline_timed_out && !self.deadline_wire_started => {
+                self.closed = false;
+                self.deadline_timed_out = false;
+                Ok(completed_result)
+            }
+            other => other,
         }
     }
 
@@ -2004,36 +1958,11 @@ impl PostgresConnection {
         description: &crate::extended::PreparedDescription,
         resolved: &crate::metadata::ResolvedParameters,
     ) -> Result<crate::result::QueryResult, PostgresError> {
-        let effective_param_oids: Vec<u32> = resolved
-            .parameter_oids
-            .iter()
-            .enumerate()
-            .map(|(i, &oid)| {
-                if oid != 0 {
-                    oid
-                } else {
-                    description.parameter_oids.get(i).copied().unwrap_or(0)
-                }
-            })
-            .collect();
-        let param_formats: Vec<crate::result::Format> = effective_param_oids
-            .iter()
-            .map(|&oid| {
-                if oid != 0 {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                } else {
-                    crate::result::Format::Text
-                }
-            })
-            .collect();
-        let result_formats: Vec<crate::result::Format> = description
-            .result_columns
-            .iter()
-            .map(|col| crate::codecs::format_for_oid_with_catalog(col.type_oid, &self.type_catalog))
-            .collect();
+        let (effective_param_oids, param_formats, result_formats) =
+            self.negotiate_described_formats(description, resolved);
 
         let evicted = self.statement_cache.take_evicted_names();
-        let ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
+        let ctx = self.codec_context();
         self.write_buf.clear();
         for ev_name in &evicted {
             frontend::close(b'S', ev_name, &mut self.write_buf).map_err(|e| {
@@ -2060,90 +1989,28 @@ impl PostgresConnection {
             .await?;
 
         let known_columns = description.portal_columns(&result_formats);
-        let mut collector = crate::extended::ExtendedQueryCollector::with_known_columns(
+        let collector = crate::extended::ExtendedQueryCollector::with_known_columns(
             resolved.parameters.len(),
             result_formats,
             known_columns,
         );
-        let mut pending_closes = evicted.len();
-
-        loop {
-            let msg = self.read_command_frame().await?;
-
-            match msg {
-                Message::BindComplete => {
-                    self.close_on_err(collector.handle_bind_complete())?;
-                }
-                Message::DataRow(body) => {
-                    if !collector.has_error() {
-                        let res = collector.handle_data_row(&body, &ctx, &self.type_catalog);
-                        self.close_on_err(res)?;
-                    }
-                }
-                Message::CommandComplete(body) => {
-                    let tag = self.close_on_err(body.tag().map_err(|e| {
-                        PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    }))?;
-                    if tag.starts_with("ALTER ")
-                        || tag.starts_with("DROP ")
-                        || tag.starts_with("CREATE ")
-                        || tag.eq_ignore_ascii_case("DISCARD ALL")
-                        || tag.eq_ignore_ascii_case("RESET ALL")
-                        || tag.starts_with("DEALLOCATE")
-                    {
-                        self.statement_descriptions.clear();
-                        self.statement_cache.invalidate_all();
-                    }
-                    self.close_on_err(collector.handle_command_complete(tag))?;
-                }
-                Message::EmptyQueryResponse => {
-                    self.close_on_err(collector.handle_empty_query())?;
-                }
-                Message::CloseComplete if pending_closes > 0 => {
-                    pending_closes -= 1;
-                }
-                Message::ErrorResponse(body) => {
-                    let server_err =
-                        self.close_on_err(crate::query::parse_error_response(&body))?;
-                    if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
-                        self.statement_cache.invalidate_all();
-                        self.statement_descriptions.clear();
-                    }
-                    collector.handle_error_response(server_err);
-                }
-                Message::NoticeResponse(_) => {}
-                Message::ParameterStatus(body) => {
-                    self.handle_parameter_status_frame(&body)?;
-                }
-                Message::NotificationResponse(body) => {
-                    self.handle_notification_frame(&body)?;
-                }
-                Message::ReadyForQuery(body) => {
-                    self.set_exchange_state(ExchangeState::Idle);
-                    let status =
-                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
-                    self.set_transaction_status_from_wire(status);
-                    match collector.finish(status) {
-                        Ok(res) => return Ok(res),
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                PostgresError::Protocol(_) | PostgresError::Transport(_)
-                            ) {
-                                self.mark_closed();
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                _ => {
-                    self.mark_closed();
-                    return Err(PostgresError::Protocol(
-                        "unexpected backend message frame during cached extended query".to_string(),
-                    ));
-                }
-            }
-        }
+        let done = self
+            .drive_extended_response_loop(
+                collector,
+                DecodeRowsSink,
+                ctx,
+                Some(evicted.len()),
+                ExtendedLoopConfig {
+                    expect_parse_and_describe: false,
+                    invalidate_on_error_sqlstate: true,
+                    invalidate_on_ddl_tag: true,
+                    capture_description: false,
+                    capture_portal_columns: false,
+                    unexpected_frame_label: "cached extended query",
+                },
+            )
+            .await?;
+        Ok(done.result)
     }
 
     /// Prepare a cached named-statement exchange for loop-driven non-blocking I/O on a plain socket.
@@ -2188,35 +2055,10 @@ impl PostgresConnection {
             return Ok(LoopPrepareOutcome::Fallback);
         };
         let description = &cached.description;
-        let effective_param_oids: Vec<u32> = resolved
-            .parameter_oids
-            .iter()
-            .enumerate()
-            .map(|(i, &oid)| {
-                if oid != 0 {
-                    oid
-                } else {
-                    description.parameter_oids.get(i).copied().unwrap_or(0)
-                }
-            })
-            .collect();
-        let param_formats: Vec<crate::result::Format> = effective_param_oids
-            .iter()
-            .map(|&oid| {
-                if oid != 0 {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                } else {
-                    crate::result::Format::Text
-                }
-            })
-            .collect();
-        let result_formats: Vec<crate::result::Format> = description
-            .result_columns
-            .iter()
-            .map(|col| crate::codecs::format_for_oid_with_catalog(col.type_oid, &self.type_catalog))
-            .collect();
+        let (effective_param_oids, param_formats, result_formats) =
+            self.negotiate_described_formats(description, &resolved);
 
-        let ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
+        let ctx = self.codec_context();
         self.write_buf.clear();
         if let Err(err) = crate::extended::encode_bind(
             "",
@@ -2326,13 +2168,7 @@ impl PostgresConnection {
                 let tag = self.close_on_err(body.tag().map_err(|e| {
                     PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
                 }))?;
-                if tag.starts_with("ALTER ")
-                    || tag.starts_with("DROP ")
-                    || tag.starts_with("CREATE ")
-                    || tag.eq_ignore_ascii_case("DISCARD ALL")
-                    || tag.eq_ignore_ascii_case("RESET ALL")
-                    || tag.starts_with("DEALLOCATE")
-                {
+                if is_ddl_or_session_reset_tag(tag) {
                     self.statement_descriptions.clear();
                     self.statement_cache.invalidate_all();
                 }
@@ -2479,82 +2315,24 @@ impl PostgresConnection {
         parameter_oids: Option<&[u32]>,
         description: &crate::extended::PreparedDescription,
     ) -> Result<crate::result::QueryResult, PostgresError> {
-        if self.closed {
-            return Err(PostgresError::Interface(
-                "cannot execute query_with_description on a closed PostgresConnection".to_string(),
-            ));
-        }
-        if self.exchange_state != ExchangeState::Idle {
-            return Err(PostgresError::Interface(format!(
-                "cannot execute query_with_description while exchange_state is {:?}",
-                self.exchange_state
-            )));
-        }
-        if sql.as_bytes().contains(&0) {
-            return Err(PostgresError::Data(
-                "SQL query string cannot contain embedded NUL byte".to_string(),
-            ));
-        }
+        self.ensure_idle_query_ready("query_with_description", sql)?;
 
         let resolved =
             crate::metadata::resolve_parameter_metadata(self, parameters, parameter_oids).await?;
-        let effective_param_oids: Vec<u32> = resolved
-            .parameter_oids
-            .iter()
-            .enumerate()
-            .map(|(i, &oid)| {
-                if oid != 0 {
-                    oid
-                } else {
-                    description.parameter_oids.get(i).copied().unwrap_or(0)
-                }
-            })
-            .collect();
-        let param_formats: Vec<crate::result::Format> = effective_param_oids
-            .iter()
-            .map(|&oid| {
-                if oid != 0 {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                } else {
-                    crate::result::Format::Text
-                }
-            })
-            .collect();
-        let result_formats: Vec<crate::result::Format> = description
-            .result_columns
-            .iter()
-            .map(|col| crate::codecs::format_for_oid_with_catalog(col.type_oid, &self.type_catalog))
-            .collect();
+        let (effective_param_oids, param_formats, result_formats) =
+            self.negotiate_described_formats(description, &resolved);
 
-        let ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
-        self.write_buf.clear();
-        postgres_protocol::message::frontend::parse(
+        let ctx = self.codec_context();
+        self.encode_parse_describe_execute_sync(
+            &[],
             "",
             sql,
-            effective_param_oids.iter().copied(),
-            &mut self.write_buf,
-        )
-        .map_err(|e| PostgresError::Protocol(format!("failed to encode Parse frame: {e}")))?;
-        postgres_protocol::message::frontend::describe(b'S', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(S): {e}")))?;
-        crate::extended::encode_bind(
-            "",
-            "",
             &resolved.parameters,
             &effective_param_oids,
             &param_formats,
             &result_formats,
             &ctx,
-            &self.type_catalog,
-            &mut self.write_buf,
         )?;
-        postgres_protocol::message::frontend::describe(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Describe(P): {e}")))?;
-        postgres_protocol::message::frontend::execute("", 0, &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Execute frame: {e}")))?;
-        postgres_protocol::message::frontend::close(b'P', "", &mut self.write_buf)
-            .map_err(|e| PostgresError::Protocol(format!("failed to encode Close(P): {e}")))?;
-        postgres_protocol::message::frontend::sync(&mut self.write_buf);
 
         let prev_unnamed = self.unnamed_statement_valid;
         self.unnamed_statement_valid = true;
@@ -2562,94 +2340,29 @@ impl PostgresConnection {
         self.write_command_buf("warm extended query", !prev_unnamed)
             .await?;
 
-        let mut collector = crate::extended::ExtendedQueryCollector::new(
+        let collector = crate::extended::ExtendedQueryCollector::new(
             resolved.parameters.len(),
             result_formats,
             true,
             true,
         );
-        let mut row_ctx = ctx;
-
-        loop {
-            let msg = self.read_command_frame().await?;
-
-            match msg {
-                Message::ParseComplete => {
-                    self.close_on_err(collector.handle_parse_complete())?;
-                }
-                Message::ParameterDescription(body) => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_parameter_description(&body))?;
-                    }
-                }
-                Message::BindComplete => {
-                    self.close_on_err(collector.handle_bind_complete())?;
-                }
-                Message::RowDescription(body) => {
-                    if !collector.has_error() {
-                        row_ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
-                        self.close_on_err(collector.handle_row_description(&body))?;
-                    }
-                }
-                Message::NoData => {
-                    if !collector.has_error() {
-                        self.close_on_err(collector.handle_no_data())?;
-                    }
-                }
-                Message::DataRow(body) => {
-                    if !collector.has_error() {
-                        let res = collector.handle_data_row(&body, &row_ctx, &self.type_catalog);
-                        self.close_on_err(res)?;
-                    }
-                }
-                Message::CommandComplete(body) => {
-                    let tag = self.close_on_err(body.tag().map_err(|e| {
-                        PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    }))?;
-                    self.close_on_err(collector.handle_command_complete(tag))?;
-                }
-                Message::EmptyQueryResponse => {
-                    self.close_on_err(collector.handle_empty_query())?;
-                }
-                Message::CloseComplete => {}
-                Message::ErrorResponse(body) => {
-                    let server_err =
-                        self.close_on_err(crate::query::parse_error_response(&body))?;
-                    collector.handle_error_response(server_err);
-                }
-                Message::NoticeResponse(_) => {}
-                Message::ParameterStatus(body) => {
-                    self.handle_parameter_status_frame(&body)?;
-                }
-                Message::NotificationResponse(body) => {
-                    self.handle_notification_frame(&body)?;
-                }
-                Message::ReadyForQuery(body) => {
-                    self.set_exchange_state(ExchangeState::Idle);
-                    let status =
-                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
-                    self.set_transaction_status_from_wire(status);
-                    match collector.finish(status) {
-                        Ok(res) => return Ok(res),
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                PostgresError::Protocol(_) | PostgresError::Transport(_)
-                            ) {
-                                self.mark_closed();
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                _ => {
-                    self.mark_closed();
-                    return Err(PostgresError::Protocol(
-                        "unexpected backend message frame during warm extended query".to_string(),
-                    ));
-                }
-            }
-        }
+        let done = self
+            .drive_extended_response_loop(
+                collector,
+                DecodeRowsSink,
+                ctx,
+                None,
+                ExtendedLoopConfig {
+                    expect_parse_and_describe: true,
+                    invalidate_on_error_sqlstate: false,
+                    invalidate_on_ddl_tag: false,
+                    capture_description: false,
+                    capture_portal_columns: false,
+                    unexpected_frame_label: "warm extended query",
+                },
+            )
+            .await?;
+        Ok(done.result)
     }
 
     /// Initiate `COPY ... TO STDOUT (FORMAT binary)`, validating single-statement SQL, active
@@ -6025,7 +5738,7 @@ impl SessionHandle {
                     let conn = lease.connection_mut();
                     let owns = conn.copy_in_owned_tx;
                     conn.copy_in_owned_tx = false;
-                    let ctx = crate::codecs::CodecContext::from_parameters(&conn.parameters);
+                    let ctx = conn.codec_context();
                     let cat = conn.type_catalog.clone();
                     (owns, ctx, cat)
                 };
@@ -6203,7 +5916,7 @@ async fn setup_named_portal_on_conn(
         })
         .collect();
     let result_formats = vec![crate::result::Format::Text];
-    let ctx = crate::codecs::CodecContext::from_parameters(&conn.parameters);
+    let ctx = conn.codec_context();
 
     conn.write_buf.clear();
     frontend::parse(
@@ -6316,9 +6029,7 @@ async fn setup_named_portal_on_conn(
                     let mut cat = conn.type_catalog.clone();
                     let _ = cat.discover(conn, &custom_oids_to_discover, &[]).await;
                 }
-                let codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
-                    &conn.parameters,
-                ));
+                let codec_ctx = conn.codec_context();
                 let catalog_snapshot = conn.type_catalog.clone();
                 return Ok((cols, codec_ctx, catalog_snapshot));
             }
@@ -6663,6 +6374,7 @@ async fn establish_postgres_connection_with_mode(
                     &parameters,
                 );
                 let statement_cache = StatementCache::new(pooler_capabilities.effective_capacity);
+                let codec_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(&parameters));
                 let startup_parameters = parameters.clone();
                 let configured_session_gucs: BTreeMap<String, String> = if replication_database {
                     BTreeMap::new()
@@ -6686,6 +6398,7 @@ async fn establish_postgres_connection_with_mode(
                     read_buf,
                     write_buf,
                     parameters,
+                    codec_ctx,
                     startup_parameters,
                     configured_session_gucs,
                     baseline_application_name: config.application_name.clone(),
@@ -7097,5 +6810,268 @@ fn redact_session_error(
                 redact_session_error(failure.first_error, password, login_snapshot);
             PostgresError::PipelineAborted(failure)
         }
+    }
+}
+
+#[inline]
+fn is_codec_context_parameter(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DateStyle")
+        || name.eq_ignore_ascii_case("IntervalStyle")
+        || name.eq_ignore_ascii_case("TimeZone")
+}
+
+#[inline]
+fn is_ddl_or_session_reset_tag(tag: &str) -> bool {
+    tag.starts_with("ALTER ")
+        || tag.starts_with("DROP ")
+        || tag.starts_with("CREATE ")
+        || tag.eq_ignore_ascii_case("DISCARD ALL")
+        || tag.eq_ignore_ascii_case("RESET ALL")
+        || tag.starts_with("DEALLOCATE")
+}
+
+#[derive(Clone, Copy)]
+struct ExtendedLoopConfig {
+    expect_parse_and_describe: bool,
+    invalidate_on_error_sqlstate: bool,
+    invalidate_on_ddl_tag: bool,
+    capture_description: bool,
+    capture_portal_columns: bool,
+    unexpected_frame_label: &'static str,
+}
+
+struct ExtendedExchangeResult<S> {
+    result: crate::result::QueryResult,
+    sink: S,
+    row_ctx: Arc<crate::codecs::CodecContext>,
+    description: Option<crate::extended::PreparedDescription>,
+    portal_columns: Vec<crate::result::Column>,
+    status: TransactionStatus,
+}
+
+trait ExtendedRowSink {
+    #[inline]
+    fn on_row_description(&mut self, _collector: &mut crate::extended::ExtendedQueryCollector) {}
+
+    fn on_data_row(
+        &mut self,
+        conn: &mut PostgresConnection,
+        collector: &mut crate::extended::ExtendedQueryCollector,
+        body: &DataRowBody,
+        row_ctx: &crate::codecs::CodecContext,
+    ) -> Result<(), PostgresError>;
+
+    #[inline]
+    fn on_command_complete(&mut self, _collector: &mut crate::extended::ExtendedQueryCollector) {}
+
+    #[inline]
+    fn on_empty_query(&mut self, _collector: &mut crate::extended::ExtendedQueryCollector) {}
+}
+
+struct DecodeRowsSink;
+
+impl ExtendedRowSink for DecodeRowsSink {
+    #[inline]
+    fn on_data_row(
+        &mut self,
+        conn: &mut PostgresConnection,
+        collector: &mut crate::extended::ExtendedQueryCollector,
+        body: &DataRowBody,
+        row_ctx: &crate::codecs::CodecContext,
+    ) -> Result<(), PostgresError> {
+        let res = collector.handle_data_row(body, row_ctx, &conn.type_catalog);
+        conn.close_on_err(res)
+    }
+}
+
+struct CollectTextRowsSink(Vec<Vec<crate::metadata::OwnedTextField>>);
+
+impl ExtendedRowSink for CollectTextRowsSink {
+    #[inline]
+    fn on_data_row(
+        &mut self,
+        conn: &mut PostgresConnection,
+        collector: &mut crate::extended::ExtendedQueryCollector,
+        body: &DataRowBody,
+        _row_ctx: &crate::codecs::CodecContext,
+    ) -> Result<(), PostgresError> {
+        let cols = collector.portal_columns();
+        if cols.is_empty() {
+            conn.mark_closed();
+            return Err(PostgresError::Protocol(
+                "received DataRow without preceding RowDescription".to_string(),
+            ));
+        }
+        let buffer = body.buffer();
+        let mut ranges = body.ranges();
+        let mut owned_row = Vec::with_capacity(cols.len());
+        while let Some(range_opt) =
+            conn.close_on_err(ranges.next().map_err(|e| {
+                PostgresError::Protocol(format!("malformed DataRow field range: {e}"))
+            }))?
+        {
+            owned_row.push(crate::metadata::OwnedTextField {
+                bytes: range_opt.map(|r| buffer[r].to_vec()),
+            });
+        }
+        if owned_row.len() != cols.len() {
+            conn.mark_closed();
+            return Err(PostgresError::Protocol(format!(
+                "DataRow field count {} does not match column count {}",
+                owned_row.len(),
+                cols.len()
+            )));
+        }
+        self.0.push(owned_row);
+        Ok(())
+    }
+}
+
+struct CallbackRowSink<OnCols, OnRow> {
+    on_columns: Option<OnCols>,
+    on_row: OnRow,
+}
+
+impl<OnCols, OnRow> CallbackRowSink<OnCols, OnRow>
+where
+    OnCols: FnOnce(&[crate::result::Column]) -> Result<(), PostgresError>,
+{
+    #[inline]
+    fn fire_columns(
+        &mut self,
+        collector: &mut crate::extended::ExtendedQueryCollector,
+        empty: bool,
+    ) {
+        if let Some(cb) = self.on_columns.take() {
+            let res = if empty {
+                cb(&[])
+            } else {
+                cb(collector.portal_columns())
+            };
+            if let Err(err) = res {
+                collector.handle_error(err);
+            }
+        }
+    }
+}
+
+impl<OnCols, OnRow> ExtendedRowSink for CallbackRowSink<OnCols, OnRow>
+where
+    OnCols: FnOnce(&[crate::result::Column]) -> Result<(), PostgresError>,
+    OnRow: FnMut(&DataRowBody) -> Result<(), PostgresError>,
+{
+    #[inline]
+    fn on_row_description(&mut self, collector: &mut crate::extended::ExtendedQueryCollector) {
+        if !collector.portal_columns().is_empty() {
+            self.fire_columns(collector, false);
+        }
+    }
+
+    #[inline]
+    fn on_data_row(
+        &mut self,
+        _conn: &mut PostgresConnection,
+        collector: &mut crate::extended::ExtendedQueryCollector,
+        body: &DataRowBody,
+        _row_ctx: &crate::codecs::CodecContext,
+    ) -> Result<(), PostgresError> {
+        self.fire_columns(collector, false);
+        if !collector.has_error()
+            && let Err(err) = (self.on_row)(body)
+        {
+            collector.handle_error(err);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_command_complete(&mut self, collector: &mut crate::extended::ExtendedQueryCollector) {
+        if !collector.has_error() {
+            self.fire_columns(collector, false);
+        }
+    }
+
+    #[inline]
+    fn on_empty_query(&mut self, collector: &mut crate::extended::ExtendedQueryCollector) {
+        if !collector.has_error() {
+            self.fire_columns(collector, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_param_frame(conn: &mut PostgresConnection, name: &str, value: &str) {
+        let payload_len = name.len() + 1 + value.len() + 1;
+        let frame_len = (4 + payload_len) as i32;
+        let mut buf = BytesMut::with_capacity(1 + 4 + payload_len);
+        buf.extend_from_slice(b"S");
+        buf.extend_from_slice(&frame_len.to_be_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&[0]);
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(&[0]);
+        let Message::ParameterStatus(body) = Message::parse(&mut buf).unwrap().unwrap() else {
+            panic!("expected ParameterStatus frame");
+        };
+        conn.handle_parameter_status_frame(&body).unwrap();
+    }
+
+    #[test]
+    fn codec_context_cache_refreshes_only_on_codec_parameter_status() {
+        let (client, _server) = tokio::io::duplex(64);
+        let config =
+            PostgresConfig::validate(RawPostgresOptions::new("127.0.0.1", "alice", "appdb"))
+                .unwrap();
+        let startup = BTreeMap::from([
+            ("DateStyle".to_string(), "ISO, MDY".to_string()),
+            ("IntervalStyle".to_string(), "postgres".to_string()),
+            ("TimeZone".to_string(), "UTC".to_string()),
+        ]);
+        let mut conn = PostgresConnection::from_stream(client, &config, startup, None);
+
+        let initial = conn.codec_context();
+        assert_eq!(initial.date_style, "ISO, MDY");
+        assert_eq!(initial.interval_style, "postgres");
+        assert_eq!(initial.time_zone, "UTC");
+
+        for (key, val) in [
+            ("application_name", "vertebra-test"),
+            ("search_path", "public, app"),
+            ("client_encoding", "UTF8"),
+            ("server_version", "17.2"),
+        ] {
+            apply_param_frame(&mut conn, key, val);
+            assert!(
+                Arc::ptr_eq(&initial, &conn.codec_context()),
+                "unrelated ParameterStatus `{key}` must not reallocate cached codec_ctx"
+            );
+        }
+
+        apply_param_frame(&mut conn, "DateStyle", "Postgres, DMY");
+        let after_date = conn.codec_context();
+        assert!(!Arc::ptr_eq(&initial, &after_date));
+        assert_eq!(after_date.date_style, "Postgres, DMY");
+        assert_eq!(after_date.interval_style, "postgres");
+        assert_eq!(after_date.time_zone, "UTC");
+
+        apply_param_frame(&mut conn, "IntervalStyle", "iso_8601");
+        let after_interval = conn.codec_context();
+        assert!(!Arc::ptr_eq(&after_date, &after_interval));
+        assert_eq!(after_interval.date_style, "Postgres, DMY");
+        assert_eq!(after_interval.interval_style, "iso_8601");
+        assert_eq!(after_interval.time_zone, "UTC");
+
+        apply_param_frame(&mut conn, "TimeZone", "America/New_York");
+        let after_tz = conn.codec_context();
+        assert!(!Arc::ptr_eq(&after_interval, &after_tz));
+        assert_eq!(after_tz.date_style, "Postgres, DMY");
+        assert_eq!(after_tz.interval_style, "iso_8601");
+        assert_eq!(after_tz.time_zone, "America/New_York");
+
+        conn.apply_parameter_status_kv("standard_conforming_strings".to_string(), "on".to_string());
+        assert!(Arc::ptr_eq(&after_tz, &conn.codec_context()));
     }
 }

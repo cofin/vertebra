@@ -430,7 +430,7 @@ impl PostgresConnection {
         }
 
         let catalog_snapshot = self.type_catalog.snapshot_for_batch();
-        let codec_ctx = CodecContext::from_parameters(&self.parameters);
+        let codec_ctx = self.codec_context();
         let cache_enabled = self.statement_cache.capacity() > 0;
         let schema_gen = self.statement_cache.schema_generation();
 
@@ -834,7 +834,7 @@ impl PostgresConnection {
         let mut stmt_columns: Vec<Column> = Vec::new();
         let mut portal_columns: Vec<Column> = Vec::new();
         let mut op_rows: Vec<Vec<PgValue>> = Vec::new();
-        let mut op_ctx = Arc::new(CodecContext::from_parameters(&self.parameters));
+        let mut op_ctx = self.codec_context();
         let mut op_had_decode_err = false;
         let mut saw_ddl = false;
         let mut completed_cache_inserts: Vec<PendingCacheInsert> = Vec::new();
@@ -880,7 +880,7 @@ impl PostgresConnection {
                             transaction_status: self.transaction_status,
                         });
                     }
-                    op_ctx = Arc::new(CodecContext::from_parameters(&self.parameters));
+                    op_ctx = self.codec_context();
                     continue;
                 }
                 Message::NotificationResponse(body) => {
@@ -1083,7 +1083,7 @@ impl PostgresConnection {
                             Ok(None)
                         }
                         (OpDemuxPhase::BindComplete, Message::BindComplete) => {
-                            op_ctx = Arc::new(CodecContext::from_parameters(&self.parameters));
+                            op_ctx = self.codec_context();
                             phase = if plan.expect_portal_describe {
                                 OpDemuxPhase::PortalDesc
                             } else {
@@ -1093,7 +1093,7 @@ impl PostgresConnection {
                             Ok(None)
                         }
                         (OpDemuxPhase::PortalDesc, Message::RowDescription(body)) => {
-                            op_ctx = Arc::new(CodecContext::from_parameters(&self.parameters));
+                            op_ctx = self.codec_context();
                             parse_row_description(&body).and_then(|cols| {
                                 validate_portal_columns(&cols, &plan.requested_result_formats)?;
                                 portal_columns = cols;
