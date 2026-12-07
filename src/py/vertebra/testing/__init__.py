@@ -15,11 +15,27 @@ from vertebra.testing._client import (
     create_test_client,
 )
 from vertebra.testing._response import TestResponse
+from vertebra.testing.fixtures import (
+    FixtureError,
+    FixtureFormat,
+    load_fixture,
+    load_fixture_async,
+    open_fixture,
+    open_fixture_async,
+    open_fixture_sync,
+)
 
 __all__ = (
     "AsyncTestClient",
+    "FixtureError",
+    "FixtureFormat",
     "TestClient",
     "TestResponse",
     "create_async_test_client",
     "create_test_client",
+    "load_fixture",
+    "load_fixture_async",
+    "open_fixture",
+    "open_fixture_async",
+    "open_fixture_sync",
 )

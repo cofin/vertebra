@@ -36,6 +36,19 @@ export { HttpClient } from "./client/client";
 export * from "./client/errors";
 export { computeBackoffDelay } from "./client/retry";
 export type { ClientCallOptions, ClientConfig, RetryConfig, RouteResponse } from "./client/types";
+export {
+  CSRF_SAFE_METHODS,
+  type CsrfFetch,
+  type CsrfFetchOptions,
+  type CsrfRequestInit,
+  type CsrfTokenOptions,
+  createCsrfFetch,
+  csrfFetch,
+  DEFAULT_CSRF_COOKIE_NAME,
+  DEFAULT_CSRF_HEADER_NAME,
+  getCsrfToken,
+  isTrustedOrigin,
+} from "./csrf";
 export { HotReloadClient, initHotReload, type ServerMessage } from "./hmr/index";
 export {
   fnv1aFieldId,
