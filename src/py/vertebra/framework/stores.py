@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import import_optional, lazy_exports
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from litestar.stores.base import Store as _StoreBase
 
+    from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
+    from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework._config import AppConfig
 else:
     _base_store_mod = import_optional("litestar.stores.base")
@@ -27,13 +30,55 @@ else:
 
 __all__ = (
     "BaseKeyValueStore",
+    "ExpirableStoreProtocol",
     "KeyValueStore",
+    "KeyValueStoreProtocol",
     "MemoryStore",
     "NamespacedStore",
     "RedisStore",
+    "SQLAlchemyStore",
+    "SQLSpecStore",
     "StoresPlugin",
     "ValkeyStore",
 )
+
+
+@runtime_checkable
+class KeyValueStoreProtocol(Protocol):
+    """Structural protocol for asynchronous key-value stores with optional TTL support."""
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        """Retrieve bytes for key if present and unexpired, optionally renewing TTL."""
+        ...
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        """Store value under key with an optional expiration duration."""
+        ...
+
+    async def delete(self, key: str) -> None:
+        """Delete key from the store if present."""
+        ...
+
+    async def delete_all(self) -> None:
+        """Delete all entries managed by this store."""
+        ...
+
+    async def exists(self, key: str) -> bool:
+        """Return True if key exists and has not expired."""
+        ...
+
+    async def expires_in(self, key: str) -> int | None:
+        """Return remaining TTL in whole seconds, or None when absent or without expiry."""
+        ...
+
+
+@runtime_checkable
+class ExpirableStoreProtocol(KeyValueStoreProtocol, Protocol):
+    """Structural protocol for key-value stores supporting explicit expired-entry cleanup."""
+
+    async def delete_expired(self) -> int:
+        """Delete expired entries and return the number of removed records."""
+        ...
 
 
 class BaseKeyValueStore(_StoreBase):
@@ -258,6 +303,24 @@ class BaseKeyValueStore(_StoreBase):
         if self._driver is not None:
             await self._driver.close()
 
+    async def _delete_prefix(self, prefix: str) -> None:
+        """Delete entries whose logical key starts with ``prefix``."""
+        full_prefix = self._make_key(prefix)
+        with self._lock:
+            matching = [key for key in self._l1_cache if key.startswith(full_prefix)]
+            for key in matching:
+                self._l1_cache.pop(key, None)
+        if self._driver is None:
+            return
+        pattern = f"{full_prefix}*"
+        cursor = 0
+        while True:
+            cursor, keys = await self._driver.scan(cursor, match=pattern, count=500)
+            if keys:
+                await self._driver.unlink(*keys)
+            if cursor == 0:
+                break
+
     @property
     def _entries(self) -> OrderedDict[str, tuple[bytes, float | None]]:
         """Underlying ordered L1 cache entries mapping."""
@@ -430,11 +493,11 @@ class KeyValueStore(BaseKeyValueStore):
 
 
 class NamespacedStore:
-    """Prefix-isolated view over a BaseKeyValueStore."""
+    """Prefix-isolated view over any ``KeyValueStoreProtocol`` implementation."""
 
     __slots__ = ("_namespace", "_store")
 
-    def __init__(self, store: BaseKeyValueStore, namespace: str) -> None:
+    def __init__(self, store: KeyValueStoreProtocol, namespace: str) -> None:
         self._store = store
         self._namespace = namespace.strip(":")
 
@@ -443,17 +506,69 @@ class NamespacedStore:
         """Configured keyspace prefix with leading/trailing colons stripped."""
         return self._namespace
 
+    async def __aenter__(self) -> Self:
+        """Enter the async context manager and return the namespaced store view."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc_val: object,
+        exc_tb: object,
+    ) -> None:
+        """Exit the async context manager and close the underlying store when supported."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.close()
+
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Retrieve bytes for the namespaced key."""
-        return await self._store.get(f"{self._namespace}:{key}", renew_for=renew_for)
+        return await self._store.get(self._qualify(key), renew_for=renew_for)
 
     async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
         """Store a value under the namespaced key."""
-        await self._store.set(f"{self._namespace}:{key}", value, expires_in=expires_in)
+        await self._store.set(self._qualify(key), value, expires_in=expires_in)
 
     async def delete(self, key: str) -> None:
         """Delete the namespaced key."""
-        await self._store.delete(f"{self._namespace}:{key}")
+        await self._store.delete(self._qualify(key))
+
+    async def delete_all(self) -> None:
+        """Delete keys scoped to this namespace when supported, otherwise clear the backing store."""
+        if isinstance(self._store, (BaseKeyValueStore, NamespacedStore)):
+            await self._store._delete_prefix(f"{self._namespace}:")
+            return
+        await self._store.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        """Return True if the namespaced key exists and has not expired."""
+        return await self._store.exists(self._qualify(key))
+
+    async def expires_in(self, key: str) -> int | None:
+        """Return remaining TTL in seconds for the namespaced key, or None if absent or permanent."""
+        return await self._store.expires_in(self._qualify(key))
+
+    async def close(self) -> None:
+        """Close the backing store when it exposes ``aclose`` or ``close``."""
+        close_fn = getattr(self._store, "aclose", None) or getattr(self._store, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
+
+    async def aclose(self) -> None:
+        """Async alias closing the backing store when supported."""
+        await self.close()
+
+    def _qualify(self, key: str) -> str:
+        """Prepend this view's namespace prefix to ``key``."""
+        return f"{self._namespace}:{key}"
+
+    async def _delete_prefix(self, prefix: str) -> None:
+        """Delete keys under a nested namespace prefix when backed by a prefix-aware store."""
+        if isinstance(self._store, (BaseKeyValueStore, NamespacedStore)):
+            await self._store._delete_prefix(f"{self._namespace}:{prefix}")
+            return
+        await self._store.delete_all()
 
 
 class StoresPlugin(InitPlugin):
@@ -463,7 +578,7 @@ class StoresPlugin(InitPlugin):
 
     def __init__(
         self,
-        stores: Mapping[str, BaseKeyValueStore] | BaseKeyValueStore | None = None,
+        stores: Mapping[str, KeyValueStoreProtocol] | KeyValueStoreProtocol | None = None,
         *,
         default_name: str = "default",
         dependency_key: str = "store",
@@ -472,18 +587,18 @@ class StoresPlugin(InitPlugin):
         self._default_name = default_name
         self._dependency_key = dependency_key
         if stores is None:
-            self._stores: dict[str, BaseKeyValueStore] = {default_name: MemoryStore()}
+            self._stores: dict[str, KeyValueStoreProtocol] = {default_name: MemoryStore()}
         elif isinstance(stores, Mapping):
             self._stores = dict(stores)
         else:
             self._stores = {default_name: stores}
 
     @property
-    def stores(self) -> dict[str, BaseKeyValueStore]:
+    def stores(self) -> dict[str, KeyValueStoreProtocol]:
         """Shallow copy of configured key-value stores keyed by alias."""
         return dict(self._stores)
 
-    def get(self, name: str | None = None) -> BaseKeyValueStore:
+    def get(self, name: str | None = None) -> KeyValueStoreProtocol:
         """Return the store registered under name or the default store."""
         target = self._default_name if name is None else name
         if target in self._stores:
@@ -511,14 +626,30 @@ class StoresPlugin(InitPlugin):
                 Provider.value(default_store, key=self._dependency_key, scope="app"),
             )
             app_config.dependencies.setdefault(
-                BaseKeyValueStore,
-                Provider.value(default_store, key=BaseKeyValueStore, scope="app"),
+                KeyValueStoreProtocol,
+                Provider.value(default_store, key=KeyValueStoreProtocol, scope="app"),
             )
+            if isinstance(default_store, ExpirableStoreProtocol):
+                app_config.dependencies.setdefault(
+                    ExpirableStoreProtocol,
+                    Provider.value(default_store, key=ExpirableStoreProtocol, scope="app"),
+                )
+            if isinstance(default_store, BaseKeyValueStore):
+                app_config.dependencies.setdefault(
+                    BaseKeyValueStore,
+                    Provider.value(default_store, key=BaseKeyValueStore, scope="app"),
+                )
             app_config.dependencies.setdefault(
                 type(default_store),
                 Provider.value(default_store, key=type(default_store), scope="app"),
             )
         return app_config
+
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "SQLAlchemyStore": ("vertebra.extensions.sqlalchemy.store", "SQLAlchemyStore"),
+    "SQLSpecStore": ("vertebra.extensions.sqlspec.store", "SQLSpecStore"),
+}
 
 
 def _register_stores() -> None:
@@ -536,3 +667,4 @@ def _register_stores() -> None:
 
 
 _register_stores()
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _LAZY_EXPORTS)
