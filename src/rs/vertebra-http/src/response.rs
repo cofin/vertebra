@@ -24,7 +24,9 @@ use tracing::{debug, warn};
 
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
-use crate::access_log::AccessLogEntry;
+use crate::access_log::{
+    AccessLogEntry, AccessLogger, StructuredLogContext, extract_request_id, extract_trace_context,
+};
 use crate::asgi_ws::handle_asgi_websocket_upgrade;
 use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{
@@ -32,6 +34,7 @@ use crate::backpressure::{
 };
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
 use crate::compression::CompressionOffloadConfig;
+use crate::config::AllowedHostDecision;
 use crate::cors::CompiledCorsOffload;
 use crate::dispatcher::{BridgeCorrelation, DispatchBackend, ShmDispatcher, ShmTargetError};
 use crate::grpc::{
@@ -136,12 +139,28 @@ pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    let peer = req
+        .extensions()
+        .get::<SocketAddr>()
+        .copied()
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    handle_buffered_with_peer(req, peer, state).await
+}
+
+/// Shared ingress request handler for protocols supplying pre-buffered request bodies with an explicit peer address.
+///
+/// HTTP/3 always runs over TLS, so every request carries [`vertebra_core::protocol::flags::TLS`].
+pub async fn handle_buffered_with_peer(
+    req: Request<Bytes>,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
         RequestBodySource::Buffered(body),
         None,
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        peer,
         None,
         true,
         state,
@@ -150,14 +169,33 @@ pub async fn handle_buffered(
 }
 
 async fn dispatch_request(
-    parts: http::request::Parts,
+    mut parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
-    peer_addr: SocketAddr,
+    mut peer_addr: SocketAddr,
     collector_shard: Option<usize>,
-    secure: bool,
+    mut secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    if let Some(ref proxy_headers) = state.proxy_headers {
+        let outcome = proxy_headers.apply(&mut parts.headers, peer_addr, secure);
+        peer_addr = outcome.effective_peer;
+        secure = outcome.effective_secure;
+    } else {
+        crate::tls::strip_untrusted_proxy_headers(
+            &mut parts.headers,
+            peer_addr,
+            &state.config.trusted_proxies,
+        );
+    }
+
+    let log_capture = state.access_logger.as_ref().and_then(|logger| {
+        if logger.is_path_excluded(parts.uri.path()) {
+            return None;
+        }
+        Some(capture_request_log_state(logger, &parts, peer_addr, secure))
+    });
+
     let mut resp = dispatch_request_inner(
         parts,
         body,
@@ -174,6 +212,9 @@ async fn dispatch_request(
             port,
             state.config.http3.alt_svc_max_age,
         );
+    }
+    if let (Some(logger), Some(captured)) = (&state.access_logger, log_capture) {
+        emit_access_log(logger, captured, &resp);
     }
     Ok(resp)
 }
@@ -256,12 +297,20 @@ fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
     })
 }
 
-struct AccessLogMeta {
+struct CapturedRequestLog {
+    started: Instant,
     method: String,
     path: String,
+    query: Option<String>,
     protocol: &'static str,
+    scheme: &'static str,
+    host: String,
+    client_ip: String,
     referer: String,
     user_agent: String,
+    request_id: Option<String>,
+    trace_context: Option<vertebra_core::telemetry::W3cTraceContext>,
+    request_headers: Option<HeaderMap>,
 }
 
 struct RoutedMeta {
@@ -272,7 +321,6 @@ struct RoutedMeta {
     peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
-    access_log_start: Option<Instant>,
 }
 
 fn is_pprof_request(req_path: &str, state: &ServerState) -> bool {
@@ -835,10 +883,36 @@ fn validate_non_multipart_body(
     None
 }
 
-fn capture_access_log_meta(parts: &http::request::Parts) -> AccessLogMeta {
-    AccessLogMeta {
+fn capture_request_log_state(
+    logger: &AccessLogger,
+    parts: &http::request::Parts,
+    peer_addr: SocketAddr,
+    secure: bool,
+) -> CapturedRequestLog {
+    let structured = logger.structured_config();
+    let capture_ref_ua = structured.is_none_or(|cfg| cfg.needs_referer_or_ua());
+    let host = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let request_id = structured
+        .filter(|cfg| cfg.needs_request_id())
+        .and_then(|_| extract_request_id(&parts.headers).map(str::to_owned));
+    let trace_context = structured
+        .filter(|cfg| cfg.needs_trace_context())
+        .and_then(|_| extract_trace_context(&parts.headers));
+    let request_headers = structured
+        .filter(|cfg| cfg.needs_request_headers())
+        .map(|_| parts.headers.clone());
+
+    CapturedRequestLog {
+        started: Instant::now(),
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
+        query: parts.uri.query().map(str::to_owned),
         protocol: match parts.version {
             http::Version::HTTP_10 => "HTTP/1.0",
             http::Version::HTTP_11 => "HTTP/1.1",
@@ -846,19 +920,102 @@ fn capture_access_log_meta(parts: &http::request::Parts) -> AccessLogMeta {
             http::Version::HTTP_3 => "HTTP/3.0",
             _ => "HTTP/1.1",
         },
-        referer: parts
-            .headers
-            .get(header::REFERER)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("-")
-            .to_owned(),
-        user_agent: parts
-            .headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("-")
-            .to_owned(),
+        scheme: if secure { "https" } else { "http" },
+        host,
+        client_ip: peer_addr.ip().to_string(),
+        referer: if capture_ref_ua {
+            parts
+                .headers
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_owned()
+        } else {
+            String::new()
+        },
+        user_agent: if capture_ref_ua {
+            parts
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_owned()
+        } else {
+            String::new()
+        },
+        request_id,
+        trace_context,
+        request_headers,
     }
+}
+
+fn emit_access_log(logger: &AccessLogger, captured: CapturedRequestLog, resp: &HttpResponse) {
+    let resp_bytes = resp.body().size_hint().lower() as usize;
+    let duration_micros = captured.started.elapsed().as_micros() as u64;
+    if logger.structured_config().is_some() {
+        let req_id = captured
+            .request_id
+            .as_deref()
+            .or_else(|| extract_request_id(resp.headers()));
+        let trace_ctx = captured
+            .trace_context
+            .or_else(|| extract_trace_context(resp.headers()));
+        logger.log_structured(&StructuredLogContext {
+            method: &captured.method,
+            path: &captured.path,
+            query: captured.query.as_deref(),
+            protocol: captured.protocol,
+            scheme: captured.scheme,
+            host: &captured.host,
+            client_ip: &captured.client_ip,
+            referer: &captured.referer,
+            user_agent: &captured.user_agent,
+            request_id: req_id,
+            trace_context: trace_ctx,
+            request_headers: captured.request_headers.as_ref(),
+            status: resp.status().as_u16(),
+            response_bytes: resp_bytes,
+            duration_micros,
+            response_headers: Some(resp.headers()),
+        });
+    } else {
+        logger.record(&AccessLogEntry {
+            remote_addr: &captured.client_ip,
+            method: &captured.method,
+            path: &captured.path,
+            protocol: captured.protocol,
+            status: resp.status().as_u16(),
+            response_bytes: resp_bytes,
+            duration_micros,
+            referer: &captured.referer,
+            user_agent: &captured.user_agent,
+        });
+    }
+}
+
+fn www_redirect_response(
+    parts: &http::request::Parts,
+    bare_host: &str,
+    port: Option<&str>,
+    secure: bool,
+) -> HttpResponse {
+    let scheme = if secure { "https" } else { "http" };
+    let pq = parts.uri.path_and_query().map_or("/", PathAndQuery::as_str);
+    let safe_pq = if pq.starts_with("//") {
+        pq.trim_start_matches('/')
+    } else {
+        pq
+    };
+    let slash = if safe_pq.starts_with('/') { "" } else { "/" };
+    let location = match port {
+        Some(p) => format!("{scheme}://{bare_host}:{p}{slash}{safe_pq}"),
+        None => format!("{scheme}://{bare_host}{slash}{safe_pq}"),
+    };
+    Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(header::LOCATION, location)
+        .body(full_body(Bytes::new()))
+        .unwrap_or_else(|_| error_response(StatusCode::BAD_REQUEST, "Invalid host header"))
 }
 
 async fn dispatch_routed_request(
@@ -899,10 +1056,6 @@ async fn dispatch_routed_request(
         return resp;
     }
 
-    let log_meta = state
-        .access_logger
-        .as_ref()
-        .map(|_| capture_access_log_meta(&parts));
     let cors_origin = state
         .cors
         .as_ref()
@@ -980,28 +1133,11 @@ async fn dispatch_routed_request(
             controller.record_success();
         }
     }
-    if let (Some(logger), Some(started), Some(meta)) =
-        (&state.access_logger, routed.access_log_start, log_meta)
-    {
-        let resp_bytes = hyper_resp.body().size_hint().lower() as usize;
-        let remote_addr = peer_addr.ip().to_string();
-        logger.record(&AccessLogEntry {
-            remote_addr: &remote_addr,
-            method: &meta.method,
-            path: &meta.path,
-            protocol: meta.protocol,
-            status: hyper_resp.status().as_u16(),
-            response_bytes: resp_bytes,
-            duration_micros: started.elapsed().as_micros() as u64,
-            referer: &meta.referer,
-            user_agent: &meta.user_agent,
-        });
-    }
     hyper_resp
 }
 
 async fn dispatch_request_inner(
-    mut parts: http::request::Parts,
+    parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
     peer_addr: SocketAddr,
@@ -1009,13 +1145,24 @@ async fn dispatch_request_inner(
     secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
-    crate::tls::strip_untrusted_proxy_headers(
-        &mut parts.headers,
-        peer_addr,
-        &state.config.trusted_proxies,
-    );
-    let bp = state.dispatcher.backpressure();
     let req_path = parts.uri.path();
+    if let Some(ref allowed_hosts) = state.allowed_hosts {
+        let raw_host = parts
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str));
+        match allowed_hosts.evaluate(req_path, raw_host) {
+            AllowedHostDecision::Allow => {}
+            AllowedHostDecision::RedirectWww { bare_host, port } => {
+                return www_redirect_response(&parts, bare_host, port, secure);
+            }
+            AllowedHostDecision::Reject => {
+                return error_response(StatusCode::BAD_REQUEST, "Invalid host header");
+            }
+        }
+    }
+    let bp = state.dispatcher.backpressure();
 
     if let Some(resp) = try_intercept_health(req_path, bp, state) {
         return resp;
@@ -1068,7 +1215,6 @@ async fn dispatch_request_inner(
     } else {
         None
     };
-    let access_log_start = state.access_logger.as_ref().map(|_| Instant::now());
     let is_grpc = is_grpc_request(&parts);
     if is_grpc && let Some(resp) = validate_grpc_timeout(&parts) {
         return resp;
@@ -1097,7 +1243,6 @@ async fn dispatch_request_inner(
         peer_addr,
         collector_shard,
         secure,
-        access_log_start,
     };
     dispatch_routed_request(parts, body, routed, bp, state).await
 }
@@ -2852,5 +2997,380 @@ mod tests {
             .unwrap();
         let resp_bad = handle_buffered(bad_enc, Arc::clone(&state)).await.unwrap();
         assert_eq!(resp_bad.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn handle_buffered_with_peer_propagates_real_peer_and_skips_unspecified() {
+        let mut table = crate::routing::RouteTable::new();
+        table.insert("GET", "/ping");
+        let router = Router::from_entries(table.into_entries()).unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        let state = Arc::new(ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(ServerConfig::default()),
+            vec![tx],
+        ));
+
+        let real_peer: SocketAddr = "203.0.113.77:51234".parse().unwrap();
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("/ping")
+            .body(Bytes::new())
+            .unwrap();
+        let t1 = tokio::spawn(handle_buffered_with_peer(
+            req1,
+            real_peer,
+            Arc::clone(&state),
+        ));
+        let pending1 = rx.recv().await.expect("routed request");
+        assert_eq!(pending1.peer_addr, Some(real_peer));
+        assert_eq!(pending1.flags, vertebra_core::protocol::flags::TLS);
+        pending1
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::new(),
+                Bytes::from_static(b"ok"),
+            ))
+            .unwrap();
+        assert_eq!(t1.await.unwrap().unwrap().status(), StatusCode::OK);
+
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/ping")
+            .body(Bytes::new())
+            .unwrap();
+        let t2 = tokio::spawn(handle_buffered(req2, Arc::clone(&state)));
+        let pending2 = rx.recv().await.expect("routed request");
+        assert_eq!(pending2.peer_addr, None);
+        pending2
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::new(),
+                Bytes::from_static(b"ok"),
+            ))
+            .unwrap();
+        assert_eq!(t2.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dispatch_applies_proxy_headers_allowed_hosts_and_outer_structured_logging() {
+        use std::io::{self, Write};
+        use std::sync::Mutex;
+
+        use crate::access_log::{AccessLogFormat, RequestLoggingOffloadConfig};
+        use crate::config::AllowedHostsOffloadConfig;
+        use crate::cors::CorsOffloadConfig;
+        use crate::tls::ProxyHeadersOffloadConfig;
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut table = crate::routing::RouteTable::new();
+        table.insert("GET", "/items");
+        table.insert("GET", "/health");
+        let router = Router::from_entries(table.into_entries()).unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let cfg = ServerConfig {
+            proxy_headers: Some(ProxyHeadersOffloadConfig {
+                trusted_hosts: vec!["10.0.0.0/8".to_string()],
+                trusted_proxy_hops: None,
+                strip_untrusted: true,
+            }),
+            allowed_hosts: Some(AllowedHostsOffloadConfig {
+                allowed_hosts: vec!["example.com".to_string(), "*.api.example.com".to_string()],
+                exclude_paths: vec!["/health".to_string()],
+                www_redirect: true,
+                redirect_domains: Vec::new(),
+            }),
+            cors: Some(CorsOffloadConfig {
+                allow_origins: vec!["https://app.example.com".to_string()],
+                allow_methods: vec!["GET".to_string(), "POST".to_string()],
+                allow_headers: vec!["Authorization".to_string()],
+                ..CorsOffloadConfig::default()
+            }),
+            ..ServerConfig::default()
+        };
+
+        let log_cfg = RequestLoggingOffloadConfig {
+            enabled: true,
+            request_fields: vec![
+                "method".to_string(),
+                "path".to_string(),
+                "query".to_string(),
+                "headers".to_string(),
+                "client_ip".to_string(),
+                "scheme".to_string(),
+                "host".to_string(),
+                "request_id".to_string(),
+                "trace_id".to_string(),
+                "span_id".to_string(),
+            ],
+            response_fields: vec![
+                "status".to_string(),
+                "headers".to_string(),
+                "body_size".to_string(),
+                "duration_ms".to_string(),
+            ],
+            obfuscate_headers: vec!["Authorization".to_string(), "Set-Cookie".to_string()],
+            obfuscate_cookies: vec!["sid".to_string()],
+            redacted_value: "***".to_string(),
+            exclude_paths: vec!["/health".to_string()],
+            format: Some("json".to_string()),
+        };
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let logger = Arc::new(AccessLogger::with_request_logging_writer(
+            AccessLogFormat::Json,
+            log_cfg,
+            SharedBuf(Arc::clone(&sink)),
+        ));
+
+        let mut state = ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(cfg),
+            vec![tx],
+        );
+        state.access_logger = Some(Arc::clone(&logger));
+        let state = Arc::new(state);
+
+        let trusted_proxy: SocketAddr = "10.0.0.5:45000".parse().unwrap();
+        let untrusted_peer: SocketAddr = "198.51.100.8:45000".parse().unwrap();
+
+        let (routed_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/items?page=2")
+            .header(header::HOST, "internal.local")
+            .header("x-forwarded-for", "203.0.113.10")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "v1.api.example.com")
+            .header(header::AUTHORIZATION, "Bearer top-secret")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let routed_task = tokio::spawn(dispatch_request(
+            routed_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            trusted_proxy,
+            None,
+            false,
+            Arc::clone(&state),
+        ));
+        let pending = rx.recv().await.expect("routed request");
+        assert_eq!(
+            pending.peer_addr,
+            Some(SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                0
+            ))
+        );
+        assert_eq!(pending.flags, vertebra_core::protocol::flags::TLS);
+        let resp_hdrs = encode_headers_compact(&[
+            (b"x-request-id".as_slice(), b"resp-req-7".as_slice()),
+            (
+                b"traceparent".as_slice(),
+                b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".as_slice(),
+            ),
+            (b"set-cookie".as_slice(), b"sid=secret; HttpOnly".as_slice()),
+        ]);
+        pending
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::from(resp_hdrs),
+                Bytes::from_static(b"ok"),
+            ))
+            .unwrap();
+        assert_eq!(routed_task.await.unwrap().unwrap().status(), StatusCode::OK);
+
+        let (www_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/items?x=1")
+            .header(header::HOST, "www.example.com")
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let www_resp = dispatch_request(
+            www_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            trusted_proxy,
+            None,
+            false,
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(www_resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            www_resp.headers()[header::LOCATION],
+            "https://example.com/items?x=1"
+        );
+
+        let (bad_host_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/items")
+            .header(header::HOST, "evil.test")
+            .header("x-forwarded-host", "example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let bad_host_resp = dispatch_request(
+            bad_host_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            untrusted_peer,
+            None,
+            false,
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_host_resp.status(), StatusCode::BAD_REQUEST);
+
+        let (not_found_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/missing")
+            .header(header::HOST, "example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            dispatch_request(
+                not_found_parts,
+                RequestBodySource::Buffered(Bytes::new()),
+                None,
+                untrusted_peer,
+                None,
+                false,
+                Arc::clone(&state),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let (method_parts, _) = Request::builder()
+            .method(Method::DELETE)
+            .uri("/items")
+            .header(header::HOST, "example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            dispatch_request(
+                method_parts,
+                RequestBodySource::Buffered(Bytes::new()),
+                None,
+                untrusted_peer,
+                None,
+                false,
+                Arc::clone(&state),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let (preflight_parts, _) = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/items")
+            .header(header::HOST, "example.com")
+            .header(header::ORIGIN, "https://app.example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            dispatch_request(
+                preflight_parts,
+                RequestBodySource::Buffered(Bytes::new()),
+                None,
+                untrusted_peer,
+                None,
+                false,
+                Arc::clone(&state),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let (excluded_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::HOST, "evil.test")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let excluded_task = tokio::spawn(dispatch_request(
+            excluded_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            untrusted_peer,
+            None,
+            false,
+            Arc::clone(&state),
+        ));
+        let health_pending = rx.recv().await.expect("excluded path bypasses host check");
+        health_pending
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::new(),
+                Bytes::from_static(b"ok"),
+            ))
+            .unwrap();
+        assert_eq!(
+            excluded_task.await.unwrap().unwrap().status(),
+            StatusCode::OK
+        );
+
+        assert!(logger.flush(Duration::from_secs(5)));
+        let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json log line"))
+            .collect();
+        assert_eq!(
+            records.len(),
+            6,
+            "expected 6 logged requests (excluding /health), got {records:?}"
+        );
+        assert_eq!(records[0]["status"], 200);
+        assert_eq!(records[0]["client_ip"], "203.0.113.10");
+        assert_eq!(records[0]["scheme"], "https");
+        assert_eq!(records[0]["host"], "v1.api.example.com");
+        assert_eq!(records[0]["query"], "page=2");
+        assert_eq!(records[0]["request_id"], "resp-req-7");
+        assert_eq!(records[0]["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(records[0]["span_id"], "00f067aa0ba902b7");
+        assert_eq!(records[0]["headers"]["authorization"], "***");
+        assert_eq!(records[0]["response_headers"]["set-cookie"], "***");
+
+        assert_eq!(records[1]["status"], 301);
+        assert_eq!(records[2]["status"], 400);
+        assert_eq!(records[3]["status"], 404);
+        assert_eq!(records[4]["status"], 405);
+        assert_eq!(records[5]["status"], 204);
     }
 }

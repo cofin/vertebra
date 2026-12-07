@@ -1,11 +1,618 @@
 //! Zero-GIL compiled HTTP access logger (`access_log.rs`).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::Duration;
+
+use http::{HeaderMap, HeaderName, header};
+use serde::{Deserialize, Serialize};
 use vertebra_core::logger::{AsyncLogCore, OverflowPolicy};
+use vertebra_core::telemetry::W3cTraceContext;
 
 const ACCESS_LOG_CAPACITY: usize = 4096;
 const ACCESS_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Precompiled path matcher supporting exact matches, trailing-`*` wildcards, and trailing-`/` prefixes.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledPathMatcher {
+    match_all: bool,
+    exact: Vec<String>,
+    prefixes: Vec<String>,
+}
+
+impl CompiledPathMatcher {
+    /// Compile a list of exclude-path patterns once at startup.
+    pub fn compile(patterns: &[String]) -> Self {
+        let mut match_all = false;
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for raw in patterns {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "*" {
+                match_all = true;
+            } else if let Some(prefix) = trimmed.strip_suffix('*') {
+                if prefix.is_empty() {
+                    match_all = true;
+                } else {
+                    prefixes.push(prefix.to_owned());
+                }
+            } else if trimmed.ends_with('/') && trimmed.len() > 1 {
+                prefixes.push(trimmed.to_owned());
+            } else {
+                exact.push(trimmed.to_owned());
+            }
+        }
+        Self {
+            match_all,
+            exact,
+            prefixes,
+        }
+    }
+
+    /// Return `true` when no patterns are configured.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.match_all && self.exact.is_empty() && self.prefixes.is_empty()
+    }
+
+    /// Return `true` when `path` matches any compiled pattern without heap allocation.
+    #[inline]
+    pub fn matches(&self, path: &str) -> bool {
+        if self.match_all {
+            return true;
+        }
+        if self.exact.iter().any(|p| p == path) {
+            return true;
+        }
+        self.prefixes.iter().any(|prefix| path.starts_with(prefix))
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_redacted_value() -> String {
+    "***".to_string()
+}
+
+fn default_obfuscate_headers() -> Vec<String> {
+    vec![
+        "authorization".to_string(),
+        "cookie".to_string(),
+        "set-cookie".to_string(),
+        "x-api-key".to_string(),
+        "proxy-authorization".to_string(),
+    ]
+}
+
+fn default_request_fields() -> Vec<String> {
+    vec![
+        "method".to_string(),
+        "path".to_string(),
+        "query".to_string(),
+        "client_ip".to_string(),
+        "scheme".to_string(),
+        "host".to_string(),
+        "request_id".to_string(),
+        "trace_id".to_string(),
+        "span_id".to_string(),
+    ]
+}
+
+fn default_response_fields() -> Vec<String> {
+    vec![
+        "status".to_string(),
+        "body_size".to_string(),
+        "duration_ms".to_string(),
+    ]
+}
+
+/// Structured HTTP request/response logging configuration offloaded to Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestLoggingOffloadConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_request_fields")]
+    pub request_fields: Vec<String>,
+    #[serde(default = "default_response_fields")]
+    pub response_fields: Vec<String>,
+    #[serde(default = "default_obfuscate_headers")]
+    pub obfuscate_headers: Vec<String>,
+    pub obfuscate_cookies: Vec<String>,
+    #[serde(default = "default_redacted_value")]
+    pub redacted_value: String,
+    pub exclude_paths: Vec<String>,
+    pub format: Option<String>,
+}
+
+impl Default for RequestLoggingOffloadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            request_fields: default_request_fields(),
+            response_fields: default_response_fields(),
+            obfuscate_headers: default_obfuscate_headers(),
+            obfuscate_cookies: Vec::new(),
+            redacted_value: default_redacted_value(),
+            exclude_paths: Vec::new(),
+            format: None,
+        }
+    }
+}
+
+const REQ_METHOD: u32 = 1 << 0;
+const REQ_PATH: u32 = 1 << 1;
+const REQ_QUERY: u32 = 1 << 2;
+const REQ_HEADERS: u32 = 1 << 3;
+const REQ_COOKIES: u32 = 1 << 4;
+const REQ_CLIENT_IP: u32 = 1 << 5;
+const REQ_SCHEME: u32 = 1 << 6;
+const REQ_HOST: u32 = 1 << 7;
+const REQ_REQUEST_ID: u32 = 1 << 8;
+const REQ_TRACE_ID: u32 = 1 << 9;
+const REQ_SPAN_ID: u32 = 1 << 10;
+const REQ_PROTOCOL: u32 = 1 << 11;
+const REQ_REFERER: u32 = 1 << 12;
+const REQ_USER_AGENT: u32 = 1 << 13;
+
+const RESP_STATUS: u32 = 1 << 0;
+const RESP_HEADERS: u32 = 1 << 1;
+const RESP_COOKIES: u32 = 1 << 2;
+const RESP_BODY_SIZE: u32 = 1 << 3;
+const RESP_DURATION_MS: u32 = 1 << 4;
+const RESP_DURATION_US: u32 = 1 << 5;
+
+/// Startup-compiled structured request logging policy with bitflag field masks and lowercased redaction sets.
+#[derive(Debug, Clone)]
+pub struct CompiledRequestLogging {
+    req_flags: u32,
+    resp_flags: u32,
+    obfuscate_headers: HashSet<String>,
+    obfuscate_cookies: HashSet<String>,
+    redacted_value: String,
+    exclude_paths: CompiledPathMatcher,
+}
+
+/// Borrowed request and response metadata formatted by [`CompiledRequestLogging`].
+#[derive(Debug, Clone)]
+pub struct StructuredLogContext<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub protocol: &'a str,
+    pub scheme: &'a str,
+    pub host: &'a str,
+    pub client_ip: &'a str,
+    pub referer: &'a str,
+    pub user_agent: &'a str,
+    pub request_id: Option<&'a str>,
+    pub trace_context: Option<W3cTraceContext>,
+    pub request_headers: Option<&'a HeaderMap>,
+    pub status: u16,
+    pub response_bytes: usize,
+    pub duration_micros: u64,
+    pub response_headers: Option<&'a HeaderMap>,
+}
+
+impl CompiledRequestLogging {
+    /// Compile a [`RequestLoggingOffloadConfig`] once at startup.
+    pub fn compile(cfg: &RequestLoggingOffloadConfig) -> Self {
+        let mut req_flags = 0u32;
+        let mut resp_flags = 0u32;
+
+        for field in &cfg.request_fields {
+            match field.trim().to_ascii_lowercase().as_str() {
+                "method" => req_flags |= REQ_METHOD,
+                "path" => req_flags |= REQ_PATH,
+                "query" => req_flags |= REQ_QUERY,
+                "headers" | "request_headers" => req_flags |= REQ_HEADERS,
+                "cookies" | "request_cookies" => req_flags |= REQ_COOKIES,
+                "client_ip" | "remote_addr" | "client" => req_flags |= REQ_CLIENT_IP,
+                "scheme" => req_flags |= REQ_SCHEME,
+                "host" => req_flags |= REQ_HOST,
+                "request_id" => req_flags |= REQ_REQUEST_ID,
+                "trace_id" => req_flags |= REQ_TRACE_ID,
+                "span_id" => req_flags |= REQ_SPAN_ID,
+                "protocol" | "http_version" => req_flags |= REQ_PROTOCOL,
+                "referer" => req_flags |= REQ_REFERER,
+                "user_agent" => req_flags |= REQ_USER_AGENT,
+                "response_headers" => resp_flags |= RESP_HEADERS,
+                "response_cookies" => resp_flags |= RESP_COOKIES,
+                _ => {}
+            }
+        }
+
+        for field in &cfg.response_fields {
+            match field.trim().to_ascii_lowercase().as_str() {
+                "status" | "status_code" => resp_flags |= RESP_STATUS,
+                "headers" | "response_headers" => resp_flags |= RESP_HEADERS,
+                "cookies" | "response_cookies" => resp_flags |= RESP_COOKIES,
+                "body_size" | "bytes" | "content_length" => resp_flags |= RESP_BODY_SIZE,
+                "duration_ms" | "duration" => resp_flags |= RESP_DURATION_MS,
+                "duration_us" => resp_flags |= RESP_DURATION_US,
+                _ => {}
+            }
+        }
+
+        let obfuscate_headers = cfg
+            .obfuscate_headers
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let obfuscate_cookies = cfg
+            .obfuscate_cookies
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let exclude_paths = CompiledPathMatcher::compile(&cfg.exclude_paths);
+
+        Self {
+            req_flags,
+            resp_flags,
+            obfuscate_headers,
+            obfuscate_cookies,
+            redacted_value: cfg.redacted_value.clone(),
+            exclude_paths,
+        }
+    }
+
+    /// Return `true` when `path` matches a precompiled exclude pattern.
+    #[inline]
+    pub fn is_path_excluded(&self, path: &str) -> bool {
+        self.exclude_paths.matches(path)
+    }
+
+    /// Return `true` when request headers must be retained for structured logging.
+    #[inline]
+    pub fn needs_request_headers(&self) -> bool {
+        (self.req_flags & (REQ_HEADERS | REQ_COOKIES)) != 0
+    }
+
+    /// Return `true` when `x-request-id` should be extracted.
+    #[inline]
+    pub fn needs_request_id(&self) -> bool {
+        (self.req_flags & REQ_REQUEST_ID) != 0
+    }
+
+    /// Return `true` when W3C `traceparent` should be parsed for `trace_id` or `span_id`.
+    #[inline]
+    pub fn needs_trace_context(&self) -> bool {
+        (self.req_flags & (REQ_TRACE_ID | REQ_SPAN_ID)) != 0
+    }
+
+    /// Return `true` when `referer` or `user_agent` is included.
+    #[inline]
+    pub fn needs_referer_or_ua(&self) -> bool {
+        (self.req_flags & (REQ_REFERER | REQ_USER_AGENT)) != 0
+    }
+
+    #[inline]
+    fn is_header_obfuscated(&self, lower_name: &str) -> bool {
+        self.obfuscate_headers.contains(lower_name)
+    }
+
+    #[inline]
+    fn is_cookie_obfuscated(&self, name: &str) -> bool {
+        if self.obfuscate_cookies.is_empty() {
+            return false;
+        }
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.obfuscate_cookies.contains(name);
+        }
+        self.obfuscate_cookies.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Format a structured single-line JSON log record with configured fields and redactions.
+    pub fn format_json(&self, ctx: &StructuredLogContext<'_>) -> String {
+        let mut out = String::with_capacity(320);
+        out.push('{');
+        let mut first = true;
+        let push_key = |buf: &mut String, is_first: &mut bool, key: &str| {
+            if !*is_first {
+                buf.push(',');
+            }
+            *is_first = false;
+            buf.push('"');
+            buf.push_str(key);
+            buf.push_str("\":");
+        };
+
+        if (self.req_flags & REQ_METHOD) != 0 {
+            push_key(&mut out, &mut first, "method");
+            push_json_escaped(&mut out, ctx.method);
+        }
+        if (self.req_flags & REQ_PATH) != 0 {
+            push_key(&mut out, &mut first, "path");
+            push_json_escaped(&mut out, ctx.path);
+        }
+        if (self.req_flags & REQ_QUERY) != 0 {
+            push_key(&mut out, &mut first, "query");
+            push_json_escaped(&mut out, ctx.query.unwrap_or(""));
+        }
+        if (self.req_flags & REQ_CLIENT_IP) != 0 {
+            push_key(&mut out, &mut first, "client_ip");
+            push_json_escaped(&mut out, ctx.client_ip);
+        }
+        if (self.req_flags & REQ_SCHEME) != 0 {
+            push_key(&mut out, &mut first, "scheme");
+            push_json_escaped(&mut out, ctx.scheme);
+        }
+        if (self.req_flags & REQ_HOST) != 0 {
+            push_key(&mut out, &mut first, "host");
+            push_json_escaped(&mut out, ctx.host);
+        }
+        if (self.req_flags & REQ_PROTOCOL) != 0 {
+            push_key(&mut out, &mut first, "protocol");
+            push_json_escaped(&mut out, ctx.protocol);
+        }
+        if (self.req_flags & REQ_REFERER) != 0 {
+            push_key(&mut out, &mut first, "referer");
+            push_json_escaped(&mut out, ctx.referer);
+        }
+        if (self.req_flags & REQ_USER_AGENT) != 0 {
+            push_key(&mut out, &mut first, "user_agent");
+            push_json_escaped(&mut out, ctx.user_agent);
+        }
+        if (self.req_flags & REQ_REQUEST_ID) != 0
+            && let Some(req_id) = ctx.request_id
+        {
+            push_key(&mut out, &mut first, "request_id");
+            push_json_escaped(&mut out, req_id);
+        }
+        if (self.req_flags & REQ_TRACE_ID) != 0
+            && let Some(tc) = ctx.trace_context
+        {
+            push_key(&mut out, &mut first, "trace_id");
+            out.push('"');
+            push_hex_bytes(&mut out, &tc.trace_id);
+            out.push('"');
+        }
+        if (self.req_flags & REQ_SPAN_ID) != 0
+            && let Some(tc) = ctx.trace_context
+        {
+            push_key(&mut out, &mut first, "span_id");
+            out.push('"');
+            push_hex_bytes(&mut out, &tc.span_id);
+            out.push('"');
+        }
+        if (self.req_flags & REQ_HEADERS) != 0 {
+            push_key(&mut out, &mut first, "headers");
+            if let Some(hdrs) = ctx.request_headers {
+                self.push_headers_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.req_flags & REQ_COOKIES) != 0 {
+            push_key(&mut out, &mut first, "cookies");
+            if let Some(hdrs) = ctx.request_headers {
+                self.push_request_cookies_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.resp_flags & RESP_STATUS) != 0 {
+            push_key(&mut out, &mut first, "status");
+            let _ = write!(out, "{}", ctx.status);
+        }
+        if (self.resp_flags & RESP_BODY_SIZE) != 0 {
+            push_key(&mut out, &mut first, "body_size");
+            let _ = write!(out, "{}", ctx.response_bytes);
+        }
+        if (self.resp_flags & RESP_DURATION_MS) != 0 {
+            push_key(&mut out, &mut first, "duration_ms");
+            let _ = write!(out, "{:.3}", ctx.duration_micros as f64 / 1_000.0);
+        }
+        if (self.resp_flags & RESP_DURATION_US) != 0 {
+            push_key(&mut out, &mut first, "duration_us");
+            let _ = write!(out, "{}", ctx.duration_micros);
+        }
+        if (self.resp_flags & RESP_HEADERS) != 0 {
+            push_key(&mut out, &mut first, "response_headers");
+            if let Some(hdrs) = ctx.response_headers {
+                self.push_headers_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.resp_flags & RESP_COOKIES) != 0 {
+            push_key(&mut out, &mut first, "response_cookies");
+            if let Some(hdrs) = ctx.response_headers {
+                self.push_response_cookies_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+
+        out.push('}');
+        out
+    }
+
+    fn push_headers_json(&self, out: &mut String, headers: &HeaderMap) {
+        out.push('{');
+        let mut first = true;
+        for name in headers.keys() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let key_str = name.as_str();
+            push_json_escaped(out, key_str);
+            out.push(':');
+
+            if self.is_header_obfuscated(key_str) {
+                push_json_escaped(out, &self.redacted_value);
+                continue;
+            }
+
+            let sep = if *name == header::COOKIE { "; " } else { ", " };
+            let mut combined = String::new();
+            let mut count = 0usize;
+            for val in headers.get_all(name) {
+                if let Ok(s) = val.to_str() {
+                    if count > 0 {
+                        combined.push_str(sep);
+                    }
+                    if *name == header::COOKIE && !self.obfuscate_cookies.is_empty() {
+                        self.push_redacted_cookie_header(&mut combined, s);
+                    } else if *name == header::SET_COOKIE && !self.obfuscate_cookies.is_empty() {
+                        self.push_redacted_set_cookie_header(&mut combined, s);
+                    } else {
+                        combined.push_str(s);
+                    }
+                    count += 1;
+                }
+            }
+            push_json_escaped(out, &combined);
+        }
+        out.push('}');
+    }
+
+    fn push_redacted_cookie_header(&self, out: &mut String, raw: &str) {
+        let mut first = true;
+        for segment in raw.split(';') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push_str("; ");
+            }
+            first = false;
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let cname = k.trim();
+                out.push_str(cname);
+                out.push('=');
+                if self.is_cookie_obfuscated(cname) {
+                    out.push_str(&self.redacted_value);
+                } else {
+                    out.push_str(v.trim());
+                }
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+    }
+
+    fn push_redacted_set_cookie_header(&self, out: &mut String, raw: &str) {
+        let (first_part, rest) = match raw.split_once(';') {
+            Some((head, tail)) => (head, Some(tail)),
+            None => (raw, None),
+        };
+        if let Some((k, v)) = first_part.split_once('=') {
+            let cname = k.trim();
+            out.push_str(cname);
+            out.push('=');
+            if self.is_cookie_obfuscated(cname) {
+                out.push_str(&self.redacted_value);
+            } else {
+                out.push_str(v.trim());
+            }
+            if let Some(tail) = rest {
+                out.push(';');
+                out.push_str(tail);
+            }
+        } else {
+            out.push_str(raw);
+        }
+    }
+
+    fn push_request_cookies_json(&self, out: &mut String, headers: &HeaderMap) {
+        out.push('{');
+        let mut first = true;
+        for val in headers.get_all(header::COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            for segment in raw.split(';') {
+                let trimmed = segment.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let cname = k.trim();
+                    if cname.is_empty() {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    push_json_escaped(out, cname);
+                    out.push(':');
+                    if self.is_cookie_obfuscated(cname) {
+                        push_json_escaped(out, &self.redacted_value);
+                    } else {
+                        push_json_escaped(out, v.trim());
+                    }
+                }
+            }
+        }
+        out.push('}');
+    }
+
+    fn push_response_cookies_json(&self, out: &mut String, headers: &HeaderMap) {
+        out.push('{');
+        let mut first = true;
+        for val in headers.get_all(header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            let head = raw.split(';').next().unwrap_or(raw).trim();
+            if let Some((k, v)) = head.split_once('=') {
+                let cname = k.trim();
+                if cname.is_empty() {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                push_json_escaped(out, cname);
+                out.push(':');
+                if self.is_cookie_obfuscated(cname) {
+                    push_json_escaped(out, &self.redacted_value);
+                } else {
+                    push_json_escaped(out, v.trim());
+                }
+            }
+        }
+        out.push('}');
+    }
+}
+
+/// Extract W3C `traceparent` from `headers` using `vertebra_core::telemetry::W3cTraceContext`.
+#[inline]
+pub fn extract_trace_context(headers: &HeaderMap) -> Option<W3cTraceContext> {
+    static HDR_TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+    headers
+        .get(&HDR_TRACEPARENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(W3cTraceContext::parse_traceparent)
+}
+
+/// Extract `x-request-id` from `headers` when present and non-empty.
+#[inline]
+pub fn extract_request_id(headers: &HeaderMap) -> Option<&str> {
+    static HDR_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+    headers
+        .get(&HDR_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn push_hex_bytes(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
 
 /// Built-in and custom access log output formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +670,7 @@ pub struct AccessLogEntry<'a> {
 /// Pre-compiled access logger backed by a bounded non-blocking `AsyncLogCore` stream.
 pub struct AccessLogger {
     mode: AccessLogMode,
+    structured: Option<CompiledRequestLogging>,
     core: AsyncLogCore,
 }
 
@@ -72,9 +680,35 @@ impl AccessLogger {
         Self::with_writer(format, std::io::stderr())
     }
 
+    /// Compile an `AccessLogFormat` with structured request logging config to standard error.
+    pub fn with_request_logging(
+        format: AccessLogFormat,
+        config: RequestLoggingOffloadConfig,
+    ) -> Self {
+        Self::with_request_logging_writer(format, config, std::io::stderr())
+    }
+
     /// Compile an `AccessLogFormat` and stream formatted records to a custom `Write` sink.
     pub fn with_writer<W: std::io::Write + Send + 'static>(
         format: AccessLogFormat,
+        writer: W,
+    ) -> Self {
+        Self::build(format, None, writer)
+    }
+
+    /// Compile an `AccessLogFormat` with structured request logging config to a custom `Write` sink.
+    pub fn with_request_logging_writer<W: std::io::Write + Send + 'static>(
+        format: AccessLogFormat,
+        config: RequestLoggingOffloadConfig,
+        writer: W,
+    ) -> Self {
+        let compiled = CompiledRequestLogging::compile(&config);
+        Self::build(format, Some(compiled), writer)
+    }
+
+    fn build<W: std::io::Write + Send + 'static>(
+        format: AccessLogFormat,
+        structured: Option<CompiledRequestLogging>,
         writer: W,
     ) -> Self {
         let mode = match format {
@@ -96,7 +730,55 @@ impl AccessLogger {
             ACCESS_LOG_FLUSH_INTERVAL,
             writer,
         );
-        Self { mode, core }
+        Self {
+            mode,
+            structured,
+            core,
+        }
+    }
+
+    /// Return the compiled structured logging configuration when enabled.
+    #[inline]
+    pub fn structured_config(&self) -> Option<&CompiledRequestLogging> {
+        self.structured.as_ref()
+    }
+
+    /// Return `true` when `path` is excluded by the compiled request logging configuration.
+    #[inline]
+    pub fn is_path_excluded(&self, path: &str) -> bool {
+        self.structured
+            .as_ref()
+            .is_some_and(|compiled| compiled.is_path_excluded(path))
+    }
+
+    /// Format a [`StructuredLogContext`] using compiled structured logging or the fallback access format.
+    pub fn format_structured(&self, ctx: &StructuredLogContext<'_>) -> String {
+        if let Some(ref compiled) = self.structured
+            && matches!(self.mode, AccessLogMode::Json)
+        {
+            return compiled.format_json(ctx);
+        }
+        let entry = AccessLogEntry {
+            remote_addr: ctx.client_ip,
+            method: ctx.method,
+            path: ctx.path,
+            protocol: ctx.protocol,
+            status: ctx.status,
+            response_bytes: ctx.response_bytes,
+            duration_micros: ctx.duration_micros,
+            referer: ctx.referer,
+            user_agent: ctx.user_agent,
+        };
+        self.format_entry(&entry)
+    }
+
+    /// Enqueue a structured log line into the non-blocking sink unless `ctx.path` is excluded.
+    pub fn log_structured(&self, ctx: &StructuredLogContext<'_>) {
+        if self.is_path_excluded(ctx.path) {
+            return;
+        }
+        let formatted = self.format_structured(ctx);
+        let _ = self.core.write_bytes(formatted.as_bytes());
     }
 
     fn compile_pattern(pattern: &str) -> Vec<LogToken> {
@@ -632,5 +1314,163 @@ mod tests {
         assert!(line.contains(r#"/a\"b\\c\r\n\x00\x1b\x7f"#), "{line:?}");
         assert!(line.contains(r#"https://ref.test/\"x\""#), "{line:?}");
         assert!(line.contains(r#"ua\tline\nbreak"#), "{line:?}");
+    }
+
+    #[test]
+    fn compiled_path_matcher_handles_exact_and_prefix_patterns() {
+        let matcher = CompiledPathMatcher::compile(&[
+            "/health".to_string(),
+            "/metrics*".to_string(),
+            "/internal/".to_string(),
+        ]);
+        assert!(matcher.matches("/health"));
+        assert!(!matcher.matches("/health/live"));
+        assert!(matcher.matches("/metrics"));
+        assert!(matcher.matches("/metrics/prom"));
+        assert!(matcher.matches("/internal/status"));
+        assert!(!matcher.matches("/internal"));
+        assert!(!matcher.matches("/api/v1/items"));
+    }
+
+    #[test]
+    fn structured_request_logging_formats_fields_redacts_headers_cookies_and_extracts_trace() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let cfg = RequestLoggingOffloadConfig {
+            enabled: true,
+            request_fields: vec![
+                "method".to_string(),
+                "path".to_string(),
+                "query".to_string(),
+                "headers".to_string(),
+                "cookies".to_string(),
+                "client_ip".to_string(),
+                "scheme".to_string(),
+                "host".to_string(),
+                "request_id".to_string(),
+                "trace_id".to_string(),
+                "span_id".to_string(),
+            ],
+            response_fields: vec![
+                "status".to_string(),
+                "headers".to_string(),
+                "cookies".to_string(),
+                "body_size".to_string(),
+                "duration_ms".to_string(),
+            ],
+            obfuscate_headers: vec!["Authorization".to_string(), "X-API-Key".to_string()],
+            obfuscate_cookies: vec!["SessionId".to_string()],
+            redacted_value: "[REDACTED]".to_string(),
+            exclude_paths: vec!["/healthz".to_string(), "/static/*".to_string()],
+            format: Some("json".to_string()),
+        };
+        let logger = AccessLogger::with_request_logging_writer(
+            AccessLogFormat::Json,
+            cfg,
+            SharedBufferWriter(Arc::clone(&sink)),
+        );
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer super-secret"),
+        );
+        req_headers.insert("x-api-key", http::HeaderValue::from_static("key-123"));
+        req_headers.insert("x-custom", http::HeaderValue::from_static("visible"));
+        req_headers.insert(
+            header::COOKIE,
+            http::HeaderValue::from_static("sessionid=tok-abc; theme=dark"),
+        );
+        req_headers.insert(
+            "traceparent",
+            http::HeaderValue::from_static(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
+        );
+        req_headers.insert("x-request-id", http::HeaderValue::from_static("req-999"));
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        resp_headers.insert(
+            header::SET_COOKIE,
+            http::HeaderValue::from_static("sessionid=new-secret; Path=/; HttpOnly"),
+        );
+
+        let excluded_ctx = StructuredLogContext {
+            method: "GET",
+            path: "/healthz",
+            query: None,
+            protocol: "HTTP/1.1",
+            scheme: "https",
+            host: "api.example.com",
+            client_ip: "203.0.113.5",
+            referer: "-",
+            user_agent: "test",
+            request_id: Some("req-excluded"),
+            trace_context: None,
+            request_headers: Some(&req_headers),
+            status: 200,
+            response_bytes: 2,
+            duration_micros: 100,
+            response_headers: Some(&resp_headers),
+        };
+        logger.log_structured(&excluded_ctx);
+
+        let trace_ctx = extract_trace_context(&req_headers);
+        let ctx = StructuredLogContext {
+            method: "POST",
+            path: "/v1/orders",
+            query: Some("dry_run=1"),
+            protocol: "HTTP/2.0",
+            scheme: "https",
+            host: "api.example.com",
+            client_ip: "203.0.113.5",
+            referer: "-",
+            user_agent: "test",
+            request_id: extract_request_id(&req_headers),
+            trace_context: trace_ctx,
+            request_headers: Some(&req_headers),
+            status: 201,
+            response_bytes: 128,
+            duration_micros: 1_250,
+            response_headers: Some(&resp_headers),
+        };
+        logger.log_structured(&ctx);
+
+        assert!(logger.flush(Duration::from_secs(5)));
+        let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "excluded path must not be logged");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("structured log must be valid JSON");
+        assert_eq!(parsed["method"], "POST");
+        assert_eq!(parsed["path"], "/v1/orders");
+        assert_eq!(parsed["query"], "dry_run=1");
+        assert_eq!(parsed["client_ip"], "203.0.113.5");
+        assert_eq!(parsed["scheme"], "https");
+        assert_eq!(parsed["host"], "api.example.com");
+        assert_eq!(parsed["request_id"], "req-999");
+        assert_eq!(parsed["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(parsed["span_id"], "00f067aa0ba902b7");
+        assert_eq!(parsed["status"], 201);
+        assert_eq!(parsed["body_size"], 128);
+        assert_eq!(parsed["duration_ms"], 1.25);
+        assert_eq!(parsed["headers"]["authorization"], "[REDACTED]");
+        assert_eq!(parsed["headers"]["x-api-key"], "[REDACTED]");
+        assert_eq!(parsed["headers"]["x-custom"], "visible");
+        assert_eq!(
+            parsed["headers"]["cookie"],
+            "sessionid=[REDACTED]; theme=dark"
+        );
+        assert_eq!(parsed["cookies"]["sessionid"], "[REDACTED]");
+        assert_eq!(parsed["cookies"]["theme"], "dark");
+        assert_eq!(
+            parsed["response_headers"]["set-cookie"],
+            "sessionid=[REDACTED]; Path=/; HttpOnly"
+        );
+        assert_eq!(parsed["response_cookies"]["sessionid"], "[REDACTED]");
     }
 }

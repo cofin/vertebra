@@ -29,11 +29,11 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::access_log::AccessLogger;
+use crate::access_log::{AccessLogFormat, AccessLogger};
 use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
 use crate::compression::CompressionOffloadConfig;
-use crate::config::{OpenApiCacheConfig, ServerConfig, StaticMountConfig};
+use crate::config::{CompiledAllowedHosts, OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
 use crate::dev_proxy::DevAssetProxy;
 use crate::discovery::{DiscoveryDocument, WellKnownDiscoveryCache};
@@ -49,6 +49,7 @@ use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
 use crate::sse::{SseHub, SseHubConfig};
+use crate::tls::CompiledProxyHeaders;
 use crate::ws_mount::{WsConfig, WsConnectionRegistry};
 use crate::zpages::ZPagesEndpoint;
 
@@ -230,6 +231,8 @@ pub struct ServerState {
     pub health_endpoint: HealthEndpoint,
     pub cors: Option<CompiledCorsOffload>,
     pub compression: Option<CompressionOffloadConfig>,
+    pub proxy_headers: Option<CompiledProxyHeaders>,
+    pub allowed_hosts: Option<CompiledAllowedHosts>,
     pub static_mounts: Vec<StaticAssetMount>,
     pub(crate) frontend_assets: Option<AssetManager>,
     pub(crate) frontend_dev_proxy: Option<DevAssetProxy>,
@@ -261,6 +264,14 @@ impl ServerState {
     ) -> Self {
         let cors = config.cors.clone().map(CorsOffloadConfigExt::into_compiled);
         let compression = config.compression.clone();
+        let proxy_headers = config
+            .proxy_headers
+            .as_ref()
+            .map(|cfg| CompiledProxyHeaders::from_config(cfg, &config.trusted_proxies));
+        let allowed_hosts = config
+            .allowed_hosts
+            .as_ref()
+            .map(CompiledAllowedHosts::compile);
         let static_mounts = config
             .static_mounts
             .iter()
@@ -311,10 +322,31 @@ impl ServerState {
                 warn!(path = %document.path, ?error, "skipping rejected discovery document");
             }
         }
-        let access_logger = config
-            .access_log
-            .clone()
-            .map(|fmt| Arc::new(AccessLogger::new(fmt)));
+        let access_logger = if let Some(ref rl) = config.request_logging
+            && rl.enabled
+        {
+            let fmt = match rl.format.as_deref().map(str::trim) {
+                Some(raw) if raw.eq_ignore_ascii_case("json") => AccessLogFormat::Json,
+                Some(raw) if raw.eq_ignore_ascii_case("common") => AccessLogFormat::Common,
+                Some(raw) if raw.eq_ignore_ascii_case("combined") => AccessLogFormat::Combined,
+                Some(raw)
+                    if raw.eq_ignore_ascii_case("tty") || raw.eq_ignore_ascii_case("pretty") =>
+                {
+                    AccessLogFormat::Tty { color: false }
+                }
+                Some(raw) if !raw.is_empty() => AccessLogFormat::Custom(raw.to_string()),
+                _ => config.access_log.clone().unwrap_or(AccessLogFormat::Json),
+            };
+            Some(Arc::new(AccessLogger::with_request_logging(
+                fmt,
+                rl.clone(),
+            )))
+        } else {
+            config
+                .access_log
+                .clone()
+                .map(|fmt| Arc::new(AccessLogger::new(fmt)))
+        };
         let sse_hub = Arc::new(SseHub::with_config(SseHubConfig::default()));
         dispatcher.bind_sse_hub(Arc::clone(&sse_hub));
         sse_hub.spawn_sweeper();
@@ -362,6 +394,8 @@ impl ServerState {
             health_endpoint: HealthEndpoint::default(),
             cors,
             compression,
+            proxy_headers,
+            allowed_hosts,
             static_mounts,
             frontend_assets,
             frontend_dev_proxy,
@@ -584,10 +618,10 @@ pub async fn run_with_listener_state(
                 "WebTransport over HTTP/3 is only supported in Topology::Embedded; CONNECT requests will return 501 Not Implemented under Topology::Shm"
             );
         }
-        let h3_handler = Arc::new(move |req: http::Request<Bytes>| {
+        let h3_handler = Arc::new(move |req: http::Request<Bytes>, peer: SocketAddr| {
             let state = Arc::clone(&h3_state);
             async move {
-                match crate::response::handle_buffered(req, state).await {
+                match crate::response::handle_buffered_with_peer(req, peer, state).await {
                     Ok(resp) => resp,
                     Err(infallible) => match infallible {},
                 }

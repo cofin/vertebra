@@ -10,10 +10,13 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::OnceLockExt;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
-use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, encode_path_params};
+use vertebra_core::transport::{
+    BatchSnapshot, TransportNode, encode_headers_compact, encode_path_params, encode_peer_addr,
+    iter_raw_headers,
+};
 
 use crate::asgi::AsgiScope;
-use crate::headers::{Headers, compact_pairs_dict, path_params_dict};
+use crate::headers::{Headers, compact_pairs_dict, path_params_dict, wire_str};
 use crate::rsgi::http::RsgiHttpProtocol;
 use crate::rsgi::scope::RsgiScope;
 use crate::synthetic::SyntheticRequest;
@@ -143,6 +146,88 @@ impl Request {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors SyntheticRequest::build_with_path_params with an added optional peer socket address"
+)]
+fn build_synthetic_snapshot_with_peer(
+    method: &str,
+    path: &str,
+    headers_raw: &[u8],
+    body: &[u8],
+    correlation_id: u64,
+    handler_id: u64,
+    http_version: &str,
+    request_flags: u8,
+    path_params_raw: &[u8],
+    peer_addr: Option<std::net::SocketAddr>,
+) -> Arc<BatchSnapshot> {
+    let Some(addr) = peer_addr else {
+        return SyntheticRequest::build_with_path_params(
+            method,
+            path,
+            None,
+            headers_raw,
+            body,
+            correlation_id,
+            handler_id,
+            http_version,
+            request_flags,
+            path_params_raw,
+        );
+    };
+    let (clean_path, clean_query) = path.split_once('?').unwrap_or((path, ""));
+    let path_bytes = clean_path.as_bytes();
+    let query_bytes = clean_query.as_bytes();
+    let (peer_buf, peer_len) = encode_peer_addr(Some(addr));
+    let mut slab = Vec::with_capacity(
+        path_bytes.len()
+            + query_bytes.len()
+            + headers_raw.len()
+            + body.len()
+            + path_params_raw.len()
+            + peer_len as usize,
+    );
+
+    let path_offset = 0u32;
+    let path_len = path_bytes.len() as u32;
+    slab.extend_from_slice(path_bytes);
+
+    let query_offset = slab.len() as u32;
+    let query_len = query_bytes.len() as u32;
+    slab.extend_from_slice(query_bytes);
+
+    let headers_offset = slab.len() as u32;
+    let headers_len = headers_raw.len() as u32;
+    slab.extend_from_slice(headers_raw);
+
+    let body_offset = slab.len() as u32;
+    let body_len = body.len() as u32;
+    slab.extend_from_slice(body);
+    slab.extend_from_slice(path_params_raw);
+    slab.extend_from_slice(&peer_buf[..peer_len as usize]);
+
+    let node = TransportNode {
+        method_tag: SyntheticRequest::method_tag(method),
+        http_version_tag: SyntheticRequest::http_version_tag(http_version),
+        request_flags,
+        peer_addr_len: peer_len,
+        path_params_len: path_params_raw.len() as u32,
+        handler_id,
+        correlation_id,
+        path_offset,
+        path_len,
+        query_offset,
+        query_len,
+        headers_offset,
+        headers_len,
+        body_offset,
+        body_len,
+    };
+
+    Arc::new(BatchSnapshot::new(slab, vec![node]))
+}
+
 #[pymethods]
 impl Request {
     /// Construct a single-node `Request` from raw method, path, and body bytes.
@@ -152,9 +237,14 @@ impl Request {
     /// a monotonically increasing non-zero identifier is assigned automatically; explicit
     /// values (including `0`) are preserved verbatim. `tls=True` marks the request as
     /// received over TLS, so its protocol scopes report `https`. `path_params` stands in for
-    /// the parameters the ingress router matches.
+    /// the parameters the ingress router matches. `client` attaches a `(ip, port)` peer
+    /// address exposed through `Request.client` and protocol scopes.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None))]
+    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None, client=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Request.from_parts constructor exposes keyword options matching the public stub signature"
+    )]
     pub fn from_parts<'py>(
         py: Python<'py>,
         method: &str,
@@ -166,6 +256,7 @@ impl Request {
         tls: bool,
         path_params: Option<&Bound<'py, PyDict>>,
         app: Option<Py<PyAny>>,
+        client: Option<(String, u16)>,
     ) -> PyResult<Bound<'py, Self>> {
         let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
         let body_bytes = match body {
@@ -196,10 +287,21 @@ impl Request {
             None => Bytes::new(),
         };
 
-        let snapshot = SyntheticRequest::build_with_path_params(
+        let peer_addr = match client {
+            Some((ip_raw, port)) => {
+                let ip: std::net::IpAddr = ip_raw.parse().map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "invalid client IP address: {ip_raw:?}"
+                    ))
+                })?;
+                Some(std::net::SocketAddr::new(ip, port))
+            }
+            None => None,
+        };
+
+        let snapshot = build_synthetic_snapshot_with_peer(
             method,
             path,
-            None,
             &raw_headers,
             &body_bytes,
             request_id,
@@ -211,6 +313,7 @@ impl Request {
                 0
             },
             &raw_params,
+            peer_addr,
         );
 
         Self::into_bound_with_app(py, snapshot, 0, app)
@@ -503,6 +606,28 @@ impl Request {
             .map(|addr| (addr.ip().to_string(), addr.port()))
     }
 
+    /// URL scheme (`"https"` when TLS is active, otherwise `"http"`).
+    #[getter]
+    fn scheme<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        if self.batch.node(self.index).is_tls() {
+            pyo3::intern!(py, "https").clone()
+        } else {
+            pyo3::intern!(py, "http").clone()
+        }
+    }
+
+    /// Request `Host` header value, or `""` when absent.
+    #[getter]
+    fn host<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let raw = self.batch.headers_raw(self.index);
+        for (name, value) in iter_raw_headers(raw) {
+            if name.eq_ignore_ascii_case(b"host") {
+                return wire_str(py, value);
+            }
+        }
+        Ok(pyo3::intern!(py, "").clone())
+    }
+
     /// Return a native RSGI v1.6 HTTP protocol handler for this request.
     fn rsgi_protocol(&self) -> RsgiHttpProtocol {
         RsgiHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false, None)
@@ -720,6 +845,57 @@ gc.collect()
 assert app_ref() is None
 assert req_ref() is None
 assert from_parts_ref() is None
+"#,
+            )
+            .unwrap();
+
+            py.run(script.as_c_str(), None, Some(&locals)).unwrap();
+        });
+    }
+
+    #[test]
+    fn request_from_parts_client_scheme_and_host_getters() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+
+            let script = CString::new(
+                r#"
+req_plain = Request.from_parts("GET", "/items?a=1")
+assert req_plain.client is None
+assert req_plain.scheme == "http"
+assert req_plain.host == ""
+
+req_v4 = Request.from_parts(
+    "POST",
+    "/items",
+    b"hi",
+    headers=[("Host", "api.example.com:8443")],
+    tls=True,
+    client=("203.0.113.5", 54321),
+)
+assert req_v4.client == ("203.0.113.5", 54321)
+assert req_v4.scheme == "https"
+assert req_v4.host == "api.example.com:8443"
+assert req_v4.asgi_scope()["client"] == ("203.0.113.5", 54321)
+
+req_v6 = Request.from_parts(
+    "GET",
+    "/v6",
+    headers=[("host", "[::1]:8000")],
+    client=("::1", 9000),
+)
+assert req_v6.client == ("::1", 9000)
+assert req_v6.scheme == "http"
+assert req_v6.host == "[::1]:8000"
+
+try:
+    Request.from_parts("GET", "/", client=("not-an-ip", 80))
+    raise AssertionError("expected ValueError for invalid client IP")
+except ValueError:
+    pass
 "#,
             )
             .unwrap();

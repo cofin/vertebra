@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vertebra_core::tls::TlsProfile;
 
-use crate::access_log::AccessLogFormat;
+use crate::access_log::{AccessLogFormat, CompiledPathMatcher, RequestLoggingOffloadConfig};
 use crate::assets::CrossOriginIsolationPolicy;
 use crate::backpressure::{BackpressureConfig, CircuitBreakerConfig};
 use crate::compression::CompressionOffloadConfig;
@@ -19,7 +19,9 @@ use crate::http3::Http3Config;
 use crate::multipart::MultipartLimits;
 use crate::payload::PayloadLimits;
 use crate::profile::ProfileConfig;
-use crate::tls::{MtlsConfig, TrustedProxyConfig};
+use crate::tls::{
+    MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig, parse_trusted_host_cidrs,
+};
 pub use crate::zpages::ZPagesConfig;
 
 /// Static asset mount specification offloaded from Python frameworks.
@@ -135,11 +137,247 @@ fn validate_realtime_mounts(mounts: &[RealtimeMountConfig]) -> Result<(), String
     Ok(())
 }
 
+fn default_www_redirect() -> bool {
+    true
+}
+
+/// Allowed `Host` header ingress validation configuration offloaded to Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AllowedHostsOffloadConfig {
+    pub allowed_hosts: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    #[serde(default = "default_www_redirect")]
+    pub www_redirect: bool,
+    pub redirect_domains: Vec<String>,
+}
+
+impl Default for AllowedHostsOffloadConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: Vec::new(),
+            exclude_paths: Vec::new(),
+            www_redirect: true,
+            redirect_domains: Vec::new(),
+        }
+    }
+}
+
+/// Result of evaluating an incoming request `Host` header against [`CompiledAllowedHosts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedHostDecision<'a> {
+    Allow,
+    RedirectWww {
+        bare_host: &'a str,
+        port: Option<&'a str>,
+    },
+    Reject,
+}
+
+/// Zero-allocation startup-compiled `Host` header validation policy.
+#[derive(Debug, Clone)]
+pub struct CompiledAllowedHosts {
+    allow_all: bool,
+    exact_hosts: Vec<String>,
+    wildcard_suffixes: Vec<String>,
+    exclude_paths: CompiledPathMatcher,
+    www_redirect: bool,
+    redirect_domains: Vec<String>,
+}
+
+impl CompiledAllowedHosts {
+    /// Compile an [`AllowedHostsOffloadConfig`] once at startup.
+    pub fn compile(cfg: &AllowedHostsOffloadConfig) -> Self {
+        let mut allow_all = false;
+        let mut exact_hosts = Vec::new();
+        let mut wildcard_suffixes = Vec::new();
+
+        for raw in &cfg.allowed_hosts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "*" {
+                allow_all = true;
+            } else if let Some(suffix) = trimmed.strip_prefix('*') {
+                if suffix.starts_with('.') && suffix.len() > 1 {
+                    wildcard_suffixes.push(suffix.to_ascii_lowercase());
+                }
+            } else {
+                let normalized = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed)
+                    .to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    exact_hosts.push(normalized);
+                }
+            }
+        }
+
+        let redirect_domains = cfg
+            .redirect_domains
+            .iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+
+        Self {
+            allow_all,
+            exact_hosts,
+            wildcard_suffixes,
+            exclude_paths: CompiledPathMatcher::compile(&cfg.exclude_paths),
+            www_redirect: cfg.www_redirect,
+            redirect_domains,
+        }
+    }
+
+    #[inline]
+    fn is_host_allowed(&self, host: &str) -> bool {
+        if self.allow_all {
+            return true;
+        }
+        if self
+            .exact_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(host))
+        {
+            return true;
+        }
+        if host.starts_with('.') || host.ends_with('.') {
+            return false;
+        }
+        let host_bytes = host.as_bytes();
+        for suffix in &self.wildcard_suffixes {
+            let suffix_bytes = suffix.as_bytes();
+            if host_bytes.len() > suffix_bytes.len() {
+                let prefix_len = host_bytes.len() - suffix_bytes.len();
+                if host_bytes[prefix_len - 1] != b'.'
+                    && host_bytes[prefix_len..].eq_ignore_ascii_case(suffix_bytes)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn matches_redirect_domain(&self, host: &str) -> bool {
+        self.redirect_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(host))
+    }
+
+    /// Evaluate `req_path` and `raw_host` without allocating on the hot path.
+    pub fn evaluate<'a>(
+        &self,
+        req_path: &str,
+        raw_host: Option<&'a str>,
+    ) -> AllowedHostDecision<'a> {
+        if self.exclude_paths.matches(req_path) {
+            return AllowedHostDecision::Allow;
+        }
+        if self.allow_all && (!self.www_redirect || self.redirect_domains.is_empty()) {
+            return AllowedHostDecision::Allow;
+        }
+        let Some(raw) = raw_host else {
+            return AllowedHostDecision::Reject;
+        };
+        let Some((host, port)) = split_host_and_port(raw) else {
+            return AllowedHostDecision::Reject;
+        };
+        if self.www_redirect
+            && !self.redirect_domains.is_empty()
+            && let Some(bare) = strip_www_prefix_ascii(host)
+            && !bare.is_empty()
+            && (self.matches_redirect_domain(host) || self.matches_redirect_domain(bare))
+            && self.is_host_allowed(bare)
+        {
+            return AllowedHostDecision::RedirectWww {
+                bare_host: bare,
+                port,
+            };
+        }
+        if self.is_host_allowed(host) {
+            return AllowedHostDecision::Allow;
+        }
+        if self.www_redirect
+            && self.redirect_domains.is_empty()
+            && let Some(bare) = strip_www_prefix_ascii(host)
+            && !bare.is_empty()
+            && self.is_host_allowed(bare)
+        {
+            return AllowedHostDecision::RedirectWww {
+                bare_host: bare,
+                port,
+            };
+        }
+        AllowedHostDecision::Reject
+    }
+}
+
+#[inline]
+fn strip_www_prefix_ascii(host: &str) -> Option<&str> {
+    if host.len() > 4 && host.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        Some(&host[4..])
+    } else {
+        None
+    }
+}
+
+/// Split an HTTP `Host` header value into `(hostname, optional_port)` without allocating.
+///
+/// Bracketed IPv6 literals such as `[::1]:8000` return `("::1", Some("8000"))`.
+fn split_host_and_port(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| !(0x21..=0x7e).contains(&b) || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    if let Some(colon_idx) = trimmed.find(':') {
+        let after = &trimmed[colon_idx + 1..];
+        if after.contains(':') {
+            return Some((trimmed, None));
+        }
+        let host = &trimmed[..colon_idx];
+        if host.is_empty() || after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(after)));
+    }
+    Some((trimmed, None))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct OffloadPlanPayload {
     pub compression: Option<CompressionOffloadConfig>,
     pub cors: Option<CorsOffloadConfig>,
+    pub proxy_headers: Option<ProxyHeadersOffloadConfig>,
+    pub allowed_hosts: Option<AllowedHostsOffloadConfig>,
+    pub request_logging: Option<RequestLoggingOffloadConfig>,
     pub static_mounts: Vec<StaticMountConfig>,
     pub cross_origin_isolation: Option<CrossOriginIsolationPolicy>,
     pub openapi: Option<OpenApiCacheConfig>,
@@ -200,6 +438,12 @@ pub struct ServerConfig {
     pub enable_h2c_prior_knowledge: bool,
     /// CIDR-verified reverse proxies permitted to supply identity headers.
     pub trusted_proxies: TrustedProxyConfig,
+    /// Optional Rust reverse-proxy forwarding and untrusted header stripping offload configuration.
+    pub proxy_headers: Option<ProxyHeadersOffloadConfig>,
+    /// Optional Rust `Host` header validation and `www.` redirect offload configuration.
+    pub allowed_hosts: Option<AllowedHostsOffloadConfig>,
+    /// Optional Rust structured request/response logging offload configuration.
+    pub request_logging: Option<RequestLoggingOffloadConfig>,
     /// HTTP/3 over QUIC configuration and `Alt-Svc` advertisement settings.
     pub http3: Http3Config,
     /// Optional Rust CORS preflight and response header offload configuration.
@@ -328,6 +572,9 @@ impl Default for ServerConfig {
             stream_queue_depth: 64,
             enable_h2c_prior_knowledge: false,
             trusted_proxies: TrustedProxyConfig::default(),
+            proxy_headers: None,
+            allowed_hosts: None,
+            request_logging: None,
             http3: Http3Config::default(),
             cors: None,
             compression: None,
@@ -364,6 +611,20 @@ impl ServerConfig {
         }
         if let Some(cors) = parsed.cors {
             self.cors = Some(cors);
+        }
+        if let Some(proxy_headers) = parsed.proxy_headers {
+            for cidr in parse_trusted_host_cidrs(&proxy_headers.trusted_hosts) {
+                if !self.trusted_proxies.trusted_cidrs.contains(&cidr) {
+                    self.trusted_proxies.trusted_cidrs.push(cidr);
+                }
+            }
+            self.proxy_headers = Some(proxy_headers);
+        }
+        if let Some(allowed_hosts) = parsed.allowed_hosts {
+            self.allowed_hosts = Some(allowed_hosts);
+        }
+        if let Some(request_logging) = parsed.request_logging {
+            self.request_logging = Some(request_logging);
         }
         if !parsed.static_mounts.is_empty() {
             self.static_mounts = parsed.static_mounts;
@@ -1585,5 +1846,133 @@ mod tests {
             .unwrap_or(1);
         let cpus = num_cpus();
         assert!(cpus >= 1 && cpus <= available);
+    }
+
+    #[test]
+    fn apply_offload_json_parses_proxy_headers_allowed_hosts_and_request_logging() {
+        let payload = r#"{
+            "proxy_headers": {
+                "trusted_hosts": ["10.0.0.0/8", "127.0.0.1"],
+                "trusted_proxy_hops": 2,
+                "strip_untrusted": true
+            },
+            "allowed_hosts": {
+                "allowed_hosts": ["example.com", "*.api.example.com", "[::1]"],
+                "exclude_paths": ["/health", "/internal/*"],
+                "www_redirect": true,
+                "redirect_domains": []
+            },
+            "request_logging": {
+                "enabled": true,
+                "request_fields": ["method", "path", "query", "headers", "trace_id", "span_id"],
+                "response_fields": ["status", "duration_ms"],
+                "obfuscate_headers": ["Authorization", "X-Secret"],
+                "obfuscate_cookies": ["sid"],
+                "redacted_value": "[MASKED]",
+                "exclude_paths": ["/healthz"],
+                "format": "json"
+            }
+        }"#;
+
+        let mut cfg = ServerConfig::default();
+        cfg.apply_offload_json(payload)
+            .expect("valid offload payload");
+
+        let proxy = cfg.proxy_headers.expect("proxy_headers populated");
+        assert_eq!(proxy.trusted_hosts, vec!["10.0.0.0/8", "127.0.0.1"]);
+        assert_eq!(proxy.trusted_proxy_hops, Some(2));
+        assert!(proxy.strip_untrusted);
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("10.1.2.3:8080".parse().unwrap())
+        );
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("127.0.0.1:8080".parse().unwrap())
+        );
+
+        let hosts = cfg.allowed_hosts.expect("allowed_hosts populated");
+        assert_eq!(
+            hosts.allowed_hosts,
+            vec!["example.com", "*.api.example.com", "[::1]"]
+        );
+        assert_eq!(hosts.exclude_paths, vec!["/health", "/internal/*"]);
+        assert!(hosts.www_redirect);
+
+        let logging = cfg.request_logging.expect("request_logging populated");
+        assert!(logging.enabled);
+        assert_eq!(logging.redacted_value, "[MASKED]");
+        assert_eq!(logging.exclude_paths, vec!["/healthz"]);
+        assert_eq!(logging.format.as_deref(), Some("json"));
+    }
+
+    #[test]
+    fn compiled_allowed_hosts_validates_exact_wildcards_ipv6_exclusions_and_www_redirect() {
+        let compiled = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+            allowed_hosts: vec![
+                "example.com".to_string(),
+                "*.sub.example.com".to_string(),
+                "[::1]".to_string(),
+            ],
+            exclude_paths: vec!["/health".to_string(), "/probes/*".to_string()],
+            www_redirect: true,
+            redirect_domains: Vec::new(),
+        });
+
+        assert_eq!(
+            compiled.evaluate("/api", Some("EXAMPLE.COM:8443")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("v1.sub.example.com")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("[::1]:8000")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("[::1]")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/health", Some("evil.test")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/probes/ready", Some("evil.test")),
+            AllowedHostDecision::Allow
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("www.example.com:8443")),
+            AllowedHostDecision::RedirectWww {
+                bare_host: "example.com",
+                port: Some("8443"),
+            }
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("sub.example.com")),
+            AllowedHostDecision::Reject
+        );
+        assert_eq!(
+            compiled.evaluate("/api", Some("evil.test")),
+            AllowedHostDecision::Reject
+        );
+        assert_eq!(compiled.evaluate("/api", None), AllowedHostDecision::Reject);
+        assert_eq!(
+            compiled.evaluate("/api", Some("example.com:badport")),
+            AllowedHostDecision::Reject
+        );
+
+        let no_redirect = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+            allowed_hosts: vec!["example.com".to_string()],
+            exclude_paths: Vec::new(),
+            www_redirect: false,
+            redirect_domains: Vec::new(),
+        });
+        assert_eq!(
+            no_redirect.evaluate("/api", Some("www.example.com")),
+            AllowedHostDecision::Reject
+        );
     }
 }
