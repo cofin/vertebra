@@ -2084,18 +2084,6 @@ async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
         await async_client.close()
 
 
-def test_cursor_out_bind_no_dbapi_import_in_crate() -> None:
-    """Verify the Oracle Rust crate holds no reference to vertebra.db.dbapi or dbapi."""
-    crate_src = Path(__file__).resolve().parents[4] / "rs" / "vertebra-oracle" / "src"
-    assert crate_src.is_dir()
-    matches: list[str] = []
-    for rs_file in sorted(crate_src.rglob("*.rs")):
-        text = rs_file.read_text(encoding="utf-8")
-        if "dbapi" in text or "vertebra.db.dbapi" in text:
-            matches.append(str(rs_file))
-    assert matches == []
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(

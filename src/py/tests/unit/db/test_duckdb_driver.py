@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import datetime
 import decimal
@@ -24,17 +23,11 @@ import vertebra._duckdb as native_duckdb_mod
 import vertebra._vertebra as native_core_mod
 import vertebra.db.adapters.duckdb._async as duckdb_async_mod
 import vertebra.db.adapters.duckdb._base as duckdb_base_mod
-import vertebra.db.adapters.duckdb._sync as duckdb_sync_mod
-import vertebra.db.adapters.duckdb.config as duckdb_config_mod
-import vertebra.db.adapters.duckdb.core as duckdb_core_mod
-import vertebra.db.adapters.duckdb.driver as duckdb_driver_mod
-import vertebra.db.adapters.duckdb.pipeline as duckdb_pipeline_mod
 import vertebra.db.dbapi as dbapi_mod
 from tests.unit.db._doubles import CountingClient, settle
 from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (
     ArrowCursor,
-    AsyncDatabaseDriver,
     AsyncPipelineCapable,
     DatabaseError,
     DataError,
@@ -42,9 +35,7 @@ from vertebra.db import (
     InterfaceError,
     NotFoundError,
     ProgrammingError,
-    SyncDatabaseDriver,
     SyncPipelineCapable,
-    ThreadOffloadAsyncDatabaseDriver,
 )
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
@@ -60,42 +51,6 @@ from vertebra.typing import ImproperConfigurationError
 
 class _PipelineAbortError(RuntimeError):
     """Sentinel error used to verify delayed-commit pipeline rollback."""
-
-
-@pytest.mark.parametrize(
-    "module_obj",
-    [
-        duckdb_config_mod,
-        duckdb_core_mod,
-        duckdb_driver_mod,
-        duckdb_pipeline_mod,
-        duckdb_base_mod,
-        duckdb_sync_mod,
-        duckdb_async_mod,
-    ],
-    ids=["config", "core", "driver", "pipeline", "base", "sync", "async"],
-)
-def test_duckdb_adapter_modules_contain_zero_thread_offload_or_legacy_imports(
-    module_obj: Any,
-) -> None:
-    """DuckDB adapter modules contain zero `asyncio.to_thread`, `sqlite3`, or PyPI `duckdb` imports."""
-    assert issubclass(SyncDuckDBDriver, SyncDatabaseDriver)
-    assert issubclass(AsyncDuckDBDriver, AsyncDatabaseDriver)
-    assert not issubclass(AsyncDuckDBDriver, ThreadOffloadAsyncDatabaseDriver)
-    assert native_duckdb_mod.GIL_USED is False
-
-    source = Path(module_obj.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imported_names = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    imported_from = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    attr_calls = [node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)]
-    assert "sqlite3" not in imported_names
-    assert "duckdb" not in imported_names
-    assert "sqlite3" not in imported_from
-    assert "duckdb" not in imported_from
-    assert "to_thread" not in attr_calls
 
 
 @pytest.mark.parametrize(

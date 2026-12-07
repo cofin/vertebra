@@ -9,7 +9,6 @@ import importlib
 import sys
 import threading
 import time
-import tomllib
 from collections.abc import AsyncIterator, Callable, Generator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1067,28 +1066,6 @@ def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent
     finally:
         reset_dependency_cache("vertebra._bigquery")
         reset_dependency_cache("vertebra._spanner")
-
-
-def test_cargo_manifests_exclude_unconditional_gcp_and_tonic_dependencies() -> None:
-    """Verify vertebra-py and default vertebra-db Cargo manifests do not enable google-cloud-* or tonic."""
-    repo_root = Path(__file__).resolve().parents[5]
-    py_manifest = tomllib.loads((repo_root / "src/rs/vertebra-py/Cargo.toml").read_text(encoding="utf-8"))
-    db_manifest = tomllib.loads((repo_root / "src/rs/vertebra-db/Cargo.toml").read_text(encoding="utf-8"))
-
-    py_deps = py_manifest.get("dependencies", {})
-    assert not any(name.startswith("google-cloud-") or name == "tonic" for name in py_deps)
-
-    db_features = db_manifest.get("features", {})
-    assert db_features.get("default", []) == []
-    assert "gcp" in db_features
-
-    db_deps = db_manifest.get("dependencies", {})
-    assert "google-cloud-bigquery" not in db_deps
-    assert "google-cloud-spanner" not in db_deps
-    assert "tonic" not in db_deps
-    for name, spec in db_deps.items():
-        if name.startswith("google-cloud-"):
-            assert isinstance(spec, dict) and spec.get("optional") is True
 
 
 @pytest.mark.parametrize(

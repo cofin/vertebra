@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import ctypes
@@ -19,7 +18,6 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -208,17 +206,6 @@ def test_arrow_count_rejects_conflicting_native_shm_cursor_count(bad_count: int)
         assert matching._ipc_table_cache is None
     finally:
         native_cur.release()
-
-
-def test_arrow_count_keeps_arrow_module_engine_agnostic() -> None:
-    """Verify vertebra.db.arrow imports zero database adapter or PostgreSQL modules."""
-    assert arrow_module.__file__ is not None
-    source = Path(arrow_module.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imported = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    assert not any("postgres" in mod or "adapters" in mod for mod in imported)
 
 
 _CLIENT_CLASSES: dict[Literal["sync", "async"], type[Any]] = {

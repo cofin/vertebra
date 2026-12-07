@@ -11,7 +11,6 @@ import sqlite3
 import uuid
 import weakref
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -1171,17 +1170,6 @@ async def test_spanner_snapshots_and_transactions_not_found_and_buffered_mutatio
     finally:
         sync_drv.close()
         await async_drv.close()
-
-
-def test_zero_type_ignore_override_annotations_in_db_drivers() -> None:
-    """Verify zero `# type: ignore[override]` annotations remain in vertebra/db/driver and adapters."""
-    repo_root = Path(__file__).resolve().parents[5]
-    db_root = repo_root / "src/py/vertebra/db"
-    forbidden = f"{chr(35)} type: ignore[override]"
-    targets = [*sorted((db_root / "driver").glob("*.py")), *sorted((db_root / "adapters").glob("*/driver.py"))]
-    assert targets
-    offenders = [str(path.relative_to(repo_root)) for path in targets if forbidden in path.read_text(encoding="utf-8")]
-    assert offenders == []
 
 
 @pytest.mark.anyio

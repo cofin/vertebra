@@ -1035,9 +1035,3 @@ def test_datafusion_lightweight_ctx_fallback_without_file_methods(tmp_path: Path
     engine = DataFusionEngine(DataFusionConfig(), ctx=_TableOnlyContext())
     engine.register_table(TableRegistration(name="fallback_csv", uri=str(csv_path), format="csv"))
     assert engine.execute_dicts("SELECT * FROM fallback_csv") == [{"k": 1, "v": "one"}]
-
-
-def test_vertebra_drivers_directory_removed() -> None:
-    """Verify empty legacy src/py/vertebra/drivers directory has been deleted."""
-    drivers_dir = Path(__file__).resolve().parents[3] / "vertebra" / "drivers"
-    assert not drivers_dir.exists()

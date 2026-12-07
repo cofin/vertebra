@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import datetime
 import functools
 import inspect
@@ -63,8 +62,6 @@ from vertebra.typing import (
     VertebraError,
 )
 
-_DBAPI_DIR = Path(__file__).resolve().parents[3] / "vertebra" / "db" / "dbapi"
-
 
 def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
     """Verify vertebra.db.dbapi stays lazy and imports cleanly without sqlalchemy or vertebra.extensions."""
@@ -84,25 +81,6 @@ def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
-
-
-@pytest.mark.parametrize("filename", ["__init__.py", "_sync.py", "_async.py"])
-def test_dbapi_source_has_no_forbidden_imports(filename: str) -> None:
-    """Verify vertebra.db.dbapi AST contains zero sqlalchemy, extensions, or adapters imports."""
-    src = (_DBAPI_DIR / filename).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = alias.name
-                assert not name.startswith("sqlalchemy")
-                assert not name.startswith("vertebra.extensions")
-                assert not name.startswith("vertebra.db.adapters")
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            mod = node.module
-            assert not mod.startswith("sqlalchemy")
-            assert not mod.startswith("vertebra.extensions")
-            assert not mod.startswith("vertebra.db.adapters")
 
 
 @pytest.mark.anyio

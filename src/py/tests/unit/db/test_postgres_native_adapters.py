@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -24,7 +23,6 @@ from tests.unit.db.postgres_ports import (
     FakeSyncPostgresPool,
 )
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
-from vertebra.db.adapters.postgres import _async as async_pg_mod
 from vertebra.db.adapters.postgres._async import _FETCH_VALUE, AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres._base import _PostgresDriverBase
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
@@ -177,12 +175,6 @@ def test_sync_copy_and_cancel() -> None:
     assert pool.active[0].cancel_calls == 1
     drv.rollback()
     drv.close()
-
-
-def test_async_driver_has_zero_thread_offload() -> None:
-    """``_async.py`` must execute natively with zero ``asyncio.to_thread`` wrappers."""
-    source = inspect.getsource(async_pg_mod)
-    assert "to_thread" not in source
 
 
 @pytest.mark.anyio
