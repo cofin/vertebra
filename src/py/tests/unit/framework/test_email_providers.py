@@ -14,7 +14,7 @@ from typing import Any, cast
 import pytest
 
 import vertebra.framework.email.ses as ses_mod
-from tests.unit.framework.queue_test_doubles import FakeRedisStreamClient
+from tests.unit.framework._queue_doubles import FakeRedisStreamClient
 from vertebra import Vertebra
 from vertebra.framework.di import Provider
 from vertebra.framework.email import (

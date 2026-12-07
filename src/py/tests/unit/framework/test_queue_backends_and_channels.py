@@ -23,7 +23,7 @@ import vertebra.framework.queues._resp as resp_queue_mod
 import vertebra.framework.queues._sql as sql_queue_mod
 import vertebra.framework.queues.redis as redis_queue_mod
 import vertebra.framework.queues.valkey as valkey_queue_mod
-from tests.unit.framework.queue_test_doubles import (
+from tests.unit.framework._queue_doubles import (
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
     InMemoryAsyncRESPQueueStoreDriver,

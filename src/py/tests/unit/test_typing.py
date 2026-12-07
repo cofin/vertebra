@@ -254,7 +254,7 @@ def test_storage_integrity_error_hierarchy_and_separation_from_db() -> None:
 
 def test_pyproject_typing_and_coverage_policy() -> None:
     """Verify pyright pin, strict mypy overrides, and explicit coverage omissions in pyproject.toml."""
-    repo_root = pathlib.Path(__file__).resolve().parents[5]
+    repo_root = pathlib.Path(__file__).resolve().parents[4]
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
 
     lint_deps = pyproject["dependency-groups"]["lint"]

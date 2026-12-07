@@ -74,9 +74,9 @@ sources:
   - id: src-framework-router-py
     resource: src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
-  - id: src-tests-unit-codegen-test-codegen-extractor-py
-    resource: src/py/tests/unit/codegen/test_codegen_extractor.py
-    title: "Python implementation module (src/py/tests/unit/codegen/test_codegen_extractor.py)"
+  - id: src-tests-unit-build-codegen-test-codegen-extractor-py
+    resource: src/py/tests/unit/build/codegen/test_codegen_extractor.py
+    title: "Python implementation module (src/py/tests/unit/build/codegen/test_codegen_extractor.py)"
 ---
 
 # Route Codegen Targets & Inertia v3 Middleware
@@ -153,7 +153,7 @@ A [native route](../../../../../docs/usage/frontend-and-ssr.md#inertia-v3) await
 
 `InertiaConfig` fields are listed in [Routing & App](../../domains/framework/routing-and-app.md).
 
-Provenance sources: [^src-build-codegen-typescript-py], [^src-build-codegen-manifest-py], [^src-build-codegen-zod-py], [^src-build-codegen-valibot-py], [^src-build-codegen-openapi-py], [^src-build-codegen-protobuf-py], [^src-build-codegen-procedures-py], [^src-framework-router-py], [^src-tests-unit-codegen-test-codegen-extractor-py].
+Provenance sources: [^src-build-codegen-typescript-py], [^src-build-codegen-manifest-py], [^src-build-codegen-zod-py], [^src-build-codegen-valibot-py], [^src-build-codegen-openapi-py], [^src-build-codegen-protobuf-py], [^src-build-codegen-procedures-py], [^src-framework-router-py], [^src-tests-unit-build-codegen-test-codegen-extractor-py].
 
 [^src-build-codegen-init-py]: `src/py/vertebra/build/codegen/__init__.py` — Python implementation module (src/py/vertebra/build/codegen/__init__.py).
 [^src-build-codegen-ir-py]: `src/py/vertebra/build/codegen/_ir.py` — Python implementation module (src/py/vertebra/build/codegen/_ir.py).
@@ -170,4 +170,4 @@ Provenance sources: [^src-build-codegen-typescript-py], [^src-build-codegen-mani
 [^src-framework-inertia-init-py]: `src/py/vertebra/framework/inertia/__init__.py` — Python implementation module (src/py/vertebra/framework/inertia/__init__.py).
 [^src-framework-ssr-init-py]: `src/py/vertebra/framework/ssr/__init__.py` — SSR clients and `render_page_shell` HTML shell renderer.
 [^src-framework-router-py]: `src/py/vertebra/framework/_router.py` — Python implementation module (src/py/vertebra/framework/_router.py).
-[^src-tests-unit-codegen-test-codegen-extractor-py]: `src/py/tests/unit/codegen/test_codegen_extractor.py` — Python implementation module (src/py/tests/unit/codegen/test_codegen_extractor.py).
+[^src-tests-unit-build-codegen-test-codegen-extractor-py]: `src/py/tests/unit/build/codegen/test_codegen_extractor.py` — Python implementation module (src/py/tests/unit/build/codegen/test_codegen_extractor.py).

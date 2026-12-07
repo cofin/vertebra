@@ -21,7 +21,7 @@ from litestar_queues.events import EventHistoryExtraColumn
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
 
-from tests.unit.framework.queue_test_doubles import StatefulAsyncQueueStore
+from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
 from vertebra._vertebra import ShmQueueRing
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation
 from vertebra.extensions.litestar.queues import (

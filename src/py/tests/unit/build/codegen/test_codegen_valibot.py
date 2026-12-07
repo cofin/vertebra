@@ -18,7 +18,7 @@ from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import encode_json
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
+_REPO_ROOT = Path(__file__).resolve().parents[6]
 _CLIENT_NODE_MODULES = _REPO_ROOT / "src" / "ts" / "vertebra-client" / "node_modules"
 _LOCAL_TSC = _CLIENT_NODE_MODULES / ".bin" / "tsc"
 _LOCAL_VALIBOT = _CLIENT_NODE_MODULES / "valibot"
