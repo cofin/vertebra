@@ -673,13 +673,8 @@ impl PostgresConnection {
                 "PostgreSQL connection is closed".to_string(),
             ));
         }
-        match read_message(&mut self.stream, &mut self.read_buf, deadline).await {
-            Ok(msg) => Ok(msg),
-            Err(err) => {
-                self.mark_closed();
-                Err(err)
-            }
-        }
+        let res = read_message(&mut self.stream, &mut self.read_buf, deadline).await;
+        self.close_on_err(res)
     }
 
     /// Encode and flush a single simple `Query` (`'Q'`) command frame without consuming backend replies,
@@ -744,11 +739,7 @@ impl PostgresConnection {
             }),
         };
         self.write_buf.clear();
-        if let Err(err) = write_res {
-            self.mark_closed();
-            return Err(err);
-        }
-        Ok(())
+        self.close_on_err(write_res)
     }
 
     /// Borrow the underlying [`TransportStream`] when backed by TCP, TLS, or Unix transport.
@@ -794,6 +785,18 @@ impl PostgresConnection {
         self.standalone_cancel
             .in_exchange
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Mark the connection closed on error and propagate the error unchanged.
+    #[inline]
+    pub(crate) fn close_on_err<T>(
+        &mut self,
+        result: Result<T, PostgresError>,
+    ) -> Result<T, PostgresError> {
+        if result.is_err() {
+            self.mark_closed();
+        }
+        result
     }
 
     /// Return a typed [`PostgresCancelHandle`] targeting this physical connection.
@@ -938,19 +941,15 @@ impl PostgresConnection {
         &mut self,
         body: &ParameterStatusBody,
     ) -> Result<(), PostgresError> {
-        let name = body
-            .name()
-            .map_err(|e| {
-                self.mark_closed();
+        let name = self
+            .close_on_err(body.name().map_err(|e| {
                 PostgresError::Protocol(format!("invalid ParameterStatus name UTF-8: {e}"))
-            })?
+            }))?
             .to_owned();
-        let val = body
-            .value()
-            .map_err(|e| {
-                self.mark_closed();
+        let val = self
+            .close_on_err(body.value().map_err(|e| {
                 PostgresError::Protocol(format!("invalid ParameterStatus value UTF-8: {e}"))
-            })?
+            }))?
             .to_owned();
         self.apply_parameter_status_kv(name, val);
         Ok(())
@@ -981,19 +980,15 @@ impl PostgresConnection {
         &mut self,
         body: &NotificationResponseBody,
     ) -> Result<(), PostgresError> {
-        let channel = body
-            .channel()
-            .map_err(|e| {
-                self.mark_closed();
+        let channel = self
+            .close_on_err(body.channel().map_err(|e| {
                 PostgresError::Protocol(format!("invalid NotificationResponse channel UTF-8: {e}"))
-            })?
+            }))?
             .to_owned();
-        let payload = body
-            .message()
-            .map_err(|e| {
-                self.mark_closed();
+        let payload = self
+            .close_on_err(body.message().map_err(|e| {
                 PostgresError::Protocol(format!("invalid NotificationResponse payload UTF-8: {e}"))
-            })?
+            }))?
             .to_owned();
         self.dispatch_notification(body.process_id(), channel, payload);
         Ok(())
@@ -1262,12 +1257,10 @@ impl PostgresConnection {
                     )));
                 }
                 self.write_buf.clear();
-                if let Err(err) = self.stream.flush().await {
-                    self.mark_closed();
-                    return Err(PostgresError::Transport(format!(
-                        "portal reset Close(P) flush failed: {err}"
-                    )));
-                }
+                let flush_res = self.stream.flush().await.map_err(|err| {
+                    PostgresError::Transport(format!("portal reset Close(P) flush failed: {err}"))
+                });
+                self.close_on_err(flush_res)?;
                 self.drain_to_ready_for_query().await?;
             }
         }
@@ -1354,13 +1347,8 @@ impl PostgresConnection {
         deadline: Option<Instant>,
     ) -> Result<(), PostgresError> {
         loop {
-            let msg = match read_message(&mut self.stream, &mut self.read_buf, deadline).await {
-                Ok(m) => m,
-                Err(err) => {
-                    self.mark_closed();
-                    return Err(err);
-                }
-            };
+            let msg = read_message(&mut self.stream, &mut self.read_buf, deadline).await;
+            let msg = self.close_on_err(msg)?;
             match msg {
                 Message::DataRow(_)
                 | Message::CopyData(_)
@@ -1386,13 +1374,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     return Ok(());
                 }
@@ -1454,26 +1437,20 @@ impl PostgresConnection {
 
             match msg {
                 Message::RowDescription(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_row_description(&body, &self.parameters)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        let res = collector.handle_row_description(&body, &self.parameters);
+                        self.close_on_err(res)?;
                     }
                 }
                 Message::DataRow(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_data_row(&body)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_data_row(&body))?;
                     }
                 }
                 Message::CommandComplete(body) => {
-                    let tag = body.tag().map_err(|e| {
-                        self.mark_closed();
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    })?;
+                    }))?;
                     if tag.starts_with("ALTER ")
                         || tag.starts_with("DROP ")
                         || tag.starts_with("CREATE ")
@@ -1484,24 +1461,16 @@ impl PostgresConnection {
                         self.statement_descriptions.clear();
                         self.statement_cache.invalidate_all();
                     }
-                    if let Err(err) = collector.handle_command_complete(tag) {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                 }
                 Message::EmptyQueryResponse => {
-                    if let Err(err) = collector.handle_empty_query() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_empty_query())?;
                 }
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(server_err) => collector.handle_error_response(server_err),
-                    Err(err) => {
-                        self.mark_closed();
-                        return Err(err);
-                    }
-                },
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    collector.handle_error_response(server_err);
+                }
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
@@ -1513,13 +1482,8 @@ impl PostgresConnection {
                     self.standalone_cancel
                         .in_exchange
                         .store(false, std::sync::atomic::Ordering::Release);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     match collector.finish(status) {
                         Ok(results) => return Ok(results),
@@ -1650,31 +1614,19 @@ impl PostgresConnection {
 
             match msg {
                 Message::ParseComplete => {
-                    if let Err(err) = collector.handle_parse_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_parse_complete())?;
                 }
                 Message::ParameterDescription(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_parameter_description(&body)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_parameter_description(&body))?;
                     }
                 }
                 Message::BindComplete => {
-                    if let Err(err) = collector.handle_bind_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_bind_complete())?;
                 }
                 Message::RowDescription(body) => {
                     if !collector.has_error() {
-                        if let Err(err) = collector.handle_row_description(&body) {
-                            self.mark_closed();
-                            return Err(err);
-                        }
+                        self.close_on_err(collector.handle_row_description(&body))?;
                         if !collector.portal_columns().is_empty()
                             && let Some(cb) = on_columns_opt.take()
                             && let Err(err) = cb(collector.portal_columns())
@@ -1684,11 +1636,8 @@ impl PostgresConnection {
                     }
                 }
                 Message::NoData => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_no_data()
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_no_data())?;
                     }
                 }
                 Message::DataRow(body) => {
@@ -1706,20 +1655,16 @@ impl PostgresConnection {
                     }
                 }
                 Message::CommandComplete(body) => {
-                    let tag = body.tag().map_err(|e| {
-                        self.mark_closed();
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    })?;
+                    }))?;
                     if !collector.has_error()
                         && let Some(cb) = on_columns_opt.take()
                         && let Err(err) = cb(collector.portal_columns())
                     {
                         collector.handle_error(err);
                     }
-                    if let Err(err) = collector.handle_command_complete(tag) {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                     command_tag = Some(tag.to_owned());
                 }
                 Message::EmptyQueryResponse => {
@@ -1729,20 +1674,15 @@ impl PostgresConnection {
                     {
                         collector.handle_error(err);
                     }
-                    if let Err(err) = collector.handle_empty_query() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_empty_query())?;
                     command_tag = Some(String::new());
                 }
                 Message::CloseComplete => {}
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(server_err) => collector.handle_error_response(server_err),
-                    Err(err) => {
-                        self.mark_closed();
-                        return Err(err);
-                    }
-                },
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    collector.handle_error_response(server_err);
+                }
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
@@ -1752,13 +1692,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     let desc = collector.prepared_description();
                     match collector.finish(status) {
@@ -1895,42 +1830,27 @@ impl PostgresConnection {
 
             match msg {
                 Message::ParseComplete => {
-                    if let Err(err) = collector.handle_parse_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_parse_complete())?;
                 }
                 Message::ParameterDescription(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_parameter_description(&body)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_parameter_description(&body))?;
                     }
                 }
                 Message::BindComplete => {
-                    if let Err(err) = collector.handle_bind_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_bind_complete())?;
                 }
                 Message::RowDescription(body) => {
                     if !collector.has_error() {
                         row_ctx = Arc::new(crate::codecs::CodecContext::from_parameters(
                             &self.parameters,
                         ));
-                        if let Err(err) = collector.handle_row_description(&body) {
-                            self.mark_closed();
-                            return Err(err);
-                        }
+                        self.close_on_err(collector.handle_row_description(&body))?;
                     }
                 }
                 Message::NoData => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_no_data()
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_no_data())?;
                     }
                 }
                 Message::DataRow(body) => {
@@ -1945,10 +1865,13 @@ impl PostgresConnection {
                         let buffer = body.buffer();
                         let mut ranges = body.ranges();
                         let mut owned_row = Vec::with_capacity(cols.len());
-                        while let Some(range_opt) = ranges.next().map_err(|e| {
-                            self.mark_closed();
-                            PostgresError::Protocol(format!("malformed DataRow field range: {e}"))
-                        })? {
+                        while let Some(range_opt) =
+                            self.close_on_err(ranges.next().map_err(|e| {
+                                PostgresError::Protocol(format!(
+                                    "malformed DataRow field range: {e}"
+                                ))
+                            }))?
+                        {
                             owned_row.push(crate::metadata::OwnedTextField {
                                 bytes: range_opt.map(|r| buffer[r].to_vec()),
                             });
@@ -1965,45 +1888,29 @@ impl PostgresConnection {
                     }
                 }
                 Message::CommandComplete(body) => {
-                    let tag = body.tag().map_err(|e| {
-                        self.mark_closed();
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    })?;
-                    affected_rows = match crate::query::parse_command_tag_affected_rows(tag) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
-                    if let Err(err) = collector.handle_command_complete(tag) {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    }))?;
+                    affected_rows =
+                        self.close_on_err(crate::query::parse_command_tag_affected_rows(tag))?;
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                     command_tag = Some(tag.to_owned());
                 }
                 Message::EmptyQueryResponse => {
-                    if let Err(err) = collector.handle_empty_query() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_empty_query())?;
                     affected_rows = 0;
                     command_tag = Some(String::new());
                 }
                 Message::CloseComplete => {}
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(server_err) => {
-                        if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
-                            self.statement_cache.invalidate_all();
-                            self.statement_descriptions.clear();
-                        }
-                        collector.handle_error_response(server_err);
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
+                        self.statement_cache.invalidate_all();
+                        self.statement_descriptions.clear();
                     }
-                    Err(err) => {
-                        self.mark_closed();
-                        return Err(err);
-                    }
-                },
+                    collector.handle_error_response(server_err);
+                }
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
@@ -2013,13 +1920,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     let desc = collector.prepared_description();
                     let portal_cols = collector.portal_columns().to_vec();
@@ -2170,24 +2072,18 @@ impl PostgresConnection {
 
             match msg {
                 Message::BindComplete => {
-                    if let Err(err) = collector.handle_bind_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_bind_complete())?;
                 }
                 Message::DataRow(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_data_row(&body, &ctx, &self.type_catalog)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        let res = collector.handle_data_row(&body, &ctx, &self.type_catalog);
+                        self.close_on_err(res)?;
                     }
                 }
                 Message::CommandComplete(body) => {
-                    let tag = body.tag().map_err(|e| {
-                        self.mark_closed();
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    })?;
+                    }))?;
                     if tag.starts_with("ALTER ")
                         || tag.starts_with("DROP ")
                         || tag.starts_with("CREATE ")
@@ -2198,33 +2094,23 @@ impl PostgresConnection {
                         self.statement_descriptions.clear();
                         self.statement_cache.invalidate_all();
                     }
-                    if let Err(err) = collector.handle_command_complete(tag) {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                 }
                 Message::EmptyQueryResponse => {
-                    if let Err(err) = collector.handle_empty_query() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_empty_query())?;
                 }
                 Message::CloseComplete if pending_closes > 0 => {
                     pending_closes -= 1;
                 }
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(server_err) => {
-                        if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
-                            self.statement_cache.invalidate_all();
-                            self.statement_descriptions.clear();
-                        }
-                        collector.handle_error_response(server_err);
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
+                        self.statement_cache.invalidate_all();
+                        self.statement_descriptions.clear();
                     }
-                    Err(err) => {
-                        self.mark_closed();
-                        return Err(err);
-                    }
-                },
+                    collector.handle_error_response(server_err);
+                }
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
@@ -2234,13 +2120,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     match collector.finish(status) {
                         Ok(res) => return Ok(res),
@@ -2424,38 +2305,27 @@ impl PostgresConnection {
         &mut self,
         msg: Message,
         exchange: &mut LoopCachedExchange,
-    ) -> Option<Result<crate::result::QueryResult, PostgresError>> {
+    ) -> Result<Option<crate::result::QueryResult>, PostgresError> {
         match msg {
             Message::BindComplete => {
-                if let Some(collector) = exchange.collector.as_mut()
-                    && let Err(err) = collector.handle_bind_complete()
-                {
-                    self.mark_closed();
-                    return Some(Err(err));
+                if let Some(collector) = exchange.collector.as_mut() {
+                    self.close_on_err(collector.handle_bind_complete())?;
                 }
-                None
+                Ok(None)
             }
             Message::DataRow(body) => {
                 if let Some(collector) = exchange.collector.as_mut()
                     && !collector.has_error()
-                    && let Err(err) =
-                        collector.handle_data_row(&body, &exchange.ctx, &self.type_catalog)
                 {
-                    self.mark_closed();
-                    return Some(Err(err));
+                    let res = collector.handle_data_row(&body, &exchange.ctx, &self.type_catalog);
+                    self.close_on_err(res)?;
                 }
-                None
+                Ok(None)
             }
             Message::CommandComplete(body) => {
-                let tag = match body.tag() {
-                    Ok(tag) => tag,
-                    Err(e) => {
-                        self.mark_closed();
-                        return Some(Err(PostgresError::Protocol(format!(
-                            "invalid CommandComplete tag UTF-8: {e}"
-                        ))));
-                    }
-                };
+                let tag = self.close_on_err(body.tag().map_err(|e| {
+                    PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
+                }))?;
                 if tag.starts_with("ALTER ")
                     || tag.starts_with("DROP ")
                     || tag.starts_with("CREATE ")
@@ -2466,72 +2336,51 @@ impl PostgresConnection {
                     self.statement_descriptions.clear();
                     self.statement_cache.invalidate_all();
                 }
-                if let Some(collector) = exchange.collector.as_mut()
-                    && let Err(err) = collector.handle_command_complete(tag)
-                {
-                    self.mark_closed();
-                    return Some(Err(err));
+                if let Some(collector) = exchange.collector.as_mut() {
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                 }
-                None
+                Ok(None)
             }
             Message::EmptyQueryResponse => {
-                if let Some(collector) = exchange.collector.as_mut()
-                    && let Err(err) = collector.handle_empty_query()
-                {
-                    self.mark_closed();
-                    return Some(Err(err));
+                if let Some(collector) = exchange.collector.as_mut() {
+                    self.close_on_err(collector.handle_empty_query())?;
                 }
-                None
+                Ok(None)
             }
-            Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                Ok(server_err) => {
-                    if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
-                        self.statement_cache.invalidate_all();
-                        self.statement_descriptions.clear();
-                    }
-                    if let Some(collector) = exchange.collector.as_mut() {
-                        collector.handle_error_response(server_err);
-                    }
-                    None
+            Message::ErrorResponse(body) => {
+                let server_err = self.close_on_err(crate::query::parse_error_response(&body))?;
+                if statements::is_statement_invalidation_sqlstate(&server_err.sqlstate) {
+                    self.statement_cache.invalidate_all();
+                    self.statement_descriptions.clear();
                 }
-                Err(err) => {
-                    self.mark_closed();
-                    Some(Err(err))
+                if let Some(collector) = exchange.collector.as_mut() {
+                    collector.handle_error_response(server_err);
                 }
-            },
-            Message::NoticeResponse(_) => None,
+                Ok(None)
+            }
+            Message::NoticeResponse(_) => Ok(None),
             Message::ParameterStatus(body) => {
                 exchange.saw_session_change = true;
-                if let Err(err) = self.handle_parameter_status_frame(&body) {
-                    return Some(Err(err));
-                }
-                None
+                self.handle_parameter_status_frame(&body)?;
+                Ok(None)
             }
             Message::NotificationResponse(body) => {
                 exchange.saw_session_change = true;
-                if let Err(err) = self.handle_notification_frame(&body) {
-                    return Some(Err(err));
-                }
-                None
+                self.handle_notification_frame(&body)?;
+                Ok(None)
             }
             Message::ReadyForQuery(body) => {
                 self.set_exchange_state(ExchangeState::Idle);
-                let status = match TransactionStatus::from_wire_tag(body.status()) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        self.mark_closed();
-                        return Some(Err(err));
-                    }
-                };
+                let status = self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                 self.set_transaction_status_from_wire(status);
                 let Some(collector) = exchange.collector.take() else {
                     self.mark_closed();
-                    return Some(Err(PostgresError::Protocol(
+                    return Err(PostgresError::Protocol(
                         "cached extended query collector already consumed".to_string(),
-                    )));
+                    ));
                 };
                 match collector.finish(status) {
-                    Ok(res) => Some(Ok(res)),
+                    Ok(res) => Ok(Some(res)),
                     Err(err) => {
                         if matches!(
                             err,
@@ -2539,15 +2388,15 @@ impl PostgresConnection {
                         ) {
                             self.mark_closed();
                         }
-                        Some(Err(err))
+                        Err(err)
                     }
                 }
             }
             _ => {
                 self.mark_closed();
-                Some(Err(PostgresError::Protocol(
+                Err(PostgresError::Protocol(
                     "unexpected backend message frame during cached extended query".to_string(),
-                )))
+                ))
             }
         }
     }
@@ -2560,17 +2409,17 @@ impl PostgresConnection {
     ) -> LoopReadStep {
         loop {
             loop {
-                match crate::query::parse_buffered_message(&mut self.read_buf) {
+                let parsed = crate::query::parse_buffered_message(&mut self.read_buf);
+                match self.close_on_err(parsed) {
                     Ok(Some(msg)) => {
-                        if let Some(done) = self.apply_loop_cached_message(msg, exchange) {
+                        if let Some(done) =
+                            self.apply_loop_cached_message(msg, exchange).transpose()
+                        {
                             return LoopReadStep::Done(done);
                         }
                     }
                     Ok(None) => break,
-                    Err(err) => {
-                        self.mark_closed();
-                        return LoopReadStep::Done(Err(err));
-                    }
+                    Err(err) => return LoopReadStep::Done(Err(err)),
                 }
             }
 
@@ -2616,8 +2465,8 @@ impl PostgresConnection {
             .await?;
         loop {
             let msg = self.read_command_frame().await?;
-            if let Some(done) = self.apply_loop_cached_message(msg, &mut exchange) {
-                return done.map(|res| (res, exchange.saw_session_change));
+            if let Some(res) = self.apply_loop_cached_message(msg, &mut exchange)? {
+                return Ok((res, exchange.saw_session_change));
             }
         }
     }
@@ -2726,75 +2575,48 @@ impl PostgresConnection {
 
             match msg {
                 Message::ParseComplete => {
-                    if let Err(err) = collector.handle_parse_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_parse_complete())?;
                 }
                 Message::ParameterDescription(body) => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_parameter_description(&body)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_parameter_description(&body))?;
                     }
                 }
                 Message::BindComplete => {
-                    if let Err(err) = collector.handle_bind_complete() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_bind_complete())?;
                 }
                 Message::RowDescription(body) => {
                     if !collector.has_error() {
                         row_ctx = crate::codecs::CodecContext::from_parameters(&self.parameters);
-                        if let Err(err) = collector.handle_row_description(&body) {
-                            self.mark_closed();
-                            return Err(err);
-                        }
+                        self.close_on_err(collector.handle_row_description(&body))?;
                     }
                 }
                 Message::NoData => {
-                    if !collector.has_error()
-                        && let Err(err) = collector.handle_no_data()
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        self.close_on_err(collector.handle_no_data())?;
                     }
                 }
                 Message::DataRow(body) => {
-                    if !collector.has_error()
-                        && let Err(err) =
-                            collector.handle_data_row(&body, &row_ctx, &self.type_catalog)
-                    {
-                        self.mark_closed();
-                        return Err(err);
+                    if !collector.has_error() {
+                        let res = collector.handle_data_row(&body, &row_ctx, &self.type_catalog);
+                        self.close_on_err(res)?;
                     }
                 }
                 Message::CommandComplete(body) => {
-                    let tag = body.tag().map_err(|e| {
-                        self.mark_closed();
+                    let tag = self.close_on_err(body.tag().map_err(|e| {
                         PostgresError::Protocol(format!("invalid CommandComplete tag UTF-8: {e}"))
-                    })?;
-                    if let Err(err) = collector.handle_command_complete(tag) {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    }))?;
+                    self.close_on_err(collector.handle_command_complete(tag))?;
                 }
                 Message::EmptyQueryResponse => {
-                    if let Err(err) = collector.handle_empty_query() {
-                        self.mark_closed();
-                        return Err(err);
-                    }
+                    self.close_on_err(collector.handle_empty_query())?;
                 }
                 Message::CloseComplete => {}
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(server_err) => collector.handle_error_response(server_err),
-                    Err(err) => {
-                        self.mark_closed();
-                        return Err(err);
-                    }
-                },
+                Message::ErrorResponse(body) => {
+                    let server_err =
+                        self.close_on_err(crate::query::parse_error_response(&body))?;
+                    collector.handle_error_response(server_err);
+                }
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
@@ -2804,13 +2626,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.mark_closed();
-                            return Err(err);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     match collector.finish(status) {
                         Ok(res) => return Ok(res),
@@ -2873,12 +2690,11 @@ impl PostgresConnection {
                     let overall = body.format();
                     let mut col_formats = Vec::new();
                     let mut iter = body.column_formats();
-                    while let Some(fmt) = iter.next().map_err(|e| {
-                        self.mark_closed();
+                    while let Some(fmt) = self.close_on_err(iter.next().map_err(|e| {
                         PostgresError::Protocol(format!(
                             "malformed CopyOutResponse column_formats: {e}"
                         ))
-                    })? {
+                    }))? {
                         col_formats.push(fmt);
                     }
                     if overall != 1 || col_formats.iter().any(|&f| f != 1) {
@@ -2908,17 +2724,12 @@ impl PostgresConnection {
                             .to_string(),
                     ));
                 }
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(srv) => {
-                        if pre_err.is_none() {
-                            pre_err = Some(PostgresError::Server(srv));
-                        }
+                Message::ErrorResponse(body) => {
+                    let srv = self.close_on_err(crate::query::parse_error_response(&body))?;
+                    if pre_err.is_none() {
+                        pre_err = Some(PostgresError::Server(srv));
                     }
-                    Err(e) => {
-                        self.mark_closed();
-                        return Err(e);
-                    }
-                },
+                }
                 Message::RowDescription(_)
                 | Message::DataRow(_)
                 | Message::CommandComplete(_)
@@ -2934,13 +2745,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            self.mark_closed();
-                            return Err(e);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     if let Some(err) = pre_err {
                         return Err(err);
@@ -3020,24 +2826,18 @@ impl PostgresConnection {
         let mut pre_err: Option<PostgresError> = None;
         let mut unexpected_non_copy = false;
         loop {
-            let msg = match self.read_command_frame().await {
-                Ok(m) => m,
-                Err(err) => {
-                    self.mark_closed();
-                    return Err(err);
-                }
-            };
+            let msg = self.read_command_frame().await;
+            let msg = self.close_on_err(msg)?;
             match msg {
                 Message::CopyInResponse(body) => {
                     let overall = body.format();
                     let mut col_formats = Vec::new();
                     let mut iter = body.column_formats();
-                    while let Some(fmt) = iter.next().map_err(|e| {
-                        self.mark_closed();
+                    while let Some(fmt) = self.close_on_err(iter.next().map_err(|e| {
                         PostgresError::Protocol(format!(
                             "malformed CopyInResponse column_formats: {e}"
                         ))
-                    })? {
+                    }))? {
                         col_formats.push(fmt);
                     }
                     if overall != 1 || col_formats.iter().any(|&f| f != 1) {
@@ -3074,17 +2874,12 @@ impl PostgresConnection {
                             .to_string(),
                     ));
                 }
-                Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                    Ok(srv) => {
-                        if pre_err.is_none() {
-                            pre_err = Some(PostgresError::Server(srv));
-                        }
+                Message::ErrorResponse(body) => {
+                    let srv = self.close_on_err(crate::query::parse_error_response(&body))?;
+                    if pre_err.is_none() {
+                        pre_err = Some(PostgresError::Server(srv));
                     }
-                    Err(e) => {
-                        self.mark_closed();
-                        return Err(e);
-                    }
-                },
+                }
                 Message::RowDescription(_)
                 | Message::DataRow(_)
                 | Message::CommandComplete(_)
@@ -3100,13 +2895,8 @@ impl PostgresConnection {
                 }
                 Message::ReadyForQuery(body) => {
                     self.set_exchange_state(ExchangeState::Idle);
-                    let status = match TransactionStatus::from_wire_tag(body.status()) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            self.mark_closed();
-                            return Err(e);
-                        }
-                    };
+                    let status =
+                        self.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                     self.set_transaction_status_from_wire(status);
                     if started_owned_tx && status != TransactionStatus::Idle {
                         let _ = self.rollback().await;
@@ -6453,12 +6243,12 @@ async fn setup_named_portal_on_conn(
         )));
     }
     conn.write_buf.clear();
-    if let Err(err) = conn.stream.flush().await {
-        conn.mark_closed();
-        return Err(PostgresError::Transport(format!(
-            "open_portal flush failed: {err}"
-        )));
-    }
+    let flush_res = conn
+        .stream
+        .flush()
+        .await
+        .map_err(|err| PostgresError::Transport(format!("open_portal flush failed: {err}")));
+    conn.close_on_err(flush_res)?;
 
     let mut collector = crate::extended::ExtendedQueryCollector::new(
         resolved.parameters.len(),
@@ -6470,63 +6260,38 @@ async fn setup_named_portal_on_conn(
     let mut custom_oids_to_discover: Vec<u32> = Vec::new();
 
     loop {
-        let msg = match read_message(&mut conn.stream, &mut conn.read_buf, None).await {
-            Ok(m) => m,
-            Err(err) => {
-                conn.mark_closed();
-                return Err(err);
-            }
-        };
+        let msg = read_message(&mut conn.stream, &mut conn.read_buf, None).await;
+        let msg = conn.close_on_err(msg)?;
 
         match msg {
             Message::ParseComplete => {
-                if let Err(err) = collector.handle_parse_complete() {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                conn.close_on_err(collector.handle_parse_complete())?;
             }
             Message::ParameterDescription(body) => {
-                if !collector.has_error()
-                    && let Err(err) = collector.handle_parameter_description(&body)
-                {
-                    conn.mark_closed();
-                    return Err(err);
+                if !collector.has_error() {
+                    conn.close_on_err(collector.handle_parameter_description(&body))?;
                 }
             }
             Message::BindComplete => {
-                if let Err(err) = collector.handle_bind_complete() {
-                    conn.mark_closed();
-                    return Err(err);
-                }
+                conn.close_on_err(collector.handle_bind_complete())?;
             }
             Message::RowDescription(body) => {
-                if !collector.has_error()
-                    && let Err(err) = collector.handle_row_description(&body)
-                {
-                    conn.mark_closed();
-                    return Err(err);
+                if !collector.has_error() {
+                    conn.close_on_err(collector.handle_row_description(&body))?;
                 }
             }
             Message::NoData => {
-                if !collector.has_error()
-                    && let Err(err) = collector.handle_no_data()
-                {
-                    conn.mark_closed();
-                    return Err(err);
+                if !collector.has_error() {
+                    conn.close_on_err(collector.handle_no_data())?;
                 }
             }
-            Message::ErrorResponse(body) => match crate::query::parse_error_response(&body) {
-                Ok(server_err) => {
-                    if portal_err.is_none() {
-                        portal_err = Some(PostgresError::Server(server_err.clone()));
-                    }
-                    collector.handle_error_response(server_err);
+            Message::ErrorResponse(body) => {
+                let server_err = conn.close_on_err(crate::query::parse_error_response(&body))?;
+                if portal_err.is_none() {
+                    portal_err = Some(PostgresError::Server(server_err.clone()));
                 }
-                Err(err) => {
-                    conn.mark_closed();
-                    return Err(err);
-                }
-            },
+                collector.handle_error_response(server_err);
+            }
             Message::NoticeResponse(_) => {}
             Message::ParameterStatus(body) => {
                 conn.handle_parameter_status_frame(&body)?;
@@ -6536,13 +6301,7 @@ async fn setup_named_portal_on_conn(
             }
             Message::ReadyForQuery(body) => {
                 conn.set_exchange_state(ExchangeState::Idle);
-                let status = match TransactionStatus::from_wire_tag(body.status()) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        conn.mark_closed();
-                        return Err(err);
-                    }
-                };
+                let status = conn.close_on_err(TransactionStatus::from_wire_tag(body.status()))?;
                 conn.set_transaction_status_from_wire(status);
                 if let Some(err) = portal_err {
                     return Err(err);
