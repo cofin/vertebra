@@ -231,13 +231,9 @@ rs-test:                                            ## Run Rust tests (all featu
 	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 	echo "${OK} Rust tests passed"
 
-.PHONY: _dev-and-stubtest
-_dev-and-stubtest: dev
-	@$(MAKE) stubtest
-
 .PHONY: py-test
-py-test: _dev-and-stubtest                          ## Run Python tests
-	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -v
+py-test:                                            ## Run Python tests against already-built native extensions
+	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -q
 	@echo "${OK} Python tests passed"
 
 .PHONY: stubtest
@@ -425,7 +421,7 @@ review-route:                                       ## Route changed files to ow
 	@BASE=$${BASE:-origin/main}; uv run --no-sync python -m tools.scripts.review_setup route --base "$$BASE"
 
 .PHONY: check
-check: lint test coverage                           ## Everything: lint, type check, all tests, coverage
+check: dev lint rs-test ts-test coverage            ## Everything: build dev extensions, lint, Rust and TS tests, Python coverage
 
 
 # =============================================================================
