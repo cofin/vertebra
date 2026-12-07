@@ -42,6 +42,7 @@ from vertebra.framework.di import (
 )
 from vertebra.framework.params import FromQuery, SkipValidation
 from vertebra.framework.params._markers import _SkipValidation
+from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.typing import VertebraError
 
 
@@ -775,3 +776,136 @@ def test_provider_plan_has_params_precomputed_for_all_param_kinds() -> None:
     assert registry.get_plan("seed_user").has_params is True
     assert registry.get_plan("query_user").has_params is True
     assert registry.get_plan("default_user").has_params is True
+
+
+@pytest.mark.anyio
+async def test_di_container_topological_resolution_and_cycle_detection() -> None:
+    """Verify DIRegistry topological compilation, app/request scopes, and cycle detection."""
+    calls = 0
+
+    def provide_config() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return {"env": "prod"}
+
+    async def provide_service(config: NamedDependency[dict[str, str]]) -> str:
+        return f"svc:{config['env']}"
+
+    registry = DIRegistry(
+        {
+            "config": Provider(provide_config, key="config", scope="app"),
+            "service": Provider(provide_service, key="service", scope="request"),
+        }
+    ).freeze()
+    assert registry.topological_order == ("config", "service")
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as req_ctx,
+    ):
+        assert await req_ctx.solve("service") == "svc:prod"
+        assert await req_ctx.solve("service") == "svc:prod"
+    assert calls == 1
+
+    def provide_a(b: NamedDependency[Any]) -> Any:
+        return b
+
+    def provide_b(a: NamedDependency[Any]) -> Any:
+        return a
+
+    cycle_registry = DIRegistry()
+    cycle_registry.register(Provider(provide_a, key="a", scope="handler"))
+    cycle_registry.register(Provider(provide_b, key="b", scope="handler"))
+    with pytest.raises(CircularDependencyError, match="Circular dependency"):
+        cycle_registry.freeze()
+
+
+@pytest.mark.anyio
+async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None:
+    """Verify type-indexed DI resolution, Dependency markers, sync/async generator teardown, and uncached providers."""
+    events: list[str] = []
+
+    class DbConfig(msgspec.Struct, frozen=True, gc=False):
+        dsn: str = "sqlite:///:memory:"
+
+    class SyncSession:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+    class AsyncSession:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+    def provide_sync_session(cfg: Annotated[DbConfig, Dependency("replica_cfg")]) -> Iterator[SyncSession]:
+        events.append("sync_enter")
+        try:
+            yield SyncSession(cfg.dsn)
+        finally:
+            events.append("sync_exit")
+
+    async def provide_async_session(cfg: TypeDependency[DbConfig]) -> AsyncIterator[AsyncSession]:
+        events.append("async_enter")
+        try:
+            yield AsyncSession(cfg.dsn)
+        finally:
+            events.append("async_exit")
+
+    counter = 0
+
+    def provide_uncached_id() -> int:
+        nonlocal counter
+        counter += 1
+        return counter
+
+    registry = DIRegistry(
+        [
+            Provider.value(DbConfig(dsn="postgres://primary"), key=DbConfig, scope="app"),
+            Provider.value(DbConfig(dsn="postgres://replica"), key="replica_cfg", scope="app"),
+            Provider(provide_sync_session, key=SyncSession, kind="type", scope="request"),
+            Provider(provide_async_session, key=AsyncSession, kind="type", scope="request"),
+            Provider(provide_uncached_id, key="uncached_id", scope="handler"),
+        ]
+    ).freeze()
+
+    with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as sync_scope,
+    ):
+        s1 = sync_scope.solve_sync(SyncSession)
+        s2 = sync_scope.solve_sync(SyncSession)
+        assert s1 is s2
+        assert s1.dsn == "postgres://replica"
+        with DIContext(registry, "handler", parent=sync_scope) as h1:
+            t1 = h1.solve_sync("uncached_id")
+            assert h1.solve_sync("uncached_id") == t1
+        with DIContext(registry, "handler", parent=sync_scope) as h2:
+            t2 = h2.solve_sync("uncached_id")
+        assert (t1, t2) == (1, 2)
+        assert "sync_exit" not in events
+    assert events == ["sync_enter", "sync_exit"]
+
+    events.clear()
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as async_scope,
+    ):
+        a1 = await async_scope.solve(AsyncSession)
+        a2 = await async_scope.solve(AsyncSession)
+        assert a1 is a2
+        assert a1.dsn == "postgres://primary"
+        assert "async_exit" not in events
+    assert events == ["async_enter", "async_exit"]
+
+    rpc = ProcedureRouter(
+        dependencies={
+            "primary": Provider.value(DbConfig(dsn="postgres://rpc-primary"), key="primary", scope="request")
+        },
+        di_registry=registry,
+    )
+
+    @rpc.query()
+    async def read_dsn(cfg: Annotated[DbConfig, Dependency("primary")]) -> str:
+        return cfg.dsn
+
+    assert isinstance(read_dsn, Procedure)
+    assert await rpc.call("read_dsn") == "postgres://rpc-primary"
+    await rpc.aclose()

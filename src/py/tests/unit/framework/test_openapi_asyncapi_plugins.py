@@ -25,6 +25,7 @@ from vertebra.framework.asyncapi import (
 )
 from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import NamedDependency, TypeDependency
+from vertebra.framework.htmx import HTMXRequest, HTMXResponse
 from vertebra.framework.openapi import (
     ElementsDocsConfig,
     OpenAPIConfig,
@@ -34,6 +35,7 @@ from vertebra.framework.openapi import (
     render_elements_html,
     render_rapidoc_html,
 )
+from vertebra.framework.ssr import SSRFrame
 
 
 class RequestContext(msgspec.Struct):
@@ -433,3 +435,81 @@ def test_elements_and_rapidoc_html_honor_offline_flag(offline: bool) -> None:
     else:
         assert "unpkg.com/@stoplight/elements" in elements_html
         assert "unpkg.com/rapidoc" in rapidoc_html
+
+
+class ItemSchema(msgspec.Struct, frozen=True, gc=False):
+    """Sample msgspec schema for OpenAPI 3.1.0 generation."""
+
+    id: int
+    name: str
+
+
+def test_htmx_ssr_openapi_and_asyncapi() -> None:
+    """Verify HTMXRequest/HTMXResponse, SSRFrame, OpenAPI 3.1.0, and AsyncAPI 3.0.0 builders."""
+    hx_req = HTMXRequest.from_headers({"HX-Request": "true", "HX-Target": "main-panel"})
+    assert hx_req.is_htmx is True
+    assert hx_req.target == "main-panel"
+
+    hx_resp = HTMXResponse(html="<div>Updated</div>", reswap="outerHTML", trigger={"saved": True})
+    headers = hx_resp.to_headers()
+    assert headers["HX-Reswap"] == "outerHTML"
+    assert headers["HX-Trigger"] == '{"saved":true}'
+
+    ssr_frame = SSRFrame.encode("Dashboard", {"count": 3})
+    assert int.from_bytes(ssr_frame[:4], "big") == len(ssr_frame) - 4
+
+    oa = OpenAPISpecBuilder()
+    oa.add_operation("/items", "GET", summary="List items", response_schema=ItemSchema, tags=("items",))
+    oa_doc = oa.build()
+    assert oa_doc["openapi"] == "3.1.0"
+    assert "ItemSchema" in oa_doc["components"]["schemas"]
+
+    aa = AsyncAPISpecBuilder()
+    aa.add_channel("orders", AsyncChannelDef(address="/ws/orders", protocol="ws"))
+    aa_doc = aa.build()
+    assert aa_doc["asyncapi"] == "3.0.0"
+    assert aa_doc["channels"]["orders"]["address"] == "/ws/orders"
+
+
+@pytest.mark.parametrize("docs_path", ["/docs", "/swagger"])
+def test_openapi_spec_builder_from_app_and_enable_docs(docs_path: str) -> None:
+    """Verify OpenAPISpecBuilder.from_app route inspection and Vertebra.enable_docs route handlers."""
+    app = Vertebra()
+
+    @app.get("/items")
+    def list_items() -> ItemSchema:
+        """List all available items."""
+        return ItemSchema(id=1, name="first")
+
+    builder = OpenAPISpecBuilder.from_app(app)
+    spec = builder.build()
+    assert "/items" in spec["paths"]
+    assert "get" in spec["paths"]["/items"]
+    assert spec["paths"]["/items"]["get"]["summary"] == "List all available items."
+    assert "ItemSchema" in spec["components"]["schemas"]
+
+    app.enable_docs(OpenAPIConfig(title="Store API", schema_path="/custom-openapi.json"))
+    route_paths = [r.path for r in app.routes]
+    assert "/custom-openapi.json" in route_paths
+    assert "/docs" in route_paths
+
+    docs_id = _make_handler_id("GET", docs_path)
+    docs_resp = app._handlers[docs_id]()
+    assert isinstance(docs_resp, Response)
+    assert docs_resp.status == 200
+    assert (b"content-type", b"text/html; charset=utf-8") in docs_resp.headers
+    assert b"<!DOCTYPE html>" in bytes(docs_resp.body) or b"<!doctype html>" in bytes(docs_resp.body).lower()
+
+
+def test_asyncapi_spec_builder_from_channels() -> None:
+    """Verify AsyncAPISpecBuilder.from_channels constructs valid AsyncAPI 3.0.0 documents."""
+    bus = ChannelBus()
+    bus._subscribed_channels.add("telemetry")
+    bus._subscribed_channels.add("alerts")
+
+    builder = AsyncAPISpecBuilder.from_channels(bus)
+    doc = builder.build()
+    assert doc["asyncapi"] == "3.0.0"
+    assert "telemetry" in doc["channels"]
+    assert "alerts" in doc["channels"]
+    assert doc["channels"]["telemetry"]["address"] == "/channels/telemetry"

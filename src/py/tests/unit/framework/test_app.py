@@ -1,6 +1,7 @@
 """Tests for Vertebra container, route registration, plugins, AppConfig, and handler ID stability."""
 
 import asyncio
+import importlib
 import importlib.resources
 import sys
 import time
@@ -14,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import vertebra
+import vertebra.framework as framework_pkg
 import vertebra.framework as vtb_framework
 from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
 from vertebra import (
@@ -1362,3 +1364,11 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
     assert decode_grpc_frame(grpc_resp.body, target_type=EchoOutput, format="application/grpc+json") == EchoOutput(
         reply="echo:hello"
     )
+
+
+@pytest.mark.parametrize("submodule_name", ["auth", "database", "realtime_auth", "storage", "vite"])
+def test_framework_package_lazy_submodule_exports(submodule_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """vertebra.framework resolves each lazy submodule name to that submodule through its module __getattr__."""
+    monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
+    assert submodule_name in framework_pkg.__all__
+    assert getattr(framework_pkg, submodule_name) is importlib.import_module(f"vertebra.framework.{submodule_name}")

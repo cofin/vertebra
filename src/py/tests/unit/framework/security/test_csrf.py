@@ -1,0 +1,166 @@
+"""Unit tests for CsrfMiddleware token signing, header/cookie verification, and path exclusions."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from tests.unit.framework.security._security_doubles import _CSRF_SECRET, _status_route
+from vertebra._vertebra import Request
+from vertebra.framework._app import Vertebra
+from vertebra.framework.security import (
+    CsrfConfig,
+    CsrfMiddleware,
+    PermissionDeniedError,
+    SecurityConfig,
+    SecurityPlugin,
+)
+
+_CSRF_EXCLUDES = ("/webhook", "/hooks/*")
+
+
+def _csrf_route(path: str = "/submit") -> tuple[CsrfMiddleware, Any]:
+    """Return the CSRF middleware of a SecurityPlugin app and the compiled spec of its POST route at path."""
+    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET, exclude_paths=_CSRF_EXCLUDES)))
+    spec = _status_route(Vertebra(plugins=[plugin]), "POST", path)
+    assert plugin.csrf_middleware is not None
+    return plugin.csrf_middleware, spec
+
+
+def _csrf_headers(middleware: CsrfMiddleware, templates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Fill ``{token}``, ``{other}``, and ``{foreign}`` in header templates.
+
+    ``token`` and ``other`` are two tokens issued by middleware; ``foreign`` is
+    a token signed under another secret.
+    """
+    values = {
+        "token": middleware.generate_token(),
+        "other": middleware.generate_token(),
+        "foreign": CsrfMiddleware(CsrfConfig(secret="another-secret")).generate_token(),
+    }
+    return [(name, template.format(**values)) for name, template in templates]
+
+
+@pytest.mark.parametrize(
+    "templates",
+    [
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf={token}")], id="matching-pair"),
+        pytest.param([("X-CSRF-Token", "{token}"), ("Cookie", "vtb_csrf={token}")], id="mixed-case-header-names"),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "theme=dark; vtb_csrf={token}; lang=en")],
+            id="cookie-among-others",
+        ),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", 'vtb_csrf="{token}"')], id="quoted-cookie-value"),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "theme=dark"), ("cookie", "vtb_csrf={token}")],
+            id="cookie-on-a-second-field-line",
+        ),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "no-separator; =orphan; vtb_csrf={token}")],
+            id="cookie-after-malformed-pairs",
+        ),
+    ],
+)
+def test_security_plugin_csrf_accepts_signed_matching_header_and_cookie(templates: list[tuple[str, str]]) -> None:
+    """The CSRF guard admits an unsafe request whose header and vtb_csrf cookie carry the same issued token."""
+    middleware, spec = _csrf_route()
+    request = Request.from_parts("POST", "/submit", b"{}", headers=_csrf_headers(middleware, templates))
+    assert spec.invoker(request) == {"status": "ok"}
+
+
+@pytest.mark.parametrize(
+    "templates",
+    [
+        pytest.param([], id="no-tokens"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf={other}")], id="mismatch"),
+        pytest.param([("x-csrf-token", "{token}")], id="header-without-cookie"),
+        pytest.param([("cookie", "vtb_csrf={token}")], id="cookie-without-header"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "csrf={token}")], id="cookie-under-another-name"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf_old={token}")], id="cookie-name-with-suffix"),
+        pytest.param([("x-csrf-token", "token-a"), ("cookie", "vtb_csrf=token-a")], id="unsigned-pair"),
+        pytest.param(
+            [("x-csrf-token", "nonce.signature"), ("cookie", "vtb_csrf=nonce.signature")],
+            id="unsigned-pair-with-separator",
+        ),
+        pytest.param(
+            [("x-csrf-token", "{foreign}"), ("cookie", "vtb_csrf={foreign}")], id="signed-under-another-secret"
+        ),
+        pytest.param([("x-csrf-token", "x{token}"), ("cookie", "vtb_csrf=x{token}")], id="altered-nonce"),
+        pytest.param([("x-csrf-token", "{token}0"), ("cookie", "vtb_csrf={token}0")], id="extended-signature"),
+        pytest.param([("x-csrf-token", "té"), ("cookie", "vtb_csrf=té")], id="non-ascii-pair"),
+        pytest.param([("x-csrf-token", "{token}é"), ("cookie", "vtb_csrf={token}é")], id="non-ascii-suffix"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", ";;;")], id="cookie-header-without-pairs"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf")], id="cookie-name-without-value"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "={token}")], id="cookie-value-without-name"),
+    ],
+)
+def test_security_plugin_csrf_rejects_unpaired_unsigned_or_malformed_tokens(templates: list[tuple[str, str]]) -> None:
+    """The CSRF guard answers 403 unless header and cookie carry the same token signed under the secret."""
+    middleware, spec = _csrf_route()
+    request = Request.from_parts("POST", "/submit", b"{}", headers=_csrf_headers(middleware, templates))
+    with pytest.raises(PermissionDeniedError) as exc_info:
+        spec.invoker(request)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/webhook", id="exact"),
+        pytest.param("/hooks/github", id="wildcard-child"),
+        pytest.param("/healthz", id="default-probe"),
+    ],
+)
+def test_security_plugin_csrf_skips_excluded_paths(path: str) -> None:
+    """Exact, wildcard, and SecurityConfig default exclusions bypass the CSRF guard."""
+    _, spec = _csrf_route(path)
+    assert spec.invoker(Request.from_parts("POST", path, b"{}")) == {"status": "ok"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/webhooks", id="sibling-of-exact"),
+        pytest.param("/webhook/admin", id="child-of-exact"),
+        pytest.param("/hooksmith", id="sibling-of-wildcard"),
+        pytest.param("/healthz-admin", id="sibling-of-default-probe"),
+    ],
+)
+def test_security_plugin_csrf_enforces_paths_sharing_a_prefix_with_exclusions(path: str) -> None:
+    """Paths that only share a prefix with an exclusion stay CSRF protected."""
+    _, spec = _csrf_route(path)
+    with pytest.raises(PermissionDeniedError):
+        spec.invoker(Request.from_parts("POST", path, b"{}"))
+
+
+@pytest.mark.parametrize(
+    ("header_token", "cookie_token"),
+    [
+        pytest.param("plain", "plain", id="unsigned-pair"),
+        pytest.param("té", "té", id="non-ascii-pair"),
+        pytest.param("\udc80", "\udc80", id="lone-surrogate-pair"),
+        pytest.param("", "", id="empty-pair"),
+    ],
+)
+def test_csrf_middleware_verify_request_refuses_tokens_it_did_not_issue(header_token: str, cookie_token: str) -> None:
+    """CsrfMiddleware.verify_request returns False for equal header and cookie values that carry no valid signature."""
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET))
+    assert csrf.verify_request("POST", {"x-csrf-token": header_token}, {"vtb_csrf": cookie_token}) is False
+
+
+def test_csrf_middleware_case_insensitive_header_and_binding() -> None:
+    """CsrfMiddleware matches headers case-insensitively and enforces optional session/principal binding."""
+    csrf = CsrfMiddleware(CsrfConfig(secret="super-secret-csrf-key"))
+    bound_token = csrf.generate_token(binding="session-42")
+    assert csrf.verify_request("POST", {"X-Csrf-Token": bound_token}, {"vtb_csrf": bound_token}, binding="session-42")
+    assert not csrf.verify_request(
+        "POST", {"X-Csrf-Token": bound_token}, {"vtb_csrf": bound_token}, binding="session-99"
+    )
+    assert not csrf.verify_request("POST", {"X-Csrf-Token": bound_token}, {"vtb_csrf": bound_token})
+
+    unbound_token = csrf.generate_token()
+    assert csrf.verify_request("POST", {"X-CSRF-TOKEN": unbound_token}, {"vtb_csrf": unbound_token})
+    assert not csrf.verify_request(
+        "POST", {"X-CSRF-TOKEN": unbound_token}, {"vtb_csrf": unbound_token}, binding="session-42"
+    )
