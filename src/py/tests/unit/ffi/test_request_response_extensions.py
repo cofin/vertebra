@@ -1,4 +1,4 @@
-"""Tests for PyO3 `Request` (`client`, `scheme`, `host`) and `Response.append_header` extensions."""
+"""Tests for PyO3 `Request` (`client`, `scheme`, `host`) and `Response` header mutation extensions."""
 
 from __future__ import annotations
 
@@ -89,3 +89,61 @@ def test_response_append_header_rejects_crlf_and_nul_values(bad_value: str) -> N
     resp = Response(200, b"ok")
     with pytest.raises(ValueError, match="CR, LF, or NUL"):
         resp.append_header("x-test", bad_value)
+
+
+def test_response_set_header_inserts_new_header() -> None:
+    """`Response.set_header` appends a new header when no matching name exists."""
+    resp = Response(200, b"ok", headers=[("content-type", "text/plain")])
+
+    resp.set_header("x-frame-options", "DENY")
+    resp.set_header(name="referrer-policy", value="no-referrer")
+
+    assert resp.headers == [
+        (b"content-type", b"text/plain"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+    ]
+
+
+def test_response_set_header_replaces_case_insensitively_and_collapses_duplicates() -> None:
+    """`Response.set_header` removes all ASCII case-insensitive matches before inserting."""
+    resp = Response(
+        200,
+        b"ok",
+        headers=[
+            ("Content-Security-Policy", "default-src 'none'"),
+            ("content-type", "text/html"),
+            ("content-security-policy", "script-src 'self'"),
+        ],
+    )
+
+    resp.set_header("Content-Security-Policy", "default-src 'self'; script-src 'nonce-abc'")
+
+    assert resp.headers == [
+        (b"content-type", b"text/html"),
+        (b"Content-Security-Policy", b"default-src 'self'; script-src 'nonce-abc'"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["", "bad\r\nname", "bad:name", "bad name", "bad\0name"],
+)
+def test_response_set_header_rejects_invalid_names(bad_name: str) -> None:
+    """`Response.set_header` rejects empty or syntactically invalid header names without mutating."""
+    resp = Response(200, b"ok", headers=[("x-existing", "1")])
+    with pytest.raises(ValueError, match="invalid header name"):
+        resp.set_header(bad_name, "value")
+    assert resp.headers == [(b"x-existing", b"1")]
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["ok\r\nX-Injected: 1", "line1\nline2", "line1\rline2", "null\0byte"],
+)
+def test_response_set_header_rejects_crlf_and_nul_values(bad_value: str) -> None:
+    """`Response.set_header` rejects CR, LF, and NUL bytes without removing existing headers."""
+    resp = Response(200, b"ok", headers=[("Content-Security-Policy", "default-src 'self'")])
+    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+        resp.set_header("content-security-policy", bad_value)
+    assert resp.headers == [(b"Content-Security-Policy", b"default-src 'self'")]
