@@ -119,7 +119,7 @@ type A2AMessageResponder = Callable[[Message, AgentContext], Awaitable[Message |
 
 def get_owner_key(context: AgentContext | None) -> str:
     """Derive caller ownership key from AgentContext identity."""
-    if context is not None and context.identity is not None:
+    if context is not None:
         key = context.identity.owner_key()
         if key:
             return key

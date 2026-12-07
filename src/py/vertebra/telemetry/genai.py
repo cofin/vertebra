@@ -109,7 +109,7 @@ def parse_w3c_trace_context(
                 if parsed is not None:
                     return parsed
 
-    if rpc_params and isinstance(rpc_params, Mapping):
+    if rpc_params:
         meta = rpc_params.get("_meta")
         if isinstance(meta, Mapping) and "traceparent" in meta:
             parsed = TraceContext.parse(str(meta["traceparent"]))

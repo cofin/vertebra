@@ -584,9 +584,12 @@ class ToolRegistry:
 
 def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
     """Build the MCP tool mapping for ``spec``."""
-    item: dict[str, Any] = {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
-    if spec.title is not None:
-        item["title"] = spec.title
+    item: dict[str, Any] = {
+        "name": spec.name,
+        "description": spec.description,
+        "inputSchema": spec.input_schema,
+        "title": spec.title,
+    }
     if spec.output_schema is not None:
         item["outputSchema"] = spec.output_schema
     annotations = spec.annotations.to_mcp_dict()

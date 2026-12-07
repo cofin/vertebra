@@ -24,7 +24,7 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
     from vertebra.extensions.litestar.config import VertebraConfig
 
@@ -161,39 +161,6 @@ def _get_handler_opt(handler: Any) -> dict[str, Any]:
     if _is_empty_sentinel(raw) or not isinstance(raw, dict):
         return {}
     return dict(raw)
-
-
-def _get_handler_exception_handlers(handler: Any) -> dict[Any, Any]:
-    if _supports_v2_layer_resolution(handler):
-        resolve_fn = getattr(handler, "resolve_exception_handlers", None)
-        if callable(resolve_fn):
-            return dict(cast("Mapping[Any, Any]", resolve_fn()))
-    raw = getattr(handler, "exception_handlers", None)
-    if _is_empty_sentinel(raw) or not isinstance(raw, dict):
-        return {}
-    return dict(raw)
-
-
-def _get_handler_request_class(handler: Any, app: Any) -> Any:
-    raw = getattr(handler, "request_class", None)
-    if not _is_empty_sentinel(raw):
-        return raw
-    if _supports_v2_layer_resolution(handler):
-        resolve_fn = getattr(handler, "resolve_request_class", None)
-        if callable(resolve_fn):
-            return resolve_fn()
-    return getattr(app, "request_class", None)
-
-
-def _get_handler_after_response(handler: Any) -> Any:
-    raw = getattr(handler, "after_response", None)
-    if not _is_empty_sentinel(raw):
-        return raw
-    if _supports_v2_layer_resolution(handler):
-        resolve_fn = getattr(handler, "resolve_after_response", None)
-        if callable(resolve_fn):
-            return resolve_fn()
-    return None
 
 
 def _rebuild_litestar_routing_trie(app: Any) -> None:

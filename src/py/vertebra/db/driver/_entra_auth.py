@@ -68,7 +68,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
 
     def __post_init__(self) -> None:
         """Validate Entra token provider configuration and initialize lock-backed cache state."""
-        margin: object = self.refresh_margin_seconds
+        margin: Any = self.refresh_margin_seconds
         if isinstance(margin, bool) or not isinstance(margin, int | float) or not math.isfinite(margin) or margin < 0:
             msg = f"refresh_margin_seconds must be a finite non-negative number, got {margin!r}"
             raise ImproperConfigurationError(msg)

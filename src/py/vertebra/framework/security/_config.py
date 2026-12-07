@@ -78,7 +78,7 @@ class RequestPathAudience:
 
     def __init__(self, origins: str | Sequence[str]) -> None:
         """Initialize with one or more strict ``https://host[:port]`` origins."""
-        raw: object = (origins,) if isinstance(origins, str) else origins
+        raw: Any = (origins,) if isinstance(origins, str) else origins
         if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Sequence) or not raw:
             msg = "RequestPathAudience requires at least one strict HTTPS origin"
             raise ValueError(msg)
@@ -190,7 +190,7 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
         """Validate that multiple IAP mechanisms declare distinct names and header names."""
         if self.iap is None:
             return
-        configs: tuple[object, ...] = (self.iap,) if isinstance(self.iap, IapConfig) else tuple(self.iap)
+        configs: tuple[Any, ...] = (self.iap,) if isinstance(self.iap, IapConfig) else tuple(self.iap)
         if not configs:
             msg = "SecurityConfig.iap sequence must contain at least one IapConfig"
             raise ValueError(msg)

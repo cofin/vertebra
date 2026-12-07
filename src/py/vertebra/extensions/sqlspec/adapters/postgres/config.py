@@ -163,7 +163,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
                 pool_config=dict(self.pool_config) if self.pool_config else None,
                 migration_config=dict(adapter.migration_config)
                 if isinstance(adapter.migration_config, Mapping)
-                else cast("Any", adapter.migration_config),
+                else adapter.migration_config,
                 driver_features=features,
                 extension_config=dict(adapter.extension_config),
                 observability_config=adapter.observability_config,
@@ -212,7 +212,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
                     if isinstance(overrides.get("migration_config"), Mapping)
                     else dict(adapter.migration_config)
                     if isinstance(adapter.migration_config, Mapping)
-                    else cast("Any", adapter.migration_config)
+                    else adapter.migration_config
                 ),
                 driver_features=merged_features,
                 extension_config=dict(overrides.get("extension_config", adapter.extension_config)),

@@ -585,8 +585,6 @@ class _BaseSHMBrokerTransport:
         if isinstance(target, tuple):
             return None, int(target[0]), int(target[1])
         if generation is not None:
-            if not isinstance(target, int | str):
-                raise ValueError(f"cannot resolve broker lease target: {target!r}")
             return None, int(target), int(generation)
         if isinstance(target, str):
             with self._lock:

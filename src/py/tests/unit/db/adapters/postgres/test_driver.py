@@ -65,11 +65,11 @@ from vertebra.db.adapters.postgres import (
     SyncPostgreSQLDriver,
 )
 from vertebra.db.adapters.postgres.options import build_native_client_options
+from vertebra.db.adapters.postgres.pipeline import _project_public_row
 from vertebra.db.adapters.postgres.types import (
     PgTemporal,
     PostgresPipelineOperation,
     PostgresQueryResult,
-    _project_public_row,
 )
 from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
 from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig

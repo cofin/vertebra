@@ -110,7 +110,7 @@ def _normalize_msgpack_enc_value(value: Any) -> Any:
     return normalize_fallback_value(value, format_name="MessagePack")
 
 
-def _normalize_msgpack_dec_value(target_type: type[Any], value: Any) -> Any:
+def _normalize_msgpack_dec_value(target_type: Any, value: Any) -> Any:
     """Decode non-native MessagePack values into target types."""
     if isinstance(target_type, type):
         if issubclass(target_type, pathlib.PurePath):

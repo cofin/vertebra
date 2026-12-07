@@ -326,7 +326,7 @@ def _prepare_flask_kwargs(
                     kwargs[compiled.body_param_name] = req.decode_pydantic_json(compiled.body_type)
                 else:
                     kwargs[compiled.body_param_name] = req.decode_msgspec(compiled.body_type)
-        elif isinstance(request_or_environ, dict):
+        else:
             wsgi_inp = request_or_environ.get("wsgi.input")
             if isinstance(wsgi_inp, WsgiInput):
                 if compiled.body_is_pydantic and compiled.body_type is not None:

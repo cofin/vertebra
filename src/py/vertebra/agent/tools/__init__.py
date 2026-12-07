@@ -9,7 +9,7 @@ from functools import wraps
 from typing import Any, get_type_hints
 
 from vertebra.agent.confirmation import ConfirmationGate
-from vertebra.agent.core import AgentContext, PermissionDeniedError, Tool, ToolExposure, ToolSpec
+from vertebra.agent.core import AgentContext, PermissionDeniedError, Tool, ToolExposure
 from vertebra.typing import ToolPolicyError, ToolProvider
 
 __all__ = ("build_tools",)
@@ -101,7 +101,4 @@ def _build_tool(
             raise PermissionDeniedError(str(exc)) from exc
 
     invoke.__dict__["__signature__"] = signature.replace(parameters=parameters)
-    tool_obj = Tool(invoke, name=name, exposure=exposure)
-    if not isinstance(tool_obj.spec, ToolSpec):
-        raise TypeError("Tool must expose a frozen ToolSpec")
-    return tool_obj
+    return Tool(invoke, name=name, exposure=exposure)

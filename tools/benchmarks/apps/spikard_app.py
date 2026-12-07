@@ -10,8 +10,13 @@ import os
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
-from spikard import Response, ServerConfig
-from spikard.app import App
+from vertebra.utils.module_loader import ensure_module
+
+_spikard: Any = ensure_module("spikard", install_package="spikard")
+_spikard_app: Any = ensure_module("spikard.app", install_package="spikard")
+Response = _spikard.Response
+ServerConfig = _spikard.ServerConfig
+App = _spikard_app.App
 
 app = App(
     config=ServerConfig(
@@ -48,25 +53,25 @@ async def hello() -> dict[str, str]:
 
 
 @_route("GET", "/plaintext")
-async def plaintext() -> Response:
+async def plaintext() -> Any:
     """Return plaintext response."""
     return Response(content=PLAINTEXT_BODY, headers={"content-type": "text/plain"})
 
 
 @_route("GET", "/b1k")
-async def b1k() -> Response:
+async def b1k() -> Any:
     """Return 1KB plaintext response."""
     return Response(content=BODY_1K, headers={"content-type": "text/plain"})
 
 
 @_route("GET", "/b10k")
-async def b10k() -> Response:
+async def b10k() -> Any:
     """Return 10KB plaintext response."""
     return Response(content=BODY_10K, headers={"content-type": "text/plain"})
 
 
 @_route("GET", "/b100k")
-async def b100k() -> Response:
+async def b100k() -> Any:
     """Return 100KB plaintext response."""
     return Response(content=BODY_100K, headers={"content-type": "text/plain"})
 
@@ -78,20 +83,20 @@ async def json_endpoint() -> dict[str, list[dict[str, Any]]]:
 
 
 @_route("POST", "/echo")
-async def echo(request: bytes) -> Response:
+async def echo(request: bytes) -> Any:
     """Echo POST body back as plaintext."""
     return Response(content=request.decode("utf-8"), headers={"content-type": "text/plain"})
 
 
 @_route("GET", "/io10")
-async def io10() -> Response:
+async def io10() -> Any:
     """Simulate a 10ms async sleep."""
     await asyncio.sleep(0.01)
     return Response(content="ok", headers={"content-type": "text/plain"})
 
 
 @_route("GET", "/health")
-async def health() -> Response:
+async def health() -> Any:
     """Return health check status."""
     return Response(content="ok", headers={"content-type": "text/plain"})
 

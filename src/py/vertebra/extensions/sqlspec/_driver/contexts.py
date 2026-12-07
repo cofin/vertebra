@@ -16,7 +16,17 @@ if TYPE_CHECKING:
 
     from sqlspec.core import StatementConfig
 
-__all__ = ("InitializedConnections",)
+__all__ = (
+    "InitializedConnections",
+    "_AdapterAsyncSessionContext",
+    "_AdapterSyncSessionContext",
+    "_NativeAsyncCursorContext",
+    "_NativeSyncCursorContext",
+    "_reset_connection_async",
+    "_reset_connection_sync",
+    "_rollback_connection_async",
+    "_rollback_connection_sync",
+)
 
 _logger = logging.getLogger(__name__)
 

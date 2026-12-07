@@ -197,7 +197,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        native: object = await self._require_client().select_to_arrow(sql, parameters)
+        native: Any = await self._require_client().select_to_arrow(sql, parameters)
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
     async def stream_arrow_batches(

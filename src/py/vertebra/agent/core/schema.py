@@ -580,9 +580,10 @@ class Tool:
         raw_exposure = exposure if exposure is not None else meta_dict.get("exposure")
         resolved_webmcp = bool(meta_dict.get("webmcp", False)) if webmcp is None else bool(webmcp)
         if raw_exposure is not None:
-            exposure_set: set[ToolExposure] = {
-                cast("ToolExposure", item) for item in raw_exposure if item in ("mcp", "webmcp", "a2a")
-            }
+            exposure_set: set[ToolExposure] = set()
+            for item in raw_exposure:
+                if item == "mcp" or item == "webmcp" or item == "a2a":
+                    exposure_set.add(item)
             if resolved_webmcp:
                 exposure_set.add("webmcp")
             resolved_exposure = frozenset(exposure_set)

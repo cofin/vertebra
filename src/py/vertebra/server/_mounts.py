@@ -42,6 +42,7 @@ __all__ = (
     "VALID_MOUNT_PROTOCOLS",
     "MountSpec",
     "WorkerStartupError",
+    "_build_mount_adapters",
     "build_mounted_app_from_env",
     "deserialize_mount_specs",
     "load_mounts_pyproject_config",

@@ -39,6 +39,7 @@ __all__ = (
     "BaseDatabaseConfig",
     "CommonDriverMixin",
     "DriverBroker",
+    "_cached_pid",
     "build_dialer_driver",
     "normalize_tls_profile",
 )

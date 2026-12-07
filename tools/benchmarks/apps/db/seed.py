@@ -51,15 +51,8 @@ def seed_sqlite_world_sync(db_target: str) -> None:
     is_uri = db_target.startswith("file:")
     conn = sqlite3.connect(db_target, uri=is_uri, timeout=5.0)
     try:
-        if db_target != ":memory:" and "mode=memory" not in db_target:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute(_SQLITE_CREATE_WORLD_SQL)
-        existing = int(conn.execute(_SQLITE_COUNT_WORLD_SQL).fetchone()[0])
-        if existing < WORLD_ROW_COUNT:
-            conn.executemany(_SQLITE_INSERT_WORLD_SQL, world_seed_rows())
-            conn.commit()
+        is_memory = db_target == ":memory:" or "mode=memory" in db_target
+        _seed_sqlite_connection_inline(conn, is_memory=is_memory)
     finally:
         conn.close()
 

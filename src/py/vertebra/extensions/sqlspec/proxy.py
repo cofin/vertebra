@@ -411,7 +411,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a StatementStack sequentially over the active proxy session lease."""
-        raw_stack: object = stack
+        raw_stack: Any = stack
         if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)
@@ -1139,7 +1139,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a StatementStack asynchronously over the active proxy session lease."""
-        raw_stack: object = stack
+        raw_stack: Any = stack
         if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)

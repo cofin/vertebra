@@ -406,7 +406,7 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
         max_abs = _F16_MAX if self.kind == "halfvec" else _F32_MAX
         need_float_copy = False
         for item in self.values:
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
+            if isinstance(item, bool):
                 msg = "PgVector elements must be finite int or float values (not bool)"
                 raise TypeError(msg)
             fval = float(item)
@@ -652,13 +652,6 @@ _REPLICATION_RECORD_KINDS: Final[frozenset[str]] = frozenset(
         "commit",
     }
 )
-
-
-def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
-    """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
-    if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
-        return row
-    return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
 
 
 def _validate_str(value: object, message: str) -> None:

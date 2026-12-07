@@ -210,7 +210,7 @@ class InterceptorsBinding:
         target = envelope["payload"]["name"]
         try:
             with anyio.fail_after(timeout_ms / 1000):
-                result: object = await maybe_await(item.invoke(envelope, context))
+                result: Any = await maybe_await(item.invoke(envelope, context))
         except TimeoutError as exc:
             raise JSONRPCException(JSONRPCError(code=-32000, message="Interceptor timed out")) from exc
         except Exception as exc:

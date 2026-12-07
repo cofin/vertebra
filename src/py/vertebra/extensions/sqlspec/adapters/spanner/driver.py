@@ -307,7 +307,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a ``StatementStack``, coalescing pure DML stacks into ``ExecuteBatchDml``."""
-        raw_stack: object = stack
+        raw_stack: Any = stack
         if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)
@@ -825,7 +825,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Asynchronously execute a ``StatementStack``, coalescing pure DML stacks into ``ExecuteBatchDml``."""
-        raw_stack: object = stack
+        raw_stack: Any = stack
         if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)

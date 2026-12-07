@@ -122,7 +122,7 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
             else:
                 result = await self._cursor.execute(operation, parameters)
             if not self.server_side:
-                description: object = self._cursor.description
+                description: Any = self._cursor.description
                 if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
@@ -137,7 +137,7 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
         async with self._adapt_connection._execute_mutex:
             result = await self._cursor.executemany(operation, seq_of_parameters)
             if not self.server_side:
-                description: object = self._cursor.description
+                description: Any = self._cursor.description
                 if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
@@ -265,6 +265,6 @@ class SQLAlchemyAsyncDBAPI(AsyncAdapt_dbapi_module):
             except Exception as error:
                 _logger.debug("SQLAlchemy async creator_fn failed", exc_info=True)
                 AsyncAdapt_vertebra_connection._handle_exception_no_connection(self, error)
-            return AsyncAdapt_vertebra_connection(self, cast("Any", async_conn))
+            return AsyncAdapt_vertebra_connection(self, async_conn)
         async_conn = self._module.connect(*args, **kwargs)
         return AsyncAdapt_vertebra_connection(self, cast("Any", async_conn))

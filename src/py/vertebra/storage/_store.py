@@ -147,7 +147,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         signing: SigningConfig | None = None,
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
     ) -> None:
-        raw_target: object = target
+        raw_target: Any = target
         if raw_target is None:
             msg = "Storage target configuration or URI is required"
             raise ImproperConfigurationError(msg)
@@ -179,7 +179,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         self._scheme = scheme
         self._options = merged_opts
         self._signer: _ObjectStoreSigner | None = _ObjectStoreSigner(self, signing) if signing is not None else None
-        self._gcp_token_cache = token_cache
+        self._gcp_token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = token_cache
         self._backfill_options_from_signing()
         self._local_root: Path | None = None
         if self._scheme in {"file", "local"}:
@@ -845,7 +845,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         _native_instance: Any = None,
     ) -> None:
-        raw_cache: object = token_cache
+        raw_cache: Any = token_cache
         if raw_cache is not None and not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
             msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
             raise ImproperConfigurationError(msg)
@@ -1457,7 +1457,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         _native_instance: Any = None,
     ) -> None:
-        raw_cache: object = token_cache
+        raw_cache: Any = token_cache
         if raw_cache is not None and not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
             msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
             raise ImproperConfigurationError(msg)

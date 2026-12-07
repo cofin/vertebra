@@ -375,7 +375,7 @@ _lint-fix: ts-lint
 	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 	@echo "${INFO} Running type checks (Mypy & Pyright)..."
 	@uv run --no-sync mypy $(PY_TYPE_PATHS)
-	@uv run --no-sync pyright src/py/vertebra
+	@uv run --no-sync pyright
 	@echo "${INFO} Checking optional extras parity and package metadata..."
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
@@ -397,7 +397,7 @@ lint-py:                                            ## Check Python lint, format
 	@uv run --no-sync ruff check $(PY_LINT_PATHS)
 	@uv run --no-sync ruff format --check $(PY_LINT_PATHS)
 	@uv run --no-sync mypy $(PY_TYPE_PATHS)
-	@uv run --no-sync pyright src/py/vertebra
+	@uv run --no-sync pyright
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
 

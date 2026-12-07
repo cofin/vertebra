@@ -43,6 +43,8 @@ __all__ = (
     "RESPStreamQueueBackend",
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
+    "_BaseRESPStreamAdapter",
+    "_BaseSyncRESPStreamAdapter",
 )
 
 logger = logging.getLogger(__name__)

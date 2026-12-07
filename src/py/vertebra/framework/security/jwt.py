@@ -78,7 +78,7 @@ class JWTAuthGuard:
         ``issuer`` and ``audience`` set the expected values for this call and
         default to the ones the guard was constructed with.
         """
-        raw_token: object = token
+        raw_token: Any = token
         if not isinstance(raw_token, str) or not raw_token.strip():
             msg = "JWT token must be a non-empty string"
             raise ValueError(msg)
@@ -290,7 +290,7 @@ class JWKSVerifier:
         return (now - self._last_refresh_attempt) >= self._config.min_refresh_interval_seconds
 
     def _prepare_token_lookup(self, token: str) -> tuple[str, str | None, Any]:
-        raw_token: object = token
+        raw_token: Any = token
         if not isinstance(raw_token, str) or not raw_token.strip():
             msg = "JWT token must be a non-empty string"
             raise ValueError(msg)
@@ -447,7 +447,7 @@ class JWKSVerifier:
         return _principal_from_claims(claims)
 
 
-def _extract_bearer_token(header_value: str | None, *, scheme: str = "bearer") -> str | None:
+def _extract_bearer_token(header_value: object, *, scheme: str = "bearer") -> str | None:
     """Extract the token from an Authorization header matching ``scheme``, or return None."""
     if not header_value or not isinstance(header_value, str):
         return None

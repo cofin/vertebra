@@ -25,7 +25,6 @@ from vertebra.db.adapters.postgres.types import (
     PostgresPipelineOperation,
     PostgresPipelineOutcome,
     PostgresValue,
-    _project_public_row,
 )
 from vertebra.db.driver import DataError, InterfaceError
 
@@ -186,7 +185,8 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         if isinstance(parameters, Mapping):
             msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
             raise InterfaceError(msg)
-        if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
+        raw_parameters: Any = parameters
+        if isinstance(raw_parameters, (str, bytes, bytearray, memoryview)) or not isinstance(raw_parameters, Sequence):
             msg = "Pipeline parameters must be a non-string Sequence or None"
             raise InterfaceError(msg)
         return sql, tuple(parameters)
@@ -555,6 +555,13 @@ def _snapshot_outer_parameter(param: object) -> PostgresValue | PgParameter:
         snap_inner = _snapshot_sql_value(param.value, frozenset({id(param)}))
         return PgParameter(value=snap_inner, type_oid=param.type_oid)
     return _snapshot_sql_value(param, frozenset())
+
+
+def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
+    """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
+    if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
+        return row
+    return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
 
 
 def _project_pipeline_outcomes(

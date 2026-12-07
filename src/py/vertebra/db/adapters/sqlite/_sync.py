@@ -29,19 +29,20 @@ __all__ = ("SyncSQLiteDriver",)
 class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver[SQLiteConfig]):
     """Synchronous SQLite WAL driver backed by native `vertebra._sqlite.SyncSQLiteClient`."""
 
-    __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml", "cursor")
+    if TYPE_CHECKING:
+        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
+
+        def cursor(self, *, lazy_begin: bool = False) -> SyncSQLiteCursor:
+            """Return a native synchronous SQLite cursor bound to this driver."""
+            ...
+    else:
+        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml", "cursor")
 
     _client: SyncSQLiteClient | None
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
     _fetch_value: Callable[..., Any]
     _run_dml: Callable[..., tuple[int, int | None]]
-
-    if TYPE_CHECKING:
-
-        def cursor(self, *, lazy_begin: bool = False) -> SyncSQLiteCursor:
-            """Return a native synchronous SQLite cursor bound to this driver."""
-            ...
 
     def connect(self) -> Self:
         """Establish or reopen the native SQLite client connection."""
@@ -198,7 +199,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        native: object = self._require_client().select_to_arrow(sql, parameters)
+        native: Any = self._require_client().select_to_arrow(sql, parameters)
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
     def stream_arrow_batches(

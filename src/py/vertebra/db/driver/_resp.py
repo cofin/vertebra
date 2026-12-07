@@ -188,7 +188,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         cls_name = type(self).__name__
-        raw_profile: object = self.tls_profile
+        raw_profile: Any = self.tls_profile
         normalized_profile = raw_profile.strip().lower() if isinstance(raw_profile, str) else ""
         if normalized_profile not in {"compatible", "strict"}:
             raise ImproperConfigurationError(

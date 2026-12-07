@@ -115,7 +115,8 @@ class MemoryEventSource:
 
     def publish(self, event: EventOccurrence) -> bool:
         """Publish an event once per retention window, returning whether it was appended."""
-        if not event.event_id or event.timestamp.utcoffset() is None or not isinstance(event.data, dict):
+        raw_data: Any = event.data
+        if not event.event_id or event.timestamp.utcoffset() is None or not isinstance(raw_data, dict):
             msg = "Events require an ID, a timezone-aware timestamp, and an object payload"
             raise ValueError(msg)
         stored = deepcopy(event)

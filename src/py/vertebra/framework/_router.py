@@ -35,6 +35,7 @@ __all__ = (
     "Route",
     "Router",
     "TypeEncodersInput",
+    "_compile_path_extractor",
     "_make_handler_id",
     "delete",
     "extract_path_params",

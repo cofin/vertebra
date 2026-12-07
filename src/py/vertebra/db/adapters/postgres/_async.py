@@ -412,7 +412,7 @@ class AsyncPostgreSQLDriver(
                     await self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 with CancelScope(shield=True):
                     await self._release_pooled_client(client, evict=False)
             return max(cursor.rowcount, 0)
@@ -470,7 +470,7 @@ class AsyncPostgreSQLDriver(
                     await self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 with CancelScope(shield=True):
                     await self._release_pooled_client(client, evict=False)
             return PostgreSQLCore.arrow_result_to_cursor(result)
@@ -562,7 +562,7 @@ class AsyncPostgreSQLDriver(
                     await self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 with CancelScope(shield=True):
                     await self._release_pooled_client(client, evict=False)
             return inserted

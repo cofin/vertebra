@@ -352,7 +352,8 @@ def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tup
     if not icons:
         return ()
     resolved: list[MCPIcon] = []
-    for item in icons:
+    for raw_item in icons:
+        item: Any = raw_item
         if isinstance(item, MCPIcon):
             resolved.append(item)
         elif isinstance(item, Mapping):

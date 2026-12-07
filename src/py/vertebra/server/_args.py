@@ -32,7 +32,15 @@ from vertebra.framework.security import Principal, SecurityContext
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
 
-__all__ = ()
+__all__ = (
+    "_assemble_async_args",
+    "_bind_guard_param_readers",
+    "_build_default_route_registry",
+    "_build_no_di_flat_invoker",
+    "_build_sync_arg_resolver",
+    "_can_solve_subgraph_sync_fast",
+    "_compile_handler_param_plans",
+)
 
 _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset({Request, Vertebra, State, SecurityContext, Principal})
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})

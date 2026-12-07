@@ -25,7 +25,11 @@ from vertebra.utils.module_loader import import_optional
 if TYPE_CHECKING:
     from vertebra.storage._store import _BaseObjectStore
 
-__all__ = ("SigningConfig",)
+__all__ = (
+    "SigningConfig",
+    "_ObjectStoreSigner",
+    "_derive_signing_from_config",
+)
 
 
 class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import Request
 from vertebra.framework._exceptions import NotAuthorizedException
@@ -51,14 +51,14 @@ class OidcInvokerGuard:
         """Initialize the OIDC invoker guard with validated audiences, allowed emails, and issuers."""
         self._audiences = validate_strict_audiences(audience, label="OidcInvokerGuard.audience")
         normalized_emails = frozenset(emails)
-        raw_emails: frozenset[object] = normalized_emails
+        raw_emails: frozenset[Any] = normalized_emails
         if not raw_emails or any(
             not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in raw_emails
         ):
             msg = "OidcInvokerGuard.emails must be a non-empty set of valid email strings"
             raise ValueError(msg)
         normalized_issuers = tuple(dict.fromkeys(issuers))
-        raw_issuers: tuple[object, ...] = normalized_issuers
+        raw_issuers: tuple[Any, ...] = normalized_issuers
         if not raw_issuers or any(
             not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in raw_issuers
         ):

@@ -49,6 +49,13 @@ if TYPE_CHECKING:
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
+    "_await_async_item",
+    "_build_route_exception_context",
+    "_guard_native_coro",
+    "_has_custom_not_found",
+    "_submit_coerced",
+    "_submit_exception",
+    "_submit_with_before_send",
     "get_worker_executor",
     "shutdown_worker_executor",
 )

@@ -9,7 +9,27 @@ from urllib.parse import parse_qs, urlsplit
 
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
-__all__ = ("parse_url_scheme",)
+__all__ = (
+    "_capped_driver_keys",
+    "_capped_head_key",
+    "_capped_slot_key",
+    "_decode_capped_head",
+    "_decode_capped_reply",
+    "_decode_envelope",
+    "_encode_envelope",
+    "_encode_shm_key",
+    "_escape_redis_glob",
+    "_is_redis_int_error",
+    "_object_store_item_hex",
+    "_object_store_key",
+    "_object_store_ns_dir",
+    "_parse_int_bytes",
+    "_parse_shm_url",
+    "_resolve_px_ms",
+    "_validate_key_prefix",
+    "_validate_shm_config",
+    "parse_url_scheme",
+)
 
 _SHM_MAX_KEY_BYTES = 128
 _SHM_INLINE_MAX_VALUE_BYTES = 856

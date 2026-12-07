@@ -743,8 +743,6 @@ def _validate_a2a_version_headers(headers: Mapping[str, str]) -> None:
             f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
         )
     raw = matching[0] if matching else "0.3"
-    if not isinstance(raw, str):
-        raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
     if raw in _ACCEPTED_VERSIONS:
         return
     tokens = [part.strip() for part in raw.split(",")]

@@ -476,7 +476,7 @@ class SyncBrokerPool(Pool):
             if self._is_asyncio and not in_greenlet():
                 if isinstance(conn, _TerminableConnection) and callable(conn.terminate):
                     conn.terminate()
-                elif not (isinstance(conn, _CloseableConnection) and is_coroutine_callable(conn.close)):
+                elif not is_coroutine_callable(conn.close):
                     entry.close()
                 cast("Any", entry).dbapi_connection = None
                 return
@@ -652,11 +652,6 @@ class _HasLeaseId(Protocol):
 @runtime_checkable
 class _TerminableConnection(Protocol):
     def terminate(self) -> Any: ...
-
-
-@runtime_checkable
-class _CloseableConnection(Protocol):
-    def close(self) -> Any: ...
 
 
 def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:

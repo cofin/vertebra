@@ -159,7 +159,7 @@ class _BaseSHMSessionBroker:
         """Return a stable dictionary key for a lease object."""
         if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease)):
             return lease.lease_id
-        if isinstance(lease, _HasLeaseId) and isinstance(lease.lease_id, str):
+        if isinstance(lease, _HasLeaseId):
             return lease.lease_id
         if isinstance(lease, _HasSlotGeneration):
             return f"{lease.slot_index}:{lease.generation}"

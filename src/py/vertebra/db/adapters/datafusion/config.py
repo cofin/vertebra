@@ -66,11 +66,11 @@ class DataFusionConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         if mode != "in_process":
             msg = f"DataFusionConfig only supports mode='in_process', got {mode!r}"
             raise ImproperConfigurationError(msg)
-        target_partitions: object = self.target_partitions
+        target_partitions: Any = self.target_partitions
         if type(target_partitions) is bool or not isinstance(target_partitions, int) or target_partitions < 1:
             msg = "target_partitions must be an integer >= 1"
             raise ImproperConfigurationError(msg)
-        memory_limit_mb: object = self.memory_limit_mb
+        memory_limit_mb: Any = self.memory_limit_mb
         if type(memory_limit_mb) is bool or not isinstance(memory_limit_mb, int) or memory_limit_mb < 1:
             msg = "memory_limit_mb must be an integer >= 1"
             raise ImproperConfigurationError(msg)

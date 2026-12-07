@@ -266,7 +266,7 @@ class VertebraPlugin:
         if fastpath is not None:
             set_attached_fastpath(dyn_wsgi, fastpath)
         with contextlib.suppress(AttributeError, TypeError):
-            cast("Any", app).__vertebra_fastpath_attached__ = True
+            app.__vertebra_fastpath_attached__ = True
 
     def _wrap_wsgi_app(
         self,

@@ -502,7 +502,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate provider configuration and precompute resolved key, kind, and callable flags."""
-        scope: object = self.scope
+        scope: Any = self.scope
         if not isinstance(scope, str) or not scope:
             msg = f"Provider scope must be a non-empty string, got {scope!r}"
             raise DIRegistrationError(msg)
@@ -683,7 +683,7 @@ def provide(
     signature: inspect.Signature | None = None,
 ) -> Callable[[Callable[..., Any]], Provider]:
     """Return a decorator wrapping a callable or class in a ``Provider`` descriptor."""
-    scope_val: object = scope
+    scope_val: Any = scope
     if not isinstance(scope_val, str) or not scope_val:
         msg = (
             f"provide() expects a non-empty scope string as its first argument, got {scope_val!r}; "

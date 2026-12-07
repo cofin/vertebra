@@ -41,6 +41,7 @@ __all__ = (
     "AsyncAdapterConfig",
     "LazyStoreAttr",
     "SyncAdapterConfig",
+    "_build_companion_index",
 )
 
 
@@ -504,12 +505,11 @@ class _AdapterLifecycleMixin:
             raw_url: str | None = config if isinstance(config, str) and config.strip() else None
             if raw_url is None:
                 for source in (kwargs, connection_config or {}):
-                    if isinstance(source, Mapping):
-                        for alias in cls._URL_ALIAS_KEYS:
-                            candidate = source.get(alias)
-                            if isinstance(candidate, str) and candidate.strip():
-                                raw_url = candidate
-                                break
+                    for alias in cls._URL_ALIAS_KEYS:
+                        candidate = source.get(alias)
+                        if isinstance(candidate, str) and candidate.strip():
+                            raw_url = candidate
+                            break
                     if raw_url is not None:
                         break
 
@@ -622,10 +622,10 @@ class _AdapterLifecycleMixin:
             for alias in cls._URL_ALIAS_KEYS:
                 merged_connection.pop(alias, None)
         elif not any(alias in merged_connection for alias in cls._URL_ALIAS_KEYS):
-            struct_fields = set(getattr(adapter.driver_config, "__struct_fields__", ()))
-            if "dsn" in struct_fields and getattr(adapter.driver_config, "dsn", None):
+            driver_struct_fields: set[str] = set(getattr(adapter.driver_config, "__struct_fields__", ()))
+            if "dsn" in driver_struct_fields and getattr(adapter.driver_config, "dsn", None):
                 merged_connection["dsn"] = adapter.driver_config.dsn
-            elif "url" in struct_fields and getattr(adapter.driver_config, "url", None):
+            elif "url" in driver_struct_fields and getattr(adapter.driver_config, "url", None):
                 merged_connection["url"] = adapter.driver_config.url
         merged_connection.update(cfg_overrides)
         return type(adapter)(

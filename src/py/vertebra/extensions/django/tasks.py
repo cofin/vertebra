@@ -9,7 +9,7 @@ import threading
 import traceback
 from collections import OrderedDict
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -319,8 +319,10 @@ class TaskBackend(_BaseTaskBackend):
     @staticmethod
     def _resolve_lane(queue_name: str) -> TaskLane:
         """Map a Django queue name onto a Vertebra execution lane."""
-        if queue_name in ("cpu", "io", "agent"):
-            return cast("TaskLane", queue_name)
+        if queue_name == "cpu":
+            return "cpu"
+        if queue_name == "agent":
+            return "agent"
         return "io"
 
     def _prepare_enqueue(

@@ -88,6 +88,7 @@ if TYPE_CHECKING:
 __all__ = (
     "BaseAsyncDriver",
     "BaseSyncDriver",
+    "_arrow_cursor_to_pyarrow",
 )
 
 type ExceptionMapper = Callable[[BaseException], Exception | None]
@@ -343,7 +344,8 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a `StatementStack` using native pipelining when eligible, else `SyncDriverAdapterBase` fallback."""
-        if not isinstance(stack, StatementStack):
+        raw_stack: Any = stack
+        if not isinstance(raw_stack, StatementStack):
             raise TypeError("execute_stack expects a StatementStack instance")
         if not stack:
             raise ValueError("Cannot execute an empty StatementStack")
@@ -1095,7 +1097,8 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute an async `StatementStack` using native pipelining when eligible, else `AsyncDriverAdapterBase` fallback."""
-        if not isinstance(stack, StatementStack):
+        raw_stack: Any = stack
+        if not isinstance(raw_stack, StatementStack):
             raise TypeError("execute_stack expects a StatementStack instance")
         if not stack:
             raise ValueError("Cannot execute an empty StatementStack")

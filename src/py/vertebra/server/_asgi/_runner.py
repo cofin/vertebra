@@ -755,21 +755,21 @@ class AsgiRunner:
                 return _NativeResponse.from_file(
                     resp.file_path,
                     status=resp.status,
-                    headers=cast("Any", hdr_arg),
+                    headers=hdr_arg,
                     request_id=req_id,
                 )
             except OSError:
-                return _NativeResponse(resp.status, bytes(resp.body), cast("Any", hdr_arg), req_id)
+                return _NativeResponse(resp.status, bytes(resp.body), hdr_arg, req_id)
         if resp.zero_copy_buffer is not None:
             return _NativeResponse.from_buffer(
                 resp.status,
                 resp.zero_copy_buffer,
-                cast("Any", hdr_arg),
+                hdr_arg,
                 req_id,
             )
         return _NativeResponse(
             resp.status,
             bytes(resp.body),
-            cast("Any", hdr_arg),
+            hdr_arg,
             req_id,
         )

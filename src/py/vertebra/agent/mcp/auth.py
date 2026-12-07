@@ -385,7 +385,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
         if self.secret_provider is None:
             raise MCPAuthError("OAuth client credentials could not be obtained")
         try:
-            secret: object = await maybe_await(self.secret_provider())
+            secret: Any = await maybe_await(self.secret_provider())
         except Exception:
             _logger.debug("OAuth client secret provider failed", exc_info=True)
             raise MCPAuthError("OAuth client credentials could not be obtained") from None
@@ -515,7 +515,7 @@ class MCPTokenProvider:
         key: bytes | None = None
         if enterprise is not None:
             try:
-                raw_assertion: object = await maybe_await(enterprise.identity_assertion())
+                raw_assertion: Any = await maybe_await(enterprise.identity_assertion())
             except Exception:
                 _logger.debug("Enterprise identity assertion provider failed", exc_info=True)
                 raise MCPAuthError("Enterprise identity assertion is unavailable") from None
@@ -763,7 +763,7 @@ async def _verified(
     verify: _VerifyToken, token: str, *, issuer: str, audience: str, clock: Callable[[], float]
 ) -> AuthenticatedPrincipal:
     try:
-        principal = await maybe_await(verify(token))
+        principal: Any = await maybe_await(verify(token))
     except Exception:
         _logger.debug("OAuth token verification failed", exc_info=True)
         raise MCPAuthError("OAuth token verification failed") from None

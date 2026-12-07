@@ -674,7 +674,7 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
                     res = render_fn(page)
                     if inspect.isawaitable(res):
                         ssr_result = await res
-                    elif isinstance(res, SSRResult):
+                    else:
                         ssr_result = res
             except Exception:
                 logger.warning("SSR render failed, falling back to CSR", exc_info=True)

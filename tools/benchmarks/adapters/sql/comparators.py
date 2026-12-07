@@ -77,6 +77,7 @@ __all__ = (
     "COMPARATOR_PAIRS",
     "ComparatorCheckOutcome",
     "ComparatorStatus",
+    "_format_comparator_outcome",
     "check_report_against_comparators",
 )
 

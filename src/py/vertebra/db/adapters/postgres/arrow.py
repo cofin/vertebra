@@ -421,7 +421,7 @@ def _iter_bounded_batch_ipc(
 
 def _unwrap_vtbarrow_view(raw_bytes_view: memoryview) -> memoryview:
     """Strip an optional 16-byte VTBARROW shared-memory header from a byte-cast memoryview."""
-    if raw_bytes_view[: len(_VTBARROW_MAGIC)] != _VTBARROW_MAGIC:
+    if raw_bytes_view[: len(_VTBARROW_MAGIC)].tobytes() != _VTBARROW_MAGIC:
         return raw_bytes_view
     if len(raw_bytes_view) < _VTBARROW_HEADER_SIZE:
         msg = f"VTBARROW buffer of {len(raw_bytes_view)} bytes is truncated (expected >= {_VTBARROW_HEADER_SIZE} bytes)"

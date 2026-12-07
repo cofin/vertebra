@@ -29,6 +29,9 @@ __all__ = (
     "AZURE_REDIS_SCOPE",
     "DatabaseTokenProvider",
     "TokenSnapshot",
+    "_reject_awaitable",
+    "_resolve_snapshot_async",
+    "_resolve_snapshot_sync",
 )
 
 

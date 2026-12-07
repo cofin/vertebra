@@ -7,7 +7,7 @@ import base64
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Buffer, Callable, Iterator, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Final, Self
+from typing import TYPE_CHECKING, Any, Final, Self
 
 from vertebra.db.driver import (
     AsyncNotificationSource,
@@ -94,13 +94,14 @@ class _PostgresNotificationSourceBase[
         reconnect: bool = False,
     ) -> None:
         """Initialize a protocol-typed PostgreSQL notification source without auto-subscribing."""
-        if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int):
+        raw_capacity: Any = queue_capacity
+        if isinstance(raw_capacity, bool) or not isinstance(raw_capacity, int):
             msg = "queue_capacity must be an int, not bool"
             raise TypeError(msg)
         if queue_capacity < 1:
             msg = f"queue_capacity must be >= 1 (got {queue_capacity})"
             raise ValueError(msg)
-        reconnect_obj: object = reconnect
+        reconnect_obj: Any = reconnect
         if not isinstance(reconnect_obj, bool):
             msg = "reconnect must be a bool"
             raise TypeError(msg)

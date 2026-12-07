@@ -10,11 +10,10 @@ from collections.abc import Buffer, Callable, Mapping, Sequence
 from typing import Any, Final, Self
 
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra.db._rows import _hydrate_rows_with_schema as _hydrate_rows_with_schema
 from vertebra.db.driver import DataError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
-from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
-from vertebra.utils.serializers import ZeroCopyCodecRegistry
 
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
@@ -72,7 +71,7 @@ class ArrowCursor:
             used_shm = True
         row_list = list(rows)
         if row_count is not None:
-            if isinstance(row_count, bool) or not isinstance(row_count, int):
+            if isinstance(row_count, bool):
                 msg = "row_count must be an int (not bool) or None"
                 raise TypeError(msg)
             if row_count < 0:
@@ -497,6 +496,59 @@ class ArrowCursor:
         return None
 
     @staticmethod
+    def _table_to_rows_and_cols(
+        data: Any,
+        columns: Sequence[str] | None = None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Extract tuple rows and column names from a PyArrow Table, ArrowCursor, Polars DataFrame, or row sequence.
+
+        Arrow tables, record batches, and IPC-backed cursors are transposed column-wise (one
+        `to_pylist()` per selected column zipped into row tuples) instead of allocating a dictionary
+        per row; requested columns absent from the schema yield `None` values. Duplicate field names
+        (for example from SQL joins) collapse to one column whose values come from the last field
+        with that name, matching `pyarrow.Table.to_pylist()` dictionaries.
+        """
+        table = ArrowCursor._columnar_source(data)
+        if table is not None:
+            index = {name: position for position, name in enumerate(table.column_names)}
+            cols = tuple(columns) if columns is not None else tuple(index)
+            num_rows = table.num_rows
+            if num_rows == 0 or not cols:
+                return [], cols
+            column_values = (table.column(index[c]).to_pylist() if c in index else [None] * num_rows for c in cols)
+            return list(zip(*column_values, strict=True)), cols
+        to_pylist_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = getattr(data, "to_pylist", None)
+        to_dicts_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = getattr(data, "to_dicts", None)
+        pylist: Sequence[Mapping[str, Any]]
+        if isinstance(data, ArrowCursor):
+            pylist = data.to_pylist()
+        elif callable(to_pylist_fn):
+            pylist = to_pylist_fn()
+        elif callable(to_dicts_fn):
+            pylist = to_dicts_fn()
+        elif isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+            if not data:
+                return [], tuple(columns or ())
+            if isinstance(data[0], Mapping):
+                pylist = [dict(r) for r in data]
+            else:
+                tuple_rows = [tuple(r) for r in data]
+                cols = tuple(columns) if columns is not None else tuple(f"col_{i}" for i in range(len(tuple_rows[0])))
+                return tuple_rows, cols
+        else:
+            return [], tuple(columns or ())
+
+        if not pylist:
+            fallback_cols = (
+                tuple(columns)
+                if columns is not None
+                else (tuple(data.columns) if isinstance(data, ArrowCursor) else ())
+            )
+            return [], fallback_cols
+        cols = tuple(columns) if columns is not None else tuple(pylist[0].keys())
+        return [tuple(d.get(c) for c in cols) for d in pylist], cols
+
+    @staticmethod
     def _unnest_polars_arrow_result(pl: Any, out: Any) -> Any:
         """Unpack struct-typed `polars.Series` results from `polars.from_arrow` into a `polars.DataFrame`."""
         series_cls = getattr(pl, "Series", None)
@@ -611,7 +663,7 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     if length is not None:
         raw_view = raw_view[:length]
     payload_view = raw_view
-    if raw_view[: len(_VTBARROW_MAGIC)] == _VTBARROW_MAGIC:
+    if raw_view[: len(_VTBARROW_MAGIC)].tobytes() == _VTBARROW_MAGIC:
         if len(raw_view) < _VTBARROW_HEADER_SIZE:
             msg = f"VTBARROW frame of {len(raw_view)} bytes is shorter than its {_VTBARROW_HEADER_SIZE}-byte header"
             raise ValueError(msg)
@@ -679,84 +731,4 @@ def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> NativeArrow
         raise DataError(msg) from exc
 
 
-def _hydrate_rows_with_schema(
-    rows: Sequence[Any],
-    columns: Sequence[str],
-    schema_type: type[Any] | None = None,
-    *,
-    normalize_nested: bool = True,
-) -> list[Any]:
-    """Hydrate tabular rows into dictionaries or typed `schema_type` instances via C-API vectorcall or `to_schema`."""
-    if not rows:
-        return []
-    if schema_type is None or schema_type is dict:
-        if isinstance(rows[0], Mapping):
-            return [dict(r) for r in rows]
-        return [{col: (r[i] if i < len(r) else None) for i, col in enumerate(columns)} for r in rows]
-    if can_vectorcall_hydrate_schema(schema_type):
-        try:
-            plan = ZeroCopyCodecRegistry.compile(schema_type)
-            if isinstance(rows[0], Mapping):
-                col_tuple = tuple(columns) if columns else tuple(rows[0].keys())
-                tuple_rows = [tuple(r.get(c) for c in col_tuple) for r in rows]
-                return plan.hydrate_rows(tuple_rows, col_tuple)
-            return plan.hydrate_rows(rows, columns)
-        except (TypeError, ValueError, KeyError, AttributeError, RuntimeError):
-            pass
-    dict_rows = (
-        [dict(r) for r in rows]
-        if isinstance(rows[0], Mapping)
-        else [{col: (r[i] if i < len(r) else None) for i, col in enumerate(columns)} for r in rows]
-    )
-    return list(to_schema(dict_rows, schema_type=schema_type, normalize_nested=normalize_nested))
-
-
-def _table_to_rows_and_cols(
-    data: Any,
-    columns: Sequence[str] | None = None,
-) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-    """Extract tuple rows and column names from a PyArrow Table, ArrowCursor, Polars DataFrame, or row sequence.
-
-    Arrow tables, record batches, and IPC-backed cursors are transposed column-wise (one
-    `to_pylist()` per selected column zipped into row tuples) instead of allocating a dictionary
-    per row; requested columns absent from the schema yield `None` values. Duplicate field names
-    (for example from SQL joins) collapse to one column whose values come from the last field
-    with that name, matching `pyarrow.Table.to_pylist()` dictionaries.
-    """
-    table = ArrowCursor._columnar_source(data)
-    if table is not None:
-        index = {name: position for position, name in enumerate(table.column_names)}
-        cols = tuple(columns) if columns is not None else tuple(index)
-        num_rows = table.num_rows
-        if num_rows == 0 or not cols:
-            return [], cols
-        column_values = (table.column(index[c]).to_pylist() if c in index else [None] * num_rows for c in cols)
-        return list(zip(*column_values, strict=True)), cols
-    to_pylist_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = getattr(data, "to_pylist", None)
-    to_dicts_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = getattr(data, "to_dicts", None)
-    pylist: Sequence[Mapping[str, Any]]
-    if isinstance(data, ArrowCursor):
-        pylist = data.to_pylist()
-    elif callable(to_pylist_fn):
-        pylist = to_pylist_fn()
-    elif callable(to_dicts_fn):
-        pylist = to_dicts_fn()
-    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
-        if not data:
-            return [], tuple(columns or ())
-        if isinstance(data[0], Mapping):
-            pylist = [dict(r) for r in data]
-        else:
-            tuple_rows = [tuple(r) for r in data]
-            cols = tuple(columns) if columns is not None else tuple(f"col_{i}" for i in range(len(tuple_rows[0])))
-            return tuple_rows, cols
-    else:
-        return [], tuple(columns or ())
-
-    if not pylist:
-        fallback_cols = (
-            tuple(columns) if columns is not None else (tuple(data.columns) if isinstance(data, ArrowCursor) else ())
-        )
-        return [], fallback_cols
-    cols = tuple(columns) if columns is not None else tuple(pylist[0].keys())
-    return [tuple(d.get(c) for c in cols) for d in pylist], cols
+_table_to_rows_and_cols = ArrowCursor._table_to_rows_and_cols

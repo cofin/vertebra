@@ -40,7 +40,7 @@ class LayerParameters:
 
     def __init__(self, parameters: Sequence[ParameterKwarg] = ()) -> None:
         """Validate sequence-only parameter items, require explicit names, and reject duplicates."""
-        raw_parameters: object = parameters
+        raw_parameters: Any = parameters
         if isinstance(raw_parameters, (Mapping, str, bytes, bytearray)):
             msg = "Layer parameters must be provided as a sequence of ParameterKwarg instances, not a mapping or string"
             raise TypeError(msg)
@@ -153,7 +153,7 @@ def coerce_layer_parameters(
         return _EMPTY_LAYER_PARAMETERS
     if isinstance(parameters, LayerParameters):
         return parameters
-    raw_parameters: object = parameters
+    raw_parameters: Any = parameters
     if (
         not raw_parameters
         and isinstance(raw_parameters, Sequence)

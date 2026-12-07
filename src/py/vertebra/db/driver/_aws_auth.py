@@ -188,7 +188,7 @@ class AwsRdsIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_only=Tr
         normalized_host = _normalize_host(self.endpoint_host, field_name="endpoint_host")
         if normalized_host != self.endpoint_host:
             msgspec.structs.force_setattr(self, "endpoint_host", normalized_host)
-        port: object = self.port
+        port: Any = self.port
         if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
             msg = f"port must be an integer between 1 and 65535, got {port!r}"
             raise ImproperConfigurationError(msg)

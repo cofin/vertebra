@@ -635,11 +635,13 @@ class ObjectStoreBackend(AAStorageBackend):
     @staticmethod
     def _get_reader(data: object) -> Callable[..., object] | None:
         """Resolve direct and upload-wrapper file readers."""
-        if callable(reader := getattr(data, "read", None)):
-            return cast("Callable[..., object]", reader)
+        reader: object = getattr(data, "read", None)
+        if callable(reader):
+            return reader
         for attr in ("file", "stream"):
-            if callable(reader := getattr(getattr(data, attr, None), "read", None)):
-                return cast("Callable[..., object]", reader)
+            nested_reader: object = getattr(getattr(data, attr, None), "read", None)
+            if callable(nested_reader):
+                return nested_reader
         return None
 
 

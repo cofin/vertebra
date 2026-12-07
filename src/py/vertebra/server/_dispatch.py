@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "BatchDispatchPlan",
+    "_try_submit_native_special_return",
     "dispatch_batch",
     "get_worker_executor",
     "partition_batch",

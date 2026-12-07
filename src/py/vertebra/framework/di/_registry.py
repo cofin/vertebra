@@ -644,7 +644,7 @@ class DIRegistry:
             raise DIRegistrationError(msg)
         seen: set[str] = set()
         for name in scope_tuple:
-            raw_name: object = name
+            raw_name: Any = name
             if not isinstance(raw_name, str) or not raw_name:
                 msg = f"Each scope name must be a non-empty string, got {raw_name!r}"
                 raise DIRegistrationError(msg)
@@ -795,7 +795,7 @@ def coerce_dependencies(
     if dependencies is None:
         return {}
 
-    raw_dependencies: object = dependencies
+    raw_dependencies: Any = dependencies
     result: dict[DependencyKey, Provider] = {}
     if isinstance(raw_dependencies, Mapping):
         for key, value in raw_dependencies.items():

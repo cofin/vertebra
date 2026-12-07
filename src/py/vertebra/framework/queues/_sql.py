@@ -26,6 +26,16 @@ if TYPE_CHECKING:
 
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
+__all__ = (
+    "_SqlQueueBackendBase",
+    "decode_entry_envelope",
+    "decode_envelope_bytes",
+    "envelope_to_queue_entry",
+    "error_type_and_message",
+    "pop_dead_letter_entry",
+    "unpack_queue_settings",
+)
+
 
 def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
     """Convert a ``TaskEnvelope`` into a driver-level ``QueueEntry``."""

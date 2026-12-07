@@ -272,7 +272,7 @@ class WebhookVerifier:
             decoded = decode_json(raw_bytes)
             if isinstance(decoded, dict):
                 data_dict = decoded
-        elif isinstance(body, Mapping):
+        else:
             data_dict = dict(body)
 
         sig_data = data_dict.get("signature")

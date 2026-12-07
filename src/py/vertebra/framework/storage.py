@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
@@ -79,7 +79,7 @@ class SyncStorageRegistry:
         default: bool = False,
     ) -> None:
         """Register a named ``SyncObjectStore`` backend under ``name``."""
-        raw_store: object = store
+        raw_store: Any = store
         if isinstance(raw_store, SyncObjectStore):
             sync_store = raw_store
         elif isinstance(raw_store, AsyncObjectStore):
@@ -157,7 +157,7 @@ class AsyncStorageRegistry:
         default: bool = False,
     ) -> None:
         """Register a named ``AsyncObjectStore`` backend under ``name``."""
-        raw_store: object = store
+        raw_store: Any = store
         if isinstance(raw_store, AsyncObjectStore):
             async_store = raw_store
         elif isinstance(raw_store, SyncObjectStore):

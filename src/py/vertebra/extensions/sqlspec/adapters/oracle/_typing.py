@@ -532,8 +532,8 @@ class OracleSyncSessionlessTransactionContext:
         rollback_on_error: bool = True,
     ) -> None:
         """Validate sessionless transaction parameters and bind target driver."""
-        raw_resume: object = resume
-        raw_rollback: object = rollback_on_error
+        raw_resume: Any = resume
+        raw_rollback: Any = rollback_on_error
         if not isinstance(raw_resume, bool) or not isinstance(raw_rollback, bool):
             msg = "resume and rollback_on_error must be bool"
             raise ImproperConfigurationError(msg)
@@ -600,8 +600,8 @@ class OracleAsyncSessionlessTransactionContext:
         rollback_on_error: bool = True,
     ) -> None:
         """Validate sessionless transaction parameters and bind target async driver."""
-        raw_resume: object = resume
-        raw_rollback: object = rollback_on_error
+        raw_resume: Any = resume
+        raw_rollback: Any = rollback_on_error
         if not isinstance(raw_resume, bool) or not isinstance(raw_rollback, bool):
             msg = "resume and rollback_on_error must be bool"
             raise ImproperConfigurationError(msg)

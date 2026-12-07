@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.extensions._web.fastpath_base import AsgiFastPathBase
@@ -28,13 +28,11 @@ from vertebra.extensions.litestar._responses import (
     offload_sse_response,
 )
 from vertebra.extensions.litestar.offload import (
-    _get_handler_after_response,
-    _get_handler_exception_handlers,
     _get_handler_guards,
     _get_handler_middleware,
     _get_handler_opt,
-    _get_handler_request_class,
     _is_empty_sentinel,
+    _supports_v2_layer_resolution,
 )
 from vertebra.extensions.litestar.router import RouterTable, extract_routes
 from vertebra.server._fastpath import resolve_relative_path
@@ -477,6 +475,39 @@ def _compile_routes_from_table(
             sync_to_thread=sync_to_thread,
         )
     return compiled
+
+
+def _get_handler_exception_handlers(handler: Any) -> dict[Any, Any]:
+    if _supports_v2_layer_resolution(handler):
+        resolve_fn = getattr(handler, "resolve_exception_handlers", None)
+        if callable(resolve_fn):
+            return dict(cast("Mapping[Any, Any]", resolve_fn()))
+    raw = getattr(handler, "exception_handlers", None)
+    if _is_empty_sentinel(raw) or not isinstance(raw, dict):
+        return {}
+    return dict(raw)
+
+
+def _get_handler_request_class(handler: Any, app: Any) -> Any:
+    raw = getattr(handler, "request_class", None)
+    if not _is_empty_sentinel(raw):
+        return raw
+    if _supports_v2_layer_resolution(handler):
+        resolve_fn = getattr(handler, "resolve_request_class", None)
+        if callable(resolve_fn):
+            return resolve_fn()
+    return getattr(app, "request_class", None)
+
+
+def _get_handler_after_response(handler: Any) -> Any:
+    raw = getattr(handler, "after_response", None)
+    if not _is_empty_sentinel(raw):
+        return raw
+    if _supports_v2_layer_resolution(handler):
+        resolve_fn = getattr(handler, "resolve_after_response", None)
+        if callable(resolve_fn):
+            return resolve_fn()
+    return None
 
 
 def __getattr__(name: str) -> Any:

@@ -43,7 +43,7 @@ class CacheBackend(_BaseCache):
         cfg = dict(params or {})
         super().__init__(cfg)
         raw_timeout = cfg.get("timeout", cfg.get("TIMEOUT", 300))
-        if isinstance(raw_timeout, float) and not isinstance(raw_timeout, bool):
+        if isinstance(raw_timeout, float):
             self.default_timeout = raw_timeout
         elif isinstance(raw_timeout, timedelta):
             self.default_timeout = raw_timeout.total_seconds()

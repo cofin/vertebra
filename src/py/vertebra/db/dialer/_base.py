@@ -41,6 +41,9 @@ __all__ = (
     "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
     "VALID_GCP_IP_TYPES",
     "EphemeralCertBundle",
+    "_AsyncTokenDialerMixin",
+    "_BaseGCPDialer",
+    "_SyncTokenDialerMixin",
     "build_verify_full_tls_context",
     "calculate_connector_backoff_seconds",
     "format_dialer_url_host",
@@ -686,8 +689,7 @@ def _classify_connector_error(error: BaseException) -> bool | None:
     ):
         return False
     if isinstance(error, urllib.error.HTTPError):
-        status: object = error.code
-        return isinstance(status, int) and not isinstance(status, bool) and status in _TRANSIENT_HTTP_STATUS_CODES
+        return error.code in _TRANSIENT_HTTP_STATUS_CODES
     if isinstance(error, (TimeoutError, ConnectionError, asyncio.IncompleteReadError)):
         return True
     if isinstance(error, socket.gaierror):

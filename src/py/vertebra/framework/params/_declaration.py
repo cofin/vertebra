@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "ParamDeclaration",
+    "_allows_none",
     "extract_param_declaration",
 )
 

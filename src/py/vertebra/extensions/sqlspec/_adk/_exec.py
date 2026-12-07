@@ -33,6 +33,7 @@ __all__ = (
     "ReturningStatement",
     "WriteStatement",
     "WriteThenSelectStatements",
+    "_ADKAdapterHooksMixin",
     "adk_bind_args",
     "adk_settings",
     "decode_json_dict",

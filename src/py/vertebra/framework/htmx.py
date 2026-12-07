@@ -59,7 +59,7 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if not isinstance(headers, Mapping):
             raw_map: dict[str, str] = {}
             for item in headers:
-                raw_item: object = item
+                raw_item: Any = item
                 if isinstance(raw_item, tuple) and len(raw_item) == 2:
                     k_raw, v_raw = raw_item
                     k_str = k_raw.decode("latin1") if isinstance(k_raw, bytes | bytearray) else str(k_raw)

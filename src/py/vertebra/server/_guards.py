@@ -49,7 +49,12 @@ from vertebra.server._args import (
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
 
-__all__ = ()
+__all__ = (
+    "_build_async_scoped_guarded",
+    "_build_sync_fast_guarded",
+    "_build_sync_scoped_guarded",
+    "_compile_guard_plans",
+)
 
 _GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
 _UNRESOLVED_GUARD_ARG: Final[object] = object()

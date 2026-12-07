@@ -130,7 +130,7 @@ class _SpannerADKArtifactMixin:
             f"VALUES (@app_name, @user_id, @session_id, @filename, @version, @mime_type, @canonical_uri, "
             f"{meta_expr}, @created_at)"
         )
-        raw_created_at: object = record.get("created_at")
+        raw_created_at: Any = record.get("created_at")
         params = {
             "app_name": record["app_name"],
             "user_id": record["user_id"],

@@ -403,7 +403,7 @@ omit = [
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["src/py/vertebra"]
+include = ["src/py/vertebra", "tools"]
 exclude = ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
 extraPaths = ["src/py"]
 typeCheckingMode = "standard"
@@ -411,6 +411,12 @@ reportMissingImports = "error"
 reportMissingTypeStubs = "none"
 reportUnusedImport = "error"
 reportUnusedVariable = "warning"
+reportUnnecessaryIsInstance = "error"
+reportUnnecessaryComparison = "error"
+reportUnnecessaryCast = "error"
+reportUnnecessaryContains = "error"
+reportUnusedClass = "error"
+reportUnusedFunction = "error"
 
 [tool.mypy]
 python_version = "3.12"

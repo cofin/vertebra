@@ -22,6 +22,7 @@ from vertebra.utils.module_loader import ensure_module
 __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
     "WorldDriver",
+    "_LoopInitLocks",
     "build_world_driver",
     "ensure_task_context",
     "is_postgres_dsn",

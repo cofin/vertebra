@@ -9,7 +9,14 @@ if TYPE_CHECKING:
 
     from vertebra._vertebra import Request
 
-__all__ = ("MCPSurfaceMiddleware",)
+__all__ = (
+    "MCPSurfaceMiddleware",
+    "_decode_request_raw_path",
+    "_find_cookie",
+    "_forwarded_hop",
+    "_matches_excluded_path",
+    "_normalize_exclude_patterns",
+)
 
 
 class MCPSurfaceMiddleware:

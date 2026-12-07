@@ -70,7 +70,7 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
     ) -> None:
         if port is not None:
             validate_dialer_port(port)
-        raw_provider: object = token_provider
+        raw_provider: Any = token_provider
         if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
             msg = "token_provider must implement DatabaseTokenProvider"
             raise ImproperConfigurationError(msg)
@@ -327,7 +327,7 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
     ) -> None:
         if port is not None:
             validate_dialer_port(port)
-        raw_provider: object = token_provider
+        raw_provider: Any = token_provider
         if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
             msg = "token_provider must implement DatabaseTokenProvider"
             raise ImproperConfigurationError(msg)
