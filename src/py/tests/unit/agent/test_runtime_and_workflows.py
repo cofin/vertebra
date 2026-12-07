@@ -16,6 +16,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -68,8 +69,11 @@ from vertebra.agent import (
 )
 from vertebra.agent.agents import ProviderReplay
 from vertebra.agent.confirmation import ConfirmationCapacityError
+from vertebra.agent.core.schema import ToolAnnotations, ToolSpec
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.mcp.controllers import SkillController
+from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
+from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.agent.runtime import ModelProvider, RetryPolicy
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.db.driver import DatabaseError
@@ -1095,37 +1099,33 @@ async def test_all_five_session_stores() -> None:
         "PRIMARY KEY (owner, session_id))"
     )
 
-    class SQLiteSyncDriver:
+    class AsyncSQLiteDriver:
         def __init__(self, db: sqlite3.Connection) -> None:
             self.db = db
 
-        def execute(self, query: str, params: dict[str, Any]) -> Any:
-            norm_query = (
-                query.replace(":owner", "?")
-                .replace(":session_id", "?")
-                .replace(":messages", "?")
-                .replace(":updated_at", "?")
-            )
-            order = []
-            if "owner" in params:
-                order.append(params["owner"])
-            if "session_id" in params:
-                order.append(params["session_id"])
-            if "messages" in params:
-                order.append(params["messages"])
-            if "updated_at" in params:
-                order.append(params["updated_at"])
-            return self.db.execute(norm_query, order)
+        async def execute(self, query: str, params: dict[str, Any]) -> Any:
+            cur = self.db.execute(query, params)
+            return SimpleNamespace(rows_affected=cur.rowcount)
 
-        def fetch_one(self, query: str, params: dict[str, Any]) -> Any:
-            cur = self.execute(query, params)
-            return cur.fetchone()
+        async def select_one_or_none(self, query: str, params: dict[str, Any]) -> dict[str, Any] | None:
+            cur = self.db.execute(query, params)
+            row = cur.fetchone()
+            if row is None:
+                return None
+            columns = [col[0] for col in cur.description]
+            return dict(zip(columns, row, strict=True))
 
-    sql_store = SQLSpecSessionStore(SQLiteSyncDriver(conn))
+    sql_store = SQLSpecSessionStore(cast(Any, AsyncSQLiteDriver(conn)))
     await sql_store.save("elena", "s3", msgs)
     loaded_sql = await sql_store.load("elena", "s3")
     assert loaded_sql is not None
     assert loaded_sql[0].content == "Hello, agent!"
+    updated_msgs = [*msgs, AgentMessage(role="user", content="Follow-up")]
+    await sql_store.save("elena", "s3", updated_msgs)
+    reloaded_sql = await sql_store.load("elena", "s3")
+    assert reloaded_sql is not None
+    assert len(reloaded_sql) == 3
+    assert reloaded_sql[2].content == "Follow-up"
     assert await sql_store.load("frank", "s3") is None
     await sql_store.delete("elena", "s3")
     assert await sql_store.load("elena", "s3") is None
@@ -1176,13 +1176,15 @@ async def test_all_five_session_stores() -> None:
         async def put(self, path: str, data: bytes) -> None:
             self.objects[path] = data
 
-        async def get(self, path: str) -> bytes | None:
-            return self.objects.get(path)
+        async def get(self, path: str) -> bytes:
+            if path not in self.objects:
+                raise FileNotFoundError(path)
+            return self.objects[path]
 
         async def delete(self, path: str) -> None:
             self.objects.pop(path, None)
 
-    object_store = ObjectStoreSessionStore(MockObjectStore(), prefix="sessions/")
+    object_store = ObjectStoreSessionStore(cast(Any, MockObjectStore()), prefix="sessions/")
     await object_store.save("ivan", "s5", msgs)
     loaded_obj = await object_store.load("ivan", "s5")
     assert loaded_obj is not None
@@ -2808,6 +2810,16 @@ async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -
         assert executed == ["staging"]
 
 
+class _DummyAsyncDriver:
+    """Minimal async SQLSpec driver double for table-name and lock-manager unit tests."""
+
+    async def execute(self, query: str, params: dict[str, Any]) -> Any:
+        return SimpleNamespace(rows_affected=0)
+
+    async def select_one_or_none(self, query: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        return None
+
+
 @pytest.mark.parametrize(
     "bad_table",
     ["bad; DROP TABLE x", "sessions--", "123invalid", ""],
@@ -2816,13 +2828,13 @@ async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -
 def test_sqlspec_session_store_rejects_invalid_table_name(bad_table: str) -> None:
     """Verify SQLSpecSessionStore validates table_name at initialization."""
     with pytest.raises(ValueError):
-        SQLSpecSessionStore(table_name=bad_table)
+        SQLSpecSessionStore(cast(Any, _DummyAsyncDriver()), table_name=bad_table)
 
 
 @pytest.mark.anyio
 async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> None:
     """Verify _LockManager serializes concurrent tasks on the same session and evicts idle locks."""
-    store = SQLSpecSessionStore(table_name="valid_sessions")
+    store = SQLSpecSessionStore(cast(Any, _DummyAsyncDriver()), table_name="valid_sessions")
     active = 0
     max_active = 0
     completed = 0
@@ -2963,8 +2975,116 @@ def test_session_store_keys_percent_encode_owner_and_session() -> None:
     """CacheSessionStore and ObjectStoreSessionStore percent-encode delimiters in keys and paths."""
     cache_store = CacheSessionStore(object())
     assert cache_store._format_key("a:b", "c:d") == "vertebra:agent:session:a%3Ab:c%3Ad"
-    obj_store = ObjectStoreSessionStore(object())
+    obj_store = ObjectStoreSessionStore(cast(Any, object()))
     assert obj_store._format_path("a/b", "../escape") == "agent-sessions/a%2Fb/..%2Fescape.json"
+
+
+def test_sqlspec_session_store_requires_driver_and_rejects_adk_store() -> None:
+    """SQLSpecSessionStore requires a driver argument and rejects the removed adk_store keyword."""
+    with pytest.raises(TypeError):
+        cast(Any, SQLSpecSessionStore)()
+    with pytest.raises(TypeError):
+        cast(Any, SQLSpecSessionStore)(_DummyAsyncDriver(), adk_store=object())
+
+
+@pytest.mark.anyio
+async def test_object_store_session_store_missing_returns_none_and_errors_propagate() -> None:
+    """ObjectStoreSessionStore maps FileNotFoundError to None and propagates other backend errors."""
+
+    class _ErroringObjectStore:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        async def get(self, path: str) -> bytes:
+            raise self.exc
+
+        async def put(self, path: str, data: bytes) -> None:
+            return None
+
+        async def delete(self, path: str) -> None:
+            return None
+
+    missing_store = ObjectStoreSessionStore(cast(Any, _ErroringObjectStore(FileNotFoundError("missing"))))
+    assert await missing_store.load("alice", "s1") is None
+
+    denied_store = ObjectStoreSessionStore(cast(Any, _ErroringObjectStore(PermissionError("access denied"))))
+    with pytest.raises(PermissionError, match="access denied"):
+        await denied_store.load("alice", "s1")
+
+
+def test_webmcp_manifest_uses_to_webmcp_dict_and_preserves_consequential_precedence() -> None:
+    """build_webmcp_manifest delegates to ToolAnnotations.to_webmcp_dict and preserves consequentialHint precedence."""
+
+    def dangerous_action(target: str) -> str:
+        return target
+
+    confirm_tool = Tool(
+        dangerous_action,
+        name="confirm_action",
+        webmcp=True,
+        requires_confirmation=True,
+        annotations={"readOnlyHint": False, "consequentialHint": False, "customHint": "kept"},
+    )
+    consequential_spec = ToolSpec(
+        name="consequential_action",
+        description="High-impact action",
+        annotations=ToolAnnotations(destructive=True, consequential=True),
+        exposure=frozenset({"webmcp"}),
+        requires_confirmation=False,
+    )
+    consequential_tool = Tool(
+        dangerous_action,
+        spec=consequential_spec,
+        annotations={"consequentialHint": False, "customHint": "extra"},
+    )
+    plain_spec = ToolSpec(
+        name="plain_action",
+        description="Read-only action",
+        annotations=ToolAnnotations(read_only=True, idempotent=True),
+        exposure=frozenset({"webmcp"}),
+        requires_confirmation=False,
+    )
+
+    manifest = build_webmcp_manifest([confirm_tool, consequential_tool, plain_spec])
+    by_name = {desc.name: desc for desc in manifest.tools}
+
+    assert by_name["confirm_action"].annotations["consequentialHint"] is True
+    assert by_name["confirm_action"].annotations["customHint"] == "kept"
+    assert by_name["consequential_action"].annotations["consequentialHint"] is True
+    assert by_name["consequential_action"].annotations["customHint"] == "extra"
+    assert by_name["plain_action"].annotations == plain_spec.annotations.to_webmcp_dict(
+        requires_confirmation=plain_spec.requires_confirmation
+    )
+
+
+def test_skill_catalog_from_config_uses_resolved_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SkillCatalog.from_config resolves skill search paths through MCPSkillsConfig.resolved_paths."""
+    skill_dir = tmp_path / "custom-skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo skill\n---\nBody\n", encoding="utf-8")
+    monkeypatch.setenv("VERTEBRA_APP_ROOT", str(tmp_path))
+
+    config = MCPSkillsConfig(paths=("custom-skills",))
+    assert config.resolved_paths() == (tmp_path / "custom-skills",)
+
+    calls: list[tuple[Path, ...]] = []
+    original = MCPSkillsConfig.resolved_paths
+
+    def tracked(self: MCPSkillsConfig) -> tuple[Path, ...]:
+        result = original(self)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(MCPSkillsConfig, "resolved_paths", tracked)
+    catalog = SkillCatalog.from_config(config)
+
+    assert calls == [(tmp_path / "custom-skills",)]
+    loaded = catalog.get_skill("demo")
+    assert loaded is not None
+    assert loaded.description == "Demo skill"
 
 
 def test_workflow_engine_store_ttl_default_and_explicit() -> None:

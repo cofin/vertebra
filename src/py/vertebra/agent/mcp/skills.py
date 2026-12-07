@@ -436,7 +436,7 @@ class SkillCatalog:
         """Instantiate a SkillCatalog from an MCPSkillsConfig."""
         sources: list[SkillSource] = [
             FilesystemSkillSource(
-                base_paths=config.paths,
+                base_paths=config.resolved_paths(),
                 max_files_per_skill=config.max_files_per_skill,
                 max_bytes_per_skill=config.max_bytes_per_skill,
             )
