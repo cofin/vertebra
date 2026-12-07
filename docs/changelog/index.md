@@ -42,6 +42,19 @@ All notable changes to Vertebra are documented on this page.
 - Narrowed broad exception handlers across `vertebra` so unexpected errors propagate instead of being silently swallowed, while boundary and cleanup handlers log traceback context or re-raise.
 - Tightened TypeScript type definitions in `@vertebra/client` and cleaned up redundant runtime checks and internal module exports across Python and Rust.
 
+### Fixed
+
+- `vertebra-postgres` now infers unknown OID (`0`) for Python `str` parameters and negotiates `Format::Text` for text values on described/warm query, pipeline, and Arrow portal paths so PostgreSQL coerces string inputs into `uuid`, `jsonb`, `enum`, `date`, `timestamptz`, and `inet` columns.
+- `AsyncPostgresNotificationSource.subscribe()` and `SyncPostgresNotificationSource.subscribe()` now open the dedicated listener connection and issue `LISTEN` eagerly before returning, reusing the active listener in `listen()` so notifications published before the first stream pull are not missed.
+- `vtb js build --target static` now handles `EXDEV` and mountpoint `EBUSY` errors during output directory swap with copy-and-replace fallback and rollback from the previous directory while preserving ownership and symlink checks.
+- `WorkerRunner.resolve_queue_service` now falls back to app-scoped DI-registered `QueueService` providers, and `vtb run --with-workers` / `vtb dev --with-workers` validate queue availability before binding the TCP listener.
+- Mapping-keyed anonymous `Provider` definitions (such as `dependencies={"store": Provider(lambda: store, scope="app")}`) now bind their mapping key cleanly while unkeyed anonymous registrations continue to raise `DIRegistrationError`.
+- TypeScript route codegen (`routes.ts` and `types.d.ts`) now excludes trailing-slash MCP and A2A alias routes, deduplicates canonical route keys, and sanitizes dotted segments (such as `/.well-known/mcp.json`) into valid TypeScript namespaces.
+- Request validation errors now emit Litestar-compatible `extra` entries (`{"message", "key", "source"}`) with `Validation failed for <METHOD> <PATH>` detail and nested JSON body field paths, and typed path converter mismatches (such as non-integer `{id:int}` segments) return HTTP `404 Not Found`.
+- SQLAlchemy `Vector` now compiles to `FLOAT[N]` / `FLOAT[]` on DuckDB with `array_*` / `list_*` distance functions and Alembic reflection parity.
+- QuickJS `SSRPool` now settles microtask Promises via `Promise::finish()`, detects unsettled Promises, and resets the QuickJS slot on any render error or dangling pending job so subsequent renders recover cleanly.
+- SQLSpec ADK memory stores across BigQuery, DuckDB, MySQL, Oracle, PostgreSQL, Spanner, and SQLite now escape literal `%`, `_`, and `\` wildcards in non-FTS `LIKE`/`ILIKE` searches, and `SpannerEventQueueStore` supports GoogleSQL `table_options` and `index_options`.
+
 ### Removed
 
 - Removed buffered batch dispatch (`async_mode`, `batch_timeout`, and the unused `handlers` parameter) from `vertebra.server._dispatch.dispatch_batch`, along with the internal test-only helpers `_call_handler`, `_handler_meta`, `_resolve_handler_args`, and `build_error_response`. `dispatch_batch` now always submits responses asynchronously through `submit`, `submit_raw`, or native batch submission.

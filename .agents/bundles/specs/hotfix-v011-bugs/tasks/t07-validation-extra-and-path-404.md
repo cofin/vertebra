@@ -6,7 +6,7 @@ title: "Align validation error extra shape with Litestar and return 404 on path 
 description: "Emit Litestar-compatible {message, key, source} validation extras with nested body field extraction and Validation failed for METHOD PATH detail, and convert path converter ValueError to 404 NotFoundException."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,18 +27,18 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: 0e518262
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T13:06:00Z"
+last_verified_commit: 52031df7
+last_reviewed_commit: 52031df7
+verification_evidence: "ruff/mypy/pyright 0 errors + 248 params/exception/routing tests passed"
 created_at: "2026-12-07T12:40:00Z"
-updated_at: "2026-12-07T12:40:00Z"
+updated_at: "2026-12-07T13:06:00Z"
 commit: null
 sources:
   - id: primary

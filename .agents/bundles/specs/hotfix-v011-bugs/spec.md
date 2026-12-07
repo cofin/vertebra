@@ -11,12 +11,12 @@ planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
 plan_commit: 0e518262
-state_revision: 1
+state_revision: 2
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 20fc53d9
 last_reviewed_commit: null
 created_at: "2026-12-07T12:40:00Z"
-updated_at: "2026-12-07T12:40:00Z"
+updated_at: "2026-12-07T13:06:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-07T12:40:00Z" }
 verified: []
 tags:
@@ -82,16 +82,16 @@ Ten file-disjoint bugfix tasks targeting verified open P0 issues and upstream re
 
 ## 2. Implementation Plan
 
-- [ ] hotfix-v011-bugs:t01 — Fix Postgres Text OID inference and warm text-format negotiation (#247) (tasks/t01-postgres-text-oid-and-params.md)
-- [ ] hotfix-v011-bugs:t02 — Eagerly establish LISTEN in Postgres NotificationSource.subscribe (#248) (tasks/t02-postgres-notify-eager-listen.md)
-- [ ] hotfix-v011-bugs:t03 — Handle EXDEV/mountpoint fallback with rollback in SPA _publish (#249) (tasks/t03-spa-publish-exdev-fallback.md)
-- [ ] hotfix-v011-bugs:t04 — Resolve DI QueueService and preflight --with-workers before bind (#250) (tasks/t04-with-workers-di-and-preflight.md)
-- [ ] hotfix-v011-bugs:t05 — Allow mapping-keyed anonymous lambda Providers in dependencies (#251) (tasks/t05-di-anonymous-lambda-mapping.md)
-- [ ] hotfix-v011-bugs:t06 — Deduplicate trailing-slash MCP/A2A keys in routes.ts and types.d.ts (#252) (tasks/t06-codegen-dedup-routes.md)
-- [ ] hotfix-v011-bugs:t07 — Align validation error extra shape with Litestar and return 404 on path converter mismatch (#280) (tasks/t07-validation-extra-and-path-404.md)
-- [ ] hotfix-v011-bugs:t08 — Compile DuckDB Vector FLOAT[N]/FLOAT[] DDL, distance functions, and Alembic reflection (tasks/t08-duckdb-vector-ddl-and-distance.md)
-- [ ] hotfix-v011-bugs:t09 — Reset QuickJS SSRPool slot on unsettled Promises and runtime errors (tasks/t09-ssr-pool-unsettled-promise-reset.md)
-- [ ] hotfix-v011-bugs:t10 — Escape ADK LIKE/ILIKE wildcards across 7 adapters and add Spanner event table/index options (tasks/t10-sqlspec-adk-like-and-spanner-options.md)
+- [x] [f38f7db8] hotfix-v011-bugs:t01 — Fix Postgres Text OID inference and warm text-format negotiation (#247) (tasks/t01-postgres-text-oid-and-params.md)
+- [x] [b1839b91] hotfix-v011-bugs:t02 — Eagerly establish LISTEN in Postgres NotificationSource.subscribe (#248) (tasks/t02-postgres-notify-eager-listen.md)
+- [x] [a1cae6ad] hotfix-v011-bugs:t03 — Handle EXDEV/mountpoint fallback with rollback in SPA _publish (#249) (tasks/t03-spa-publish-exdev-fallback.md)
+- [x] [87d72b6c] hotfix-v011-bugs:t04 — Resolve DI QueueService and preflight --with-workers before bind (#250) (tasks/t04-with-workers-di-and-preflight.md)
+- [x] [9458db0f] hotfix-v011-bugs:t05 — Allow mapping-keyed anonymous lambda Providers in dependencies (#251) (tasks/t05-di-anonymous-lambda-mapping.md)
+- [x] [accfbf4a] hotfix-v011-bugs:t06 — Deduplicate trailing-slash MCP/A2A keys in routes.ts and types.d.ts (#252) (tasks/t06-codegen-dedup-routes.md)
+- [x] [52031df7] hotfix-v011-bugs:t07 — Align validation error extra shape with Litestar and return 404 on path converter mismatch (#280) (tasks/t07-validation-extra-and-path-404.md)
+- [x] [c55c66c7] hotfix-v011-bugs:t08 — Compile DuckDB Vector FLOAT[N]/FLOAT[] DDL, distance functions, and Alembic reflection (tasks/t08-duckdb-vector-ddl-and-distance.md)
+- [x] [a31438c8] hotfix-v011-bugs:t09 — Reset QuickJS SSRPool slot on unsettled Promises and runtime errors (tasks/t09-ssr-pool-unsettled-promise-reset.md)
+- [x] [20fc53d9] hotfix-v011-bugs:t10 — Escape ADK LIKE/ILIKE wildcards across 7 adapters and add Spanner event table/index options (tasks/t10-sqlspec-adk-like-and-spanner-options.md)
 
 [^pg-meta]: `src/rs/vertebra-postgres/src/metadata.rs` — Native PostgreSQL parameter OID inference.
 [^pg-notify]: `src/py/vertebra/db/adapters/postgres/notify.py` — PostgreSQL sync and async notification sources.

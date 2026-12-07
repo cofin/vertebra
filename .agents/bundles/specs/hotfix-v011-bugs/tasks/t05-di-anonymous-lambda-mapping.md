@@ -6,7 +6,7 @@ title: "Allow mapping-keyed anonymous lambda Providers in dependencies (#251)"
 description: "Defer anonymous Provider key validation from Provider.__post_init__ to unkeyed registration paths so mapping-keyed dependencies={key: Provider(lambda: ..., scope=app)} works while unkeyed registration still raises DIRegistrationError."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 depends_on: []
@@ -22,18 +22,18 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: 0e518262
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T13:06:00Z"
+last_verified_commit: 9458db0f
+last_reviewed_commit: 9458db0f
+verification_evidence: "ruff/mypy/pyright 0 errors + 155 DI unit tests passed"
 created_at: "2026-12-07T12:40:00Z"
-updated_at: "2026-12-07T12:40:00Z"
+updated_at: "2026-12-07T13:06:00Z"
 commit: null
 sources:
   - id: primary
