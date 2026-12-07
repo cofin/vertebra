@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Rust Driver Crates"
 description: "Remove dead items, boilerplate, and cross-crate copies from the twelve Rust driver crates, then split their oversize files along the scout seams."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,10 +16,10 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 current_task: null
-last_verified_checkpoint: 19dc7258
-last_reviewed_commit: null
+last_verified_checkpoint: 663f8de1
+last_reviewed_commit: 663f8de1
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T02:42:00Z"
+updated_at: "2026-12-07T03:04:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -249,7 +249,7 @@ Finish-time checks, never per task: `make rs-test`, `make postgres-bench-check`,
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 34 tasks are `completed` (`plan_revision: 2`, `last_verified_checkpoint: 19dc7258`). All 10 touched PyO3 driver extensions rebuilt cleanly, 13-extension `mypy.stubtest` passed (`no issues found in 13 modules`), workspace Clippy (`--all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -D warnings`) passed with zero warnings, 6,425 Python DB/packaging tests passed, and `baseline check --baseline pre-cleanup` PASSED. Ready for dual independent review before chapter completion.
+All 34 tasks are `completed` and reviewed (`plan_revision: 2`, `last_verified_checkpoint: 663f8de1`, `last_reviewed_commit: 663f8de1`). All 10 touched PyO3 driver extensions rebuilt cleanly, 13-extension `mypy.stubtest` passed (`no issues found in 13 modules`), workspace Clippy (`--all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -D warnings`) passed with zero warnings, 6,425 Python DB/packaging tests + 759 post-remediation tests passed, and `baseline check --baseline pre-cleanup` PASSED (`code-reviewer` PASS; `quality-reviewer` `Q-01`–`Q-05` remediated and verified).
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Parent cleanup specification, requirements R1-R9, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-rust-drivers.md` — Scout audit: Rust Driver Crates.

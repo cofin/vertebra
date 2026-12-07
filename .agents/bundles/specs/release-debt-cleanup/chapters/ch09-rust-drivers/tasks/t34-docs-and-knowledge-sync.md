@@ -46,7 +46,7 @@ unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
 updated_at: "2026-12-07T02:42:00Z"
 commit: 99598eb2
-last_verified_commit: 19dc7258
+last_verified_commit: 663f8de1
 verification_evidence: "7 knowledge chapters + changelog sync + 31 docs tooling tests + validate 0 errors"
 sources:
   - id: root-spec
