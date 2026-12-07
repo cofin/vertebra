@@ -1070,3 +1070,105 @@ async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path
             assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
     finally:
         sync_cfg.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_sqlite_adk_memory_like_wildcard_escaping(is_async_mode: bool) -> None:
+    """SQLite non-FTS ADK memory LIKE escapes %, _, and \\ with ESCAPE '\\' and matches literally."""
+    adk_ext: dict[str, Any] = {"memory_use_fts": False}
+    now = datetime.now(UTC)
+    entries: list[Any] = [
+        {
+            "id": "sq-1",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e1",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "rate 100% done"},
+            "content_text": "rate 100% done",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "sq-2",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e2",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "rate 1000 done"},
+            "content_text": "rate 1000 done",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "sq-3",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e3",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "literal 100%_a\\b match"},
+            "content_text": "literal 100%_a\\b match",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "sq-4",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e4",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "literal 1000xa\\b miss"},
+            "content_text": "literal 1000xa\\b miss",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+    ]
+
+    if is_async_mode:
+        cfg_async = SQLiteAsyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
+        try:
+            store_async = SQLiteAsyncADKMemoryStore(cfg_async)
+            sql, params = store_async._build_fallback_search_sql_and_params("100%_a\\b", True, "app", "u1", 10, "user")
+            assert "content_text LIKE ? ESCAPE '\\'" in sql
+            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
+
+            await store_async.create_tables()
+            await store_async.insert_memory_entries(entries)
+            pct_hits = await store_async.search_entries("100%", "app", "u1")
+            combo_hits = await store_async.search_entries("100%_a\\b", "app", "u1")
+        finally:
+            await cfg_async.close()
+    else:
+        cfg_sync = SQLiteSyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
+        try:
+            store_sync = SQLiteSyncADKMemoryStore(cfg_sync)
+            sql, params = store_sync._build_fallback_search_sql_and_params("100%_a\\b", True, "app", "u1", 10, "user")
+            assert "content_text LIKE ? ESCAPE '\\'" in sql
+            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
+
+            store_sync.create_tables()
+            store_sync.insert_memory_entries(entries)
+            pct_hits = store_sync.search_entries("100%", "app", "u1")
+            combo_hits = store_sync.search_entries("100%_a\\b", "app", "u1")
+        finally:
+            cfg_sync.close()
+
+    assert {hit["id"] for hit in pct_hits} == {"sq-1", "sq-3"}
+    assert [hit["id"] for hit in combo_hits] == ["sq-3"]

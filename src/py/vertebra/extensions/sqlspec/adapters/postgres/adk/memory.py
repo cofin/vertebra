@@ -10,6 +10,7 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
     StoredMemory,
+    escape_like_pattern,
 )
 from vertebra.extensions.sqlspec.adapters.postgres.adk._common import POSTGRES_ADK_EXTENSION_OPTIONS
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
@@ -200,11 +201,12 @@ class _PostgresADKMemorySQLMixin:
             return sql, (*scope_params, query, effective_limit)
         p_q = f"${scope_count + 1}"
         p_lim = f"${scope_count + 2}"
+        escaped = escape_like_pattern(query)
         sql = (
-            f"SELECT {columns} FROM {table_ref} WHERE {where_scope} AND content_text ILIKE {p_q} "
+            f"SELECT {columns} FROM {table_ref} WHERE {where_scope} AND content_text ILIKE {p_q} ESCAPE '\\' "
             f"ORDER BY timestamp DESC LIMIT {p_lim}"
         )
-        return sql, (*scope_params, f"%{query}%", effective_limit)
+        return sql, (*scope_params, f"%{escaped}%", effective_limit)
 
     def _delete_by_session_sql_and_params(
         self,

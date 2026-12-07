@@ -16,6 +16,7 @@ from vertebra.extensions.sqlspec._adk import (
     StoredMemory,
     adk_settings,
     ensure_utc,
+    escape_like_pattern,
     resolve_json_codecs,
     returns_when_table_missing,
     returns_when_table_missing_async,
@@ -253,13 +254,14 @@ class _DuckDBADKMemorySQLMixin:
         where_scope, scope_params = build_duckdb_scope_where(app_name, user_id, scope_filter)
         has_query = bool(query and query.strip())
         if has_query:
+            escaped = escape_like_pattern(query)
             sql = (
                 "SELECT id, session_id, app_name, user_id, scope, event_id, author, "
                 "timestamp, content_json, content_text, metadata_json, "
                 "CAST(embedding AS VARCHAR) AS embedding, inserted_at "
-                f"FROM {table_ref} WHERE {where_scope} AND content_text ILIKE ? ORDER BY timestamp DESC LIMIT ?"
+                f"FROM {table_ref} WHERE {where_scope} AND content_text ILIKE ? ESCAPE '\\' ORDER BY timestamp DESC LIMIT ?"
             )
-            return sql, (*scope_params, f"%{query}%", limit_value)
+            return sql, (*scope_params, f"%{escaped}%", limit_value)
         sql = (
             "SELECT id, session_id, app_name, user_id, scope, event_id, author, "
             "timestamp, content_json, content_text, metadata_json, "

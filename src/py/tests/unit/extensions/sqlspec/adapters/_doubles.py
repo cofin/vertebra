@@ -115,6 +115,7 @@ class StoreFakeSpannerClient(ClosableFakeSpannerClient):
         rewritten = re.sub(r",\s*options\s*=>\s*JSON\s*'[^']*'", "", sql, flags=re.IGNORECASE)
         rewritten = re.sub(r"SEARCH\(\s*content_tokens\s*,", "SEARCH(content_text,", rewritten, flags=re.IGNORECASE)
         rewritten = re.sub(r"SCORE\(\s*content_tokens\s*,", "SCORE(content_text,", rewritten, flags=re.IGNORECASE)
+        rewritten = re.sub(r"\bLIKE\s+@pattern\b", "LIKE @pattern ESCAPE '\\\\'", rewritten, flags=re.IGNORECASE)
         upper_rewritten = rewritten.upper()
         insert_marker = "WHEN NOT MATCHED THEN INSERT"
         insert_idx = upper_rewritten.find(insert_marker)
@@ -129,6 +130,29 @@ class StoreFakeSpannerClient(ClosableFakeSpannerClient):
                 verb = "INSERT OR REPLACE" if "WHEN MATCHED THEN UPDATE" in upper_rewritten else "INSERT OR IGNORE"
                 rewritten = f"{verb} INTO {table} {cols_part} VALUES {vals_part}"
         return super()._adapt_sql(rewritten, params_json)
+
+
+def _like_pattern_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a backslash-escaped SQL LIKE pattern into a case-insensitive regex."""
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "\\" and idx + 1 < length:
+            parts.append(re.escape(pattern[idx + 1]))
+            idx += 2
+        elif ch == "%":
+            parts.append(".*")
+            idx += 1
+        elif ch == "_":
+            parts.append(".")
+            idx += 1
+        else:
+            parts.append(re.escape(ch))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts), re.DOTALL | re.IGNORECASE)
 
 
 def _is_row_returning_sql(sql: str) -> bool:
@@ -729,10 +753,8 @@ class InMemoryBigQueryEngine:
                 return matched_fts[:top_k]
             assert "LIKE LOWER(@PATTERN)" in upper
             assert "ORDER BY TIMESTAMP DESC LIMIT @TOP_K" in upper
-            needle = str(params.get("pattern", "%")).strip("%").lower()
-            matched_like = [
-                dict(item) for item in scoped if not needle or needle in str(item.get("content_text") or "").lower()
-            ]
+            regex = _like_pattern_to_regex(str(params.get("pattern", "%")))
+            matched_like = [dict(item) for item in scoped if regex.match(str(item.get("content_text") or ""))]
             matched_like.sort(key=lambda r: str(r.get("timestamp") or ""), reverse=True)
             return matched_like[:top_k]
 

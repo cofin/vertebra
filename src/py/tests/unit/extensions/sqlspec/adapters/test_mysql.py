@@ -1455,3 +1455,43 @@ def test_mysql_adk_memory_ddl_declares_longtext_content_column(
     ddl = store._build_memory_table_ddl()
     assert "content_text LONGTEXT NOT NULL" in ddl
     assert "content_text TEXT NOT NULL" not in ddl
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "store_cls"),
+    [
+        pytest.param(MySQLSyncConfig, MySQLSyncADKMemoryStore, id="sync"),
+        pytest.param(MySQLAsyncConfig, MySQLAsyncADKMemoryStore, id="async"),
+    ],
+)
+def test_mysql_adk_memory_like_wildcard_escaping(
+    config_cls: type[MySQLSyncConfig] | type[MySQLAsyncConfig],
+    store_cls: type[MySQLSyncADKMemoryStore] | type[MySQLAsyncADKMemoryStore],
+) -> None:
+    """MySQL non-FTS ADK memory LIKE clauses escape %, _, and \\ in both vector and text paths."""
+    text_cfg = config_cls(
+        dsn="mysql://user:pass@127.0.0.1:3306/app",
+        share_pool=False,
+        extension_config={"adk": {"memory_use_fts": False}},
+    )
+    text_store = store_cls(cast("Any", text_cfg))
+    text_sql, text_params = text_store._build_memory_search_query("100%_a\\b", True, "app", "u1", 10, "user", None)
+    assert "content_text LIKE ? ESCAPE '\\\\'" in text_sql
+    assert "CASE WHEN content_text LIKE ? ESCAPE '\\\\' THEN 0 ELSE 1 END" in text_sql
+    assert text_params == ("app", "u1", "%100\\%\\_a\\\\b%", "100\\%\\_a\\\\b%", 10)
+
+    vec_cfg = config_cls(
+        dsn="mysql://user:pass@127.0.0.1:3306/app",
+        share_pool=False,
+        extension_config={
+            "adk": {
+                "memory_use_fts": False,
+                "use_vector_type": True,
+                "server_version": "9.0.1",
+            }
+        },
+    )
+    vec_store = store_cls(cast("Any", vec_cfg))
+    vec_sql, vec_params = vec_store._build_memory_search_query("100%_a\\b", True, "app", "u1", 5, "user", [0.25, 0.75])
+    assert "AND content_text LIKE ? ESCAPE '\\\\'" in vec_sql
+    assert vec_params == ("[0.25,0.75]", "app", "u1", "%100\\%\\_a\\\\b%", 5)

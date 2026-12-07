@@ -14,6 +14,7 @@ from vertebra.extensions.sqlspec._adk import (
     StoredMemory,
     adk_settings,
     decode_json_dict,
+    escape_like_pattern,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.adk._common import (
     BIGQUERY_ADK_EXTENSION_OPTIONS,
@@ -144,7 +145,7 @@ class _BigQueryADKMemoryMixin:
             app_name, user_id, scope_filter, require_partition_filter=require_filter
         )
         stripped = query.strip()
-        params["pattern"] = f"%{stripped}%" if stripped else "%"
+        params["pattern"] = f"%{escape_like_pattern(stripped)}%" if stripped else "%"
         params["top_k"] = top_k
         sql = (
             "SELECT id, session_id, app_name, user_id, scope, event_id, author, timestamp, "

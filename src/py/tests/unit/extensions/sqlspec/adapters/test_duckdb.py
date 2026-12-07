@@ -1298,3 +1298,105 @@ async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_as
     with pytest.raises(RuntimeError, match="duckdb async baseline boom"):
         async with bad_async_baseline_cfg.provide_connection():
             pass
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_duckdb_adk_memory_ilike_wildcard_escaping(is_async_mode: bool) -> None:
+    """DuckDB non-FTS ADK memory ILIKE escapes %, _, and \\ with ESCAPE '\\' and matches literally."""
+    adk_ext: dict[str, Any] = {"memory_use_fts": False, "enable_vector": False}
+    now = datetime.now(UTC)
+    entries: list[Any] = [
+        {
+            "id": "dk-1",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e1",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "rate 100% done"},
+            "content_text": "rate 100% done",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "dk-2",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e2",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "rate 1000 done"},
+            "content_text": "rate 1000 done",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "dk-3",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e3",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "literal 100%_A\\b match"},
+            "content_text": "literal 100%_A\\b match",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "dk-4",
+            "session_id": "s1",
+            "app_name": "app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e4",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "literal 1000xa\\b miss"},
+            "content_text": "literal 1000xa\\b miss",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+    ]
+
+    if is_async_mode:
+        cfg_async = DuckDBAsyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
+        try:
+            store_async = DuckDBAsyncADKMemoryStore(cfg_async)
+            sql, params = store_async._ilike_search_sql_and_params("100%_a\\b", "app", "u1", "user", 10)
+            assert "content_text ILIKE ? ESCAPE '\\'" in sql
+            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
+
+            await store_async.create_tables()
+            await store_async.insert_memory_entries(entries)
+            pct_hits = await store_async.search_entries("100%", "app", "u1")
+            combo_hits = await store_async.search_entries("100%_a\\b", "app", "u1")
+        finally:
+            await cfg_async.close()
+    else:
+        cfg_sync = DuckDBSyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
+        try:
+            store_sync = DuckDBSyncADKMemoryStore(cfg_sync)
+            sql, params = store_sync._ilike_search_sql_and_params("100%_a\\b", "app", "u1", "user", 10)
+            assert "content_text ILIKE ? ESCAPE '\\'" in sql
+            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
+
+            store_sync.create_tables()
+            store_sync.insert_memory_entries(entries)
+            pct_hits = store_sync.search_entries("100%", "app", "u1")
+            combo_hits = store_sync.search_entries("100%_a\\b", "app", "u1")
+        finally:
+            cfg_sync.close()
+
+    assert {hit["id"] for hit in pct_hits} == {"dk-1", "dk-3"}
+    assert [hit["id"] for hit in combo_hits] == ["dk-3"]
