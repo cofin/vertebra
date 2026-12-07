@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t01
 title: Rust Ingress Peer IP, Proxy Headers, Allowed Hosts, Structured Access Log & PyO3 Request/Response
-state: pending
+state: completed
 sources:
   - id: http3
     path: ../../../../../src/rs/vertebra-http/src/http3.rs
@@ -16,6 +16,7 @@ sources:
     path: ../../../../../src/rs/vertebra-http/src/access_log.rs
   - id: py_request
     path: ../../../../../src/rs/vertebra-py/src/request.rs
+commit: 45766734
 ---
 
 # t01: Rust Ingress Peer IP, Proxy Headers, Allowed Hosts, Structured Access Log & PyO3 Request/Response

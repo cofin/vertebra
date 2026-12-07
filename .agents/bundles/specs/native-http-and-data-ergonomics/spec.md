@@ -44,16 +44,16 @@ Delivers five cohesive framework and data-layer capabilities on native `Vertebra
 
 ## Task Checklist
 
-- [ ] [t01: Rust Ingress Peer IP, Proxy Headers, Allowed Hosts, Structured Access Log & PyO3 Request/Response](tasks/t01-rust-ingress-peer-proxy-hosts-logging.md)
-- [ ] [t02: OpenAPISpecBuilder Parameter Emission and Generic Pagination Schemas](tasks/t02-openapi-params-and-generic-pagination.md)
-- [ ] [t03: KeyValueStoreProtocol, SQLSpecStore, and SQLAlchemyStore](tasks/t03-kv-store-protocol-and-sql-stores.md)
-- [ ] [t04: Native SQLite Queue Store and SQLiteQueueBackend](tasks/t04-sqlite-queue-store-and-backend.md)
-- [ ] [t05: Native Middleware Pipeline, Offload Wiring, and RequestLoggingConfig](tasks/t05-native-middleware-offload-and-logging.md)
-- [ ] [t06: Callable @task, DI-in-Tasks, Events, Introspection, and vtb queues CLI](tasks/t06-queues-task-di-events-introspection.md)
-- [ ] [t07: Native AlchemyPlugin, Service/Filter Providers, RFC 9457 Errors, and vtb db CLI](tasks/t07-native-alchemy-plugin-and-cli.md)
-- [ ] [t08: ServerSideSessionConfig, Session Middleware, and SessionPlugin](tasks/t08-server-side-sessions.md)
-- [ ] [t09: BackgroundResponse After-Response Enqueue and Async Direct-Submit Hook Wiring](tasks/t09-background-response-and-direct-submit-wiring.md)
-- [ ] [t10: User Guides, CLI Reference Sync, and Changelogs](tasks/t10-spec3-docs-and-changelog.md)
+- [x] [45766734] [t01: Rust Ingress Peer IP, Proxy Headers, Allowed Hosts, Structured Access Log & PyO3 Request/Response](tasks/t01-rust-ingress-peer-proxy-hosts-logging.md)
+- [x] [e2429ec4] [t02: OpenAPISpecBuilder Parameter Emission and Generic Pagination Schemas](tasks/t02-openapi-params-and-generic-pagination.md)
+- [x] [38273b9b] [t03: KeyValueStoreProtocol, SQLSpecStore, and SQLAlchemyStore](tasks/t03-kv-store-protocol-and-sql-stores.md)
+- [x] [1801c05d] [t04: Native SQLite Queue Store and SQLiteQueueBackend](tasks/t04-sqlite-queue-store-and-backend.md)
+- [x] [8258a4d0] [t05: Native Middleware Pipeline, Offload Wiring, and RequestLoggingConfig](tasks/t05-native-middleware-offload-and-logging.md)
+- [x] [2d8a55a0] [t06: Callable @task, DI-in-Tasks, Events, Introspection, and vtb queues CLI](tasks/t06-queues-task-di-events-introspection.md)
+- [x] [2b3d486a] [t07: Native AlchemyPlugin, Service/Filter Providers, RFC 9457 Errors, and vtb db CLI](tasks/t07-native-alchemy-plugin-and-cli.md)
+- [x] [c99477f8] [t08: ServerSideSessionConfig, Session Middleware, and SessionPlugin](tasks/t08-server-side-sessions.md)
+- [x] [37dc9f55] [t09: BackgroundResponse After-Response Enqueue and Async Direct-Submit Hook Wiring](tasks/t09-background-response-and-direct-submit-wiring.md)
+- [x] [c2cfa6da] [t10: User Guides, CLI Reference Sync, and Changelogs](tasks/t10-spec3-docs-and-changelog.md)
 
 ## Verification Gate
 

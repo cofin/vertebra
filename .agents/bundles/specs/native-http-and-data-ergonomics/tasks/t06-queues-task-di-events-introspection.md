@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t06
 title: Callable @task, DI-in-Tasks, Events, Introspection, and vtb queues CLI
-state: pending
+state: completed
 sources:
   - id: queue_base
     path: ../../../../../src/py/vertebra/framework/queues/base.py
@@ -14,6 +14,7 @@ sources:
     path: ../../../../../src/py/vertebra/server/lanes.py
   - id: workers_cli
     path: ../../../../../src/py/vertebra/cli/workers.py
+commit: 2d8a55a0
 ---
 
 # t06: Callable @task, DI-in-Tasks, Events, Introspection, and vtb queues CLI

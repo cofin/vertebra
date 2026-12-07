@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t03
 title: KeyValueStoreProtocol, SQLSpecStore, and SQLAlchemyStore
-state: pending
+state: completed
 sources:
   - id: stores
     path: ../../../../../src/py/vertebra/framework/stores.py
@@ -12,6 +12,7 @@ sources:
     path: ../../../../../src/py/vertebra/extensions/sqlspec/__init__.py
   - id: sa_init
     path: ../../../../../src/py/vertebra/extensions/sqlalchemy/__init__.py
+commit: 38273b9b
 ---
 
 # t03: KeyValueStoreProtocol, SQLSpecStore, and SQLAlchemyStore

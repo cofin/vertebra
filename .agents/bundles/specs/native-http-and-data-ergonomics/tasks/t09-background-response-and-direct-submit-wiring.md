@@ -4,12 +4,13 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t09
 title: BackgroundResponse After-Response Enqueue and Async Direct-Submit Hook Wiring
-state: pending
+state: completed
 sources:
   - id: responses
     path: ../../../../../src/py/vertebra/server/_responses.py
   - id: test_client
     path: ../../../../../src/py/vertebra/testing/_client.py
+commit: 37dc9f55
 ---
 
 # t09: BackgroundResponse After-Response Enqueue and Async Direct-Submit Hook Wiring

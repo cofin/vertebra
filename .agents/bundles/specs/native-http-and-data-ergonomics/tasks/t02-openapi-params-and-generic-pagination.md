@@ -4,12 +4,13 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t02
 title: OpenAPISpecBuilder Parameter Emission and Generic Pagination Schemas
-state: pending
+state: completed
 sources:
   - id: openapi
     path: ../../../../../src/py/vertebra/framework/openapi.py
   - id: di_registry
     path: ../../../../../src/py/vertebra/framework/di/_registry.py
+commit: e2429ec4
 ---
 
 # t02: OpenAPISpecBuilder Parameter Emission and Generic Pagination Schemas

@@ -4,12 +4,13 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t08
 title: ServerSideSessionConfig, Session Middleware, and SessionPlugin
-state: pending
+state: completed
 sources:
   - id: stores
     path: ../../../../../src/py/vertebra/framework/stores.py
   - id: csrf
     path: ../../../../../src/py/vertebra/framework/security/csrf.py
+commit: c99477f8
 ---
 
 # t08: ServerSideSessionConfig, Session Middleware, and SessionPlugin

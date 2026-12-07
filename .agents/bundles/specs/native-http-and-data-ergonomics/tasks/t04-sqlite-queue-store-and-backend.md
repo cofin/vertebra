@@ -4,12 +4,13 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t04
 title: Native SQLite Queue Store and SQLiteQueueBackend
-state: pending
+state: completed
 sources:
   - id: sqlite_init
     path: ../../../../../src/py/vertebra/db/adapters/sqlite/__init__.py
   - id: sql_queue
     path: ../../../../../src/py/vertebra/framework/queues/_sql.py
+commit: 1801c05d
 ---
 
 # t04: Native SQLite Queue Store and SQLiteQueueBackend

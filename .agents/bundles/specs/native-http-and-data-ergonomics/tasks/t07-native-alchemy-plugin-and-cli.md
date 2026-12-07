@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t07
 title: Native AlchemyPlugin, Service/Filter Providers, RFC 9457 Errors, and vtb db CLI
-state: pending
+state: completed
 sources:
   - id: alchemy_init
     path: ../../../../../src/py/vertebra/extensions/alchemy/__init__.py
@@ -12,6 +12,7 @@ sources:
     path: ../../../../../src/py/vertebra/extensions/alchemy/plugin.py
   - id: alchemy_cache
     path: ../../../../../src/py/vertebra/extensions/alchemy/cache.py
+commit: 2b3d486a
 ---
 
 # t07: Native AlchemyPlugin, Service/Filter Providers, RFC 9457 Errors, and vtb db CLI

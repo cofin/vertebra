@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t05
 title: Native Middleware Pipeline, Offload Wiring, and RequestLoggingConfig
-state: pending
+state: completed
 sources:
   - id: app
     path: ../../../../../src/py/vertebra/framework/_app.py
@@ -14,6 +14,7 @@ sources:
     path: ../../../../../src/py/vertebra/telemetry/logger.py
   - id: test_client
     path: ../../../../../src/py/vertebra/testing/_client.py
+commit: 8258a4d0
 ---
 
 # t05: Native Middleware Pipeline, Offload Wiring, and RequestLoggingConfig

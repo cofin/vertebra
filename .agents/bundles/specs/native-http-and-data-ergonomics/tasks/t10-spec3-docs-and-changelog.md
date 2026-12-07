@@ -4,7 +4,7 @@ kind: task
 flow_id: native-http-and-data-ergonomics
 task_id: t10
 title: User Guides, CLI Reference Sync, and Changelogs
-state: pending
+state: completed
 sources:
   - id: framework_docs
     path: ../../../../../docs/usage/framework-features.md
@@ -14,6 +14,7 @@ sources:
     path: ../../../../../docs/usage/extensions.md
   - id: changelog
     path: ../../../../../CHANGELOG.md
+commit: c2cfa6da
 ---
 
 # t10: User Guides, CLI Reference Sync, and Changelogs
