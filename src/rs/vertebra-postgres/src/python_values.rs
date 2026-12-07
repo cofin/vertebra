@@ -1485,7 +1485,7 @@ pub fn query_result_to_python(py: Python<'_>, result: &QueryResult) -> PyResult<
     let status_str = match result.transaction_status {
         TransactionStatus::Idle => "I",
         TransactionStatus::InTransaction => "T",
-        TransactionStatus::FailedTransaction => "E",
+        TransactionStatus::Failed => "E",
     };
 
     let py_result = types.postgres_query_result.bind(py).call1((

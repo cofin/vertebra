@@ -125,12 +125,6 @@ impl CloudConnectorConfig {
         self.iam_auth_options = opts;
         self
     }
-
-    /// Override the refresh lead window in milliseconds (default `240_000`).
-    pub fn with_refresh_lead_ms(mut self, lead_ms: u64) -> Self {
-        self.refresh_lead_ms = lead_ms;
-        self
-    }
 }
 
 impl fmt::Debug for CloudConnectorConfig {
@@ -224,7 +218,6 @@ type KeySlot = Arc<tokio::sync::Mutex<Option<PreparedCloudMaterial>>>;
 
 /// Single-flight cache of [`PreparedCloudMaterial`] keyed by [`CloudMaterialKey`].
 pub struct CloudMaterialCache {
-    clock: Arc<dyn Clock>,
     slots: Mutex<HashMap<CloudMaterialKey, KeySlot>>,
 }
 
@@ -238,10 +231,9 @@ impl fmt::Debug for CloudMaterialCache {
 }
 
 impl CloudMaterialCache {
-    /// Create an empty [`CloudMaterialCache`] using `clock`.
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    /// Create an empty [`CloudMaterialCache`].
+    pub fn new(_clock: Arc<dyn Clock>) -> Self {
         Self {
-            clock,
             slots: Mutex::new(HashMap::new()),
         }
     }
@@ -256,26 +248,6 @@ impl CloudMaterialCache {
                 .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
-    }
-
-    /// Return a cached [`PreparedCloudMaterial`] only if it is outside the refresh lead window.
-    pub fn get_if_fresh(
-        &self,
-        key: &CloudMaterialKey,
-        refresh_lead_ms: u64,
-    ) -> Option<PreparedCloudMaterial> {
-        let slot = {
-            let guard = self.slots.lock().ok()?;
-            Arc::clone(guard.get(key)?)
-        };
-        let entry_guard = slot.try_lock().ok()?;
-        let entry = entry_guard.as_ref()?;
-        let now_ms = self.clock.now_unix_ms();
-        if now_ms.saturating_add(refresh_lead_ms) < entry.effective_expiry_ms {
-            Some(entry.clone())
-        } else {
-            None
-        }
     }
 
     /// Evict any cached material for `key`.

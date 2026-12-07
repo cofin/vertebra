@@ -70,11 +70,6 @@ impl TransactionScope {
     }
 }
 
-/// Format a deterministic internal savepoint identifier from a numeric `token`.
-pub fn format_savepoint_ident(token: u64) -> String {
-    format!("vtb_sp_{token}")
-}
-
 /// Format a `SAVEPOINT vtb_sp_<token>` command string.
 pub fn build_savepoint_sql(token: u64) -> String {
     format!("SAVEPOINT vtb_sp_{token}")

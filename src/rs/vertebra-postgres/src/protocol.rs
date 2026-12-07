@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
 use crate::config::PostgresConfig;
-use crate::errors::{PostgresError, ServerError};
+use crate::errors::PostgresError;
 
 /// Maximum backend frame length accepted before rejecting as a protocol violation (`16 MiB`).
 pub const MAX_BACKEND_FRAME_LENGTH: usize = 16_777_216;
@@ -67,11 +67,6 @@ pub fn parse_error_fields(mut fields: ErrorFields<'_>) -> Result<PostgresError, 
         PostgresError::Protocol("ErrorResponse is missing mandatory message ('M') field".into())
     })?;
     PostgresError::server(severity, &code, primary, diagnostics)
-}
-
-/// Convert a parsed [`ServerError`] into [`PostgresError::Server`].
-pub fn into_server_error(err: ServerError) -> PostgresError {
-    PostgresError::Server(err)
 }
 
 /// Backend message emitted on a PostgreSQL `replication=database` connection, extending standard

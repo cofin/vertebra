@@ -445,12 +445,6 @@ impl PgOutputDecoder {
         }
     }
 
-    /// Replace the preloaded `(namespace, name)` custom-type map (for example after reconnect preflight).
-    pub fn set_type_identities(&mut self, type_identities: HashMap<u32, (String, String)>) {
-        self.type_identities = type_identities;
-        self.invalidated_types.clear();
-    }
-
     /// Maximum distinct relation entries permitted in the session `RelationCache`.
     pub const fn max_relations(&self) -> usize {
         self.max_relations

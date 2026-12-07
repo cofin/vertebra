@@ -133,21 +133,8 @@ impl PoolerCapabilities {
     }
 
     /// Return `true` when multi-statement transactions (`BEGIN`), portals, and pipeline scopes are permitted.
-    pub const fn allows_scoped_transactions(&self) -> bool {
-        !matches!(self.effective_mode, PoolerMode::Statement)
-    }
-
-    /// Return `true` when multi-statement transactions (`BEGIN`), portals, and pipeline scopes are permitted.
     pub const fn supports_scoped_state(&self) -> bool {
         !matches!(self.effective_mode, PoolerMode::Statement)
-    }
-
-    /// Return `true` when `DISCARD ALL` session reset is safe and meaningful on lease return.
-    pub const fn allows_discard_all_reset(&self) -> bool {
-        matches!(
-            self.effective_mode,
-            PoolerMode::Direct | PoolerMode::Session
-        )
     }
 }
 
@@ -379,22 +366,6 @@ impl StatementCache {
         self.allocate_statement_name()
     }
 
-    /// Resolve effective prepared-statement cache capacity from pooler mode and `ParameterStatus`.
-    pub fn resolve_effective_capacity(
-        mode: PoolerMode,
-        configured_capacity: usize,
-        protocol_level_pooler_cache: bool,
-        params: &BTreeMap<String, String>,
-    ) -> Result<usize, PostgresError> {
-        Ok(PoolerCapabilities::resolve(
-            mode,
-            configured_capacity,
-            protocol_level_pooler_cache,
-            params,
-        )
-        .effective_capacity)
-    }
-
     /// Look up a cached statement by `(sql, param_oids)` at the current `schema_generation`, promoting it to MRU.
     pub fn get(&mut self, sql: &str, param_oids: &[u32]) -> Option<CachedStatement> {
         if self.capacity == 0 {
@@ -414,34 +385,6 @@ impl StatementCache {
             return None;
         }
         let idx = *self.index.get(key)?;
-        self.move_to_tail(idx);
-        self.slots[idx]
-            .entry
-            .as_ref()
-            .map(|(_, cached)| cached.clone())
-    }
-
-    /// Look up a cached statement by `sql` when the caller provided no explicit parameter OIDs and the statement has a unique match at the current generation.
-    pub fn get_by_sql(&mut self, sql: &str, param_count: usize) -> Option<CachedStatement> {
-        if self.capacity == 0 {
-            return None;
-        }
-        let generation = self.schema_generation;
-        let mut cur = self.tail;
-        let mut found = None;
-        while let Some(idx) = cur {
-            let slot = &self.slots[idx];
-            if let Some((k, _)) = &slot.entry
-                && k.schema_generation == generation
-                && k.sql == sql
-                && k.param_oids.len() == param_count
-            {
-                found = Some(idx);
-                break;
-            }
-            cur = slot.prev;
-        }
-        let idx = found?;
         self.move_to_tail(idx);
         self.slots[idx]
             .entry
@@ -579,22 +522,5 @@ impl StatementCache {
     /// Clear all cached statements and queued evictions during `DISCARD ALL` pool return reset.
     pub fn clear_for_reset(&mut self) {
         self.invalidate_all();
-    }
-
-    /// Bump `schema_generation` and queue all live cached statements for protocol `Close(b'S', name)`.
-    pub fn invalidate_and_queue_close(&mut self) {
-        self.schema_generation = self.schema_generation.wrapping_add(1);
-        let mut cur = self.head;
-        while let Some(idx) = cur {
-            cur = self.slots[idx].next;
-            if let Some((_, cached)) = self.slots[idx].entry.take() {
-                self.evicted_names.push(cached.name);
-            }
-        }
-        self.slots.clear();
-        self.index.clear();
-        self.head = None;
-        self.tail = None;
-        self.free = None;
     }
 }

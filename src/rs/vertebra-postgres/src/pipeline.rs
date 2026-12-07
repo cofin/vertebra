@@ -89,19 +89,6 @@ impl PipelineOperation {
             parameter_oids: None,
         }
     }
-
-    /// Construct a [`PipelineOperation`] with ordered [`Parameter`] values and explicit `parameter_oids`.
-    pub fn with_parameter_oids(
-        sql: impl Into<String>,
-        parameters: Vec<Parameter>,
-        parameter_oids: Vec<u32>,
-    ) -> Self {
-        Self {
-            sql: sql.into(),
-            parameters,
-            parameter_oids: Some(parameter_oids),
-        }
-    }
 }
 
 /// Single-`Sync` batch of extended-query operations and bounded resource limits.

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::message::backend::{Message, NotificationResponseBody, ParameterStatusBody};
+use postgres_protocol::message::backend::{
+    DataRowBody, Message, NotificationResponseBody, ParameterStatusBody,
+};
 use postgres_protocol::message::frontend;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
@@ -197,10 +199,6 @@ pub enum TransactionStatus {
 }
 
 impl TransactionStatus {
-    /// Alias matching `Failed` for callers referencing `FailedTransaction`.
-    #[allow(non_upper_case_globals)]
-    pub const FailedTransaction: Self = Self::Failed;
-
     /// Parse the 1-byte `ReadyForQuery` transaction indicator (`b'I'`, `b'T'`, `b'E'`).
     pub fn from_wire_tag(tag: u8) -> Result<Self, PostgresError> {
         match tag {
@@ -570,23 +568,6 @@ impl PostgresConnection {
         }
     }
 
-    /// Execute `f` with `active_deadline` installed via RAII [`CommandDeadlineGuard`], ensuring
-    /// `active_deadline` resets to its previous value on return, error, or cancellation.
-    pub async fn with_command_deadline<F, T>(
-        &mut self,
-        deadline: Option<Instant>,
-        f: F,
-    ) -> Result<T, PostgresError>
-    where
-        F: for<'c> FnOnce(
-            &'c mut PostgresConnection,
-        )
-            -> vertebra_db::connection::BoxFuture<'c, Result<T, PostgresError>>,
-    {
-        let mut guard = self.enter_command_deadline(deadline);
-        f(&mut guard).await
-    }
-
     /// Execute an extended query under an RAII [`CommandBudget`].
     pub async fn query_with_deadline(
         &mut self,
@@ -880,11 +861,6 @@ impl PostgresConnection {
         &self.statement_cache
     }
 
-    /// Mutably borrow the per-session [`StatementCache`].
-    pub fn statement_cache_mut(&mut self) -> &mut StatementCache {
-        &mut self.statement_cache
-    }
-
     /// Allocate the next monotonic numeric savepoint token (`>= 1`).
     pub fn next_savepoint_token(&mut self) -> u64 {
         self.next_savepoint_token = self.next_savepoint_token.saturating_add(1);
@@ -909,18 +885,8 @@ impl PostgresConnection {
         self.read_buf.len()
     }
 
-    /// Return the number of unflushed frontend bytes currently buffered.
-    pub fn buffered_write_len(&self) -> usize {
-        self.write_buf.len()
-    }
-
     /// Return `true` if a previously prepared unnamed statement (`""`) remains valid on the wire.
     pub const fn is_unnamed_statement_valid(&self) -> bool {
-        self.unnamed_statement_valid
-    }
-
-    /// Return `true` if a previously prepared unnamed statement (`""`) remains valid on the wire.
-    pub const fn unnamed_statement_valid(&self) -> bool {
         self.unnamed_statement_valid
     }
 
@@ -951,15 +917,6 @@ impl PostgresConnection {
             !matches!(state, ExchangeState::Idle) && !self.closed,
             std::sync::atomic::Ordering::Release,
         );
-    }
-
-    /// Register or update a warm [`crate::extended::PreparedDescription`] for `sql`.
-    pub fn register_prepared_description(
-        &mut self,
-        sql: impl Into<String>,
-        description: crate::extended::PreparedDescription,
-    ) {
-        self.statement_descriptions.insert(sql.into(), description);
     }
 
     /// Central hook invoked whenever a `NotificationResponse` frame is observed on the wire.
@@ -1597,7 +1554,7 @@ impl PostgresConnection {
         mut on_row: F,
     ) -> Result<String, PostgresError>
     where
-        F: FnMut(&crate::extended::RowBody) -> Result<(), PostgresError>,
+        F: FnMut(&DataRowBody) -> Result<(), PostgresError>,
     {
         if self.closed {
             return Err(PostgresError::Interface(
@@ -3252,13 +3209,11 @@ impl DerefMut for SessionBacking {
 /// Centralized session access discriminant preventing ordinary raw escapes during active
 /// pipeline scopes or failed-by-cancellation ambient transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum SessionAccess {
     Ordinary,
     Pipeline(PipelineScopeToken),
     Portal,
     RollbackAllowed,
-    Cancel,
     ForcedCleanup,
 }
 
@@ -3906,9 +3861,6 @@ pub struct SessionHandle {
     token_provider: ScopedTokenProvider,
     clock: Arc<dyn Clock>,
 }
-
-/// Type alias uniting [`ClientSession`] and [`SessionHandle`].
-pub type ClientSession = SessionHandle;
 
 impl std::fmt::Debug for SessionHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4888,7 +4840,7 @@ impl SessionHandle {
                         )));
                     }
                 }
-                SessionAccess::Portal | SessionAccess::Cancel | SessionAccess::ForcedCleanup => {
+                SessionAccess::Portal | SessionAccess::ForcedCleanup => {
                     return Err(PostgresError::Interface(
                         "invalid direct SessionAccess entry".to_string(),
                     ));
@@ -5396,7 +5348,7 @@ impl SessionHandle {
                     guard.active_op = Some(ActiveOpState {
                         op_gen,
                         key: backing.cancel_key.clone(),
-                        had_ambient_tx: had_ambient_for_portal(had_caller_ambient_tx),
+                        had_ambient_tx: had_caller_ambient_tx,
                         cancel_claimed: false,
                         retire_on_finish: guard.retire_pending,
                         cancel_notify: Arc::clone(&notify),
@@ -6160,17 +6112,6 @@ impl SessionHandle {
         self.copy_to_with_generation_as(op_gen, sql, None).await
     }
 
-    /// Open a streaming binary `COPY ... TO STDOUT` handle inside an optional explicit [`TransactionOwner`].
-    pub async fn copy_to_as(
-        self: &Arc<Self>,
-        sql: &str,
-        owner: Option<TransactionOwner>,
-    ) -> Result<crate::copy::CopyOut, PostgresError> {
-        validate_single_copy_sql(sql)?;
-        let op_gen = self.reserve_operation_generation();
-        self.copy_to_with_generation_as(op_gen, sql, owner).await
-    }
-
     pub(crate) async fn copy_to_with_generation_as(
         self: &Arc<Self>,
         op_gen: OperationGeneration,
@@ -6243,17 +6184,6 @@ impl SessionHandle {
         validate_single_copy_sql(sql)?;
         let op_gen = self.reserve_operation_generation();
         self.copy_from_with_generation_as(op_gen, sql, None).await
-    }
-
-    /// Open a duplex binary `COPY ... FROM STDIN` handle inside an optional explicit [`TransactionOwner`].
-    pub async fn copy_from_as(
-        self: &Arc<Self>,
-        sql: &str,
-        owner: Option<TransactionOwner>,
-    ) -> Result<crate::copy::CopyFromStream, PostgresError> {
-        validate_single_copy_sql(sql)?;
-        let op_gen = self.reserve_operation_generation();
-        self.copy_from_with_generation_as(op_gen, sql, owner).await
     }
 
     pub(crate) async fn copy_from_with_generation_as(
@@ -7158,10 +7088,6 @@ impl Drop for ClientPendingSession {
             session.rollback_connecting(self.generation);
         }
     }
-}
-
-const fn had_ambient_for_portal(had_caller_ambient_tx: bool) -> bool {
-    had_caller_ambient_tx
 }
 
 fn format_set_guc_sql(key: &str, value: &str) -> String {
