@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.db.postgres_notification_harness import _DrainerController
+from tests.unit.db.adapters.postgres._doubles.notification_harness import _DrainerController
 from vertebra._postgres import (
     AsyncPostgresClient,
     AsyncPostgresPool,

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tests.unit.db._doubles import CountingAwaitable
-from tests.unit.db.postgres_data_peers import (
+from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _bind_frame_stmt_params_and_formats,
     _parse_frame_stmt_and_sql,
     _reply_extended_query,

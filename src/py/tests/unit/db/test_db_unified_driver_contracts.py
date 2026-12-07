@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakeAsyncPostgresPool,
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from vertebra._mysql import MySQLWireTestServer
 from vertebra._vertebra import LeaseBroker
 from vertebra.db import (

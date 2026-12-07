@@ -221,12 +221,6 @@ def _identity(
     )
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    """Pin anyio tests in this module to asyncio."""
-    return "asyncio"
-
-
 @pytest.mark.anyio
 async def test_event_session_registry_prunes_closed_and_preserves_primary_error() -> None:
     """Verify EventSessionRegistry prunes closed pairs and closes all without masking errors."""

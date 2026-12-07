@@ -38,7 +38,11 @@ from tests.unit.db._pipeline_contract import (
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
 )
-from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakeAsyncPostgresPool,
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra._vertebra import ProgrammingError
 from vertebra.db import (

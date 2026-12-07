@@ -16,7 +16,7 @@ from sqlspec.core.statement import SQL
 from sqlspec.exceptions import UniqueViolationError
 
 from tests.unit.db._doubles import settle
-from tests.unit.db.postgres_ports import (
+from tests.unit.db.adapters.postgres._doubles.ports import (
     CountingAsyncPool,
     CountingSyncPool,
     FakeAsyncPostgresPool,

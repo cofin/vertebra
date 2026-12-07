@@ -171,23 +171,17 @@ sources:
     resource: src/py/tests/unit/db/test_sqlite_driver.py
     title: SQLite statement completion and transaction regressions
   - id: src-postgres-transaction-tests
-    resource: src/py/tests/unit/db/test_postgres_driver.py
+    resource: src/py/tests/unit/db/adapters/postgres/test_driver.py
     title: PostgreSQL transaction and affected-count regressions
   - id: src-postgres-copy-tests
-    resource: src/py/tests/unit/db/test_postgres_native_copy.py
-    title: PostgreSQL native COPY protocol and binary stream unit tests
-  - id: src-postgres-copy-cancel-tests
-    resource: src/py/tests/unit/db/test_postgres_native_copy_cancel_and_buffers.py
-    title: PostgreSQL native COPY cancellation and buffer lifecycle unit tests
+    resource: src/py/tests/unit/db/adapters/postgres/test_copy.py
+    title: PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests
   - id: src-postgres-arrow-streams-tests
-    resource: src/py/tests/unit/db/test_postgres_native_arrow_streams.py
+    resource: src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py
     title: PostgreSQL native Arrow stream unit tests
-  - id: src-postgres-listener-tests
-    resource: src/py/tests/unit/db/test_postgres_native_listener.py
-    title: PostgreSQL native async/sync LISTEN and NOTIFY unit tests
-  - id: src-postgres-notify-source-tests
-    resource: src/py/tests/unit/db/test_postgres_notification_source.py
-    title: PostgreSQL notification source and OAuth token refresh unit tests
+  - id: src-postgres-notify-tests
+    resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
+    title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
 ---
 
 # Polyglot Test Matrix & Environment Setup
@@ -252,7 +246,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
   - Server and storage suites cover hotpaths and free-threaded sharding[^src-tests-unit-server-hotpath-py], core ranges, Arrow streaming, and bulk checksums[^src-storage-core-tests][^src-storage-arrow-tests][^src-storage-bulk-tests].
   - Database suites cover drivers, channels, dialers, unified SQL contracts, and capability purity checks[^src-db-channels-dialers-tests][^src-db-unified-contracts-tests][^src-db-capabilities-purity-tests].
   - Engine suites cover Oracle adapters, context, notify, and queues[^src-oracle-adapter-tests][^src-oracle-context-notify-tests], SQLite `RETURNING`[^src-sqlite-returning-tests], DuckDB cursor retention[^src-storage-cursor-view-tests], and loopback `resp3_server` Redis/Valkey tests[^src-tests-unit-conftest-py].
-  - PostgreSQL suites cover transactions, COPY, Arrow streams, listeners, notify sources, RLS/CDC, and benchmarks[^src-postgres-transaction-tests][^src-postgres-copy-tests][^src-postgres-copy-cancel-tests][^src-postgres-arrow-streams-tests][^src-postgres-listener-tests][^src-postgres-notify-source-tests][^src-pg-dataplane-tests][^src-postgres-bench-tests].
+  - PostgreSQL suites cover transactions, COPY, Arrow streams, listeners, notify sources, RLS/CDC, and benchmarks[^src-postgres-transaction-tests][^src-postgres-copy-tests][^src-postgres-arrow-streams-tests][^src-postgres-notify-tests][^src-pg-dataplane-tests][^src-postgres-bench-tests].
   - Framework and extension suites cover queue workers, backends, SQLAlchemy `+vtb`, SQLSpec stacks, `SyncBrokerPool` proxies, cache/ADK/events, and BigQuery/Spanner stacks[^src-queue-worker-scheduler-tests][^src-queue-backends-channels-tests][^src-sqlalchemy-dialect-tests][^src-sqlspec-stack-tests][^src-broker-proxy-tests][^src-ext-cache-adk-tests][^src-bigquery-stack-regressions][^src-spanner-stack-regressions].
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
 - **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent.test.ts`](../../../../src/ts/vertebra-client/tests/agent.test.ts)[^src-ts-tests-agent-test-ts], [`tests/unit/react_vue_svelte.test.ts`](../../../../src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts)[^src-ts-tests-react-vue-svelte-ts], [`tests/unit/angular_htmx_vite.test.ts`](../../../../src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts)[^src-ts-tests-angular-htmx-vite-ts], and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
@@ -311,10 +305,8 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-queue-worker-scheduler-tests]: `src/py/tests/unit/framework/test_queue_worker_and_scheduler.py` — Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests.
 [^src-queue-backends-channels-tests]: `src/py/tests/unit/framework/test_queue_backends_and_channels.py` — Queue backend configuration, stores, Lua promotion, and channel wiring tests.
 [^src-sqlite-returning-tests]: `src/py/tests/unit/db/test_sqlite_driver.py` — SQLite statement completion and transaction regressions.
-[^src-postgres-transaction-tests]: `src/py/tests/unit/db/test_postgres_driver.py` — PostgreSQL transaction and affected-count regressions.
-[^src-postgres-copy-tests]: `src/py/tests/unit/db/test_postgres_native_copy.py` — PostgreSQL native COPY protocol and binary stream unit tests.
-[^src-postgres-copy-cancel-tests]: `src/py/tests/unit/db/test_postgres_native_copy_cancel_and_buffers.py` — PostgreSQL native COPY cancellation and buffer lifecycle unit tests.
-[^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/test_postgres_native_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
-[^src-postgres-listener-tests]: `src/py/tests/unit/db/test_postgres_native_listener.py` — PostgreSQL native async/sync LISTEN and NOTIFY unit tests.
-[^src-postgres-notify-source-tests]: `src/py/tests/unit/db/test_postgres_notification_source.py` — PostgreSQL notification source and OAuth token refresh unit tests.
+[^src-postgres-transaction-tests]: `src/py/tests/unit/db/adapters/postgres/test_driver.py` — PostgreSQL transaction and affected-count regressions.
+[^src-postgres-copy-tests]: `src/py/tests/unit/db/adapters/postgres/test_copy.py` — PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests.
+[^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
+[^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

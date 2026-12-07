@@ -12,7 +12,7 @@ import msgspec
 import pytest
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
-from tests.unit.db.postgres_ports import (
+from tests.unit.db.adapters.postgres._doubles.ports import (
     CountingAsyncClient,
     CountingAsyncPool,
     CountingSyncClient,
@@ -32,12 +32,6 @@ from vertebra.db.adapters.postgres.types import PgJson
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantScopeConfig
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    """Restrict async adapter tests cleanly to asyncio."""
-    return "asyncio"
 
 
 def _seed_items_table(cluster: FakePostgresCluster) -> None:

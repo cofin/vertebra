@@ -18,13 +18,17 @@ from sqlspec.exceptions import DialectNotSupportedError as SQLSpecDialectNotSupp
 from sqlspec.exceptions import UniqueViolationError
 
 import vertebra._oracle as _oracle_native
+from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakeAsyncPostgresPool,
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from tests.unit.db.oracle_test_doubles import (
     _StubAsyncOracleClient,
     _StubAsyncOraclePool,
     _StubSyncOracleClient,
     _StubSyncOraclePool,
 )
-from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
 from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver

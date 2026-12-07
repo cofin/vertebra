@@ -20,7 +20,11 @@ import pyarrow.json as pa_json
 import pyarrow.parquet as pq
 import pytest
 
-from tests.unit.db.postgres_ports import FakeDirectClientFactory, FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakeDirectClientFactory,
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from vertebra.db import (
     ArrowCursor,
     CDCConfig,

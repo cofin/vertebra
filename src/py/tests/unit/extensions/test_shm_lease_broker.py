@@ -17,7 +17,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster
+from tests.unit.db.adapters.postgres._doubles.ports import FakeAsyncPostgresPool, FakePostgresCluster
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker, StatementCache
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
