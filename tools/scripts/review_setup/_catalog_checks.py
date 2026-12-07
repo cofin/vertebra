@@ -134,15 +134,15 @@ def check_manifest(
                 if not owned:
                     orphan_source_files.append(tf)
 
-        for orphan in orphan_source_files[:10]:
-            issues.append(
-                ReviewIssue(
-                    "manifest",
-                    rel_path,
-                    1,
-                    f"tracked source file '{orphan}' not owned by any non-cross-cutting area",
-                )
+        issues.extend(
+            ReviewIssue(
+                "manifest",
+                rel_path,
+                1,
+                f"tracked source file '{orphan}' not owned by any non-cross-cutting area",
             )
+            for orphan in orphan_source_files[:10]
+        )
 
     return issues
 
@@ -227,16 +227,16 @@ def check_checklist(repo_root: Path, manifest: ReviewManifest | None) -> list[Re
             last_num_in_section = num
 
     if manifest_prefixes:
-        for p in manifest_prefixes:
-            if p not in seen_section_prefixes:
-                issues.append(
-                    ReviewIssue(
-                        "checklist",
-                        rel_path,
-                        1,
-                        f"manifest prefix '{p}' has no section in checklist.md",
-                    )
-                )
+        issues.extend(
+            ReviewIssue(
+                "checklist",
+                rel_path,
+                1,
+                f"manifest prefix '{p}' has no section in checklist.md",
+            )
+            for p in manifest_prefixes
+            if p not in seen_section_prefixes
+        )
 
     return issues
 
@@ -315,16 +315,16 @@ def check_suppressions(repo_root: Path, manifest: ReviewManifest | None) -> list
                         entry_lines[tag] = sub_line[len(marker) :].strip()
                 sub_idx += 1
 
-            for required_tag in ("Applies to", "Scope", "Do not flag", "Why"):
-                if required_tag not in entry_lines:
-                    issues.append(
-                        ReviewIssue(
-                            "suppressions",
-                            rel_path,
-                            line_no,
-                            f"suppression '{fp_id}' missing '{required_tag}' bullet",
-                        )
-                    )
+            issues.extend(
+                ReviewIssue(
+                    "suppressions",
+                    rel_path,
+                    line_no,
+                    f"suppression '{fp_id}' missing '{required_tag}' bullet",
+                )
+                for required_tag in ("Applies to", "Scope", "Do not flag", "Why")
+                if required_tag not in entry_lines
+            )
 
             applies_to_val = entry_lines.get("Applies to", "")
             if applies_to_val:
@@ -354,16 +354,16 @@ def check_suppressions(repo_root: Path, manifest: ReviewManifest | None) -> list
             scope_val = entry_lines.get("Scope", "")
             if scope_val and tracked_files:
                 scopes = [s.strip().strip("`").strip("'") for s in scope_val.split(",") if s.strip()]
-                for sc in scopes:
-                    if not any(_matches_any(tf, [sc]) for tf in tracked_files):
-                        issues.append(
-                            ReviewIssue(
-                                "suppressions",
-                                rel_path,
-                                line_no,
-                                f"suppression '{fp_id}' Scope '{sc}' matches no tracked files",
-                            )
-                        )
+                issues.extend(
+                    ReviewIssue(
+                        "suppressions",
+                        rel_path,
+                        line_no,
+                        f"suppression '{fp_id}' Scope '{sc}' matches no tracked files",
+                    )
+                    for sc in scopes
+                    if not any(_matches_any(tf, [sc]) for tf in tracked_files)
+                )
 
             why_val = entry_lines.get("Why", "")
             if why_val:

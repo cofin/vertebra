@@ -680,8 +680,7 @@ def _encode_sse_message(message: dict[str, Any]) -> bytes:
 
     parts: list[str] = []
     if comment is not None:
-        for line in str(comment).splitlines() or [""]:
-            parts.append(f": {line}\r\n")
+        parts.extend(f": {line}\r\n" for line in str(comment).splitlines() or [""])
     if msg_id is not None:
         clean_id = str(msg_id).replace("\r", "").replace("\n", "").replace("\x00", "")
         if clean_id:
@@ -692,7 +691,6 @@ def _encode_sse_message(message: dict[str, Any]) -> bytes:
             parts.append(f"event: {clean_ev}\r\n")
     if isinstance(retry, int) and retry >= 0:
         parts.append(f"retry: {retry}\r\n")
-    for line in data.splitlines() or [""]:
-        parts.append(f"data: {line}\r\n")
+    parts.extend(f"data: {line}\r\n" for line in data.splitlines() or [""])
     parts.append("\r\n")
     return "".join(parts).encode("utf-8")

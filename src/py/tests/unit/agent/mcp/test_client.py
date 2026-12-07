@@ -59,13 +59,14 @@ async def test_mcp_client_reuses_connections_until_closed() -> None:
 async def test_mcp_client_context_manager_closes_owned_client(fails: bool) -> None:
     """Leaving the context closes the owned client on success and on error."""
     async with WireServer(_complete) as server:
-        try:
+        if fails:
+            with pytest.raises(LookupError, match="caller failure"):
+                async with MCPStreamableHttpClient(f"{server.url}/rpc") as client:
+                    await client.call_tool("lookup")
+                    raise LookupError("caller failure")
+        else:
             async with MCPStreamableHttpClient(f"{server.url}/rpc") as client:
                 await client.call_tool("lookup")
-                if fails:
-                    raise LookupError("caller failure")
-        except LookupError:
-            assert fails
         await server.wait_disconnect()
 
 

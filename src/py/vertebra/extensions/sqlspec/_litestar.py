@@ -179,6 +179,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 if self._uses_select_value:
                     return await driver.select_value_or_none(sql, *params) is not None
                 row = await driver.select_one_or_none(sql, *params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return False
+            raise
+        else:
             if row is None:
                 return False
             if self._check_expiry_in_python:
@@ -188,10 +193,6 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 expires_dt = self._decode_expires_at(expires_raw)
                 return expires_dt is None or expires_dt > now
             return True
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return False
-            raise
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining lifetime in seconds for key, or None when absent or permanent."""
@@ -232,13 +233,14 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                     count = int(raw_count) if raw_count > 0 else 0
                 if self._commit_after_write:
                     await driver.commit()
-            if count > 0 and self._log_writes:
-                self._log_delete_expired(count)
-            return count
         except Exception as exc:
             if self._is_table_missing(exc):
                 return 0
             raise
+        else:
+            if count > 0 and self._log_writes:
+                self._log_delete_expired(count)
+            return count
 
     def _is_async_config(self) -> bool:
         return bool(getattr(self._config, "is_async", False))
@@ -451,6 +453,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 if self._uses_select_value:
                     return driver.select_value_or_none(sql, *params) is not None
                 row = driver.select_one_or_none(sql, *params)
+        except Exception as exc:
+            if self._is_table_missing(exc):
+                return False
+            raise
+        else:
             if row is None:
                 return False
             if self._check_expiry_in_python:
@@ -460,10 +467,6 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 expires_dt = self._decode_expires_at(expires_raw)
                 return expires_dt is None or expires_dt > now
             return True
-        except Exception as exc:
-            if self._is_table_missing(exc):
-                return False
-            raise
 
     def _expires_in_sync(self, key: str) -> int | None:
         sql, params = self._expires_in_query(key)
@@ -498,10 +501,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                     count = int(raw_count) if raw_count > 0 else 0
                 if self._commit_after_write:
                     driver.commit()
-            if count > 0 and self._log_writes:
-                self._log_delete_expired(count)
-            return count
         except Exception as exc:
             if self._is_table_missing(exc):
                 return 0
             raise
+        else:
+            if count > 0 and self._log_writes:
+                self._log_delete_expired(count)
+            return count

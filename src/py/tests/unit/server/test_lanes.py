@@ -26,7 +26,6 @@ def _load_litestar_worker_test_primitives() -> tuple[Any, Callable[..., Callable
     """Load Litestar and get or fallback doubles when optional extra is absent."""
     try:
         mod = importlib.import_module("litestar")
-        return mod.Litestar, mod.get
     except ImportError:
 
         def get_stub(path: str, **_kwargs: Any) -> Callable[[Callable[..., Any]], Any]:
@@ -66,6 +65,8 @@ def _load_litestar_worker_test_primitives() -> tuple[Any, Callable[..., Callable
                             await res
 
         return LitestarStub, get_stub
+    else:
+        return mod.Litestar, mod.get
 
 
 Litestar, get = _load_litestar_worker_test_primitives()

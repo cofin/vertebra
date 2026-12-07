@@ -907,6 +907,22 @@ class A2AHttpHandler:
             return None, True, envelope.method, envelope.params
         return cast("str | int | None", identifier), False, envelope.method, envelope.params
 
+    def _decode_rpc_operation(
+        self,
+        headers: Mapping[str, str],
+        name: str,
+        raw_params: Any,
+    ) -> Any:
+        errors = self._sdk.errors
+        if self._content_type(headers) not in {"", "application/json"}:
+            raise errors.ContentTypeNotSupportedError("JSON-RPC requires application/json")
+        operation = _OPERATIONS.get(name)
+        if operation is None:
+            raise errors.MethodNotFoundError
+        if not isinstance(raw_params, (dict, msgspec.Raw)):
+            raise errors.InvalidParamsError
+        return self._decode_params(operation, raw_params)
+
     async def _handle_rpc(
         self,
         headers: Mapping[str, str],
@@ -920,14 +936,7 @@ class A2AHttpHandler:
         response_headers = {"Content-Type": "application/json", **_VERSION_HEADER}
         try:
             request_id, notification, name, raw_params = self._rpc_request(headers, body)
-            if self._content_type(headers) not in {"", "application/json"}:
-                raise errors.ContentTypeNotSupportedError("JSON-RPC requires application/json")
-            operation = _OPERATIONS.get(name)
-            if operation is None:
-                raise errors.MethodNotFoundError
-            if not isinstance(raw_params, (dict, msgspec.Raw)):
-                raise errors.InvalidParamsError
-            params = self._decode_params(operation, raw_params)
+            params = self._decode_rpc_operation(headers, name, raw_params)
             call = self._call(headers, context, "JSONRPC")
             response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
             if not notification:

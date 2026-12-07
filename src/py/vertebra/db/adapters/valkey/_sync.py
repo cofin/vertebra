@@ -233,13 +233,14 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
             self._client_token = token
             try:
                 self._client.ping()
-                return
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
                     with contextlib.suppress(Exception):
                         self._client.close()
                     continue
                 raise
+            else:
+                return
 
     def notification_source(
         self,

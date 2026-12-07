@@ -326,21 +326,13 @@ async def _load_async_iterable_arrow(
                 )
             else:
                 pa = ensure_pyarrow()
-                if isinstance(inferred_schema, pa.Schema):
-                    empty_ipc = _serialize_empty_schema_ipc(
-                        pa,
-                        inferred_schema,
-                        max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
-                    )
-                    copy_in = await client.copy_from_arrow(
-                        table_name,
-                        empty_ipc,
-                        columns=columns,
-                        schema_name=schema_name,
-                    )
-                else:
-                    msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
-                    raise DataError(msg)
+                empty_ipc = _empty_schema_ipc(pa, inferred_schema)
+                copy_in = await client.copy_from_arrow(
+                    table_name,
+                    empty_ipc,
+                    columns=columns,
+                    schema_name=schema_name,
+                )
 
         row_count = await copy_in.finish()
         return int(row_count)
@@ -351,6 +343,18 @@ async def _load_async_iterable_arrow(
         raise
     finally:
         await _aclose_async_iter(ait)
+
+
+def _empty_schema_ipc(pa: Any, inferred_schema: Any) -> bytes:
+    """Serialize an empty PyArrow schema to IPC bytes or raise DataError when absent."""
+    if not isinstance(inferred_schema, pa.Schema):
+        msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
+        raise DataError(msg)
+    return _serialize_empty_schema_ipc(
+        pa,
+        inferred_schema,
+        max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
+    )
 
 
 def _validate_limits(max_rows: int, max_bytes: int) -> None:

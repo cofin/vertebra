@@ -334,7 +334,6 @@ class SpannerSyncSessionContext:
                 storage_backend=storage,
             )
             self._driver = self._config._prepare_driver(driver)
-            return self._driver
         except BaseException as exc:
             try:
                 self.__exit__(type(exc), exc, exc.__traceback__)
@@ -342,6 +341,8 @@ class SpannerSyncSessionContext:
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner session enter cleanup failed: {cleanup_exc!r}")
             raise
+        else:
+            return self._driver
 
     def __exit__(
         self,
@@ -531,7 +532,6 @@ class SpannerAsyncSessionContext:
                 storage_backend=storage,
             )
             self._driver = self._config._prepare_driver(driver)
-            return self._driver
         except BaseException as exc:
             try:
                 await self.__aexit__(type(exc), exc, exc.__traceback__)
@@ -539,6 +539,8 @@ class SpannerAsyncSessionContext:
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner async session enter cleanup failed: {cleanup_exc!r}")
             raise
+        else:
+            return self._driver
 
     async def __aexit__(
         self,

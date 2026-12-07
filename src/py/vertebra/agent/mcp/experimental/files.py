@@ -496,23 +496,23 @@ class FilesBinding:
             return result
         if sum(len(item.data) for item in files) > self._max_total_bytes:
             return _failure("Download exceeds the configured file limit").result or result
-        try:
-            grants = []
-            for item in files:
+        grants = []
+        for item in files:
+            try:
                 target = self._store.issue_download(item, self._clock() + self._ttl)
-                if not _valid_target(target):
-                    raise ValueError
-                grants.append(
-                    {
-                        **target,
-                        "mimeType": item.mime_type,
-                        "size": len(item.data),
-                        "digest": {"algorithm": "sha-256", "value": _digest(item.data)},
-                        **({"name": item.name} if item.name is not None else {}),
-                    }
-                )
-        except ValueError:
-            return _failure("Download target could not be issued").result or result
+            except ValueError:
+                return _failure("Download target could not be issued").result or result
+            if not _valid_target(target):
+                return _failure("Download target could not be issued").result or result
+            grants.append(
+                {
+                    **target,
+                    "mimeType": item.mime_type,
+                    "size": len(item.data),
+                    "digest": {"algorithm": "sha-256", "value": _digest(item.data)},
+                    **({"name": item.name} if item.name is not None else {}),
+                }
+            )
         return {**result, "_meta": {**result.get("_meta", {}), FILES_EXTENSION: {"downloads": grants}}}
 
 

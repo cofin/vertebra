@@ -331,15 +331,15 @@ def _extract_routes_from_iterable(raw_routes: Iterable[Any], *, prefix: str = ""
                 )
             )
         elif isinstance(multi_methods, Iterable) and not isinstance(multi_methods, (str, bytes)):
-            for item in sorted({str(m).upper() for m in multi_methods}):
-                summaries.append(
-                    _RouteSummary(
-                        method=item,
-                        path=full_path,
-                        handler=_format_handler_name(handler_target),
-                        tags=tags,
-                    )
+            summaries.extend(
+                _RouteSummary(
+                    method=item,
+                    path=full_path,
+                    handler=_format_handler_name(handler_target),
+                    tags=tags,
                 )
+                for item in sorted({str(m).upper() for m in multi_methods})
+            )
         else:
             fallback_method = "WS" if "websocket" in type(route).__name__.lower() else "ANY"
             summaries.append(

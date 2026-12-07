@@ -100,9 +100,10 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
                 self._rows = collections.deque(await_(self._cursor.fetchall()))
             elif not has_next and not self.server_side:
                 self._rows.clear()
-            return has_next
         except Exception as error:
             self._adapt_connection._handle_exception(error)
+        else:
+            return has_next
 
     async def _execute_async(
         self,

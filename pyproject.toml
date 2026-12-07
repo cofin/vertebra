@@ -350,6 +350,10 @@ select = [
     "PIE810",
     "FURB110",
     "RUF022",
+    "TRY203",
+    "TRY300",
+    "TRY301",
+    "PERF401",
 ]
 ignore = ["E501"]
 

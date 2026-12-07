@@ -212,9 +212,10 @@ class SMTPEmailTransport:
         """Perform NOOP health check on active connection."""
         try:
             status, _ = client.noop()
-            return status == 250
         except (smtplib.SMTPException, OSError):
             return False
+        else:
+            return status == 250
 
     def _send_sync(
         self,

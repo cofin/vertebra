@@ -820,7 +820,6 @@ class SyncPostgreSQLDriver(
             client: SyncPostgresClient = pg_mod.SyncPostgresClient(**client_kwargs)
             try:
                 client.connect()
-                return client
             except Exception as exc:
                 with contextlib.suppress(Exception):
                     client.close()
@@ -830,6 +829,8 @@ class SyncPostgreSQLDriver(
                         invalidate_fn()
                     continue
                 raise
+            else:
+                return client
         msg = "Failed to open direct synchronous PostgreSQL client"
         raise InterfaceError(msg)
 

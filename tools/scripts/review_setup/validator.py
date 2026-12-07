@@ -269,16 +269,16 @@ class ReviewSetupValidator:
 
                 tags = doc.frontmatter.get("tags")
                 if isinstance(tags, list):
-                    for tag in tags:
-                        if not tag_slug_re.match(str(tag)):
-                            issues.append(
-                                ReviewIssue(
-                                    "bundles",
-                                    rel_file,
-                                    1,
-                                    f"tag '{tag}' must be a lowercase slug",
-                                )
-                            )
+                    issues.extend(
+                        ReviewIssue(
+                            "bundles",
+                            rel_file,
+                            1,
+                            f"tag '{tag}' must be a lowercase slug",
+                        )
+                        for tag in tags
+                        if not tag_slug_re.match(str(tag))
+                    )
 
                 verified = doc.frontmatter.get("verified")
                 if isinstance(verified, list):

@@ -618,6 +618,32 @@ class PostgresChangeSource(AsyncChangeSource):
             if task.done() and self._ack_task is task:
                 self._ack_task = None
 
+    async def _wait_for_pending_ack(self, pending_task: asyncio.Task[PostgresCheckpoint], deadline: float) -> None:
+        """Await an in-flight checkpoint acknowledgement task within the close deadline."""
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            raise PostgresReplicationGapError(
+                "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
+                reason="checkpoint_uncertain",
+                identity_key=self._identity.identity_key if self._identity else None,
+            )
+        try:
+            await asyncio.wait_for(asyncio.shield(pending_task), timeout=remaining)
+        except TimeoutError as exc:
+            raise PostgresReplicationGapError(
+                "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
+                reason="checkpoint_uncertain",
+                identity_key=self._identity.identity_key if self._identity else None,
+            ) from exc
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if not pending_task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
+                raise
+        except PostgresCheckpointConflictError:
+            pass
+        except PostgresReplicationGapError:
+            pass
+
     async def aclose(self) -> None:
         """Close the change source within bounded timeout, reconciling uncertain state."""
         self._closed = True
@@ -627,29 +653,7 @@ class PostgresChangeSource(AsyncChangeSource):
         primary_error: BaseException | None = None
         try:
             if pending_task is not None and not pending_task.done():
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0.0:
-                    raise PostgresReplicationGapError(
-                        "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
-                        reason="checkpoint_uncertain",
-                        identity_key=self._identity.identity_key if self._identity else None,
-                    )
-                try:
-                    await asyncio.wait_for(asyncio.shield(pending_task), timeout=remaining)
-                except TimeoutError as exc:
-                    raise PostgresReplicationGapError(
-                        "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
-                        reason="checkpoint_uncertain",
-                        identity_key=self._identity.identity_key if self._identity else None,
-                    ) from exc
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if not pending_task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
-                        raise
-                except PostgresCheckpointConflictError:
-                    pass
-                except PostgresReplicationGapError:
-                    pass
+                await self._wait_for_pending_ack(pending_task, deadline)
             if self._needs_reconcile:
                 await self._reconcile_under_lock(
                     deadline=deadline,
@@ -1004,7 +1008,6 @@ class PostgresChangeSource(AsyncChangeSource):
             if stream is not None:
                 stream.acknowledge(commit_end_lsn)
             self._needs_reconcile = False
-            return saved
         except PostgresCheckpointConflictError:
             self._terminated = True
             self._stop_event.set()
@@ -1033,6 +1036,8 @@ class PostgresChangeSource(AsyncChangeSource):
             self._needs_reconcile = True
             self._pending_record = None
             raise
+        else:
+            return saved
         finally:
             self._yield_gate.set()
 

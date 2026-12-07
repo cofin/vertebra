@@ -518,13 +518,13 @@ async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> Non
                 async for event in provider.stream_chat(
                     (AgentMessage(role="user", content="Find x."),), (Tool(find_item),), ""
                 ):
+                    assert event.event_type != "tool_call"
                     observed.append(event)
         finally:
             await provider.aclose()
 
     assert len(capture.wire) == 1
     assert "/projects/fixture-project/locations/us-central1/" in capture.wire[0].target
-    assert all(event.event_type != "tool_call" for event in observed)
     assert observed[-1].finish_reason == "MAX_TOKENS"
     assert observed[-1].usage == GenAiUsage(input_tokens=4, output_tokens=2)
 

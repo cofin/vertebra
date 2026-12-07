@@ -217,21 +217,21 @@ class Controller:
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
                     bound_fn = cls._bind_controller_method(raw_val, cls, ctrl_key)
-                for route_def in route_defs:
-                    collected.append(
-                        route_def.with_context(
-                            prefix=cls.path,
-                            handler=bound_fn,
-                            dependencies=ctrl_deps,
-                            guards=cls.guards,
-                            tags=cls.tags,
-                            sync_to_thread=cls.sync_to_thread,
-                            exception_handlers=cls.exception_handlers,
-                            opt=cls.opt,
-                            parameters=ctrl_params,
-                            type_encoders=cls.type_encoders,
-                        )
+                collected.extend(
+                    route_def.with_context(
+                        prefix=cls.path,
+                        handler=bound_fn,
+                        dependencies=ctrl_deps,
+                        guards=cls.guards,
+                        tags=cls.tags,
+                        sync_to_thread=cls.sync_to_thread,
+                        exception_handlers=cls.exception_handlers,
+                        opt=cls.opt,
+                        parameters=ctrl_params,
+                        type_encoders=cls.type_encoders,
                     )
+                    for route_def in route_defs
+                )
         return tuple(collected)
 
     @classmethod
@@ -453,24 +453,24 @@ def route(
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
         routes_list: list[Route] = list(getattr(handler, "__vertebra_routes__", ()))
-        for method in methods:
-            routes_list.append(
-                Route(
-                    method=method,
-                    path=normalized_path,
-                    handler=handler,
-                    segments=segments,
-                    sync_to_thread=sync_to_thread,
-                    dependencies=dict(coerced_deps),
-                    guards=tuple(guards) if guards else (),
-                    tags=tuple(tags),
-                    status_code=status_code,
-                    exception_handlers=dict(coerced_exc),
-                    opt=dict(coerced_opt),
-                    parameters=coerced_params,
-                    type_encoders=dict(coerced_encoders),
-                )
+        routes_list.extend(
+            Route(
+                method=method,
+                path=normalized_path,
+                handler=handler,
+                segments=segments,
+                sync_to_thread=sync_to_thread,
+                dependencies=dict(coerced_deps),
+                guards=tuple(guards) if guards else (),
+                tags=tuple(tags),
+                status_code=status_code,
+                exception_handlers=dict(coerced_exc),
+                opt=dict(coerced_opt),
+                parameters=coerced_params,
+                type_encoders=dict(coerced_encoders),
             )
+            for method in methods
+        )
         target = cast("Any", handler)
         target.__vertebra_routes__ = routes_list
         if sync_to_thread:

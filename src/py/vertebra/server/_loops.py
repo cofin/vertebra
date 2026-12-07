@@ -1019,8 +1019,9 @@ def _format_task_call_graph(task: asyncio.Task[Any]) -> str:
         frames = []
 
     lines = [f"* Task(name={task.get_name()!r})"]
-    for frame in frames:
-        lines.append(f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {frame.f_code.co_qualname}")
+    lines.extend(
+        f"  File {frame.f_code.co_filename!r}, line {frame.f_lineno}, in {frame.f_code.co_qualname}" for frame in frames
+    )
     return "\n".join(lines)
 
 

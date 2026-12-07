@@ -344,11 +344,12 @@ class _ReplicationSession:
             self._ack_waiters.append((loop, count, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             with self._state_lock:
                 self._ack_waiters = [item for item in self._ack_waiters if item[2] is not ev]
                 return len(self.standby_acks) >= count
+        else:
+            return True
 
     async def wait_closed_async(self, *, timeout: float) -> bool:
         """Await session closure on the server without polling."""
@@ -360,11 +361,12 @@ class _ReplicationSession:
             self._close_waiters.append((loop, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             with self._state_lock:
                 self._close_waiters = [item for item in self._close_waiters if item[1] is not ev]
                 return self._closed
+        else:
+            return True
 
     def _mark_closed(self) -> None:
         """Mark session closed after reader exit."""
@@ -444,11 +446,12 @@ class _ScriptedReplicationServer:
             self._accept_waiters.append((loop, count, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             with self._cond:
                 self._accept_waiters = [item for item in self._accept_waiters if item[2] is not ev]
                 return self._accept_count >= count
+        else:
+            return True
 
     def wait_for_live_connections(self, expected: int, *, timeout: float) -> bool:
         """Wait synchronously until live connection count matches expected."""

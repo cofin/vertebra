@@ -164,9 +164,10 @@ class LogSink:
         """Enqueue pre-encoded UTF-8 JSON bytes without blocking."""
         try:
             self._native.emit(payload)
-            return True
         except RuntimeError:
             return False
+        else:
+            return True
 
     def drain(self) -> list[bytes]:
         """Drain all queued byte payloads."""

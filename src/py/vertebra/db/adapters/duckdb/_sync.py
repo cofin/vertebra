@@ -481,12 +481,19 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
                 continue
             try:
                 resolved = provider()
-                if inspect.isawaitable(resolved):
-                    close_fn = getattr(resolved, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-                    msg = f"SyncDuckDBDriver secret {secret.name!r} requires a synchronous `value_provider`"
-                    raise ImproperConfigurationError(msg)
+            except ImproperConfigurationError:
+                raise
+            except Exception:
+                if secret.required:
+                    raise
+                continue
+            if inspect.isawaitable(resolved):
+                close_fn = getattr(resolved, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                msg = f"SyncDuckDBDriver secret {secret.name!r} requires a synchronous `value_provider`"
+                raise ImproperConfigurationError(msg)
+            try:
                 ddl = secret.to_create_secret_sql(resolved)
                 client.execute(ddl, None)
             except ImproperConfigurationError:

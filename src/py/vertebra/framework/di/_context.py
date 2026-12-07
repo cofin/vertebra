@@ -479,10 +479,7 @@ class DIContext:
             raise DIContextClosedError(msg)
         if not keys:
             return ()
-        results: list[Any] = []
-        for key in keys:
-            results.append(await self.solve(key))
-        return tuple(results)
+        return tuple([await self.solve(key) for key in keys])
 
     async def solve_arguments(
         self,

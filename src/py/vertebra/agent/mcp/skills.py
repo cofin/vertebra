@@ -441,9 +441,7 @@ class SkillCatalog:
                 max_bytes_per_skill=config.max_bytes_per_skill,
             )
         ]
-        for src in config.sources:
-            if hasattr(src, "load_skills") and callable(src.load_skills):
-                sources.append(src)
+        sources.extend(src for src in config.sources if hasattr(src, "load_skills") and callable(src.load_skills))
         return cls(telemetry=telemetry, sources=sources, config=config)
 
     def add_listener(self, listener: Callable[..., Any]) -> None:

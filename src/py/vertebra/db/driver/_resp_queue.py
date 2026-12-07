@@ -965,11 +965,6 @@ def _record_to_reservation(rec: dict[str, Any]) -> QueueReservation:
 def _parse_zrange_withscores(raw: Any) -> list[tuple[str, float]]:
     if not raw:
         return []
-    pairs: list[tuple[str, float]] = []
     if isinstance(raw[0], (list, tuple)) and len(raw[0]) == 2:
-        for item in raw:
-            pairs.append((_decode_str(item[0]), float(item[1])))
-        return pairs
-    for idx in range(0, len(raw) - 1, 2):
-        pairs.append((_decode_str(raw[idx]), float(raw[idx + 1])))
-    return pairs
+        return [(_decode_str(item[0]), float(item[1])) for item in raw]
+    return [(_decode_str(raw[idx]), float(raw[idx + 1])) for idx in range(0, len(raw) - 1, 2)]

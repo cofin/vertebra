@@ -76,7 +76,9 @@ def _get_tracked_files(repo_root: Path) -> list[str]:
     for base in ("src", ".agents", "tools", "docs"):
         p = repo_root / base
         if p.exists():
-            for f in p.rglob("*"):
-                if f.is_file() and not any(part in f.parts for part in ignored_parts):
-                    src_files.append(str(f.relative_to(repo_root)))
+            src_files.extend(
+                str(f.relative_to(repo_root))
+                for f in p.rglob("*")
+                if f.is_file() and not any(part in f.parts for part in ignored_parts)
+            )
     return src_files

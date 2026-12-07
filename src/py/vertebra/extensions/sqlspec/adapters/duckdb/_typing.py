@@ -180,6 +180,16 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         raise
 
     @staticmethod
+    def _resolve_sync_secret_values(secret: DuckDBSecretConfig) -> Mapping[str, Any] | None:
+        if secret.value_provider is None:
+            return None
+        provided = secret.value_provider()
+        if inspect.isawaitable(provided):
+            msg = "Async secret value_provider cannot be invoked on a synchronous DuckDB connection"
+            raise TypeError(msg)
+        return provided
+
+    @staticmethod
     def _apply_duckdb_secrets_sync(conn: Any, config: Any) -> None:
         """Provision `driver_features['secrets']` and refresh native dynamic secrets synchronously."""
         secrets = config.driver_features.get("secrets")
@@ -188,14 +198,8 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                 secret = DuckDBSecretConfig.from_mapping(raw_secret)
                 if _secret_already_configured(conn, secret):
                     continue
-                dynamic_values: Mapping[str, Any] | None = None
                 try:
-                    if secret.value_provider is not None:
-                        provided = secret.value_provider()
-                        if inspect.isawaitable(provided):
-                            msg = "Async secret value_provider cannot be invoked on a synchronous DuckDB connection"
-                            raise TypeError(msg)
-                        dynamic_values = provided
+                    dynamic_values = DuckDBSyncConnectionContext._resolve_sync_secret_values(secret)
                     conn.execute(secret.to_create_secret_sql(dynamic_values))
                 except Exception:
                     if secret.required:

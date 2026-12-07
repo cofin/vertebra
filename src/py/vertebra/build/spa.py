@@ -392,8 +392,12 @@ def _output_ownership(directory: Path) -> dict[str, object]:
 def _validate_output_ownership(output: Path) -> None:
     error = "Destination does not match a generated static SPA output. Choose a dedicated output directory."
     owner = output / _OWNERSHIP_FILE
+    if owner.is_symlink() or not owner.is_file():
+        raise ValueError(error)
     try:
-        if owner.is_symlink() or not owner.is_file() or _output_ownership(output) != decode_json(owner.read_bytes()):
-            raise ValueError(error)
+        actual = _output_ownership(output)
+        expected = decode_json(owner.read_bytes())
     except (OSError, ValueError):
         raise ValueError(error) from None
+    if actual != expected:
+        raise ValueError(error)

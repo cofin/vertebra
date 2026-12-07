@@ -430,17 +430,18 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         assert cfg.driver_config.pool_max_size == 5
 
         stream = TrackingStream()
-        try:
-            with cfg.provide_session() as d1, cfg.provide_session() as d2:
-                assert d1 is not d2
-                assert isinstance(d1, SQLSpecOracleSyncDriver)
-                d1._open_streams.append(stream)
-                d1.begin()
-                assert conn.in_transaction is True
-                if raise_on_exit:
-                    raise RuntimeError("oracle session error")
-        except RuntimeError:
-            assert raise_on_exit is True
+        with (
+            pytest.raises(RuntimeError, match="oracle session error") if raise_on_exit else contextlib.nullcontext(),
+            cfg.provide_session() as d1,
+            cfg.provide_session() as d2,
+        ):
+            assert d1 is not d2
+            assert isinstance(d1, SQLSpecOracleSyncDriver)
+            d1._open_streams.append(stream)
+            d1.begin()
+            assert conn.in_transaction is True
+            if raise_on_exit:
+                raise RuntimeError("oracle session error")
 
         assert stream.closed_errors == [raise_on_exit]
         assert d1.connection is not conn
@@ -474,7 +475,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
     assert async_cfg.driver_config.pool_max_size == 5
 
     async_stream = TrackingStream()
-    try:
+    with pytest.raises(RuntimeError, match="async oracle session error") if raise_on_exit else contextlib.nullcontext():
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecOracleAsyncDriver)
@@ -483,8 +484,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
             assert async_conn.in_transaction is True
             if raise_on_exit:
                 raise RuntimeError("async oracle session error")
-    except RuntimeError:
-        assert raise_on_exit is True
 
     assert async_stream.closed_errors == [raise_on_exit]
     assert a1.connection is not async_conn

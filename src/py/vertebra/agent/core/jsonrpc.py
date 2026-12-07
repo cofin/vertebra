@@ -254,9 +254,6 @@ class JSONRPCRouter:
 
         try:
             result = await self._invoke_handler(entry[0], entry[1], request.params, context)
-            if request.is_notification:
-                return None
-            return {"jsonrpc": "2.0", "id": request.id, "result": result}
         except JSONRPCException as exc:
             if request.is_notification:
                 return None
@@ -278,6 +275,10 @@ class JSONRPCRouter:
                     "data": {"error": type(exc).__name__},
                 },
             }
+        else:
+            if request.is_notification:
+                return None
+            return {"jsonrpc": "2.0", "id": request.id, "result": result}
 
     async def dispatch_payload(
         self,

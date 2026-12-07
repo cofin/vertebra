@@ -357,8 +357,8 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
         if self.auth_method == "none":
             data["client_id"] = self.client_id
             return
-        try:
-            if self.auth_method == "private_key_jwt" and self.sign_assertion is not None:
+        if self.auth_method == "private_key_jwt" and self.sign_assertion is not None:
+            try:
                 assertion = await maybe_await(
                     self.sign_assertion(
                         {
@@ -371,22 +371,26 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
                         }
                     )
                 )
-                if _jwt_header(assertion).get("alg") != self.signing_algorithm:
-                    raise ValueError
-                data.update({"client_assertion_type": _CLIENT_ASSERTION, "client_assertion": assertion})
-                return
-            if self.secret_provider is None:
-                raise ValueError
+                header = _jwt_header(assertion)
+            except Exception:
+                raise MCPAuthError("OAuth client credentials could not be obtained") from None
+            if header.get("alg") != self.signing_algorithm:
+                raise MCPAuthError("OAuth client credentials could not be obtained")
+            data.update({"client_assertion_type": _CLIENT_ASSERTION, "client_assertion": assertion})
+            return
+        if self.secret_provider is None:
+            raise MCPAuthError("OAuth client credentials could not be obtained")
+        try:
             secret = await maybe_await(self.secret_provider())
-            if not isinstance(secret, str) or not secret:
-                raise ValueError
-            if self.auth_method == "client_secret_basic":
-                pair = f"{quote_plus(self.client_id)}:{quote_plus(secret)}".encode()
-                headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
-            else:
-                data.update({"client_id": self.client_id, "client_secret": secret})
         except Exception:
             raise MCPAuthError("OAuth client credentials could not be obtained") from None
+        if not isinstance(secret, str) or not secret:
+            raise MCPAuthError("OAuth client credentials could not be obtained")
+        if self.auth_method == "client_secret_basic":
+            pair = f"{quote_plus(self.client_id)}:{quote_plus(secret)}".encode()
+            headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
+        else:
+            data.update({"client_id": self.client_id, "client_secret": secret})
 
 
 class EnterpriseIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -613,10 +617,11 @@ class MCPTokenProvider:
         ):
             raise MCPAuthError("Enterprise IdP did not issue an ID-JAG")
         try:
-            if _jwt_header(grant).get("typ") != "oauth-id-jag+jwt":
-                raise ValueError
+            grant_header = _jwt_header(grant)
         except ValueError:
             raise MCPAuthError("Enterprise IdP did not issue a typed ID-JAG") from None
+        if grant_header.get("typ") != "oauth-id-jag+jwt":
+            raise MCPAuthError("Enterprise IdP did not issue a typed ID-JAG")
         verified = await _verified(
             enterprise.verify_grant,
             grant,
@@ -650,13 +655,16 @@ class MCPTokenProvider:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
             response = await self._client.request("POST", endpoint, headers=headers, body=urlencode(data).encode())
-            if response.status != 200:
-                raise ValueError
-            document = decode_json(response.content)
-            if not isinstance(document, Mapping):
-                raise ValueError
         except Exception:
             raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
+        if response.status != 200:
+            raise MCPAuthError("OAuth token endpoint returned an invalid response")
+        try:
+            document = decode_json(response.content)
+        except Exception:
+            raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
+        if not isinstance(document, Mapping):
+            raise MCPAuthError("OAuth token endpoint returned an invalid response")
         return document
 
 
@@ -776,14 +784,17 @@ async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, 
     for url in dict.fromkeys(urls):
         try:
             response = await client.request("GET", url, headers={"Accept": "application/json"})
-            if response.status in (404, 410):
-                continue
-            if response.status != 200:
-                raise ValueError
-            document = decode_json(response.content)
-            if not isinstance(document, Mapping):
-                raise ValueError
-            return document
         except Exception:
             raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
+        if response.status in (404, 410):
+            continue
+        if response.status != 200:
+            raise MCPAuthError("OAuth metadata endpoint returned an invalid response")
+        try:
+            document = decode_json(response.content)
+        except Exception:
+            raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
+        if not isinstance(document, Mapping):
+            raise MCPAuthError("OAuth metadata endpoint returned an invalid response")
+        return document
     raise MCPAuthError("OAuth metadata endpoint was not found")

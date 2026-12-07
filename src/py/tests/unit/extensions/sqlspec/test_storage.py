@@ -850,9 +850,9 @@ async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(t
 
     await pipeline.write_rows([{"note": "hello-sqlspec-async"}], "alias://async_lake/notes/readme.jsonl")
 
-    chunks: list[bytes] = []
-    async for chunk in await pipeline.stream_read_async("alias://async_lake/notes/readme.jsonl", chunk_size=6):
-        chunks.append(chunk)
+    chunks: list[bytes] = [
+        chunk async for chunk in await pipeline.stream_read_async("alias://async_lake/notes/readme.jsonl", chunk_size=6)
+    ]
     assert decode_json(b"".join(chunks).strip()) == {"note": "hello-sqlspec-async"}
 
     table = pa.Table.from_pylist([{"k": "a", "v": 10}, {"k": "b", "v": 20}, {"k": "c", "v": 30}])

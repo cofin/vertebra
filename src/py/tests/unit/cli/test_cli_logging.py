@@ -63,12 +63,15 @@ def test_json_formatter_outputs_valid_json() -> None:
     assert "ts" in data
 
 
+def _raise_value_error(message: str) -> None:
+    raise ValueError(message)
+
+
 def test_json_formatter_includes_exception() -> None:
     """Verify ``JsonFormatter`` includes formatted traceback when ``exc_info`` is present."""
     fmt = JsonFormatter()
     try:
-        msg = "test error"
-        raise ValueError(msg)
+        _raise_value_error("test error")
     except ValueError:
         record = logging.LogRecord("x", logging.ERROR, "", 0, "failed", (), sys.exc_info())
     output = fmt.format(record)
@@ -130,8 +133,7 @@ def test_structured_formatter_appends_plain_traceback() -> None:
     """Verify ``StructuredFormatter`` appends a plain Python traceback for ``exc_info``."""
     fmt = StructuredFormatter()
     try:
-        msg = "boom"
-        raise ValueError(msg)
+        _raise_value_error("boom")
     except ValueError:
         record = logging.LogRecord("svc", logging.ERROR, "", 0, "failed", (), sys.exc_info())
     lines = fmt.format(record).split("\n")

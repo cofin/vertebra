@@ -799,13 +799,13 @@ def _decode_str(val: Any) -> str:
 
 
 def _decode_stream_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
-    entries: list[tuple[str, dict[str, Any]]] = []
     if not raw:
-        return entries
-    for item in raw:
-        if isinstance(item, (list, tuple)) and len(item) >= 2:
-            entries.append((_decode_str(item[0]), _normalize_stream_fields(item[1])))
-    return entries
+        return []
+    return [
+        (_decode_str(item[0]), _normalize_stream_fields(item[1]))
+        for item in raw
+        if isinstance(item, (list, tuple)) and len(item) >= 2
+    ]
 
 
 class _BaseRESPStreamAdapter:

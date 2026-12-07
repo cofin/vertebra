@@ -78,11 +78,11 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     async def handle_request(self, request: BrokerRpcRequest) -> BrokerRpcResponse:
         """Execute an asynchronous BrokerRpcRequest without event-loop thread blocking."""
         key = (request.slot_idx, request.generation)
+        handler = self._op_handlers.get(request.op)
+        if handler is None:
+            msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
+            return self._error_response(request, key, VertebraError(msg))
         try:
-            handler = self._op_handlers.get(request.op)
-            if handler is None:
-                msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
-                raise VertebraError(msg)
             return await handler(self, request, key)
         except Exception as exc:
             return self._error_response(request, key, exc)

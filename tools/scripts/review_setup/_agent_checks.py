@@ -71,12 +71,14 @@ def check_skills(repo_root: Path, manifest: ReviewManifest | None) -> list[Revie
                     issues.append(ReviewIssue("skills", rel_file, line_no, f"unknown checklist ID {cid}"))
 
         area_fps = {fpid for fpid in existing_fp_ids if fpid.startswith(f"FP-{area.prefix}-")}
-        for fp in area_fps - skill_fp_indexed:
-            issues.append(
-                ReviewIssue("skills", rel_file, 1, f"suppression '{fp}' missing from skill Suppressions Index")
-            )
-        for fp in skill_fp_indexed - existing_fp_ids:
-            issues.append(ReviewIssue("skills", rel_file, 1, f"skill indexes unknown suppression '{fp}'"))
+        issues.extend(
+            ReviewIssue("skills", rel_file, 1, f"suppression '{fp}' missing from skill Suppressions Index")
+            for fp in area_fps - skill_fp_indexed
+        )
+        issues.extend(
+            ReviewIssue("skills", rel_file, 1, f"skill indexes unknown suppression '{fp}'")
+            for fp in skill_fp_indexed - existing_fp_ids
+        )
 
     for child in skills_root.iterdir():
         if not child.is_dir():
@@ -178,15 +180,15 @@ def check_agents(repo_root: Path, manifest: ReviewManifest | None) -> list[Revie
 
     actual_files = {f.name for f in agents_dir.iterdir() if f.is_file()}
 
-    for extra in actual_files - expected_files:
-        issues.append(
-            ReviewIssue(
-                "agents",
-                f".agents/agents/{extra}",
-                1,
-                f"unexpected agent file in .agents/agents/: '{extra}'",
-            )
+    issues.extend(
+        ReviewIssue(
+            "agents",
+            f".agents/agents/{extra}",
+            1,
+            f"unexpected agent file in .agents/agents/: '{extra}'",
         )
+        for extra in actual_files - expected_files
+    )
 
     for expected in expected_files:
         fpath = agents_dir / expected
@@ -258,16 +260,16 @@ def check_agents(repo_root: Path, manifest: ReviewManifest | None) -> list[Revie
         tools_list = list(raw_tools) if isinstance(raw_tools, list) else []
         tools_set = set(tools_list)
 
-        for t in tools_set:
-            if t not in valid_tools:
-                issues.append(
-                    ReviewIssue(
-                        "agents",
-                        rel_file,
-                        1,
-                        f"declared tool '{t}' is not in valid_tools",
-                    )
-                )
+        issues.extend(
+            ReviewIssue(
+                "agents",
+                rel_file,
+                1,
+                f"declared tool '{t}' is not in valid_tools",
+            )
+            for t in tools_set
+            if t not in valid_tools
+        )
 
         if is_reviewer:
             overlap = tools_set.intersection(write_tools)
@@ -346,16 +348,16 @@ def check_agents(repo_root: Path, manifest: ReviewManifest | None) -> list[Revie
                 "Flow Integration",
             }
 
-        for sec in required_sections:
-            if sec not in body_headings:
-                issues.append(
-                    ReviewIssue(
-                        "agents",
-                        rel_file,
-                        1,
-                        f"missing required section '## {sec}'",
-                    )
-                )
+        issues.extend(
+            ReviewIssue(
+                "agents",
+                rel_file,
+                1,
+                f"missing required section '## {sec}'",
+            )
+            for sec in required_sections
+            if sec not in body_headings
+        )
 
         if is_reviewer:
             in_allowed = False
@@ -376,16 +378,16 @@ def check_agents(repo_root: Path, manifest: ReviewManifest | None) -> list[Revie
                         in_prohibition = True
                         continue
                     if not in_prohibition:
-                        for forbidden_re in forbidden_cmds:
-                            if forbidden_re.search(line):
-                                issues.append(
-                                    ReviewIssue(
-                                        "agents",
-                                        rel_file,
-                                        line_no,
-                                        f"reviewer Allowed Commands contains forbidden command pattern: '{line.strip()}'",
-                                    )
-                                )
+                        issues.extend(
+                            ReviewIssue(
+                                "agents",
+                                rel_file,
+                                line_no,
+                                f"reviewer Allowed Commands contains forbidden command pattern: '{line.strip()}'",
+                            )
+                            for forbidden_re in forbidden_cmds
+                            if forbidden_re.search(line)
+                        )
 
         for target, line_no in doc.links:
             target_clean = target.split("#")[0]

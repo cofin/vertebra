@@ -347,6 +347,13 @@ class AsgiRunner:
         """Return the normalized mount prefix."""
         return self._mount_prefix
 
+    @staticmethod
+    def _require_unary_response(resp: AsgiResponse | None) -> AsgiResponse:
+        if resp is None:
+            msg = "Unary ASGI execution returned no response"
+            raise RuntimeError(msg)
+        return resp
+
     async def run_single(self, request: Request) -> AsgiResponse:
         """Drive ``self._app`` for a single request and return its ``AsgiResponse``."""
         scope = self._build_scope(request)
@@ -357,11 +364,7 @@ class AsgiRunner:
         send = AsgiSend(request_id=request_id, on_chunk=self._on_chunk)
 
         try:
-            resp = await self._drive_asgi_once(scope, body, receive, send, request_id)
-            if resp is None:
-                msg = "Unary ASGI execution returned no response"
-                raise RuntimeError(msg)
-            return resp
+            resp = self._require_unary_response(await self._drive_asgi_once(scope, body, receive, send, request_id))
         except PayloadTooLargeError:
             return self._payload_too_large_response(send, request_id)
         except Exception:
@@ -379,6 +382,8 @@ class AsgiRunner:
                 body=b"",
                 request_id=request_id,
             )
+        else:
+            return resp
 
     async def handle_path(
         self,

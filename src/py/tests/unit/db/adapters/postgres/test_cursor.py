@@ -83,8 +83,7 @@ def _extended_ok(
     if is_simple:
         if cols:
             parts.append(row_desc(cols))
-            for row in rows:
-                parts.append(data_row_text(row))
+            parts.extend(data_row_text(row) for row in rows)
         parts.append(frame(b"C", command_tag + b"\x00"))
         parts.append(frame(b"Z", tx_status))
         return b"".join(parts)
@@ -109,8 +108,7 @@ def _extended_ok(
                 parts.append(row_desc(cols))
             else:
                 parts.append(frame(b"n", b""))
-    for row in rows:
-        parts.append(data_row_text(row))
+    parts.extend(data_row_text(row) for row in rows)
     parts.append(frame(b"C", command_tag + b"\x00"))
     if has_parse:
         parts.append(frame(b"3", b""))

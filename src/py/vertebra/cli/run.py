@@ -490,9 +490,10 @@ def _parse_positive_int(raw: str | None, *, default: int) -> int:
     if raw is not None:
         try:
             parsed = int(raw)
-            return parsed if parsed > 0 else default
         except ValueError:
             return default
+        else:
+            return parsed if parsed > 0 else default
     return default
 
 

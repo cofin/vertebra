@@ -375,26 +375,6 @@ class _RetryableRestTransport:
                     body=body,
                     timeout_seconds=self._config.timeout_seconds,
                 )
-                if 200 <= resp.status_code < 300:
-                    return resp
-
-                is_retryable = resp.status_code in (429, 500, 502, 503, 504)
-                if not is_retryable or attempt >= max_retries:
-                    err_msg = (
-                        f"{self._provider_name} request failed with status {resp.status_code}: "
-                        f"{resp.body.decode('utf-8', errors='replace')}"
-                    )
-                    raise EmailDeliveryError(
-                        err_msg,
-                        provider=self._provider_name,
-                        status_code=resp.status_code,
-                        retryable=is_retryable,
-                    )
-
-                backoff = self._compute_backoff(resp.headers, attempt)
-                await asyncio.sleep(backoff)
-            except EmailDeliveryError:
-                raise
             except (OSError, TimeoutError) as exc:
                 last_error = exc
                 if attempt >= max_retries:
@@ -406,6 +386,26 @@ class _RetryableRestTransport:
                     ) from exc
                 backoff = self._config.initial_backoff_seconds * (2**attempt)
                 await asyncio.sleep(backoff)
+                continue
+
+            if 200 <= resp.status_code < 300:
+                return resp
+
+            is_retryable = resp.status_code in (429, 500, 502, 503, 504)
+            if not is_retryable or attempt >= max_retries:
+                err_msg = (
+                    f"{self._provider_name} request failed with status {resp.status_code}: "
+                    f"{resp.body.decode('utf-8', errors='replace')}"
+                )
+                raise EmailDeliveryError(
+                    err_msg,
+                    provider=self._provider_name,
+                    status_code=resp.status_code,
+                    retryable=is_retryable,
+                )
+
+            backoff = self._compute_backoff(resp.headers, attempt)
+            await asyncio.sleep(backoff)
 
         msg = f"{self._provider_name} request exhausted retry budget"
         raise EmailDeliveryError(

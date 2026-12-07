@@ -641,12 +641,14 @@ async def test_stream_turn_surfaces_turn_failure_after_queued_frames() -> None:
         model_provider=model, default_agent=Agent(name="Weather", tools=(tool,)), compaction_hook=compact
     )
     frames: list[AgentStreamFrame] = []
+    event_types: list[str] = []
 
     with pytest.raises(RuntimeError, match="Compaction failed"):
         async for frame in runtime.stream_turn(TurnRequest(prompt="Hello")):
             frames.append(frame)
+            event_types.append(frame.event_type)
 
-    assert [frame.event_type for frame in frames] == ["delta", "tool_call", "tool_result"]
+    assert event_types == ["delta", "tool_call", "tool_result"]
     assert frames[0].text == "Checking"
 
 

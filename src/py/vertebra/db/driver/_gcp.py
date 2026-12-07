@@ -115,16 +115,16 @@ def extract_vector(row: Any, dimensions: int, *, engine: str) -> list[float]:
             candidate = candidate.get("values")
         if isinstance(candidate, str):
             candidate = decode_json(candidate)
-        if not isinstance(candidate, (list, tuple)) or len(candidate) != dimensions:
-            raise ValueError("missing vector")
-        result: list[float] = []
-        for value in candidate:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("invalid vector element")
-            result.append(float(value))
-        return result
     except (TypeError, ValueError) as exc:
         raise DataError(f"{engine} embedding row has no valid vector") from exc
+    if not isinstance(candidate, (list, tuple)) or len(candidate) != dimensions:
+        raise DataError(f"{engine} embedding row has no valid vector")
+    result: list[float] = []
+    for value in candidate:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise DataError(f"{engine} embedding row has no valid vector")
+        result.append(float(value))
+    return result
 
 
 def leading_verb(sql: str) -> str:

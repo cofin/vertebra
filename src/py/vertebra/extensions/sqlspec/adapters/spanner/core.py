@@ -253,10 +253,7 @@ def encode_spanner_batch_parameters(
     """Normalize a sequence of parameter sets for ``ExecuteBatchDml``."""
     if parameter_sets is None:
         return []
-    encoded: list[Any] = []
-    for item in parameter_sets:
-        encoded.append(encode_spanner_parameters(item, dialect=dialect))
-    return encoded
+    return [encode_spanner_parameters(item, dialect=dialect) for item in parameter_sets]
 
 
 def compile_spanner_statement(statement: SQL, *, dialect: str) -> tuple[str, str | None]:

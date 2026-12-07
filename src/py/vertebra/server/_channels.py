@@ -343,11 +343,12 @@ class ChannelBus:
         if payload.startswith(_ENVELOPE_PREFIX):
             try:
                 env = decode_msgpack(payload[len(_ENVELOPE_PREFIX) :], type=ChannelEnvelope)
+            except Exception:
+                pass
+            else:
                 if self._node_id is not None and env.origin_node_id == self._node_id:
                     return None
                 return env.channel, env.payload
-            except Exception:
-                pass
         return channel, payload
 
     async def pump_notifications(self, source: AsyncNotificationSource | None = None) -> None:

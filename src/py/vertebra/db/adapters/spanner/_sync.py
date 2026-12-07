@@ -630,7 +630,6 @@ class SyncSpannerDriver(
                 result = fn(tx)
                 if tx.is_active:
                     tx.commit()
-                return result
             except SpannerAbortedError as exc:
                 previous_transaction_id = tx.transaction_id or previous_transaction_id
                 with contextlib.suppress(Exception):
@@ -642,6 +641,8 @@ class SyncSpannerDriver(
                 with contextlib.suppress(Exception):
                     tx.rollback()
                 raise
+            else:
+                return result
 
     def apply_mutations(
         self,

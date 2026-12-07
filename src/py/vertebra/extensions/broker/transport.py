@@ -388,12 +388,13 @@ class _BaseSHMBrokerTransport:
                 self._config.max_overflow,
                 self._config.statement_cache_capacity,
             )
-            return native, False
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             owner_pid = self._extract_owner_pid(name, exc)
             if isinstance(exc, FileExistsError) or (not isinstance(exc, FileNotFoundError) and owner_pid is not None):
                 raise BrokerSegmentInUseError(name, owner_pid=owner_pid, message=str(exc)) from exc
             raise BrokerAttachError(f"worker failed to attach to broker segment {name!r}: {exc}") from exc
+        else:
+            return native, False
 
     @staticmethod
     def _empty_pool_counters() -> dict[str, int]:

@@ -1170,8 +1170,10 @@ def _serve_sync_arrow_conn(conn: socket.socket, conn_id: int, state: _SyncArrowP
                     elif ft == b"E":
                         state.returning_executes += 1
                         state.events.append(f"EXEC:RETURNING:fmts={eff_ret_fmts}")
-                        for r_idx in range(state.returning_row_count):
-                            out_ret.append(_pg_raw_data_row(_encode_returning_row(r_idx, eff_ret_fmts)))
+                        out_ret.extend(
+                            _pg_raw_data_row(_encode_returning_row(r_idx, eff_ret_fmts))
+                            for r_idx in range(state.returning_row_count)
+                        )
                         out_ret.append(_pg_frame(b"C", f"INSERT 0 {state.returning_row_count}\x00".encode("ascii")))
                     elif ft == b"C":
                         out_ret.append(_pg_frame(b"3", b""))

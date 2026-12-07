@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -174,17 +175,18 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         assert cfg.driver_config.session_gucs.get("TimeZone") == "UTC"
 
         stream = TrackingStream()
-        try:
-            with cfg.provide_session() as d1, cfg.provide_session() as d2:
-                assert d1 is not d2
-                assert isinstance(d1, SQLSpecPostgresSyncDriver)
-                d1._open_streams.append(stream)
-                d1.begin()
-                assert d1.connection.in_transaction is True
-                if raise_on_exit:
-                    raise RuntimeError("session failure")
-        except RuntimeError:
-            assert raise_on_exit is True
+        with (
+            pytest.raises(RuntimeError, match="session failure") if raise_on_exit else contextlib.nullcontext(),
+            cfg.provide_session() as d1,
+            cfg.provide_session() as d2,
+        ):
+            assert d1 is not d2
+            assert isinstance(d1, SQLSpecPostgresSyncDriver)
+            d1._open_streams.append(stream)
+            d1.begin()
+            assert d1.connection.in_transaction is True
+            if raise_on_exit:
+                raise RuntimeError("session failure")
         assert stream.closed_errors == [raise_on_exit]
         assert d1.connection is not native_sync
         assert d2.connection is not native_sync
@@ -215,7 +217,7 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
     assert async_cfg.driver_config.max_size == 4
 
     async_stream = TrackingStream()
-    try:
+    with pytest.raises(RuntimeError, match="async session failure") if raise_on_exit else contextlib.nullcontext():
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecPostgresAsyncDriver)
@@ -224,8 +226,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
             assert a1.connection.in_transaction is True
             if raise_on_exit:
                 raise RuntimeError("async session failure")
-    except RuntimeError:
-        assert raise_on_exit is True
     assert async_stream.closed_errors == [raise_on_exit]
     assert a1.connection is not native_async
     assert a2.connection is not native_async

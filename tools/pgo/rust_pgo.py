@@ -253,9 +253,10 @@ def validate_profdata(
         return False
     try:
         subprocess.run([binary, "show", str(profdata_path)], check=True, capture_output=True, text=True)
-        return True
     except (subprocess.SubprocessError, OSError):
         return False
+    else:
+        return True
 
 
 def weighted_merge_profiles(

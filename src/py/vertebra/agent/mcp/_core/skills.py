@@ -223,12 +223,13 @@ class SkillHandlers(CoreBase):
             mime_type = guessed or "text/markdown"
 
         content_item: dict[str, Any] = {"uri": uri, "mimeType": mime_type}
-        try:
-            if self._is_binary_mime(mime_type):
-                raise UnicodeDecodeError("binary", b"", 0, 1, "binary media type")
-            content_item["text"] = file_bytes.decode("utf-8")
-        except UnicodeDecodeError:
+        if self._is_binary_mime(mime_type):
             content_item["blob"] = base64.b64encode(file_bytes).decode("ascii")
+        else:
+            try:
+                content_item["text"] = file_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                content_item["blob"] = base64.b64encode(file_bytes).decode("ascii")
         if content_meta:
             content_item["_meta"] = content_meta
         return self._with_meta("skills/read_file", {"contents": [content_item]}, context=context)

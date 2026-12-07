@@ -153,11 +153,12 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
             try:
                 self._client.reconnect(password=token)
                 self._client_token = token
-                return
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
                     continue
                 raise
+            else:
+                return
 
     def notification_source(
         self,

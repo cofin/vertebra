@@ -271,7 +271,6 @@ class TaskBackend(_BaseTaskBackend):
                 app_di_context=eff_app_ctx,
             )
             self.update_task_success(env.task_id, result=res, worker_id=worker_id)
-            return res
         except Exception as exc:
             self.update_task_failed(
                 env.task_id,
@@ -280,6 +279,8 @@ class TaskBackend(_BaseTaskBackend):
                 worker_id=worker_id,
             )
             raise
+        else:
+            return res
 
     def _store_record(self, record: _TaskRecord) -> None:
         """Insert or update ``record`` in the bounded LRU result map and persist externally if configured."""

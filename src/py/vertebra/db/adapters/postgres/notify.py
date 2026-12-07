@@ -454,32 +454,36 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
             self._generation = self._source._generation
             self._started = True
             self._source._listening = True
+            stale = False
             try:
                 await self._source._drain_pending_closes()
                 async with self._source._subscription_lock:
                     if self._source._generation != self._generation:
                         self._closed = True
-                        raise StopAsyncIteration
-                    initial_channels = tuple(self._source._subscribed_channels)
-                listener = await open_listener(
-                    initial_channels,
-                    queue_capacity=self._source._queue_capacity,
-                    reconnect=self._source._reconnect,
-                )
-                if self._source._generation != self._generation:
-                    self._closed = True
-                    await listener.aclose()
-                    raise StopAsyncIteration
-                self._listener = listener
-                await self._source._reconcile_initial_channels(listener, initial_channels, self._generation)
-                if self._source._generation != self._generation:
-                    await self.aclose()
-                    raise StopAsyncIteration
-            except StopAsyncIteration:
-                raise
+                        stale = True
+                    else:
+                        initial_channels = tuple(self._source._subscribed_channels)
+                if not stale:
+                    listener = await open_listener(
+                        initial_channels,
+                        queue_capacity=self._source._queue_capacity,
+                        reconnect=self._source._reconnect,
+                    )
+                    if self._source._generation != self._generation:
+                        self._closed = True
+                        await listener.aclose()
+                        stale = True
+                    else:
+                        self._listener = listener
+                        await self._source._reconcile_initial_channels(listener, initial_channels, self._generation)
+                        if self._source._generation != self._generation:
+                            await self.aclose()
+                            stale = True
             except BaseException:
                 await self.aclose()
                 raise
+            if stale:
+                raise StopAsyncIteration
 
         active = self._listener
         if active is None:
@@ -487,22 +491,24 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
             raise StopAsyncIteration
         try:
             frame = await active.next()
-            if frame is None:
-                await self.aclose()
-                raise StopAsyncIteration
-            pid, channel, raw_payload, reconnected_gap = frame
-            hydrated = self._source._hydrate_payload(raw_payload)
-            return NotificationEvent(
-                channel=channel,
-                payload=hydrated,
-                sender_id=str(pid),
-                metadata={"reconnected": bool(reconnected_gap), "delivery": "at_most_once"},
-            )
-        except StopAsyncIteration:
-            raise
         except BaseException:
             await self.aclose()
             raise
+        if frame is None:
+            await self.aclose()
+            raise StopAsyncIteration
+        try:
+            pid, channel, raw_payload, reconnected_gap = frame
+            hydrated = self._source._hydrate_payload(raw_payload)
+        except BaseException:
+            await self.aclose()
+            raise
+        return NotificationEvent(
+            channel=channel,
+            payload=hydrated,
+            sender_id=str(pid),
+            metadata={"reconnected": bool(reconnected_gap), "delivery": "at_most_once"},
+        )
 
     async def aclose(self) -> None:
         """Idempotently close the underlying native listener and release source ownership."""
@@ -582,22 +588,24 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
             raise StopIteration
         try:
             frame = active.next()
-            if frame is None:
-                self.close()
-                raise StopIteration
-            pid, channel, raw_payload, reconnected_gap = frame
-            hydrated = self._source._hydrate_payload(raw_payload)
-            return NotificationEvent(
-                channel=channel,
-                payload=hydrated,
-                sender_id=str(pid),
-                metadata={"reconnected": bool(reconnected_gap), "delivery": "at_most_once"},
-            )
-        except StopIteration:
-            raise
         except BaseException:
             self.close()
             raise
+        if frame is None:
+            self.close()
+            raise StopIteration
+        try:
+            pid, channel, raw_payload, reconnected_gap = frame
+            hydrated = self._source._hydrate_payload(raw_payload)
+        except BaseException:
+            self.close()
+            raise
+        return NotificationEvent(
+            channel=channel,
+            payload=hydrated,
+            sender_id=str(pid),
+            metadata={"reconnected": bool(reconnected_gap), "delivery": "at_most_once"},
+        )
 
     def close(self) -> None:
         """Idempotently close the underlying native listener and release source ownership."""

@@ -148,16 +148,16 @@ class LedgerValidator:
                             bullet_fields[field_name] = val
                     sub_idx += 1
 
-                for required_field in ("Finding", "Evidence", "Fix", "Confidence", "Status"):
-                    if required_field not in bullet_fields:
-                        issues.append(
-                            ReviewIssue(
-                                "ledger",
-                                str(ledger_path.relative_to(self._repo_root)),
-                                line_no,
-                                f"finding missing required field: {required_field}",
-                            )
-                        )
+                issues.extend(
+                    ReviewIssue(
+                        "ledger",
+                        str(ledger_path.relative_to(self._repo_root)),
+                        line_no,
+                        f"finding missing required field: {required_field}",
+                    )
+                    for required_field in ("Finding", "Evidence", "Fix", "Confidence", "Status")
+                    if required_field not in bullet_fields
+                )
 
                 conf = bullet_fields.get("Confidence", "")
                 if conf and conf not in ("verified", "likely"):

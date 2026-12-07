@@ -1128,19 +1128,19 @@ class A2AService(StreamHostMixin):
             )
 
     async def _validate_push_url(self, config: PushNotificationConfig) -> None:
+        if config.authentication is not None and config.authentication.credentials:
+            credentials = config.authentication.credentials
+            if (
+                not config.authentication.schemes
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*", config.authentication.schemes[0])
+                or any(not 32 <= ord(char) <= 126 for char in credentials)
+            ):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid webhook authentication credentials or scheme")
+                )
+        if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid webhook token"))
         try:
-            if config.authentication is not None and config.authentication.credentials:
-                credentials = config.authentication.credentials
-                if (
-                    not config.authentication.schemes
-                    or not re.fullmatch(r"[A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*", config.authentication.schemes[0])
-                    or any(not 32 <= ord(char) <= 126 for char in credentials)
-                ):
-                    msg = "Invalid webhook authentication credentials or scheme"
-                    raise ValueError(msg)
-            if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
-                msg = "Invalid webhook token"
-                raise ValueError(msg)
             await self.push_dispatcher._ensure_target(config.url)
         except ValueError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -1273,6 +1273,13 @@ class A2AService(StreamHostMixin):
         finally:
             store.unwatch_settlement(task_id, notify)
 
+    async def _execute_settled_message(self, task: Task) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        status, artifacts = await self._execute_message(task)
+        if status.state in {"submitted", "working"}:
+            msg = "An A2A executor must return a settled or interrupted task state"
+            raise ValueError(msg)
+        return status, artifacts
+
     async def _run_message(
         self, reservation: TaskReservation, initial_event: TaskStatusUpdateEvent, context: AgentContext
     ) -> Task:
@@ -1282,10 +1289,7 @@ class A2AService(StreamHostMixin):
         try:
             with self.telemetry.span_a2a_task(task_id, "working"):
                 self._dispatch_update(reservation.key[0], initial_event)
-                status, artifacts = await self._execute_message(task)
-                if status.state in {"submitted", "working"}:
-                    msg = "An A2A executor must return a settled or interrupted task state"
-                    raise ValueError(msg)
+                status, artifacts = await self._execute_settled_message(task)
         except asyncio.CancelledError:
             current = await self._store(self.task_store.get, task_id, reservation.key[0])
             if current.status.state == "canceled":

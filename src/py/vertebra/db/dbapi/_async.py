@@ -164,6 +164,17 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                 self.cursor = self._closed_cursor
 
     @staticmethod
+    def _build_async_driver_for_config(
+        config: AnyDatabaseConfig | BaseDatabaseConfig,
+        registry: DatabaseRegistry,
+    ) -> Any:
+        build_fn = getattr(config, "build_async_driver", None)
+        if not callable(build_fn):
+            msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
+            raise InterfaceError(msg)
+        return build_fn(registry)
+
+    @staticmethod
     def _build_driver(
         config: AnyDatabaseConfig | BaseDatabaseConfig,
         *,
@@ -179,17 +190,14 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                 driver = DatabaseRegistry.default().get_shared_driver(config)
                 return driver, False
             target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
-            build_fn = getattr(config, "build_async_driver", None)
-            if not callable(build_fn):
-                msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
-                raise InterfaceError(msg)
-            driver = build_fn(target_registry)
-            return driver, True
+            driver = AsyncDBAPIConnection._build_async_driver_for_config(config, target_registry)
         except Exception as exc:
             mapped = _connect_error(exc)
             if mapped is None:
                 raise
             raise mapped from exc
+        else:
+            return driver, True
 
 
 class AsyncDBAPIModule(_BaseDBAPIModule):

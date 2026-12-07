@@ -206,10 +206,11 @@ def sample_threaded(fn: Callable[[], Any], *, iterations: int, warmup: int, thre
                 start = time.perf_counter_ns()
                 fn()
                 local_samples.append(max(1, time.perf_counter_ns() - start))
-            return local_samples
         except BaseException:
             barrier.abort()
             raise
+        else:
+            return local_samples
 
     with ThreadPoolExecutor(max_workers=threads) as executor:
         futures = [executor.submit(_worker) for _ in range(threads)]

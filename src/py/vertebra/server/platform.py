@@ -203,9 +203,10 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             try:
                 st = os.statvfs(self.shm_dir)
                 free_bytes = st.f_bavail * st.f_frsize
-                return free_bytes >= self.min_free_bytes
             except OSError:
                 return False
+            else:
+                return free_bytes >= self.min_free_bytes
         return True
 
     def allocate_anonymous_shm_fd(self, name: str, size: int) -> tuple[int, str]:

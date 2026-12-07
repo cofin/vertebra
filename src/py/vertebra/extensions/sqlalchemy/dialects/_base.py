@@ -103,8 +103,9 @@ class _CommonDialectMixin:
             raw_parent = getattr(super(), "is_disconnect", None)
             if not (self._guard_parent_dbapi and getattr(self, "dbapi", None) is None) and callable(raw_parent):
                 return bool(raw_parent(e, connection, cursor))
-            return False
         except Exception:
+            return False
+        else:
             return False
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:

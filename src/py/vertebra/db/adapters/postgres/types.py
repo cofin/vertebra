@@ -362,8 +362,7 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
                     msg = "PgJson does not allow cyclic containers"
                     raise ValueError(msg)
                 next_ancestors = ancestors | {node_id}
-                for item in node:
-                    stack.append((item, next_ancestors))
+                stack.extend((item, next_ancestors) for item in node)
                 continue
             if isinstance(node, dict):
                 node_id = id(node)

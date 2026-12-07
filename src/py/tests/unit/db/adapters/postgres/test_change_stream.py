@@ -593,9 +593,13 @@ async def test_change_source_retries_exhausted_without_chaining_outer_exception(
             max_backoff_seconds=0.0,
         ),
     )
+
+    def _raise_outer_failure() -> None:
+        raise RuntimeError("unrelated outer failure")
+
     try:
         try:
-            raise RuntimeError("unrelated outer failure")
+            _raise_outer_failure()
         except RuntimeError:
             with pytest.raises(PostgresReplicationGapError) as eof_exc:
                 await anext(eof_source.stream())

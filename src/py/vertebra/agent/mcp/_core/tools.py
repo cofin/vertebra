@@ -280,19 +280,10 @@ class ToolHandlers(CoreBase):
                 )
                 rounds = 0
                 while isinstance(raw_result, MCPInputRequired):
-                    if not allow_continuation:
-                        raise JSONRPCException(
-                            JSONRPCError(code=INVALID_PARAMS, message="This tool cannot issue a follow-up request")
-                        )
+                    self._ensure_continuation_allowed(allow_continuation)
                     if not stateless and self._has_stateful_request_channel(caller) and raw_result.input_requests:
                         rounds += 1
-                        if rounds > MAX_STATEFUL_INPUT_ROUNDS:
-                            raise JSONRPCException(
-                                JSONRPCError(
-                                    code=INTERNAL_ERROR,
-                                    message="Exceeded maximum stateful MCP input request rounds",
-                                )
-                            )
+                        self._check_stateful_input_rounds(rounds)
                         fulfilled = await self._fulfill_stateful_input_requests(
                             caller,
                             raw_result,
@@ -722,6 +713,23 @@ class ToolHandlers(CoreBase):
                 data={"confirmationToken": issued.token, "tool": tool_name},
             )
         )
+
+    @staticmethod
+    def _ensure_continuation_allowed(allow_continuation: bool) -> None:
+        if not allow_continuation:
+            raise JSONRPCException(
+                JSONRPCError(code=INVALID_PARAMS, message="This tool cannot issue a follow-up request")
+            )
+
+    @staticmethod
+    def _check_stateful_input_rounds(rounds: int) -> None:
+        if rounds > MAX_STATEFUL_INPUT_ROUNDS:
+            raise JSONRPCException(
+                JSONRPCError(
+                    code=INTERNAL_ERROR,
+                    message="Exceeded maximum stateful MCP input request rounds",
+                )
+            )
 
 
 _CONFIRMATION_INPUT_KEY: Final = "confirm"

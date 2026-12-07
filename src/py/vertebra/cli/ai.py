@@ -609,9 +609,7 @@ def _collect_mcp_resources(target: Any, app_label: str) -> list[dict[str, Any]]:
         items = list(core.registry.list_resources())
         if core.config.skills_enabled and core.skill_catalog is not None:
             seen = {entry.uri for entry in items}
-            for skill_res in core.skill_catalog.resource_entries():
-                if skill_res.uri not in seen:
-                    items.append(skill_res)
+            items.extend(skill_res for skill_res in core.skill_catalog.resource_entries() if skill_res.uri not in seen)
         items.sort(key=lambda entry: entry.uri)
         return [
             {

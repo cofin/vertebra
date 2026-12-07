@@ -265,9 +265,9 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True, gc=False):
             clean_key = DuckDBSecretConfig._validate_identifier(str(key), "config.key")
             escaped_val = self._escape_literal(str(val), "config.value")
             stmts.append(f"SET {clean_key} = '{escaped_val}'")
-        for secret in self.normalized_secrets():
-            if secret.value_provider is None:
-                stmts.append(secret.to_create_secret_sql())
+        stmts.extend(
+            secret.to_create_secret_sql() for secret in self.normalized_secrets() if secret.value_provider is None
+        )
         for stmt in self.init_statements:
             self._reject_nul(stmt, "init_statements")
             stmts.append(stmt)

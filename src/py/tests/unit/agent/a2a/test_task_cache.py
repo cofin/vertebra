@@ -133,12 +133,13 @@ async def test_a2a_distributed_cache_stores_cross_worker_resubscribe_and_close()
     )
     assert tenant_reject["error"]["code"] == -32001
 
-    replayed: list[dict[str, Any]] = []
-    async for frame in worker2.stream_resubscribe(
-        {"taskId": "task-dist-001", "lastEventId": "evt-1"},
-        context=alice,
-    ):
-        replayed.append(decode_json(frame.data))
+    replayed: list[dict[str, Any]] = [
+        decode_json(frame.data)
+        async for frame in worker2.stream_resubscribe(
+            {"taskId": "task-dist-001", "lastEventId": "evt-1"},
+            context=alice,
+        )
+    ]
     assert len(replayed) == 1
     assert replayed[0]["status"]["state"] == "completed"
 

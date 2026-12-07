@@ -175,9 +175,11 @@ def find_extras_mismatches(repo_root: Path) -> list[str]:
                         f"{usage.rel_path}:{usage.lineno}: optional import {label!r} (package {dist_name!r}) is missing from pyproject.toml"
                     )
 
-    for extra_name in sorted(declared_extras):
-        if extra_name not in used_extras:
-            mismatches.append(f"pyproject.toml: optional extra {extra_name!r} has no importers under src/py/vertebra")
+    mismatches.extend(
+        f"pyproject.toml: optional extra {extra_name!r} has no importers under src/py/vertebra"
+        for extra_name in sorted(declared_extras)
+        if extra_name not in used_extras
+    )
 
     return sorted(set(mismatches))
 

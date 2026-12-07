@@ -163,9 +163,11 @@ def verify_typescript_exports(
             if import_spec not in doc_text:
                 violations.append(f"{ts_doc_path}: missing @vertebra/client subpath export {import_spec!r}")
 
-    for symbol in _extract_typescript_exports(index_ts_path):
-        if symbol not in doc_text:
-            violations.append(f"{ts_doc_path}: missing @vertebra/client root export symbol {symbol!r}")
+    violations.extend(
+        f"{ts_doc_path}: missing @vertebra/client root export symbol {symbol!r}"
+        for symbol in _extract_typescript_exports(index_ts_path)
+        if symbol not in doc_text
+    )
 
     return violations
 

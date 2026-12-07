@@ -660,7 +660,6 @@ class AsyncSpannerDriver(
                     result = maybe_coro
                 if tx.is_active:
                     await tx.commit()
-                return result
             except SpannerAbortedError as exc:
                 previous_transaction_id = tx.transaction_id or previous_transaction_id
                 with CancelScope(shield=True), contextlib.suppress(Exception):
@@ -672,6 +671,8 @@ class AsyncSpannerDriver(
                 with CancelScope(shield=True), contextlib.suppress(Exception):
                     await tx.rollback()
                 raise
+            else:
+                return result
 
     async def apply_mutations(
         self,

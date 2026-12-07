@@ -165,9 +165,10 @@ class _CancelAwareServer:
             self._slow_async_waiters.append((loop, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             return self.slow_started.is_set()
+        else:
+            return True
 
     async def wait_for_live_connections_async(self, expected: int, *, timeout: float = 2.0) -> bool:
         """Await server live backend connection count reaching expected without polling."""
@@ -179,10 +180,11 @@ class _CancelAwareServer:
             self._live_async_waiters.append((loop, expected, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             with self._lock:
                 return self._live_connections == expected
+        else:
+            return True
 
     async def wait_for_error_count_async(self, count: int, *, timeout: float = 2.0) -> bool:
         """Await server sending at least count ErrorResponse(57014) frames without polling."""
@@ -194,10 +196,11 @@ class _CancelAwareServer:
             self._error_async_waiters.append((loop, count, ev))
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except TimeoutError:
             with self._lock:
                 return self._error_57014_count >= count
+        else:
+            return True
 
     def _accept_loop(self) -> None:
         """Accept both backend sessions and 16-byte CancelRequest connections."""

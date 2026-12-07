@@ -472,23 +472,21 @@ def _foreign_key_metadata_from_rows(
     rows: list[dict[str, Any]],
     default_schema: str,
 ) -> list[ForeignKeyMetadata]:
-    result: list[ForeignKeyMetadata] = []
-    for row in rows:
-        result.append(
-            cast(
-                "ForeignKeyMetadata",
-                {
-                    "table_name": str(row.get("table_name") or ""),
-                    "column_name": str(row.get("column_name") or ""),
-                    "referenced_table_name": str(row.get("referenced_table_name") or ""),
-                    "referenced_column_name": str(row.get("referenced_column_name") or ""),
-                    "constraint_name": str(row.get("constraint_name") or ""),
-                    "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
-                    "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
-                },
-            )
+    return [
+        cast(
+            "ForeignKeyMetadata",
+            {
+                "table_name": str(row.get("table_name") or ""),
+                "column_name": str(row.get("column_name") or ""),
+                "referenced_table_name": str(row.get("referenced_table_name") or ""),
+                "referenced_column_name": str(row.get("referenced_column_name") or ""),
+                "constraint_name": str(row.get("constraint_name") or ""),
+                "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
+                "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
+            },
         )
-    return result
+        for row in rows
+    ]
 
 
 def _spanner_capabilities(

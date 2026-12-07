@@ -309,9 +309,10 @@ class DatabaseWrapperMixin:
         try:
             with self.connection.cursor() as cur:
                 cur.execute(self.ping_sql)
-            return True
         except Exception:
             return False
+        else:
+            return True
 
     def _build_native_config(self) -> BaseDatabaseConfig:
         """Build native configuration from connection parameters."""

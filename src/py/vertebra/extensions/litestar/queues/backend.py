@@ -859,9 +859,10 @@ class StoreQueueBackend(BaseQueueBackend):
         iterator = self._notification_source.listen().__aiter__()
         try:
             await asyncio.wait_for(iterator.__anext__(), timeout=effective_timeout)
-            return True
         except (TimeoutError, StopAsyncIteration):
             return False
+        else:
+            return True
         finally:
             aclose_fn = getattr(iterator, "aclose", None)
             if callable(aclose_fn):

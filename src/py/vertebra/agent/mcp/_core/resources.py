@@ -232,12 +232,13 @@ class ResourceHandlers(CoreBase):
                     guessed, _ = mimetypes.guess_type(uri)
                     mime_type = guessed or "text/markdown"
                 content_item: dict[str, Any] = {"uri": uri, "mimeType": mime_type}
-                try:
-                    if self._is_binary_mime(mime_type):
-                        raise UnicodeDecodeError("binary", b"", 0, 1, "binary media type")
-                    content_item["text"] = file_bytes.decode("utf-8")
-                except UnicodeDecodeError:
+                if self._is_binary_mime(mime_type):
                     content_item["blob"] = base64.b64encode(file_bytes).decode("ascii")
+                else:
+                    try:
+                        content_item["text"] = file_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        content_item["blob"] = base64.b64encode(file_bytes).decode("ascii")
                 if content_meta:
                     content_item["_meta"] = content_meta
                 return self._with_meta("resources/read", {"contents": [content_item]}, context=context)
@@ -267,13 +268,7 @@ class ResourceHandlers(CoreBase):
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
-                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
-                                raise JSONRPCException(
-                                    JSONRPCError(
-                                        code=INTERNAL_ERROR,
-                                        message="Exceeded maximum stateful MCP input request rounds",
-                                    )
-                                )
+                            self._check_stateful_input_rounds(rounds)
                             fulfilled = await self._fulfill_stateful_input_requests(
                                 context, res_val, timeout_s=self.config.confirmation_timeout_seconds
                             )
@@ -306,13 +301,7 @@ class ResourceHandlers(CoreBase):
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
-                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
-                                raise JSONRPCException(
-                                    JSONRPCError(
-                                        code=INTERNAL_ERROR,
-                                        message="Exceeded maximum stateful MCP input request rounds",
-                                    )
-                                )
+                            self._check_stateful_input_rounds(rounds)
                             fulfilled = await self._fulfill_stateful_input_requests(
                                 context, res_val, timeout_s=self.config.confirmation_timeout_seconds
                             )
@@ -444,17 +433,16 @@ class ResourceHandlers(CoreBase):
         prompts = [prompts_map[k] for k in sorted(prompts_map.keys())]
         page = paginate_sequence(prompts, cursor=cursor, page_size=50)
 
-        prompt_dicts: list[dict[str, Any]] = []
-        for p in page.items:
-            prompt_dicts.append(
-                {
-                    "name": p.name,
-                    "description": p.description,
-                    "arguments": [
-                        {"name": a.name, "description": a.description, "required": a.required} for a in p.arguments
-                    ],
-                }
-            )
+        prompt_dicts: list[dict[str, Any]] = [
+            {
+                "name": p.name,
+                "description": p.description,
+                "arguments": [
+                    {"name": a.name, "description": a.description, "required": a.required} for a in p.arguments
+                ],
+            }
+            for p in page.items
+        ]
 
         res: dict[str, Any] = {"prompts": prompt_dicts}
         if page.next_cursor is not None:
@@ -497,13 +485,7 @@ class ResourceHandlers(CoreBase):
                             and raw_messages.input_requests
                         ):
                             rounds += 1
-                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
-                                raise JSONRPCException(
-                                    JSONRPCError(
-                                        code=INTERNAL_ERROR,
-                                        message="Exceeded maximum stateful MCP input request rounds",
-                                    )
-                                )
+                            self._check_stateful_input_rounds(rounds)
                             fulfilled = await self._fulfill_stateful_input_requests(
                                 context, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
                             )
@@ -623,3 +605,13 @@ class ResourceHandlers(CoreBase):
         if inspect.isawaitable(raw):
             raw = await raw
         return raw
+
+    @staticmethod
+    def _check_stateful_input_rounds(rounds: int) -> None:
+        if rounds > MAX_STATEFUL_INPUT_ROUNDS:
+            raise JSONRPCException(
+                JSONRPCError(
+                    code=INTERNAL_ERROR,
+                    message="Exceeded maximum stateful MCP input request rounds",
+                )
+            )
