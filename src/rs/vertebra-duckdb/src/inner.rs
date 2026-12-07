@@ -1,0 +1,1909 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use arrow_array::RecordBatch;
+use arrow_schema::Schema;
+use duckdb::types::Value as DuckValue;
+use duckdb::{AccessMode, Config, Connection, InterruptHandle};
+use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_ffi::ArrowFfiInput;
+use vertebra_db::duckdb::DuckdbConfig;
+
+use crate::errors::DuckDBClientError;
+use crate::exec::{
+    execute_statement_on_conn, load_arrow_on_conn, query_arrow_payload_on_conn, query_rows_on_conn,
+    stream_arrow_shm_batches_on_conn,
+};
+use crate::sql::{
+    is_mutating_sql, is_read_only_sql, leading_sql_keyword, normalize_named_sql, sql_returns_rows,
+    validate_sql_identifier,
+};
+
+/// Maximum number of distinct SQL texts whose facts a pool caches before the cache is cleared.
+pub const STATEMENT_FACTS_CAPACITY: usize = 256;
+
+/// Parameter collection accepted by DuckDB statement execution.
+#[derive(Clone, Debug, Default)]
+pub enum BoundParams {
+    /// No bound parameters.
+    #[default]
+    Empty,
+    /// Positional parameters (`?`, `?1`, `$1`).
+    Positional(Vec<DuckValue>),
+    /// Named parameters (`$name` or `:name`).
+    Named(HashMap<String, DuckValue>),
+}
+
+impl BoundParams {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Positional(v) => v.is_empty(),
+            Self::Named(m) => m.is_empty(),
+        }
+    }
+}
+
+/// Result row representation returned from worker threads before GIL re-acquisition.
+#[derive(Clone, Debug)]
+pub struct QueryResultSet {
+    /// Ordered column names.
+    pub columns: Vec<String>,
+    /// Row values aligned with `columns`.
+    pub rows: Vec<Vec<DuckValue>>,
+}
+
+/// Facts derived from one SQL text, scanned once and cached per pool.
+#[derive(Clone, Debug)]
+pub struct StatementFacts {
+    /// The statement only reads and may run on a reader worker.
+    pub read_only: bool,
+    /// The statement changes data or catalog state.
+    pub mutating: bool,
+    /// The statement produces a result set.
+    pub returns_rows: bool,
+    /// The leading keyword may start a transaction-control statement.
+    pub maybe_tx_control: bool,
+    /// The SQL text with `:name` placeholders rewritten to `$name`.
+    pub named_sql: Arc<str>,
+}
+
+impl StatementFacts {
+    fn scan(sql: &str) -> Self {
+        let maybe_tx_control = matches!(
+            leading_sql_keyword(sql).as_str(),
+            "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE"
+        );
+        Self {
+            read_only: is_read_only_sql(sql),
+            mutating: is_mutating_sql(sql),
+            returns_rows: sql_returns_rows(sql),
+            maybe_tx_control,
+            named_sql: Arc::from(normalize_named_sql(sql)),
+        }
+    }
+}
+
+/// Columns, rows, and changed-row count of one statement execution.
+#[derive(Clone, Debug)]
+pub struct StatementOutcome {
+    /// Ordered column names, or `None` when the statement produces no result set.
+    pub columns: Option<Vec<String>>,
+    /// Row values aligned with `columns`.
+    pub rows: Vec<Vec<DuckValue>>,
+    /// Changed-row count, or `-1` for a non-mutating result set.
+    pub rowcount: i64,
+}
+
+/// Unregistered or inline Arrow IPC payload ready to wrap into `ArrowCursor`.
+#[derive(Clone, Debug)]
+pub enum ArrowResultPayload {
+    /// Zero-copy `VTBARROW` shared-memory frame.
+    Shm {
+        shm_name: String,
+        byte_len: usize,
+        row_count: usize,
+        region: Arc<ShmRegion>,
+    },
+    /// In-memory Arrow IPC stream bytes (used below `threshold_rows`).
+    Inline {
+        ipc_bytes: Vec<u8>,
+        row_count: usize,
+        columns: Vec<String>,
+    },
+}
+
+/// Unregistered shared-memory Arrow IPC payload ready to wrap into `ArrowCursor`.
+#[derive(Clone, Debug)]
+pub struct ShmArrowPayload {
+    pub shm_name: String,
+    pub byte_len: usize,
+    pub row_count: usize,
+    pub region: Arc<ShmRegion>,
+}
+
+/// Bulk ingestion payload accepted by `load_from_arrow`.
+#[derive(Debug)]
+pub enum BulkLoadSource {
+    /// Streaming Arrow C Data / C Stream Interface input.
+    ArrowStream(ArrowFfiInput),
+    /// Encapsulated Arrow IPC stream or file bytes.
+    ArrowIpc(Vec<u8>),
+    /// Row-oriented fallback values (`(column_names, rows)`).
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<DuckValue>>,
+    },
+}
+
+/// Cloneable transaction-journal representation of a completed `load_from_arrow` operation
+/// used solely for savepoint rollback replay.
+#[derive(Clone, Debug)]
+pub(crate) enum TxBulkLoadSource {
+    ArrowBatches {
+        schema: Arc<Schema>,
+        batches: Arc<Vec<RecordBatch>>,
+    },
+    ArrowIpc(Vec<u8>),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<DuckValue>>,
+    },
+}
+
+struct WorkerSlot {
+    conn: Mutex<Option<Connection>>,
+    interrupt_handle: Arc<InterruptHandle>,
+    busy: AtomicBool,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl WorkerSlot {
+    fn spawn(conn: Connection) -> Self {
+        let interrupt_handle = conn.interrupt_handle();
+        Self {
+            conn: Mutex::new(Some(conn)),
+            interrupt_handle,
+            busy: AtomicBool::new(false),
+            active_cancel: Mutex::new(None),
+        }
+    }
+
+    fn interrupt_if_matching(&self, cancel_flag: &Arc<AtomicBool>) -> bool {
+        let matches = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, cancel_flag));
+        if matches {
+            self.interrupt_handle.interrupt();
+        }
+        matches
+    }
+
+    fn clear_active_cancel(&self, cancel_flag: &Arc<AtomicBool>) {
+        let mut active = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, cancel_flag))
+        {
+            *active = None;
+        }
+    }
+
+    fn execute<T, F>(&self, cancel_flag: &Arc<AtomicBool>, f: F) -> Result<T, DuckDBClientError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError>,
+    {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let mut conn_guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(conn) = conn_guard.as_mut() else {
+            return Err(DuckDBClientError::Operational(
+                "DuckDB worker connection is closed".to_string(),
+            ));
+        };
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query interrupted".to_string(),
+            ));
+        }
+        self.busy.store(true, Ordering::Release);
+        *self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(cancel_flag));
+        let outcome = f(conn);
+        self.clear_active_cancel(cancel_flag);
+        self.busy.store(false, Ordering::Release);
+        if outcome.is_err() && cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query interrupted".to_string(),
+            ));
+        }
+        outcome
+    }
+
+    fn shutdown(&self) {
+        self.interrupt_handle.interrupt();
+        let _ = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TxLogOp {
+    Execute {
+        sql: String,
+        params: BoundParams,
+    },
+    ExecuteMany {
+        sql: String,
+        param_sets: Vec<BoundParams>,
+    },
+    LoadArrow {
+        table: String,
+        source: TxBulkLoadSource,
+        columns: Option<Vec<String>>,
+        create_if_missing: bool,
+    },
+}
+
+#[derive(Default)]
+struct TxJournal {
+    ops: Vec<TxLogOp>,
+    savepoints: Vec<(String, usize)>,
+}
+
+/// Shared multi-connection DuckDB session pool state.
+pub struct DuckDBInner {
+    pub(crate) database: String,
+    pub(crate) read_only: bool,
+    pub(crate) is_in_memory: bool,
+    pub(crate) max_connections: usize,
+    pub(crate) bootstrap_statements: Vec<String>,
+    workers: Vec<Arc<WorkerSlot>>,
+    reader_cursor: AtomicUsize,
+    pub(crate) in_transaction: AtomicBool,
+    pub(crate) closed: AtomicBool,
+    active_cancels: Mutex<Vec<Arc<AtomicBool>>>,
+    tx_journal: Mutex<TxJournal>,
+    statement_facts: RwLock<HashMap<Box<str>, StatementFacts>>,
+}
+
+impl std::fmt::Debug for DuckDBInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuckDBInner")
+            .field("database", &self.database)
+            .field("read_only", &self.read_only)
+            .field("is_in_memory", &self.is_in_memory)
+            .field("max_connections", &self.max_connections)
+            .field(
+                "in_transaction",
+                &self.in_transaction.load(Ordering::Acquire),
+            )
+            .field("closed", &self.closed.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl DuckDBInner {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        database: &str,
+        read_only: bool,
+        max_connections: usize,
+        max_memory_bytes: Option<u64>,
+        threads: Option<usize>,
+        temp_directory: Option<String>,
+        parquet_metadata_cache: bool,
+        httpfs_connection_caching: bool,
+        enable_http_metadata_cache: bool,
+        custom_config: Option<HashMap<String, String>>,
+        extensions: Option<Vec<String>>,
+        init_statements: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, DuckDBClientError> {
+        if database.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB database path must not contain NUL bytes".to_string(),
+            ));
+        }
+        if max_connections == 0 {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB max_connections must be >= 1".to_string(),
+            ));
+        }
+        if let Some(ref td) = temp_directory
+            && td.contains('\0')
+        {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB temp_directory must not contain NUL bytes".to_string(),
+            ));
+        }
+        if let Some(ref cfg_map) = custom_config {
+            for (k, v) in cfg_map {
+                if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
+                    return Err(DuckDBClientError::InvalidInput(
+                        "DuckDB config key and value must not be empty or contain NUL bytes"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref exts) = extensions {
+            for ext in exts {
+                if ext.contains('\0') {
+                    return Err(DuckDBClientError::InvalidInput(
+                        "DuckDB extension spec must not contain NUL bytes".to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref inits) = init_statements {
+            for stmt in inits {
+                if stmt.contains('\0') {
+                    return Err(DuckDBClientError::InvalidInput(
+                        "DuckDB init_statement must not contain NUL bytes".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let trimmed = database.trim();
+        let normalized_db = if trimmed.is_empty() {
+            ":memory:".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let is_in_memory = normalized_db == ":memory:"
+            || normalized_db.eq_ignore_ascii_case("memory")
+            || normalized_db.starts_with(":memory:");
+        let pool_size = max_connections;
+
+        let memory_limit_mb = max_memory_bytes.map_or(2048, |bytes| {
+            usize::try_from((bytes / (1024 * 1024)).max(64)).unwrap_or(2048)
+        });
+        let worker_threads = threads.unwrap_or(4).max(1);
+
+        let duck_cfg = DuckdbConfig {
+            path: normalized_db.clone(),
+            memory_limit_mb,
+            threads: worker_threads,
+            parquet_metadata_cache,
+            httpfs_connection_caching,
+            enable_http_metadata_cache,
+        };
+
+        let mut bootstrap_stmts = duck_cfg.bootstrap_statements();
+        if let Some(ref temp_dir) = temp_directory {
+            let td = temp_dir.trim();
+            if !td.is_empty() {
+                let escaped = td.replace('\'', "''");
+                bootstrap_stmts.push(format!("SET temp_directory = '{escaped}'"));
+            }
+        }
+
+        let mut engine_config = Config::default();
+        if read_only && !is_in_memory {
+            engine_config = engine_config
+                .access_mode(AccessMode::ReadOnly)
+                .map_err(DuckDBClientError::from_duckdb)?;
+        }
+        if let Some(ref cfg_map) = custom_config {
+            for (k, v) in cfg_map {
+                let key_lower = k.trim().to_ascii_lowercase();
+                if key_lower == "access_mode" && is_in_memory {
+                    continue;
+                }
+                engine_config = engine_config
+                    .with(k.as_str(), v.as_str())
+                    .map_err(DuckDBClientError::from_duckdb)?;
+            }
+        }
+
+        let primary_conn = if is_in_memory {
+            Connection::open_in_memory_with_flags(engine_config)
+                .map_err(DuckDBClientError::from_duckdb)?
+        } else {
+            Connection::open_with_flags(&normalized_db, engine_config)
+                .map_err(DuckDBClientError::from_duckdb)?
+        };
+
+        let mut connections = Vec::with_capacity(pool_size);
+        connections.push(primary_conn);
+        for _ in 1..pool_size {
+            let cloned = connections[0]
+                .try_clone()
+                .map_err(DuckDBClientError::from_duckdb)?;
+            connections.push(cloned);
+        }
+
+        for conn in &mut connections {
+            apply_session_bootstrap(
+                conn,
+                &bootstrap_stmts,
+                extensions.as_deref(),
+                init_statements.as_deref(),
+            )?;
+        }
+
+        let workers = connections
+            .into_iter()
+            .map(|c| Arc::new(WorkerSlot::spawn(c)))
+            .collect();
+
+        Ok(Arc::new(Self {
+            database: normalized_db,
+            read_only,
+            is_in_memory,
+            max_connections: pool_size,
+            bootstrap_statements: bootstrap_stmts,
+            workers,
+            reader_cursor: AtomicUsize::new(0),
+            in_transaction: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_cancels: Mutex::new(Vec::new()),
+            tx_journal: Mutex::new(TxJournal::default()),
+            statement_facts: RwLock::new(HashMap::new()),
+        }))
+    }
+
+    fn ensure_open(&self) -> Result<(), DuckDBClientError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::InvalidInput(
+                "DuckDB client is closed".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn clear_tx_journal(&self) {
+        let mut journal = self
+            .tx_journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        journal.ops.clear();
+        journal.savepoints.clear();
+    }
+
+    fn record_tx_op(&self, op: TxLogOp) {
+        if self.in_transaction.load(Ordering::Acquire) {
+            let mut journal = self
+                .tx_journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            journal.ops.push(op);
+        }
+    }
+
+    pub(crate) fn register_cancel_flag(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|f| Arc::strong_count(f) > 1);
+        guard.push(Arc::clone(&flag));
+        flag
+    }
+
+    pub fn interrupt_matching(&self, cancel_flag: &Arc<AtomicBool>) {
+        cancel_flag.store(true, Ordering::Release);
+        for worker in &self.workers {
+            worker.interrupt_if_matching(cancel_flag);
+        }
+    }
+
+    pub fn interrupt_all(&self) {
+        {
+            let guard = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for flag in guard.iter() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        for worker in &self.workers {
+            worker.interrupt_handle.interrupt();
+        }
+    }
+
+    pub fn close_all(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.in_transaction.store(false, Ordering::Release);
+            self.clear_tx_journal();
+            self.interrupt_all();
+            for worker in &self.workers {
+                worker.shutdown();
+            }
+        }
+    }
+
+    fn select_worker(&self, is_read_only_query: bool) -> &Arc<WorkerSlot> {
+        if !is_read_only_query
+            || self.in_transaction.load(Ordering::Acquire)
+            || self.workers.len() == 1
+        {
+            return &self.workers[0];
+        }
+        if !self.workers[0].busy.load(Ordering::Acquire) {
+            return &self.workers[0];
+        }
+        let reader_count = self.workers.len() - 1;
+        let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % reader_count;
+        for offset in 0..reader_count {
+            let idx = 1 + ((start + offset) % reader_count);
+            if !self.workers[idx].busy.load(Ordering::Acquire) {
+                return &self.workers[idx];
+            }
+        }
+        let fallback_idx = 1 + (start % reader_count);
+        &self.workers[fallback_idx]
+    }
+
+    pub fn run_on_pool<T, F>(
+        &self,
+        is_read_only_query: bool,
+        cancel_flag: &Arc<AtomicBool>,
+        f: F,
+    ) -> Result<T, DuckDBClientError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError> + Send + 'static,
+    {
+        self.ensure_open()?;
+        let worker = self.select_worker(is_read_only_query);
+        worker.execute(cancel_flag, f)
+    }
+
+    /// Return the cached facts for `sql`, scanning the text only on a cache miss.
+    pub fn statement_facts(&self, sql: &str) -> StatementFacts {
+        {
+            let cache = self
+                .statement_facts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(facts) = cache.get(sql) {
+                return facts.clone();
+            }
+        }
+        let facts = StatementFacts::scan(sql);
+        let mut cache = self
+            .statement_facts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= STATEMENT_FACTS_CAPACITY && !cache.contains_key(sql) {
+            cache.clear();
+        }
+        cache.insert(Box::from(sql), facts.clone());
+        facts
+    }
+
+    /// Number of SQL texts currently held in the facts cache.
+    pub fn statement_facts_len(&self) -> usize {
+        self.statement_facts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Run one statement and report its columns, rows, and changed-row count.
+    pub fn run_statement(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<StatementOutcome, DuckDBClientError> {
+        let facts = self.statement_facts(&sql);
+        if !facts.returns_rows {
+            let changed = self.execute_sql(sql, params, cancel_flag)?;
+            return Ok(StatementOutcome {
+                columns: None,
+                rows: Vec::new(),
+                rowcount: changed,
+            });
+        }
+        let result = self.query_sql(sql, params, cancel_flag)?;
+        let rowcount = if facts.mutating {
+            i64::try_from(result.rows.len()).unwrap_or(i64::MAX)
+        } else {
+            -1
+        };
+        Ok(StatementOutcome {
+            columns: Some(result.columns),
+            rows: result.rows,
+            rowcount,
+        })
+    }
+
+    /// Run one statement once per parameter set and report the total changed-row count.
+    pub fn run_statement_many(
+        &self,
+        sql: String,
+        param_sets: Vec<BoundParams>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<StatementOutcome, DuckDBClientError> {
+        let total = self.execute_many_sql(sql, param_sets, cancel_flag)?;
+        Ok(StatementOutcome {
+            columns: None,
+            rows: Vec::new(),
+            rowcount: total,
+        })
+    }
+
+    pub fn execute_sql(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<i64, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let facts = self.statement_facts(&sql);
+        if self.read_only && facts.mutating {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        if facts.maybe_tx_control && self.run_tx_control(&sql, cancel_flag)? {
+            return Ok(0);
+        }
+
+        let is_read = facts.read_only;
+        let is_mut = facts.mutating;
+        let named_sql = facts.named_sql;
+        let needs_tx_log = (is_mut || !is_read) && self.in_transaction.load(Ordering::Acquire);
+        let log_payload = if needs_tx_log {
+            Some((sql.clone(), params.clone()))
+        } else {
+            None
+        };
+        let changed = self.run_on_pool(is_read, cancel_flag, move |conn| {
+            execute_statement_on_conn(conn, &sql, &named_sql, &params)
+        })?;
+        if let Some((log_sql, log_params)) = log_payload {
+            self.record_tx_op(TxLogOp::Execute {
+                sql: log_sql,
+                params: log_params,
+            });
+        }
+        Ok(changed)
+    }
+
+    /// Handle `sql` as a transaction-control statement, returning whether it was one.
+    fn run_tx_control(
+        &self,
+        sql: &str,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<bool, DuckDBClientError> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let trimmed_upper = trimmed.to_ascii_uppercase();
+        if trimmed_upper == "BEGIN"
+            || trimmed_upper == "BEGIN TRANSACTION"
+            || trimmed_upper == "START TRANSACTION"
+        {
+            self.begin_tx(cancel_flag)?;
+            return Ok(true);
+        }
+        if trimmed_upper == "COMMIT" || trimmed_upper == "END TRANSACTION" {
+            self.commit_tx(cancel_flag)?;
+            return Ok(true);
+        }
+        if trimmed_upper == "ROLLBACK" || trimmed_upper == "ABORT" {
+            self.rollback_tx(cancel_flag)?;
+            return Ok(true);
+        }
+        if trimmed_upper.starts_with("SAVEPOINT ") {
+            let sp_name = trimmed["SAVEPOINT ".len()..].trim();
+            self.savepoint_tx(sp_name)?;
+            return Ok(true);
+        }
+        if trimmed_upper.starts_with("ROLLBACK TO ") {
+            let after_to = trimmed["ROLLBACK TO ".len()..].trim();
+            let sp_name = if after_to.to_ascii_uppercase().starts_with("SAVEPOINT ") {
+                after_to["SAVEPOINT ".len()..].trim()
+            } else {
+                after_to
+            };
+            self.rollback_to_savepoint_tx(sp_name, cancel_flag)?;
+            return Ok(true);
+        }
+        if trimmed_upper.starts_with("RELEASE ") {
+            let after_rel = trimmed["RELEASE ".len()..].trim();
+            let sp_name = if after_rel.to_ascii_uppercase().starts_with("SAVEPOINT ") {
+                after_rel["SAVEPOINT ".len()..].trim()
+            } else {
+                after_rel
+            };
+            self.release_savepoint_tx(sp_name)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn execute_many_sql(
+        &self,
+        sql: String,
+        param_sets: Vec<BoundParams>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<i64, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let facts = self.statement_facts(&sql);
+        if self.read_only && facts.mutating {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        if param_sets.is_empty() {
+            return Ok(0);
+        }
+        let named_sql = facts.named_sql;
+        let log_sql = sql.clone();
+        let log_sets = param_sets.clone();
+        let flag_for_worker = Arc::clone(cancel_flag);
+        let total = self.run_on_pool(false, cancel_flag, move |conn| {
+            let mut total: i64 = 0;
+            for params in &param_sets {
+                if flag_for_worker.load(Ordering::Acquire) {
+                    return Err(DuckDBClientError::QueryTimeout(
+                        "DuckDB execute_many interrupted".to_string(),
+                    ));
+                }
+                total += execute_statement_on_conn(conn, &sql, &named_sql, params)?;
+            }
+            Ok(total)
+        })?;
+        self.record_tx_op(TxLogOp::ExecuteMany {
+            sql: log_sql,
+            param_sets: log_sets,
+        });
+        Ok(total)
+    }
+
+    pub fn query_sql(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<QueryResultSet, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let facts = self.statement_facts(&sql);
+        if self.read_only && facts.mutating {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        let is_read = facts.read_only;
+        let is_mut = facts.mutating;
+        let named_sql = facts.named_sql;
+        let needs_tx_log = is_mut && self.in_transaction.load(Ordering::Acquire);
+        let log_payload = if needs_tx_log {
+            Some((sql.clone(), params.clone()))
+        } else {
+            None
+        };
+        let flag_for_worker = Arc::clone(cancel_flag);
+        let res = self.run_on_pool(is_read, cancel_flag, move |conn| {
+            query_rows_on_conn(conn, &sql, &named_sql, &params, &flag_for_worker)
+        })?;
+        if let Some((log_sql, log_params)) = log_payload {
+            self.record_tx_op(TxLogOp::Execute {
+                sql: log_sql,
+                params: log_params,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn query_arrow_payload(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        threshold_rows: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ArrowResultPayload, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let is_mut = is_mutating_sql(&sql);
+        if self.read_only && is_mut {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        let is_read = is_read_only_sql(&sql);
+        let log_sql = sql.clone();
+        let log_params = params.clone();
+        let flag_for_worker = Arc::clone(cancel_flag);
+        let payload = self.run_on_pool(is_read, cancel_flag, move |conn| {
+            query_arrow_payload_on_conn(
+                conn,
+                &sql,
+                &params,
+                batch_size,
+                threshold_rows,
+                &flag_for_worker,
+            )
+        })?;
+        if is_mut {
+            self.record_tx_op(TxLogOp::Execute {
+                sql: log_sql,
+                params: log_params,
+            });
+        }
+        Ok(payload)
+    }
+
+    pub fn query_arrow_shm(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ShmArrowPayload, DuckDBClientError> {
+        match self.query_arrow_payload(sql, params, batch_size, 0, cancel_flag)? {
+            ArrowResultPayload::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            } => Ok(ShmArrowPayload {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            }),
+            ArrowResultPayload::Inline { .. } => Err(DuckDBClientError::ShmArrow(
+                "Expected shared-memory VTBARROW payload".to_string(),
+            )),
+        }
+    }
+
+    pub fn stream_arrow_shm_batches(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
+        self.ensure_open()?;
+        if sql.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let is_mut = is_mutating_sql(&sql);
+        if self.read_only && is_mut {
+            return Err(DuckDBClientError::Programming(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        let is_read = is_read_only_sql(&sql);
+        let log_sql = sql.clone();
+        let log_params = params.clone();
+        let flag_for_worker = Arc::clone(cancel_flag);
+        let payloads = self.run_on_pool(is_read, cancel_flag, move |conn| {
+            stream_arrow_shm_batches_on_conn(conn, &sql, &params, batch_size, &flag_for_worker)
+        })?;
+        if is_mut {
+            self.record_tx_op(TxLogOp::Execute {
+                sql: log_sql,
+                params: log_params,
+            });
+        }
+        Ok(payloads)
+    }
+
+    pub fn load_arrow_bulk(
+        &self,
+        table: String,
+        source: BulkLoadSource,
+        columns: Option<Vec<String>>,
+        create_if_missing: bool,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<i64, DuckDBClientError> {
+        self.ensure_open()?;
+        if table.contains('\0') {
+            return Err(DuckDBClientError::InvalidInput(
+                "Table name must not contain NUL bytes".to_string(),
+            ));
+        }
+        if self.read_only {
+            return Err(DuckDBClientError::Programming(
+                "Cannot bulk load in read-only mode".to_string(),
+            ));
+        }
+        let record_tx = self.in_transaction.load(Ordering::Acquire);
+        let log_table = if record_tx { Some(table.clone()) } else { None };
+        let log_cols = if record_tx { columns.clone() } else { None };
+        let flag_for_worker = Arc::clone(cancel_flag);
+        let (loaded, tx_source) = self.run_on_pool(false, cancel_flag, move |conn| {
+            load_arrow_on_conn(
+                conn,
+                &table,
+                source,
+                columns.as_deref(),
+                create_if_missing,
+                record_tx,
+                &flag_for_worker,
+            )
+        })?;
+        if let (Some(table_for_log), Some(source_for_log)) = (log_table, tx_source) {
+            self.record_tx_op(TxLogOp::LoadArrow {
+                table: table_for_log,
+                source: source_for_log,
+                columns: log_cols,
+                create_if_missing,
+            });
+        }
+        Ok(loaded)
+    }
+
+    pub fn begin_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        if self.in_transaction.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Transaction(
+                "Cannot start a transaction within an active transaction".to_string(),
+            ));
+        }
+        self.workers[0].execute(cancel_flag, |conn| {
+            conn.execute_batch("BEGIN TRANSACTION")
+                .map_err(DuckDBClientError::from_duckdb)
+        })?;
+        self.clear_tx_journal();
+        self.in_transaction.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn commit_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        let res = self.workers[0].execute(cancel_flag, |conn| {
+            conn.execute_batch("COMMIT")
+                .map_err(DuckDBClientError::from_duckdb)
+        });
+        let should_clear = match &res {
+            Ok(()) => true,
+            Err(err) => err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("no transaction is active"),
+        };
+        if should_clear {
+            self.clear_tx_journal();
+            self.in_transaction.store(false, Ordering::Release);
+        }
+        res
+    }
+
+    pub fn rollback_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        let res = self.workers[0].execute(cancel_flag, |conn| {
+            conn.execute_batch("ROLLBACK")
+                .map_err(DuckDBClientError::from_duckdb)
+        });
+        let should_clear = match &res {
+            Ok(()) => true,
+            Err(err) => err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("no transaction is active"),
+        };
+        if should_clear {
+            self.clear_tx_journal();
+            self.in_transaction.store(false, Ordering::Release);
+        }
+        res
+    }
+
+    pub fn savepoint_tx(&self, name: &str) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        validate_sql_identifier(name, "savepoint")?;
+        if !self.in_transaction.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Programming(
+                "savepoint requires an active transaction".to_string(),
+            ));
+        }
+        let clean = name.trim().to_string();
+        let mut journal = self
+            .tx_journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let op_idx = journal.ops.len();
+        journal.savepoints.push((clean, op_idx));
+        Ok(())
+    }
+
+    pub fn release_savepoint_tx(&self, name: &str) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        validate_sql_identifier(name, "savepoint")?;
+        if !self.in_transaction.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Programming(
+                "release_savepoint requires an active transaction".to_string(),
+            ));
+        }
+        let clean = name.trim();
+        let mut journal = self
+            .tx_journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pos) = journal
+            .savepoints
+            .iter()
+            .rposition(|(sp_name, _)| sp_name == clean)
+        else {
+            return Err(DuckDBClientError::Programming(format!(
+                "Savepoint {clean:?} does not exist"
+            )));
+        };
+        journal.savepoints.truncate(pos);
+        Ok(())
+    }
+
+    pub fn rollback_to_savepoint_tx(
+        &self,
+        name: &str,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<(), DuckDBClientError> {
+        self.ensure_open()?;
+        validate_sql_identifier(name, "savepoint")?;
+        if !self.in_transaction.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Programming(
+                "rollback_to_savepoint requires an active transaction".to_string(),
+            ));
+        }
+        let clean = name.trim();
+        let replay_ops = {
+            let mut journal = self
+                .tx_journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pos) = journal
+                .savepoints
+                .iter()
+                .rposition(|(sp_name, _)| sp_name == clean)
+            else {
+                return Err(DuckDBClientError::Programming(format!(
+                    "Savepoint {clean:?} does not exist"
+                )));
+            };
+            let target_op_len = journal.savepoints[pos].1;
+            journal.savepoints.truncate(pos + 1);
+            journal.ops.truncate(target_op_len);
+            journal.ops.clone()
+        };
+        let replay_ops: Vec<(TxLogOp, Option<Arc<str>>)> = replay_ops
+            .into_iter()
+            .map(|op| {
+                let named_sql = match &op {
+                    TxLogOp::Execute { sql, .. } | TxLogOp::ExecuteMany { sql, .. } => {
+                        Some(self.statement_facts(sql).named_sql)
+                    }
+                    TxLogOp::LoadArrow { .. } => None,
+                };
+                (op, named_sql)
+            })
+            .collect();
+        let flag_for_worker = Arc::clone(cancel_flag);
+        self.workers[0].execute(cancel_flag, move |conn| {
+            conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
+                .map_err(DuckDBClientError::from_duckdb)?;
+            for (op, named_sql) in replay_ops {
+                let named_sql = named_sql.as_deref().unwrap_or_default();
+                match op {
+                    TxLogOp::Execute { sql, params } => {
+                        execute_statement_on_conn(conn, &sql, named_sql, &params)?;
+                    }
+                    TxLogOp::ExecuteMany { sql, param_sets } => {
+                        for params in &param_sets {
+                            execute_statement_on_conn(conn, &sql, named_sql, params)?;
+                        }
+                    }
+                    TxLogOp::LoadArrow {
+                        table,
+                        source,
+                        columns,
+                        create_if_missing,
+                    } => {
+                        let replay_source = match source {
+                            TxBulkLoadSource::ArrowBatches { schema, batches } => {
+                                BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
+                                    schema,
+                                    (*batches).clone(),
+                                ))
+                            }
+                            TxBulkLoadSource::ArrowIpc(bytes) => BulkLoadSource::ArrowIpc(bytes),
+                            TxBulkLoadSource::Rows {
+                                columns: cols,
+                                rows,
+                            } => BulkLoadSource::Rows {
+                                columns: cols,
+                                rows,
+                            },
+                        };
+                        let _ = load_arrow_on_conn(
+                            conn,
+                            &table,
+                            replay_source,
+                            columns.as_deref(),
+                            create_if_missing,
+                            false,
+                            &flag_for_worker,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for DuckDBInner {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn apply_session_bootstrap(
+    conn: &mut Connection,
+    bootstrap_stmts: &[String],
+    extensions: Option<&[String]>,
+    init_statements: Option<&[String]>,
+) -> Result<(), DuckDBClientError> {
+    for stmt in bootstrap_stmts {
+        let lower = stmt.trim().to_ascii_lowercase();
+        if lower.contains("memory_limit")
+            || lower.contains("threads")
+            || lower.contains("temp_directory")
+        {
+            conn.execute_batch(stmt)
+                .map_err(DuckDBClientError::from_duckdb)?;
+        } else {
+            let _ = conn.execute_batch(stmt);
+        }
+    }
+    if let Some(exts) = extensions {
+        for ext in exts {
+            let clean = ext.trim();
+            if !clean.is_empty() {
+                let parts: Vec<&str> = clean.split_whitespace().collect();
+                if parts.len() == 3 && parts[1].eq_ignore_ascii_case("FROM") {
+                    validate_sql_identifier(parts[0], "extension")?;
+                    validate_sql_identifier(parts[2], "extension repository")?;
+                    let install_load_sql =
+                        format!("INSTALL {} FROM {}; LOAD {}", parts[0], parts[2], parts[0]);
+                    conn.execute_batch(&install_load_sql)
+                        .map_err(DuckDBClientError::from_duckdb)?;
+                } else {
+                    validate_sql_identifier(clean, "extension")?;
+                    if conn.execute_batch(&format!("LOAD {clean}")).is_err() {
+                        conn.execute_batch(&format!("INSTALL {clean}; LOAD {clean}"))
+                            .map_err(DuckDBClientError::from_duckdb)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(inits) = init_statements {
+        for stmt in inits {
+            let clean = stmt.trim();
+            if !clean.is_empty() {
+                conn.execute_batch(clean)
+                    .map_err(DuckDBClientError::from_duckdb)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct CancelOnDropGuard {
+    inner: Arc<DuckDBInner>,
+    cancel_flag: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl CancelOnDropGuard {
+    pub(crate) fn new(inner: Arc<DuckDBInner>, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            cancel_flag,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CancelOnDropGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.inner.interrupt_matching(&self.cancel_flag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::parse_arrow_ipc_batches;
+    use arrow_schema::{DataType, Field};
+    use vertebra_db::arrow_shm::ShmArrowFrameHeader;
+
+    fn make_pool(max_connections: usize) -> Arc<DuckDBInner> {
+        DuckDBInner::open(
+            ":memory:",
+            false,
+            max_connections,
+            Some(256 * 1024 * 1024),
+            Some(2),
+            None,
+            true,
+            true,
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("in-memory pool should open")
+    }
+
+    #[test]
+    fn test_pool_bootstrap_and_shared_catalog() {
+        let pool = make_pool(4);
+        assert!(pool.is_in_memory);
+        assert_eq!(pool.max_connections, 4);
+        assert!(
+            pool.bootstrap_statements
+                .iter()
+                .any(|s| s.contains("memory_limit"))
+        );
+
+        let flag = pool.register_cancel_flag();
+        pool.execute_sql(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label VARCHAR, score DOUBLE)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .expect("DDL should succeed");
+
+        let sets = vec![
+            BoundParams::Positional(vec![
+                DuckValue::Int(1),
+                DuckValue::Text("alpha".to_string()),
+                DuckValue::Double(1.5),
+            ]),
+            BoundParams::Positional(vec![
+                DuckValue::Int(2),
+                DuckValue::Text("beta".to_string()),
+                DuckValue::Double(2.5),
+            ]),
+        ];
+        let inserted = pool
+            .execute_many_sql(
+                "INSERT INTO items VALUES (?, ?, ?)".to_string(),
+                sets,
+                &flag,
+            )
+            .expect("execute_many should succeed");
+        assert_eq!(inserted, 2);
+
+        let mut named = HashMap::new();
+        named.insert("min_score".to_string(), DuckValue::Double(2.0));
+        let res = pool
+            .query_sql(
+                "SELECT id, label FROM items WHERE score >= :min_score".to_string(),
+                BoundParams::Named(named),
+                &flag,
+            )
+            .expect("named query should succeed");
+        assert_eq!(res.columns, vec!["id", "label"]);
+        assert_eq!(res.rows.len(), 1);
+    }
+
+    #[test]
+    fn test_transactions_and_error_classification() {
+        let pool = make_pool(2);
+        let flag = pool.register_cancel_flag();
+        pool.execute_sql(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+
+        pool.begin_tx(&flag).unwrap();
+        assert!(pool.in_transaction.load(Ordering::Acquire));
+        pool.execute_sql(
+            "INSERT INTO accounts VALUES (1, 100)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        pool.rollback_tx(&flag).unwrap();
+        assert!(!pool.in_transaction.load(Ordering::Acquire));
+
+        let res = pool
+            .query_sql(
+                "SELECT COUNT(*) AS cnt FROM accounts".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .unwrap();
+        assert_eq!(res.rows[0][0], DuckValue::BigInt(0));
+
+        pool.begin_tx(&flag).unwrap();
+        pool.execute_sql(
+            "INSERT INTO accounts VALUES (1, 250)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        pool.commit_tx(&flag).unwrap();
+
+        let dup_err = pool
+            .execute_sql(
+                "INSERT INTO accounts VALUES (1, 500)".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .unwrap_err();
+        assert!(matches!(dup_err, DuckDBClientError::Integrity(_)));
+
+        let syntax_err = pool
+            .execute_sql("SELEC BROKEN".to_string(), BoundParams::Empty, &flag)
+            .unwrap_err();
+        assert!(matches!(syntax_err, DuckDBClientError::Programming(_)));
+    }
+
+    #[test]
+    fn test_arrow_shm_and_appender_roundtrip() {
+        let pool = make_pool(2);
+        let flag = pool.register_cancel_flag();
+        pool.execute_sql(
+            "CREATE TABLE metrics (id INTEGER, name VARCHAR, val DOUBLE)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        pool.execute_sql(
+            "INSERT INTO metrics VALUES (1, 'cpu', 0.75), (2, 'mem', 0.50), (3, 'io', 0.25)"
+                .to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+
+        let payload = pool
+            .query_arrow_shm(
+                "SELECT id, name, val FROM metrics ORDER BY id".to_string(),
+                BoundParams::Empty,
+                2,
+                &flag,
+            )
+            .expect("query_arrow_shm should succeed");
+        assert_eq!(payload.row_count, 3);
+        assert!(payload.byte_len > 0);
+
+        assert!(payload.shm_name.len() <= 31);
+        let full_region_len = payload.region.len();
+        assert!(full_region_len >= ShmArrowFrameHeader::SIZE + payload.byte_len);
+        // SAFETY: `payload.region` maps `full_region_len` readable bytes immobilized by `Arc`.
+        let full_slice =
+            unsafe { std::slice::from_raw_parts(payload.region.as_ptr(), full_region_len) };
+        assert_eq!(&full_slice[..8], b"VTBARROW");
+
+        let loaded = pool
+            .load_arrow_bulk(
+                "metrics_copy".to_string(),
+                BulkLoadSource::ArrowIpc(full_slice.to_vec()),
+                None,
+                true,
+                &flag,
+            )
+            .expect("load_arrow_bulk should succeed on page-padded VTBARROW slice");
+        assert_eq!(loaded, 3);
+
+        let verify = pool
+            .query_sql(
+                "SELECT COUNT(*) FROM metrics_copy".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .unwrap();
+        assert_eq!(verify.rows[0][0], DuckValue::BigInt(3));
+    }
+
+    #[test]
+    fn test_mutating_cte_journal_and_arrow_ipc_file_padding() {
+        let pool = make_pool(2);
+        let flag = pool.register_cancel_flag();
+        pool.execute_sql(
+            "CREATE TABLE cte_tbl (id INTEGER PRIMARY KEY, label VARCHAR)".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+
+        pool.begin_tx(&flag).unwrap();
+        pool.savepoint_tx("sp_before_cte").unwrap();
+        let cte_res = pool
+            .query_sql(
+                "/* lead comment */ WITH src AS (SELECT 10 AS id, 'cte_row' AS label) INSERT INTO cte_tbl SELECT * FROM src RETURNING id".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .unwrap();
+        assert_eq!(cte_res.rows.len(), 1);
+        pool.savepoint_tx("sp_after_cte").unwrap();
+        pool.execute_sql(
+            "INSERT INTO cte_tbl VALUES (20, 'discarded')".to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .unwrap();
+        pool.rollback_to_savepoint_tx("sp_after_cte", &flag)
+            .unwrap();
+        pool.commit_tx(&flag).unwrap();
+
+        let kept = pool
+            .query_sql(
+                "SELECT id, label FROM cte_tbl ORDER BY id".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .unwrap();
+        assert_eq!(kept.rows.len(), 1);
+        assert_eq!(kept.rows[0][0], DuckValue::Int(10));
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![7, 8]))],
+        )
+        .unwrap();
+        let mut file_bytes = Vec::new();
+        {
+            let mut fw = arrow_ipc::writer::FileWriter::try_new(&mut file_bytes, &schema).unwrap();
+            fw.write(&batch).unwrap();
+            fw.finish().unwrap();
+        }
+        let header = ShmArrowFrameHeader {
+            magic: *b"VTBARROW",
+            byte_len: file_bytes.len() as u64,
+        };
+        let mut padded_frame = Vec::with_capacity(4096);
+        padded_frame.extend_from_slice(&header.to_bytes());
+        padded_frame.extend_from_slice(&file_bytes);
+        padded_frame.resize(4096, 0);
+        let (parsed_schema, parsed_batches) = parse_arrow_ipc_batches(&padded_frame)
+            .expect("page-padded VTBARROW wrapping Arrow IPC File should parse");
+        assert_eq!(parsed_schema.fields().len(), 1);
+        assert_eq!(parsed_batches[0].num_rows(), 2);
+    }
+
+    #[test]
+    fn test_shared_secret_catalog_across_pooled_workers() {
+        let pool = make_pool(3);
+        let flag = pool.register_cancel_flag();
+        pool.execute_sql(
+            "CREATE OR REPLACE SECRET test_http_secret (TYPE http, BEARER_TOKEN 'tok_v1')"
+                .to_string(),
+            BoundParams::Empty,
+            &flag,
+        )
+        .expect("CREATE OR REPLACE SECRET TYPE http should succeed");
+
+        for _ in 0..4 {
+            let res = pool
+                .query_sql(
+                    "SELECT name, type FROM duckdb_secrets() WHERE name = 'test_http_secret'"
+                        .to_string(),
+                    BoundParams::Empty,
+                    &flag,
+                )
+                .expect("reader worker should see shared SecretManager catalog");
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(
+                res.rows[0][0],
+                DuckValue::Text("test_http_secret".to_string())
+            );
+            assert_eq!(res.rows[0][1], DuckValue::Text("http".to_string()));
+        }
+    }
+
+    fn run(pool: &DuckDBInner, sql: &str, params: BoundParams) -> StatementOutcome {
+        let flag = pool.register_cancel_flag();
+        pool.run_statement(sql.to_string(), params, &flag)
+            .unwrap_or_else(|err| panic!("{sql} should succeed: {err}"))
+    }
+
+    #[test]
+    fn test_run_statement_outcomes() {
+        let pool = make_pool(2);
+
+        let query = run(&pool, "SELECT 1 AS a", BoundParams::Empty);
+        assert_eq!(query.columns, Some(vec!["a".to_string()]));
+        assert_eq!(query.rows.len(), 1);
+        assert_eq!(query.rowcount, -1);
+
+        let ddl = run(
+            &pool,
+            "CREATE TABLE outcome_tbl (id INTEGER PRIMARY KEY, label VARCHAR)",
+            BoundParams::Empty,
+        );
+        assert_eq!(ddl.columns, None);
+        assert!(ddl.rows.is_empty());
+        assert_eq!(ddl.rowcount, 0);
+
+        let empty = run(
+            &pool,
+            "SELECT id, label FROM outcome_tbl WHERE 1 = 0",
+            BoundParams::Empty,
+        );
+        assert_eq!(
+            empty.columns,
+            Some(vec!["id".to_string(), "label".to_string()])
+        );
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.rowcount, -1);
+
+        let insert = run(
+            &pool,
+            "INSERT INTO outcome_tbl VALUES (1, 'a'), (2, 'b')",
+            BoundParams::Empty,
+        );
+        assert_eq!(insert.columns, None);
+        assert!(insert.rows.is_empty());
+        assert_eq!(insert.rowcount, 2);
+
+        let returning = run(
+            &pool,
+            "INSERT INTO outcome_tbl VALUES (3, 'c'), (4, 'd') RETURNING id",
+            BoundParams::Empty,
+        );
+        assert_eq!(returning.columns, Some(vec!["id".to_string()]));
+        assert_eq!(returning.rows.len(), 2);
+        assert_eq!(returning.rowcount, 2);
+
+        let mut named = HashMap::new();
+        named.insert("v".to_string(), DuckValue::Int(7));
+        let named_res = run(&pool, "SELECT $v AS v", BoundParams::Named(named));
+        assert_eq!(named_res.columns, Some(vec!["v".to_string()]));
+        assert_eq!(named_res.rows, vec![vec![DuckValue::Int(7)]]);
+
+        let mut colon_named = HashMap::new();
+        colon_named.insert("min_id".to_string(), DuckValue::Int(3));
+        let colon_res = run(
+            &pool,
+            "SELECT id FROM outcome_tbl WHERE id >= :min_id ORDER BY id",
+            BoundParams::Named(colon_named),
+        );
+        assert_eq!(colon_res.rows.len(), 2);
+    }
+
+    #[test]
+    fn test_run_statement_transaction_control_and_many() {
+        let pool = make_pool(2);
+        run(
+            &pool,
+            "CREATE TABLE tx_tbl (id INTEGER PRIMARY KEY)",
+            BoundParams::Empty,
+        );
+
+        let begin = run(&pool, "BEGIN", BoundParams::Empty);
+        assert_eq!(begin.columns, None);
+        assert_eq!(begin.rowcount, 0);
+        assert!(pool.in_transaction.load(Ordering::Acquire));
+        let inserted = run(&pool, "INSERT INTO tx_tbl VALUES (1)", BoundParams::Empty);
+        assert_eq!(inserted.rowcount, 1);
+        let rollback = run(&pool, "ROLLBACK;", BoundParams::Empty);
+        assert_eq!(rollback.columns, None);
+        assert_eq!(rollback.rowcount, 0);
+        assert!(!pool.in_transaction.load(Ordering::Acquire));
+        let count = run(&pool, "SELECT COUNT(*) FROM tx_tbl", BoundParams::Empty);
+        assert_eq!(count.rows[0][0], DuckValue::BigInt(0));
+
+        let flag = pool.register_cancel_flag();
+        let sets = (1..=3)
+            .map(|id| BoundParams::Positional(vec![DuckValue::Int(id)]))
+            .collect();
+        let many = pool
+            .run_statement_many("INSERT INTO tx_tbl VALUES (?)".to_string(), sets, &flag)
+            .expect("run_statement_many should succeed");
+        assert_eq!(many.columns, None);
+        assert!(many.rows.is_empty());
+        assert_eq!(many.rowcount, 3);
+
+        let none = pool
+            .run_statement_many(
+                "INSERT INTO tx_tbl VALUES (?)".to_string(),
+                Vec::new(),
+                &flag,
+            )
+            .expect("empty run_statement_many should succeed");
+        assert_eq!(none.rowcount, 0);
+        let count = run(&pool, "SELECT COUNT(*) FROM tx_tbl", BoundParams::Empty);
+        assert_eq!(count.rows[0][0], DuckValue::BigInt(3));
+    }
+
+    #[test]
+    fn test_run_statement_rejects_mutation_on_read_only_database() {
+        let dir = tempfile::tempdir().expect("tempdir should be created");
+        let path = dir.path().join("ro.duckdb");
+        let path_str = path.to_str().expect("tempdir path should be UTF-8");
+        let open = |read_only: bool| {
+            DuckDBInner::open(
+                path_str, read_only, 1, None, None, None, true, true, true, None, None, None,
+            )
+            .expect("file-backed pool should open")
+        };
+        let writer = open(false);
+        run(
+            &writer,
+            "CREATE TABLE ro_tbl (id INTEGER)",
+            BoundParams::Empty,
+        );
+        writer.close_all();
+        drop(writer);
+
+        let reader = open(true);
+        let flag = reader.register_cancel_flag();
+        for sql in [
+            "INSERT INTO ro_tbl VALUES (1)",
+            "INSERT INTO ro_tbl VALUES (1) RETURNING id",
+        ] {
+            let err = reader
+                .run_statement(sql.to_string(), BoundParams::Empty, &flag)
+                .unwrap_err();
+            assert!(
+                matches!(err, DuckDBClientError::Programming(_)),
+                "{sql}: {err}"
+            );
+        }
+        let many_err = reader
+            .run_statement_many(
+                "INSERT INTO ro_tbl VALUES (?)".to_string(),
+                vec![BoundParams::Positional(vec![DuckValue::Int(1)])],
+                &flag,
+            )
+            .unwrap_err();
+        assert!(matches!(many_err, DuckDBClientError::Programming(_)));
+        let rows = run(&reader, "SELECT COUNT(*) FROM ro_tbl", BoundParams::Empty);
+        assert_eq!(rows.rows[0][0], DuckValue::BigInt(0));
+    }
+
+    #[test]
+    fn test_temporary_secret_ddl_allowed_on_read_only_database() {
+        assert!(!is_mutating_sql(
+            "CREATE TEMPORARY SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(!is_mutating_sql(
+            "CREATE OR REPLACE TEMPORARY SECRET s1 (TYPE http, BEARER_TOKEN 'tok');"
+        ));
+        assert!(!is_mutating_sql(
+            "CREATE OR REPLACE TEMP SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(!is_mutating_sql("DROP TEMPORARY SECRET IF EXISTS s1"));
+        assert!(!is_mutating_sql("DROP TEMP SECRET IF EXISTS s1"));
+        assert!(is_mutating_sql(
+            "CREATE SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(is_mutating_sql(
+            "CREATE PERSISTENT SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(is_mutating_sql("DROP SECRET s1"));
+        assert!(is_mutating_sql("CREATE TEMPORARY TABLE tmp_t (id INTEGER)"));
+        assert!(is_mutating_sql(
+            "CREATE TEMPORARY SECRET s1 (TYPE http); INSERT INTO t VALUES (1)"
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir should be created");
+        let path = dir.path().join("ro_secret.duckdb");
+        let path_str = path.to_str().expect("tempdir path should be UTF-8");
+        let writer = DuckDBInner::open(
+            path_str, false, 1, None, None, None, true, true, true, None, None, None,
+        )
+        .expect("writer pool should open");
+        run(
+            &writer,
+            "CREATE TABLE ro_sec_tbl (id INTEGER)",
+            BoundParams::Empty,
+        );
+        writer.close_all();
+        drop(writer);
+
+        let reader = DuckDBInner::open(
+            path_str, true, 1, None, None, None, true, true, true, None, None, None,
+        )
+        .expect("read-only pool should open");
+        let flag = reader.register_cancel_flag();
+        reader
+            .execute_sql(
+                "CREATE OR REPLACE TEMPORARY SECRET ro_http (TYPE http, BEARER_TOKEN 'tok1')"
+                    .to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("temporary secret creation should succeed on read-only connection");
+        let visible = reader
+            .query_sql(
+                "SELECT name FROM duckdb_secrets() WHERE name = 'ro_http'".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("duckdb_secrets query should succeed");
+        assert_eq!(visible.rows.len(), 1);
+        reader
+            .execute_sql(
+                "DROP TEMPORARY SECRET ro_http".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("temporary secret drop should succeed on read-only connection");
+    }
+
+    #[test]
+    fn test_statement_facts_cache() {
+        let pool = make_pool(1);
+        assert_eq!(pool.statement_facts_len(), 0);
+        run(&pool, "SELECT 1 AS a", BoundParams::Empty);
+        run(&pool, "SELECT 1 AS a", BoundParams::Empty);
+        assert_eq!(pool.statement_facts_len(), 1);
+
+        let select = pool.statement_facts("SELECT :v AS v");
+        assert!(select.read_only && select.returns_rows);
+        assert!(!select.mutating && !select.maybe_tx_control);
+        assert_eq!(&*select.named_sql, "SELECT $v AS v");
+        let insert = pool.statement_facts("INSERT INTO t VALUES (1)");
+        assert!(insert.mutating && !insert.read_only && !insert.returns_rows);
+        for sql in [
+            "BEGIN",
+            "START TRANSACTION",
+            "COMMIT",
+            "END TRANSACTION",
+            "ROLLBACK TO sp",
+            "ABORT",
+            "SAVEPOINT sp",
+            "RELEASE sp",
+        ] {
+            assert!(pool.statement_facts(sql).maybe_tx_control, "{sql}");
+        }
+
+        let fresh = make_pool(1);
+        for idx in 0..=STATEMENT_FACTS_CAPACITY {
+            fresh.statement_facts(&format!("SELECT {idx}"));
+        }
+        assert_eq!(fresh.statement_facts_len(), 1);
+    }
+
+    #[test]
+    fn test_load_arrow_ffi_stream_and_savepoint_replay() {
+        use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+        use arrow_array::{Int64Array, RecordBatchIterator, RecordBatchReader, StringArray};
+
+        let inner = DuckDBInner::open(
+            ":memory:",
+            false,
+            1,
+            None,
+            Some(1),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("open duckdb");
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner
+            .execute_sql(
+                "CREATE TABLE ffi_items (id BIGINT, label VARCHAR)".to_string(),
+                BoundParams::Empty,
+                &cancel,
+            )
+            .expect("create table");
+
+        let make_stream = |ids: Vec<i64>, labels: Vec<&str>| -> ArrowFfiInput {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("label", DataType::Utf8, false),
+                Field::new("id", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(labels)),
+                    Arc::new(Int64Array::from(ids)),
+                ],
+            )
+            .expect("batch");
+            let reader: Box<dyn RecordBatchReader + Send> =
+                Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+            let mut ffi_stream = FFI_ArrowArrayStream::new(reader);
+            // SAFETY: freshly constructed FFI_ArrowArrayStream.
+            let stream_reader = unsafe { RecordBatchStreamReader::from_raw(&raw mut ffi_stream) }
+                .expect("stream reader");
+            ArrowFfiInput::from_stream(stream_reader)
+        };
+
+        inner.begin_tx(&cancel).expect("begin");
+        let n1 = inner
+            .load_arrow_bulk(
+                "ffi_items".to_string(),
+                BulkLoadSource::ArrowStream(make_stream(vec![1, 2], vec!["a", "b"])),
+                Some(vec!["id".to_string(), "label".to_string()]),
+                false,
+                &cancel,
+            )
+            .expect("first ffi load");
+        assert_eq!(n1, 2);
+
+        inner.savepoint_tx("sp1").expect("savepoint");
+        let n2 = inner
+            .load_arrow_bulk(
+                "ffi_items".to_string(),
+                BulkLoadSource::ArrowStream(make_stream(vec![3], vec!["c"])),
+                Some(vec!["id".to_string(), "label".to_string()]),
+                false,
+                &cancel,
+            )
+            .expect("second ffi load");
+        assert_eq!(n2, 1);
+
+        inner
+            .rollback_to_savepoint_tx("sp1", &cancel)
+            .expect("rollback savepoint");
+        inner.commit_tx(&cancel).expect("commit");
+
+        let res = inner
+            .query_sql(
+                "SELECT id, label FROM ffi_items ORDER BY id".to_string(),
+                BoundParams::Empty,
+                &cancel,
+            )
+            .expect("query");
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![DuckValue::BigInt(1), DuckValue::Text("a".to_string())],
+                vec![DuckValue::BigInt(2), DuckValue::Text("b".to_string())],
+            ]
+        );
+    }
+}

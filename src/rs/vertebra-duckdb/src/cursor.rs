@@ -19,11 +19,10 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::lock_state;
 
-use super::{
-    CancelOnDropGuard, DUCKDB_COMPLETION_DRAINER_ATTR, DuckDBInner, StatementOutcome,
-    duck_value_to_py, extract_bound_params, extract_parameter_sets,
-};
+use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
+use crate::inner::{CancelOnDropGuard, DuckDBInner, StatementOutcome};
+use crate::values::{duck_value_to_py, extract_bound_params, extract_parameter_sets};
 
 /// Reason a cursor rejects a call because of its own state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
