@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.serializers import from_json
 
 if TYPE_CHECKING:
@@ -82,9 +83,19 @@ type ADKCreateSessionPlan = ReturningStatement | WriteThenSelectStatements | Wri
 
 
 def adk_settings(config: DatabaseConfigProtocol[Any, Any, Any]) -> dict[str, Any]:
-    """Extract ``extension_config['adk']`` as a mutable dictionary."""
-    adk = config.extension_config.get("adk")
-    return dict(adk) if adk else {}
+    """Extract ``extension_config['adk']`` as a mutable dictionary.
+
+    Raises:
+        ImproperConfigurationError: If ``extension_config['adk']`` is neither ``None`` nor a mapping.
+    """
+    extension_config = getattr(config, "extension_config", None)
+    adk: Any = extension_config.get("adk") if isinstance(extension_config, Mapping) else None
+    if adk is None:
+        return {}
+    if isinstance(adk, Mapping):
+        return dict(adk)
+    msg = f"Invalid ADK extension config: expected a mapping, got {type(adk).__name__}"
+    raise ImproperConfigurationError(msg)
 
 
 def resolve_json_codecs(

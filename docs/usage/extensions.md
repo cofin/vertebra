@@ -95,7 +95,7 @@ app = Litestar(
 
 ## SQLSpec Integration
 
-`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.74.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
+`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.75.0+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
 
 === "uv"
 

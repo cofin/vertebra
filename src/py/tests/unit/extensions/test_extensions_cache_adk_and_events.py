@@ -14,13 +14,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from advanced_alchemy.cache import CacheManager
-from advanced_alchemy.cache._null import NO_VALUE
+from advanced_alchemy.cache import NO_VALUE, CacheManager
 from sqlspec.config import ADKConfig
 from sqlspec.core import StatementConfig
 from sqlspec.data_dictionary import VersionInfo
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
-from sqlspec.exceptions import MigrationError
+from sqlspec.exceptions import ImproperConfigurationError, MigrationError
 from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore
 from sqlspec.extensions.adk.artifact.store import BaseAsyncADKArtifactStore, BaseSyncADKArtifactStore
 from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
@@ -36,7 +35,10 @@ from vertebra.extensions.alchemy.cache import (
     SyncCacheRegion,
     create_cache_config,
 )
+from vertebra.extensions.sqlspec._adk._exec import adk_settings
 from vertebra.extensions.sqlspec.adapters import (
+    MySQLAsyncConfig,
+    MySQLSyncConfig,
     PostgresAsyncConfig,
     PostgresSyncConfig,
 )
@@ -49,6 +51,10 @@ from vertebra.extensions.sqlspec.adapters.duckdb import (
     DuckDBSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.adk import _row_to_memory as _duckdb_row_to_memory
+from vertebra.extensions.sqlspec.adapters.mysql.adk.memory import (
+    MySQLAsyncADKMemoryStore,
+    MySQLSyncADKMemoryStore,
+)
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncADKArtifactStore,
     OracleAsyncADKMemoryStore,
@@ -2117,3 +2123,35 @@ def test_postgres_and_oracle_add_extension_migrations_discovery(engine: str, use
 
     assert any("discovered_sessions" in stmt for stmt in driver.scripts)
     assert any("discovered_events" in stmt for stmt in driver.scripts)
+
+
+@pytest.mark.parametrize("bad_value", ["invalid", "", ["a"], [], 123, False])
+def test_adk_settings_rejects_malformed_non_mapping_extension_config(bad_value: Any) -> None:
+    """adk_settings returns mutable copies for mappings/None and rejects non-mapping values with ImproperConfigurationError."""
+    raw_cfg: dict[str, Any] = {"use_fts": True}
+
+    class _CfgStub:
+        def __init__(self, ext_cfg: dict[str, Any]) -> None:
+            self.extension_config = ext_cfg
+
+    assert adk_settings(cast("Any", _CfgStub({}))) == {}
+    assert adk_settings(cast("Any", _CfgStub({"adk": None}))) == {}
+
+    copied = adk_settings(cast("Any", _CfgStub({"adk": raw_cfg})))
+    assert copied == {"use_fts": True}
+    copied["use_fts"] = False
+    assert raw_cfg["use_fts"] is True
+
+    with pytest.raises(ImproperConfigurationError, match="expected a mapping"):
+        adk_settings(cast("Any", _CfgStub({"adk": bad_value})))
+
+
+def test_mysql_adk_memory_ddl_declares_longtext_content_column() -> None:
+    """MySQL sync and async ADK memory DDL widen content_text to LONGTEXT NOT NULL."""
+    sync_cfg = MySQLSyncConfig(dsn="mysql://user:pass@127.0.0.1:3306/app", share_pool=False)
+    async_cfg = MySQLAsyncConfig(dsn="mysql://user:pass@127.0.0.1:3306/app", share_pool=False)
+
+    for store in (MySQLSyncADKMemoryStore(sync_cfg), MySQLAsyncADKMemoryStore(async_cfg)):
+        ddl = store._build_memory_table_ddl()
+        assert "content_text LONGTEXT NOT NULL" in ddl
+        assert "content_text TEXT NOT NULL" not in ddl

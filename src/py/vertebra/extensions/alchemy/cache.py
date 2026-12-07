@@ -22,8 +22,7 @@ from vertebra.utils.serializers import (
 )
 
 try:
-    from advanced_alchemy.cache import CacheConfig, CacheManager, setup_cache_listeners
-    from advanced_alchemy.cache._null import NO_VALUE
+    from advanced_alchemy.cache import NO_VALUE, CacheConfig, CacheManager, setup_cache_listeners
     from advanced_alchemy.filters import LimitOffsetFilter
     from advanced_alchemy.service import CursorPagination, OffsetPagination, ResultConverter, find_filter
 except ImportError as exc:
@@ -500,17 +499,18 @@ class ZeroCopyServiceMixin:
                 )
             return cast("ModelOrRowMappingT", data)
 
-        plan = ZeroCopyCodecRegistry.compile(schema_type)
-        if plan.kind in ("msgspec", "dataclass", "attrs"):
-            if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
-                items = list(data)
-                if not items:
-                    return cast("OffsetPagination[ModelDTOT]", _build_pagination([], filters, total))
-                if not isinstance(items[0], Mapping) and hasattr(items[0], "__dict__"):
-                    projected = cast("list[ModelDTOT]", plan.orm_to_struct(items))
-                    return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected, filters, total))
-            elif not isinstance(data, Mapping) and hasattr(data, "__dict__"):
-                return cast("ModelDTOT", plan.orm_to_struct(data))
+        if not hasattr(schema_type, "__pydantic_validator__"):
+            plan = ZeroCopyCodecRegistry.compile(schema_type)
+            if plan.kind in ("msgspec", "dataclass", "attrs"):
+                if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+                    items = list(data)
+                    if not items:
+                        return cast("OffsetPagination[ModelDTOT]", _build_pagination([], filters, total))
+                    if not isinstance(items[0], Mapping) and hasattr(items[0], "__dict__"):
+                        projected = cast("list[ModelDTOT]", plan.orm_to_struct(items))
+                        return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected, filters, total))
+                elif not isinstance(data, Mapping) and hasattr(data, "__dict__"):
+                    return cast("ModelDTOT", plan.orm_to_struct(data))
 
         converter_fn: Any = ResultConverter.to_schema
         return cast(
