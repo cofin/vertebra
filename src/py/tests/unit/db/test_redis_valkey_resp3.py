@@ -834,10 +834,12 @@ async def test_async_redis_notification_source_loopback_and_channelbus(resp3_ser
                 break
 
     task = asyncio.create_task(consume())
-    deadline = time.monotonic() + 2.0
-    while getattr(source, "_listener", None) is None and time.monotonic() < deadline:
+    deadline = time.monotonic() + 5.0
+    while (
+        not any(cmd and cmd[0].upper() == b"SUBSCRIBE" and b"events" in cmd[1:] for cmd in resp3_server.commands)
+        and time.monotonic() < deadline
+    ):
         await asyncio.sleep(0.005)
-    await asyncio.sleep(0.02)
 
     await source.publish("events", b"msg-1")
     await source.publish("events", b"b64:aGVsbG8=")

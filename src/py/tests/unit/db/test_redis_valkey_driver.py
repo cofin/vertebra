@@ -272,7 +272,13 @@ async def test_resp3_wire_loopback_server_execution_and_invalidation() -> None:
 
     driver = AsyncValkeyDriver(ValkeyConfig(url=f"valkey://127.0.0.1:{port}/0", enable_client_side_caching=True))
     invalidated_keys: list[list[str]] = []
-    driver.add_invalidation_listener(lambda keys: invalidated_keys.append(list(keys)))
+    invalidated_event = asyncio.Event()
+
+    def _on_invalidation(keys: Sequence[str]) -> None:
+        invalidated_keys.append(list(keys))
+        invalidated_event.set()
+
+    driver.add_invalidation_listener(_on_invalidation)
 
     await driver.set("wire", "testval")
     assert await driver.get("wire") == b"testval"
@@ -283,7 +289,7 @@ async def test_resp3_wire_loopback_server_execution_and_invalidation() -> None:
     assert eval_res == "script_ok"
 
     await driver.execute_command("CLIENT", "TRACKING", "ON")
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(invalidated_event.wait(), timeout=5.0)
     assert ["wire"] in invalidated_keys
     assert "wire" not in driver.cached_keys
 
@@ -826,6 +832,7 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
         def __init__(self, *, fail_subscribe: bool = False) -> None:
             self.closed = False
             self.submitted_channels: list[list[str]] = []
+            self.subscribed = asyncio.Event()
             self._fail_subscribe = fail_subscribe
             self._next_op_id = 0
             self._completions: collections.deque[tuple[int, bool, str | None]] = collections.deque()
@@ -843,6 +850,7 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
             else:
                 self._completions.append((op_id, True, None))
             os.write(w_fd, b"\x01")
+            self.subscribed.set()
             return op_id
 
         def subscribe(self, _channels: list[str]) -> None:
@@ -890,7 +898,7 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
             raise AssertionError(msg)
 
         first_event_task: asyncio.Task[tuple[str, bytes]] = asyncio.create_task(_consume_one())
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(ok_listener.subscribed.wait(), timeout=5.0)
         assert source._reader_registered is True
         assert ok_listener.submitted_channels == [["jobs"]]
         ok_listener.push_message("jobs", b"wakeup-1")

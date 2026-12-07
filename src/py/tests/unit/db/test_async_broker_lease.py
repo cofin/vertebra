@@ -27,7 +27,7 @@ async def test_waiting_acquire_lets_the_lease_holder_release() -> None:
     assert held is not None
 
     async def release_soon() -> None:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
         broker.release(held.slot_index, held.generation)
 
     releaser = asyncio.create_task(release_soon())

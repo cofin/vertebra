@@ -1094,8 +1094,14 @@ async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor(
         cursor = client.cursor()
         await cursor.execute("SELECT 1 AS a")
         endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
-        task = asyncio.ensure_future(cursor.execute(endless))
-        await asyncio.sleep(0.05)
+        started = asyncio.Event()
+
+        async def _run_endless() -> Any:
+            started.set()
+            return await cursor.execute(endless)
+
+        task = asyncio.create_task(_run_endless())
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1644,8 +1650,14 @@ async def test_async_single_call_cancel_recovers() -> None:
         assert client.last_statement_rowid == 1
 
         endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
-        task = asyncio.ensure_future(client.fetch_rows(endless))
-        await asyncio.sleep(0.02)
+        started = asyncio.Event()
+
+        async def _run_endless() -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            started.set()
+            return await client.fetch_rows(endless)
+
+        task = asyncio.create_task(_run_endless())
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

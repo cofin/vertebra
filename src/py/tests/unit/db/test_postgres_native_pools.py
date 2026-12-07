@@ -7,7 +7,6 @@ import inspect
 import socket
 import struct
 import threading
-import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -199,6 +198,8 @@ class _ScriptedPidServer:
         self._stop.set()
         self._sock.close()
         self._accept_thread.join(timeout=2.0)
+        for worker in self._workers:
+            worker.join(timeout=2.0)
 
 
 def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacement() -> None:
@@ -567,6 +568,8 @@ class _ScriptedCursorPoolServer:
         self._stop.set()
         self._sock.close()
         self._accept_thread.join(timeout=2.0)
+        for worker in self._workers:
+            worker.join(timeout=2.0)
 
 
 def _make_sync_pool(port: int, *, max_size: int = 1) -> SyncPostgresPool:
@@ -832,7 +835,7 @@ def _reply_pool_per_frame_extended(
 class _ScriptedSingleCallPoolServer:
     """Loopback server covering the sync single-call matrix on SyncPostgresPool."""
 
-    def __init__(self, *, sleep_delay: float = 0.0) -> None:
+    def __init__(self) -> None:
         """Bind ephemeral loopback listener and launch background accept loop."""
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -841,7 +844,6 @@ class _ScriptedSingleCallPoolServer:
         self._sock.settimeout(0.2)
         self.port: int = self._sock.getsockname()[1]
         self.accept_count = 0
-        self._sleep_delay = sleep_delay
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._workers: list[threading.Thread] = []
@@ -893,7 +895,7 @@ class _ScriptedSingleCallPoolServer:
                             stmt_name, _, _ = _bind_frame_stmt_params_and_formats(body)
                             sql_text = prepared.get(stmt_name, "")
                     if "PG_SLEEP" in sql_text.upper():
-                        time.sleep(self._sleep_delay)
+                        self._stop.wait(timeout=5.0)
                         return
                     if "FAIL_DROP_CONN" in sql_text.upper():
                         return
@@ -932,6 +934,8 @@ class _ScriptedSingleCallPoolServer:
         self._stop.set()
         self._sock.close()
         self._accept_thread.join(timeout=2.0)
+        for worker in self._workers:
+            worker.join(timeout=2.0)
 
 
 def test_sync_single_call_pool_matrix_shapes_and_parameters() -> None:
@@ -979,7 +983,7 @@ def test_sync_single_call_pool_matrix_shapes_and_parameters() -> None:
 
 def test_sync_single_call_pool_validation_timeout_and_server_errors() -> None:
     """Verify bad parameters, unsupported values, unique violations, and timeouts on SyncPostgresPool."""
-    srv = _ScriptedSingleCallPoolServer(sleep_delay=0.3)
+    srv = _ScriptedSingleCallPoolServer()
     try:
         pool = _make_sync_pool(srv.port, max_size=1)
         try:
@@ -1116,7 +1120,7 @@ def test_async_pool_single_call_one_awaitable_and_matrix_shapes() -> None:
 
 def test_async_pool_single_call_validation_timeout_and_server_errors() -> None:
     """Verify call-time validation errors, IntegrityError on await, and timeout matching AsyncPostgresCursor on AsyncPostgresPool."""
-    srv = _ScriptedSingleCallPoolServer(sleep_delay=0.3)
+    srv = _ScriptedSingleCallPoolServer()
     try:
 
         async def _run() -> None:

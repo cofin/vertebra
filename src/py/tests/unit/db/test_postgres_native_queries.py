@@ -1236,11 +1236,13 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
     """Verify cursor timeout raises the same OperationalError subclass as SyncPostgresClient.query."""
 
     def _run_timeout(use_cursor: bool) -> type[BaseException]:
+        release = threading.Event()
+
         def _serve(conn: socket.socket) -> None:
             _read_startup(conn)
             conn.sendall(_auth_ok_and_ready())
             _read_until_sync_or_query(conn)
-            time.sleep(0.3)
+            release.wait(timeout=5.0)
 
         port, thread, _errors, _ = _run_loopback_pg(_serve)
         client = _make_sync_client(port)
@@ -1257,6 +1259,7 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
                 client.query("SELECT pg_sleep(1)", timeout=0.05)
             return type(exc_info.value)
         finally:
+            release.set()
             client.close()
             thread.join(timeout=5.0)
 
@@ -2307,11 +2310,13 @@ def test_sync_single_call_timeout_and_server_error() -> None:
     assert not errors
 
     def _run_timeout(use_single_call: bool) -> type[BaseException]:
+        release = threading.Event()
+
         def _serve_delay(conn: socket.socket) -> None:
             _read_startup(conn)
             conn.sendall(_auth_ok_and_ready())
             _read_until_sync_or_query(conn)
-            time.sleep(0.3)
+            release.wait(timeout=5.0)
 
         t_port, t_thread, _t_errors, _ = _run_loopback_pg(_serve_delay)
         t_client = _make_sync_client(t_port)
@@ -2326,6 +2331,7 @@ def test_sync_single_call_timeout_and_server_error() -> None:
                 cur.execute("SELECT pg_sleep(1)", timeout=0.05)
             return type(exc_info.value)
         finally:
+            release.set()
             t_client.close()
             t_thread.join(timeout=5.0)
 
@@ -2638,11 +2644,13 @@ async def test_async_single_call_errors_and_timeout() -> None:
     assert not errors
 
     async def _run_timeout(use_single_call: bool) -> type[BaseException]:
+        release = threading.Event()
+
         def _serve_delay(conn: socket.socket) -> None:
             _read_startup(conn)
             conn.sendall(_auth_ok_and_ready())
             _read_until_sync_or_query(conn)
-            time.sleep(0.3)
+            release.wait(timeout=5.0)
 
         t_port, t_thread, _t_errors, _ = _run_loopback_pg(_serve_delay)
         t_client = _make_async_client(t_port)
@@ -2657,6 +2665,7 @@ async def test_async_single_call_errors_and_timeout() -> None:
                 await cur.execute("SELECT pg_sleep(1)", timeout=0.05)
             return type(exc_info.value)
         finally:
+            release.set()
             await t_client.close()
             t_thread.join(timeout=5.0)
 
