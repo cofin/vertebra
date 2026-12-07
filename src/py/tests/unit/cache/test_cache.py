@@ -16,7 +16,7 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from tests.unit.conftest import Resp3FakeServer
@@ -697,23 +697,29 @@ class _RecordingDriver:
         return 1
 
 
-class _AsyncRecordingDriver(_RecordingDriver):
-    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
-        return _RecordingDriver.eval_script(self, script, keys, args)
+class _AsyncRecordingDriver:
+    """Async driver stand-in delegating capped-log calls to ``_RecordingDriver``."""
 
-    async def execute_command(self, *parts: object) -> int:  # type: ignore[override]
-        return _RecordingDriver.execute_command(self, *parts)
+    def __init__(self) -> None:
+        self._sync = _RecordingDriver()
+        self.calls = self._sync.calls
+
+    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
+        return self._sync.eval_script(script, keys, args)
+
+    async def execute_command(self, *parts: object) -> int:
+        return self._sync.execute_command(*parts)
 
 
 def _capped_stores(
-    backend_kind: str, tmp_path: Path, stack: ExitStack, clock: object | None = None
+    backend_kind: str, tmp_path: Path, stack: ExitStack, clock: Callable[[], float] | None = None
 ) -> tuple[SyncCacheStore, AsyncCacheStore]:
     url, _ = _build_backend_url(backend_kind, tmp_path, stack)
-    sync_store = SyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+    sync_store = SyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)
     async_store = (
         AsyncCacheStore.from_sync(sync_store)
         if backend_kind == "memory"
-        else AsyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+        else AsyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)
     )
     return sync_store, async_store
 
@@ -817,7 +823,7 @@ async def test_append_capped_driver_script_arguments() -> None:
     sync_store = SyncCacheStore("memory://", key_prefix="vtb:capped:", default_ttl=2.5)
     driver = _RecordingDriver()
     sync_store._state = None
-    sync_store._driver = driver  # type: ignore[assignment]
+    sync_store._driver = cast("Any", driver)
     assert sync_store.append_capped("log", b"v", maxlen=8, channel="relay:t") == 7
     script, keys, args = driver.calls[-1]
     assert "INCR" in script and "PUBLISH" in script
@@ -831,7 +837,7 @@ async def test_append_capped_driver_script_arguments() -> None:
     async_store = AsyncCacheStore("memory://", key_prefix="vtb:capped:")
     async_driver = _AsyncRecordingDriver()
     async_store._state = None
-    async_store._driver = async_driver  # type: ignore[assignment]
+    async_store._driver = cast("Any", async_driver)
     assert await async_store.append_capped("log", b"v", maxlen=4) == 7
     assert async_driver.calls[-1][2] == (b"v", 4, 0, "")
     assert await async_store.read_capped("log") == (3, [b"a", b"b"])
@@ -993,7 +999,7 @@ def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str
     assert store.add("slot", b"old", ttl=5.0) is True
     now[0] += 10.0
     racing = _RacingSyncObjectStore(store._store)
-    store._store = racing  # type: ignore[assignment]
+    store._store = cast("Any", racing)
     results: dict[str, bool] = {}
 
     def claim(name: str) -> None:
@@ -1028,7 +1034,7 @@ async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_
     assert await store.add("slot", b"old", ttl=5.0) is True
     now[0] += 10.0
     racing = _RacingAsyncObjectStore(store._store)
-    store._store = racing  # type: ignore[assignment]
+    store._store = cast("Any", racing)
 
     async def claim(name: str) -> bool:
         added = await store.add("slot", name.encode(), ttl=60.0)

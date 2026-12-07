@@ -91,7 +91,7 @@ sources:
     title: Loopback RESP3 server fixture for Redis and Valkey unit tests
   - id: src-tests-unit-server-hotpath-py
     resource: src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
-    title: Server hot-path batch dispatch, subdomain consolidation, and free-threaded sharding tests
+    title: Server hot-path batch dispatch and free-threaded sharding tests
   - id: src-ts-tests-agent-test-ts
     resource: src/ts/vertebra-client/tests/agent.test.ts
     title: TypeScript Vitest suite for agent, router, and WebMCP client modules
@@ -286,13 +286,13 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 | `unit/test_import_boundaries.py`, `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates across core, database, and extension packages[^src-core-import-boundary-tests][^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
 | `unit/test_{typing,freethreaded_gil,conftest_shm_cleanup}.py` | Cross-cutting Python typing contract, free-threaded GIL, and shared-memory cleanup suites. |
 
-`src/py/tests/unit/test_import_boundaries.py` holds permanent import-boundary gates, and chapter 12 replaces its `schema_components`, function-scoped-import, and `eval` scanners with `TID251`, `PLC0415`, and `S307`[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
+`src/py/tests/unit/test_import_boundaries.py` holds permanent import-boundary gates alongside temporary `schema_components`, function-scoped-import, and `eval` source scanners pending Ruff `TID251`, `PLC0415`, and `S307` enforcement[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
 The docs example harness imports native `App` entry points or runs workflow `main()` entry points and checks their output. It parses named snippets and checks workflow launch guards. Native dispatch coverage includes guarded inventory, independent SSE subscriptions, and WebAssembly MIME and magic bytes. [^src-docs-example-tests]
 
-- **Python**: `src/py/tests/unit/` mirrors `src/py/vertebra/` 1:1 with `__init__.py` and top-level imports (`PLC0415`).
+- **Python**: `src/py/tests/unit/` mirrors `src/py/vertebra/` 1:1 with `__init__.py`.
   - Server and storage suites cover hotpaths and free-threaded sharding[^src-tests-unit-server-hotpath-py], core ranges, Arrow streaming, and bulk checksums[^src-storage-core-tests][^src-storage-arrow-tests][^src-storage-bulk-tests].
   - Database suites cover drivers, channels, dialers, unified SQL contracts, registry resolution, capabilities, and import boundary checks[^src-db-channels-dialers-tests][^src-framework-channels-tests][^src-db-unified-contracts-tests][^src-db-capabilities-purity-tests][^src-db-registry-tests][^src-db-import-boundary-tests].
   - Engine suites cover Oracle adapters, context, notify, and queues[^src-oracle-adapter-tests][^src-oracle-notify-tests][^src-oracle-queue-tests], SQLite `RETURNING`[^src-sqlite-returning-tests], DuckDB drivers and Arrow cursor retention[^src-duckdb-driver-tests][^src-storage-cursor-view-tests], DataFusion[^src-datafusion-tests], and loopback `resp3_server` Redis/Valkey tests[^src-tests-unit-conftest-py].
@@ -328,7 +328,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-storage-cursor-view-tests]: `src/py/tests/unit/db/test_arrow.py` — Retained native ArrowCursor views and Arrow SHM zero-copy tests.
 [^src-duckdb-driver-tests]: `src/py/tests/unit/db/adapters/duckdb/test_driver.py` — DuckDB native driver, bootstrap, and Arrow SHM streaming tests.
 [^src-tests-unit-conftest-py]: `src/py/tests/unit/conftest.py::resp3_server` — Loopback RESP3 server fixture for Redis and Valkey unit tests.
-[^src-tests-unit-server-hotpath-py]: `src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` — Server hot-path batch dispatch, subdomain consolidation, and free-threaded sharding tests.
+[^src-tests-unit-server-hotpath-py]: `src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` — Server hot-path batch dispatch and free-threaded sharding tests.
 [^src-ts-tests-agent-test-ts]: `src/ts/vertebra-client/tests/agent.test.ts` — TypeScript Vitest suite for agent, router, and WebMCP client modules.
 [^src-ts-tests-react-vue-svelte-ts]: `src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts` — Behavioral Vitest suite for React, Vue, and Svelte adapters.
 [^src-ts-tests-angular-htmx-vite-ts]: `src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts` — Behavioral Vitest suite for Angular, HTMX, and Vite adapters.

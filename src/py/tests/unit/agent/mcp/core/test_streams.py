@@ -5,9 +5,8 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent._sse import python_stream
+from tests.unit.agent._sse import generator_stream, python_stream
 from tests.unit.agent.mcp._doubles import (
-    _aclose,
     _init_session,
 )
 from vertebra.agent.core.context import (
@@ -309,7 +308,7 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     assert await anext(python_stream(get_resp.stream)) == b'id: ev-2\ndata: {"jsonrpc":"2.0","method":"n2"}\n\n'
     assert await anext(python_stream(get_resp.stream)) == b": keepalive\n\n"
 
-    extra_streams = [get_resp.stream]
+    extra_streams = [generator_stream(get_resp.stream)]
     for _ in range(7):
         extra = await core.handle(
             MCPHttpRequest(
@@ -321,7 +320,7 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
         )
         assert extra.status == 200
         assert extra.stream is not None
-        extra_streams.append(extra.stream)
+        extra_streams.append(generator_stream(extra.stream))
 
     ninth = await core.handle(
         MCPHttpRequest(
@@ -335,7 +334,7 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     assert decode_json(ninth.body)["error"]["code"] == SESSION_CAPACITY_EXHAUSTED
     assert isinstance(StreamLimitExceededError("limit"), StreamLimitExceededError)
 
-    await _aclose(extra_streams.pop())
+    await extra_streams.pop().aclose()
     replacement = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -346,10 +345,10 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     )
     assert replacement.status == 200
     assert replacement.stream is not None
-    extra_streams.append(replacement.stream)
+    extra_streams.append(generator_stream(replacement.stream))
 
     for stream in extra_streams:
-        await _aclose(stream)
+        await stream.aclose()
     assert core.stream_broker.owner_stream_count("t1:alice") == 0
 
 
@@ -363,15 +362,15 @@ async def test_list_changed_reaches_session_streams_only(cache_tasks: bool) -> N
     """List-changed frames go to MCP session streams, never to other streams on the shared broker."""
     core = MCPCore(task_store=CacheMCPTaskStore() if cache_tasks else None)
     sid = await _init_session(core)
-    session_stream = await core.open_session_stream(sid, owner_id=None)
-    foreign = core.stream_broker.open_stream("a2a-task-1", owner_id=None)
+    session_stream = generator_stream(await core.open_session_stream(sid, owner_id=None))
+    foreign = generator_stream(core.stream_broker.open_stream("a2a-task-1", owner_id=None))
     try:
         core.registry.register_tool(Tool(_tool_fn_named("fresh_tool")))
         assert "notifications/tools/list_changed" in _replayed_methods(core, sid)
         assert _replayed_methods(core, "a2a-task-1") == []
     finally:
-        await _aclose(session_stream)
-        await _aclose(foreign)
+        await session_stream.aclose()
+        await foreign.aclose()
         await core.aclose()
 
 
@@ -398,9 +397,9 @@ async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytes
 
     monkeypatch.setattr(core.session_store, "active_sessions", forbidden)
     streams = [
-        await core.open_session_stream(loud, owner_id=None),
-        await core.open_session_stream(quiet, owner_id=None),
-        await core.open_session_stream("anon-viewer", owner_id=None),
+        generator_stream(await core.open_session_stream(loud, owner_id=None)),
+        generator_stream(await core.open_session_stream(quiet, owner_id=None)),
+        generator_stream(await core.open_session_stream("anon-viewer", owner_id=None)),
     ]
     try:
         assert await core.log("info", {"message": "line two"}) == 2
@@ -412,7 +411,7 @@ async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytes
         assert await core.log("error", "late") == 2
     finally:
         for stream in streams:
-            await _aclose(stream)
+            await stream.aclose()
         await core.aclose()
 
 

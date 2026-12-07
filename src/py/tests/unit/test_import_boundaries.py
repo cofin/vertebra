@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import pytest
@@ -76,18 +77,7 @@ def test_framework_extensions_do_not_import_each_other() -> None:
         py_files = sorted(ext_dir.rglob("*.py"))
         assert py_files, f"Expected extension files under {ext_dir}"
         for py_file in py_files:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if any(alias.name == f or alias.name.startswith(f"{f}.") for f in forbidden):
-                            violations.append(f"{py_file.relative_to(_REPO_ROOT)}:{node.lineno}: {ast.unparse(node)}")
-                elif (
-                    isinstance(node, ast.ImportFrom)
-                    and node.module
-                    and any(node.module == f or node.module.startswith(f"{f}.") for f in forbidden)
-                ):
-                    violations.append(f"{py_file.relative_to(_REPO_ROOT)}:{node.lineno}: {ast.unparse(node)}")
+            violations.extend(_find_forbidden_imports(py_file, forbidden))
     assert violations == []
 
 
@@ -98,37 +88,22 @@ def test_db_adapters_do_not_import_agent() -> None:
     assert py_files, f"Expected adapter files under {adapters_root}"
     violations: list[str] = []
     for py_path in py_files:
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("vertebra.agent"):
-                        violations.append(f"{py_path.relative_to(_REPO_ROOT)}:{node.lineno}: {ast.unparse(node)}")
-            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("vertebra.agent"):
-                violations.append(f"{py_path.relative_to(_REPO_ROOT)}:{node.lineno}: {ast.unparse(node)}")
+        violations.extend(_find_forbidden_imports(py_path, ("vertebra.agent",)))
     assert violations == []
 
 
 def test_google_embedder_does_not_import_storage() -> None:
     """Verify vertebra.embeddings._google imports token caches from vertebra._vertebra without vertebra.storage."""
     source_path = _REPO_ROOT / "src/py/vertebra/embeddings/_google.py"
-    source_text = source_path.read_text(encoding="utf-8")
-    tree = ast.parse(source_text, filename=str(source_path))
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert "vertebra.storage" not in imported_modules
-    assert "vertebra.storage._store" not in source_text
-    assert "vertebra._vertebra" in imported_modules
+    assert _find_forbidden_imports(source_path, ("vertebra.storage",)) == []
+    imported_targets = {target for _, _, targets in _iter_imported_targets(source_path) for target in targets}
+    assert "vertebra._vertebra" in imported_targets
 
 
 def test_valkey_queue_backend_does_not_import_redis() -> None:
-    """Verify vertebra.framework.queues.valkey avoids redis queue module and redis.asyncio references."""
+    """Verify vertebra.framework.queues.valkey avoids redis queue module and redis imports."""
     source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/valkey.py"
-    source = source_path.read_text(encoding="utf-8")
-    assert "vertebra.framework.queues.redis" not in source
-    assert "from .redis" not in source
-    assert "redis.asyncio" not in source
+    assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.redis", "redis")) == []
 
 
 def test_scanned_modules_do_not_call_msgspec_schema_components() -> None:
@@ -188,6 +163,45 @@ def test_agent_schema_module_has_no_eval_calls() -> None:
     assert eval_calls == []
 
 
+def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
+    """Return ``(lineno, rendered, targets)`` for every import statement in ``py_file``.
+
+    Resolves both ``ast.Import`` and ``ast.ImportFrom`` statements, including relative
+    imports (``node.level > 0``) and imported submodule attributes, to fully qualified
+    names rooted at ``src/py``.
+    """
+    package_parts = py_file.relative_to(_REPO_ROOT / "src/py").with_suffix("").parts[:-1]
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    entries: list[tuple[int, str, set[str]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets = {alias.name for alias in node.names}
+            entries.append((node.lineno, ast.unparse(node), targets))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                up = node.level - 1
+                anchor = package_parts if up == 0 else (package_parts[:-up] if up <= len(package_parts) else ())
+                base = ".".join((*anchor, node.module)) if node.module else ".".join(anchor)
+            else:
+                base = node.module or ""
+            targets = {base} if base else set()
+            for alias in node.names:
+                if alias.name != "*":
+                    targets.add(f"{base}.{alias.name}" if base else alias.name)
+            entries.append((node.lineno, ast.unparse(node), targets))
+    return entries
+
+
+def _find_forbidden_imports(py_file: Path, forbidden: Collection[str]) -> list[str]:
+    """Return formatted violation strings for any import in ``py_file`` matching ``forbidden``."""
+    rel = py_file.relative_to(_REPO_ROOT)
+    violations: list[str] = []
+    for lineno, rendered, targets in _iter_imported_targets(py_file):
+        if any(target == prefix or target.startswith(f"{prefix}.") for target in targets for prefix in forbidden):
+            violations.append(f"{rel}:{lineno}: {rendered}")
+    return violations
+
+
 def _iter_scanned_python_files() -> list[Path]:
     """Return every Python file under the scanned subtrees rooted at ``_REPO_ROOT``."""
     files: list[Path] = []
@@ -197,5 +211,7 @@ def _iter_scanned_python_files() -> list[Path]:
             files.append(target)
         elif target.is_dir():
             files.extend(sorted(target.rglob("*.py")))
+        else:
+            raise AssertionError(f"Missing scanned path: {rel}")
     assert files, f"Expected scanned Python files under {_REPO_ROOT}"
     return files

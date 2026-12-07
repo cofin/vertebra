@@ -1,6 +1,5 @@
 """Tests for the typing layer (_typing.py and typing.py)."""
 
-import importlib.util
 import subprocess
 import sys
 from typing import Any
@@ -13,6 +12,7 @@ import vertebra.storage as vertebra_storage
 from vertebra import typing as vertebra_typing
 from vertebra._typing import HandlerID, OptionalDependency, RawHeaders
 from vertebra._typing import IntegrityError as InternalIntegrityError
+from vertebra._typing import LifecycleHook as InternalLifecycleHook
 from vertebra._typing import ToolPolicyError as InternalPolicyError
 from vertebra._typing import ToolProvider as InternalProvider
 from vertebra.typing import (
@@ -53,7 +53,7 @@ def test_internal_typing_raw_headers_alias() -> None:
 def test_public_typing_facade_reexports_from_internal() -> None:
     assert PublicHandlerID is int
     assert PublicRawHeaders == list[tuple[str, str]]
-    assert PublicLifecycleHook is not None
+    assert PublicLifecycleHook is InternalLifecycleHook
 
 
 def test_public_typing_facade_struct_available() -> None:
@@ -61,13 +61,16 @@ def test_public_typing_facade_struct_available() -> None:
     assert Struct is msgspec.Struct
 
 
-def test_public_typing_facade_missing_optional_raises() -> None:
+def test_public_typing_facade_missing_optional_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """Accessing a type for an uninstalled package should raise."""
-    if importlib.util.find_spec("pyarrow") is not None:
-        pytest.skip("pyarrow is installed")
-
-    with pytest.raises(MissingDependencyError, match="pyarrow"):
-        _ = vertebra_typing.Table
+    monkeypatch.delattr(vertebra_typing, "Table", raising=False)
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    reset_dependency_cache("pyarrow")
+    try:
+        with pytest.raises(MissingDependencyError, match="pyarrow"):
+            _ = vertebra_typing.Table
+    finally:
+        reset_dependency_cache("pyarrow")
 
 
 def test_public_typing_facade_unknown_attr_raises() -> None:

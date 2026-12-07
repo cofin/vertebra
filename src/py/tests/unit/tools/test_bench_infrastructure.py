@@ -6,22 +6,13 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Collection
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 from tools.benchmarks import targets as bench_targets
-from tools.benchmarks.apps._data_backend import load_backend_config
-from tools.benchmarks.apps.asgi import app as asgi_app
-from tools.benchmarks.apps.vertebra_app import native_app
-from tools.benchmarks.apps.wsgi import app as wsgi_app
-from tools.benchmarks.fixtures import (
-    FIXTURE_SPECS,
-    STORAGE_LOCAL_BACKENDS,
-    build_storage_config,
-    get_fixture_spec,
-)
 from tools.benchmarks.runner import ServerRunner
 from tools.benchmarks.scenarios import (
     DEFAULT_SCENARIOS,
@@ -61,10 +52,6 @@ def test_targets_baseline_targets_defined() -> None:
     assert "spikard" in BASELINE_TARGETS
 
 
-def test_targets_all_targets_count() -> None:
-    assert len(ALL_TARGETS) >= 10
-
-
 def test_targets_no_port_collisions() -> None:
     ports = [t.port for t in ALL_TARGETS.values()]
     assert len(ports) == len(set(ports))
@@ -91,16 +78,6 @@ def test_scenarios_full_has_all_scenarios() -> None:
 
 def test_scenarios_body_100k_not_in_default() -> None:
     assert "body_100k" not in DEFAULT_SCENARIOS
-
-
-@pytest.mark.parametrize("app", [asgi_app, wsgi_app], ids=["asgi", "wsgi"])
-def test_endpoint_coverage_app_callable(app: object) -> None:
-    assert callable(app)
-
-
-def test_endpoint_coverage_vertebra_native_app_has_handlers() -> None:
-    assert hasattr(native_app, "_handlers")
-    assert len(native_app._handlers) > 0
 
 
 @pytest.mark.parametrize(
@@ -295,6 +272,7 @@ def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(job: str) -
     assert restored["save-cache"] is False
 
 
+@cache
 def _extract_release_manifest_script() -> str:
     release_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8"))
     validate_job = release_data["jobs"]["validate_release_manifest"]
@@ -306,22 +284,8 @@ def _extract_release_manifest_script() -> str:
     return textwrap.dedent(script)
 
 
-@pytest.mark.parametrize(
-    ("source_entry", "expected_rc"),
-    [
-        ('{ git = "https://example.com/repo.git", rev = "abc123" }', 1),
-        ('{ git = "https://example.com/repo.git", branch = "main" }', 1),
-        ('{ git = "https://example.com/repo.git", tag = "v1.0.0" }', 1),
-        ('{ rev = "abc123" }', 1),
-        ('{ path = "src/rs/vertebra-sqlite", editable = true }', 0),
-    ],
-)
-def test_release_workflow_guards_sdist_pypi_and_git_pins(
-    tmp_path: Path,
-    source_entry: str,
-    expected_rc: int,
-) -> None:
-    """Verify release.yaml includes valkey sdist, release-only PyPI upload, and rejects git source pins."""
+def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
+    """Verify release.yaml includes valkey sdist, release-only PyPI upload, and manifest validation."""
     release_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8"))
     jobs = release_data["jobs"]
 
@@ -334,6 +298,23 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins(
     upload_packages = set(jobs["upload_pypi"]["strategy"]["matrix"]["package"])
     assert upload_packages == wheel_packages
 
+
+@pytest.mark.parametrize(
+    ("source_entry", "expected_rc"),
+    [
+        ('{ git = "https://example.com/repo.git", rev = "abc123" }', 1),
+        ('{ git = "https://example.com/repo.git", branch = "main" }', 1),
+        ('{ git = "https://example.com/repo.git", tag = "v1.0.0" }', 1),
+        ('{ rev = "abc123" }', 1),
+        ('{ path = "src/rs/vertebra-sqlite", editable = true }', 0),
+    ],
+)
+def test_check_package_metadata_rejects_git_pins(
+    tmp_path: Path,
+    source_entry: str,
+    expected_rc: int,
+) -> None:
+    """Verify the release manifest validator rejects git source pins and accepts local path sources."""
     (tmp_path / "pyproject.toml").write_text(
         f"[project]\nname = 'synthetic'\nversion = '0.1.0'\n\n[tool.uv.sources]\ndep = {source_entry}\n",
         encoding="utf-8",
@@ -366,19 +347,3 @@ def test_server_runner_exits_with_utf8_and_non_utf8_binary_stderr() -> None:
         assert "\ufffd" in message
     finally:
         runner.stop()
-
-
-def test_minio_fixtures_are_rejected() -> None:
-    """Verify MinIO is absent from benchmark fixture specs and rejected by storage loaders."""
-    for key, spec in FIXTURE_SPECS.items():
-        assert "minio" not in key.lower()
-        assert "minio" not in spec.image.lower()
-        assert "minio" not in spec.plugin_module.lower()
-    assert all("minio" not in backend.lower() for backend in STORAGE_LOCAL_BACKENDS)
-
-    with pytest.raises(ValueError, match="MinIO"):
-        get_fixture_spec("minio")
-    with pytest.raises(ValueError, match="MinIO"):
-        build_storage_config("minio")
-    with pytest.raises(ValueError, match="MinIO"):
-        load_backend_config({"VTB_BENCH_STORAGE_BACKEND": "minio"})

@@ -656,9 +656,9 @@ def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
     assert subscription.prelude == b"data: hi\n\n"
     assert subscription.resume_seq == 4
     with pytest.raises(AttributeError):
-        subscription.topic = "other"  # type: ignore[misc]
+        cast("Any", subscription).topic = "other"
     with pytest.raises(ValueError, match="replay"):
-        TopicSubscription("t", replay="everything")  # type: ignore[arg-type]
+        TopicSubscription("t", replay=cast("Any", "everything"))
     with pytest.raises(ValueError, match="topic"):
         TopicSubscription("x" * 201)
     with pytest.raises(OverflowError):
@@ -666,7 +666,7 @@ def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
 
 
 @pytest.mark.parametrize("data", [b"payload", "payload", memoryview(b"payload"), bytearray(b"payload")])
-def test_sse_publish_accepts_str_bytes_and_memoryview(data: object) -> None:
+def test_sse_publish_accepts_str_bytes_and_memoryview(data: str | bytes | bytearray | memoryview) -> None:
     """``sse_publish`` sends one flagged stream frame whose control block decodes to the call."""
     from vertebra._vertebra import STREAM_FLAG_STREAMING, _sse_capture, _sse_captured, sse_hub_ready, sse_publish
 
@@ -674,7 +674,7 @@ def test_sse_publish_accepts_str_bytes_and_memoryview(data: object) -> None:
     _sse_capture()
     try:
         assert sse_hub_ready()
-        sse_publish("a2a:t1", "", "status", data, pause=True, assign_id=True)  # type: ignore[arg-type]
+        sse_publish("a2a:t1", "", "status", data, pause=True, assign_id=True)
         (frame,) = _sse_captured()
         assert frame["flags"] & STREAM_FLAG_STREAMING
         assert frame["request_id"] == 0

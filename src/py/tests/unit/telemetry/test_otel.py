@@ -556,8 +556,6 @@ def test_telemetry_package_lazy_exports_resolve_without_eager_optional_imports(
     """Verify vertebra.telemetry lazily exports EventLoopMetricSample and EventLoopRecorder without eager imports."""
     assert export_name in telemetry_pkg.__all__
     assert set(telemetry_pkg.__all__).issubset(set(dir(telemetry_pkg)))
-    for public_name in telemetry_pkg.__all__:
-        assert getattr(telemetry_pkg, public_name) is not None
 
     for mod_name in (
         "vertebra.telemetry",

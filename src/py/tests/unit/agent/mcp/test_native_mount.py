@@ -9,6 +9,7 @@ import anyio
 import pytest
 
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
+from tests.unit.agent.mcp._doubles import _init_session
 from tests.unit.agent.mcp._native_doubles import NativeRoutes, stateless
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
@@ -369,21 +370,6 @@ def hub(monkeypatch: pytest.MonkeyPatch) -> Any:
         yield capture
 
 
-async def _hub_session(core: Any) -> str:
-    from vertebra.agent.mcp.models import MCPHttpRequest
-
-    response = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            body=encode_json_bytes(
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
-            ),
-        )
-    )
-    return str(response.headers["Mcp-Session-Id"])
-
-
 def _native_core(**config: Any) -> Any:
     from vertebra.agent.mcp.service import MCPCore
 
@@ -472,7 +458,7 @@ async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: A
     from vertebra.agent.mcp.models import MCPHttpRequest
 
     core = _native_core(max_streams_per_owner=3)
-    session_id = await _hub_session(core)
+    session_id = await _init_session(core)
     response = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -577,8 +563,8 @@ async def test_post_progress_publishes_terminal_final_response(hub: Any) -> None
 async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
     """On the hub, ``log`` targets sessions from the shared session store, not only streams this worker opened."""
     core = _native_core()
-    session_a = await _hub_session(core)
-    session_b = await _hub_session(core)
+    session_a = await _init_session(core)
+    session_b = await _init_session(core)
     hub.frames()
     assert await core.log("warning", "cross-worker") == 2
     published = sorted(f["topic"] for f in hub.frames() if f["op"] == "event")

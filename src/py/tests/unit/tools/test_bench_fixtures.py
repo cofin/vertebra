@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tools.benchmarks.apps._data_backend import load_backend_config
 from tools.benchmarks.fixtures import (
     FIXTURE_SPECS,
     STORAGE_LOCAL_BACKENDS,
@@ -31,6 +32,9 @@ def test_fixture_specs_forbid_minio_and_include_rustfs_floci_azurite() -> None:
 
     with pytest.raises(ValueError, match="MinIO is forbidden"):
         build_storage_config("minio")
+
+    with pytest.raises(ValueError, match="MinIO"):
+        load_backend_config({"VTB_BENCH_STORAGE_BACKEND": "minio"})
 
     minio_spec = ContainerFixtureSpec(
         name="minio",

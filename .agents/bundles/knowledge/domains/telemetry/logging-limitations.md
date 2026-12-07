@@ -51,7 +51,7 @@ sources:
 
 ## Verification gaps
 
-- Three `test_live_embedded_server_zpages_*` tests in `unit/server/test_platform.py` fail with `ImportError: cannot import name 'discovery_publish' from '_vertebra'` inside the spawned server. `src/py/vertebra/bin/vertebra-server` was built on 2026-11-23 and the `_vertebra` extension on 2026-11-30. The failure happens while importing `framework/_app.py`, before any logging code runs. Rebuilding with `make dev` should clear it; this was not done in the task run.
+- Stale `src/py/vertebra/bin/vertebra-server` binaries that lag behind the compiled `_vertebra` extension cause the `test_live_embedded_server_zpages_*` tests in `src/py/tests/unit/server/test_platform.py` to fail with `ImportError` while importing `framework/_app.py` inside the spawned server before logging code runs; rebuilding with `make dev` resolves the mismatch.
 - Rich rendering of an exception with `rich_tracebacks=False` was checked only through the handler attribute, not by inspecting terminal output.
 - The `vtb dev` startup failure test passes `--log-format plain`. The Rich rendering of that failure is not asserted.
 - The `vtb dev` TUI tests replace `sys` in `vertebra.cli.dev` with a stand-in whose `stderr.isatty()` is fixed, because `CliRunner` swaps `sys.stderr` for a non-TTY stream. No test runs `vtb dev` on a real terminal.

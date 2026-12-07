@@ -93,11 +93,6 @@ def _no_signature_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(inspect, "signature", refuse)
 
 
-async def _aclose(stream: Any) -> None:
-    """Close an async SSE stream iterator."""
-    await stream.aclose()
-
-
 async def _init_session(
     core: MCPCore,
     *,

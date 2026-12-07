@@ -377,17 +377,45 @@ def test_worker_run_unsupported_lifespan_mount_stays_non_fatal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mounts that do not support the ASGI lifespan protocol do not trigger WorkerStartupError."""
-    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
-    monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
+    handled = threading.Event()
+    stop_event = threading.Event()
+    seen_paths: list[str] = []
+    batches: list[list[Request]] = [
+        [
+            Request.from_parts(
+                "GET",
+                "/stateless/ping",
+                b"",
+                request_id=101,
+                handler_id=0xFFFF_0000_0000_0000,
+            )
+        ]
+    ]
 
-    async def stateless_asgi(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if batches:
+            return batches.pop(0)
+        handled.wait(timeout=2.0)
+        stop_event.set()
+        return []
+
+    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.get_batch", fake_get_batch)
+
+    async def stateless_asgi(scope: dict[str, Any], _receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
             msg = "lifespan not supported"
             raise NotImplementedError(msg)
+        seen_paths.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        handled.set()
 
-    w = Worker({}, mounts=[("/stateless", stateless_asgi, "asgi")], max_batches=1)
+    w = Worker({}, mounts=[("/stateless", stateless_asgi, "asgi")], stop_event=stop_event, batch_timeout_ms=10)
     w.run()
+
+    assert handled.is_set()
+    assert len(seen_paths) == 1
 
 
 @pytest.mark.parametrize("exit_mode", ["normal_loop_exit", "exception_exit"])
@@ -399,6 +427,7 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
     shutdown_worker_executor(wait=True)
     worker_shutdowns: list[bool] = []
     dispatch_shutdowns: list[bool] = []
+    handler_ran = threading.Event()
 
     class _WorkerTrackedExecutor(ThreadPoolExecutor):
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
@@ -414,28 +443,39 @@ def test_worker_run_joins_worker_and_dispatch_executors_on_exit(
 
     @app.get("/block", sync_to_thread=True)
     def blocking_handler() -> bytes:
+        get_worker_executor()
+        handler_ran.set()
         return b"ok"
+
+    route_hid = next(iter(app._handlers))
+    batch_calls = 0
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        nonlocal batch_calls
+        batch_calls += 1
+        if batch_calls == 1:
+            return [Request.from_parts("GET", "/block", b"", request_id=1, handler_id=route_hid)]
+        if exit_mode == "exception_exit":
+            msg = "batch exploded"
+            raise RuntimeError(msg)
+        return []
 
     monkeypatch.setattr(worker, "ThreadPoolExecutor", _WorkerTrackedExecutor)
     monkeypatch.setattr(_responses, "ThreadPoolExecutor", _DispatchTrackedExecutor)
     monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker, "get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
 
-    def fake_process_batch(*_args: Any, **_kwargs: Any) -> None:
-        get_worker_executor()
-        if exit_mode == "exception_exit":
-            msg = "batch exploded"
-            raise RuntimeError(msg)
-
-    monkeypatch.setattr(Worker, "_process_batch", fake_process_batch)
-
-    w = Worker(app._handlers, max_batches=1, batch_timeout_ms=10)
+    max_batches = 2 if exit_mode == "exception_exit" else 1
+    w = Worker(app._handlers, max_batches=max_batches, batch_timeout_ms=10)
     try:
         if exit_mode == "exception_exit":
             with pytest.raises(RuntimeError, match="batch exploded"):
                 w.run()
         else:
             w.run()
+        assert handler_ran.is_set()
         assert worker_shutdowns == [True]
         assert dispatch_shutdowns == [True]
         assert _responses._WORKER_EXECUTOR is None
@@ -646,13 +686,16 @@ def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync() -> None:
 def test_worker_custom_loop_pool_name_exports_loop_telemetry_and_lazy_active_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify loop_pool_name namespaces /taskz and /varz loop_telemetry with zero set_var calls in _process_batch."""
+    """Verify loop_pool_name namespaces /taskz and /varz loop_telemetry with zero set_var calls during batch dispatch."""
     app = Vertebra()
+    ping_ran = threading.Event()
 
     @app.get("/ping")
     async def ping() -> bytes:
+        ping_ran.set()
         return b"pong"
 
+    route_hid = next(iter(app._handlers))
     recorder = EventLoopRecorder(emit_otel=False)
     zpages = ZPagesRegistry("named-worker")
     set_var_calls_during_batch: list[tuple[str, Any]] = []
@@ -664,42 +707,41 @@ def test_worker_custom_loop_pool_name_exports_loop_telemetry_and_lazy_active_req
             set_var_calls_during_batch.append((name, value))
         orig_set_var(self, name, value)
 
-    monkeypatch.setattr(ZPagesRegistry, "set_var", tracked_set_var)
-    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(
-        worker,
-        "get_batch",
-        lambda _timeout: [_make_request(handler_id=1, request_id=10, path="/ping")],
-    )
-    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
-
     captured_taskz: dict[str, Any] = {}
     captured_varz: dict[str, Any] = {}
-    orig_process_batch = Worker._process_batch
+    stop_event = threading.Event()
+    batch_calls = 0
 
-    def wrapped_process_batch(self: Worker, batch: Any, **kwargs: Any) -> None:
-        nonlocal in_batch
-        in_batch = True
-        try:
-            orig_process_batch(self, batch, **kwargs)
-        finally:
-            in_batch = False
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        nonlocal batch_calls, in_batch
+        batch_calls += 1
+        if batch_calls == 1:
+            in_batch = True
+            return [Request.from_parts("GET", "/ping", b"", request_id=10, handler_id=route_hid)]
+        ping_ran.wait(timeout=2.0)
+        in_batch = False
         captured_taskz.update(zpages.get_tasks_payload())
         captured_varz.update(zpages.get_vars_payload())
+        stop_event.set()
+        return []
 
-    monkeypatch.setattr(Worker, "_process_batch", wrapped_process_batch)
+    monkeypatch.setattr(ZPagesRegistry, "set_var", tracked_set_var)
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "submit_response", lambda *_args, **_kwargs: None)
 
     w = Worker(
         app._handlers,
         zpages=zpages,
         loop_recorder=recorder,
         loop_pool_name="worker-2",
-        max_batches=1,
+        stop_event=stop_event,
         batch_timeout_ms=10,
     )
     w.run()
 
+    assert ping_ran.is_set()
     assert set_var_calls_during_batch == []
     assert "worker-2.shard.0" in captured_taskz["loops"]
     assert "loop_telemetry" in captured_varz
@@ -814,7 +856,7 @@ def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_sub
 
 
 def test_worker_setup_runtime_stops_loop_pool_on_setup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Worker._setup_runtime stops newly created EventLoopPool shards if post-creation setup raises."""
+    """Worker.run stops newly created EventLoopPool shards if post-creation setup raises."""
     stopped_pools: list[EventLoopPool] = []
     orig_stop = EventLoopPool.stop
 
@@ -830,12 +872,12 @@ def test_worker_setup_runtime_stops_loop_pool_on_setup_failure(monkeypatch: pyte
         return b"ok"
 
     monkeypatch.setattr(EventLoopPool, "stop", tracked_stop)
+    monkeypatch.setattr(EventLoopPool, "attach_recorder", fail_telemetry)
     monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(Worker, "_attach_loop_telemetry", fail_telemetry)
 
-    w = Worker({1: async_handler})
+    w = Worker({1: async_handler}, loop_recorder=EventLoopRecorder(emit_otel=False))
     with pytest.raises(RuntimeError, match="telemetry attach failed"):
-        w._setup_runtime()
+        w.run()
 
     assert len(stopped_pools) == 1
     assert all(loop.is_closed() for loop in stopped_pools[0].loops)

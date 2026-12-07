@@ -18,8 +18,8 @@ from starlette.requests import Request as StarletteRequest
 from starlette.responses import StreamingResponse
 
 import vertebra.agent.mcp.service as mcp_service_mod
+from tests.unit.agent._sse import generator_stream
 from tests.unit.agent.mcp._doubles import (
-    _aclose,
     _init_session,
     _stateless_request,
 )
@@ -33,7 +33,7 @@ from vertebra.agent.core.guards import (
 )
 from vertebra.agent.core.identity import CallableIdentitySource, MtlsIdentitySource
 from vertebra.agent.core.schema import tool
-from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.sse import SseByteStream, SseFrame
 from vertebra.agent.core.sse_hub import HubStreamBroker
 from vertebra.agent.mcp import (
     MCPConfig,
@@ -310,7 +310,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     core = MCPCore(config=MCPConfig(sse_heartbeat_seconds=5.0))
     sid = await _init_session(core)
 
-    def _wrap_tracking_stream(inner: AsyncIterator[bytes]) -> tuple[AsyncIterator[bytes], list[bool]]:
+    def _wrap_tracking_stream(inner: SseByteStream) -> tuple[AsyncIterator[bytes], list[bool]]:
         closed_flag = [False]
 
         class _TrackingStream(AsyncIterator[bytes]):
@@ -322,7 +322,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
 
             async def aclose(self) -> None:
                 closed_flag[0] = True
-                await _aclose(inner)
+                await inner.aclose()
 
         return _TrackingStream(), closed_flag
 
@@ -533,11 +533,12 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     assert native_status == 200
     assert native_hdrs["Content-Type"] == "text/event-stream"
     assert isinstance(native_body, AsyncIterator)
+    native_stream = generator_stream(native_body)
     native_plugin.mcp_service.stream_broker.publish(
         native_sid, SseFrame(id="nat-1", event="message", data="native-chunk")
     )
-    assert b"native-chunk" in await anext(native_body)
-    await _aclose(native_body)
+    assert b"native-chunk" in await anext(native_stream)
+    await native_stream.aclose()
 
     opt_status, opt_hdrs, _ = await compile_handler_spec(native_routes[("OPTIONS", "/mcp")]).invoker(
         NativeRequest.from_parts("OPTIONS", "/mcp")
