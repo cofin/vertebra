@@ -13,6 +13,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
 from vertebra.framework.middleware._types import NextHandler
+from vertebra.framework.security._crypto import KeyRing
 from vertebra.framework.security._surface import (
     _find_cookie,
     _matches_excluded_path,
@@ -139,6 +140,8 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
     """Immutable configuration for HMAC-signed server-side HTTP sessions."""
 
     secret: str | bytes
+    fallback_secrets: tuple[str | bytes, ...] = ()
+    use_hkdf: bool = True
     store: str | KeyValueStoreProtocol = "sessions"
     cookie_name: str | None = None
     max_age: int = 14 * 24 * 3600
@@ -159,6 +162,27 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
                 raise ValueError(msg)
         elif not self.secret.strip():
             msg = "ServerSideSessionConfig.secret must be a non-empty string or bytes value"
+            raise ValueError(msg)
+
+        raw_fallbacks: Any = self.fallback_secrets
+        if isinstance(raw_fallbacks, (str, bytes)):
+            msg = "ServerSideSessionConfig.fallback_secrets must be a sequence of non-empty strings or bytes"
+            raise ValueError(msg)
+        if not isinstance(raw_fallbacks, tuple):
+            raw_fallbacks = tuple(raw_fallbacks)
+            msgspec.structs.force_setattr(self, "fallback_secrets", raw_fallbacks)
+        for item in raw_fallbacks:
+            if isinstance(item, bytes):
+                if not item.strip():
+                    msg = "ServerSideSessionConfig.fallback_secrets entries must be non-empty string or bytes values"
+                    raise ValueError(msg)
+            elif not isinstance(item, str) or not item.strip():
+                msg = "ServerSideSessionConfig.fallback_secrets entries must be non-empty string or bytes values"
+                raise ValueError(msg)
+
+        raw_use_hkdf: Any = self.use_hkdf
+        if type(raw_use_hkdf) is not bool:
+            msg = "ServerSideSessionConfig.use_hkdf must be a boolean"
             raise ValueError(msg)
 
         if isinstance(self.store, str) and not self.store.strip():
@@ -237,6 +261,7 @@ class ServerSideSessionMiddleware:
         "_expired_cookie_header",
         "_key",
         "_key_prefix",
+        "_key_ring",
         "_store",
         "_store_resolver",
     )
@@ -250,7 +275,9 @@ class ServerSideSessionMiddleware:
         """Initialize the middleware from ``config`` and an optional lazy ``store_resolver``."""
         self._config: ServerSideSessionConfig = config
         self._cookie_name: str = config.effective_cookie_name
-        self._key: bytes = config.secret if isinstance(config.secret, bytes) else config.secret.encode("utf-8")
+        base_ring = KeyRing(config.secret, config.fallback_secrets, min_length=1)
+        self._key_ring: KeyRing = base_ring.derive(_SESSION_COOKIE_HKDF_INFO) if config.use_hkdf else base_ring
+        self._key: bytes = self._key_ring.primary
         self._key_prefix: str = config.key_prefix
         self._exclude_patterns: _NormalizedExcludePatterns = _normalize_exclude_patterns(config.exclude_paths)
         self._cookie_suffix: str = self._build_cookie_suffix(config)
@@ -275,7 +302,9 @@ class ServerSideSessionMiddleware:
 
         store = self._resolve_store()
         raw_cookie = _find_cookie(request.headers.get_all("cookie"), self._cookie_name)
-        verified_sid = self._verify_cookie(raw_cookie) if raw_cookie is not None else None
+        verified_sid, needs_resign = (
+            self._verify_cookie_with_rotation(raw_cookie) if raw_cookie is not None else (None, False)
+        )
 
         loaded_sid: str | None = None
         loaded_data: dict[str, Any] | None = None
@@ -302,7 +331,7 @@ class ServerSideSessionMiddleware:
                 await store.delete(self._store_key(loaded_sid))
                 session._set_session_id(None)
                 response.append_header("set-cookie", self._expired_cookie_header)
-            elif loaded_sid is not None and self._config.renew_on_access:
+            elif loaded_sid is not None and (self._config.renew_on_access or needs_resign):
                 response.append_header("set-cookie", self._format_cookie(self._sign_session_id(loaded_sid)))
             return response
 
@@ -330,7 +359,7 @@ class ServerSideSessionMiddleware:
             response.append_header("set-cookie", self._format_cookie(self._sign_session_id(sid)))
             return response
 
-        if loaded_sid is not None and self._config.renew_on_access:
+        if loaded_sid is not None and (self._config.renew_on_access or needs_resign):
             response.append_header("set-cookie", self._format_cookie(self._sign_session_id(loaded_sid)))
 
         return response
@@ -352,19 +381,33 @@ class ServerSideSessionMiddleware:
         return f"{self._key_prefix}{session_id}"
 
     def _sign_session_id(self, session_id: str) -> str:
-        """Sign ``session_id`` with HMAC-SHA256 and return ``<sid>.<hex-sig>``."""
-        sig = hmac.digest(self._key, session_id.encode("utf-8", "surrogatepass"), "sha256").hex()
+        """Sign ``session_id`` with HMAC-SHA256 using the active key ring and return ``<sid>.<hex-sig>``."""
+        sig = self._key_ring.sign(session_id.encode("utf-8", "surrogatepass"))
         return f"{session_id}.{sig}"
 
     def _verify_cookie(self, raw_cookie: str) -> str | None:
         """Verify a signed ``<sid>.<hex-sig>`` cookie value in constant time, returning ``sid`` or None."""
+        sid, _needs_resign = self._verify_cookie_with_rotation(raw_cookie)
+        return sid
+
+    def _verify_cookie_with_rotation(self, raw_cookie: str) -> tuple[str | None, bool]:
+        """Verify a signed cookie across primary and fallback keys, reporting whether re-signing is needed."""
         sid, separator, signature = raw_cookie.rpartition(".")
         if not separator or not sid or not signature:
-            return None
-        expected = hmac.digest(self._key, sid.encode("utf-8", "surrogatepass"), "sha256").hex().encode("ascii")
-        if hmac.compare_digest(signature.encode("utf-8", "surrogatepass"), expected):
-            return sid
-        return None
+            return None, False
+        sid_bytes = sid.encode("utf-8", "surrogatepass")
+        primary_expected = self._key_ring.sign(sid_bytes).encode("ascii")
+        sig_bytes = signature.encode("utf-8", "surrogatepass")
+        if hmac.compare_digest(sig_bytes, primary_expected):
+            return sid, False
+        matched_fallback = False
+        for key in self._key_ring.fallback_keys:
+            expected = hmac.digest(key, sid_bytes, "sha256").hex().encode("ascii")
+            if hmac.compare_digest(sig_bytes, expected):
+                matched_fallback = True
+        if matched_fallback:
+            return sid, True
+        return None, False
 
     def _format_cookie(self, signed_value: str) -> str:
         """Format the active ``Set-Cookie`` header value carrying ``signed_value``."""
@@ -485,6 +528,7 @@ class SessionPlugin(InitPlugin):
 
 
 _EXPIRED_COOKIE_DATE: Final[str] = "Thu, 01 Jan 1970 00:00:00 GMT"
+_SESSION_COOKIE_HKDF_INFO: Final[bytes] = b"vertebra:session:cookie-hmac-v1"
 _SAMESITE_WIRE: Final[dict[SessionSameSite, str]] = {
     "lax": "Lax",
     "strict": "Strict",

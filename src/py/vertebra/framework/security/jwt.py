@@ -12,13 +12,19 @@ import msgspec
 
 from vertebra import _vertebra
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
+from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security._principal import JWKSUnavailableError, _principal_from_claims
+from vertebra.framework.security.revocation import (
+    AccessTokenRevocationStore,
+    RevocationUnavailable,
+    RevocationUnavailableError,
+)
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.validation import validate_https_url, validate_strict_audiences
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from vertebra.framework.security._config import JWKSConfig
     from vertebra.framework.security._principal import AuthenticatedPrincipal
@@ -38,7 +44,7 @@ class JWTAuthGuard:
     expected audience is configured and the claim names it.
     """
 
-    __slots__ = ("_audience", "_guard", "_issuer", "_scheme")
+    __slots__ = ("_audience", "_guard", "_issuer", "_require_jti", "_revocation", "_scheme")
 
     def __init__(
         self,
@@ -48,13 +54,17 @@ class JWTAuthGuard:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
         scheme: str = "Bearer",
+        revocation: AccessTokenRevocationStore | None = None,
+        require_jti: bool = False,
     ) -> None:
-        """Initialize the HMAC JWT guard with secret bytes, clock leeway, and optional issuer/audience."""
+        """Initialize the HMAC JWT guard with secret bytes, clock leeway, and optional issuer, audience, or revocation."""
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
         self._guard = _vertebra.JWTGuard(secret_bytes, int(leeway_secs))
         self._issuer = issuer
         self._audience = audience
         self._scheme = scheme.lower()
+        self._revocation = revocation
+        self._require_jti = bool(require_jti) or revocation is not None
 
     @property
     def issuer(self) -> str | None:
@@ -66,6 +76,16 @@ class JWTAuthGuard:
         """Accepted ``aud`` claim value or tuple, or None when tokens must omit ``aud``."""
         return self._audience
 
+    @property
+    def revocation(self) -> AccessTokenRevocationStore | None:
+        """Configured async access-token JTI revocation store, or None when disabled."""
+        return self._revocation
+
+    @property
+    def require_jti(self) -> bool:
+        """Whether every verified token must carry a non-empty string ``jti`` claim."""
+        return self._require_jti
+
     def verify_token(
         self,
         token: str,
@@ -73,11 +93,77 @@ class JWTAuthGuard:
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
     ) -> AuthenticatedPrincipal:
-        """Validate an HMAC JWT string and return an ``AuthenticatedPrincipal``.
+        """Validate an HMAC JWT string synchronously and return an ``AuthenticatedPrincipal``.
 
         ``issuer`` and ``audience`` set the expected values for this call and
         default to the ones the guard was constructed with.
         """
+        claims = self._verify_claims_sync(token, issuer=issuer, audience=audience)
+        if self._require_jti:
+            _require_jti_claim(claims)
+        return _principal_from_claims(claims)
+
+    async def verify_token_async(
+        self,
+        token: str,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+        revocation: AccessTokenRevocationStore | None = None,
+    ) -> AuthenticatedPrincipal:
+        """Validate an HMAC JWT string asynchronously, enforcing ``jti`` presence and fail-closed revocation."""
+        claims = self._verify_claims_sync(token, issuer=issuer, audience=audience)
+        effective_revocation = revocation if revocation is not None else self._revocation
+        effective_require_jti = self._require_jti or effective_revocation is not None
+        await _check_revocation_async(
+            claims,
+            revocation=effective_revocation,
+            require_jti=effective_require_jti,
+        )
+        return _principal_from_claims(claims)
+
+    def verify_header(
+        self,
+        header_value: str | None,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> AuthenticatedPrincipal | None:
+        """Validate an Authorization header synchronously, returning None when absent/non-Bearer or raising ValueError.
+
+        ``issuer`` and ``audience`` are passed to ``verify_token``.
+        """
+        token = _extract_bearer_token(header_value, scheme=self._scheme)
+        if token is None:
+            return None
+        return self.verify_token(token, issuer=issuer, audience=audience)
+
+    async def verify_header_async(
+        self,
+        header_value: str | None,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+        revocation: AccessTokenRevocationStore | None = None,
+    ) -> AuthenticatedPrincipal | None:
+        """Validate an Authorization header asynchronously with optional access-token JTI revocation."""
+        token = _extract_bearer_token(header_value, scheme=self._scheme)
+        if token is None:
+            return None
+        return await self.verify_token_async(
+            token,
+            issuer=issuer,
+            audience=audience,
+            revocation=revocation,
+        )
+
+    def _verify_claims_sync(
+        self,
+        token: str,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
         raw_token: Any = token
         if not isinstance(raw_token, str) or not raw_token.strip():
             msg = "JWT token must be a non-empty string"
@@ -105,23 +191,7 @@ class JWTAuthGuard:
         if not audience_accepted:
             msg = "Invalid JWT audience"
             raise ValueError(msg)
-        return _principal_from_claims(claims)
-
-    def verify_header(
-        self,
-        header_value: str | None,
-        *,
-        issuer: str | None = None,
-        audience: str | tuple[str, ...] | None = None,
-    ) -> AuthenticatedPrincipal | None:
-        """Validate an Authorization header, returning None when absent/non-Bearer or raising ValueError.
-
-        ``issuer`` and ``audience`` are passed to ``verify_token``.
-        """
-        token = _extract_bearer_token(header_value, scheme=self._scheme)
-        if token is None:
-            return None
-        return self.verify_token(token, issuer=issuer, audience=audience)
+        return claims
 
 
 class JWKSVerifier:
@@ -139,6 +209,8 @@ class JWKSVerifier:
         "_last_refresh_attempt",
         "_owns_async_client",
         "_owns_sync_client",
+        "_require_jti",
+        "_revocation",
         "_sync_client",
         "_sync_lock",
     )
@@ -150,8 +222,10 @@ class JWKSVerifier:
         async_client: AsyncHttpRequester | None = None,
         sync_client: SyncHttpRequester | None = None,
         clock: Callable[[], float] | None = None,
+        revocation: AccessTokenRevocationStore | None = None,
+        require_jti: bool = False,
     ) -> None:
-        """Initialize the JWKS verifier with configuration, optional HTTP clients, and clock."""
+        """Initialize the JWKS verifier with configuration, optional HTTP clients, clock, and revocation store."""
         validate_https_url(
             config.jwks_url,
             allow_loopback_http=config.allow_loopback_http,
@@ -180,6 +254,8 @@ class JWKSVerifier:
         self._owns_async_client = async_client is None
         self._owns_sync_client = sync_client is None
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._revocation = revocation
+        self._require_jti = bool(require_jti) or revocation is not None
         self._jwk_set: Any = None
         self._fetched_at: float | None = None
         self._last_refresh_attempt: float | None = None
@@ -191,14 +267,25 @@ class JWKSVerifier:
         """Active ``JWKSConfig`` governing key caching and claim validation."""
         return self._config
 
+    @property
+    def revocation(self) -> AccessTokenRevocationStore | None:
+        """Configured async access-token JTI revocation store, or None when disabled."""
+        return self._revocation
+
+    @property
+    def require_jti(self) -> bool:
+        """Whether every verified token must carry a non-empty string ``jti`` claim."""
+        return self._require_jti
+
     async def verify_token(
         self,
         token: str,
         *,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
+        revocation: AccessTokenRevocationStore | None = None,
     ) -> AuthenticatedPrincipal:
-        """Asynchronously verify a JWT against cached or refreshed JWKS keys.
+        """Asynchronously verify a JWT against cached or refreshed JWKS keys and optional revocation store.
 
         ``issuer`` and ``audience`` set the expected values for this call and
         default to the verifier's configuration. A token that carries an ``aud``
@@ -214,7 +301,15 @@ class JWKSVerifier:
                 if signing_key is None and self._can_refresh(now):
                     await self._fetch_jwks_async(now)
                     signing_key = self._lookup_key(kid)
-        return self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
+        principal = self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
+        effective_revocation = revocation if revocation is not None else self._revocation
+        effective_require_jti = self._require_jti or effective_revocation is not None
+        await _check_revocation_async(
+            principal.claims,
+            revocation=effective_revocation,
+            require_jti=effective_require_jti,
+        )
+        return principal
 
     def verify_token_sync(
         self,
@@ -239,7 +334,10 @@ class JWKSVerifier:
                 if signing_key is None and self._can_refresh(now):
                     self._fetch_jwks_sync(now)
                     signing_key = self._lookup_key(kid)
-        return self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
+        principal = self._decode_with_key(token, signing_key, alg, kid, issuer, audience)
+        if self._require_jti:
+            _require_jti_claim(principal.claims)
+        return principal
 
     async def verify_header(
         self,
@@ -247,15 +345,16 @@ class JWKSVerifier:
         *,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
+        revocation: AccessTokenRevocationStore | None = None,
     ) -> AuthenticatedPrincipal | None:
         """Verify an Authorization Bearer header, returning None when absent or non-Bearer.
 
-        ``issuer`` and ``audience`` are passed to ``verify_token``.
+        ``issuer``, ``audience``, and ``revocation`` are passed to ``verify_token``.
         """
         token = _extract_bearer_token(header_value)
         if token is None:
             return None
-        return await self.verify_token(token, issuer=issuer, audience=audience)
+        return await self.verify_token(token, issuer=issuer, audience=audience, revocation=revocation)
 
     async def refresh(self, force: bool = False) -> None:
         """Refresh the cached JWKS document when expired or when ``force=True``."""
@@ -473,3 +572,49 @@ def _audience_matches(audience_claim: Any, allowed: tuple[str, ...]) -> bool:
 def _is_finite_numeric(value: Any) -> TypeGuard[int | float]:
     """Return True when ``value`` is a non-bool integer or finite float."""
     return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def _require_jti_claim(claims: Mapping[str, Any]) -> str:
+    """Validate and return a non-empty string ``jti`` claim or raise 401 ``NotAuthorizedException``."""
+    raw_jti = claims.get("jti")
+    if not isinstance(raw_jti, str) or not raw_jti.strip():
+        msg = "Missing required JWT jti claim"
+        raise NotAuthorizedException(msg, headers={"WWW-Authenticate": "Bearer"})
+    return raw_jti.strip()
+
+
+async def _check_revocation_async(
+    claims: Mapping[str, Any],
+    *,
+    revocation: AccessTokenRevocationStore | None,
+    require_jti: bool,
+) -> None:
+    """Enforce ``jti`` presence and fail-closed access-token revocation checks."""
+    if not require_jti and revocation is None:
+        return
+    jti = _require_jti_claim(claims)
+    if revocation is None:
+        return
+    raw_sub = claims.get("sub")
+    subject = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else ""
+    if not subject:
+        msg = "Missing required JWT subject claim for revocation lookup"
+        raise NotAuthorizedException(msg, headers={"WWW-Authenticate": "Bearer"})
+    try:
+        result = await revocation.is_access_token_revoked(jti, subject=subject)
+    except ServiceUnavailableException:
+        raise
+    except Exception as exc:
+        msg = "Access token revocation store is unavailable"
+        raise RevocationUnavailableError(msg) from exc
+
+    if isinstance(result, RevocationUnavailable):
+        headers = {"Retry-After": str(result.retry_after)} if result.retry_after is not None else None
+        msg = "Access token revocation store is unavailable"
+        raise RevocationUnavailableError(msg, headers=headers)
+    if type(result) is not bool:
+        msg = "Access token revocation store returned a non-boolean result"
+        raise RevocationUnavailableError(msg)
+    if result:
+        msg = "Access token has been revoked"
+        raise NotAuthorizedException(msg, headers={"WWW-Authenticate": "Bearer"})

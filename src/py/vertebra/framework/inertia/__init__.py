@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -512,7 +512,13 @@ class _BaseInertiaMiddleware:
         ssr_result: SSRResult | None,
     ) -> InertiaHttpResponse:
         """Render the HTML page shell with resolved asset tags, early hints, and CSP nonce."""
-        csp_nonce = _get_header(request, self._config.csp_nonce_header) or None
+        state = getattr(request, "state", None)
+        state_nonce = state.get("csp_nonce") if isinstance(state, Mapping) else None
+        csp_nonce = (
+            state_nonce
+            if isinstance(state_nonce, str) and state_nonce
+            else (_get_header(request, self._config.csp_nonce_header) or None)
+        )
 
         asset_tags: ResolvedAssetTags | None = None
         early_hints_spec: EarlyHintsSpec | None = None
