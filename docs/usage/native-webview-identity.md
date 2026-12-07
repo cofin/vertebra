@@ -1,14 +1,18 @@
-# Passkeys, OAuth, and App Associations
+# Identity, Local Accounts, Passkeys & OAuth
 
-Use `PasskeyPlugin`, `OAuthPlugin`, and `AppAssociationsPlugin` from
-`vertebra.framework.auth` to register WebAuthn ceremonies, OAuth 2.1 / OIDC
-authorization-code flows, and Apple / Android well-known association manifests
-on `Vertebra(plugins=[...])`. All three plugins publish typed dependencies for
-route handlers. `OAuthPlugin` closes its HTTP client on `Vertebra.shutdown()`.
-`PasskeyPlugin` leaves the passkey store open, so close a store that holds
-connections after the applications that share it have shut down.
-Your application owns account linking, recovery, role assignment, and the
-session cookie or token it issues.
+Vertebra ships first-party authentication building blocks in
+`vertebra.framework.security` and `vertebra.framework.auth`: bound
+server-side auth sessions (`SessionAuthMechanism`), local password accounts
+(`LocalAuthService`), RFC 6238 TOTP MFA (`MFAService`/`MFALoginService`),
+scoped API keys (`APIKeyService`), WebAuthn passkeys (`PasskeyPlugin`),
+OAuth 2.1 / OIDC ceremonies (`OAuthPlugin`) with encrypted provider token
+vaults (`OAuthAccountService`), single-use WebSocket connect tokens
+(`WebSocketConnectTokenService`), and Apple / Android well-known association
+manifests (`AppAssociationsPlugin`). `OAuthPlugin` closes its HTTP client on
+`Vertebra.shutdown()`. `PasskeyPlugin` leaves the passkey store open, so close
+a store that holds connections after the applications that share it have shut
+down. See [DI, Security & OpenAPI](framework-features.md) for layered `auth=`
+policies, DI-in-Guards, CSRF, security headers, and rate limiting.
 
 Install the optional extras needed for WebAuthn and OIDC signature verification:
 
@@ -35,6 +39,161 @@ Install the optional extras needed for WebAuthn and OIDC signature verification:
     ```bash
     poetry add "vertebra-core[passkeys,iap]"
     ```
+
+## First-Party Auth Sessions
+
+Pair `SessionPlugin` (with HKDF-SHA256 signing and `fallback_secrets` key
+rotation on `ServerSideSessionConfig`) with `SessionAuthMechanism` and
+`SessionBindingConfig` to issue server-side authenticated sessions backed by
+`MemorySessionStore`, `KVSessionStore`, or `SQLSpecSessionStore`. Each
+session is bound to an independent proof-of-possession cookie
+(`__Host-vtb-session-binding` by default) and validated against a
+`SecurityEpochStore` so password resets or account revocations immediately
+invalidate stale sessions.
+
+```python
+import os
+
+from vertebra import ServerSideSessionConfig, SessionPlugin, Vertebra
+from vertebra.framework.security import (
+    MemorySecurityEpochStore,
+    MemorySessionStore,
+    SecurityConfig,
+    SecurityPlugin,
+    SessionAuthMechanism,
+    SessionBindingConfig,
+)
+from vertebra.framework.stores import MemoryStore, StoresPlugin
+
+binding = SessionBindingConfig(
+    pepper=os.environ.get("SESSION_PEPPER", "0" * 32).encode(),
+)
+session_auth = SessionAuthMechanism(
+    MemorySessionStore(),
+    binding=binding,
+    epoch_store=MemorySecurityEpochStore(),
+)
+
+app = Vertebra(
+    plugins=[
+        StoresPlugin({"sessions": MemoryStore()}),
+        SessionPlugin(
+            ServerSideSessionConfig(
+                secret=os.environ.get("SESSION_SECRET", "current-secret"),
+                fallback_secrets=(
+                    os.environ.get("SESSION_SECRET_PREV", "previous-secret"),
+                ),
+                use_hkdf=True,
+                store="sessions",
+            )
+        ),
+        SecurityPlugin(
+            SecurityConfig(
+                mechanisms=(session_auth,),
+                require_default=True,
+            ),
+        ),
+    ],
+)
+```
+
+Call `await session_auth.establish(request, account_id=..., response=...)`
+after verifying credentials to mint the session record and binding cookie, and
+`await session_auth.logout(request, response=...)` to revoke the session and
+clear cookies.
+
+## Local Accounts, TOTP MFA & API Keys
+
+Build first-party password accounts, email verification and recovery flows,
+TOTP multi-factor authentication, and machine API keys without external
+identity providers:
+
+- **Local accounts & hashers**: `LocalAuthService` (and `LocalAuthPlugin`)
+  coordinates registration, login, password changes, reauthentication, and
+  logout. Use `ScryptPasswordHasher` (pure stdlib) or `Argon2PasswordHasher`
+  (requires `argon2-cffi`), both with constant-work dummy verification and
+  transparent parameter upgrades.
+- **Purpose tokens**: `PurposeTokenCodec` generates and verifies
+  purpose-scoped, single-use digests for verification, password reset, and
+  invitations, emitting `NotificationCommand` records for your mail or queue
+  transport.
+- **RFC 6238 TOTP MFA**: `MFAService` encrypts TOTP secrets through a
+  `SecretProtector` (`AESGCMSecretProtector`), generates provisioning URIs and
+  peppered recovery codes, and pairs with `MFALoginService` to enforce second
+  factors during login.
+- **API keys**: `APIKeyService` mints reveal-once prefixed keys (`vtb_...`),
+  verifies digest-only credentials, supports rotation and buffered usage
+  recording, and integrates into `SecurityConfig(mechanisms=...)` via
+  `create_api_key_mechanism`.
+
+```python
+import os
+
+from vertebra import Vertebra
+from vertebra.framework.auth import (
+    APIKeyConfig,
+    APIKeyService,
+    Argon2PasswordHasher,
+    LocalAuthConfig,
+    LocalAuthPlugin,
+    LocalAuthService,
+    MemoryAccountStore,
+    MemoryAPIKeyStore,
+    MemoryMFALoginChallengeStore,
+    MemoryMFAStore,
+    MFALoginService,
+    MFAService,
+    PurposeTokenCodec,
+    ScryptPasswordHasher,
+    create_api_key_mechanism,
+)
+from vertebra.framework.security import (
+    AESGCMSecretProtector,
+    SecretProtectorKey,
+    SecurityConfig,
+    SecurityPlugin,
+)
+
+account_store = MemoryAccountStore()
+key_bytes = os.environ.get("VAULT_KEY", "k" * 32).encode()[:32]
+protector = AESGCMSecretProtector(
+    SecretProtectorKey(key_version="v1", key=key_bytes),
+)
+token_codec = PurposeTokenCodec(
+    pepper=os.environ.get("TOKEN_PEPPER", "p" * 32).encode(),
+)
+hasher: ScryptPasswordHasher | Argon2PasswordHasher = ScryptPasswordHasher()
+
+local_auth = LocalAuthService(
+    LocalAuthConfig(issuer="https://login.example.com"),
+    accounts=account_store,
+    credentials=account_store,
+    hasher=hasher,
+)
+mfa = MFAService(MemoryMFAStore(), protector)
+mfa_login = MFALoginService(
+    MemoryMFALoginChallengeStore(),
+    mfa,
+    pepper=os.environ.get("MFA_PEPPER", "m" * 32).encode(),
+)
+api_keys = APIKeyService(
+    APIKeyConfig(
+        store=MemoryAPIKeyStore(),
+        pepper=os.environ.get("API_KEY_PEPPER", "a" * 32).encode(),
+    ),
+)
+
+app = Vertebra(
+    plugins=[
+        LocalAuthPlugin(local_auth),
+        SecurityPlugin(
+            SecurityConfig(
+                mechanisms=(create_api_key_mechanism(api_keys),),
+            ),
+        ),
+    ],
+)
+```
 
 ## Passkey registration and sign-in
 
@@ -303,6 +462,75 @@ purpose, provider, and trusted context atomically when consuming authorization
 state or a handoff. The in-memory implementation supports a single process.
 Use a distinct browser callback for providers that cannot send an issuer
 identifier in the authorization response.
+
+### OAuth Account Linking & Encrypted Token Vault
+
+Use `OAuthAccountService` with an `AESGCMSecretProtector` (supporting key
+rotation via `retained_keys`) to link external provider identities to local
+accounts, prevent cross-account hijacking (`AccountLinkError`), block unlinking
+a user's final login method, and retain encrypted OAuth access/refresh tokens
+with single-flight refresh and provider revocation.
+
+```python
+import os
+
+from vertebra.framework.auth import (
+    MemoryOAuthAccountStore,
+    OAuthAccountService,
+)
+from vertebra.framework.security import (
+    AESGCMSecretProtector,
+    SecretProtectorKey,
+)
+
+active_key = os.environ.get("OAUTH_VAULT_KEY", "v" * 32).encode()[:32]
+protector = AESGCMSecretProtector(
+    SecretProtectorKey(key_version="v1", key=active_key),
+)
+oauth_accounts = OAuthAccountService(
+    MemoryOAuthAccountStore(),
+    protector=protector,
+)
+```
+
+## WebSocket Connect Tokens & Native Origins
+
+For browser and native WebView real-time connections, share exact origins in
+`WebViewOriginPolicy` — including custom native schemes via
+`allowed_native_origins` (for example `myapp://localhost`) alongside `tauri`,
+`capacitor`, and HTTPS `browser_origins`.
+
+Issue short-lived, single-use connect tokens (`wsct.<id>.<secret>`) over an
+authenticated HTTP route using `WebSocketConnectTokenService` or
+`WebSocketConnectTokenIssuer`, then consume and validate the token, `Origin`,
+`security_epoch`, and revocation state during the WebSocket handshake:
+
+```python
+from datetime import timedelta
+
+from vertebra.framework.realtime_auth import WebViewOriginPolicy
+from vertebra.framework.security import (
+    MemoryWebSocketConnectTokenStore,
+    WebSocketConnectTokenIssuer,
+    WebSocketConnectTokenService,
+    WebSocketSecurityConfig,
+)
+
+origin_policy = WebViewOriginPolicy(
+    browser_origins=("https://app.example.com",),
+    allowed_native_origins=("myapp://localhost",),
+    tauri=True,
+)
+ws_store = MemoryWebSocketConnectTokenStore()
+ws_config = WebSocketSecurityConfig(
+    allowed_origins=origin_policy.browser_origins,
+    allowed_native_origins=origin_policy.allowed_native_origins,
+    connect_token_store=ws_store,
+    connect_token_ttl=timedelta(seconds=30),
+)
+ws_tokens = WebSocketConnectTokenService(ws_config, store=ws_store)
+ws_issuer = WebSocketConnectTokenIssuer(ws_config, store=ws_store)
+```
 
 ## Publish native associations
 

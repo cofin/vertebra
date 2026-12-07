@@ -596,6 +596,22 @@ vtb queues run [OPTIONS] [APP]
 | `--health-probe-host` | `text` | - | Host address for the worker HTTP health probe server. |
 | `--health-probe-port` | `integer range` | - | Port for worker health probe. |
 
+#### `vtb security routes`
+
+Display the compiled security posture of every registered application route.
+
+```bash
+vtb security routes [OPTIONS] [APP_PATH]
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app_path` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--json` | `flag` | `False` | Emit route security posture as JSON. |
+
 #### `vtb workers run`
 
 Run admission-controlled background worker lanes or a single --oneshot job for APP.
