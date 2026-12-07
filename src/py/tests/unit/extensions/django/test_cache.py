@@ -99,7 +99,7 @@ async def test_django_cache_relative_ttl_and_zero_timeout_semantics() -> None:
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
-    cast(Any, cache)._sync_store = _ProxySyncStore(orig_sync_store)
+    cast("Any", cache)._sync_store = _ProxySyncStore(orig_sync_store)
     try:
         cache.set("default_ttl", "v1", timeout=DEFAULT_TIMEOUT)
         cache.set("explicit_ttl", "v2", timeout=30)

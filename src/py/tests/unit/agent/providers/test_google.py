@@ -120,7 +120,7 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
                 location="us-central1",
                 base_url=server.url,
                 client=AsyncHttpClient(),
-                token_cache=cast(Any, _FixtureTokenCache()),
+                token_cache=cast("Any", _FixtureTokenCache()),
             )
         else:
             provider = GoogleGenAIProvider(api_key="fixture-key", base_url=server.url, client=AsyncHttpClient())
@@ -510,7 +510,7 @@ async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> Non
             project="fixture-project",
             location="us-central1",
             base_url=server.url,
-            token_cache=cast(Any, _FixtureTokenCache()),
+            token_cache=cast("Any", _FixtureTokenCache()),
         )
         observed: list[ModelDelta] = []
         try:
@@ -540,7 +540,7 @@ async def test_google_unauthorized_invalidates_token_generation() -> None:
             location="global",
             base_url=server.url,
             client=AsyncHttpClient(),
-            token_cache=cast(Any, cache),
+            token_cache=cast("Any", cache),
         )
         with pytest.raises(ProviderHTTPError):
             async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):

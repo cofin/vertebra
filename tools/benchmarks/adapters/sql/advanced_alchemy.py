@@ -20,6 +20,7 @@ from tools.benchmarks.adapters.sql.common import (
     _utc_now_iso,
     _validate_sampling,
 )
+from tools.benchmarks.apps.db.core import normalize_sqlite_target
 from vertebra.utils.module_loader import import_optional
 
 __all__ = ("capture_advanced_alchemy_report",)
@@ -29,8 +30,6 @@ def _rewrite_aa_url(engine: AdvancedAlchemyEngine, dsn: str, *, dialect: str) ->
     """Rewrite a SQLite path/URI or PostgreSQL DSN into an explicit SQLAlchemy URL."""
     cleaned = dsn.strip()
     if engine == "sqlite":
-        from tools.benchmarks.apps.db.core import normalize_sqlite_target
-
         target = normalize_sqlite_target(cleaned)
         if target == ":memory:":
             return f"{dialect}:///:memory:"

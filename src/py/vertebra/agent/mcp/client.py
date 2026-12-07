@@ -647,7 +647,7 @@ class MCPStreamableHttpClient:
             }
         ):
             raise MCPClientError("Invalid MCP task result")
-        return cast(MCPTask, task)
+        return cast("MCPTask", task)
 
 
 _INPUT_METHODS = {"tools/call", "prompts/get", "resources/read"}

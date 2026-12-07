@@ -31,6 +31,7 @@ from vertebra.storage import (
     StorageConfig,
     SyncObjectStore,
 )
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from tools.benchmarks.apps.db.core import WorldDriver
@@ -285,9 +286,8 @@ class DataBackend:
                 ((idx * 1_103_515_245 + 12_345) % WORLD_ROW_COUNT) + 1 for idx in range(WORLD_ROW_COUNT)
             ]
             return
-        from tools.benchmarks.apps.db.core import build_world_driver
-
-        self._driver = build_world_driver(self.config, pool_size=self.pool_size)
+        db_core = ensure_module("tools.benchmarks.apps.db.core")
+        self._driver = db_core.build_world_driver(self.config, pool_size=self.pool_size)
 
     @property
     def pool_size(self) -> int:

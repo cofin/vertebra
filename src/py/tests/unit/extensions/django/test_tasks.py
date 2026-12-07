@@ -68,7 +68,7 @@ def test_django_tasks_backend_and_worker_command() -> None:
     assert updated.status == TaskResultStatus.SUCCESSFUL
     assert updated.return_value == 40
 
-    default_backend = cast(TaskBackend, task_backends["default"])
+    default_backend = cast("TaskBackend", task_backends["default"])
     previous_registry = default_backend._di_registry
     di_registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
     default_backend._di_registry = di_registry
@@ -80,7 +80,7 @@ def test_django_tasks_backend_and_worker_command() -> None:
 
         updated_async = async_mult_task.get_result(res_async.id)
         assert updated_async.status == TaskResultStatus.SUCCESSFUL
-        assert cast(Any, updated_async.return_value) == 42
+        assert cast("Any", updated_async.return_value) == 42
     finally:
         default_backend._di_registry = previous_registry
 

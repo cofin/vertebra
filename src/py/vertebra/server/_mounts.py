@@ -31,7 +31,7 @@ from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.config_tools import read_pyproject_section
-from vertebra.utils.module_loader import import_app
+from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
@@ -260,7 +260,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     Returns:
         Configured ``Vertebra`` app with lazy string mounts attached.
     """
-    from vertebra.framework._app import Vertebra
+    vertebra_cls: type[Vertebra] = ensure_module("vertebra.framework._app").Vertebra
 
     env = os.environ if environ is None else environ
     raw_mounts = env.get("VERTEBRA_MOUNTS", "").strip()
@@ -270,12 +270,12 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     root_app: Vertebra
     if base_app_path:
         loaded_base = import_app(base_app_path)
-        if isinstance(loaded_base, Vertebra):
+        if isinstance(loaded_base, vertebra_cls):
             root_app = loaded_base
             for spec in mount_specs:
                 root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
             return root_app
-        root_app = Vertebra()
+        root_app = vertebra_cls()
         for spec in mount_specs:
             root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
         has_root = any(spec.prefix == "" for spec in mount_specs)
@@ -284,7 +284,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
             root_app.mount("/", loaded_base, protocol=base_proto)
         return root_app
 
-    root_app = Vertebra()
+    root_app = vertebra_cls()
     for spec in mount_specs:
         root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
     return root_app

@@ -56,7 +56,7 @@ class ConfirmationTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Convert ticket to standard dictionary."""
-        return cast(dict[str, Any], decode_json(encode_json_bytes(self)))
+        return cast("dict[str, Any]", decode_json(encode_json_bytes(self)))
 
 
 class ConfirmationGate:

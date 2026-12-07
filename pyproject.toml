@@ -331,7 +331,7 @@ docstring-code-line-length = 60
 exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "TID251", "D418", "S307"]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251", "D418", "S307", "PLC0415", "TC006"]
 ignore = ["E501"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
@@ -340,12 +340,14 @@ ignore = ["E501"]
 "msgspec.json.schema_components".msg = "Use `vertebra.utils.serializers.schema_components` instead of `msgspec.json.schema_components`."
 
 [tool.ruff.lint.per-file-ignores]
-"src/py/vertebra/typing.py" = ["TID251"]
+"src/py/vertebra/__init__.py" = ["PLC0415"]
+"src/py/vertebra/_typing.py" = ["PLC0415"]
+"src/py/vertebra/typing.py" = ["TID251", "PLC0415"]
 "src/py/vertebra/utils/module_loader.py" = ["TID251"]
 "src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/framework/di/_core.py" = ["S307"]
-"src/py/tests/**" = ["TID251", "S307"]
+"src/py/tests/**" = ["TID251", "S307", "PLC0415"]
 "tools/**" = ["TID251"]
 
 [tool.ruff.lint.isort]

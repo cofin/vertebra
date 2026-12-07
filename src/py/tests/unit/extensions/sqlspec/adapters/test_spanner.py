@@ -649,7 +649,7 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
 
     sync_stub = _ClosableCoreStub()
     sync_cfg = SpannerSyncConfig(project_id="p", instance_id="i", database_id="d", share_pool=False)
-    cast(Any, sync_cfg)._cached_core = sync_stub
+    cast("Any", sync_cfg)._cached_core = sync_stub
     sync_cfg.close()
     assert sync_stub.closed_count == 1
     assert sync_cfg._cached_core is None
@@ -657,8 +657,8 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
     async_stub = _AsyncClosableCoreStub()
     sync_helper_stub = _ClosableCoreStub()
     async_cfg = SpannerAsyncConfig(project_id="p", instance_id="i", database_id="d", share_pool=False)
-    cast(Any, async_cfg)._cached_core = async_stub
-    cast(Any, async_cfg)._cached_sync_core = sync_helper_stub
+    cast("Any", async_cfg)._cached_core = async_stub
+    cast("Any", async_cfg)._cached_sync_core = sync_helper_stub
     await async_cfg.close()
     assert async_stub.closed_count == 1
     assert sync_helper_stub.closed_count == 1
@@ -948,7 +948,7 @@ def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
 def test_spanner_and_spangres_config_and_store_resolution() -> None:
     """Verify GoogleSQL and Spangres SQLSpec dialect wiring, adapter resolution, and shim unwrapping."""
     native = _RecordingSpannerSyncNative(dialect="googlesql")
-    shim = SpannerConnectionShim(cast(Any, native))
+    shim = SpannerConnectionShim(cast("Any", native))
     assert shim.project_id == "proj-spanner"
     assert shim.database_path == "projects/proj-spanner/instances/inst-spanner/databases/db-spanner"
 

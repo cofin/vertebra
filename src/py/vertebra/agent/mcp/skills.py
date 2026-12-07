@@ -182,7 +182,7 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         try:
             loaded = yaml.load(source, Loader=_json_yaml_loader())
             if isinstance(loaded, dict) and is_json_skill_metadata(loaded):
-                return cast(dict[str, Any], loaded), body
+                return cast("dict[str, Any]", loaded), body
         except (yaml.YAMLError, RecursionError):
             pass
         return {}, body
@@ -753,7 +753,7 @@ def _json_yaml_loader() -> type[Any]:
         re.compile(r"^(?:true|false)$", re.IGNORECASE),
         "tTfF",
     )
-    return cast(type[Any], loader)
+    return cast("type[Any]", loader)
 
 
 def _has_symlink_ancestor(path: Path, root: Path) -> bool:

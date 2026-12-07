@@ -13,7 +13,7 @@ from vertebra.cache._backends import (
     _AsyncShmBackend,
 )
 from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
@@ -389,10 +389,13 @@ class AsyncCacheStore(_BaseCacheStore):
             )
         if scheme in _keys._VALKEY_SCHEMES:
             ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
-            from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
+            valkey_mod = import_optional("vertebra.db.adapters.valkey")
+            if valkey_mod is None:
+                msg = "Failed to import vertebra.db.adapters.valkey"
+                raise ImportError(msg)
 
             return _AsyncRespBackend(
-                AsyncValkeyDriver(ValkeyConfig(url=url)),
+                valkey_mod.AsyncValkeyDriver(valkey_mod.ValkeyConfig(url=url)),
                 key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
@@ -400,10 +403,13 @@ class AsyncCacheStore(_BaseCacheStore):
             )
         if scheme in _keys._REDIS_SCHEMES:
             ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
-            from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
+            redis_mod = import_optional("vertebra.db.adapters.redis")
+            if redis_mod is None:
+                msg = "Failed to import vertebra.db.adapters.redis"
+                raise ImportError(msg)
 
             return _AsyncRespBackend(
-                AsyncRedisDriver(RedisConfig(url=url)),
+                redis_mod.AsyncRedisDriver(redis_mod.RedisConfig(url=url)),
                 key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
@@ -411,10 +417,13 @@ class AsyncCacheStore(_BaseCacheStore):
             )
         if scheme in _keys._OBJECT_SCHEMES:
             ensure_module("vertebra._storage", package="vertebra-core[storage]", extra="storage")
-            from vertebra.storage import AsyncObjectStore
+            storage_mod = import_optional("vertebra.storage")
+            if storage_mod is None:
+                msg = "Failed to import vertebra.storage"
+                raise ImportError(msg)
 
             return _AsyncObjectBackend(
-                AsyncObjectStore(url),
+                storage_mod.AsyncObjectStore(url),
                 ns_dir=self._ns_dir,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,

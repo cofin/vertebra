@@ -38,7 +38,7 @@ def pubsub_publish(
 ) -> int | None:
     """Publish a payload to ``topic`` through the active Rust Pub/Sub bridge."""
     fn = cast(
-        Callable[[str, Buffer | str, str | None], int | None],
+        "Callable[[str, Buffer | str, str | None], int | None]",
         vars(_native)["pubsub_publish"],
     )
     return fn(topic, payload, idempotency_key)

@@ -730,7 +730,7 @@ class AgentRuntime:
         relay: _TurnRelay | None,
     ) -> None:
         stream: AsyncIterator[Any] = (
-            cast(ModelProvider, provider).stream_chat(messages, tools, instruction, context=context)
+            cast("ModelProvider", provider).stream_chat(messages, tools, instruction, context=context)
             if start_batches is None
             else start_batches(messages, tools, instruction, context=context)
         )
@@ -823,7 +823,7 @@ class AgentRuntime:
                 raise _TurnCancelled
             if failure is not None:
                 raise failure
-            return cast(T, result)
+            return cast("T", result)
 
     @staticmethod
     def _filter_provider_replay(

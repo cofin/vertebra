@@ -7,7 +7,7 @@ import os
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 from urllib.parse import urlsplit
 
 from tools.benchmarks.apps._data_backend import DataBackendConfig, WorldRow
@@ -17,6 +17,7 @@ from vertebra.extensions.broker import (
     BrokerConfig,
     SyncSHMBrokerTransport,
 )
+from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
@@ -243,28 +244,23 @@ def build_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDri
     adapter = config.db_adapter.strip().lower()
 
     if adapter in {"sqlspec", "advanced_alchemy"}:
-        from tools.benchmarks.apps._db_orm_drivers import build_orm_world_driver
-
-        return build_orm_world_driver(config, pool_size=pool_size)
+        orm_mod = ensure_module("tools.benchmarks.apps._db_orm_drivers")
+        return cast("WorldDriver", orm_mod.build_orm_world_driver(config, pool_size=pool_size))
 
     if backend == "sqlite":
         if adapter == "native":
-            from tools.benchmarks.apps.db.sqlite import SQLiteWorldDriver
-
-            return SQLiteWorldDriver(config, pool_size=pool_size)
+            sqlite_mod = ensure_module("tools.benchmarks.apps.db.sqlite")
+            return cast("WorldDriver", sqlite_mod.SQLiteWorldDriver(config, pool_size=pool_size))
         if adapter == "stdlib":
-            from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver
-
-            return Sqlite3WorldDriver(config)
+            sqlite_mod = ensure_module("tools.benchmarks.apps.db.sqlite")
+            return cast("WorldDriver", sqlite_mod.Sqlite3WorldDriver(config))
     elif backend == "postgres":
         if adapter == "native":
-            from tools.benchmarks.apps.db.postgres import PostgresWorldDriver
-
-            return PostgresWorldDriver(config, pool_size=pool_size)
+            postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
+            return cast("WorldDriver", postgres_mod.PostgresWorldDriver(config, pool_size=pool_size))
         if adapter == "stdlib":
-            from tools.benchmarks.apps.db.postgres import PsycopgWorldDriver
-
-            return PsycopgWorldDriver(config, pool_size=pool_size)
+            postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
+            return cast("WorldDriver", postgres_mod.PsycopgWorldDriver(config, pool_size=pool_size))
 
     msg = f"Unsupported db_backend/db_adapter combination: ({config.db_backend!r}, {config.db_adapter!r})"
     raise ValueError(msg)

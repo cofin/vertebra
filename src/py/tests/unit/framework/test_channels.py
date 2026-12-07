@@ -116,7 +116,7 @@ async def test_channel_bus_shared_feed_publish_and_notification_hydration() -> N
 
     driver = Driver()
     feed = ChangeFeed(CDCConfig(spill_threshold_bytes=16))
-    source = AsyncPostgresNotificationSource(cast(Any, driver), change_feed=feed)
+    source = AsyncPostgresNotificationSource(cast("Any", driver), change_feed=feed)
     bus = ChannelBus(notification_source=source, change_feed=feed, history=4)
     payload = b"\x00\xff" * 5000
     await bus.on_startup()
@@ -256,7 +256,7 @@ async def test_channel_bus_spanner_source_delivers_once_per_output_channel(
             return _SpannerChangeStreamCursor(self.calls, param_encoder)
 
     client = Client()
-    driver = AsyncSpannerDriver(SpannerConfig(), client=cast(Any, client))
+    driver = AsyncSpannerDriver(SpannerConfig(), client=cast("Any", client))
     feed = ChangeFeed(CDCConfig(channel="orders"))
     source = AsyncSpannerChangeStreamSource(
         driver, "orders_stream", change_feed=feed, start_timestamp="2026-11-02T00:00:00Z"

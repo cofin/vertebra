@@ -438,7 +438,7 @@ def test_reconcile_module_isolation_and_error_semantics(engine: str) -> None:
     async_driver = _RecordingAsyncMigrationDriver()
 
     with pytest.raises(MigrationError, match="context.config"):
-        reconciler.reconcile(MigrationContext(config=None, driver=cast(Any, sync_driver)))
+        reconciler.reconcile(MigrationContext(config=None, driver=cast("Any", sync_driver)))
 
     sync_cfg: Any = (
         PostgresSyncConfig(dsn="postgresql://localhost:5432/app", share_pool=False)
@@ -455,16 +455,16 @@ def test_reconcile_module_isolation_and_error_semantics(engine: str) -> None:
         reconciler.reconcile(MigrationContext(config=sync_cfg, driver=None))
 
     with pytest.raises(MigrationError, match="sync-async mismatch"):
-        reconciler.reconcile(MigrationContext(config=sync_cfg, driver=cast(Any, async_driver)))
+        reconciler.reconcile(MigrationContext(config=sync_cfg, driver=cast("Any", async_driver)))
 
     with pytest.raises(MigrationError, match="sync-async mismatch"):
-        reconciler.reconcile(MigrationContext(config=async_cfg, driver=cast(Any, sync_driver)))
+        reconciler.reconcile(MigrationContext(config=async_cfg, driver=cast("Any", sync_driver)))
 
     with pytest.raises(MigrationError, match="migration_mode"):
         reconciler.reconcile(
             MigrationContext(
                 config=sync_cfg,
-                driver=cast(Any, sync_driver),
+                driver=cast("Any", sync_driver),
                 extension_config={"litestar": {"migration_mode": "invalid_mode"}},
             )
         )
@@ -504,7 +504,7 @@ def test_postgres_and_oracle_add_extension_migrations_discovery(engine: str, use
         down_fn = load_reconcile_downgrade_callable(desc.module_path, extension_name=desc.name)
         assert callable(down_fn)
         ctx = MigrationContext.from_config(cfg)
-        ctx.driver = cast(Any, driver)
+        ctx.driver = cast("Any", driver)
         ctx.extension_config = dict(cfg.extension_config[desc.name])
         assert up_fn(ctx) is None
         assert down_fn(ctx) is None

@@ -1618,7 +1618,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
     }
 
     if not is_async_mode:
-        sync_store = OracleSyncADKStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_store = OracleSyncADKStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_store.create_tables()
         assert any("INMEMORY" in script for script in state.scripts)
         assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
@@ -1663,7 +1663,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
         missing_store = OracleSyncADKStore(
-            cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
+            cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
         )
         assert missing_store.get_session("app-1", "user-1", "sess-1") is None
         assert missing_store.list_sessions("app-1", "user-1") == []
@@ -1673,7 +1673,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         assert missing_store.get_metadata("k") is None
         return
 
-    async_store = OracleAsyncADKStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_store = OracleAsyncADKStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_store.create_tables()
     assert any("INMEMORY" in script for script in state.scripts)
     assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
@@ -1718,7 +1718,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
     assert str(missing_async_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
     missing_async = OracleAsyncADKStore(
-        cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
     )
     assert await missing_async.get_session("app-1", "user-1", "sess-1") is None
     assert await missing_async.list_sessions("app-1", "user-1") == []
@@ -1769,7 +1769,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     }
 
     if not is_async_mode:
-        sync_mem = OracleSyncADKMemoryStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_mem.create_tables()
         assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
         assert "CTXSYS.CONTEXT" in state.scripts[-1]
@@ -1780,7 +1780,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
         assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
         assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
 
-        sync_art = OracleSyncADKArtifactStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_art.insert_artifact(art_v0)
         sync_art.insert_artifact(art_v1)
         assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
@@ -1793,16 +1793,16 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
         assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
 
         missing_state = _InMemoryOracleADKState(missing_table=True)
-        missing_mem = OracleSyncADKMemoryStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(missing_state)))
+        missing_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
         assert missing_mem.search_entries("hello", "app-a", "u1") == []
         assert missing_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
-        missing_art = OracleSyncADKArtifactStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(missing_state)))
+        missing_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
         assert missing_art.get_artifact("app-a", "u1", "f.txt") is None
         assert missing_art.list_artifact_keys("app-a", "u1") == []
         assert missing_art.list_artifact_versions("app-a", "u1", "f.txt") == []
         return
 
-    async_mem = OracleAsyncADKMemoryStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_mem = OracleAsyncADKMemoryStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_mem.create_tables()
     assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
     assert "CTXSYS.CONTEXT" in state.scripts[-1]
@@ -1813,7 +1813,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
     assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
 
-    async_art = OracleAsyncADKArtifactStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_art = OracleAsyncADKArtifactStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_art.insert_artifact(art_v0)
     await async_art.insert_artifact(art_v1)
     assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
@@ -1826,11 +1826,13 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
 
     missing_state = _InMemoryOracleADKState(missing_table=True)
-    missing_async_mem = OracleAsyncADKMemoryStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(missing_state)))
+    missing_async_mem = OracleAsyncADKMemoryStore(
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
+    )
     assert await missing_async_mem.search_entries("hello", "app-a", "u1") == []
     assert await missing_async_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
     missing_async_art = OracleAsyncADKArtifactStore(
-        cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(missing_state))
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
     )
     assert await missing_async_art.get_artifact("app-a", "u1", "f.txt") is None
     assert await missing_async_art.list_artifact_keys("app-a", "u1") == []

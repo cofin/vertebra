@@ -374,7 +374,7 @@ def resolve_storage_backend(
     if isinstance(candidate, str):
         return ObjectStoreBackend(candidate)
     if hasattr(candidate, "read_bytes_sync") or hasattr(candidate, "write_bytes_sync"):
-        return cast(ObjectStoreBackend, candidate)
+        return cast("ObjectStoreBackend", candidate)
     msg = f"Unsupported BigQuery storage backend configuration: {candidate!r}"
     raise ImproperConfigurationError(msg)
 
@@ -661,7 +661,7 @@ class BigQueryConnectionShim:
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Delegate row and column description execution to the underlying driver."""
         return cast(
-            tuple[list[tuple[Any, ...]], tuple[str, ...]],
+            "tuple[list[tuple[Any, ...]], tuple[str, ...]]",
             self.driver.execute_with_description(sql, parameters, **kwargs),
         )
 

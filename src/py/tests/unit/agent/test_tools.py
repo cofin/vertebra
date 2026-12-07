@@ -214,12 +214,12 @@ def test_ui_metadata_models_and_decorators() -> None:
     def read_item(item_id: str) -> str:
         return item_id
 
-    dash_meta = cast(Any, read_dash)._mcp_resource
+    dash_meta = cast("Any", read_dash)._mcp_resource
     assert dash_meta["title"] == "Dashboard"
     assert dash_meta["icons"] == (full_icon,)
     assert dash_meta["meta"] == {"ui": {"prefersBorder": True}}
 
-    item_meta = cast(Any, read_item)._mcp_resource
+    item_meta = cast("Any", read_item)._mcp_resource
     assert item_meta["title"] == "Item"
     assert item_meta["icons"] == (MCPIcon(src="https://cdn.example/item.png", sizes=("16x16",)),)
     assert item_meta["meta"] == {"x": 2}

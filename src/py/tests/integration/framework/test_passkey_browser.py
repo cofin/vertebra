@@ -50,7 +50,7 @@ async def _command(websocket: Any, identifier: int, method: str, **params: Any) 
         message = json.loads(await websocket.recv())
         if message.get("id") == identifier:
             assert "error" not in message, message
-            return cast(dict[str, Any], message["result"])
+            return cast("dict[str, Any]", message["result"])
 
 
 @pytest.mark.anyio

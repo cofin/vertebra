@@ -177,45 +177,45 @@ async def test_sqlspec_adk_tuple_mapping_artifact_versions_session_scope_and_sea
 
             return _AsyncCtx()
 
-    duck_sync_art = DuckDBSyncADKArtifactStore(cast(DuckDBSyncConfig, _StubSyncCfg(sample_art_rows)))
+    duck_sync_art = DuckDBSyncADKArtifactStore(cast("DuckDBSyncConfig", _StubSyncCfg(sample_art_rows)))
     sync_versions = duck_sync_art.list_artifact_versions("app", "u1", "report.pdf", session_id="s1")
     assert len(sync_versions) == 1
     assert isinstance(sync_versions[0], dict)
     assert sync_versions[0]["canonical_uri"] == "memory://bucket/report_v1.pdf"
 
-    duck_async_art = DuckDBAsyncADKArtifactStore(cast(DuckDBAsyncConfig, _StubAsyncCfg(sample_art_rows)))
+    duck_async_art = DuckDBAsyncADKArtifactStore(cast("DuckDBAsyncConfig", _StubAsyncCfg(sample_art_rows)))
     async_versions = await duck_async_art.list_artifact_versions("app", "u1", "report.pdf", session_id="s1")
     assert len(async_versions) == 1
     assert isinstance(async_versions[0], dict)
     assert async_versions[0]["version"] == 1
 
     ora_sync_cfg = _StubSyncCfg([{"filename": "a.txt"}, {"filename": "user:b.txt"}])
-    ora_sync_art = OracleSyncADKArtifactStore(cast(OracleSyncConfig, ora_sync_cfg))
+    ora_sync_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", ora_sync_cfg))
     assert ora_sync_art.list_artifact_keys("app", "u1", session_id="sess-9") == ["a.txt", "user:b.txt"]
     assert "session_id IN ('', :session_id)" in ora_sync_cfg.captured[-1][0]
     ora_sync_art.list_artifact_keys("app", "u1", session_id=None)
     assert "session_id = ''" in ora_sync_cfg.captured[-1][0]
 
     ora_async_cfg = _StubAsyncCfg([{"filename": "a.txt"}])
-    ora_async_art = OracleAsyncADKArtifactStore(cast(OracleAsyncConfig, ora_async_cfg))
+    ora_async_art = OracleAsyncADKArtifactStore(cast("OracleAsyncConfig", ora_async_cfg))
     assert await ora_async_art.list_artifact_keys("app", "u1", session_id="sess-9") == ["a.txt"]
     assert "session_id IN ('', :session_id)" in ora_async_cfg.captured[-1][0]
     await ora_async_art.list_artifact_keys("app", "u1", session_id=None)
     assert "session_id = ''" in ora_async_cfg.captured[-1][0]
 
-    duck_fail_sync = DuckDBSyncADKMemoryStore(cast(DuckDBSyncConfig, _StubSyncCfg([], fail_sql="match_bm25")))
+    duck_fail_sync = DuckDBSyncADKMemoryStore(cast("DuckDBSyncConfig", _StubSyncCfg([], fail_sql="match_bm25")))
     with pytest.raises(RuntimeError, match="fts engine failure"):
         duck_fail_sync.search_entries("needle", "app", "u1")
 
-    duck_fail_async = DuckDBAsyncADKMemoryStore(cast(DuckDBAsyncConfig, _StubAsyncCfg([], fail_sql="match_bm25")))
+    duck_fail_async = DuckDBAsyncADKMemoryStore(cast("DuckDBAsyncConfig", _StubAsyncCfg([], fail_sql="match_bm25")))
     with pytest.raises(RuntimeError, match="fts engine failure"):
         await duck_fail_async.search_entries("needle", "app", "u1")
 
-    sqlite_fail_sync = SQLiteSyncADKMemoryStore(cast(SQLiteSyncConfig, _StubSyncCfg([], fail_sql="MATCH")))
+    sqlite_fail_sync = SQLiteSyncADKMemoryStore(cast("SQLiteSyncConfig", _StubSyncCfg([], fail_sql="MATCH")))
     with pytest.raises(RuntimeError, match="fts engine failure"):
         sqlite_fail_sync.search_entries("needle", "app", "u1")
 
-    sqlite_fail_async = SQLiteAsyncADKMemoryStore(cast(SQLiteAsyncConfig, _StubAsyncCfg([], fail_sql="MATCH")))
+    sqlite_fail_async = SQLiteAsyncADKMemoryStore(cast("SQLiteAsyncConfig", _StubAsyncCfg([], fail_sql="MATCH")))
     with pytest.raises(RuntimeError, match="fts engine failure"):
         await sqlite_fail_async.search_entries("needle", "app", "u1")
 

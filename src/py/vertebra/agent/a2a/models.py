@@ -401,7 +401,7 @@ class AgentCard(FrozenCamelizedStruct, frozen=True, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize AgentCard to a camelCase Python dictionary."""
-        card = cast(dict[str, Any], decode_json(encode_json_bytes(self)))
+        card = cast("dict[str, Any]", decode_json(encode_json_bytes(self)))
         card.setdefault("version", self.version)
         for interface in card.get("supportedInterfaces", ()):
             if interface.get("tenant") is None:

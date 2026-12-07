@@ -622,7 +622,7 @@ async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() ->
             response = await client.post(
                 "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
             )
-            return cast(dict[str, Any], response.json())
+            return cast("dict[str, Any]", response.json())
 
         assert (await client.get("/.well-known/mcp.json")).json()["skills"] == ["guide"]
         uri = "skill://guide/SKILL.md"

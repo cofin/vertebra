@@ -795,7 +795,7 @@ def test_replication_pre_dial_validations_and_no_loop() -> None:
                     with pytest.raises(ValueError):
                         await direct.open_replication("vtb_slot", "vtb_pub", start_lsn=bad_lsn)
                 with pytest.raises(TypeError):
-                    await direct.open_replication("vtb_slot", "vtb_pub", reconnect=cast(Any, 1))
+                    await direct.open_replication("vtb_slot", "vtb_pub", reconnect=cast("Any", 1))
                 for bad_ident in ("", "a" * 64, "bad\x00ident", "bad\nident"):
                     with pytest.raises(DataError):
                         await direct.replication_identity(bad_ident, "vtb_pub")

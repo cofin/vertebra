@@ -1425,7 +1425,7 @@ class A2AService(StreamHostMixin):
         entry = self._recent_events.get(id(frame))
         if entry is not None and entry[0] is frame:
             return entry[1]
-        return cast(A2ATaskUpdate, decode_json(frame.data, type=A2ATaskUpdate))
+        return cast("A2ATaskUpdate", decode_json(frame.data, type=A2ATaskUpdate))
 
     def _close_stream(self, task_id: str) -> None:
         """Release an evicted task's replay buffer and its hub topics."""
@@ -1505,7 +1505,7 @@ HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire"
 
 def serialize_struct(obj: Any) -> dict[str, Any]:
     """Serialize msgspec Struct to a standard Python dictionary."""
-    return cast(dict[str, Any], decode_json(encode_json_bytes(obj)))
+    return cast("dict[str, Any]", decode_json(encode_json_bytes(obj)))
 
 
 _EVENT_MEMO_SIZE = 1024
