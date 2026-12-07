@@ -33,8 +33,9 @@ except ImportError as exc:
 
 
 def create_sqlspec_queue_config(
-    sqlspec_config: Any,
+    sqlspec_config: Any = None,
     *,
+    sqlspec: Any = None,
     channels_backend: Any = None,
     queue_table_name: str = "queue_task",
     event_history_table_name: str = "queue_task_event_history",
@@ -86,12 +87,13 @@ def create_sqlspec_queue_config(
         history=history,
     )
 
-    if queue_store_class is not None:
-        with contextlib.suppress(AttributeError, TypeError):
-            sqlspec_config.queue_store_class = queue_store_class
-    if events_store_class is not None:
-        with contextlib.suppress(AttributeError, TypeError):
-            sqlspec_config.events_store_class = events_store_class
+    if sqlspec_config is not None:
+        if queue_store_class is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                sqlspec_config.queue_store_class = queue_store_class
+        if events_store_class is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                sqlspec_config.events_store_class = events_store_class
 
     backend_kwargs: dict[str, Any] = {
         "sqlspec_config": sqlspec_config,
@@ -104,6 +106,8 @@ def create_sqlspec_queue_config(
         "migration_mode": migration_mode,
         "event_history_extra_columns": event_history_extra_columns,
     }
+    if sqlspec is not None:
+        backend_kwargs["sqlspec"] = sqlspec
     if terminal_ttl is not None:
         backend_kwargs["terminal_ttl"] = terminal_ttl
     if heartbeat_pool_config is not None:
@@ -111,6 +115,9 @@ def create_sqlspec_queue_config(
     if column_map is not None:
         backend_kwargs["column_map"] = dict(column_map)
     if native_json_columns is not None:
+        if isinstance(native_json_columns, (str, bytes, bytearray)):
+            msg = "native_json_columns must be an iterable of column names, not a bare string or bytes"
+            raise TypeError(msg)
         backend_kwargs["native_json_columns"] = frozenset(native_json_columns)
 
     backend_config = sqlspec_backend_mod.SQLSpecBackendConfig(**backend_kwargs)

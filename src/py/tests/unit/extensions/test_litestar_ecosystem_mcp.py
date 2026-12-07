@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 import litestar_mcp
 import pytest
 from litestar import Litestar, get
+from litestar.exceptions import ImproperlyConfiguredException
 from litestar.testing import TestClient
 from litestar_mcp import MCPConfig as LitestarMCPConfig
 from litestar_mcp import MCPSkillsConfig as LitestarMCPSkillsConfig
+from litestar_queues import QueuePlugin, WorkerConfig
 
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -24,6 +26,8 @@ from vertebra.extensions.litestar.mcp import (
     create_mcp_plugin,
     create_shm_mcp_task_config,
 )
+from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
+from vertebra.framework.di import DIRegistry
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
@@ -649,14 +653,7 @@ def test_agent_protocol_mount_refuses_nested_litestar_route_claim() -> None:
 
 def test_mcp_tasks_in_process_executor_with_queue_dependency_provider() -> None:
     """Verify explicit in_process task executor avoids QueueTaskExecutor clash with task_dependency_provider."""
-    from litestar.exceptions import ImproperlyConfiguredException
-    from litestar_queues import QueuePlugin, WorkerConfig
-
-    from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
-    from vertebra.framework.di import DIRegistry
-
     in_process_task_cfg = create_shm_mcp_task_config(executor="in_process")
-    assert getattr(in_process_task_cfg, "_disable_auto_executor", False) is True
     assert in_process_task_cfg.executor is None
 
     provider = DITaskDependencyProvider(DIRegistry())
@@ -687,3 +684,12 @@ def test_mcp_tasks_in_process_executor_with_queue_dependency_provider() -> None:
     mcp_plugin_default = create_mcp_plugin(name="Default Executor MCP", enable_tasks=True)
     with pytest.raises(ImproperlyConfiguredException, match="task_dependency_provider"):
         Litestar(route_handlers=[ping], plugins=[queue_plugin_default, mcp_plugin_default])
+
+
+def test_create_mcp_plugin_rejects_config_and_task_executor_together() -> None:
+    """Verify create_mcp_plugin raises ValueError when both config and task_executor are supplied."""
+    with pytest.raises(ValueError, match="task_executor"):
+        create_mcp_plugin(
+            config=LitestarMCPConfig(name="Explicit Config MCP", tasks=False),
+            task_executor="in_process",
+        )

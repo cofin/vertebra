@@ -431,10 +431,17 @@ async def test_ingress_identity_trusted_proxies_san_boundary_and_xfcc_parsing() 
 
 
 def test_jwt_mechanism_header_credential_defaults_and_overrides() -> None:
-    """JWT mechanism defaults header_credential to not session_capable and respects explicit overrides."""
+    """JWT mechanism defaults header_credential based on session/cookie mode and respects explicit overrides."""
     default_mech = create_jwt_authentication_mechanism(TEST_SECRET)
     assert default_mech.session_capable is False
     assert default_mech.header_credential is True
+
+    cookie_mech = create_jwt_authentication_mechanism(
+        TEST_SECRET,
+        security_scheme=SecurityScheme(type="apiKey", name="jwt", security_scheme_in="cookie"),
+    )
+    assert cookie_mech.session_capable is False
+    assert cookie_mech.header_credential is False
 
     session_mech = create_jwt_authentication_mechanism(TEST_SECRET, session_capable=True)
     assert session_mech.session_capable is True
@@ -449,10 +456,17 @@ def test_jwt_mechanism_header_credential_defaults_and_overrides() -> None:
 
 
 def test_ingress_mechanism_header_credential_defaults_and_overrides() -> None:
-    """Ingress identity mechanism defaults header_credential to not session_capable and respects explicit overrides."""
+    """Ingress identity mechanism defaults header_credential to False and allows explicit service-mesh opt-in."""
     default_mech = create_ingress_identity_mechanism(trusted_san_prefixes=("spiffe://",))
     assert default_mech.session_capable is False
-    assert default_mech.header_credential is True
+    assert default_mech.header_credential is False
+
+    explicit_true = create_ingress_identity_mechanism(
+        trusted_san_prefixes=("spiffe://",),
+        header_credential=True,
+    )
+    assert explicit_true.session_capable is False
+    assert explicit_true.header_credential is True
 
     session_mech = create_ingress_identity_mechanism(trusted_san_prefixes=("spiffe://",), session_capable=True)
     assert session_mech.session_capable is True

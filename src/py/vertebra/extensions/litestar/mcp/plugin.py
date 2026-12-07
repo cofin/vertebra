@@ -52,6 +52,9 @@ def create_mcp_plugin(
         }.issubset(supported)
     ):
         raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.22.0")
+    if config is not None and task_executor is not None:
+        msg = "Cannot pass both config and task_executor to create_mcp_plugin"
+        raise ValueError(msg)
     resolved = (
         config
         if config is not None

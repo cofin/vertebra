@@ -156,7 +156,11 @@ def test_validate_strict_audiences_invalid(raw: Any) -> None:
 
 
 def test_frozen_dict_prevents_mutation_and_serializes_directly() -> None:
-    """FrozenDict raises TypeError on item/attribute mutation or re-init and encodes natively with msgspec and json."""
+    """FrozenDict encodes natively with msgspec/json, preserves subclass copy/fromkeys, and unpickles immutable."""
+
+    class _SubFrozenDict[K, V](FrozenDict[K, V]):
+        pass
+
     empty: FrozenDict[str, int] = FrozenDict()
     frozen: FrozenDict[str, int] = FrozenDict({"a": 1, "b": 2})
 
@@ -175,36 +179,76 @@ def test_frozen_dict_prevents_mutation_and_serializes_directly() -> None:
     assert FrozenDict.from_mapping(None) == {}
     assert FrozenDict.from_mapping(empty) is empty
     assert FrozenDict.from_mapping(frozen) is frozen
-    assert pickle.loads(pickle.dumps(frozen)) == frozen
 
-    for instance in (empty, frozen):
-        target: Any = instance
-        with pytest.raises(TypeError):
-            instance["c"] = 3
-        with pytest.raises(TypeError):
-            del instance["a"]
-        with pytest.raises(TypeError):
-            instance.clear()
-        with pytest.raises(TypeError):
-            instance.pop("a")
-        with pytest.raises(TypeError):
-            instance.popitem()
-        with pytest.raises(TypeError):
-            instance.setdefault("c", 3)
-        with pytest.raises(TypeError):
-            instance.update({"c": 3})
-        with pytest.raises(TypeError):
-            instance |= {"c": 3}
-        with pytest.raises(TypeError):
-            target.__init__({"z": 9})
-        with pytest.raises(TypeError):
-            target.extra = 1
-        with pytest.raises(TypeError):
-            target._initialized = False
-        with pytest.raises(TypeError):
-            del target._initialized
-        with pytest.raises(TypeError):
-            del target.extra
+    unpickled = pickle.loads(pickle.dumps(frozen))
+    assert isinstance(unpickled, FrozenDict)
+    assert unpickled == frozen
+    with pytest.raises(TypeError):
+        unpickled["c"] = 3
+
+    sub = _SubFrozenDict({"a": 1})
+    sub_copy = sub.copy()
+    assert type(sub_copy) is _SubFrozenDict
+    assert sub_copy == sub
+    with pytest.raises(TypeError):
+        sub_copy["b"] = 2
+
+    from_keys_default = FrozenDict.fromkeys(("x", "y"))
+    assert type(from_keys_default) is FrozenDict
+    assert from_keys_default == {"x": None, "y": None}
+    with pytest.raises(TypeError):
+        from_keys_default["z"] = 1
+
+    from_keys_valued = FrozenDict.fromkeys(("x", "y"), 42)
+    assert type(from_keys_valued) is FrozenDict
+    assert from_keys_valued == {"x": 42, "y": 42}
+    with pytest.raises(TypeError):
+        from_keys_valued["x"] = 0
+
+    sub_from_keys = _SubFrozenDict.fromkeys(("x",), 7)
+    assert type(sub_from_keys) is _SubFrozenDict
+    assert sub_from_keys == {"x": 7}
+    with pytest.raises(TypeError):
+        sub_from_keys["y"] = 8
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"a": 1, "b": 2}, id="populated"),
+    ],
+)
+def test_frozen_dict_rejects_mutations(initial: dict[str, int]) -> None:
+    """FrozenDict raises TypeError on all item, attribute, and re-initialization mutations."""
+    instance: FrozenDict[str, int] = FrozenDict(initial)
+    target: Any = instance
+    with pytest.raises(TypeError):
+        instance["c"] = 3
+    with pytest.raises(TypeError):
+        del instance["a"]
+    with pytest.raises(TypeError):
+        instance.clear()
+    with pytest.raises(TypeError):
+        instance.pop("a")
+    with pytest.raises(TypeError):
+        instance.popitem()
+    with pytest.raises(TypeError):
+        instance.setdefault("c", 3)
+    with pytest.raises(TypeError):
+        instance.update({"c": 3})
+    with pytest.raises(TypeError):
+        instance |= {"c": 3}
+    with pytest.raises(TypeError):
+        target.__init__({"z": 9})
+    with pytest.raises(TypeError):
+        target.extra = 1
+    with pytest.raises(TypeError):
+        target._initialized = False
+    with pytest.raises(TypeError):
+        del target._initialized
+    with pytest.raises(TypeError):
+        del target.extra
 
 
 @pytest.mark.parametrize(

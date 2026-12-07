@@ -68,7 +68,7 @@ if TYPE_CHECKING:
         SHMQueueBackend,
         SHMQueueBackendConfig,
     )
-    from vertebra.framework.di import DependencyKey
+    from vertebra.framework.di import DependencyBinding, DependencyKey
 
 __all__ = (
     "DITaskDependencyProvider",
@@ -612,11 +612,15 @@ class StoreQueueBackend(BaseQueueBackend):
             if statuses is not None
             else _STORE_STATUS_ORDER
         )
-        fetch_limit = max(resolved_offset + resolved_limit, 1000)
+        initial_limit = max(resolved_offset + resolved_limit, 1000)
         matched: list[QueuedTaskRecord] = []
         seen_ids: set[UUID] = set()
         for store_status in store_statuses:
-            entries = await self._store.list_entries(queue, status=store_status, limit=fetch_limit)
+            entries = await self._list_all_store_entries(
+                queue,
+                store_status=store_status,
+                initial_limit=initial_limit,
+            )
             for entry in entries:
                 record = _entry_to_record(entry, store_status=store_status)
                 if record.id in seen_ids:
@@ -889,6 +893,24 @@ class StoreQueueBackend(BaseQueueBackend):
             if _inspect.isawaitable(res):
                 await res
 
+    async def _list_all_store_entries(
+        self,
+        queue: str | None,
+        *,
+        store_status: str,
+        initial_limit: int,
+    ) -> list[QueueEntry]:
+        """Fetch all entries for a status bucket by doubling the fetch limit until exhausted."""
+        fetch_limit = max(initial_limit, 1000)
+        previous_count = -1
+        while True:
+            entries = await self._store.list_entries(queue, status=store_status, limit=fetch_limit)
+            entry_count = len(entries)
+            if entry_count < fetch_limit or entry_count <= previous_count:
+                return entries
+            previous_count = entry_count
+            fetch_limit *= 2
+
     async def _get_entry_status(self, job_id: str) -> str | None:
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
@@ -933,11 +955,8 @@ class DITaskDependencyProvider:
 
     def dependency_parameter_names(self, task: Any) -> frozenset[str]:
         """Return parameter names resolved by this DI provider for a queue task."""
-        fn = _extract_task_callable(task)
-        if fn is None:
-            return frozenset()
-        bindings = inspect_callable_bindings(fn, di_plugins=self._di_registry.di_plugins)
-        return frozenset(binding.name for binding in bindings if not binding.is_variadic and binding.marker is not None)
+        bindings = _inspect_task_dependency_bindings(task, di_plugins=self._di_registry.di_plugins)
+        return frozenset(binding.name for binding in bindings)
 
     async def open(self) -> None:
         """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
@@ -1282,22 +1301,53 @@ def _extract_task_callable(task: Any) -> Any:
     return None
 
 
+def _inspect_task_dependency_bindings(
+    task: Any,
+    *,
+    di_plugins: Sequence[Any],
+) -> tuple[DependencyBinding, ...]:
+    """Inspect explicit Dependency-marked parameters for a task, rejecting positional-only ones."""
+    fn = _extract_task_callable(task)
+    if fn is None:
+        return ()
+
+    bindings = inspect_callable_bindings(fn, di_plugins=di_plugins)
+    marked = tuple(binding for binding in bindings if not binding.is_variadic and binding.marker is not None)
+    if not marked:
+        return ()
+
+    try:
+        signature = _inspect.signature(fn)
+    except (TypeError, ValueError):
+        signature = None
+
+    if signature is not None:
+        task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+        for binding in marked:
+            param = signature.parameters.get(binding.name)
+            if param is not None and param.kind is _inspect.Parameter.POSITIONAL_ONLY:
+                msg = (
+                    f"Task {task_name!r} parameter {binding.name!r} "
+                    "cannot use a Dependency marker on a positional-only parameter"
+                )
+                raise DIRegistrationError(msg)
+
+    return marked
+
+
 async def _resolve_task_dependencies(
     task: Any,
     task_registry: DIRegistry,
     active_ctx: DIContext,
 ) -> dict[str, Any]:
     """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
-    fn = _extract_task_callable(task)
-    if fn is None:
+    bindings = _inspect_task_dependency_bindings(task, di_plugins=task_registry.di_plugins)
+    if not bindings:
         return {}
 
+    fn = _extract_task_callable(task)
     deps: dict[str, Any] = {}
-    bindings = inspect_callable_bindings(fn, di_plugins=task_registry.di_plugins)
     for binding in bindings:
-        if binding.is_variadic or binding.marker is None:
-            continue
-
         dep_key = binding.dependency_key
         if dep_key is None:
             if binding.has_default:

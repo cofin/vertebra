@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, NoReturn, Self
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NoReturn, Self, overload
 from urllib.parse import urlsplit
 
 __all__ = (
@@ -53,9 +53,22 @@ class FrozenDict[K, V](dict[K, V]):
     update = _reject_mutation
     __ior__ = _reject_mutation
 
-    def copy(self) -> FrozenDict[K, V]:
-        """Return a shallow immutable copy of this mapping."""
-        return FrozenDict(self)
+    def copy(self) -> Self:
+        """Return a shallow immutable copy preserving the concrete FrozenDict type."""
+        return type(self)(self)
+
+    @overload
+    @classmethod
+    def fromkeys[FK](cls, iterable: Iterable[FK], value: None = None, /) -> FrozenDict[FK, Any | None]: ...
+
+    @overload
+    @classmethod
+    def fromkeys[FK, FV](cls, iterable: Iterable[FK], value: FV, /) -> FrozenDict[FK, FV]: ...
+
+    @classmethod
+    def fromkeys(cls, iterable: Iterable[Any], value: Any = None, /) -> FrozenDict[Any, Any]:
+        """Construct an immutable FrozenDict with keys from iterable and values set to value."""
+        return cls(dict.fromkeys(iterable, value))
 
     def __repr__(self) -> str:
         """Return a developer-readable representation distinguishing FrozenDict from dict."""

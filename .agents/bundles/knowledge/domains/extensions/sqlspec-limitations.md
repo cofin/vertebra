@@ -1,7 +1,7 @@
 ---
 type: Knowledge
 title: SQLSpec Adapter, Proxy & Store Limitations
-description: Operational boundaries for SQLSpec 0.74.1+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, ADK extras, and TxEventQ acknowledgment.
+description: Operational boundaries for SQLSpec 0.75.0+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, ADK extras, and TxEventQ acknowledgment.
 status: stable
 tags:
   - domains
@@ -34,7 +34,7 @@ sources:
     title: BaseSyncDriver and BaseAsyncDriver native cursor dispatch and statement config pass-through
   - id: src-pyproject
     resource: pyproject.toml
-    title: SQLSpec >=0.74.1 PyPI dependency floor without upstream git pins
+    title: SQLSpec >=0.75.0 PyPI dependency floor without upstream git pins
   - id: src-sqlspec-mysql-dict
     resource: src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
     title: MySQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.mysql.dictionary
@@ -92,7 +92,7 @@ sources:
 
 <!-- truth: start -->
 - **Native Cursor & Cache-Hit Seam**: `BaseSyncDriver.with_cursor` and `BaseAsyncDriver.with_cursor` yield the engine's native cursor so a SQLSpec cache hit performs one native `execute`; SQL and parameters pass through unchanged, and extra value conversions live in statement-config type converters [^src-sqlspec-driver].
-- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.74.1"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
+- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.75.0"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
 - **Data Dictionaries & ADK**: All eight adapters subclass both sync and async upstream `sqlspec.data_dictionary.dialects.<dialect>.dictionary` classes [^src-sqlspec-mysql-dict] [^src-sqlspec-pg-dict]. Shared ADK bases in `_adk/` and adapter `adk/` packages provide no fallback stores and require the app-installed `google-adk` via `ensure_module` [^src-sqlspec-adk] [^src-sqlspec-postgres-adk].
 - **Oracle Sessionless Gap & TxEventQ**: `vertebra._oracle` lacks native sessionless transaction FFI hooks, so `OracleSyncDriver` / `OracleAsyncDriver` raise `DialectNotSupportedError` on sessionless calls against `vertebra._oracle` [^src-sqlspec-oracle-driver]. `Oracle*EventsBackend` commits `DBMS_AQ.DEQUEUE` on dequeue and re-publishes on `nack()` [^src-sqlspec-oracle-events].
 - **Session Reset Bounds (`reset_session_on_release=True`)**: BigQuery skips stateless REST connections and calls `BQ.ABORT_SESSION` only when a `session_id` exists; Spanner clears only local transaction flags; DuckDB drops temporary objects/non-baseline catalogs and restores pragmas; MSSQL executes `EXEC sp_reset_connection` as a T-SQL batch rather than setting a TDS packet flag [^src-sqlspec-bigquery-typing] [^src-sqlspec-spanner-typing] [^src-sqlspec-duckdb-typing] [^src-sqlspec-mssql-typing].
@@ -129,7 +129,7 @@ sources:
 - **Connector Retries & Replica Cloud Auth**: PostgreSQL ([`postgres/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py)[^src-sqlspec-postgres-config]), MySQL ([`mysql/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py)[^src-sqlspec-mysql-config]), and MSSQL configs forward `connector_retry_*` into Python Cloud SQL/AlloyDB dialers (Rust `vertebra-postgres` `CloudConnector` issues a single bounded request within the connect deadline). `derive_pool` preserves `token_provider` and CA bundles (`ca_pem` on PG, `ssl_ca` on MySQL unless overridden in the replica URL). Distinct AWS replica endpoints require explicit SigV4 `token_provider` overrides because SigV4 binds one `endpoint_host:port`. In PEP 249 `connect_args` ([`dbapi/_sync.py`](../../../../../src/py/vertebra/db/dbapi/_sync.py)[^src-dbapi-sync]), PG `ca_pem` and MySQL `ssl_ca` accept `str`, while MSSQL `ca_pem` requires `bytes`.
 
 [^src-sqlspec-driver]: `src/py/vertebra/extensions/sqlspec/_driver/base.py` — `BaseSyncDriver` and `BaseAsyncDriver` native cursor dispatch and statement config pass-through.
-[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.74.1` PyPI dependency floor without upstream git pins.
+[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.75.0` PyPI dependency floor without upstream git pins.
 [^src-sqlspec-mysql-dict]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py` — MySQL data dictionary subclassing `sqlspec.data_dictionary.dialects.mysql.dictionary`.
 [^src-sqlspec-pg-dict]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py` — PostgreSQL data dictionary subclassing `sqlspec.data_dictionary.dialects.postgres.dictionary`.
 [^src-sqlspec-oracle-driver]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py` — Oracle SQLSpec driver sessionless transaction FFI checks.

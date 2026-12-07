@@ -41,6 +41,7 @@ from vertebra.extensions.litestar.queues import (
 )
 from vertebra.framework.di import (
     DIContext,
+    DIRegistrationError,
     DIRegistry,
     MissingProviderError,
     NamedDependency,
@@ -1569,33 +1570,101 @@ async def test_di_task_dependency_provider_parameter_exclusion_and_execution() -
         }
 
 
+def _install_monotonic_backend_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch queues.backend.datetime with a strictly increasing UTC clock."""
+    base = datetime.now(UTC)
+    tick = 0
+
+    class _MonotonicDatetime:
+        @staticmethod
+        def now(tz: Any = None) -> datetime:
+            nonlocal tick
+            tick += 1
+            current = base + timedelta(milliseconds=tick)
+            return current if tz is None else current.astimezone(tz)
+
+        @staticmethod
+        def fromtimestamp(timestamp: float, tz: Any = None) -> datetime:
+            return datetime.fromtimestamp(timestamp, tz=tz)
+
+    monkeypatch.setattr("vertebra.extensions.litestar.queues.backend.datetime", _MonotonicDatetime)
+
+
+def _install_monotonic_shm_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch queues.shm_backend._utc_now with a strictly increasing UTC clock."""
+    base = datetime.now(UTC)
+    tick = 0
+
+    def _next_utc() -> datetime:
+        nonlocal tick
+        tick += 1
+        return base + timedelta(milliseconds=tick)
+
+    monkeypatch.setattr("vertebra.extensions.litestar.queues.shm_backend._utc_now", _next_utc)
+
+
 @pytest.mark.anyio
-async def test_store_queue_backend_list_tasks_filters_and_pagination() -> None:
+async def test_di_task_dependency_provider_rejects_positional_only_dependency() -> None:
+    """Verify DITaskDependencyProvider rejects positional-only Dependency parameters and accepts regular ones."""
+    cfg = _QueueTestConfigService("VertebraQueues")
+    registry = DIRegistry([Provider.value(cfg, key="config")])
+    provider = DITaskDependencyProvider(registry)
+
+    def positional_dep_task(config: NamedDependency[_QueueTestConfigService], /) -> str:
+        return config.app_name
+
+    def positional_arg_with_kw_dep_task(
+        order_id: str,
+        /,
+        config: NamedDependency[_QueueTestConfigService],
+    ) -> str:
+        return f"{order_id}:{config.app_name}"
+
+    bad_task = MagicMock()
+    bad_task.name = "positional_dep_task"
+    bad_task.fn = positional_dep_task
+    record_mock = MagicMock()
+    record_mock.id = uuid4()
+
+    with pytest.raises(DIRegistrationError, match="positional-only"):
+        provider.dependency_parameter_names(bad_task)
+
+    with pytest.raises(DIRegistrationError, match="positional-only"):
+        async with provider(bad_task, record_mock, context=None):
+            pass
+
+    ok_task = MagicMock()
+    ok_task.name = "positional_arg_with_kw_dep_task"
+    ok_task.fn = positional_arg_with_kw_dep_task
+    assert provider.dependency_parameter_names(ok_task) == frozenset({"config"})
+    async with provider(ok_task, record_mock, context=None) as resolved:
+        assert resolved == {"config": cfg}
+    await provider.close()
+
+
+@pytest.mark.anyio
+async def test_store_queue_backend_list_tasks_filters_and_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify StoreQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
+    _install_monotonic_backend_clock(monkeypatch)
     store = InMemoryAsyncQueueStore()
     backend = StoreQueueBackend(store=store)
     service = QueueService(QueueConfig(worker=WorkerConfig(placement="external")), queue_backend=backend)
 
     rec_pending = await backend.enqueue("task.alpha", queue="q-a", key="key-pending")
-    await asyncio.sleep(0.002)
     rec_scheduled = await backend.enqueue(
         "task.alpha",
         queue="q-a",
         key="key-sched",
         scheduled_at=datetime.now(UTC) + timedelta(minutes=10),
     )
-    await asyncio.sleep(0.002)
     rec_running = await backend.enqueue("task.beta", queue="q-b", key="key-run")
     assert await backend.claim_task(rec_running.id) is not None
-    await asyncio.sleep(0.002)
     rec_completed = await backend.enqueue("task.alpha", queue="q-a", key="key-done")
     assert await backend.claim_task(rec_completed.id) is not None
     assert await backend.complete_task(rec_completed.id, result="ok") is not None
-    await asyncio.sleep(0.002)
     rec_failed = await backend.enqueue("task.beta", queue="q-b", key="key-fail")
     assert await backend.claim_task(rec_failed.id) is not None
     assert await backend.fail_task(rec_failed.id, error="boom", retry=False) is not None
-    await asyncio.sleep(0.002)
     rec_cancelled = await backend.enqueue("task.gamma", queue="q-a", key="key-cancel")
     assert await backend.cancel_task(rec_cancelled.id) is True
 
@@ -1664,27 +1733,77 @@ async def test_store_queue_backend_list_tasks_filters_and_pagination() -> None:
 
 
 @pytest.mark.anyio
-async def test_shm_queue_backend_list_tasks_filters_and_pagination() -> None:
+async def test_store_queue_backend_list_tasks_handles_over_1000_entries_in_single_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify StoreQueueBackend.list_tasks adaptively fetches past 1,000 oldest-first entries without truncation."""
+    _install_monotonic_backend_clock(monkeypatch)
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    future_at = datetime.now(UTC) + timedelta(hours=1)
+
+    records = []
+    for idx in range(1050):
+        task_name = "task.late_target" if idx in {1015, 1040} else "task.bulk"
+        scheduled_at = future_at if idx in {1020, 1035} else None
+        records.append(await backend.enqueue(task_name, queue="q-bulk", scheduled_at=scheduled_at))
+
+    newest_page = await backend.list_tasks(limit=25, offset=0)
+    assert newest_page.total == 1050
+    assert newest_page.has_more is True
+    assert [item.id for item in newest_page.items] == [rec.id for rec in reversed(records[-25:])]
+
+    by_name = await backend.list_tasks(task_name="task.late_target")
+    assert by_name.total == 2
+    assert [item.id for item in by_name.items] == [records[1040].id, records[1015].id]
+
+    by_scheduled = await backend.list_tasks(status="scheduled")
+    assert by_scheduled.total == 2
+    assert [item.id for item in by_scheduled.items] == [records[1035].id, records[1020].id]
+
+    class _CappedStore(InMemoryAsyncQueueStore):
+        def __init__(self, inner: InMemoryAsyncQueueStore, cap: int) -> None:
+            super().__init__()
+            self._inner = inner
+            self._cap = cap
+            self.limits_seen: list[int] = []
+
+        async def list_entries(
+            self,
+            queue: str | None = None,
+            *,
+            status: str | None = "ready",
+            limit: int = 100,
+        ) -> list[QueueEntry]:
+            self.limits_seen.append(limit)
+            return await self._inner.list_entries(queue, status=status, limit=min(limit, self._cap))
+
+    capped_store = _CappedStore(store, cap=1000)
+    capped_backend = StoreQueueBackend(store=capped_store)
+    capped_page = await capped_backend.list_tasks(status="pending", limit=10, offset=0)
+    assert capped_page.total == 1000
+    assert capped_store.limits_seen == [1000, 2000]
+
+
+@pytest.mark.anyio
+async def test_shm_queue_backend_list_tasks_filters_and_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify SHMQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
+    _install_monotonic_shm_clock(monkeypatch)
     ring_name = f"vertebra-list-tasks-ring-{uuid4().hex}"
     backend = SHMQueueBackend(ring_name=ring_name)
     try:
         rec_pending = await backend.enqueue("task.alpha", queue="q-a", key="shm-pending")
-        await asyncio.sleep(0.002)
         rec_scheduled = await backend.enqueue(
             "task.alpha",
             queue="q-a",
             key="shm-sched",
             scheduled_at=datetime.now(UTC) + timedelta(minutes=10),
         )
-        await asyncio.sleep(0.002)
         rec_running = await backend.enqueue("task.beta", queue="q-b", key="shm-run")
         assert await backend.claim_task(rec_running.id) is not None
-        await asyncio.sleep(0.002)
         rec_completed = await backend.enqueue("task.alpha", queue="q-a", key="shm-done")
         assert await backend.claim_task(rec_completed.id) is not None
         assert await backend.complete_task(rec_completed.id, result="ok") is not None
-        await asyncio.sleep(0.002)
         rec_cancelled = await backend.enqueue("task.gamma", queue="q-b", key="shm-cancel")
         assert await backend.cancel_task(rec_cancelled.id) is True
 
@@ -1746,8 +1865,10 @@ def test_create_sqlspec_queue_config_forwards_016_options() -> None:
     heartbeat_cfg.driver_features = {}
 
     extra_col = EventHistoryExtraColumn(name="tenant_id", source="tenant_id", indexed=True)
+    sqlspec_instance = MagicMock()
     cfg = create_sqlspec_queue_config(
         sqlspec_config=primary_cfg,
+        sqlspec=sqlspec_instance,
         migration_mode="versioned",
         terminal_ttl=3600.0,
         heartbeat_pool_config=heartbeat_cfg,
@@ -1758,6 +1879,7 @@ def test_create_sqlspec_queue_config_forwards_016_options() -> None:
     )
 
     assert isinstance(cfg.queue_backend, SQLSpecBackendConfig)
+    assert cfg.queue_backend.sqlspec is sqlspec_instance
     assert cfg.queue_backend.migration_mode == "versioned"
     assert cfg.queue_backend.terminal_ttl == 3600.0
     assert cfg.queue_backend.heartbeat_pool_config is heartbeat_cfg
@@ -1766,3 +1888,17 @@ def test_create_sqlspec_queue_config_forwards_016_options() -> None:
     assert cfg.queue_backend.native_json_columns == frozenset({"metadata_json", "result_json"})
     assert cfg.execution_backends == {"local": "local"}
     assert cfg.resolved_execution_backends() == {"local": "local"}
+
+    sqlspec_only = create_sqlspec_queue_config(sqlspec=sqlspec_instance)
+    assert isinstance(sqlspec_only.queue_backend, SQLSpecBackendConfig)
+    assert sqlspec_only.queue_backend.sqlspec is sqlspec_instance
+    assert sqlspec_only.queue_backend.sqlspec_config is None
+
+    with pytest.raises(TypeError, match="native_json_columns"):
+        create_sqlspec_queue_config(sqlspec_config=primary_cfg, native_json_columns="metadata_json")
+
+    with pytest.raises(TypeError, match="native_json_columns"):
+        create_sqlspec_queue_config(
+            sqlspec_config=primary_cfg,
+            native_json_columns=cast("Any", b"metadata_json"),
+        )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import importlib
+import inspect
 import subprocess
 import sys
 import warnings
@@ -114,6 +115,7 @@ import vertebra.framework.procedures as vtb_procedures
 import vertebra.framework.queues as queues_mod
 import vertebra.framework.stores as stores_mod
 from vertebra.build.codegen import CodegenConfig, CodegenPlugin
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cli.plugin_registry import (
     CLIPluginProtocol,
     discover_entry_point_commands,
@@ -2047,8 +2049,41 @@ def test_advanced_alchemy_1130b5_and_sqlspec_0750_compatibility() -> None:
     assert str(bool_type.compile(dialect=ora19)) == "SMALLINT"
 
     assert alchemy_cache_mod.NO_VALUE is UPSTREAM_NO_VALUE
-    assert SyncCacheRegionProtocol is not None
-    assert AsyncCacheRegionProtocol is not None
+    sync_region: SyncCacheRegionProtocol = alchemy_cache_mod.SyncCacheRegion(SyncCacheStore("memory://"))
+    async_region = alchemy_cache_mod.AsyncCacheRegion(AsyncCacheStore("memory://"))
+    cache_ops = ("get", "get_or_create", "set", "delete", "invalidate")
+    for method_name in (*cache_ops, "configure"):
+        sync_proto_attr = getattr(SyncCacheRegionProtocol, method_name)
+        async_proto_attr = getattr(AsyncCacheRegionProtocol, method_name)
+        assert callable(sync_proto_attr)
+        assert callable(async_proto_attr)
+        sync_attr = getattr(sync_region, method_name)
+        assert callable(sync_attr)
+        assert inspect.iscoroutinefunction(sync_attr) is inspect.iscoroutinefunction(sync_proto_attr)
+        async_attr = getattr(async_region, method_name)
+        assert callable(async_attr)
+        if method_name in cache_ops:
+            assert inspect.iscoroutinefunction(async_attr) is inspect.iscoroutinefunction(async_proto_attr)
+    assert sync_region.configure("memory", expiration_time=60) is sync_region
+    assert sync_region.get("missing") is UPSTREAM_NO_VALUE
+    assert sync_region.get_or_create("k", lambda: "v") == "v"
+    assert sync_region.get("k") == "v"
+    sync_region.delete("k")
+    assert sync_region.get("k") is UPSTREAM_NO_VALUE
+
+    async def _verify_async_region() -> None:
+        assert async_region.configure("memory", expiration_time=60) is async_region
+        assert await async_region.get("missing") is UPSTREAM_NO_VALUE
+
+        async def _creator() -> str:
+            return "v"
+
+        assert await async_region.get_or_create("k", _creator) == "v"
+        assert await async_region.get("k") == "v"
+        await async_region.delete("k")
+        assert await async_region.get("k") is UPSTREAM_NO_VALUE
+
+    asyncio.run(_verify_async_region())
 
     with pytest.raises(RepositoryError) as stmt_exc, wrap_sqlalchemy_exception():
         raise SQLAlchemyStatementError(

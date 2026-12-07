@@ -231,7 +231,11 @@ class _JWTAuthenticationMechanismImpl:
             if security_scheme is not None
             else spec_mod.SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
         )
-        resolved_header_credential = not session_capable if header_credential is None else header_credential
+        resolved_header_credential = (
+            not session_capable and resolved_scheme.security_scheme_in != "cookie"
+            if header_credential is None
+            else header_credential
+        )
         sec_mod.AuthenticationMechanism.__init__(
             self,
             authenticator=authenticator,

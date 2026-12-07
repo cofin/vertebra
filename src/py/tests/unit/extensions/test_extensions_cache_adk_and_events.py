@@ -2146,12 +2146,20 @@ def test_adk_settings_rejects_malformed_non_mapping_extension_config(bad_value: 
         adk_settings(cast("Any", _CfgStub({"adk": bad_value})))
 
 
-def test_mysql_adk_memory_ddl_declares_longtext_content_column() -> None:
+@pytest.mark.parametrize(
+    ("config_cls", "store_cls"),
+    [
+        pytest.param(MySQLSyncConfig, MySQLSyncADKMemoryStore, id="sync"),
+        pytest.param(MySQLAsyncConfig, MySQLAsyncADKMemoryStore, id="async"),
+    ],
+)
+def test_mysql_adk_memory_ddl_declares_longtext_content_column(
+    config_cls: type[MySQLSyncConfig] | type[MySQLAsyncConfig],
+    store_cls: type[MySQLSyncADKMemoryStore] | type[MySQLAsyncADKMemoryStore],
+) -> None:
     """MySQL sync and async ADK memory DDL widen content_text to LONGTEXT NOT NULL."""
-    sync_cfg = MySQLSyncConfig(dsn="mysql://user:pass@127.0.0.1:3306/app", share_pool=False)
-    async_cfg = MySQLAsyncConfig(dsn="mysql://user:pass@127.0.0.1:3306/app", share_pool=False)
-
-    for store in (MySQLSyncADKMemoryStore(sync_cfg), MySQLAsyncADKMemoryStore(async_cfg)):
-        ddl = store._build_memory_table_ddl()
-        assert "content_text LONGTEXT NOT NULL" in ddl
-        assert "content_text TEXT NOT NULL" not in ddl
+    cfg = config_cls(dsn="mysql://user:pass@127.0.0.1:3306/app", share_pool=False)
+    store = store_cls(cast("Any", cfg))
+    ddl = store._build_memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in ddl
+    assert "content_text TEXT NOT NULL" not in ddl

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from litestar import Litestar, get
 from litestar.testing import TestClient
+from litestar_vite import TauriConfig, VitePlugin
+from litestar_vite import ViteConfig as LitestarViteConfig
 
 from vertebra.extensions.litestar.asyncapi import create_asyncapi_plugin
 from vertebra.extensions.litestar.htmx import create_htmx_plugin
@@ -34,9 +37,6 @@ def test_vite_client_path_and_aliases() -> None:
 
 def test_create_vite_plugin() -> None:
     """Verify create_vite_plugin constructs a slotted VitePlugin subclass with client_aliases."""
-    from litestar_vite import ViteConfig as LitestarViteConfig
-    from litestar_vite import VitePlugin
-
     plugin = create_vite_plugin()
     assert isinstance(plugin, VitePlugin)
     assert plugin.client_aliases == get_vertebra_client_vite_aliases()
@@ -178,10 +178,6 @@ def test_vite_static_before_request_hook_enforces_prefix_boundary() -> None:
 
 def test_create_vite_plugin_preserves_tauri_config() -> None:
     """Verify create_vite_plugin forwards TauriConfig cleanly on litestar-vite 0.35.0."""
-    from pathlib import Path
-
-    from litestar_vite import TauriConfig, VitePlugin
-
     tauri_cfg = TauriConfig(
         conf_path=Path("desktop/tauri.conf.json"),
         frontend_dist=Path("desktop-dist"),

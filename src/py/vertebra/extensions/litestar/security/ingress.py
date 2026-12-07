@@ -180,7 +180,12 @@ def create_ingress_identity_mechanism(
     session_capable: bool = False,
     header_credential: bool | None = None,
 ) -> AuthenticationMechanism[Any, Any, Any]:
-    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress."""
+    """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress.
+
+    ``header_credential`` defaults to ``False`` because proxy-injected mTLS/XFCC
+    headers are ambient on browser requests; service-mesh callers can opt in
+    explicitly with ``header_credential=True`` when ``session_capable=False``.
+    """
     mechanism_cls = cast("type[IngressIdentityMechanism]", __getattr__("IngressIdentityMechanism"))
     return mechanism_cls(
         trusted_san_prefixes=trusted_san_prefixes,
@@ -228,7 +233,7 @@ class _IngressIdentityMechanismImpl:
                 description="Trusted mTLS ingress client certificate identity",
             )
         )
-        resolved_header_credential = not session_capable if header_credential is None else header_credential
+        resolved_header_credential = False if header_credential is None else header_credential
         sec_mod.AuthenticationMechanism.__init__(
             self,
             authenticator=authenticator,
