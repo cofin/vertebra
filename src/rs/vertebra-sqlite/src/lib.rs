@@ -1,15 +1,17 @@
 //! Standalone SQLite 3.45+ PyO3 extension (`vertebra._sqlite`).
 
 pub mod arrow_bridge;
+pub mod broker;
+pub mod client;
 pub mod config;
+pub mod cursor;
 pub mod errors;
-pub mod py_client;
 pub mod value;
 pub mod worker;
 
-use py_client::{
-    AsyncSQLiteClient, AsyncSQLiteCursor, SyncSQLiteClient, SyncSQLiteCursor, broker_engine_capsule,
-};
+pub use broker::{SqliteBrokerBackend, broker_engine_capsule};
+pub use client::{AsyncSQLiteClient, SyncSQLiteClient};
+pub use cursor::{AsyncSQLiteCursor, SyncSQLiteCursor};
 use pyo3::prelude::*;
 pub use vertebra_db::py_broker::FREE_THREADED;
 
