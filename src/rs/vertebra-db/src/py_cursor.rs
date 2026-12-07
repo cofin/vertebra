@@ -190,6 +190,26 @@ impl BufferedCursorState {
         Ok(PyList::new(py, items)?.unbind())
     }
 
+    /// Return a cloned reference to the active PEP 249 `description` tuple, if any.
+    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.description.as_ref().map(|d| d.clone_ref(py))
+    }
+
+    /// Return the PEP 249 `rowcount` for the last executed statement (`-1` when unavailable).
+    pub const fn rowcount(&self) -> i64 {
+        self.rowcount
+    }
+
+    /// Return a cloned reference to the PEP 249 `lastrowid` value, if any.
+    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.lastrowid.as_ref().map(|v| v.clone_ref(py))
+    }
+
+    /// Return the PEP 249 `arraysize` default row count for `fetchmany`.
+    pub const fn arraysize(&self) -> usize {
+        self.arraysize
+    }
+
     /// Validate and update `arraysize` (`>= 1`).
     pub fn set_arraysize(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         match usize::try_from(value) {
@@ -387,6 +407,32 @@ where
     Ok(PyTuple::new(py, entries)?.unbind())
 }
 
+/// Convert rows of cells into Python tuples using a monomorphized per-cell conversion closure.
+pub fn rows_to_tuples<'py, Rows, Row, F>(
+    py: Python<'py>,
+    rows: Rows,
+    mut convert_cell: F,
+) -> PyResult<Vec<Py<PyTuple>>>
+where
+    Rows: IntoIterator<Item = Row>,
+    Row: IntoIterator,
+    F: FnMut(Python<'py>, Row::Item) -> PyResult<Py<PyAny>>,
+{
+    let iter = rows.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower);
+    for row in iter {
+        let row_iter = row.into_iter();
+        let (cell_lower, _) = row_iter.size_hint();
+        let mut cells = Vec::with_capacity(cell_lower);
+        for cell in row_iter {
+            cells.push(convert_cell(py, cell)?);
+        }
+        out.push(PyTuple::new(py, cells)?.unbind());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +443,7 @@ mod tests {
 
     use super::{
         AttachingExecutingGuard, BufferedCursorState, BufferedExecutingGuard, CursorResultState,
-        lock_state,
+        build_description_7tuple, lock_state, rows_to_tuples,
     };
 
     #[derive(Default)]
@@ -493,6 +539,106 @@ mod tests {
             assert!(!executing.load(Ordering::Acquire));
             assert!(lock_state(&state).cleared);
             assert_eq!(lock_state(&state).value, -1);
+        });
+    }
+
+    #[test]
+    fn buffered_cursor_state_pep249_getters_reflect_lifecycle() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut state = BufferedCursorState::new();
+            assert!(state.description(py).is_none());
+            assert_eq!(state.rowcount(), -1);
+            assert!(state.lastrowid(py).is_none());
+            assert_eq!(state.arraysize(), 1);
+
+            state.set_arraysize(py, 10).expect("set_arraysize");
+            assert_eq!(state.arraysize(), 10);
+
+            let desc = build_description_7tuple(py, [("id", None, Some(false))])
+                .expect("build_description_7tuple");
+            let lastrowid = 77_i64.into_pyobject(py).expect("i64").into_any().unbind();
+            let rows = rows_to_tuples(py, &[vec![1_i64]], |py, v| {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            })
+            .expect("rows_to_tuples");
+            state.store(Some(desc), rows, 1, Some(lastrowid));
+
+            assert_eq!(
+                state.description(py).expect("description").bind(py).len(),
+                1
+            );
+            assert_eq!(state.rowcount(), 1);
+            assert_eq!(
+                state
+                    .lastrowid(py)
+                    .expect("lastrowid")
+                    .bind(py)
+                    .extract::<i64>()
+                    .expect("extract i64"),
+                77
+            );
+
+            state.clear_result();
+            assert!(state.description(py).is_none());
+            assert_eq!(state.rowcount(), -1);
+            assert!(state.lastrowid(py).is_none());
+            assert_eq!(state.arraysize(), 10);
+        });
+    }
+
+    #[test]
+    fn rows_to_tuples_handles_borrowed_owned_empty_and_errors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let borrowed = vec![vec![1_i64, 2], vec![3, 4]];
+            let tuples = rows_to_tuples(py, &borrowed, |py, &v| {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            })
+            .expect("borrowed rows");
+            assert_eq!(tuples.len(), 2);
+            assert_eq!(
+                tuples[0].bind(py).extract::<(i64, i64)>().expect("row 0"),
+                (1, 2)
+            );
+            assert_eq!(
+                tuples[1].bind(py).extract::<(i64, i64)>().expect("row 1"),
+                (3, 4)
+            );
+
+            let owned = vec![vec!["a".to_owned()], Vec::new()];
+            let owned_tuples = rows_to_tuples(py, owned, |py, s| {
+                Ok(s.into_pyobject(py)?.into_any().unbind())
+            })
+            .expect("owned rows");
+            assert_eq!(owned_tuples.len(), 2);
+            assert_eq!(
+                owned_tuples[0]
+                    .bind(py)
+                    .get_item(0)
+                    .expect("cell 0")
+                    .extract::<String>()
+                    .expect("str"),
+                "a"
+            );
+            assert_eq!(owned_tuples[1].bind(py).len(), 0);
+
+            let empty: Vec<Vec<i64>> = Vec::new();
+            let empty_tuples = rows_to_tuples(py, &empty, |py, &v| {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            })
+            .expect("empty rows");
+            assert!(empty_tuples.is_empty());
+
+            let err = rows_to_tuples(py, &[vec![1_i64, -1]], |py, &v| {
+                if v < 0 {
+                    Err(PyRuntimeError::new_err("negative cell"))
+                } else {
+                    Ok(v.into_pyobject(py)?.into_any().unbind())
+                }
+            })
+            .expect_err("error propagates");
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
         });
     }
 }

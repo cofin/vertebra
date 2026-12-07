@@ -13,7 +13,7 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     AttachingExecutingGuard, BufferedCursorState, CursorResultState, build_description_7tuple,
-    lock_state,
+    lock_state, rows_to_tuples,
 };
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
@@ -113,7 +113,7 @@ impl CursorState {
             self.store(None, Vec::new(), rowcount, None);
         } else {
             let desc = describe_fields(py, &result.schema)?;
-            let rows = rows_to_tuples(py, result)?;
+            let rows = rows_to_tuples(py, &result.rows, cell_to_py)?;
             let rowcount = result
                 .num_dml_affected_rows
                 .unwrap_or_else(|| i64::try_from(rows.len()).unwrap_or(i64::MAX));
@@ -159,22 +159,6 @@ pub(crate) fn describe_fields(
         cols.push((field.name.as_str(), Some(type_code), null_ok));
     }
     build_description_7tuple(py, cols)
-}
-
-/// Convert every decoded row in a [`BigQueryQueryResult`] into a Python tuple once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    result: &BigQueryQueryResult,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let mut cells: Vec<Py<PyAny>> = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 /// Build the Python metadata dictionary for a BigQuery query reply.
@@ -466,17 +450,17 @@ impl PySyncBigQueryCursor {
 impl PySyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.state().description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.state().rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.state().lastrowid(py)
     }
 
     #[getter]
@@ -489,7 +473,7 @@ impl PySyncBigQueryCursor {
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.state().arraysize()
     }
 
     #[setter]
@@ -676,17 +660,17 @@ impl PyAsyncBigQueryCursor {
 impl PyAsyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.state().description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.state().rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.state().lastrowid(py)
     }
 
     #[getter]
@@ -699,7 +683,7 @@ impl PyAsyncBigQueryCursor {
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.state().arraysize()
     }
 
     #[setter]
@@ -785,7 +769,7 @@ mod tests {
     use crate::codec::{BigQueryCellValue, BigQueryFieldSchema, BigQueryQueryResult};
 
     use super::{
-        CursorState, NEED_ENCODER_MSG, cursor_interface_err, cursor_programming_err,
+        CursorState, NEED_ENCODER_MSG, cell_to_py, cursor_interface_err, cursor_programming_err,
         describe_fields, encode_sql_and_params, query_metadata_to_py, rows_to_tuples,
     };
 
@@ -1018,7 +1002,7 @@ mod tests {
                 ]),
             ]];
 
-            let rows = rows_to_tuples(py, &result).unwrap();
+            let rows = rows_to_tuples(py, &result.rows, cell_to_py).unwrap();
             assert_eq!(rows.len(), 1);
             let row = rows[0].bind(py);
             let arr = row.get_item(0).unwrap().cast_into::<PyList>().unwrap();

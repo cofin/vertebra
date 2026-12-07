@@ -10,7 +10,7 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     AttachingExecutingGuard, BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
-    build_description_7tuple, lock_state,
+    build_description_7tuple, lock_state, rows_to_tuples,
 };
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
@@ -173,13 +173,13 @@ pub(crate) fn store_query_result(
                 state.store(None, Vec::new(), rowcount, None);
             } else {
                 let desc = describe_fields(py, &result.schema)?;
-                let rows = rows_to_tuples(py, result)?;
+                let rows = rows_to_tuples(py, &result.rows, spanner_val_to_py)?;
                 state.store(Some(desc), rows, rowcount, None);
             }
         }
         StatementKind::Query => {
             let desc = describe_fields(py, &result.schema)?;
-            let rows = rows_to_tuples(py, result)?;
+            let rows = rows_to_tuples(py, &result.rows, spanner_val_to_py)?;
             let rowcount = i64::try_from(rows.len()).unwrap_or(i64::MAX);
             state.store(Some(desc), rows, rowcount, None);
         }
@@ -201,22 +201,6 @@ pub(crate) fn describe_fields(
         cols.push((field.name.as_str(), Some(type_code), None));
     }
     build_description_7tuple(py, cols)
-}
-
-/// Convert all rows in a [`SpannerQueryResult`] into Python tuples via [`spanner_val_to_py`].
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    result: &SpannerQueryResult,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(spanner_val_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 const DDL_IN_RW_TX_MSG: &str =
@@ -590,22 +574,22 @@ impl PySyncSpannerCursor {
 impl PySyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.state().description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.state().rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.state().lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.state().arraysize()
     }
 
     #[setter]
@@ -802,22 +786,22 @@ impl PyAsyncSpannerCursor {
 impl PyAsyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.state().description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.state().rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.state().lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.state().arraysize()
     }
 
     #[setter]
@@ -916,8 +900,8 @@ mod tests {
     use super::{
         CursorState, StatementKind, classify_statement_uncached, cursor_interface_err,
         cursor_not_supported_err, cursor_programming_err, describe_fields,
-        dml_has_returning_clause, encode_one_param_set, rows_to_tuples, statement_kind,
-        store_query_result,
+        dml_has_returning_clause, encode_one_param_set, rows_to_tuples, spanner_val_to_py,
+        statement_kind, store_query_result,
     };
 
     fn make_row(py: Python<'_>, v: i64) -> Py<PyTuple> {
@@ -1096,7 +1080,8 @@ mod tests {
                 row_count_exact: None,
                 row_count_lower_bound: None,
             };
-            let tuples = rows_to_tuples(py, &query_result).expect("rows_to_tuples");
+            let tuples =
+                rows_to_tuples(py, &query_result.rows, spanner_val_to_py).expect("rows_to_tuples");
             assert_eq!(tuples.len(), 1);
             assert_eq!(
                 tuples[0]

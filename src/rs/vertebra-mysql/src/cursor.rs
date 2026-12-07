@@ -17,13 +17,12 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
-    build_description_7tuple,
+    build_description_7tuple, lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
 use crate::client::{
-    DecodedCell, DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore,
-    py_param_to_mysql_value,
+    DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore, py_param_to_mysql_value,
 };
 use crate::errors::MySQLError;
 
@@ -43,7 +42,7 @@ pub(crate) fn store_result_set(
     } else {
         let description = describe_columns(py, &rs.columns)?;
         let rowcount = i64::try_from(rs.rows.len()).unwrap_or(i64::MAX);
-        let rows = rows_to_tuples(py, rs.rows)?;
+        let rows = rows_to_tuples(py, rs.rows, |py, cell| cell.into_py_any(py))?;
         state.store(Some(description), rows, rowcount, lastrowid);
     }
     Ok(())
@@ -57,22 +56,6 @@ pub(crate) fn describe_columns(py: Python<'_>, columns: &[(String, u8)]) -> PyRe
         entries.push((name.as_str(), Some(tc), None));
     }
     build_description_7tuple(py, entries)
-}
-
-/// Convert decoded MySQL rows into Python tuple objects once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    rows: Vec<Vec<DecodedCell>>,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell.into_py_any(py)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 /// Compiled named-parameter rewrite plan for a single SQL string.
@@ -567,38 +550,27 @@ impl SyncMySQLCursor {
 impl SyncMySQLCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -762,38 +734,27 @@ impl AsyncMySQLCursor {
 impl AsyncMySQLCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -965,6 +926,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::DecodedCell;
 
     fn err_type_name(py: Python<'_>, err: &PyErr) -> String {
         err.get_type(py)
@@ -1101,6 +1063,7 @@ mod tests {
                     DecodedCell::Int(7),
                     DecodedCell::Text("alice".to_string()),
                 ]],
+                |py, cell| cell.into_py_any(py),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);

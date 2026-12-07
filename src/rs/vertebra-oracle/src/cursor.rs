@@ -16,6 +16,7 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
+    lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_programming_err;
 pub(crate) use vertebra_db::py_errors::{cursor_interface_err, cursor_not_supported_err};
@@ -302,18 +303,6 @@ pub(crate) fn describe_columns(
 pub(crate) fn cells_to_tuple(py: Python<'_>, cells: Vec<Py<PyAny>>) -> PyResult<Py<PyTuple>> {
     let bound_cells: Vec<Bound<'_, PyAny>> = cells.into_iter().map(|c| c.into_bound(py)).collect();
     Ok(PyTuple::new(py, bound_cells)?.unbind())
-}
-
-/// Pack already-converted Python rows into a `Vec<Py<PyTuple>>`.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    rows: Vec<Vec<Py<PyAny>>>,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(cells_to_tuple(py, row)?);
-    }
-    Ok(out)
 }
 
 fn remap_bind_py_err(py: Python<'_>, err: PyErr) -> PyErr {
@@ -1121,16 +1110,16 @@ pub(crate) fn build_reply(
                     .iter()
                     .map(|c| c.type_name.as_str())
                     .collect();
-                let mut converted_rows = Vec::with_capacity(outcome.rows.len());
-                for row in outcome.rows {
-                    let mut cells = Vec::with_capacity(row.len());
-                    for (idx, cell) in row.into_iter().enumerate() {
-                        let col_type = col_types.get(idx).copied();
-                        cells.push(coerce_cell_to_py(py, cell, col_type, options)?);
-                    }
-                    converted_rows.push(cells);
-                }
-                let py_rows = rows_to_tuples(py, converted_rows)?;
+                let py_rows = rows_to_tuples(
+                    py,
+                    outcome
+                        .rows
+                        .into_iter()
+                        .map(|row| row.into_iter().enumerate()),
+                    |py, (idx, cell)| {
+                        coerce_cell_to_py(py, cell, col_types.get(idx).copied(), options)
+                    },
+                )?;
                 (Some(desc), py_rows)
             } else if !out_row_entries.is_empty() {
                 let desc = if !outcome.columns.is_empty() {
@@ -1733,52 +1722,40 @@ impl SyncOracleCursor {
 impl SyncOracleCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     pub fn touches_session_context(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .touches_session_context
+        lock_state(&self.state).touches_session_context
     }
 
     #[getter]
     pub fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
+        lock_state(&self.state)
+            .out_binds
+            .as_ref()
+            .map(|ob| ob.clone_ref(py))
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[getter]
@@ -2249,52 +2226,40 @@ impl AsyncOracleCursor {
 impl AsyncOracleCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     pub fn touches_session_context(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .touches_session_context
+        lock_state(&self.state).touches_session_context
     }
 
     #[getter]
     pub fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
+        lock_state(&self.state)
+            .out_binds
+            .as_ref()
+            .map(|ob| ob.clone_ref(py))
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[getter]
@@ -3029,6 +2994,7 @@ mod tests {
                     vec![1_i64.into_pyobject(py).expect("i64").into_any().unbind()],
                     vec![2_i64.into_pyobject(py).expect("i64").into_any().unbind()],
                 ],
+                |_py, cell| Ok(cell),
             )
             .expect("rows_to_tuples");
             assert_eq!(rows.len(), 2);

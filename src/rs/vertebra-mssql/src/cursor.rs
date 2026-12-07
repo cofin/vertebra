@@ -12,12 +12,13 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 use vertebra_db::rewrite_mssql_placeholders;
 
 use crate::client::MssqlClient;
-use crate::codecs::{MssqlCellValue, MssqlColumnMeta, cell_to_py};
+use crate::codecs::{MssqlColumnMeta, cell_to_py};
 use crate::errors::{MssqlError, mssql_error_to_py};
 use crate::params::{
     MssqlParam, prepare_many_sql_and_params, prepare_sql_and_params, py_any_to_mssql_param,
@@ -200,22 +201,6 @@ pub(crate) fn describe_columns(
     Ok(Some(build_description_7tuple(py, items)?))
 }
 
-/// Materialize decoded SQL Server rows into Python tuples once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    rows: &[Vec<MssqlCellValue>],
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
-}
-
 fn prepare_cursor_execute(
     py: Python<'_>,
     sql: &str,
@@ -286,46 +271,27 @@ impl PySyncMSSQLCursor {
 impl PySyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .description
-            .as_ref()
-            .map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lastrowid
-            .as_ref()
-            .map(|v| v.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None))]
@@ -384,7 +350,7 @@ impl PySyncMSSQLCursor {
                         return Err(err);
                     }
                 };
-                let rows = match rows_to_tuples(py, &query_res.rows) {
+                let rows = match rows_to_tuples(py, &query_res.rows, cell_to_py) {
                     Ok(r) => r,
                     Err(err) => {
                         state
@@ -545,46 +511,27 @@ impl PyAsyncMSSQLCursor {
 impl PyAsyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .description
-            .as_ref()
-            .map(|d| d.clone_ref(py))
+        lock_state(&self.state).description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rowcount
+        lock_state(&self.state).rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lastrowid
-            .as_ref()
-            .map(|v| v.clone_ref(py))
+        lock_state(&self.state).lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .arraysize
+        lock_state(&self.state).arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_arraysize(py, value)
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None))]
@@ -666,7 +613,7 @@ impl PyAsyncMSSQLCursor {
                         return Err(err);
                     }
                 };
-                let rows = match rows_to_tuples(py, &query_res.rows) {
+                let rows = match rows_to_tuples(py, &query_res.rows, cell_to_py) {
                     Ok(r) => r,
                     Err(err) => {
                         state_for_ok
@@ -827,6 +774,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codecs::MssqlCellValue;
     use crate::errors::MssqlErrorKind;
     use vertebra_db::py_errors::cursor_programming_err;
 
@@ -1007,7 +955,7 @@ mod tests {
                 MssqlCellValue::String("ok".to_string()),
                 MssqlCellValue::Null,
             ]];
-            let tuples = rows_to_tuples(py, &rows).unwrap();
+            let tuples = rows_to_tuples(py, &rows, cell_to_py).unwrap();
             assert_eq!(tuples.len(), 1);
             let row0 = tuples[0].bind(py);
             assert_eq!(row0.get_item(0).unwrap().extract::<i64>().unwrap(), 42);
