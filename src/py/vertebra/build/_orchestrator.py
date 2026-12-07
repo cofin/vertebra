@@ -16,6 +16,7 @@ from typing import Any
 
 from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build._npm import install_js_dependencies
 from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen._typescript import render_routes_ts
@@ -86,11 +87,11 @@ class BuildOrchestrator:
 
     def build(self) -> bool:
         """Run a production build, returning True if a frontend entry was built."""
-        if not self.config.entry:
+        if not self.config.has_frontend:
             return False
         if self.config.codegen:
             self._run_codegen()
-        if self.config.js.dependencies:
+        if self.config.js.dependencies or self.config.js.dev_dependencies:
             self._resolve_js_deps()
         self._run_bundler(dev=False)
         return True
@@ -118,7 +119,7 @@ class BuildOrchestrator:
         self._dev_port = self._resolve_dev_port()
         if self.config.codegen:
             self._run_codegen()
-        if self.config.js.dependencies:
+        if self.config.js.dependencies or self.config.js.dev_dependencies:
             self._resolve_js_deps()
         self._run_bundler(dev=True)
 
@@ -191,7 +192,7 @@ class BuildOrchestrator:
         return port
 
     def _run_bundler(self, *, dev: bool) -> None:
-        if not self.config.entry and not (dev and self._frontend_base is not None and self.config.has_frontend):
+        if not self.config.has_frontend:
             return
         if self.config.bundler == "native":
             try:
@@ -204,21 +205,39 @@ class BuildOrchestrator:
 
     def _run_native(self, *, dev: bool) -> None:
         bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
-        entry = self.config.entry or (self.config.entries[0] if self.config.entries else "")
+        resolved_entries = self.config.resolved_entries
+        if not resolved_entries:
+            return
+        primary_entry = str(self.project_dir / resolved_entries[0].src)
+        entry_specs = [
+            bundler_mod.BundleEntrySpec(
+                entry=str(self.project_dir / item.src),
+                target=item.target,
+                output_name=item.output,
+                hash=bool(item.hash) if item.hash is not None else False,
+            )
+            for item in resolved_entries
+        ]
         bundle_config = bundler_mod.BundleConfig(
-            entry=str(self.project_dir / entry),
+            entry=primary_entry,
             outdir=str(self.project_dir / self.config.outdir),
             minify=True,
             sourcemap=True,
+            entries=entry_specs,
         )
         dev_config = None
         if dev:
-            watch_dirs = [str(self.project_dir / "src")]
+            roots: set[Path] = {
+                self.project_dir / "src",
+                *((self.project_dir / item.src).parent for item in resolved_entries),
+            }
             if self._frontend_base is not None:
-                roots = {self.project_dir / "src", self.project_dir / "public", (self.project_dir / entry).parent}
-                watch_dirs = sorted(str(directory) for directory in roots if directory.is_dir())
+                roots.add(self.project_dir / "public")
+            watch_dirs = sorted(str(directory) for directory in roots if directory.is_dir())
+            if not watch_dirs:
+                watch_dirs = [str(self.project_dir / "src")]
             dev_config = bundler_mod.BundleDevConfig(
-                entry=str(self.project_dir / entry),
+                entry=primary_entry,
                 watch_dirs=watch_dirs,
                 hmr_port=self._dev_port or 5173,
             )
@@ -295,6 +314,10 @@ class BuildOrchestrator:
             run_vite_build(self.project_dir)
 
     def _resolve_js_deps(self) -> None:
+        lockfile = self.project_dir / "vertebra-js.lock"
+        if lockfile.is_file() and not (self.project_dir / "node_modules").is_dir():
+            install_js_dependencies(self.project_dir, frozen=True, offline=True)
+            return
         vertebra_dir = self.project_dir / ".vertebra"
         ImportMapGenerator.write(self.config.js, vertebra_dir, include_client=True)
         ImportMapGenerator.sync_wheel_client(vertebra_dir)

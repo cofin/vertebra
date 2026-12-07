@@ -678,3 +678,77 @@ def test_publish_rejects_symlink_output(tmp_path: Path, monkeypatch: pytest.Monk
     assert output.is_symlink()
     assert _snapshot_tree(real_dir) == expected
     assert not previous.exists()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_builds_service_worker_unhashed_without_hmr_or_script_tag(tmp_path: Path) -> None:
+    """Browser + service-worker entries export cleanly without --entry, HMR, or HTML script tags."""
+    pytest.importorskip("vertebra._bundler")
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+
+[[tool.vertebra.entries]]
+src = "src/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+    )
+    (tmp_path / "src" / "sw.ts").write_text(
+        'const payload = "' + "offline-cache-entry " * 120 + '";\n'
+        'self.addEventListener("fetch", () => console.log(payload));\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig.load(tmp_path)
+
+    dev_out = export_static_spa(tmp_path, config, development=True)
+    assert (dev_out / "sw.js").is_file()
+    dev_sw = (dev_out / "sw.js").read_text(encoding="utf-8")
+    assert "/__vertebra/hmr" not in dev_sw
+    assert "vertebra-hmr.js" not in dev_sw
+    dev_index = (dev_out / "index.html").read_text(encoding="utf-8")
+    assert "sw.js" not in dev_index
+    assert "vertebra-hmr.js" in dev_index
+
+    prod_out = export_static_spa(tmp_path, config, development=False)
+    assert (prod_out / "sw.js").is_file()
+    prod_index = (prod_out / "index.html").read_text(encoding="utf-8")
+    assert "sw.js" not in prod_index
+    manifest = decode_json((prod_out / "manifest.json").read_bytes())
+    assert "sw.js" in manifest
+    assert manifest["sw.js"]["file"] == "sw.js"
+    assert manifest["sw.js"]["isEntry"] is False
+    owned = decode_json((prod_out / _OWNERSHIP_FILE).read_bytes())["paths"]
+    assert "sw.js" in owned
+    for suffix in _SIBLINGS:
+        assert (prod_out / f"sw.js{suffix}").is_file()
+        assert f"sw.js{suffix}" in owned
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_rejects_public_collision_with_service_worker_and_supports_disable_flag(tmp_path: Path) -> None:
+    """Public file colliding with sw.js is rejected, and disable_service_worker sets runtime flag."""
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+
+[[tool.vertebra.entries]]
+src = "src/sw.ts"
+target = "service-worker"
+output = "sw.js"
+""",
+    )
+    (tmp_path / "src" / "sw.ts").write_text('self.addEventListener("install", () => {});\n', encoding="utf-8")
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "sw.js").write_text("console.log('collision');\n", encoding="utf-8")
+    config = BuildConfig.load(tmp_path)
+
+    with pytest.raises(ValueError, match="collides with a generated output: sw.js"):
+        export_static_spa(tmp_path, config, development=True)
+
+    (tmp_path / "public" / "sw.js").unlink()
+    output = export_static_spa(tmp_path, config, development=True, disable_service_worker=True)
+    runtime_js = (output / "vertebra-config.js").read_text(encoding="utf-8")
+    assert '"disableServiceWorker":true' in runtime_js

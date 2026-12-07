@@ -1,0 +1,173 @@
+"""Tests for managed tsgo TypeScript typechecking in vertebra.build._typecheck."""
+
+import hashlib
+import io
+import os
+import stat
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from vertebra.build import (
+    TSGO_BIN_ENV,
+    TypecheckConfig,
+    TypecheckResult,
+    resolve_tsconfig_path,
+    resolve_tsgo_binary,
+    resolve_tsgo_cache_path,
+    resolve_tsgo_platform,
+    run_typecheck,
+    verify_sha256,
+)
+
+
+def _make_executable_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "expected"),
+    [
+        ("darwin", "arm64", "darwin-arm64"),
+        ("darwin", "x86_64", "darwin-x64"),
+        ("linux", "x86_64", "linux-x64"),
+        ("linux", "aarch64", "linux-arm64"),
+        ("win32", "AMD64", "win32-x64"),
+    ],
+)
+def test_resolve_tsgo_platform_maps_supported_hosts(system: str, machine: str, expected: str) -> None:
+    """Verify platform mapping covers macOS, Linux, and Windows targets."""
+    assert resolve_tsgo_platform(system, machine) == expected
+
+
+def test_resolve_tsgo_platform_rejects_unknown_host() -> None:
+    """Verify unsupported OS/arch pairs raise RuntimeError."""
+    with pytest.raises(RuntimeError, match="Unsupported platform"):
+        resolve_tsgo_platform("freebsd", "sparc64")
+
+
+def test_resolve_tsgo_cache_path_layout(tmp_path: Path) -> None:
+    """Verify deterministic <cache_dir>/tools/tsgo/<version>/<platform>/tsgo path layout."""
+    darwin_path = resolve_tsgo_cache_path("7.0.0", "darwin-arm64", cache_dir=tmp_path)
+    assert darwin_path == tmp_path / "tools" / "tsgo" / "7.0.0" / "darwin-arm64" / "tsgo"
+
+    win_path = resolve_tsgo_cache_path("7.0.0", "win32-x64", cache_dir=tmp_path)
+    assert win_path == tmp_path / "tools" / "tsgo" / "7.0.0" / "win32-x64" / "tsgo.exe"
+
+
+def test_resolve_tsgo_binary_honors_explicit_and_env_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify tsgo_bin and VERTEBRA_TSGO_BIN overrides resolve directly and fail when absent."""
+    fake_bin = _make_executable_script(tmp_path / "custom-tsgo", "import sys\nsys.exit(0)\n")
+    monkeypatch.setenv(TSGO_BIN_ENV, str(fake_bin))
+
+    assert resolve_tsgo_binary() == fake_bin.resolve()
+
+    explicit_bin = _make_executable_script(tmp_path / "explicit-tsgo", "import sys\nsys.exit(0)\n")
+    assert resolve_tsgo_binary(TypecheckConfig(tsgo_bin=str(explicit_bin))) == explicit_bin.resolve()
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        resolve_tsgo_binary(TypecheckConfig(tsgo_bin=str(tmp_path / "missing-tsgo")))
+
+
+def test_resolve_tsgo_binary_offline_fails_actionably_when_uncached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify offline mode refuses download with an actionable error message."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    cfg = TypecheckConfig(cache_dir=str(tmp_path), offline=True)
+    with pytest.raises(RuntimeError, match="offline mode is enabled"):
+        resolve_tsgo_binary(cfg)
+
+
+def test_resolve_tsgo_binary_verifies_sha256_before_activation_and_extracts_tgz(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SHA-256 mismatch aborts before activation, while valid .tgz extracts and activates atomically."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    platform_tag = resolve_tsgo_platform()
+    binary_name = "tsgo.exe" if platform_tag.startswith("win32") else "tsgo"
+    payload = f"#!{sys.executable}\nimport sys\nsys.exit(0)\n".encode()
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo(name=f"package/bin/{binary_name}")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    tgz_bytes = buf.getvalue()
+    valid_sha = hashlib.sha256(tgz_bytes).hexdigest()
+
+    version = "7.0.0-test"
+    bad_checksums = {version: {platform_tag: "0" * 64}}
+    cache_dir = tmp_path / "cache"
+    expected_path = resolve_tsgo_cache_path(version, platform_tag, cache_dir=cache_dir)
+
+    def _download_tgz(_url: str, dest: Path) -> None:
+        dest.write_bytes(tgz_bytes)
+
+    cfg = TypecheckConfig(tsgo_version=version, cache_dir=str(cache_dir))
+    with pytest.raises(ValueError, match="SHA-256 verification failed"):
+        resolve_tsgo_binary(cfg, downloader=_download_tgz, checksums=bad_checksums)
+    assert not expected_path.exists()
+    assert not list(expected_path.parent.glob(".tsgo-*"))
+
+    good_checksums = {version: {platform_tag: valid_sha}}
+    resolved = resolve_tsgo_binary(cfg, downloader=_download_tgz, checksums=good_checksums)
+    assert resolved == expected_path
+    assert resolved.read_bytes() == payload
+    if os.name != "nt":
+        assert bool(resolved.stat().st_mode & stat.S_IXUSR)
+
+    verify_sha256(resolved, hashlib.sha256(payload).hexdigest())
+
+
+def test_run_typecheck_executes_tsgo_and_fails_loudly_without_tsconfig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify run_typecheck enforces tsconfig existence, forwards --noEmit -p <tsconfig> *extra_args, and reports status."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    with pytest.raises(FileNotFoundError, match="TypeScript configuration file not found"):
+        resolve_tsconfig_path(tmp_path)
+
+    tsconfig = tmp_path / "tsconfig.json"
+    tsconfig.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+
+    ok_script = _make_executable_script(
+        tmp_path / "fake-tsgo-ok",
+        ("import json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(0)\n"),
+    )
+    ok_res = run_typecheck(
+        tmp_path,
+        TypecheckConfig(tsgo_bin=str(ok_script), extra_args=("--pretty", "false")),
+    )
+    assert isinstance(ok_res, TypecheckResult)
+    assert ok_res.ok is True
+    assert ok_res.exit_code == 0
+    assert ok_res.tsconfig == str(tsconfig.resolve())
+    assert ok_res.binary == str(ok_script.resolve())
+    assert ok_res.duration_ms >= 0.0
+    assert "--noEmit" in ok_res.stdout
+    assert str(tsconfig.resolve()) in ok_res.stdout
+    assert "--pretty" in ok_res.stdout
+
+    err_script = _make_executable_script(
+        tmp_path / "fake-tsgo-err",
+        (
+            "import sys\n"
+            "sys.stderr.write('src/main.ts(1,1): error TS2322: Type string is not assignable to number\\n')\n"
+            "sys.exit(2)\n"
+        ),
+    )
+    err_res = run_typecheck(tmp_path, TypecheckConfig(tsgo_bin=str(err_script)))
+    assert err_res.ok is False
+    assert err_res.exit_code == 2
+    assert "TS2322" in err_res.stderr
