@@ -1801,20 +1801,12 @@ class ReviewSetupValidator:
         return issues
 
     def _check_python_imports(self) -> list[ReviewIssue]:
-        """Validate PY-07 domain naming rules and PY-08 typing/module_loader import rules."""
+        """Validate PY-07 domain naming rules and storage-plane native awaitable rules."""
         issues: list[ReviewIssue] = []
-        py_root = self.repo_root / "src/py"
-        if not py_root.exists():
+        pkg_root = self.repo_root / "src/py/vertebra"
+        if not pkg_root.exists():
             return issues
 
-        allowed_private_typing = {
-            "src/py/vertebra/typing.py",
-            "src/py/tests/unit/test_typing.py",
-        }
-        allowed_import_module = {
-            "src/py/vertebra/utils/module_loader.py",
-            "src/py/vertebra/build/packaging/_onefile_extract.py",
-        }
         allowed_vertebra_classes = {
             "Vertebra",
             "VertebraAppConfig",
@@ -1825,8 +1817,14 @@ class ReviewSetupValidator:
             "VertebraGroup",
             "VertebraPlugin",
         }
+        storage_extension_files = {
+            "src/py/vertebra/extensions/alchemy/storage.py",
+            "src/py/vertebra/extensions/sqlspec/storage.py",
+            "src/py/vertebra/extensions/django/storage.py",
+            "src/py/vertebra/extensions/litestar/store.py",
+        }
 
-        py_files = sorted(list(py_root.rglob("*.py")) + list(py_root.rglob("*.pyi")))
+        py_files = sorted(list(pkg_root.rglob("*.py")) + list(pkg_root.rglob("*.pyi")))
         for py_file in py_files:
             rel_file = py_file.relative_to(self.repo_root).as_posix()
             try:
@@ -1835,34 +1833,29 @@ class ReviewSetupValidator:
             except SyntaxError:
                 continue
 
-            in_vertebra_pkg = rel_file.startswith("src/py/vertebra/")
-            in_storage_async_plane = rel_file.startswith("src/py/vertebra/storage/") or rel_file in {
-                "src/py/vertebra/extensions/alchemy/storage.py",
-                "src/py/vertebra/extensions/sqlspec/storage.py",
-                "src/py/vertebra/extensions/django/storage.py",
-                "src/py/vertebra/extensions/litestar/store.py",
-            }
-            if in_vertebra_pkg:
-                for stmt in tree.body:
-                    if (
-                        isinstance(stmt, ast.Assign)
-                        and len(stmt.targets) == 1
-                        and isinstance(stmt.targets[0], ast.Name)
-                        and isinstance(stmt.value, ast.Name)
-                    ):
-                        alias_name = stmt.targets[0].id
-                        if alias_name.startswith(("Vertebra", "Native")) or "Vtb" in alias_name:
-                            issues.append(
-                                ReviewIssue(
-                                    "python_imports",
-                                    rel_file,
-                                    stmt.lineno,
-                                    f"top-level alias '{alias_name} = {stmt.value.id}' violates domain naming rules (PY-07)",
-                                )
+            in_storage_async_plane = (
+                rel_file.startswith("src/py/vertebra/storage/") or rel_file in storage_extension_files
+            )
+            for stmt in tree.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Name)
+                ):
+                    alias_name = stmt.targets[0].id
+                    if alias_name.startswith(("Vertebra", "Native")) or "Vtb" in alias_name:
+                        issues.append(
+                            ReviewIssue(
+                                "python_imports",
+                                rel_file,
+                                stmt.lineno,
+                                f"top-level alias '{alias_name} = {stmt.value.id}' violates domain naming rules (PY-07)",
                             )
+                        )
 
             for node in ast.walk(tree):
-                if in_vertebra_pkg and isinstance(node, ast.ClassDef):
+                if isinstance(node, ast.ClassDef):
                     cls_name = node.name
                     if cls_name.startswith("Vertebra") and cls_name not in allowed_vertebra_classes:
                         issues.append(
@@ -1891,61 +1884,6 @@ class ReviewSetupValidator:
                                 f"class '{cls_name}' uses forbidden 'Native*' implementation prefix; use a clean domain name (PY-07)",
                             )
                         )
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name == "vertebra._typing" and rel_file not in allowed_private_typing:
-                            issues.append(
-                                ReviewIssue(
-                                    "python_imports",
-                                    rel_file,
-                                    node.lineno,
-                                    "import from 'vertebra.typing' instead of private 'vertebra._typing' (PY-08)",
-                                )
-                            )
-                elif isinstance(node, ast.ImportFrom):
-                    mod_name = node.module or ""
-                    if (
-                        mod_name == "vertebra._typing" or (in_vertebra_pkg and node.level > 0 and mod_name == "_typing")
-                    ) and rel_file not in allowed_private_typing:
-                        issues.append(
-                            ReviewIssue(
-                                "python_imports",
-                                rel_file,
-                                node.lineno,
-                                "import from 'vertebra.typing' instead of private 'vertebra._typing' (PY-08)",
-                            )
-                        )
-                    if (
-                        in_vertebra_pkg
-                        and mod_name == "importlib"
-                        and any(a.name == "import_module" for a in node.names)
-                        and rel_file not in allowed_import_module
-                    ):
-                        issues.append(
-                            ReviewIssue(
-                                "python_imports",
-                                rel_file,
-                                node.lineno,
-                                "use vertebra.utils.module_loader.{import_optional,ensure_module} instead of importlib.import_module (PY-08)",
-                            )
-                        )
-                elif (
-                    in_vertebra_pkg
-                    and isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "import_module"
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "importlib"
-                    and rel_file not in allowed_import_module
-                ):
-                    issues.append(
-                        ReviewIssue(
-                            "python_imports",
-                            rel_file,
-                            node.lineno,
-                            "use vertebra.utils.module_loader.{import_optional,ensure_module} instead of importlib.import_module (PY-08)",
-                        )
-                    )
                 elif in_storage_async_plane and (
                     (isinstance(node, ast.Attribute) and node.attr == "to_thread")
                     or (isinstance(node, ast.Name) and node.id == "to_thread")

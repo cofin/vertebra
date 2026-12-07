@@ -331,8 +331,21 @@ docstring-code-line-length = 60
 exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 ignore = ["E501"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"vertebra._typing".msg = "Import from `vertebra.typing` instead of private `vertebra._typing`."
+"importlib.import_module".msg = "Use `vertebra.utils.module_loader` instead of `importlib.import_module`."
+"msgspec.json.schema_components".msg = "Use `vertebra.utils.serializers.schema_components` instead of `msgspec.json.schema_components`."
+
+[tool.ruff.lint.per-file-ignores]
+"src/py/vertebra/typing.py" = ["TID251"]
+"src/py/vertebra/utils/module_loader.py" = ["TID251"]
+"src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
+"src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
+"src/py/tests/**" = ["TID251"]
+"tools/**" = ["TID251"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["vertebra"]

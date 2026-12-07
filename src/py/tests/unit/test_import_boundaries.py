@@ -8,7 +8,6 @@ Section 1 holds permanent import-boundary gates that no lint rule replaces:
 - Valkey queue backend isolation from ``vertebra.framework.queues.redis``
 
 Section 2 holds source scanners scheduled for chapter-12 lint replacement:
-- direct ``msgspec.json.schema_components`` calls (``TID251``)
 - function-scoped imports across scanned subtrees (``PLC0415``)
 - function-scoped imports in Litestar queues ``config.py`` (``PLC0415``)
 - ``eval`` calls in ``vertebra.agent.core.schema`` (``S307``)
@@ -104,22 +103,6 @@ def test_valkey_queue_backend_does_not_import_redis() -> None:
     """Verify vertebra.framework.queues.valkey avoids redis queue module and redis imports."""
     source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/valkey.py"
     assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.redis", "redis")) == []
-
-
-def test_scanned_modules_do_not_call_msgspec_schema_components() -> None:
-    """No scanned module calls msgspec.json.schema_components directly outside utils/serializers/_schema.py."""
-    violations: list[str] = []
-    for py_file in _iter_scanned_python_files():
-        rel = py_file.relative_to(_REPO_ROOT)
-        if str(rel) == "src/py/vertebra/utils/serializers/_schema.py":
-            continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "schema_components":
-                rendered = ast.unparse(node)
-                if rendered.endswith("msgspec.json.schema_components"):
-                    violations.append(f"{rel}:{node.lineno}: {rendered}")
-    assert violations == []
 
 
 def test_scanned_modules_have_no_function_scoped_imports() -> None:
