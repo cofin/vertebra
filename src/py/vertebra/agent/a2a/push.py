@@ -14,7 +14,7 @@ import urllib.parse
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import anyio
 import msgspec
@@ -105,7 +105,6 @@ class PushNotificationDispatcher:
         self.event_serializer: Callable[[A2ATaskUpdate], tuple[bytes, str]] | None = None
         self._delivery_lock = Lock()
         self._deliveries: dict[asyncio.AbstractEventLoop, _LoopDelivery] = {}
-        self._background: set[asyncio.Task[Any]] = set()
         self._accepting = True
         self._dropped = 0
         self._last_drop_warning = 0.0

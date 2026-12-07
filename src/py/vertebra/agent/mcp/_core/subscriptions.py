@@ -13,9 +13,9 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException, callable_shape
 from vertebra.agent.core.sse import StreamLimitExceededError
 from vertebra.agent.mcp._core.base import (
-    _SUBSCRIPTION_ID_META,
-    _TASKS_EXTENSION,
     PERMISSION_DENIED,
+    SUBSCRIPTION_ID_META,
+    TASKS_EXTENSION,
     CoreBase,
     logger,
 )
@@ -23,7 +23,7 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SESSION_CAPACITY_EXH
 from vertebra.agent.mcp.registry import RegistryChangeKind
 from vertebra.agent.mcp.tasks import TaskLookupError
 
-__all__ = ("SubscriptionHandlers", "_ListenRegistration")
+__all__ = ("ListenRegistration", "SubscriptionHandlers")
 
 
 class SubscriptionHandlers(CoreBase):
@@ -49,7 +49,7 @@ class SubscriptionHandlers(CoreBase):
                         {
                             "jsonrpc": "2.0",
                             "method": method,
-                            "params": {"_meta": {_SUBSCRIPTION_ID_META: reg.subscription_id}},
+                            "params": {"_meta": {SUBSCRIPTION_ID_META: reg.subscription_id}},
                         },
                         stateless=True,
                     )
@@ -172,7 +172,7 @@ class SubscriptionHandlers(CoreBase):
                     code=-32021,
                     message="Missing required client capability",
                     req_id=frame_id,
-                    data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
+                    data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
                 )
             caller_owner = self.caller_owner(context)
             for task_id in task_ids:
@@ -260,7 +260,7 @@ class SubscriptionHandlers(CoreBase):
             {
                 "jsonrpc": "2.0",
                 "method": "notifications/subscriptions/acknowledged",
-                "params": {"_meta": {_SUBSCRIPTION_ID_META: frame_id}, "notifications": acknowledged},
+                "params": {"_meta": {SUBSCRIPTION_ID_META: frame_id}, "notifications": acknowledged},
             },
             stateless=True,
         )
@@ -279,7 +279,7 @@ class SubscriptionHandlers(CoreBase):
             return self._jsonrpc_http_error(
                 status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
             )
-        self._listen_registrations[stream_id] = _ListenRegistration(
+        self._listen_registrations[stream_id] = ListenRegistration(
             subscription_id=frame_id,
             stream_id=stream_id,
             resource_uris=frozenset(resource_uris),
@@ -303,14 +303,7 @@ class SubscriptionHandlers(CoreBase):
             self.stream_broker.close_session(stream_id)
 
 
-_LISTEN_FILTERS: dict[str, RegistryChangeKind] = {
-    "toolsListChanged": "tools",
-    "resourcesListChanged": "resources",
-    "promptsListChanged": "prompts",
-}
-
-
-class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
 
     subscription_id: str | int | None
@@ -319,3 +312,10 @@ class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     list_changed_kinds: frozenset[RegistryChangeKind]
     context: AgentContext
     owner_id: str | None = None
+
+
+_LISTEN_FILTERS: dict[str, RegistryChangeKind] = {
+    "toolsListChanged": "tools",
+    "resourcesListChanged": "resources",
+    "promptsListChanged": "prompts",
+}

@@ -8,7 +8,6 @@ authentication backed by AsyncGcpIdTokenCache.
 from __future__ import annotations
 
 import contextlib
-import inspect
 import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -247,9 +246,7 @@ class _CallableTokenSource:
         self._provider = provider
 
     async def get_token(self) -> str | None:
-        resolved = self._provider()
-        if inspect.isawaitable(resolved):
-            resolved = await resolved
+        resolved = await maybe_await(self._provider())
         return str(resolved) if resolved else None
 
     def invalidate(self) -> None:

@@ -16,10 +16,10 @@ from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedErro
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.schema import ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.mcp._core.base import (
-    _MAX_STATEFUL_INPUT_ROUNDS,
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
+    MAX_STATEFUL_INPUT_ROUNDS,
     PERMISSION_DENIED,
     RATE_LIMITED,
     CoreBase,
@@ -286,7 +286,7 @@ class ToolHandlers(CoreBase):
                         )
                     if not stateless and self._has_stateful_request_channel(caller) and raw_result.input_requests:
                         rounds += 1
-                        if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                        if rounds > MAX_STATEFUL_INPUT_ROUNDS:
                             raise JSONRPCException(
                                 JSONRPCError(
                                     code=INTERNAL_ERROR,

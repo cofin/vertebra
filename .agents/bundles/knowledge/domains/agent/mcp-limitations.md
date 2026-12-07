@@ -66,7 +66,6 @@ sources:
 
 ## Scope & Operational Notes
 
-- `src/py/vertebra/agent/` passes Pyright with zero errors across `agent/mcp/*`, `agent/a2a/*`, and `agent/plugin.py`, while `src/py/vertebra/agent/__init__.py` emits `reportUnsupportedDunderAll` diagnostics on PEP 562 lazy `__getattr__` exports.
 - Multi-worker deployments running session `2025-03-26` / `2025-06-18` / `2025-11-25` clients without `cache_url` require sticky single-worker routing or stateless `2026-07-28` clients (`subscriptions/listen`) because default `MCPSessionStore` and `SseStreamBroker` replay buffers are process-local [^mcp-sessions].
 - For verified Google Cloud proxy authentication across both native `App` and host adapters, configure `IapIdentitySource` (`vertebra-core[iap]`), which validates ES256 JWT assertions without requiring socket peer CIDR matching; plain `x-goog-authenticated-user-email` headers are never trusted [^mcp-identity].
 

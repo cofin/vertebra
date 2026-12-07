@@ -147,21 +147,22 @@ class A2AService(StreamHostMixin):
     ) -> None:
         self.config = config if config is not None else _a2a_config.A2AConfig()
         self._owned_sync_cache = None
-        self._owns_task_store = False
+        self._owned_task_store: _a2a_task_cache.CacheA2ATaskStore | None = None
         self._owns_push_dispatcher = False
-        self._owns_stream_broker = False
+        self._owned_stream_broker: CacheSseStreamBroker | None = None
 
         resolved_task_store = task_store if task_store is not None else self.config.task_store
         if resolved_task_store is None:
             if self.config.cache_url is not None:
                 sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
-                resolved_task_store = _a2a_task_cache.CacheA2ATaskStore(
+                cache_task_store = _a2a_task_cache.CacheA2ATaskStore(
                     store=sync_cache,
                     key_prefix="vtb:a2a:task:",
                     max_tasks=self.config.max_tasks,
                     ttl_seconds=self.config.task_ttl_seconds,
                 )
-                self._owns_task_store = True
+                self._owned_task_store = cache_task_store
+                resolved_task_store = cache_task_store
             else:
                 resolved_task_store = A2ATaskStore(
                     max_tasks=self.config.max_tasks,
@@ -191,12 +192,13 @@ class A2AService(StreamHostMixin):
         if resolved_broker is None:
             if self.config.cache_url is not None:
                 sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
-                resolved_broker = CacheSseStreamBroker(
+                cache_broker = CacheSseStreamBroker(
                     store=sync_cache,
                     key_prefix="vtb:a2a:sse:",
                     ttl_seconds=float(self.config.task_ttl_seconds),
                 )
-                self._owns_stream_broker = True
+                self._owned_stream_broker = cache_broker
+                resolved_broker = cache_broker
             else:
                 resolved_broker = SseStreamBroker()
         self.stream_broker: SseStreamBroker = resolved_broker
@@ -326,18 +328,15 @@ class A2AService(StreamHostMixin):
         if not isinstance(self.stream_broker, CacheSseStreamBroker):
             for task_id in topics:
                 self.stream_broker.close_session(task_id)
-        if self._owns_task_store:
-            close_fn = getattr(self.task_store, "close", None)
-            if callable(close_fn):
-                close_fn()
+        if self._owned_task_store is not None:
+            self._owned_task_store.close()
+            self._owned_task_store = None
         if self._owns_push_dispatcher:
-            close_fn = getattr(self.push_dispatcher, "close", None)
-            if callable(close_fn):
-                close_fn()
-        if self._owns_stream_broker:
-            close_fn = getattr(self.stream_broker, "close", None)
-            if callable(close_fn):
-                close_fn()
+            self.push_dispatcher.close()
+            self._owns_push_dispatcher = False
+        if self._owned_stream_broker is not None:
+            self._owned_stream_broker.close()
+            self._owned_stream_broker = None
         self._close_owned_sync_cache()
 
     async def aclose(self) -> None:
@@ -471,7 +470,7 @@ class A2AService(StreamHostMixin):
             raise JSONRPCException(
                 JSONRPCError(code=UNSUPPORTED_OPERATION, message="Cannot subscribe to a terminal task")
             )
-        if (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
+        if (request := HUB_WIRE.get()) is not None and self.hub_broker is not None:
             request.open_for(self, owner_id)(task_id)
         async with self._task_updates(task_id, owner_id, (await self._replay_from(task_id))[1]) as updates:
             yield task
@@ -507,17 +506,17 @@ class A2AService(StreamHostMixin):
         _validate_history_length(history_length)
         if not 1 <= page_size <= 100:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be in 1–100"))
-        cutoff = _a2a_task_cache._timestamp(status_timestamp_after)
+        cutoff = _a2a_task_cache.parse_timestamp(status_timestamp_after)
         if status_timestamp_after is not None and cutoff is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid status timestamp"))
         owner_id = _scoped_owner(context, tenant)
         scope = hashlib.sha256(encode_json_bytes([owner_id, context_id, status, status_timestamp_after])).hexdigest()
-        boundary = _a2a_task_cache._parse_task_page_token(page_token, scope) if page_token else None
+        boundary = _a2a_task_cache.parse_task_page_token(page_token, scope) if page_token else None
         page, total = self.task_store.task_page(
             owner_id, context_id=context_id, status=status, not_before=cutoff, before=boundary, limit=page_size + 1
         )
         items = page[:page_size]
-        next_page_token = _a2a_task_cache._task_page_token(scope, items[-1]) if len(page) > page_size else None
+        next_page_token = _a2a_task_cache.task_page_token(scope, items[-1]) if len(page) > page_size else None
         return A2ATaskPage(
             tasks=tuple(self._task_view(task, history_length, include_artifacts=include_artifacts) for task in items),
             total_size=total,
@@ -651,7 +650,7 @@ class A2AService(StreamHostMixin):
         """Process an incoming raw A2A 0.3 JSON-RPC body and return response bytes."""
         try:
             req_data = decode_json(body)
-        except Exception as exc:
+        except (ValueError, msgspec.DecodeError) as exc:
             err_resp = {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -782,7 +781,7 @@ class A2AService(StreamHostMixin):
             reservation, _ = await self._begin_message(
                 message, get_owner_key(context), context, A2ASendOptions(), v03=True
             )
-            return _serialize_struct(self._task_view(await self._await_message(reservation), 0))
+            return serialize_struct(self._task_view(await self._await_message(reservation), 0))
 
     async def handle_message_stream(
         self,
@@ -795,7 +794,7 @@ class A2AService(StreamHostMixin):
             reservation, _ = await self._begin_message(
                 message, get_owner_key(context), context, A2ASendOptions(), v03=True, launch=False
             )
-            return _serialize_struct(self._task_view(reservation.task, 0))
+            return serialize_struct(self._task_view(reservation.task, 0))
 
     async def handle_tasks_get(
         self,
@@ -820,7 +819,7 @@ class A2AService(StreamHostMixin):
                 functools.partial(self.task_store.list, limit=limit, cursor=cursor), owner_id
             )
             return {
-                "tasks": [_serialize_struct(self._task_view(task, 0)) for task in tasks],
+                "tasks": [serialize_struct(self._task_view(task, 0)) for task in tasks],
                 "nextCursor": next_cursor,
             }
 
@@ -833,7 +832,7 @@ class A2AService(StreamHostMixin):
         with self.telemetry.span_rpc("a2a", "tasks/cancel", params=params):
             task_id = self._require_task_id(params)
             updated = await self._cancel_task(task_id, get_owner_key(context))
-            return _serialize_struct(self._task_view(updated, 0))
+            return serialize_struct(self._task_view(updated, 0))
 
     async def handle_tasks_resubscribe(
         self,
@@ -880,7 +879,7 @@ class A2AService(StreamHostMixin):
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
             config = self.push_dispatcher.get_config(task_id, owner_id)
-            return _serialize_struct(config)
+            return serialize_struct(config)
 
     async def handle_push_list(
         self,
@@ -893,7 +892,7 @@ class A2AService(StreamHostMixin):
             owner_id = get_owner_key(context)
             await self._store(self.task_store.get, task_id, owner_id)
             configs = self.push_dispatcher.list_configs(task_id, owner_id)
-            return {"configs": [_serialize_struct(c) for c in configs]}
+            return {"configs": [serialize_struct(c) for c in configs]}
 
     async def handle_push_delete(
         self,
@@ -1187,7 +1186,7 @@ class A2AService(StreamHostMixin):
                     failed = TaskStatus(state="failed", timestamp=datetime.now(UTC).isoformat())
                     await self._store(self.task_store.finish, reservation, msgspec.structs.replace(task, status=failed))
                     raise
-            if on_task is None and (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
+            if on_task is None and (request := HUB_WIRE.get()) is not None and self.hub_broker is not None:
                 on_task = request.open_for(self, owner_id)
             if on_task is not None:
                 on_task(task.task_id)
@@ -1360,7 +1359,7 @@ class A2AService(StreamHostMixin):
 
     async def _get_task_view(self, task_id: str, context: AgentContext | None) -> dict[str, Any]:
         task = await self._store(self.task_store.get, task_id, get_owner_key(context))
-        return _serialize_struct(self._task_view(task, 0))
+        return serialize_struct(self._task_view(task, 0))
 
     def _publish_event(
         self,
@@ -1479,7 +1478,7 @@ class A2AService(StreamHostMixin):
 class HubWireRequest:
     """Request from an SSE binding that the next task stream it opens also opens a hub stream.
 
-    ``A2AHttpHandler`` sets one in ``_HUB_WIRE`` around a v1.0 streaming call; the
+    ``A2AHttpHandler`` sets one in ``HUB_WIRE`` around a v1.0 streaming call; the
     service opens the hub stream before the task's next publish and records it here.
     """
 
@@ -1501,8 +1500,15 @@ class HubWireRequest:
         return open_stream
 
 
+HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire", default=None)
+
+
+def serialize_struct(obj: Any) -> dict[str, Any]:
+    """Serialize msgspec Struct to a standard Python dictionary."""
+    return cast(dict[str, Any], decode_json(encode_json_bytes(obj)))
+
+
 _EVENT_MEMO_SIZE = 1024
-_HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire", default=None)
 
 
 class _SettlementWake:
@@ -1580,8 +1586,3 @@ def _validate_history_length(history_length: int | None) -> None:
 
 def _status_frame(update: TaskStatusUpdateEvent) -> SseFrame:
     return SseFrame(event=update.kind, data=encode_json_bytes(update))
-
-
-def _serialize_struct(obj: Any) -> dict[str, Any]:
-    """Serialize msgspec Struct to a standard Python dictionary."""
-    return cast(dict[str, Any], decode_json(encode_json_bytes(obj)))

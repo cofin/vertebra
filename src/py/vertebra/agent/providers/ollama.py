@@ -13,7 +13,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.providers.chat import _scoped_replay, _tool_result_content, _tool_schema
+from vertebra.agent.providers.chat import scoped_replay, tool_result_content, tool_schema
 from vertebra.agent.runtime import ModelDelta
 
 __all__ = ("OllamaProvider",)
@@ -62,7 +62,7 @@ class OllamaProvider(BatchStreamMixin):
         if self._think is not None:
             payload["think"] = self._think
         if tools:
-            payload["tools"] = [_tool_schema(tool) for tool in tools]
+            payload["tools"] = [tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="ollama_ndjson")
         async with aclosing(stream_batches(stream, "Ollama did not complete successfully", ModelDelta)) as batches:
@@ -98,7 +98,7 @@ class OllamaProvider(BatchStreamMixin):
     def _wire_message(self, message: AgentMessage, tool_name: str | None = None) -> dict[str, Any]:
         wire: dict[str, Any] = {"role": message.role, "content": message.content}
         if message.role == "assistant":
-            replay = _scoped_replay(message, self.replay_key, self.model)
+            replay = scoped_replay(message, self.replay_key, self.model)
             if isinstance(replay.get("thinking"), str):
                 wire["thinking"] = replay["thinking"]
             if isinstance(replay.get("tool_calls"), list):
@@ -109,5 +109,5 @@ class OllamaProvider(BatchStreamMixin):
                 ]
         elif message.role == "tool":
             wire["tool_name"] = tool_name
-            wire["content"] = _tool_result_content(message)
+            wire["content"] = tool_result_content(message)
         return wire

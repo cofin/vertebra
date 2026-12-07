@@ -21,7 +21,7 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCException,
 )
 from vertebra.agent.core.schema import ToolArgumentError
-from vertebra.agent.mcp._core.base import _MAX_STATEFUL_INPUT_ROUNDS, CoreBase, logger
+from vertebra.agent.mcp._core.base import MAX_STATEFUL_INPUT_ROUNDS, CoreBase, logger
 from vertebra.agent.mcp.models import (
     SESSION_CAPACITY_EXHAUSTED,
     PromptEntry,
@@ -267,7 +267,7 @@ class ResourceHandlers(CoreBase):
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
-                            if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
                                     JSONRPCError(
                                         code=INTERNAL_ERROR,
@@ -306,7 +306,7 @@ class ResourceHandlers(CoreBase):
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(context) and res_val.input_requests:
                             rounds += 1
-                            if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
                                     JSONRPCError(
                                         code=INTERNAL_ERROR,
@@ -497,7 +497,7 @@ class ResourceHandlers(CoreBase):
                             and raw_messages.input_requests
                         ):
                             rounds += 1
-                            if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                            if rounds > MAX_STATEFUL_INPUT_ROUNDS:
                                 raise JSONRPCException(
                                     JSONRPCError(
                                         code=INTERNAL_ERROR,

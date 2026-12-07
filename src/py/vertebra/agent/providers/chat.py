@@ -86,7 +86,7 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         history = self._history(messages, system_instruction)
         payload = {**self._options, "model": self.model, "messages": history, "stream": True}
         if tools:
-            payload["tools"] = [_tool_schema(tool) for tool in tools]
+            payload["tools"] = [tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         stream = self._transport.open(
             self.url, headers=headers, payload=payload, dialect="openai_chat", variant=self.provider_name
@@ -122,7 +122,7 @@ class OpenAICompatibleProvider(BatchStreamMixin):
     def _wire_message(self, message: AgentMessage, aliases: Mapping[str, str]) -> dict[str, Any]:
         wire: dict[str, Any] = {"role": message.role, "content": message.content}
         if message.role == "assistant":
-            replay = _scoped_replay(message, self.replay_key, self.model)
+            replay = scoped_replay(message, self.replay_key, self.model)
             if isinstance(replay.get("tool_calls"), list):
                 wire["tool_calls"] = replay["tool_calls"]
             elif message.tool_calls:
@@ -141,7 +141,7 @@ class OpenAICompatibleProvider(BatchStreamMixin):
             elif (field := self._profile.reasoning_field) is not None and isinstance(replay.get(field), str):
                 wire[field] = replay[field]
         elif message.role == "tool":
-            wire["content"] = _tool_result_content(message)
+            wire["content"] = tool_result_content(message)
             call_id = message.tool_call_id
             wire["tool_call_id"] = aliases.get(call_id, call_id) if call_id is not None else None
         return wire
@@ -153,7 +153,7 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         )
         reserved = {call_id for call_id in ids if len(call_id) == 9 and call_id.isascii() and call_id.isalnum()}
         for message in messages:
-            replay = _scoped_replay(message, self.replay_key, self.model)
+            replay = scoped_replay(message, self.replay_key, self.model)
             if message.role == "assistant" and isinstance(native_calls := replay.get("tool_calls"), list):
                 reserved.update(call["id"] for call in native_calls)
 
@@ -198,6 +198,32 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         )
 
 
+def tool_schema(tool: Tool) -> dict[str, Any]:
+    """Build an OpenAI-compatible function tool schema dict for ``tool``."""
+    return {
+        "type": "function",
+        "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema},
+    }
+
+
+def tool_result_content(message: AgentMessage) -> str:
+    """Serialize a tool result message into its wire text content."""
+    result = message.tool_result
+    if result is None:
+        return message.content
+    if result.is_error:
+        return encode_json({"error": result.error})
+    return result.output if isinstance(result.output, str) else encode_json(result.output)
+
+
+def scoped_replay(message: AgentMessage, replay_key: str, model: str) -> Mapping[str, Any]:
+    """Return provider replay state when it matches ``replay_key`` and ``model``."""
+    replay = message.provider_replay
+    if replay is not None and replay.provider_key == replay_key and replay.model == model:
+        return replay.state
+    return {}
+
+
 class _Profile(msgspec.Struct, frozen=True, gc=False):
     base_url: str
     key_env: str
@@ -216,29 +242,6 @@ _PROFILES: dict[ChatProfile, _Profile] = {
 }
 _REQUEST_FIELDS = {"model", "messages", "stream", "n", "tools", "functions", "function_call", "provider"}
 _OPENROUTER_ROUTING_FIELDS = ("models", "plugins", "preset", "provider", "route", "service_tier", "session_id")
-
-
-def _tool_schema(tool: Tool) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema},
-    }
-
-
-def _tool_result_content(message: AgentMessage) -> str:
-    result = message.tool_result
-    if result is None:
-        return message.content
-    if result.is_error:
-        return encode_json({"error": result.error})
-    return result.output if isinstance(result.output, str) else encode_json(result.output)
-
-
-def _scoped_replay(message: AgentMessage, replay_key: str, model: str) -> Mapping[str, Any]:
-    replay = message.provider_replay
-    if replay is not None and replay.provider_key == replay_key and replay.model == model:
-        return replay.state
-    return {}
 
 
 def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, ...]:

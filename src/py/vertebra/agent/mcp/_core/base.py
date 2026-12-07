@@ -21,8 +21,8 @@ if TYPE_CHECKING:
     from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache
-    from vertebra.agent.mcp._core.streams import _PendingServerRequest
-    from vertebra.agent.mcp._core.subscriptions import _ListenRegistration
+    from vertebra.agent.mcp._core.streams import PendingServerRequest
+    from vertebra.agent.mcp._core.subscriptions import ListenRegistration
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
     from vertebra.agent.mcp.models import (
         ContentBlock,
@@ -46,9 +46,13 @@ __all__ = (
     "CONFIRMATION_CONTEXT_KEY",
     "CONFIRMATION_REQUIRED",
     "CONFIRMATION_TOKEN_META_KEY",
+    "EXTENSION_OWNABLE_METHODS",
+    "MAX_STATEFUL_INPUT_ROUNDS",
     "MCP_LOG_LEVEL_INDEX",
     "PERMISSION_DENIED",
     "RATE_LIMITED",
+    "SUBSCRIPTION_ID_META",
+    "TASKS_EXTENSION",
     "CoreBase",
     "logger",
 )
@@ -72,10 +76,10 @@ CACHEABLE_METHODS: frozenset[str] = frozenset(
     }
 )
 MCP_LOG_LEVEL_INDEX: dict[MCPLogLevel, int] = {lvl: idx for idx, lvl in enumerate(MCP_LOG_LEVELS)}
-_SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId"
-_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
-_MAX_STATEFUL_INPUT_ROUNDS: Final = 8
-_EXTENSION_OWNABLE_METHODS = frozenset(
+SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId"
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+MAX_STATEFUL_INPUT_ROUNDS: Final = 8
+EXTENSION_OWNABLE_METHODS = frozenset(
     {
         "skills/list",
         "skills/get",
@@ -105,7 +109,7 @@ class CoreBase:
     _skills_binding: SkillsBinding | None
     _extensions: dict[str, dict[str, Any]]
     _parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]]
-    _listen_registrations: dict[str, _ListenRegistration]
+    _listen_registrations: dict[str, ListenRegistration]
     _session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]]
     _session_skill_cleanup_at: int
     _event_ids: SseEventIdSequence
@@ -116,7 +120,7 @@ class CoreBase:
     _ephemeral_continuation: MRTRManager | None
     _server_request_counter: itertools.count[int]
     _pending_server_requests_lock: threading.Lock
-    _pending_server_requests: dict[tuple[str, str | int], _PendingServerRequest]
+    _pending_server_requests: dict[tuple[str, str | int], PendingServerRequest]
     _pages: CatalogPageCache
     _binding_generation: int
     _prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None

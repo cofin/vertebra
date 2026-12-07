@@ -16,7 +16,7 @@ from vertebra.agent.a2a.models import (
     Part,
     TextPart,
 )
-from vertebra.agent.a2a.service import A2AService, _serialize_struct
+from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.telemetry.genai import inject_w3c_trace_context
@@ -81,7 +81,7 @@ class MCPToolBridge:
         async def send(message: Message, context: AgentContext | None) -> dict[str, Any]:
             with service.telemetry.span_rpc("a2a", "SendMessage", headers=_trace_headers(context)):
                 task = await service.send_message(message, context, options=A2ASendOptions(history_length=0))
-            return _serialize_struct(task)
+            return serialize_struct(task)
 
         return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
 
@@ -272,7 +272,7 @@ def _remote_tools(
     post = transport if transport is not None else _http_transport(endpoint, get_client)
 
     async def send_v03(message: Message, context: AgentContext | None) -> dict[str, Any]:
-        params = {"message": _serialize_struct(message), "contextId": message.context_id}
+        params = {"message": serialize_struct(message), "contextId": message.context_id}
         response = await post(
             {"jsonrpc": "2.0", "id": str(uuid4()), "method": "message/send", "params": params},
             _trace_headers(context, params),

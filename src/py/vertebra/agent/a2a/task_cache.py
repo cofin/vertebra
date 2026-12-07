@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import builtins
 from datetime import UTC, datetime
 
 import msgspec
@@ -53,8 +52,8 @@ class CacheA2ATaskStore(A2ATaskStore):
         """Read the owner index, omit foreign entries, and prune ids whose record expired."""
         owner_key = self._owner_key(owner_id)
         task_ids = self._load_id_list(owner_key)
-        tasks: builtins.list[Task] = []
-        present: builtins.list[str] = []
+        tasks: list[Task] = []
+        present: list[str] = []
         for task_id in task_ids:
             entry = self._find(task_id)
             if entry is None:
@@ -136,24 +135,25 @@ class CacheA2ATaskStore(A2ATaskStore):
     def _owner_key(self, owner_id: str) -> str:
         return f"{self._relative_prefix}owner:{owner_id}"
 
-    def _load_id_list(self, key: str) -> builtins.list[str]:
+    def _load_id_list(self, key: str) -> list[str]:
         raw = self._store.get(key)
         if raw is None:
             return []
         parsed = decode_json(raw)
-        if not isinstance(parsed, builtins.list):
+        if not isinstance(parsed, list):
             return []
         return [str(item) for item in parsed]
 
-    def _save_id_list(self, key: str, ids: builtins.list[str]) -> None:
+    def _save_id_list(self, key: str, ids: list[str]) -> None:
         if not ids:
             self._store.delete(key)
             return
-        unique_ids = builtins.list(dict.fromkeys(ids))[-self.max_tasks :]
+        unique_ids = list(dict.fromkeys(ids))[-self.max_tasks :]
         self._store.set(key, encode_json_bytes(unique_ids), ttl=float(self.ttl_seconds))
 
 
-def _timestamp(value: str | None) -> datetime | None:
+def parse_timestamp(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, returning ``None`` when invalid."""
     if value is None:
         return None
     try:
@@ -163,24 +163,26 @@ def _timestamp(value: str | None) -> datetime | None:
     return timestamp if timestamp.tzinfo is not None else timestamp.replace(tzinfo=UTC)
 
 
-def _task_order(task: Task) -> tuple[datetime, str]:
-    return _timestamp(task.status.timestamp) or datetime.min.replace(tzinfo=UTC), task.task_id
-
-
-def _task_page_token(scope: str, task: Task) -> str:
+def task_page_token(scope: str, task: Task) -> str:
+    """Encode a pagination cursor for ``task`` scoped to ``scope``."""
     timestamp, task_id = _task_order(task)
     data = encode_json_bytes([scope, timestamp.isoformat(), task_id])
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
-def _parse_task_page_token(token: str, scope: str) -> tuple[datetime, str]:
+def parse_task_page_token(token: str, scope: str) -> tuple[datetime, str]:
+    """Decode and validate a task pagination cursor against ``scope``."""
     try:
         decoded = decode_json(base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
         token_scope, timestamp, task_id = msgspec.convert(decoded, tuple[str, str, str])
-        boundary = _timestamp(timestamp)
+        boundary = parse_timestamp(timestamp)
         if token_scope != scope or boundary is None or not task_id:
             msg = "Page token scope or boundary is invalid"
             raise ValueError(msg)
     except (ValueError, TypeError) as exc:
         raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid task page token")) from exc
     return boundary, task_id
+
+
+def _task_order(task: Task) -> tuple[datetime, str]:
+    return parse_timestamp(task.status.timestamp) or datetime.min.replace(tzinfo=UTC), task.task_id

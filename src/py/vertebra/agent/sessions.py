@@ -27,7 +27,7 @@ from vertebra.utils.text import validate_identifier
 if TYPE_CHECKING:
     from sqlspec.driver import AsyncDriverAdapterBase
 
-    from vertebra.storage._store import AsyncObjectStore
+    from vertebra.storage import AsyncObjectStore
 
 __all__ = [
     "ANONYMOUS_OWNER",

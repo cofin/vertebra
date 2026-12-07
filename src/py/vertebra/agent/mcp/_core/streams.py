@@ -27,7 +27,7 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.agent.mcp.sessions import MCPSession
 
-__all__ = ("StreamHandlers", "_PendingServerRequest")
+__all__ = ("PendingServerRequest", "StreamHandlers")
 
 
 class StreamHandlers(CoreBase):
@@ -337,7 +337,7 @@ class StreamHandlers(CoreBase):
             running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        pending = _PendingServerRequest(owner_id=self.caller_owner(context), loop=running_loop)
+        pending = PendingServerRequest(owner_id=self.caller_owner(context), loop=running_loop)
         key: tuple[str, str | int] = (session_id, server_req_id)
         with self._pending_server_requests_lock:
             self._pending_server_requests[key] = pending
@@ -384,10 +384,7 @@ class StreamHandlers(CoreBase):
         return pending.result
 
 
-_DEFAULT_SERVER_REQUEST_TIMEOUT_S: Final = 60.0
-
-
-class _PendingServerRequest:
+class PendingServerRequest:
     """In-flight server-initiated JSON-RPC request awaiting a correlated client response."""
 
     __slots__ = ("error", "event", "loop", "owner_id", "result")
@@ -415,3 +412,6 @@ class _PendingServerRequest:
                     self.loop.call_soon_threadsafe(self.event.set)
         else:
             self.event.set()
+
+
+_DEFAULT_SERVER_REQUEST_TIMEOUT_S: Final = 60.0

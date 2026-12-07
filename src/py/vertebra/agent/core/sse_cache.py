@@ -21,15 +21,15 @@ import msgspec
 
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.sse import (
-    _RESYNC_FRAME,
+    RESYNC_FRAME,
+    Follower,
+    MarkedFrame,
     SseFrame,
     SseReplay,
     SseReplayBuffer,
     SseStreamBroker,
-    _Follower,
-    _frame_flags,
-    _mark,
-    _MarkedFrame,
+    frame_flags,
+    mark_frame,
 )
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._prefix import resolve_relative_key_prefix
@@ -121,7 +121,7 @@ class CacheSseStreamBroker(SseStreamBroker):
 
     def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
         """Publish a frame to local streams and append it to the shared replay log."""
-        frame = _mark(frame, terminal, pause)
+        frame = mark_frame(frame, terminal, pause)
         start_writer: threading.Thread | None = None
         overflow = False
         with self._lock:
@@ -243,11 +243,11 @@ class CacheSseStreamBroker(SseStreamBroker):
         last_event_id: str | None,
         *,
         resync: bool,
-    ) -> _Follower:
+    ) -> Follower:
         """Start a resuming follower at the local log head with a shared-log prefix loader."""
         if last_event_id is None:
             return super()._position_follower(session_id, buffer, last_event_id, resync=resync)
-        follower = _Follower(buffer, buffer.last_seq, gap=False)
+        follower = Follower(buffer, buffer.last_seq, gap=False)
         follower.prefix_loader = partial(self._load_prefix, session_id, last_event_id, self._origin_seq, resync)
         follower.prefix_blocking = self._write_behind
         return follower
@@ -277,7 +277,7 @@ class CacheSseStreamBroker(SseStreamBroker):
             return frames
         window = self._read_window(session_id) or []
         kept = [record for record in window if record.origin != origin or record.origin_seq <= mark]
-        return [_RESYNC_FRAME, *self._merge(kept, pending, "")]
+        return [RESYNC_FRAME, *self._merge(kept, pending, "")]
 
     def _merge(
         self, records: Sequence[_StoredFrame], pending: Sequence[tuple[int, SseFrame]], last_event_id: str
@@ -379,7 +379,7 @@ class CacheSseStreamBroker(SseStreamBroker):
                 frame.retry_ms,
                 self._origin,
                 origin_seq,
-                _frame_flags(frame),
+                frame_flags(frame),
             )
         )
         head = self._open_head(session_id)
@@ -634,7 +634,7 @@ class _StoredFrame(msgspec.Struct, frozen=True, gc=False, array_like=True):
     def to_frame(self) -> SseFrame:
         """Return the wire frame this record stores, with its terminal and pause marks."""
         if self.flags:
-            return _MarkedFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms, flags=self.flags)
+            return MarkedFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms, flags=self.flags)
         return SseFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms)
 
 

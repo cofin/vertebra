@@ -14,6 +14,8 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import msgspec
+
 from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import match_allowed_host, origin_allowed
@@ -31,23 +33,23 @@ from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.mcp._catalog_pages import CatalogPageCache
 from vertebra.agent.mcp._core.base import (
-    _EXTENSION_OWNABLE_METHODS,
-    _SUBSCRIPTION_ID_META,
-    _TASKS_EXTENSION,
     CACHEABLE_METHODS,
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
+    EXTENSION_OWNABLE_METHODS,
     MCP_LOG_LEVEL_INDEX,
     PERMISSION_DENIED,
     RATE_LIMITED,
+    SUBSCRIPTION_ID_META,
+    TASKS_EXTENSION,
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
 from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers
 from vertebra.agent.mcp._core.resources import ResourceHandlers
 from vertebra.agent.mcp._core.skills import SkillHandlers
-from vertebra.agent.mcp._core.streams import StreamHandlers, _PendingServerRequest
-from vertebra.agent.mcp._core.subscriptions import SubscriptionHandlers, _ListenRegistration
+from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers
+from vertebra.agent.mcp._core.subscriptions import ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
@@ -179,7 +181,7 @@ class MCPCore(
         )
         self._extensions: dict[str, dict[str, Any]] = {}
         self._parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]] = {}
-        self._listen_registrations: dict[str, _ListenRegistration] = {}
+        self._listen_registrations: dict[str, ListenRegistration] = {}
         self._session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]] = {}
         self._session_skill_cleanup_at = 0
         self._event_ids = SseEventIdSequence("mcp-evt")
@@ -190,7 +192,7 @@ class MCPCore(
         self._ephemeral_continuation: MRTRManager | None = None
         self._server_request_counter = itertools.count(1)
         self._pending_server_requests_lock = threading.Lock()
-        self._pending_server_requests: dict[tuple[str, str | int], _PendingServerRequest] = {}
+        self._pending_server_requests: dict[tuple[str, str | int], PendingServerRequest] = {}
         self._pages = CatalogPageCache()
         self._binding_generation = 0
         self._prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None = None
@@ -280,7 +282,7 @@ class MCPCore(
             result = {
                 "resultType": "complete",
                 "_meta": {
-                    _SUBSCRIPTION_ID_META: subscription_id,
+                    SUBSCRIPTION_ID_META: subscription_id,
                     SERVER_INFO_META: {"name": self.config.server_name, "version": self.config.server_version},
                 },
             }
@@ -326,13 +328,13 @@ class MCPCore(
         """Install an explicit extension with one owner for each registered RPC."""
         if binding.identifier == UI_EXTENSION:
             raise ValueError("Configure MCP Apps through the tool registry and ui_mime_types")
-        if binding.identifier == _TASKS_EXTENSION and not self.config.tasks_enabled:
+        if binding.identifier == TASKS_EXTENSION and not self.config.tasks_enabled:
             raise ValueError("Enable tasks before registering the MCP Tasks binding")
         if any(not self._is_method_enabled(method) for method in binding.methods):
             raise ValueError("Enable the MCP capability family before registering its extension")
         if any(
             method == "subscriptions/listen"
-            or (self.router.has_method(method) and method not in _EXTENSION_OWNABLE_METHODS)
+            or (self.router.has_method(method) and method not in EXTENSION_OWNABLE_METHODS)
             for method in binding.methods
         ):
             raise ValueError("An MCP extension cannot replace a core protocol method")
@@ -451,7 +453,7 @@ class MCPCore(
                     "method": "notifications/resources/updated",
                     "params": {
                         "uri": uri,
-                        "_meta": {"io.modelcontextprotocol/subscriptionId": reg.subscription_id},
+                        "_meta": {SUBSCRIPTION_ID_META: reg.subscription_id},
                     },
                 }
                 if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(listen_payload, stateless=True)):
@@ -473,7 +475,7 @@ class MCPCore(
                 )
             try:
                 parsed = decode_json(raw_bytes)
-            except Exception:
+            except (ValueError, msgspec.DecodeError):
                 return encode_json_bytes(
                     {
                         "jsonrpc": "2.0",
@@ -667,6 +669,7 @@ class MCPCore(
             run.cancel()
 
     def caller_owner(self, context: Any) -> str | None:
+        """Return the owner isolation key for ``context``, or ``None`` when anonymous."""
         if context is not None and getattr(context, "identity", None) is not None:
             key = context.identity.owner_key()
             return str(key) if key is not None else None

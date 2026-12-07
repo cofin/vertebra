@@ -20,7 +20,7 @@ from vertebra.agent.core.jsonrpc import (
     truncate_method_name,
 )
 from vertebra.agent.mcp._catalog_pages import CatalogPage, page_etag
-from vertebra.agent.mcp._core.base import _EXTENSION_OWNABLE_METHODS, CACHEABLE_METHODS, CoreBase
+from vertebra.agent.mcp._core.base import CACHEABLE_METHODS, EXTENSION_OWNABLE_METHODS, CoreBase
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     MCP_LOG_LEVELS,
@@ -221,7 +221,7 @@ class LifecycleHandlers(CoreBase):
             (
                 stateless
                 and (
-                    req.method in SESSION_ONLY_METHODS or (binding is None and req.method in _EXTENSION_OWNABLE_METHODS)
+                    req.method in SESSION_ONLY_METHODS or (binding is None and req.method in EXTENSION_OWNABLE_METHODS)
                 )
             )
             or (not stateless and req.method == "subscriptions/listen")
@@ -563,7 +563,7 @@ class LifecycleHandlers(CoreBase):
         if context is None or not context.metadata.get("mcp_stateless_mode"):
             return ()
         capabilities = self._client_capabilities(context)
-        fields = params if type(params) is dict or isinstance(params, Mapping) else {}
+        fields = params if isinstance(params, Mapping) else {}
         return tuple(
             scope
             for binding in self._bindings.bindings

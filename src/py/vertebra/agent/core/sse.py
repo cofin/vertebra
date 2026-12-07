@@ -240,7 +240,7 @@ class SseStreamBroker:
         self._lock = threading.Lock()
         self._buffers: dict[str, SseReplayBuffer] = {}
         self._subscribers: dict[str, list[_QueueSubscriber]] = {}
-        self._followers: dict[str, list[_Follower]] = {}
+        self._followers: dict[str, list[Follower]] = {}
         self._owner_stream_counts: dict[str | None, int] = {}
         self._ended: set[str] = set()
 
@@ -383,8 +383,8 @@ class SseStreamBroker:
         Returns:
             True when the session has a follower or a live queue subscriber.
         """
-        if terminal or pause or type(frame) is _MarkedFrame:
-            frame = _mark(frame, terminal, pause)
+        if terminal or pause or type(frame) is MarkedFrame:
+            frame = mark_frame(frame, terminal, pause)
             with self._lock:
                 followers, subscribers = self._append_locked(session_id, frame)
         else:
@@ -472,7 +472,7 @@ class SseStreamBroker:
             prelude=[frame.encode() for frame in prelude],
             heartbeat_seconds=heartbeat_seconds,
             envelope=envelope,
-            exceeded=(exceeded_frame or _RESYNC_FRAME).encode(),
+            exceeded=(exceeded_frame or RESYNC_FRAME).encode(),
             end_on_pause=end_on_pause,
             on_detach=on_detach,
             evict_on_detach=evict_on_detach,
@@ -569,7 +569,7 @@ class SseStreamBroker:
 
     def _append_locked(
         self, session_id: str, frame: SseFrame
-    ) -> tuple[list[_Follower] | None, list[_QueueSubscriber] | None]:
+    ) -> tuple[list[Follower] | None, list[_QueueSubscriber] | None]:
         """Append a frame to the session log and snapshot its subscribers. The caller holds the lock.
 
         A terminal frame marks the session ended, so its followers stop once they read it
@@ -580,7 +580,7 @@ class SseStreamBroker:
             buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
         buffer.append(frame)
         followers = self._followers.get(session_id)
-        if _frame_flags(frame) & _FLAG_TERMINAL:
+        if frame_flags(frame) & _FLAG_TERMINAL:
             self._ended.add(session_id)
             for follower in followers or ():
                 follower.ended = True
@@ -592,7 +592,7 @@ class SseStreamBroker:
         self,
         session_id: str,
         frame: SseFrame,
-        followers: list[_Follower] | None,
+        followers: list[Follower] | None,
         subscribers: list[_QueueSubscriber] | None,
     ) -> bool:
         """Wake followers and deliver to queue subscribers on their own loops, outside the lock."""
@@ -643,7 +643,7 @@ class SseStreamBroker:
             else:
                 self._subscribers.pop(session_id, None)
 
-    def _end_subscribers(self, followers: Sequence[_Follower], subscribers: Sequence[_QueueSubscriber]) -> None:
+    def _end_subscribers(self, followers: Sequence[Follower], subscribers: Sequence[_QueueSubscriber]) -> None:
         """Wake removed followers and close removed queues on their own loops."""
         if not followers and not subscribers:
             return
@@ -717,7 +717,7 @@ class SseStreamBroker:
         owner_id: str | None = None,
         max_streams_per_owner: int | None = None,
         resync: bool = False,
-    ) -> _Follower:
+    ) -> Follower:
         """Register a follower at the cursor named by ``last_event_id``.
 
         A ``max_streams_per_owner`` value counts the follower against
@@ -753,17 +753,17 @@ class SseStreamBroker:
         last_event_id: str | None,
         *,
         resync: bool,
-    ) -> _Follower:
+    ) -> Follower:
         """Build a follower whose cursor follows the semantics of ``follow``. The caller holds the lock."""
         del session_id, resync
         if last_event_id is None:
-            return _Follower(buffer, buffer.last_seq, gap=False)
+            return Follower(buffer, buffer.last_seq, gap=False)
         if not last_event_id:
-            return _Follower(buffer, buffer.first_seq - 1, gap=buffer.first_seq > 1)
+            return Follower(buffer, buffer.first_seq - 1, gap=buffer.first_seq > 1)
         seq = buffer.seq_of(last_event_id)
-        return _Follower(buffer, buffer.first_seq - 1 if seq is None else seq, gap=seq is None)
+        return Follower(buffer, buffer.first_seq - 1 if seq is None else seq, gap=seq is None)
 
-    def _detach_follower(self, session_id: str, follower: _Follower, *, wake: bool = True) -> None:
+    def _detach_follower(self, session_id: str, follower: Follower, *, wake: bool = True) -> None:
         """Close a follower, drop it from the session, and release its owner slot once.
 
         Args:
@@ -798,7 +798,7 @@ class SseStreamBroker:
         if wake and event is not None:
             _call_on_loop(follower.loop, _running_loop(), event.set)
 
-    def _bind_follower(self, follower: _Follower) -> asyncio.Event:
+    def _bind_follower(self, follower: Follower) -> asyncio.Event:
         """Bind a follower to the running loop and return its wake event."""
         loop = asyncio.get_running_loop()
         with self._lock:
@@ -808,11 +808,11 @@ class SseStreamBroker:
                 event = follower.event = asyncio.Event()
         return event
 
-    def _mark_gap(self, follower: _Follower) -> None:
+    def _mark_gap(self, follower: Follower) -> None:
         with self._lock:
             follower.gap = True
 
-    def _poll_follower(self, follower: _Follower, *, resync: bool) -> list[SseFrame] | None:
+    def _poll_follower(self, follower: Follower, *, resync: bool) -> list[SseFrame] | None:
         """Advance a follower's cursor over the replay log.
 
         Returns:
@@ -831,7 +831,7 @@ class SseStreamBroker:
                 follower.gap = not resync
                 if resync:
                     follower.cursor = buffer.first_seq - 1
-                return [_RESYNC_FRAME]
+                return [RESYNC_FRAME]
             if frames:
                 follower.cursor += len(frames)
                 return frames
@@ -843,7 +843,7 @@ class _FollowReader:
 
     __slots__ = ("_broker", "_follower", "_pending", "_released", "_resync", "session_id")
 
-    def __init__(self, broker: SseStreamBroker, session_id: str, follower: _Follower, *, resync: bool) -> None:
+    def __init__(self, broker: SseStreamBroker, session_id: str, follower: Follower, *, resync: bool) -> None:
         self.session_id = session_id
         self._broker = broker
         self._follower = follower
@@ -913,7 +913,7 @@ class SseSubscription(_FollowReader, AsyncIterator[SseFrame]):
         self,
         broker: SseStreamBroker,
         session_id: str,
-        follower: _Follower,
+        follower: Follower,
         last_event_id: str | None,
     ) -> None:
         super().__init__(broker, session_id, follower, resync=False)
@@ -936,7 +936,7 @@ class SseSubscription(_FollowReader, AsyncIterator[SseFrame]):
         if frame is None:
             self._release()
             raise StopAsyncIteration
-        if frame is _RESYNC_FRAME:
+        if frame is RESYNC_FRAME:
             self._release()
             raise SseReplayGapError(self.session_id, self._last_event_id)
         if frame.id:
@@ -969,7 +969,7 @@ class SseByteStream(_FollowReader, AsyncIterator[bytes]):
         self,
         broker: SseStreamBroker,
         session_id: str,
-        follower: _Follower,
+        follower: Follower,
         *,
         owner_id: str | None,
         last_event_id: str | None,
@@ -1028,7 +1028,7 @@ class SseAttachStream(_FollowReader, AsyncIterator[bytes]):
         self,
         broker: SseStreamBroker,
         session_id: str,
-        follower: _Follower,
+        follower: Follower,
         *,
         prelude: list[bytes],
         heartbeat_seconds: float,
@@ -1069,10 +1069,10 @@ class SseAttachStream(_FollowReader, AsyncIterator[bytes]):
         if frame is None:
             self._finish()
             raise StopAsyncIteration
-        if frame is _RESYNC_FRAME:
+        if frame is RESYNC_FRAME:
             self._stop_next = True
             return self._exceeded
-        flags = _frame_flags(frame)
+        flags = frame_flags(frame)
         if flags & _FLAG_TERMINAL or (flags & _FLAG_PAUSE and self._end_on_pause):
             self._stop_next = True
         if self._prefix or self._suffix:
@@ -1101,30 +1101,69 @@ class SseAttachStream(_FollowReader, AsyncIterator[bytes]):
             self._broker.close_session(self.session_id)
 
 
-_QUEUE_SLOTS: Final = 128
-_KEEPALIVE: Final = b": keepalive\n\n"
-_EVENT_ID_FORBIDDEN: Final = frozenset("\r\n\x00")
-_FLAG_TERMINAL: Final = 1
-_FLAG_PAUSE: Final = 2
-_RESYNC_FRAME: Final = SseFrame(event=SSE_RESYNC_EVENT, data=b'{"reason":"replay_window_exceeded"}')
+RESYNC_FRAME: Final = SseFrame(event=SSE_RESYNC_EVENT, data=b'{"reason":"replay_window_exceeded"}')
 
 
-class _MarkedFrame(SseFrame, frozen=True, gc=False, kw_only=True, cache_hash=True):
+class MarkedFrame(SseFrame, frozen=True, gc=False, kw_only=True, cache_hash=True):
     """Frame published with ``terminal`` or ``pause``; ``flags`` holds the marks."""
 
     flags: int = 0
 
 
-def _mark(frame: SseFrame, terminal: bool, pause: bool) -> SseFrame:
+class Follower:
+    """Cursor of one ``follow`` or ``open_stream`` subscriber over a session replay log.
+
+    ``loop`` and ``event`` are set once, under the broker lock, by the first
+    read. ``gap``, ``ended``, ``closed``, and ``counted`` change only under
+    the broker lock.
+    """
+
+    __slots__ = (
+        "buffer",
+        "closed",
+        "counted",
+        "cursor",
+        "ended",
+        "event",
+        "gap",
+        "loop",
+        "owner_id",
+        "prefix_blocking",
+        "prefix_loader",
+    )
+
+    def __init__(self, buffer: SseReplayBuffer, cursor: int, *, gap: bool) -> None:
+        self.buffer = buffer
+        self.cursor = cursor
+        self.gap = gap
+        self.ended = False
+        self.closed = False
+        self.counted = False
+        self.owner_id: str | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.event: asyncio.Event | None = None
+        self.prefix_loader: Callable[[], list[SseFrame] | None] | None = None
+        self.prefix_blocking = False
+
+
+def mark_frame(frame: SseFrame, terminal: bool, pause: bool) -> SseFrame:
     """Return ``frame`` carrying the terminal and pause marks, or unchanged when neither is set."""
     flags = (_FLAG_TERMINAL if terminal else 0) | (_FLAG_PAUSE if pause else 0)
     if not flags:
         return frame
-    return _MarkedFrame(id=frame.id, event=frame.event, data=frame.data, retry_ms=frame.retry_ms, flags=flags)
+    return MarkedFrame(id=frame.id, event=frame.event, data=frame.data, retry_ms=frame.retry_ms, flags=flags)
 
 
-def _frame_flags(frame: SseFrame) -> int:
-    return frame.flags if type(frame) is _MarkedFrame else 0
+def frame_flags(frame: SseFrame) -> int:
+    """Return the bitmask of terminal/pause marks attached to ``frame``."""
+    return frame.flags if type(frame) is MarkedFrame else 0
+
+
+_QUEUE_SLOTS: Final = 128
+_KEEPALIVE: Final = b": keepalive\n\n"
+_EVENT_ID_FORBIDDEN: Final = frozenset("\r\n\x00")
+_FLAG_TERMINAL: Final = 1
+_FLAG_PAUSE: Final = 2
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
@@ -1164,42 +1203,6 @@ class _QueueSubscriber:
     def __init__(self, send_stream: MemoryObjectSendStream[SseFrame], loop: asyncio.AbstractEventLoop | None) -> None:
         self.send_stream = send_stream
         self.loop = loop
-
-
-class _Follower:
-    """Cursor of one ``follow`` or ``open_stream`` subscriber over a session replay log.
-
-    ``loop`` and ``event`` are set once, under the broker lock, by the first
-    read. ``gap``, ``ended``, ``closed``, and ``counted`` change only under
-    the broker lock.
-    """
-
-    __slots__ = (
-        "buffer",
-        "closed",
-        "counted",
-        "cursor",
-        "ended",
-        "event",
-        "gap",
-        "loop",
-        "owner_id",
-        "prefix_blocking",
-        "prefix_loader",
-    )
-
-    def __init__(self, buffer: SseReplayBuffer, cursor: int, *, gap: bool) -> None:
-        self.buffer = buffer
-        self.cursor = cursor
-        self.gap = gap
-        self.ended = False
-        self.closed = False
-        self.counted = False
-        self.owner_id: str | None = None
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.event: asyncio.Event | None = None
-        self.prefix_loader: Callable[[], list[SseFrame] | None] | None = None
-        self.prefix_blocking = False
 
 
 async def _wait_event(event: asyncio.Event, timeout: float) -> bool:

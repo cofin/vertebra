@@ -15,7 +15,7 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.a2a.routes import _ResolvedIdentitySource
+from vertebra.agent.a2a.routes import ResolvedIdentitySource
 from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core._validation import cors_allow_origin, match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
@@ -234,7 +234,7 @@ class MCPHttpHandler:
         current = AgentContext.current()
         resolved = None
         if current is None and self.bindings.authorization is None and identity_source is not None:
-            resolved = _ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
+            resolved = ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
         transport_metadata = {"mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer}
         if current is not None:
             return _copy_context(current, metadata={**current.metadata, **transport_metadata})

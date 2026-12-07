@@ -25,7 +25,7 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard
-from vertebra.agent.a2a.service import _HUB_WIRE, A2AService, HubWireRequest
+from vertebra.agent.a2a.service import HUB_WIRE, A2AService, HubWireRequest
 from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, current_agent_context, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
@@ -249,7 +249,7 @@ class A2AHttpHandler:
         peer = client[0] if client else None
         resolved_source = None
         if identity_source is not None:
-            resolved_source = _ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
+            resolved_source = ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
         return AgentContext.from_headers(
             headers, peer=peer, identity_source=resolved_source, user=scope.get("user"), auth=scope.get("auth")
         )
@@ -795,7 +795,7 @@ class A2AHttpHandler:
         wire_request = (
             HubWireRequest("1.0") if name in _HUB_STREAM_OPERATIONS and self.service.hub_broker is not None else None
         )
-        token = _HUB_WIRE.set(wire_request) if wire_request is not None else None
+        token = HUB_WIRE.set(wire_request) if wire_request is not None else None
         try:
             result = await self._invoke(name, params, call)
         except BaseException:
@@ -804,7 +804,7 @@ class A2AHttpHandler:
             raise
         finally:
             if token is not None:
-                _HUB_WIRE.reset(token)
+                HUB_WIRE.reset(token)
         if not _OPERATIONS[name].stream:
             payload = self._encode_result(name, result, tenant)
             return 200, headers, self._rpc_result(request_id, payload) if rpc else payload
@@ -1072,6 +1072,17 @@ class A2AHttpHandler:
         return False
 
 
+class ResolvedIdentitySource:
+    """IdentitySource wrapper returning a caller identity already resolved for one HTTP request."""
+
+    def __init__(self, source: CallerIdentity | None) -> None:
+        self._identity = source
+
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+        """Return the pre-resolved caller identity."""
+        return self._identity
+
+
 _logger = logging.getLogger(__name__)
 _VERSION_HEADER = {"A2A-Version": "1.0"}
 _CARD_VARY = "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"
@@ -1118,14 +1129,6 @@ class _QueryParameters:
 
     def getlist(self, key: str) -> list[str]:
         return self._values[key]
-
-
-class _ResolvedIdentitySource:
-    def __init__(self, source: CallerIdentity | None) -> None:
-        self._identity = source
-
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
-        return self._identity
 
 
 class _PrimedStream(AsyncIterator[bytes]):
