@@ -6,7 +6,7 @@ title: "Share RESP command bodies and move Redis onto them"
 description: "Add shared RESP command argument builders and reply converters in vertebra-resp, then rewrite the Redis sync and async clients as thin wrappers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -38,8 +38,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 1cd0d2d7
+last_verified_commit: 19dc7258
+verification_evidence: "vertebra_resp::py_commands + Redis thin wrappers + 20 tests + 0 arrow deps"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

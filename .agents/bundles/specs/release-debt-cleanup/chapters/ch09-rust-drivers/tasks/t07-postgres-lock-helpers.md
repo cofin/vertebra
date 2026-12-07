@@ -6,7 +6,7 @@ title: "Route Postgres session and pool locks through one method"
 description: "Wrap the poison-panicking lock().expect calls in session.rs and pool.rs in one lock method per type, keeping the panic."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -28,8 +28,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 3e312b5d
+last_verified_commit: 19dc7258
+verification_evidence: "session/pool lock helpers 49->3, 18->1 + pool tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

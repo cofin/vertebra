@@ -6,7 +6,7 @@ title: "Sync knowledge chapters and CHANGELOG.md"
 description: "Update knowledge chapters that cite moved Rust driver paths and add the internal CHANGELOG entry for the shared vertebra-db helpers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -44,8 +44,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 99598eb2
+last_verified_commit: 19dc7258
+verification_evidence: "7 knowledge chapters + changelog sync + 31 docs tooling tests + validate 0 errors"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

@@ -6,7 +6,7 @@ title: "Split Postgres arrow.rs into arrow/"
 description: "Move arrow.rs into an arrow/ directory with schema, builder, IPC writer, and import submodules as a pure move."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -34,8 +34,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 0350f49f
+last_verified_commit: 19dc7258
+verification_evidence: "arrow/ 8 submodules (max 1889L) + 29 arrow tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

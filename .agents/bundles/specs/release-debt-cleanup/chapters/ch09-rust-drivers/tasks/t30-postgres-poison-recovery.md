@@ -6,7 +6,7 @@ title: "Recover from mutex poison across Postgres"
 description: "Switch every Postgres lock helper and bare lock().unwrap() to unwrap_or_else(PoisonError::into_inner), as PA-22 requires."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -42,8 +42,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: fc96cdb3
+last_verified_commit: 19dc7258
+verification_evidence: "54 lock sites recovered + poisoned_pool_lock_recovers_for_checkout + 62 tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

@@ -6,7 +6,7 @@ title: "Move Valkey onto the shared RESP bodies"
 description: "Rewrite the Valkey sync and async client command methods to call the shared vertebra-resp builders and converters, keeping Valkey signatures."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -33,8 +33,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 19dc7258
+last_verified_commit: 19dc7258
+verification_evidence: "Valkey thin wrappers over py_commands + 24 tests + 0 arrow deps"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

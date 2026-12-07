@@ -6,7 +6,7 @@ title: "Collapse the four Postgres response loops"
 description: "Extract one generic response loop shared by query, query_with_row_sink, query_with_description, and execute_cached_named_statement, and cache codec_ctx: Arc<CodecContext> on PostgresConnection."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -30,8 +30,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 0fe78577
+last_verified_commit: 19dc7258
+verification_evidence: "drive_extended_response_loop + cached Arc<CodecContext> + 65 postgres tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

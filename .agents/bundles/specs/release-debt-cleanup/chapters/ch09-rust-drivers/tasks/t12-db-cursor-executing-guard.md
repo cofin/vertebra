@@ -6,7 +6,7 @@ title: "Share ExecutingGuard and lock_state through vertebra-db"
 description: "Share lock_state and two identical ExecutingGuard pairs (MySQL and Oracle non-attaching, BigQuery and Spanner attaching) through vertebra-db py_cursor; DuckDB and SQLite keep local guards."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -40,8 +40,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 67416efb
+last_verified_commit: 19dc7258
+verification_evidence: "lock_state + BufferedExecutingGuard + AttachingExecutingGuard + 3 py_cursor tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

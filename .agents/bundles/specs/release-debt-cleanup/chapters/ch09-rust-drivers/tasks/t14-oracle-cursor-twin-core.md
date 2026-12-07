@@ -6,7 +6,7 @@ title: "Share Oracle sync and async cursor members"
 description: "Move the members of the Oracle sync and async cursor pyclasses that perform no I/O into one core struct."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -27,8 +27,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: a0d0e987
+last_verified_commit: 19dc7258
+verification_evidence: "OracleCursorCore + 69 oracle lib tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

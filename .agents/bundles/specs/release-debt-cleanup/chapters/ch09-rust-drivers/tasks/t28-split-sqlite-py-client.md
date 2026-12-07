@@ -6,7 +6,7 @@ title: "Split SQLite py_client.rs into modules"
 description: "Move SQLite py_client.rs content into broker, cursor, and client modules as a pure move."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -31,8 +31,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 56d989d3
+last_verified_commit: 19dc7258
+verification_evidence: "sqlite broker/cursor/client split + 40 sqlite tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

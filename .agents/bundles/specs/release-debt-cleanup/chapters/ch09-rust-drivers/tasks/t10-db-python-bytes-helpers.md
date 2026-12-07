@@ -6,7 +6,7 @@ title: "Hoist Python bytes and buffer extraction into vertebra-db"
 description: "Add copy_bytes_like and copy_contiguous_buffer to a new vertebra-db py_bytes module and use them in the six Arrow source extractors."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -39,8 +39,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 651a7ec1
+last_verified_commit: 19dc7258
+verification_evidence: "vertebra-db::py_bytes + 6 drivers + 0 redis arrow deps"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

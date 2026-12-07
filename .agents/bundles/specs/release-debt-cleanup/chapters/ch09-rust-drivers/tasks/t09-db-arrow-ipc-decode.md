@@ -6,7 +6,7 @@ title: "Hoist Arrow IPC and VTBARROW decode into vertebra-db"
 description: "Add decode_arrow_ipc and decode_arrow_ipc_or_vtbarrow to vertebra-db under arrow-ffi and replace the five driver copies."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -43,8 +43,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: fbcbbc75
+last_verified_commit: 19dc7258
+verification_evidence: "vertebra-db::arrow_ffi decode + 6 arrow_ffi_tests + 0 redis/valkey arrow deps"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
