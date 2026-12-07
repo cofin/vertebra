@@ -1,6 +1,6 @@
 # Background Task Queues & Cron Scheduler
 
-`vertebra.framework.queues` provides sync and async task queues, retry and dead-letter policies, distributed cron leases, multi-lane worker execution, and pluggable backends for Memory, PostgreSQL, Oracle, Redis, Valkey, and Spanner.
+`vertebra.framework.queues` provides sync and async task queues, retry and dead-letter policies, distributed cron leases, multi-lane worker execution, and pluggable backends for Memory, SQLite, PostgreSQL, Oracle, Redis, Valkey, and Spanner.
 
 | Component | Purpose |
 | --- | --- |
@@ -89,9 +89,44 @@
       members: false
       summary: false
 
+::: vertebra.framework.queues.task.Task
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.queues.events.TaskExecutionContext
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.queues.background.BackgroundResponse
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.framework.queues.service.QueueService
     options:
       heading_level: 3
+      members:
+        - register
+        - enqueue
+        - enqueue_sync
+        - defer
+        - run_next
+        - get_task
+        - get_result
+        - list_tasks
+        - get_statistics
+        - cancel_task
+        - retry_task
+        - list_dlq
+        - replay_dlq
+        - purge_terminal
+        - list_events
+        - stream_events
 
 ::: vertebra.server.lanes.WorkerRunner
     options:
@@ -113,6 +148,20 @@
 ::: vertebra.framework.queues.memory.MemoryQueueBackend
     options:
       heading_level: 3
+      members:
+        - enqueue
+        - dequeue
+        - ack
+        - nack
+
+::: vertebra.framework.queues.sqlite.SQLiteQueueBackend
+    options:
+      heading_level: 3
+      members:
+        - enqueue
+        - dequeue
+        - ack
+        - nack
 
 ::: vertebra.framework.queues.postgres.PostgreSQLQueueBackend
     options:

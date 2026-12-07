@@ -1,6 +1,6 @@
 # Dependency Injection, Security & OpenAPI
 
-Vertebra includes scoped dependency injection, declarative route guards, CSRF protection, rate limiting, and OpenAPI and AsyncAPI schema builders. See [Queues, LiveState, Email & Telemetry](queues-and-realtime.md) for background tasks, real-time state, stores, and observability.
+Vertebra includes scoped dependency injection, native HTTP middleware with Rust ingress offload, structured request logging, declarative route guards, CSRF protection, rate limiting, key-value stores, server-side sessions, and OpenAPI and AsyncAPI schema builders. See [Queues, LiveState, Email & Telemetry](queues-and-realtime.md) for background tasks, real-time state, email, and observability.
 
 ## Dependency Injection
 
@@ -59,6 +59,109 @@ cycles, and captive dependencies (such as an `app`-scoped provider depending on
 a `request`-scoped provider). Request-scoped generators can yield a resource and
 release it when the request ends. A provider declared on an inner layer overrides
 a provider with the same key declared on an outer layer.
+
+## HTTP Middleware, Ingress Offload & Request Logging
+
+Attach custom middleware via `Vertebra(middleware=[...])` or per-layer `middleware=` on `Router`, `Controller`, and `Route`. Each middleware implements `MiddlewareProtocol` (`(request, call_next) -> Response | Awaitable[Response]`), runs in outermost-to-innermost order, and can add repeated headers (such as multiple `Set-Cookie` headers) with `Response.append_header(name, value)`.
+
+Configure built-in HTTP policies directly on `Vertebra(...)`:
+
+- **`CORSConfig`**: Cross-origin preflight and response header negotiation (`allow_origins`, `allow_origin_regex`, `allow_methods`, `allow_headers`, `allow_credentials`, `expose_headers`, `max_age`).
+- **`CompressionConfig`**: Automatic gzip, Brotli, or zstd response compression (`backend`, `minimum_size`, `exclude_content_types`, `exclude_paths`).
+- **`ProxyHeadersConfig`**: Trusted reverse-proxy `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` rewriting (`trusted_hosts`, `trusted_proxy_hops`, `strip_untrusted`) populating `Request.client`, `Request.scheme`, and `Request.host` (including HTTP/3 peer socket IPs).
+- **`AllowedHostsConfig`**: Host header validation with optional `www.` redirect (`allowed_hosts`, `exclude_paths`, `www_redirect`, `redirect_domains`).
+- **`RequestLoggingConfig`**: Structured JSON or text access logging with selectable `request_fields` and `response_fields`, case-insensitive redaction (`obfuscate_headers`, `obfuscate_cookies`, `obfuscate_body_fields`), precompiled `exclude_paths`, `x-request-id`, and W3C `trace_id` / `span_id` propagation.
+
+When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off-GIL in Rust. Under `TestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
+
+```python
+from vertebra import (
+    AllowedHostsConfig,
+    CORSConfig,
+    CompressionConfig,
+    NextHandler,
+    ProxyHeadersConfig,
+    RequestLoggingConfig,
+    Vertebra,
+    get,
+)
+from vertebra._vertebra import Request, Response
+
+
+async def timing_header(request: Request, call_next: NextHandler) -> Response:
+    response = await call_next(request)
+    response.append_header("x-served-by", "vertebra")
+    return response
+
+
+@get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+app = Vertebra(
+    route_handlers=[health],
+    middleware=[timing_header],
+    cors_config=CORSConfig(allow_origins=("https://app.example.com",)),
+    compression_config=CompressionConfig(backend="gzip", minimum_size=512),
+    proxy_headers_config=ProxyHeadersConfig(trusted_hosts=("10.0.0.0/8",)),
+    allowed_hosts_config=AllowedHostsConfig(
+        allowed_hosts=("api.example.com",),
+        exclude_paths=("/health",),
+    ),
+    request_logging_config=RequestLoggingConfig(
+        exclude_paths=("/health",),
+        format="json",
+    ),
+)
+```
+
+## Key-Value Stores & Server-Side Sessions
+
+`KeyValueStoreProtocol` and `ExpirableStoreProtocol` (in `vertebra.framework.stores`) define `@runtime_checkable` async store contracts (`get`, `set`, `delete`, `delete_all`, `exists`, `expires_in`, and `delete_expired`). Built-in implementations include `MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`, `NamespacedStore`, standalone `SQLSpecStore` (zero `litestar` import), and standalone `SQLAlchemyStore` (zero `advanced_alchemy` or `litestar` import). See [Framework Extensions](extensions.md) for SQL-backed store setup.
+
+Register `SessionPlugin(ServerSideSessionConfig(...))` alongside `StoresPlugin` to manage server-side HTTP sessions backed by any `KeyValueStoreProtocol`:
+
+- Cookies default to `__Host-session` when `secure=True` (`session` otherwise), signed with HMAC-SHA256 using `secret`.
+- `renew_on_access=True` slides the TTL on active requests; `exclude_paths` skips session I/O on health or static endpoints.
+- Inject `TypeDependency[Session]` in route handlers; call `session.rotate_id()` after login to prevent session fixation, and `session.clear()` on logout.
+
+```python
+import os
+
+from vertebra import (
+    ServerSideSessionConfig,
+    Session,
+    SessionPlugin,
+    TypeDependency,
+    Vertebra,
+    post,
+)
+from vertebra.framework.stores import MemoryStore, StoresPlugin
+
+
+@post("/login")
+async def login(session: TypeDependency[Session]) -> dict[str, bool]:
+    session.rotate_id()
+    session["user_id"] = "u-1"
+    return {"authenticated": True}
+
+
+app = Vertebra(
+    route_handlers=[login],
+    plugins=[
+        StoresPlugin({"sessions": MemoryStore()}),
+        SessionPlugin(
+            ServerSideSessionConfig(
+                secret=os.environ.get("SESSION_SECRET", "dev-session-secret"),
+                store="sessions",
+                max_age=86400,
+                exclude_paths=("/health",),
+            )
+        ),
+    ],
+)
+```
 
 ## Security, guards, and rate limiting
 
@@ -245,10 +348,12 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
 | `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
 | `SecurityPlugin` | `vertebra.framework.security` | Wires JWT, JWKS, Cloud Run IAP, guards, CSRF, and rate-limiting policies. |
+| `SessionPlugin` | `vertebra.framework.sessions` | Manages HMAC-signed server-side sessions backed by `KeyValueStoreProtocol` with `Session` DI. |
 | `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies and DI providers. |
 | `OAuthPlugin` | `vertebra.framework.auth` | Registers `OAuthClient` PKCE / OIDC flows, DI providers, and HTTP client cleanup. |
 | `AppAssociationsPlugin` | `vertebra.framework.auth` | Publishes Apple and Android `/.well-known/*` association documents with ETags. |
 | `DatabasePlugin` | `vertebra.framework.database` | Manages `DatabaseRegistry` aliases, driver DI providers, and shutdown hooks. |
+| `AlchemyPlugin` | `vertebra.extensions.alchemy` | Wires Advanced Alchemy sessions, service/filter DI, RFC 9457 errors, OpenAPI generics, and `vtb db`. |
 | `StoragePlugin` | `vertebra.framework.storage` | Registers named sync and async object stores and DI providers. |
 | `StoresPlugin` | `vertebra.framework.stores` | Wires `MemoryStore`, `ValkeyStore`, and `RedisStore` caches into `app.stores` and DI. |
 | `QueuePlugin` | `vertebra.framework.queues` | Configures `QueueService`, `@task` registration, DI binding, and worker CLI discovery. |
