@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 from vertebra._vertebra import Headers, Request, Response
-from vertebra.typing import VertebraError
+from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
@@ -29,6 +29,7 @@ __all__ = (
     "InternalServerException",
     "LengthRequiredException",
     "MethodNotAllowedException",
+    "NoRouteMatchFoundException",
     "NotAcceptableException",
     "NotAuthorizedException",
     "NotFoundException",
@@ -36,6 +37,7 @@ __all__ = (
     "PayloadTooLargeException",
     "PermissionDeniedException",
     "PreconditionFailedException",
+    "RouteNameCollisionError",
     "ServerException",
     "ServiceUnavailableException",
     "TooManyRequestsException",
@@ -255,6 +257,14 @@ class WebSocketDisconnect(WebSocketException):
 
     code: int = 1000
     reason: str = ""
+
+
+class RouteNameCollisionError(ImproperConfigurationError):
+    """Raised when two routes are registered with the same explicit route name."""
+
+
+class NoRouteMatchFoundException(VertebraError):
+    """Raised when reverse URL resolution fails for an unknown route name or invalid path parameters."""
 
 
 def log_traceback_opt_in[F: ExceptionHandler](handler: F, *, log_traceback: bool = True) -> F:

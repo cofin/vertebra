@@ -16,7 +16,7 @@ from vertebra import (
 from vertebra._vertebra import Response
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import FieldDefinition
-from vertebra.framework._router import Route, get, post
+from vertebra.framework._router import Controller, Route, Router, get, post
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,
@@ -513,3 +513,66 @@ def test_asyncapi_spec_builder_from_channels() -> None:
     assert "telemetry" in doc["channels"]
     assert "alerts" in doc["channels"]
     assert doc["channels"]["telemetry"]["address"] == "/channels/telemetry"
+
+
+def test_openapi_filters_schema_hidden_routes_and_uses_route_name_as_operation_id() -> None:
+    """OpenAPISpecBuilder and OpenAPIPlugin omit include_in_schema=False/exclude_from_schema routes and use route.name."""
+
+    @get("/public", name="public.list")
+    def list_public() -> ItemResponse:
+        return ItemResponse(id=1, name="visible")
+
+    @get("/fallback")
+    def fallback_handler() -> ItemResponse:
+        return ItemResponse(id=2, name="fallback")
+
+    @get("/hidden-flag", name="internal.hidden", include_in_schema=False)
+    def hidden_flag() -> ItemResponse:
+        return ItemResponse(id=3, name="hidden")
+
+    @get("/hidden-opt", name="internal.opt", opt={"exclude_from_schema": True})
+    def hidden_opt() -> ItemResponse:
+        return ItemResponse(id=4, name="hidden-opt")
+
+    class InternalController(Controller):
+        path = "/ctrl-hidden"
+        include_in_schema = False
+
+        @get("/ping", name="ctrl.ping")
+        def ping(self) -> str:
+            return "pong"
+
+    hidden_router = Router("/router-hidden", include_in_schema=False)
+
+    @get("/metrics", name="router.metrics")
+    def router_metrics() -> str:
+        return "ok"
+
+    hidden_router.register(router_metrics)
+
+    app = Vertebra(
+        route_handlers=[list_public, fallback_handler, hidden_flag, hidden_opt, InternalController, hidden_router],
+        openapi_config=OpenAPIConfig(title="Filtered API"),
+    )
+
+    @app.get("/late-visible", name="late.visible")
+    def late_visible() -> str:
+        return "ok"
+
+    @app.get("/late-hidden", name="late.hidden", include_in_schema=False)
+    def late_hidden() -> str:
+        return "hidden"
+
+    @app.get("/late-opt-hidden", opt={"exclude_from_schema": True})
+    def late_opt_hidden() -> str:
+        return "hidden"
+
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        paths = spec["paths"]
+        assert set(paths.keys()) == {"/public", "/fallback", "/late-visible"}
+        assert paths["/public"]["get"]["operationId"] == "public.list"
+        assert paths["/fallback"]["get"]["operationId"] == "fallback_handler"
+        assert paths["/late-visible"]["get"]["operationId"] == "late.visible"

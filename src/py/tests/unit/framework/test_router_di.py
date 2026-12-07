@@ -10,6 +10,7 @@ import msgspec
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import (
     Controller,
     Route,
@@ -807,3 +808,92 @@ def test_router_controller_route_and_procedures_bind_mapping_keyed_anonymous_pro
         await proc_router.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("decorator", [get, post, put, delete, patch, head, options])
+def test_route_decorators_propagate_name_and_include_in_schema(
+    decorator: Callable[..., Callable[[Callable[..., Any]], Callable[..., Any]]],
+) -> None:
+    """All HTTP route decorators store explicit name and include_in_schema flags on Route."""
+
+    def handler() -> str:
+        return "ok"
+
+    decorated = decorator("/items", name="items.op", include_in_schema=False)(handler)
+    routes: list[Route] = getattr(decorated, "__vertebra_routes__", [])
+    assert len(routes) == 1
+    assert routes[0].name == "items.op"
+    assert routes[0].include_in_schema is False
+
+
+@pytest.mark.parametrize("bad_name", ["", "   ", "\t\n"])
+def test_route_rejects_empty_or_whitespace_name(bad_name: str) -> None:
+    """Route and route() reject empty or whitespace-only explicit route names."""
+
+    def handler() -> str:
+        return "ok"
+
+    with pytest.raises(ValueError, match="non-empty"):
+        Route(method="GET", path="/items", handler=handler, name=bad_name)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        route("/items", http_method="GET", name=bad_name)
+
+
+def test_multi_method_route_decorator_rejects_shared_name() -> None:
+    """@route with multiple HTTP methods rejects an explicit shared route name."""
+    with pytest.raises(RouteNameCollisionError, match="items.shared"):
+        route("/items", http_method=("GET", "POST"), name="items.shared")
+
+    @route("/items", http_method="POST", name="items.create", include_in_schema=False)
+    def create_item() -> str:
+        return "created"
+
+    attached: list[Route] = getattr(create_item, "__vertebra_routes__", [])
+    assert len(attached) == 1
+    assert attached[0].name == "items.create"
+    assert attached[0].include_in_schema is False
+
+
+def test_route_name_and_include_in_schema_propagate_across_layers() -> None:
+    """Route.with_context, Controller, and Router preserve name and layer include_in_schema overrides."""
+
+    class HiddenController(Controller):
+        path = "/internal"
+        include_in_schema = False
+
+        @get("/metrics", name="internal.metrics")
+        def metrics(self) -> str:
+            return "ok"
+
+    class VisibleController(Controller):
+        path = "/public"
+
+        @get("/status", name="public.status")
+        def status(self) -> str:
+            return "ok"
+
+        @get("/secret", name="public.secret", include_in_schema=False)
+        def secret(self) -> str:
+            return "ok"
+
+    public_router = Router("/v1", route_handlers=[HiddenController, VisibleController])
+    by_name = {entry.name: entry for entry in public_router.routes}
+    assert by_name["internal.metrics"].path == "/v1/internal/metrics"
+    assert by_name["internal.metrics"].include_in_schema is False
+    assert by_name["public.status"].path == "/v1/public/status"
+    assert by_name["public.status"].include_in_schema is True
+    assert by_name["public.secret"].path == "/v1/public/secret"
+    assert by_name["public.secret"].include_in_schema is False
+
+    hidden_router = Router("/admin", include_in_schema=False, route_handlers=[VisibleController])
+    hidden_by_name = {entry.name: entry for entry in hidden_router.routes}
+    assert hidden_by_name["public.status"].path == "/admin/public/status"
+    assert hidden_by_name["public.status"].include_in_schema is False
+    assert hidden_by_name["public.secret"].include_in_schema is False
+
+    base_route = Route(method="GET", path="/ping", handler=lambda: "pong", name="ping", include_in_schema=False)
+    prefixed = base_route.with_context(prefix="/api")
+    assert prefixed.name == "ping"
+    assert prefixed.include_in_schema is False
+    assert prefixed.path == "/api/ping"
