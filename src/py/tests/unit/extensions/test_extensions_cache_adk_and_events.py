@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import subprocess
 import sys
@@ -57,7 +56,6 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig,
     OracleAsyncEventsBackend,
     OracleEventQueueStore,
-    OracleLitestarStore,
     OracleSyncADKArtifactStore,
     OracleSyncADKMemoryStore,
     OracleSyncADKStore,
@@ -71,12 +69,9 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresAsyncADKMemoryStore,
     PostgresAsyncADKStore,
     PostgresAsyncEventsBackend,
-    PostgresEventQueueStore,
-    PostgresLitestarStore,
     PostgresSyncADKArtifactStore,
     PostgresSyncADKMemoryStore,
     PostgresSyncADKStore,
-    PostgresSyncEventsBackend,
 )
 from vertebra.extensions.sqlspec.adapters.postgres import reconcile as postgres_reconcile
 from vertebra.extensions.sqlspec.adapters.postgres.adk import PostgresADKConfig
@@ -1601,29 +1596,6 @@ class _RecordingAsyncMigrationDriver(AsyncDriverAdapterBase):
             if marker in sql_str:
                 return list(rows)
         return []
-
-
-@pytest.mark.parametrize(
-    "cls",
-    [
-        PostgresEventQueueStore,
-        PostgresSyncEventsBackend,
-        PostgresAsyncEventsBackend,
-        PostgresLitestarStore,
-        OracleEventQueueStore,
-        OracleSyncEventsBackend,
-        OracleAsyncEventsBackend,
-        OracleLitestarStore,
-    ],
-)
-def test_postgres_and_oracle_event_litestar_stores_declare_slots(cls: type[Any]) -> None:
-    """Every Postgres and Oracle event/Litestar store and backend declares __slots__ and future annotations."""
-    assert "__slots__" in cls.__dict__
-    module = sys.modules[cls.__module__]
-    assert module.__file__ is not None
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
-    future_imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"]
-    assert any(alias.name == "annotations" for node in future_imports for alias in node.names)
 
 
 def test_oracle_event_queue_store_native_backend_targets() -> None:

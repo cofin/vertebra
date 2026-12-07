@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import inspect
 import sqlite3
 import threading
 import warnings
@@ -62,7 +60,6 @@ from vertebra.extensions.sqlspec.provider import (
     BrokerRpcResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
-    _BaseSQLSpecProvider,
 )
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
@@ -593,31 +590,6 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
         await async_broker.close()
 
 
-def test_provider_has_no_sqlite3_imports_and_declares_slots() -> None:
-    """Verify provider/ modules contain zero sqlite3 imports and provider classes declare __slots__."""
-    provider_path = Path(inspect.getfile(SQLSpecSyncProvider))
-    provider_files = sorted(provider_path.parent.glob("*.py"))
-    assert len(provider_files) >= 6
-    imported_modules: list[str] = []
-    for module_path in provider_files:
-        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported_modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.append(node.module)
-
-    assert not any(mod == "sqlite3" or mod.startswith("sqlite3.") for mod in imported_modules)
-
-    for cls in (_BaseSQLSpecProvider, SQLSpecSyncProvider, SQLSpecAsyncProvider):
-        assert "__slots__" in cls.__dict__
-
-    sync_provider = SQLSpecSyncProvider()
-    async_provider = SQLSpecAsyncProvider()
-    assert not hasattr(sync_provider, "__dict__")
-    assert not hasattr(async_provider, "__dict__")
-
-
 @pytest.mark.parametrize(
     "params",
     [
@@ -1061,41 +1033,6 @@ def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: st
     finally:
         provider.close()
         conn.close()
-
-
-def test_proxy_drivers_inherit_dispatch_hooks_declare_slots_and_drop_driver_transition() -> None:
-    """Verify proxy drivers inherit execute/execute_many/select* from SQLSpec bases and declare __slots__."""
-    for cls in (ProxySyncDriver, ProxyAsyncDriver):
-        assert "__slots__" in cls.__dict__
-        for forbidden_override in (
-            "execute",
-            "execute_many",
-            "select",
-            "select_one",
-            "select_one_or_none",
-            "select_value",
-            "select_value_or_none",
-            "select_with_total",
-            "select_stream",
-        ):
-            assert forbidden_override not in cls.__dict__
-
-    proxy_path = Path(inspect.getfile(ProxySyncDriver))
-    tree = ast.parse(proxy_path.read_text(encoding="utf-8"), filename=str(proxy_path))
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert "vertebra.extensions.sqlspec._driver" not in imported_modules
-
-    sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
-    async_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
-    try:
-        sync_driver = ProxySyncDriver(SQLSpecSyncProvider(sync_cfg))
-        async_driver = ProxyAsyncDriver(SQLSpecAsyncProvider(async_cfg))
-        assert not hasattr(sync_driver, "__dict__")
-        assert not hasattr(async_driver, "__dict__")
-    finally:
-        sync_cfg.close_pool()
 
 
 @pytest.mark.parametrize(

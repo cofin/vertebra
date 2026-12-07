@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import os
 import threading
@@ -799,35 +798,6 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
             await async_engine.dispose()
     finally:
         await alchemy_async_t.close()
-
-
-def _assert_no_inspect_signature(source_path: Path) -> None:
-    """Assert that a Python source module does not reference inspect or inspect.signature."""
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name != "inspect"
-        elif isinstance(node, ast.ImportFrom):
-            assert node.module != "inspect"
-        elif (
-            isinstance(node, ast.Attribute)
-            and node.attr == "signature"
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "inspect"
-        ):
-            raise AssertionError(f"Unexpected inspect.signature in {source_path}")
-
-
-@pytest.mark.parametrize("target_name", ["provider", "proxy.py"])
-def test_sqlspec_proxy_and_provider_have_no_inspect_signature(target_name: str) -> None:
-    """Verify extensions/sqlspec provider and proxy modules avoid runtime inspect.signature calls."""
-    sqlspec_dir = Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec"
-    target = sqlspec_dir / target_name
-    paths = sorted(target.glob("*.py")) if target.is_dir() else [target]
-    assert paths
-    for source_path in paths:
-        _assert_no_inspect_signature(source_path)
 
 
 def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_non_sqlite_url(

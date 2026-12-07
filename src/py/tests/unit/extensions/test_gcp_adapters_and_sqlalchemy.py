@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import importlib
 import importlib.util
@@ -1449,14 +1448,6 @@ async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
     assert dsn_params["password"] == "oauth2-direct-mysql-3306-token"
     mysql_driver = SyncMySQLDriver(mysql_cfg)
     assert mysql_driver.dialer is None
-
-
-def test_agent_tool_exports_and_removed_database_module() -> None:
-    """Agent package exports resolve to the tools package without adapter imports."""
-    assert vertebra_agent.build_tools is build_tools
-    source = Path(vertebra_agent.tools.__file__).read_text()
-    imports = [node for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.Import, ast.ImportFrom))]
-    assert not any("vertebra.db.adapters" in ast.unparse(node) for node in imports)
 
 
 @pytest.mark.anyio

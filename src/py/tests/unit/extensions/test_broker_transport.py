@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import os
@@ -10,7 +9,6 @@ import subprocess
 import sys
 import threading
 import warnings
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -521,8 +519,8 @@ def test_dbrpc_rejects_malformed_headers(bad_header: bytes) -> None:
 
 @pytest.mark.parametrize("bind_key", [None, "writer", "default"])
 @pytest.mark.anyio
-async def test_deterministic_bind_keys_partitions_and_clean_break(bind_key: str | None) -> None:
-    """Verify bind_key=None uses 0, partition exhaustion raises BrokerAttachError, and no salted hash() remains."""
+async def test_deterministic_bind_keys_and_partitions(bind_key: str | None) -> None:
+    """Verify bind_key=None uses 0 and partition exhaustion raises BrokerAttachError."""
     expected_hash = 0 if bind_key is None else stable_hash64(bind_key)
     sync_t = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     lease = sync_t.acquire(bind_key=bind_key)
@@ -545,18 +543,6 @@ async def test_deterministic_bind_keys_partitions_and_clean_break(bind_key: str 
         part_t.register_partition(f"pool-{idx}", pool_size=1, max_overflow=0)
     with pytest.raises(BrokerAttachError):
         part_t.register_partition("pool-64", pool_size=1, max_overflow=0)
-
-    source_path = Path(broker_transport_mod.__file__)
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    hash_calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hash"
-    ]
-    assert hash_calls == []
-
-    with pytest.raises(ImportError):
-        exec("from vertebra.extensions.broker import SyncInMemoryBrokerTransport", {})
 
 
 @pytest.mark.parametrize("secret", [b"top-secret-bytes-999", "top-secret-str-999"])

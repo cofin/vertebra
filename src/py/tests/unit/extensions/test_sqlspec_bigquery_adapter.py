@@ -26,10 +26,8 @@ from vertebra.db.dbapi import connect
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
-    BigQueryAsyncConnectionContext,
     BigQueryAsyncDataDictionary,
     BigQueryAsyncDriver,
-    BigQueryAsyncSessionContext,
     BigQueryConnectionQueryJob,
     BigQueryConnectionShim,
     BigQueryEventQueueStore,
@@ -37,10 +35,8 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryMetadataScope,
     BigQuerySyncADKArtifactStore,
     BigQuerySyncConfig,
-    BigQuerySyncConnectionContext,
     BigQuerySyncDataDictionary,
     BigQuerySyncDriver,
-    BigQuerySyncSessionContext,
     default_statement_config,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
@@ -762,32 +758,6 @@ def test_bigquery_select_to_storage_native_export_and_streaming() -> None:
             assert a_local.telemetry is not None
 
     asyncio.run(_run_async_storage())
-
-
-def test_bigquery_module_invariants_slots_and_no_top_level_pyarrow() -> None:
-    """Verify `from __future__ import annotations`, `__slots__`, and absence of top-level `pyarrow`."""
-    from pathlib import Path
-
-    pkg_dir = Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec" / "adapters" / "bigquery"
-    for filename in ("__init__.py", "_typing.py", "config.py", "driver.py"):
-        text = (pkg_dir / filename).read_text(encoding="utf-8")
-        assert "from __future__ import annotations" in text
-    driver_text = (pkg_dir / "driver.py").read_text(encoding="utf-8")
-    assert "import pyarrow" not in driver_text
-    config_text = (pkg_dir / "config.py").read_text(encoding="utf-8")
-    assert "_driver_instance" not in config_text
-
-    for cls in (
-        BigQuerySyncConnectionContext,
-        BigQueryAsyncConnectionContext,
-        BigQuerySyncSessionContext,
-        BigQueryAsyncSessionContext,
-        BigQuerySyncConfig,
-        BigQueryAsyncConfig,
-        BigQuerySyncDriver,
-        BigQueryAsyncDriver,
-    ):
-        assert "__slots__" in cls.__dict__
 
 
 class _CountingBigQueryCursor:

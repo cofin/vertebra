@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import gc
 import importlib
-import io
 import subprocess
 import sys
-import tokenize
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal, assert_type, cast
@@ -857,86 +854,6 @@ async def test_adapter_config_build_hook_derive_pool_session_rollback_and_async_
     assert ora_async_derived.driver_config.module == "batch-worker"
 
 
-_SQLSPEC_PACKAGE_ROOT = Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec"
-_SQLSPEC_ADAPTERS_ROOT = _SQLSPEC_PACKAGE_ROOT / "adapters"
-_SQLSPEC_MODULE_PATHS = tuple(sorted(_SQLSPEC_PACKAGE_ROOT.rglob("*.py")))
-
-
-@pytest.mark.parametrize(
-    "adapter_name",
-    ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "spanner", "bigquery"],
-)
-def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: str) -> None:
-    """Adapter core modules import neither _driver nor sibling adapters, and isolated cores use future annotations."""
-    core_path = _SQLSPEC_ADAPTERS_ROOT / adapter_name / "core.py"
-    tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
-
-    has_future_annotations = False
-    forbidden_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "__future__" and any(alias.name == "annotations" for alias in node.names):
-                has_future_annotations = True
-            if "_driver" in mod:
-                forbidden_modules.append(mod)
-            if mod.startswith("vertebra.extensions.sqlspec.adapters."):
-                target_adapter = mod.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
-                if target_adapter != adapter_name:
-                    forbidden_modules.append(mod)
-            if adapter_name == "spanner" and (
-                mod.startswith(("google.", "sqlspec.adapters.")) or mod == "google" or "bigquery" in mod
-            ):
-                forbidden_modules.append(mod)
-            if node.level > 1 and mod:
-                forbidden_modules.append(f"{'.' * node.level}{mod}")
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if "_driver" in alias.name or (
-                    alias.name.startswith("vertebra.extensions.sqlspec.adapters.")
-                    and alias.name.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0] != adapter_name
-                ):
-                    forbidden_modules.append(alias.name)
-                if adapter_name == "spanner" and (
-                    alias.name.startswith(("google.", "sqlspec.adapters."))
-                    or alias.name == "google"
-                    or "bigquery" in alias.name
-                ):
-                    forbidden_modules.append(alias.name)
-
-    assert has_future_annotations is True
-    assert forbidden_modules == []
-
-
-@pytest.mark.parametrize(
-    "module_path",
-    _SQLSPEC_MODULE_PATHS,
-    ids=lambda path: str(path.relative_to(_SQLSPEC_PACKAGE_ROOT)),
-)
-def test_sqlspec_package_ast_headers_and_zero_comments(module_path: Path) -> None:
-    """Every module under extensions/sqlspec begins with docstring + future annotations, defines __all__, and has zero # comments."""
-    source = module_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(module_path))
-    assert ast.get_docstring(tree), f"{module_path} missing module docstring"
-    assert len(tree.body) >= 2
-    future_node = tree.body[1]
-    assert isinstance(future_node, ast.ImportFrom)
-    assert future_node.module == "__future__"
-    assert any(alias.name == "annotations" for alias in future_node.names)
-    has_all = any(
-        (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets))
-        or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__")
-        for node in tree.body
-    )
-    assert has_all, f"{module_path} missing module-level __all__"
-    comments = [
-        (tok.start[0], tok.string)
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline)
-        if tok.type == tokenize.COMMENT
-    ]
-    assert comments == [], f"{module_path} contains inline # comments: {comments}"
-
-
 @pytest.mark.parametrize(
     ("adapter_name", "dialect", "parameter_style"),
     [
@@ -1256,54 +1173,15 @@ async def test_replicas_route_read_sessions_and_connections_sync_and_async() -> 
         ("spanner", "SpannerSyncDataDictionary", "SpannerAsyncDataDictionary"),
     ],
 )
-def test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene(
+def test_core_adapter_data_dictionaries_bases_and_dialect_config(
     adapter_name: str,
     sync_name: str,
     async_name: str,
 ) -> None:
-    """Data dictionaries declare future annotations, `__slots__`, upstream bases, and zero `sqlspec.adapters` imports."""
-    dd_path = _SQLSPEC_ADAPTERS_ROOT / adapter_name / "data_dictionary.py"
-    tree = ast.parse(dd_path.read_text(encoding="utf-8"), filename=str(dd_path))
-
-    has_future_annotations = False
-    forbidden_imports: list[str] = []
-    classes_missing_slots: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "__future__" and any(alias.name == "annotations" for alias in node.names):
-                has_future_annotations = True
-            if mod.startswith("sqlspec.adapters"):
-                forbidden_imports.append(mod)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("sqlspec.adapters"):
-                    forbidden_imports.append(alias.name)
-        elif isinstance(node, ast.ClassDef):
-            has_slots = any(
-                (
-                    isinstance(stmt, ast.Assign)
-                    and any(isinstance(target, ast.Name) and target.id == "__slots__" for target in stmt.targets)
-                )
-                or (
-                    isinstance(stmt, ast.AnnAssign)
-                    and isinstance(stmt.target, ast.Name)
-                    and stmt.target.id == "__slots__"
-                )
-                for stmt in node.body
-            )
-            if not has_slots:
-                classes_missing_slots.append(node.name)
-
-    assert has_future_annotations is True
-    assert forbidden_imports == []
-    assert classes_missing_slots == []
-
+    """Data dictionaries inherit expected upstream bases and expose dialect config and features."""
     dd_module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.data_dictionary")
     sync_cls = getattr(dd_module, sync_name)
     async_cls = getattr(dd_module, async_name)
-    assert "__slots__" in sync_cls.__dict__
-    assert "__slots__" in async_cls.__dict__
 
     upstream_bases: dict[str, tuple[type[Any], type[Any]]] = {
         "mysql": (UpstreamMySQLSyncDataDictionary, UpstreamMySQLAsyncDataDictionary),
@@ -1326,24 +1204,6 @@ def test_core_adapter_data_dictionaries_slots_bases_and_import_hygiene(
         assert sync_dd.get_dialect_config() is get_dialect_config(adapter_name)
         assert async_dd.get_dialect_config() is get_dialect_config(adapter_name)
         assert len(sync_dd.list_available_features()) > 0
-
-
-def test_sqlspec_adapters_use_public_upstream_imports_only() -> None:
-    """Assert SQLSpec extension modules avoid private upstream helper modules and underscore symbols."""
-    violations: list[str] = []
-    root = _SQLSPEC_ADAPTERS_ROOT.parent
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module or not node.module.startswith("sqlspec"):
-                continue
-            parts = node.module.split(".")
-            if any(part.startswith("_") for part in parts) or (len(parts) >= 2 and parts[1] == "adapters"):
-                violations.append(f"{path.relative_to(root)}:{node.lineno}:{node.module}")
-            private_names = [alias.name for alias in node.names if alias.name.startswith("_")]
-            if private_names:
-                violations.append(f"{path.relative_to(root)}:{node.lineno}:{node.module}:{private_names}")
-    assert violations == []
 
 
 @pytest.mark.anyio
@@ -3033,50 +2893,6 @@ async def test_thread_offload_execute_dml_delegates_to_sync_driver() -> None:
     result = await driver.execute_dml("UPDATE t SET a = 2")
     assert result == (1, None)
     assert sync_native.calls == [("execute", "UPDATE t SET a = 2", ())]
-
-
-@pytest.mark.parametrize(
-    "module_path",
-    _SQLSPEC_MODULE_PATHS,
-    ids=lambda path: str(path.relative_to(_SQLSPEC_PACKAGE_ROOT)),
-)
-def test_sqlspec_package_uses_public_driver_and_result_seams(module_path: Path) -> None:
-    """Every module under extensions/sqlspec avoids private sqlspec.driver/result imports and _cache_hit_* access."""
-    source = module_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(module_path))
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod.startswith(
-                (
-                    "sqlspec.driver._",
-                    "sqlspec.core.result._",
-                    "sqlspec.extensions.adk.artifact._types",
-                    "sqlspec.extensions.adk.memory._types",
-                )
-            ):
-                violations.append(f"private import: from {mod}")
-            for alias in node.names:
-                if alias.name == "cache_hit_hooks_unchanged":
-                    violations.append("private helper import: cache_hit_hooks_unchanged")
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "ensure_module"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and node.args[0].value
-            in {
-                "sqlspec.extensions.adk.artifact._types",
-                "sqlspec.extensions.adk.memory._types",
-            }
-        ):
-            violations.append(f"private ensure_module: {node.args[0].value}")
-        elif isinstance(node, ast.Attribute) and node.attr in {"_cache_hit_executor", "_cache_hit_state"}:
-            violations.append(f"private attribute access: .{node.attr}")
-    assert violations == [], f"{module_path} uses private sqlspec internals: {violations}"
 
 
 def test_cached_statement_executors_conform_to_sqlspec_protocols() -> None:

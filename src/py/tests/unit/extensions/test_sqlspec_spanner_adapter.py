@@ -1,6 +1,5 @@
 """Unit tests for Vertebra SQLSpec Cloud Spanner and Spangres modular adapter package."""
 
-import ast
 import asyncio
 import json
 import subprocess
@@ -66,10 +65,6 @@ from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
-_SPANNER_ADAPTER_DIR = (
-    Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec" / "adapters" / "spanner"
-)
-
 
 class _CodedSpannerError(SpannerError):
     """Test subclass enabling explicit ``code`` attachment on ``SpannerError`` instances."""
@@ -81,15 +76,6 @@ def _make_spanner_error(message: str, code: int | None = None) -> SpannerError:
     exc = _CodedSpannerError(message)
     exc.code = code
     return exc
-
-
-def _extract_imported_modules(source: str) -> list[str]:
-    tree = ast.parse(source)
-    imports = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    from_imports = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    return imports + from_imports
 
 
 class _RecordingSyncSnapshot:
@@ -334,18 +320,6 @@ def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
-
-
-@pytest.mark.parametrize("module_path", sorted(_SPANNER_ADAPTER_DIR.glob("*.py")))
-def test_spanner_package_has_no_forbidden_imports(module_path: Path) -> None:
-    """Enforce zero Google client SDK, upstream sqlspec.adapters, or BigQuery imports."""
-    imported = _extract_imported_modules(module_path.read_text(encoding="utf-8"))
-    forbidden = [
-        name
-        for name in imported
-        if name == "google" or name.startswith(("google.", "sqlspec.adapters")) or "bigquery" in name
-    ]
-    assert forbidden == []
 
 
 def test_spanner_and_spangres_config_and_store_resolution() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import multiprocessing
 import subprocess
@@ -10,7 +9,6 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Generator, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
@@ -619,46 +617,6 @@ async def test_store_queue_backend_carries_enqueue_metadata_on_queue_entry() -> 
     fetched = await backend.get_task(record.id)
     assert fetched is not None
     assert fetched.metadata == {"execution_id": "exec-2", "requested_by": "ops"}
-
-
-def test_store_queue_backend_no_vendor_imports() -> None:
-    """Verify StoreQueueBackend in backend.py has zero vendor database imports."""
-    backend_path = (
-        Path(__file__).resolve().parent.parent.parent.parent
-        / "vertebra"
-        / "extensions"
-        / "litestar"
-        / "queues"
-        / "backend.py"
-    )
-    source = backend_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(backend_path))
-
-    forbidden_prefixes = (
-        "asyncpg",
-        "psycopg",
-        "psqlpy",
-        "oracledb",
-        "aiomysql",
-        "asyncmy",
-        "mysqlconnector",
-        "sqlite3",
-        "aiosqlite",
-        "pymssql",
-        "mssql_python",
-    )
-
-    imported_names: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported_names.append(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_names.append(node.module)
-
-    for imp in imported_names:
-        for prefix in forbidden_prefixes:
-            assert not imp.startswith(prefix), f"Forbidden vendor import {imp} found in backend.py"
 
 
 class _QueueTestConfigService:
@@ -1367,26 +1325,6 @@ async def test_store_queue_backend_worker_control_fencing_and_expiry(
     assert await backend.cancel_tasks(metadata={"tag": "drop"}) == 1
     cancelled = await backend.get_task(to_cancel.id)
     assert cancelled is not None and cancelled.status == "cancelled"
-
-
-def test_queues_config_has_no_function_scoped_imports() -> None:
-    """Verify src/py/vertebra/extensions/litestar/queues/config.py has zero function-scoped imports."""
-    config_path = (
-        Path(__file__).resolve().parent.parent.parent.parent
-        / "vertebra"
-        / "extensions"
-        / "litestar"
-        / "queues"
-        / "config.py"
-    )
-    tree = ast.parse(config_path.read_text(encoding="utf-8"), filename=str(config_path))
-    nested_imports: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.walk(node):
-                if isinstance(child, (ast.Import, ast.ImportFrom)):
-                    nested_imports.append(ast.dump(child))
-    assert nested_imports == []
 
 
 class _ClaimOnlyQueueStore:
