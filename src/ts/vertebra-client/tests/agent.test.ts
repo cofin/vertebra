@@ -82,14 +82,20 @@ describe("@vertebra/client/agent SDK", () => {
   });
 
   it("McpClient sets protocol version, accept, _meta, and parses SSE JSON-RPC responses", async () => {
-    let capturedRequest: Request | null = null;
-    let capturedBody: Record<string, unknown> | null = null;
+    const captured: {
+      request: Request | null;
+      body: { id?: unknown; params?: { _meta?: Record<string, unknown> } } | null;
+    } = {
+      request: null,
+      body: null,
+    };
 
     const mockTransport = async (req: Request): Promise<Response> => {
-      capturedRequest = req;
-      capturedBody = (await req.clone().json()) as Record<string, unknown>;
+      const body: { id?: unknown; params?: { _meta?: Record<string, unknown> } } = await req.clone().json();
+      captured.request = req;
+      captured.body = body;
       return new Response(
-        `event: message\ndata: {"jsonrpc":"2.0","id":${JSON.stringify(capturedBody.id)},"result":{"resultType":"complete","content":[{"type":"text","text":"SSE tool output"}]}}\n\n`,
+        `event: message\ndata: {"jsonrpc":"2.0","id":${JSON.stringify(body.id)},"result":{"resultType":"complete","content":[{"type":"text","text":"SSE tool output"}]}}\n\n`,
         {
           status: 200,
           headers: {
@@ -108,8 +114,11 @@ describe("@vertebra/client/agent SDK", () => {
     const result = await client.callTool<{ content: Array<{ text: string }> }>("lookup_order", { orderId: 45001 });
 
     expect(result.content[0]?.text).toBe("SSE tool output");
-    expect(capturedRequest).not.toBeNull();
-    const req = capturedRequest as unknown as Request;
+    expect(captured.request).not.toBeNull();
+    if (!captured.request) {
+      throw new Error("Expected request to be captured");
+    }
+    const req = captured.request;
 
     expect(req.headers.get("accept")).toBe("application/json, text/event-stream");
     expect(req.headers.get("MCP-Protocol-Version")).toBe(MCP_PROTOCOL_VERSION);
@@ -118,8 +127,7 @@ describe("@vertebra/client/agent SDK", () => {
     expect(req.headers.get("Mcp-Session-Id")).toBeNull();
     expect(req.headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/i);
 
-    const params = (capturedBody?.params ?? {}) as Record<string, unknown>;
-    const meta = (params._meta ?? {}) as Record<string, unknown>;
+    const meta = captured.body?.params?._meta ?? {};
     expect(meta["io.modelcontextprotocol/protocolVersion"]).toBe(MCP_PROTOCOL_VERSION);
     expect(meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
 
@@ -609,18 +617,25 @@ describe("@vertebra/client/agent SDK", () => {
   it("registerWebMCPTools prioritizes document.modelContext, forwards signal, isolates errors, and supports HMR disposal", async () => {
     const registered = new Map<string, { tool: BrowserModelContextTool; signal?: AbortSignal }>();
     const unregistered: string[] = [];
-    let capturedHeaders: Headers | null = null;
-    let capturedBody: Record<string, unknown> | null = null;
-    let capturedSignal: AbortSignal | null | undefined = null;
+    const captured: {
+      headers: Headers | null;
+      body: { id?: unknown; params?: { name?: string } } | null;
+      signal: AbortSignal | null | undefined;
+    } = {
+      headers: null,
+      body: null,
+      signal: null,
+    };
 
     const fakeFetch: typeof fetch = async (_input, init) => {
-      capturedHeaders = new Headers(init?.headers);
-      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      capturedSignal = init?.signal;
+      const body: { id?: unknown; params?: { name?: string } } = JSON.parse(String(init?.body ?? "{}"));
+      captured.headers = new Headers(init?.headers);
+      captured.body = body;
+      captured.signal = init?.signal;
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: capturedBody.id,
+          id: body.id,
           result: { status: "created", id: 101 },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -704,14 +719,14 @@ describe("@vertebra/client/agent SDK", () => {
       const activeTool = handle2.tools[0];
       const out = await activeTool?.execute({ title: "Broken login" }, { signal: execAbort.signal });
       expect(out).toEqual({ status: "created", id: 101 });
-      expect(capturedHeaders?.get("MCP-Protocol-Version")).toBe(MCP_PROTOCOL_VERSION);
-      expect(capturedHeaders?.get("Mcp-Method")).toBe("tools/call");
-      expect(capturedHeaders?.get("Mcp-Name")).toBe("create_ticket");
-      expect(capturedHeaders?.get("Mcp-Param-Title")).toBe("Broken login");
-      expect(capturedSignal?.aborted).toBe(false);
+      expect(captured.headers?.get("MCP-Protocol-Version")).toBe(MCP_PROTOCOL_VERSION);
+      expect(captured.headers?.get("Mcp-Method")).toBe("tools/call");
+      expect(captured.headers?.get("Mcp-Name")).toBe("create_ticket");
+      expect(captured.headers?.get("Mcp-Param-Title")).toBe("Broken login");
+      expect(captured.signal?.aborted).toBe(false);
       execAbort.abort();
-      expect(capturedSignal?.aborted).toBe(true);
-      expect((capturedBody?.params as { name?: string } | undefined)?.name).toBe("create_ticket");
+      expect(captured.signal?.aborted).toBe(true);
+      expect(captured.body?.params?.name).toBe("create_ticket");
 
       handle2.dispose();
       expect(registered.size).toBe(0);
