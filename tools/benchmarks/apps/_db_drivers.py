@@ -34,6 +34,7 @@ from vertebra.db.adapters.sqlite import (
     SQLiteConfig,
     SyncSQLiteDriver,
 )
+from vertebra.db.driver import DatabaseError
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
     AsyncSHMBrokerTransport,
@@ -322,7 +323,7 @@ def _seed_pg_native_sync(driver: SyncPostgreSQLDriver) -> None:
         driver.execute(_PG_SEED_WORLD_SQL)
         driver.commit()
     except BaseException:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(DatabaseError, RuntimeError):
             driver.rollback()
         raise
 
@@ -336,7 +337,7 @@ async def _seed_pg_native_async(driver: AsyncPostgreSQLDriver) -> None:
         await driver.execute(_PG_SEED_WORLD_SQL)
         await driver.commit()
     except BaseException:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(DatabaseError, RuntimeError):
             await driver.rollback()
         raise
 
@@ -390,7 +391,7 @@ class NativeSQLiteWorldDriver:
                     driver.execute(_SQLITE_INSERT_WORLD_SQL, (row_id, random_num))
                 driver.execute("COMMIT")
             except BaseException:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(DatabaseError, RuntimeError):
                     driver.execute("ROLLBACK")
                 raise
 
@@ -405,7 +406,7 @@ class NativeSQLiteWorldDriver:
                     await driver.execute(_SQLITE_INSERT_WORLD_SQL, (row_id, random_num))
                 await driver.execute("COMMIT")
             except BaseException:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(DatabaseError, RuntimeError):
                     await driver.execute("ROLLBACK")
                 raise
 
@@ -455,7 +456,7 @@ class NativeSQLiteWorldDriver:
                     updated.append(WorldRow(id=row_id, randomNumber=new_value))
                 self._sync_driver.execute("COMMIT")
             except BaseException:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(DatabaseError, RuntimeError):
                     self._sync_driver.execute("ROLLBACK")
                 raise
         return updated
@@ -483,7 +484,7 @@ class NativeSQLiteWorldDriver:
         return updated
 
     def close(self) -> None:
-        with self._sync_lock, contextlib.suppress(Exception):
+        with self._sync_lock:
             self._sync_driver.close()
         with self._loop_lock:
             drivers = list(self._async_drivers.values())
@@ -491,17 +492,17 @@ class NativeSQLiteWorldDriver:
         for drv in drivers:
             close_fn = getattr(drv, "close", None)
             if callable(close_fn) and not asyncio.iscoroutinefunction(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
+                close_fn()
 
     async def aclose(self) -> None:
         with self._loop_lock:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
-        for drv in drivers:
-            with contextlib.suppress(Exception):
+        try:
+            for drv in drivers:
                 await drv.close()
-        self.close()
+        finally:
+            self.close()
 
 
 class StdlibSQLiteWorldDriver:
@@ -614,7 +615,7 @@ class StdlibSQLiteWorldDriver:
         return updated
 
     def close(self) -> None:
-        with self._sync_lock, contextlib.suppress(Exception):
+        with self._sync_lock:
             self._sync_conn.close()
         with self._loop_lock:
             self._async_conns.clear()
@@ -623,10 +624,11 @@ class StdlibSQLiteWorldDriver:
         with self._loop_lock:
             conns = list(self._async_conns.values())
             self._async_conns.clear()
-        for conn in conns:
-            with contextlib.suppress(Exception):
+        try:
+            for conn in conns:
                 await conn.close()
-        self.close()
+        finally:
+            self.close()
 
 
 class NativePostgresWorldDriver:
@@ -713,16 +715,18 @@ class NativePostgresWorldDriver:
             client = await pool.acquire()
             yield client
         finally:
-            if client is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await client.close()
-            if lease is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    release_sync = getattr(lease, "release_sync", None)
-                    if callable(release_sync):
-                        release_sync()
-                    else:
-                        await lease.release()
+            try:
+                if client is not None:
+                    with CancelScope(shield=True):
+                        await client.close()
+            finally:
+                if lease is not None:
+                    with CancelScope(shield=True):
+                        release_sync = getattr(lease, "release_sync", None)
+                        if callable(release_sync):
+                            release_sync()
+                        else:
+                            await lease.release()
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         driver = self._ensure_sync_driver()
@@ -769,17 +773,17 @@ class NativePostgresWorldDriver:
                     await client.execute_dml(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
                 await client.commit()
             except BaseException:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
+                with CancelScope(shield=True), contextlib.suppress(DatabaseError, RuntimeError):
                     await client.rollback()
                 raise
         return [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
 
     def close(self) -> None:
         with self._sync_lock:
-            if self._sync_driver is not None:
-                with contextlib.suppress(Exception):
-                    self._sync_driver.close()
-                self._sync_driver = None
+            driver = self._sync_driver
+            self._sync_driver = None
+            if driver is not None:
+                driver.close()
         with self._loop_lock:
             self._async_drivers.clear()
 
@@ -787,10 +791,11 @@ class NativePostgresWorldDriver:
         with self._loop_lock:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
-        for drv in drivers:
-            with contextlib.suppress(Exception):
+        try:
+            for drv in drivers:
                 await drv.close()
-        self.close()
+        finally:
+            self.close()
 
 
 class StdlibPostgresWorldDriver:
@@ -946,14 +951,16 @@ class StdlibPostgresWorldDriver:
 
     def close(self) -> None:
         with self._sync_lock:
-            if self._sync_pool is not None:
-                with contextlib.suppress(Exception):
-                    self._sync_pool.close()
-                self._sync_pool = None
-            if self._sync_conn is not None:
-                with contextlib.suppress(Exception):
-                    self._sync_conn.close()
-                self._sync_conn = None
+            pool = self._sync_pool
+            conn = self._sync_conn
+            self._sync_pool = None
+            self._sync_conn = None
+            try:
+                if pool is not None:
+                    pool.close()
+            finally:
+                if conn is not None:
+                    conn.close()
         with self._loop_lock:
             self._async_pools.clear()
 
@@ -961,10 +968,11 @@ class StdlibPostgresWorldDriver:
         with self._loop_lock:
             pools = list(self._async_pools.values())
             self._async_pools.clear()
-        for pool in pools:
-            with contextlib.suppress(Exception):
+        try:
+            for pool in pools:
                 await pool.close()
-        self.close()
+        finally:
+            self.close()
 
 
 def build_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDriver:

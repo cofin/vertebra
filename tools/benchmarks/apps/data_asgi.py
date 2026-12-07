@@ -104,7 +104,7 @@ def create_asgi_data_app(
                 if msg_type == "lifespan.startup":
                     try:
                         assert_free_threaded_runtime(strict=resolved_backend.config.strict_free_threading)
-                    except Exception as exc:
+                    except RuntimeError as exc:
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
                         return
                     await send({"type": "lifespan.startup.complete"})

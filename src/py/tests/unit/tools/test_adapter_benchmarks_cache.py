@@ -237,3 +237,127 @@ def test_cache_report_stratified_comparison_and_cli_compare(
         ]
     )
     assert rc == expected_rc
+
+
+def test_measure_vertebra_sync_surfaces_unsubscribe_failure_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _measure_vertebra_sync surfaces pubsub unsubscribe errors while still closing the driver."""
+
+    class _FakeSyncCacheDriver:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def set(self, key: str, payload: bytes) -> None:
+            del key, payload
+
+        def get(self, key: str) -> bytes:
+            del key
+            return b"ok"
+
+        def execute_pipeline(self, commands: tuple[tuple[str, str], ...]) -> list[bytes]:
+            return [b"ok" for _ in commands]
+
+        def subscribe(self, channel: str) -> None:
+            del channel
+
+        def publish(self, channel: str, payload: bytes) -> None:
+            del channel, payload
+
+        def drain_messages(self) -> list[bytes]:
+            return [b"ok"]
+
+        def unsubscribe(self, channel: str) -> None:
+            msg = f"unsubscribe failed for {channel}"
+            raise RuntimeError(msg)
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_driver = _FakeSyncCacheDriver()
+    monkeypatch.setattr(cache_bench, "_create_sync_driver", lambda _url, _engine: fake_driver)
+
+    with pytest.raises(RuntimeError, match="unsubscribe failed"):
+        cache_bench._measure_vertebra_sync(
+            "redis://127.0.0.1:6379/0",
+            engine="redis",
+            spec=CacheWorkloadSpec(pipeline_sizes=(), threads=1),
+            payload=b"x",
+            iterations=1,
+            warmup=0,
+            include_pubsub=True,
+            gil_enabled=True,
+        )
+    assert fake_driver.closed is True
+
+
+def test_measure_redis_py_sync_surfaces_pubsub_unsubscribe_failure_and_closes() -> None:
+    """Verify _measure_redis_py_sync closes pubsub and client while surfacing unsubscribe errors."""
+    events: list[str] = []
+
+    class _FakePubSub:
+        def subscribe(self, channel: str) -> None:
+            events.append(f"subscribe:{channel}")
+
+        def get_message(self, *, timeout: float) -> dict[str, bytes]:
+            del timeout
+            return {"data": b"ok"}
+
+        def unsubscribe(self, channel: str) -> None:
+            msg = f"redis-py unsubscribe failed for {channel}"
+            raise RuntimeError(msg)
+
+        def close(self) -> None:
+            events.append("pubsub.close")
+
+    class _FakePipeline:
+        def get(self, key: str) -> None:
+            del key
+
+        def execute(self) -> list[bytes]:
+            return [b"ok"]
+
+    class _FakeClient:
+        def set(self, key: str, payload: bytes) -> None:
+            del key, payload
+
+        def get(self, key: str) -> bytes:
+            del key
+            return b"ok"
+
+        def pipeline(self, *, transaction: bool) -> _FakePipeline:
+            del transaction
+            return _FakePipeline()
+
+        def pubsub(self, *, ignore_subscribe_messages: bool) -> _FakePubSub:
+            del ignore_subscribe_messages
+            return _FakePubSub()
+
+        def publish(self, channel: str, payload: bytes) -> None:
+            del channel, payload
+
+        def close(self) -> None:
+            events.append("client.close")
+
+    class _FakeRedisType:
+        @staticmethod
+        def from_url(url: str) -> _FakeClient:
+            del url
+            return _FakeClient()
+
+    class _FakeRedisModule:
+        Redis = _FakeRedisType
+
+    with pytest.raises(RuntimeError, match="redis-py unsubscribe failed"):
+        cache_bench._measure_redis_py_sync(
+            _FakeRedisModule,
+            "redis://127.0.0.1:6379/0",
+            spec=CacheWorkloadSpec(pipeline_sizes=(), threads=1),
+            payload=b"x",
+            iterations=1,
+            warmup=0,
+            include_pubsub=True,
+            hiredis_installed=False,
+            gil_enabled=True,
+        )
+    assert events == ["subscribe:bench:pubsub", "pubsub.close", "client.close"]

@@ -533,7 +533,7 @@ class FixtureLauncher:
                 _bootstrap_spanner_emulator(rest_port)
             elif self.spec.name == "bigquery":
                 _wait_for_bigquery_emulator(self.host_port, self.timeout)
-        except Exception:
+        except BaseException:
             self.stop()
             raise
         return self

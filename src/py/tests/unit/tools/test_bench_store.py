@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from tools.benchmarks.baseline import check_command, find_criterion_estimates, find_latest_e2e_results
 from tools.benchmarks.store import (
     _RESULT_COLUMN_MIGRATIONS,
     BenchmarkStore,
@@ -341,3 +343,36 @@ def test_store_ingest_legacy_jsonl_applies_defaults(tmp_path: Path) -> None:
         assert row["gil_enabled"] is True
     finally:
         store.close()
+
+
+def test_baseline_corrupt_criterion_estimates_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify find_criterion_estimates raises on corrupt JSON instead of returning {}."""
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    est_path = tmp_path / "src/rs/target/criterion/spsc/throughput/new/estimates.json"
+    est_path.parent.mkdir(parents=True)
+    est_path.write_text("{corrupt json", encoding="utf-8")
+
+    with pytest.raises(json.JSONDecodeError):
+        find_criterion_estimates(tmp_path)
+
+
+def test_baseline_corrupt_e2e_duckdb_raises(tmp_path: Path) -> None:
+    """Verify find_latest_e2e_results raises on a corrupt DuckDB file instead of returning {}."""
+    duckdb = pytest.importorskip("duckdb")
+    db_path = tmp_path / "tools/benchmarks/results/benchmarks.duckdb"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"not a valid duckdb database")
+
+    with pytest.raises(duckdb.Error):
+        find_latest_e2e_results(tmp_path)
+
+
+def test_baseline_check_command_corrupt_baseline_json_raises(tmp_path: Path) -> None:
+    """Verify check_command raises JSONDecodeError when the baseline JSON file is corrupt."""
+    baseline_path = tmp_path / "tools/benchmarks/baselines/broken.json"
+    baseline_path.parent.mkdir(parents=True)
+    baseline_path.write_text("{invalid-json", encoding="utf-8")
+    args = argparse.Namespace(baseline="broken", current=None, iterations=1)
+
+    with pytest.raises(json.JSONDecodeError):
+        check_command(args, tmp_path)

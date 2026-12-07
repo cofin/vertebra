@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tools.benchmarks.apps._data_backend import (
@@ -346,3 +346,71 @@ def test_create_native_data_app_routes_and_handlers() -> None:
             backend.close()
 
     asyncio.run(_run())
+
+
+def test_native_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
+    """Verify NativeSQLiteWorldDriver surfaces sync and async close failures instead of swallowing them."""
+    from tools.benchmarks.apps._db_drivers import NativeSQLiteWorldDriver
+
+    driver = NativeSQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+    real_sync_driver = driver._sync_driver
+
+    class _FailingSyncDriver:
+        def close(self) -> None:
+            msg = "sync driver close failed"
+            raise RuntimeError(msg)
+
+    try:
+        driver._sync_driver = cast("Any", _FailingSyncDriver())
+        with pytest.raises(RuntimeError, match="sync driver close failed"):
+            driver.close()
+    finally:
+        driver._sync_driver = real_sync_driver
+        driver.close()
+
+    async def _run_aclose_check() -> None:
+        async_driver = NativeSQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+        loop = asyncio.get_running_loop()
+
+        class _FailingAsyncDriver:
+            async def close(self) -> None:
+                msg = "async driver close failed"
+                raise RuntimeError(msg)
+
+        async_driver._async_drivers[loop] = cast("Any", _FailingAsyncDriver())
+        with pytest.raises(RuntimeError, match="async driver close failed"):
+            await async_driver.aclose()
+
+    asyncio.run(_run_aclose_check())
+
+
+def test_seed_pg_native_sync_rolls_back_and_preserves_primary_error() -> None:
+    """Verify _seed_pg_native_sync rolls back and re-raises the primary error even if rollback fails."""
+    from tools.benchmarks.apps._db_drivers import _seed_pg_native_sync
+
+    from vertebra.db.driver import DatabaseError
+
+    events: list[str] = []
+
+    class _FailingSeedDriver:
+        def begin(self) -> None:
+            events.append("begin")
+
+        def execute(self, sql: str) -> None:
+            events.append(f"execute:{sql.split()[0]}")
+            if "INSERT" in sql:
+                msg = "seed insert failed"
+                raise ValueError(msg)
+
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+            msg = "rollback connection lost"
+            raise DatabaseError(msg)
+
+    with pytest.raises(ValueError, match="seed insert failed"):
+        _seed_pg_native_sync(cast("Any", _FailingSeedDriver()))
+
+    assert events == ["begin", "execute:SELECT", "execute:CREATE", "execute:INSERT", "rollback"]

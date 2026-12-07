@@ -8,7 +8,6 @@ Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vtb`` /
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 import weakref
 from typing import Any, Final
@@ -366,12 +365,12 @@ class SQLSpecWorldDriver:
 
     def close(self) -> None:
         with self._sync_lock:
-            if self._sync_cfg is not None:
-                close_pool = getattr(self._sync_cfg, "close_pool", None)
+            sync_cfg = self._sync_cfg
+            self._sync_cfg = None
+            if sync_cfg is not None:
+                close_pool = getattr(sync_cfg, "close_pool", None)
                 if callable(close_pool):
-                    with contextlib.suppress(Exception):
-                        close_pool()
-                self._sync_cfg = None
+                    close_pool()
         with self._loop_lock:
             self._async_cfgs.clear()
 
@@ -379,14 +378,15 @@ class SQLSpecWorldDriver:
         with self._loop_lock:
             cfgs = list(self._async_cfgs.values())
             self._async_cfgs.clear()
-        for cfg in cfgs:
-            close_pool = getattr(cfg, "close_pool", None)
-            if callable(close_pool):
-                with contextlib.suppress(Exception):
+        try:
+            for cfg in cfgs:
+                close_pool = getattr(cfg, "close_pool", None)
+                if callable(close_pool):
                     res = close_pool()
                     if asyncio.iscoroutine(res):
                         await res
-        self.close()
+        finally:
+            self.close()
 
 
 _AA_MODEL_CACHE: dict[str, tuple[Any, Any, Any, Any, Any]] = {}
@@ -644,11 +644,11 @@ class AdvancedAlchemyWorldDriver:
 
     def close(self) -> None:
         with self._sync_lock:
-            if self._sync_engine is not None:
-                with contextlib.suppress(Exception):
-                    self._sync_engine.dispose()
-                self._sync_engine = None
+            sync_engine = self._sync_engine
+            self._sync_engine = None
             self._sync_sessionmaker = None
+            if sync_engine is not None:
+                sync_engine.dispose()
         with self._loop_lock:
             self._async_engines.clear()
 
@@ -656,10 +656,11 @@ class AdvancedAlchemyWorldDriver:
         with self._loop_lock:
             entries = list(self._async_engines.values())
             self._async_engines.clear()
-        for engine, _ in entries:
-            with contextlib.suppress(Exception):
+        try:
+            for engine, _ in entries:
                 await engine.dispose()
-        self.close()
+        finally:
+            self.close()
 
 
 def build_orm_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDriver:
