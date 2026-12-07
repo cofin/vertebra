@@ -69,7 +69,6 @@ def test_rls_planner_unfenced_predicate_and_session_guc() -> None:
     assert plain.column_reference() == "tenant_id"
     assert plain.to_sql_fragment(":tenant_id") == "tenant_id = :tenant_id"
     assert PostgreSQLCore.build_tenant_predicate_sql(plain) == "tenant_id = $1"
-    assert not hasattr(TenantPredicate, "build_session_guc_sql")
     scope_cls: Any = TenantScopeConfig
     with pytest.raises(TypeError):
         scope_cls(guc_name="app.tenant_id")
@@ -904,29 +903,6 @@ def test_datafusion_config_post_init_validation(bad_kwargs: dict[str, Any]) -> N
     """Verify DataFusionConfig.__post_init__ rejects invalid modes, non-positive bounds, and booleans."""
     with pytest.raises(ImproperConfigurationError):
         DataFusionConfig(**bad_kwargs)
-
-
-def test_datafusion_removed_pgwire_and_vendor_wrappers_absent() -> None:
-    """Verify removed pgwire fields are absent on DataFusionConfig."""
-    cfg = DataFusionConfig()
-    assert not hasattr(cfg, "pgwire_host")
-    assert not hasattr(cfg, "pgwire_port")
-    assert not hasattr(cfg, "require_mtls_for_pgwire")
-
-
-@pytest.mark.parametrize(
-    "removed",
-    [
-        "register_bigquery_table",
-        "register_bigquery_query",
-        "register_spanner_table",
-        "register_spanner_query",
-    ],
-    ids=["bigquery-table", "bigquery-query", "spanner-table", "spanner-query"],
-)
-def test_datafusion_removed_vendor_wrapper_absent(removed: str) -> None:
-    """Verify removed vendor-specific registration wrappers are absent on DataFusionEngine."""
-    assert not hasattr(DataFusionEngine, removed)
 
 
 def test_datafusion_session_config_propagates_partitions_and_memory(

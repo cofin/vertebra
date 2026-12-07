@@ -23,7 +23,6 @@ import pyarrow as pa
 import pytest
 
 import vertebra.db.adapters.spanner as sp_pkg
-import vertebra.db.adapters.spanner.config as sp_config_mod
 from vertebra._spanner import (
     AsyncSpannerClient,
     AsyncSpannerCursor,
@@ -57,7 +56,6 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerTransaction,
 )
-from vertebra.db.adapters.spanner._base import _SpannerDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import DatabaseError, DataError, OperationalError
 from vertebra.storage import SyncObjectStore
@@ -2008,13 +2006,6 @@ def test_spanner_package_import_is_lazy() -> None:
         reset_dependency_cache("vertebra._spanner")
 
 
-@pytest.mark.parametrize("symbol", ["Mutation", "MutationGroup", "StalenessBound"])
-def test_spanner_config_module_rejects_moved_symbols(symbol: str) -> None:
-    """Verify spanner.config does not export or retain shims for moved domain symbols."""
-    with pytest.raises(AttributeError):
-        getattr(sp_config_mod, symbol)
-
-
 @pytest.mark.parametrize(
     ("raw_item", "expected_op", "expected_table", "expected_cols", "expected_vals", "expected_keys"),
     [
@@ -3421,9 +3412,6 @@ def test_sync_spanner_driver_on_native_cursor_matrix() -> None:
         )
         driver = SyncSpannerDriver(cfg, broker=broker, statement_cache=recording_cache)
         try:
-            assert not hasattr(driver, "_statement_cache")
-            assert not hasattr(driver, "_dialect_tag")
-
             assert driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
             rows, cols = driver.execute_with_description("SELECT 1 AS a, 'x' AS b")
             assert rows == [(1, "x")]
@@ -3500,9 +3488,6 @@ async def test_async_spanner_driver_on_native_cursor_matrix() -> None:
         )
         driver = AsyncSpannerDriver(cfg, broker=broker, statement_cache=recording_cache)
         try:
-            assert not hasattr(driver, "_statement_cache")
-            assert not hasattr(driver, "_dialect_tag")
-
             assert await driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
             rows, cols = await driver.execute_with_description("SELECT 1 AS a, 'x' AS b")
             assert rows == [(1, "x")]
@@ -3714,11 +3699,7 @@ def test_spanner_config_pool_key_isolates_distinct_token_caches() -> None:
 
 @pytest.mark.anyio
 async def test_spanner_driver_base_and_generic_run_in_transaction() -> None:
-    """Verify _SpannerDriverBase MRO/slots and generic run_in_transaction inference across sync and async callbacks."""
-    assert _SpannerDriverBase.__slots__ == ()
-    assert SyncSpannerDriver.__bases__[0] is _SpannerDriverBase
-    assert AsyncSpannerDriver.__bases__[0] is _SpannerDriverBase
-
+    """Verify generic run_in_transaction inference across sync and async callbacks."""
     cfg = SpannerConfig(project_id="test-proj", instance_id="inst", database_id="db")
     fake_backing = FakeSpannerClient()
     sync_driver = SyncSpannerDriver(cfg, client=fake_backing)

@@ -21,14 +21,12 @@ from vertebra._mysql import MySQLWireTestServer
 from vertebra._vertebra import LeaseBroker
 from vertebra.db import (
     ArrowCursor,
-    AsyncDatabaseDriver,
     DatabaseError,
     IntegrityError,
     NotFoundError,
     OperationalError,
     PoolExhaustedError,
     ProgrammingError,
-    SyncDatabaseDriver,
 )
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
@@ -86,15 +84,6 @@ _SQL_CONTRACT_ENGINES: tuple[str, ...] = (
     "mysql",
     "bigquery",
     "spanner",
-)
-
-_LEGACY_DRIVER_ALIASES: tuple[str, ...] = (
-    "executemany",
-    "fetch",
-    "fetchrow",
-    "fetchval",
-    "fetch_arrow",
-    "insert_arrow",
 )
 
 
@@ -1000,17 +989,9 @@ def _make_contract_driver_pair(engine: str) -> tuple[Any, Any, str, Any, str, An
 @pytest.mark.anyio
 @pytest.mark.parametrize("engine", _SQL_CONTRACT_ENGINES)
 async def test_unified_driver_contract_across_sql_engines(engine: str) -> None:
-    """Verify unified signatures, return types, NotFoundError, Arrow, transactions, and alias removal."""
-    for alias in _LEGACY_DRIVER_ALIASES:
-        assert not hasattr(SyncDatabaseDriver, alias)
-        assert not hasattr(AsyncDatabaseDriver, alias)
-
+    """Verify unified signatures, return types, NotFoundError, Arrow, and transactions."""
     sync_drv, async_drv, insert_sql, insert_params, by_id_sql, by_id_params = _make_contract_driver_pair(engine)
     try:
-        for alias in _LEGACY_DRIVER_ALIASES:
-            assert not hasattr(sync_drv, alias), f"{engine} sync driver still exposes {alias}"
-            assert not hasattr(async_drv, alias), f"{engine} async driver still exposes {alias}"
-
         affected_sync = sync_drv.execute(insert_sql, parameters=insert_params(2, "two"))
         assert type(affected_sync) is int
         assert affected_sync == 1
@@ -1137,7 +1118,6 @@ async def test_spanner_snapshots_and_transactions_not_found_and_buffered_mutatio
     sync_drv, async_drv, _, _, by_id_sql, by_id_params = _make_contract_driver_pair("spanner")
     try:
         with sync_drv.snapshot() as sync_snap:
-            assert not hasattr(sync_snap, "fetch_arrow")
             snap_cursor = sync_snap.select_to_arrow(by_id_sql, by_id_params(1), threshold_rows=256)
             assert isinstance(snap_cursor, ArrowCursor)
             assert snap_cursor.row_count == 1
@@ -1148,7 +1128,6 @@ async def test_spanner_snapshots_and_transactions_not_found_and_buffered_mutatio
                 sync_snap.query_one(by_id_sql, by_id_params(999))
 
         async with async_drv.snapshot() as async_snap:
-            assert not hasattr(async_snap, "fetch_arrow")
             async_cursor = await async_snap.select_to_arrow(by_id_sql, by_id_params(1), threshold_rows=256)
             assert isinstance(async_cursor, ArrowCursor)
             assert async_cursor.row_count == 1

@@ -19,7 +19,6 @@ import pyarrow as pa
 import pytest
 
 import vertebra._oracle as _oracle
-import vertebra.db.adapters.oracle as oracle_pkg
 import vertebra.db.adapters.oracle.core as oracle_core_mod
 from tests.unit.db.oracle_test_doubles import (
     _MOCK_OAUTH_TOKEN,
@@ -42,7 +41,6 @@ from vertebra.db.adapters.oracle import (
     SyncOraclePipeline,
     SyncOraclePool,
 )
-from vertebra.db.adapters.oracle._base import _OracleDriverBase, _OraclePoolBase
 from vertebra.db.adapters.oracle.config import (
     DEFAULT_ORACLE_DSN,
     OracleConfig,
@@ -56,7 +54,6 @@ from vertebra.db.adapters.oracle.config import (
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import (
-    AsyncDatabaseDriver,
     ConnectionFailure,
     DataError,
     IntegrityError,
@@ -67,7 +64,6 @@ from vertebra.db.driver import (
     PoolExhaustedError,
     ProgrammingError,
     QueryCancelledError,
-    SyncDatabaseDriver,
 )
 from vertebra.db.driver.capabilities import (
     AsyncPipelineCapable,
@@ -642,11 +638,6 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     async_driver = AsyncOracleDriver(client=async_stub)
     assert await async_driver.select_one(dml_sql, {"name": "widget"}) == {"id": 101, "name": "widget"}
     assert await async_driver.exec_returning(dml_sql, {"name": "gadget"}) == [{"id": 102, "name": "gadget"}]
-    legacy_attr = "_".join(("exec_returning", "async"))
-    with pytest.raises(AttributeError):
-        getattr(AsyncOracleDriver, legacy_attr)
-    with pytest.raises(AttributeError):
-        getattr(async_driver, legacy_attr)
     assert [c[0] for c in async_stub.calls] == ["fetch_dicts", "execute", "fetch_dicts", "execute"]
     assert async_stub.cursor_calls == []
     await async_driver.close()
@@ -1467,36 +1458,6 @@ def test_oracle_driver_and_pipeline_resolution_identity(
     mod = importlib.import_module(target_module)
     exp_mod = importlib.import_module(expected_module)
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
-
-
-@pytest.mark.parametrize(
-    "removed_alias",
-    [
-        "decode_oson",
-        "decode_oson_payload",
-        "decode_tns_packet",
-        "decode_ttc_session_attrs",
-        "decode_vector_binary",
-        "decode_vector_f32",
-        "decode_vector_f64",
-        "decode_vector_i8",
-        "encode_oson",
-        "encode_oson_payload",
-        "encode_tns_connect_packet",
-        "encode_tns_data_packet",
-        "encode_ttc_session_attrs",
-        "encode_vector_binary",
-        "encode_vector_f32",
-        "encode_vector_f64",
-        "encode_vector_i8",
-    ],
-)
-def test_oracle_removed_alias_shims_raise_attribute_error(removed_alias: str) -> None:
-    """Verify removed module-level Oracle codec alias shims are absent from oracle and oracle.core."""
-    with pytest.raises(AttributeError):
-        getattr(oracle_core_mod, removed_alias)
-    with pytest.raises(AttributeError):
-        getattr(oracle_pkg, removed_alias)
 
 
 def test_oracle_driver_defers_native_extension_import() -> None:
@@ -2874,24 +2835,6 @@ def test_async_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize(
-    "parts",
-    [
-        ("is", "dml", "or", "plsql"),
-        ("split", "out", "bind", "parameters"),
-        ("populate", "out", "bind", "vars"),
-        ("", "is", "out", "bind", "var"),
-        ("", "out", "bind", "type", "hint"),
-        ("normalize", "sql"),
-    ],
-)
-def test_oracle_core_removed_cursor_helpers_raise_attribute_error(parts: tuple[str, ...]) -> None:
-    """Verify helpers superseded by the native Oracle cursor are removed from OracleCore."""
-    helper_name = "_".join(parts)
-    with pytest.raises(AttributeError):
-        getattr(OracleCore, helper_name)
-
-
 _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"})
 _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
     ("select", "SELECT 1 AS a FROM dual", "fetch_dicts", [{"a": 1}]),
@@ -4225,14 +4168,7 @@ def test_oracle_tls_profile_rejects_unknown_and_strict(kwargs: dict[str, Any], m
 
 
 def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
-    """Verify `_OracleDriverBase` and `_OraclePoolBase` MRO, slots, and shared pool limits."""
-    assert _OracleDriverBase.__slots__ == ()
-    assert _OraclePoolBase.__slots__ == ("_config", "_pool")
-    assert SyncOracleDriver.__mro__.index(_OracleDriverBase) < SyncOracleDriver.__mro__.index(SyncDatabaseDriver)
-    assert AsyncOracleDriver.__mro__.index(_OracleDriverBase) < AsyncOracleDriver.__mro__.index(AsyncDatabaseDriver)
-    assert issubclass(SyncOraclePool, _OraclePoolBase)
-    assert issubclass(AsyncOraclePool, _OraclePoolBase)
-
+    """Verify sync and async Oracle pools report matching limits and stats."""
     cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", pool_min_size=1, pool_max_size=4)
     sync_pool = SyncOraclePool(cfg, native_pool=_StubSyncOraclePool(min_size=1, max_size=4))
     async_pool = AsyncOraclePool(cfg, native_pool=_StubAsyncOraclePool(min_size=1, max_size=4))

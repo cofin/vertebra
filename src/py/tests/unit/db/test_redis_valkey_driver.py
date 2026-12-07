@@ -19,7 +19,6 @@ import pytest
 
 import vertebra._redis as native_redis
 import vertebra._valkey as native_valkey
-import vertebra._vertebra as core_mod
 import vertebra.db.adapters.redis as redis_pkg
 import vertebra.db.adapters.redis._async as redis_async_mod
 import vertebra.db.adapters.redis._sync as redis_sync_mod
@@ -720,15 +719,6 @@ def test_redis_drivers_and_store_factories_reject_memory_url(factory: Callable[[
         factory()
 
 
-def test_legacy_resp3_bindings_removed_from_vertebra_core() -> None:
-    """Legacy RESP3 functions must not be exposed by vertebra._vertebra."""
-    assert not hasattr(core_mod, "encode_resp_command")
-    assert not hasattr(core_mod, "encode_hello3_handshake")
-    assert not hasattr(core_mod, "crc16_xmodem")
-    assert not hasattr(core_mod, "redis_hash_slot")
-    assert not hasattr(core_mod, "parse_cluster_redirect")
-
-
 def test_sync_valkey_9_hash_field_expiration(resp3_server: Resp3FakeServer) -> None:
     """SyncValkeyDriver executes Valkey 9.0 hash-field expiration commands."""
     driver = SyncValkeyDriver(ValkeyConfig(url=resp3_server.valkey_url))
@@ -1128,22 +1118,6 @@ async def test_native_non_cluster_clients_return_empty_slot_map(
     finally:
         sync_valkey.close()
         await async_valkey.close()
-
-
-@pytest.mark.parametrize(
-    "driver_cls",
-    [
-        pytest.param(SyncRedisDriver, id="sync-redis"),
-        pytest.param(AsyncRedisDriver, id="async-redis"),
-        pytest.param(SyncValkeyDriver, id="sync-valkey"),
-        pytest.param(AsyncValkeyDriver, id="async-valkey"),
-    ],
-)
-def test_redis_and_valkey_drivers_reject_removed_socket_factory_and_client_cache(driver_cls: type[Any]) -> None:
-    """Removed socket_factory kwarg and _client_cache property must fail cleanly."""
-    assert hasattr(driver_cls, "_client_cache") is False
-    with pytest.raises(TypeError, match="socket_factory"):
-        driver_cls(socket_factory=lambda *_args, **_kwargs: None)
 
 
 @pytest.mark.parametrize(

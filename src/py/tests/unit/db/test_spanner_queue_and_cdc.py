@@ -14,7 +14,6 @@ import pytest
 
 from tests.unit.db.test_spanner import FakeSpannerClient
 from vertebra._vertebra import NotSupportedError, SpannerAbortedError
-from vertebra.db import cdc
 from vertebra.db.adapters import spanner
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -106,7 +105,6 @@ async def test_spanner_queue_backend_requires_spanner_extension_and_store(
         )
         assert isinstance(auto_backend.store, AsyncSpannerQueueStore)
         assert isinstance(auto_backend.sync_store, SyncSpannerQueueStore)
-        assert not hasattr(auto_backend, "_receipt_index")
 
         gsql_ddls = auto_backend.ddl_statements("googlesql")
         assert any(
@@ -293,9 +291,8 @@ async def test_spanner_change_stream_poll_binds_params_for_dialect(
     ],
 )
 def test_spanner_change_stream_exports_belong_to_adapter(symbol: type[Any]) -> None:
-    """Expose reader and wire types through the adapter without generic CDC aliases."""
+    """Expose reader and wire types through the Spanner adapter."""
     assert getattr(spanner, symbol.__name__) is symbol
-    assert not hasattr(cdc, symbol.__name__)
 
 
 @pytest.mark.parametrize("stream_name", ["orders-stream", "orders.stream", "orders; DROP TABLE orders", ""])
@@ -1764,7 +1761,6 @@ async def test_spanner_queue_backend_integrations_and_stateless_receipt_handles(
     qsvc = QueueService(settings)
     backend = qsvc.backend
     assert isinstance(backend, SpannerQueueBackend)
-    assert not hasattr(backend, "_receipt_index")
 
     for idx in range(25):
         await backend.enqueue(

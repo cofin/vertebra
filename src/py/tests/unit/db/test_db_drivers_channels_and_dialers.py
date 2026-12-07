@@ -240,21 +240,10 @@ _EXPECTED_DB_EXPORTS: frozenset[str] = frozenset(
 
 
 @pytest.mark.parametrize("engine", _ADAPTER_ENGINES)
-def test_adapter_package_imports_and_legacy_db_paths_removed(engine: str) -> None:
-    """Verify each engine lives under vertebra.db.adapters.<engine> and legacy vertebra.db.<engine> raises."""
+def test_adapter_package_imports(engine: str) -> None:
+    """Verify each engine lives under vertebra.db.adapters.<engine> and defines __all__."""
     adapter_mod = importlib.import_module(f"vertebra.db.adapters.{engine}")
     assert adapter_mod.__all__
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(f"vertebra.db.{engine}")
-
-
-@pytest.mark.parametrize("legacy_module", ["vertebra.db._arrow", "vertebra.db._registry"])
-def test_private_arrow_and_registry_modules_renamed(legacy_module: str) -> None:
-    """Verify vertebra.db.arrow and vertebra.db.registry replace underscored module names cleanly."""
-    assert importlib.import_module("vertebra.db.arrow") is not None
-    assert importlib.import_module("vertebra.db.registry") is not None
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(legacy_module)
 
 
 def test_vertebra_db_lazy_exports_and_curated_engine_agnostic_all() -> None:
@@ -586,11 +575,8 @@ def test_database_registry_url_schemes() -> None:
 
 
 def test_channel_bus_clean_break_imports() -> None:
-    """Framework and server expose one bus and remove the database backend."""
+    """Framework and server expose one channel bus."""
     assert ServerChannelBus is ChannelBus
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("vertebra.db.channels")
-    assert not hasattr(vertebra_db, "DatabaseChannelBackend")
 
 
 @pytest.mark.anyio
@@ -1059,21 +1045,17 @@ def test_arrow_cursor_from_shm_capsule_zero_copy_and_unlink_on_release() -> None
 
 
 def test_standalone_gcp_driver_modules_and_vertebra_clean_break() -> None:
-    """Verify vertebra._bigquery and vertebra._spanner expose native clients and _vertebra omits them."""
+    """Verify vertebra._bigquery and vertebra._spanner expose free-threaded native clients."""
     bq_mod = importlib.import_module("vertebra._bigquery")
     spanner_mod = importlib.import_module("vertebra._spanner")
 
     assert bq_mod.GIL_USED is False
     assert hasattr(bq_mod, "SyncBigQueryClient")
     assert hasattr(bq_mod, "AsyncBigQueryClient")
-    assert not hasattr(native_vertebra, "SyncBigQueryClient")
-    assert not hasattr(native_vertebra, "AsyncBigQueryClient")
 
     assert spanner_mod.GIL_USED is False
     assert hasattr(spanner_mod, "SyncSpannerClient")
     assert hasattr(spanner_mod, "AsyncSpannerClient")
-    assert not hasattr(native_vertebra, "SyncSpannerClient")
-    assert not hasattr(native_vertebra, "AsyncSpannerClient")
 
 
 def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent(

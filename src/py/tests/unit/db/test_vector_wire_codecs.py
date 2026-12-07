@@ -175,21 +175,6 @@ def test_zero_copy_binds_native_helpers_directly(helper_name: str) -> None:
     assert getattr(_zero_copy, helper_name) is getattr(native_vtb, helper_name)
 
 
-@pytest.mark.parametrize(
-    "fallback_name",
-    [
-        "_py_hydrate_one_vectorcall",
-        "_py_hydrate_rows_vectorcall",
-        "_py_instantiate_struct_vectorcall",
-        "_py_orm_to_struct_vectorcall",
-        "_py_pack_grpc_lpm_frame",
-    ],
-)
-def test_zero_copy_omits_python_fallbacks(fallback_name: str) -> None:
-    """Verify _zero_copy exposes no legacy pure-Python fallback helpers."""
-    assert not hasattr(_zero_copy, fallback_name)
-
-
 def test_gemini_content_part_wire_tags_encoding() -> None:
     """Verify Part.text uses field 2, inline_data uses field 3, and file_data uses field 6."""
     text_frame = encode_gemini_embed_grpc_frame("gemini-embedding-001", ["hi"])

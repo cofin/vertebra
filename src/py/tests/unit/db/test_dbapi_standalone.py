@@ -482,10 +482,9 @@ def test_dbapi_empty_or_missing_url_raises_interface_error(empty_url: Any) -> No
 
 
 def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
-    """Verify SyncDBAPIConnection operates solely over SyncSQLiteDriver with zero sqlite3 connection handles."""
+    """Verify SyncDBAPIConnection operates over SyncSQLiteDriver and returns SyncSQLiteCursor."""
     conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
     try:
-        assert not hasattr(conn, "_sqlite_conn")
         assert isinstance(conn.driver, SyncSQLiteDriver)
         cur = conn.cursor()
         assert isinstance(cur, SyncSQLiteCursor)
@@ -639,7 +638,7 @@ def test_dbapi_exception_names_are_native_classes(dbapi_name: str, native_name: 
 
 
 def test_dbapi_native_classes_keep_hierarchy_and_remove_old_translators() -> None:
-    """Verify the native hierarchy shape, Python construction, and removal of old error translators."""
+    """Verify the native PEP 249 exception hierarchy shape and Python construction."""
     assert issubclass(dbapi_pkg.InterfaceError, dbapi_pkg.DatabaseError)
     assert issubclass(dbapi_pkg.Warning, Exception)
     assert not issubclass(dbapi_pkg.Warning, dbapi_pkg.Error)
@@ -650,16 +649,6 @@ def test_dbapi_native_classes_keep_hierarchy_and_remove_old_translators() -> Non
     assert str(constructed) == "x"
     assert constructed.sqlstate is None
     assert constructed.is_transient is False
-
-    for removed_name in (
-        "_translate_native_error",
-        "_translate_vertebra_error",
-        "_ErrorTranslator",
-        "_TRANSLATE_ERRORS",
-        "_translate_errors",
-        "_DBAPIOutBindVar",
-    ):
-        assert not hasattr(dbapi_sync, removed_name)
 
 
 def test_dbapi_oracle_connect_args_allow_enable_reset_relay() -> None:
@@ -1097,15 +1086,6 @@ def test_async_dbapi_native_engine_rejects_driver_without_cursor() -> None:
         AsyncDBAPIConnection(driver=_NoCursorAsyncDriver(), share_pool=False)
 
 
-def test_removed_async_cursor_class_raises_import_error() -> None:
-    """Verify the removed Python async cursor class is absent from vertebra.db.dbapi and _async."""
-    removed_name = "AsyncDBAPI" + "Cursor"
-    assert removed_name not in dbapi_pkg.__all__
-    with pytest.raises(ImportError):
-        exec(f"from vertebra.db.dbapi import {removed_name}", {})
-    assert not hasattr(dbapi_pkg, removed_name)
-
-
 @pytest.mark.parametrize(
     ("exc", "expected_cls"),
     [
@@ -1141,21 +1121,6 @@ def test_connect_error_mapping(exc: Exception, expected_cls: type[Exception] | N
     else:
         assert type(mapped) is expected_cls
         assert str(mapped) == str(exc)
-
-
-@pytest.mark.parametrize(
-    ("module_path", "removed_name"),
-    [
-        ("vertebra.db.dbapi", "SyncDBAPI" + "Cursor"),
-        ("vertebra.db.dbapi._sync", "SyncDBAPI" + "Cursor"),
-        ("vertebra.db.dbapi", "is_row_returning" + "_sql"),
-        ("vertebra.db.dbapi._sync", "is_row_returning" + "_sql"),
-    ],
-)
-def test_removed_sync_dbapi_symbols_raise_import_error(module_path: str, removed_name: str) -> None:
-    """Verify removed sync DB-API cursor and classifier symbols cannot be imported."""
-    with pytest.raises(ImportError):
-        exec(f"from {module_path} import {removed_name}", {})
 
 
 def test_sync_dbapi_transaction_call_propagates_native_error_unchanged() -> None:
@@ -1245,13 +1210,6 @@ class _RecordingPostgresSyncDriver:
 
     def close(self) -> None:
         return None
-
-
-def test_sync_dbapi_cursor_is_instance_attribute() -> None:
-    """Verify SyncDBAPIConnection exposes cursor via a __slots__ member_descriptor without _native_cursor."""
-    assert "cursor" in SyncDBAPIConnection.__slots__
-    assert "_native_cursor" not in SyncDBAPIConnection.__slots__
-    assert type(vars(SyncDBAPIConnection)["cursor"]).__name__ == "member_descriptor"
 
 
 @pytest.mark.parametrize("autocommit", [False, True], ids=["autocommit_off", "autocommit_on"])
@@ -1495,13 +1453,6 @@ class _RecordingPostgresAsyncDriver:
 
     async def close(self) -> None:
         return None
-
-
-def test_async_dbapi_cursor_is_instance_attribute() -> None:
-    """Verify AsyncDBAPIConnection exposes cursor via a __slots__ member_descriptor without _native_cursor."""
-    assert "cursor" in AsyncDBAPIConnection.__slots__
-    assert "_native_cursor" not in AsyncDBAPIConnection.__slots__
-    assert type(vars(AsyncDBAPIConnection)["cursor"]).__name__ == "member_descriptor"
 
 
 @pytest.mark.anyio

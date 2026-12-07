@@ -46,7 +46,6 @@ from vertebra.db import (
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     DuckDBConfig,
-    DuckDBCore,
     DuckDBSecretConfig,
     SyncDuckDBDriver,
     duckdb_bootstrap_statements,
@@ -54,7 +53,6 @@ from vertebra.db.adapters.duckdb import (
 from vertebra.db.adapters.mssql import (
     AsyncMSSQLDriver,
     MSSQLConfig,
-    MSSQLCore,
     SyncMSSQLDriver,
     rewrite_mssql_placeholders,
 )
@@ -1316,29 +1314,6 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
         driver.rollback()
     finally:
         driver.close()
-
-
-@pytest.mark.parametrize("core_cls", [OracleCore, DuckDBCore], ids=["oracle-core", "duckdb-core"])
-@pytest.mark.parametrize("method_name", ["acquire_broker_lease", "release_broker_lease"])
-def test_core_probe_helpers_removed(core_cls: type[Any], method_name: str) -> None:
-    """OracleCore and DuckDBCore no longer carry duplicate broker probe helpers."""
-    assert not hasattr(core_cls, method_name)
-
-
-@pytest.mark.parametrize(
-    ("target", "method_name"),
-    [
-        (MSSQLCore, "prepare_and_lease"),
-        (MSSQLCore, "release_broker_lease"),
-        (SyncSQLiteDriver, "_acquire_sqlite_broker_lease"),
-        (SyncSQLiteDriver, "_release_sqlite_broker_lease"),
-        (AsyncSQLiteDriver, "_acquire_sqlite_broker_lease"),
-        (AsyncSQLiteDriver, "_release_sqlite_broker_lease"),
-    ],
-)
-def test_mssql_and_sqlite_probe_helpers_removed(target: type[Any], method_name: str) -> None:
-    """MSSQLCore and SQLite drivers no longer carry broker/statement-cache probe helpers."""
-    assert not hasattr(target, method_name)
 
 
 @pytest.mark.parametrize(

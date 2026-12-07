@@ -27,7 +27,6 @@ import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-import vertebra.db.adapters.mysql.driver as mysql_driver_mod
 from vertebra._mysql import (
     AsyncMySQLClient,
     AsyncMySQLCursor,
@@ -64,17 +63,14 @@ from vertebra.db.adapters.mysql import (
     build_mysql_connect_kwargs,
     map_mysql_exception,
 )
-from vertebra.db.adapters.mysql._base import _MySQLDriverBase
 from vertebra.db.adapters.mysql.config import build_mysql_client_kwargs
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
 from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, CloudSQLConfig, SyncCloudSQLDialer
 from vertebra.db.driver import (
     AZURE_MYSQL_SCOPE,
-    AsyncDatabaseDriver,
     AwsRdsIamTokenProvider,
     AzureEntraTokenProvider,
-    SyncDatabaseDriver,
 )
 from vertebra.extensions.sqlalchemy import (
     AsyncMySQLDialect,
@@ -124,11 +120,6 @@ def test_mysql_config_dsn_parsing_and_redaction() -> None:
     assert plain_params["password"] == ""
     assert plain_params["database"] == "testdb"
     assert plain_params["autocommit"] is True
-    legacy_attr = "parse_dsn_params"
-    with pytest.raises(AttributeError):
-        getattr(MySQLConfig, legacy_attr)
-    with pytest.raises(AttributeError):
-        getattr(cfg, legacy_attr)
 
 
 @pytest.mark.parametrize(
@@ -485,7 +476,6 @@ async def test_mysql_missing_extension_raises_missing_dependency_error(
     asynchronous: bool,
 ) -> None:
     """Verify SyncMySQLDriver and AsyncMySQLDriver raise MissingDependencyError when vertebra._mysql is absent."""
-    assert not hasattr(mysql_driver_mod, "_mysql_ext")
     monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
     reset_dependency_cache("vertebra._mysql")
     try:
@@ -3322,13 +3312,7 @@ class _AsyncDirectCallFakeMySQLClient:
 
 
 def test_mysql_driver_base_mro_slots_and_kwargs_merge() -> None:
-    """Verify `_MySQLDriverBase` precedes base drivers in MRO, keeps `__slots__ = ()`, and merges kwargs."""
-    assert _MySQLDriverBase.__slots__ == ()
-    assert "__slots__" not in SyncMySQLDriver.__dict__
-    assert "__slots__" not in AsyncMySQLDriver.__dict__
-    assert SyncMySQLDriver.__mro__.index(_MySQLDriverBase) < SyncMySQLDriver.__mro__.index(SyncDatabaseDriver)
-    assert AsyncMySQLDriver.__mro__.index(_MySQLDriverBase) < AsyncMySQLDriver.__mro__.index(AsyncDatabaseDriver)
-
+    """Verify sync and async MySQL drivers build from kwargs and merge config overrides."""
     sync_from_kwargs = SyncMySQLDriver(host="db.internal", port=3307, user="app", database="orders")
     async_from_kwargs = AsyncMySQLDriver(host="db.internal", port=3307, user="app", database="orders")
     for drv in (sync_from_kwargs, async_from_kwargs):

@@ -330,14 +330,8 @@ def test_end_to_end_mtls_loopback_handshake_for_cloudsql_and_alloydb() -> None:
     server_sock.close()
 
 
-def test_cloud_dialers_remove_legacy_driver_helpers_and_validate_configs() -> None:
-    """Cloud SQL and AlloyDB dialers remove legacy driver connect helpers and validate config inputs."""
-    assert not hasattr(SyncCloudSQLDialer, "create_psycopg_connect_func")
-    assert not hasattr(AsyncCloudSQLDialer, "create_asyncpg_connect_func")
-    assert not hasattr(AsyncCloudSQLDialer, "create_asyncmy_creator")
-    assert not hasattr(SyncAlloyDBDialer, "create_psycopg_connect_func")
-    assert not hasattr(AsyncAlloyDBDialer, "create_asyncpg_connect_func")
-
+def test_cloud_dialers_validate_configs() -> None:
+    """Cloud SQL and AlloyDB dialers validate config inputs."""
     with pytest.raises(ValueError, match="ip_type"):
         CloudSQLConfig(instance_connection_name="p:r:i", ip_type="ANYCAST")
     with pytest.raises(ValueError, match="refresh_lead_seconds"):

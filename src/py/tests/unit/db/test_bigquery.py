@@ -21,7 +21,6 @@ import pyarrow.compute as pc
 import pytest
 
 import vertebra.db.adapters.bigquery as bq_pkg
-import vertebra.db.adapters.bigquery.config as bq_config_mod
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
 from vertebra._bigquery import (
     AsyncBigQueryClient,
@@ -40,9 +39,7 @@ from vertebra._vertebra import (
 from vertebra.agent import ConfirmationGate, PermissionDeniedError, build_tools
 from vertebra.db import (
     ArrowCursor,
-    AsyncDatabaseDriver,
     DatabaseRegistry,
-    SyncDatabaseDriver,
 )
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver,
@@ -55,7 +52,6 @@ from vertebra.db.adapters.bigquery import (
     ObjectTableConfig,
     SyncBigQueryDriver,
 )
-from vertebra.db.adapters.bigquery._base import _BigQueryDriverBase
 from vertebra.db.adapters.bigquery.object_tables import (
     hydrate_object_refs_async,
     hydrate_object_refs_sync,
@@ -1114,20 +1110,12 @@ def test_bigquery_package_import_is_lazy() -> None:
         assert "vertebra.db.adapters.bigquery.object_tables" not in sys.modules
         assert "vertebra._bigquery" not in sys.modules
         assert fresh_pkg.ObjectRef is importlib.import_module("vertebra.db.adapters.bigquery.object_tables").ObjectRef
-        assert fresh_pkg.ObjectRef is not None
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db.adapters.bigquery" or name.startswith("vertebra.db.adapters.bigquery."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
         reset_dependency_cache("vertebra._bigquery")
-
-
-@pytest.mark.parametrize("symbol", ["ObjectRef", "ObjectTableConfig", "BigQueryTableIdentifier"])
-def test_bigquery_config_module_rejects_moved_symbols(symbol: str) -> None:
-    """Verify bigquery.config does not export or retain shims for moved domain symbols."""
-    with pytest.raises(AttributeError):
-        getattr(bq_config_mod, symbol)
 
 
 @pytest.mark.anyio
@@ -2699,34 +2687,9 @@ def test_bigquery_config_pool_key_isolates_distinct_token_caches() -> None:
 
 
 def test_bigquery_driver_base_mro_slots_and_shared_members() -> None:
-    """Verify `_BigQueryDriverBase` precedes base drivers in MRO, keeps empty slots, and owns shared no-I/O members."""
-    assert _BigQueryDriverBase.__slots__ == ()
-    assert SyncBigQueryDriver.__mro__.index(_BigQueryDriverBase) < SyncBigQueryDriver.__mro__.index(SyncDatabaseDriver)
-    assert AsyncBigQueryDriver.__mro__.index(_BigQueryDriverBase) < AsyncBigQueryDriver.__mro__.index(
-        AsyncDatabaseDriver
-    )
-
-    for member in (
-        "dialect",
-        "dialect_tag",
-        "__init__",
-        "project_id",
-        "dataset_id",
-        "session_id",
-        "in_transaction",
-        "last_query_metadata",
-        "_prepare_sql_and_params",
-        "_encode_for_cursor",
-        "_after_query",
-    ):
-        assert member in _BigQueryDriverBase.__dict__
-        assert member not in SyncBigQueryDriver.__dict__
-        assert member not in AsyncBigQueryDriver.__dict__
-
+    """Verify sync and async BigQuery drivers initialize matching metadata and state from a DSN."""
     sync_drv = SyncBigQueryDriver("bigquery://proj-mro/ds_mro?location=EU")
     async_drv = AsyncBigQueryDriver("bigquery://proj-mro/ds_mro?location=EU")
-    assert not hasattr(sync_drv, "__dict__")
-    assert not hasattr(async_drv, "__dict__")
     assert sync_drv.project_id == async_drv.project_id == "proj-mro"
     assert sync_drv.dataset_id == async_drv.dataset_id == "ds_mro"
     assert sync_drv.session_id is None

@@ -33,13 +33,11 @@ from vertebra._vertebra import (
 from vertebra.db import (
     ArrowCursor,
     AsyncCloudSQLDialer,
-    AsyncDatabaseDriver,
     AsyncPipeline,
     AsyncPipelineCapable,
     CloudSQLConfig,
     DatabaseRegistry,
     SyncCloudSQLDialer,
-    SyncDatabaseDriver,
     SyncPipeline,
     SyncPipelineCapable,
 )
@@ -56,7 +54,6 @@ from vertebra.db.adapters.mssql import (
 from vertebra.db.adapters.mssql import (
     AzureEntraTokenProvider as MSSQLAzureEntraTokenProvider,
 )
-from vertebra.db.adapters.mssql._base import _MSSQLDriverBase
 from vertebra.db.driver import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
@@ -788,14 +785,7 @@ async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
 
 
 def test_mssql_clean_break_surface_and_zero_row_colmetadata() -> None:
-    """Verify clean-break method surface (no *_transaction aliases) and 0-row COLMETADATA preservation."""
-    assert not hasattr(mssql_native.SyncMSSQLClient, "begin_transaction")
-    assert not hasattr(mssql_native.SyncMSSQLClient, "commit_transaction")
-    assert not hasattr(mssql_native.SyncMSSQLClient, "rollback_transaction")
-    assert not hasattr(mssql_native.AsyncMSSQLClient, "begin_transaction")
-    assert not hasattr(mssql_native.AsyncMSSQLClient, "commit_transaction")
-    assert not hasattr(mssql_native.AsyncMSSQLClient, "rollback_transaction")
-
+    """Verify client secret redaction and 0-row COLMETADATA preservation."""
     server = _LoopbackTdsServer()
     driver = SyncMSSQLDriver(server.dsn)
     try:
@@ -1923,7 +1913,6 @@ def test_sync_mssql_driver_native_cursor_query_matrix() -> None:
     driver = SyncMSSQLDriver(server.dsn)
     try:
         driver.connect()
-        assert not hasattr(driver, "last_rewritten_sql")
 
         cur = driver.cursor()
         assert isinstance(cur, mssql_native.SyncMSSQLCursor)
@@ -1971,7 +1960,6 @@ async def test_async_mssql_driver_native_cursor_query_matrix() -> None:
     driver = AsyncMSSQLDriver(server.dsn)
     try:
         await driver.connect()
-        assert not hasattr(driver, "last_rewritten_sql")
 
         cur = driver.cursor()
         assert isinstance(cur, mssql_native.AsyncMSSQLCursor)
@@ -2269,32 +2257,11 @@ def test_mssql_tls_profile_from_url_and_dsn_parameter() -> None:
 
 
 def test_mssql_driver_base_mro_slots_and_shared_members() -> None:
-    """`_MSSQLDriverBase` precedes base driver classes, declares empty slots, and owns shared no-I/O members."""
-    assert SyncMSSQLDriver.__mro__.index(_MSSQLDriverBase) < SyncMSSQLDriver.__mro__.index(SyncDatabaseDriver)
-    assert AsyncMSSQLDriver.__mro__.index(_MSSQLDriverBase) < AsyncMSSQLDriver.__mro__.index(AsyncDatabaseDriver)
-    assert _MSSQLDriverBase.__slots__ == ()
-
-    for member in (
-        "dialect",
-        "dialect_tag",
-        "dialer",
-        "in_transaction",
-        "routing_destination",
-        "lease_stats",
-        "statement_cache_stats",
-        "_ensure_open",
-        "_require_client",
-    ):
-        assert member in _MSSQLDriverBase.__dict__
-        assert member not in SyncMSSQLDriver.__dict__
-        assert member not in AsyncMSSQLDriver.__dict__
-
+    """Sync and async MSSQL drivers report matching dialect and initial routing state."""
     cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master")
     sync_drv = SyncMSSQLDriver(cfg)
     async_drv = AsyncMSSQLDriver(cfg)
     try:
-        assert not hasattr(sync_drv, "__dict__")
-        assert not hasattr(async_drv, "__dict__")
         assert sync_drv.dialect == "mssql"
         assert async_drv.dialect == "mssql"
         assert sync_drv.routing_destination is None

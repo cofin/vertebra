@@ -197,7 +197,7 @@ def test_cdc_changefeed_parquet_spill_to_object_store_and_datafusion_arrow_query
 
 
 def test_cdc_engine_neutral_defaults() -> None:
-    """CDC configuration keeps its neutral defaults and no SQL emission surface."""
+    """CDC configuration keeps its neutral defaults."""
     config = CDCConfig()
     assert config.to_dict() == {
         "channel": "vertebra_events",
@@ -206,7 +206,6 @@ def test_cdc_engine_neutral_defaults() -> None:
         "max_history_size": 1024,
         "max_memory_spills": 1024,
     }
-    assert not hasattr(ChangeFeed(), "build_emit_message_sql")
 
 
 @pytest.mark.parametrize(

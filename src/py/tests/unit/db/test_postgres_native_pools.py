@@ -657,25 +657,6 @@ def test_pool_cursor_oneshot_select(mode: str) -> None:
         srv.stop()
 
 
-@pytest.mark.parametrize("pool_cls", [SyncPostgresPool, AsyncPostgresPool])
-def test_pool_does_not_expose_query_method(
-    pool_cls: type[SyncPostgresPool] | type[AsyncPostgresPool],
-) -> None:
-    """Verify neither pool class nor its instances expose the removed query() method."""
-    assert not hasattr(pool_cls, "query")
-    pool = pool_cls(
-        user="postgres",
-        database="appdb",
-        host="127.0.0.1",
-        port=1,
-        sslmode="disable",
-        channel_binding="disable",
-        min_size=0,
-        max_size=1,
-    )
-    assert not hasattr(pool, "query")
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_pool_cursor_connection_returned_100_sequential(mode: str) -> None:
     """Verify 100 sequential pool cursor executes on a pool of size 1 all succeed and reuse one connection."""

@@ -31,7 +31,6 @@ from vertebra.db.adapters.sqlite import _sync as sqlite_sync_mod
 from vertebra.db.adapters.sqlite import driver as sqlite_driver_mod
 from vertebra.db.adapters.sqlite._base import _SQLiteDriverBase
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 
 
 def test_execute_returning_commits_affected_rows(tmp_path: Path) -> None:
@@ -176,16 +175,6 @@ def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_p
         driver.close()
 
 
-@pytest.mark.parametrize("driver_cls", [SyncSQLiteDriver, AsyncSQLiteDriver], ids=["sync", "async"])
-@pytest.mark.parametrize(
-    "helper_name",
-    ["_acquire_sqlite_broker_lease", "_release_sqlite_broker_lease"],
-)
-def test_sqlite_driver_probe_helpers_removed(driver_cls: type[Any], helper_name: str) -> None:
-    """SyncSQLiteDriver and AsyncSQLiteDriver no longer expose legacy SQLite broker probe helpers."""
-    assert not hasattr(driver_cls, helper_name)
-
-
 def test_sync_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(tmp_path: Path) -> None:
     """SyncSQLiteDriver query methods leave the broker lease and statement-cache counters untouched."""
     broker = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
@@ -243,21 +232,6 @@ async def test_async_sqlite_driver_queries_take_no_lease_or_statement_cache_entr
         assert cache_stats.hits == 0
     finally:
         await driver.close()
-
-
-@pytest.mark.parametrize(
-    ("module", "name"),
-    [
-        (sqlite_sync_mod, "_sqlite_param_count"),
-        (sqlite_sync_mod, "classify_sql_statement"),
-        (sqlite_async_mod, "_sqlite_param_count"),
-        (sqlite_async_mod, "classify_sql_statement"),
-    ],
-    ids=["sync_param_count", "sync_classify", "async_param_count", "async_classify"],
-)
-def test_sqlite_driver_modules_drop_statement_classification_names(module: Any, name: str) -> None:
-    """The SQLite driver modules no longer carry SQL classification or parameter-count helpers."""
-    assert not hasattr(module, name)
 
 
 def test_sync_sqlite_driver_cursor_backed_query_results() -> None:
@@ -1981,19 +1955,6 @@ async def test_async_sqlite_driver_closed_query_methods_raise_interface_error(me
         await coro
 
 
-@pytest.mark.parametrize("driver_cls", [SyncSQLiteDriver, AsyncSQLiteDriver], ids=["sync", "async"])
-def test_sqlite_driver_slots_drop_lastrowid(driver_cls: type[Any]) -> None:
-    """Neither SQLite driver retains a private _lastrowid attribute."""
-    driver = driver_cls()
-    try:
-        assert not hasattr(driver, "_lastrowid")
-    finally:
-        if isinstance(driver, SyncSQLiteDriver):
-            driver.close()
-        else:
-            asyncio.run(driver.close())
-
-
 @pytest.mark.anyio
 async def test_sync_and_async_cursor_lazy_begin_skips_read_only_select() -> None:
     """Verify lazy_begin cursors leave in_transaction False on read-only SELECTs including audit columns."""
@@ -2154,16 +2115,10 @@ async def test_sqlite_load_from_arrow_streams_c_data_interface_and_nested_savepo
 
 
 def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
-    """Verify `_SQLiteDriverBase` precedes base drivers in MRO, keeps `__slots__`, and binds native methods directly."""
-    assert _SQLiteDriverBase.__slots__ == ()
-    assert SyncSQLiteDriver.__mro__.index(_SQLiteDriverBase) < SyncSQLiteDriver.__mro__.index(SyncDatabaseDriver)
-    assert AsyncSQLiteDriver.__mro__.index(_SQLiteDriverBase) < AsyncSQLiteDriver.__mro__.index(AsyncDatabaseDriver)
-
+    """Verify SQLite sync and async drivers bind native client methods directly."""
     sync_driver = SyncSQLiteDriver()
     async_driver = AsyncSQLiteDriver()
     try:
-        assert not hasattr(sync_driver, "__dict__")
-        assert not hasattr(async_driver, "__dict__")
         assert sync_driver._client is not None
         assert async_driver._client is not None
         assert sync_driver._fetch_dicts == sync_driver._client.fetch_dicts

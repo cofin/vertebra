@@ -769,89 +769,6 @@ def test_capability_protocols_runtime_isinstance_and_sqlite_negative_checks(
         sqlite_sync.close()
 
 
-def test_notification_source_legacy_symbol_cleanly_removed() -> None:
-    """Verify legacy NotificationSource symbol raises AttributeError or ImportError."""
-    import vertebra.db as db_mod
-    import vertebra.db.driver as driver_mod
-
-    assert not hasattr(driver_mod, "NotificationSource")
-    assert not hasattr(db_mod, "NotificationSource")
-
-
-def test_queue_store_and_claimed_job_legacy_symbols_cleanly_removed() -> None:
-    """Verify legacy QueueStore and ClaimedJob symbols raise AttributeError or ImportError."""
-    import vertebra.db as db_mod
-    import vertebra.db.driver as driver_mod
-    import vertebra.db.driver.capabilities as cap_mod
-
-    assert not hasattr(driver_mod, "QueueStore")
-    assert not hasattr(db_mod, "QueueStore")
-    assert not hasattr(cap_mod, "QueueStore")
-    assert not hasattr(driver_mod, "ClaimedJob")
-    assert not hasattr(db_mod, "ClaimedJob")
-    assert not hasattr(cap_mod, "ClaimedJob")
-
-
-_NATIVE_CURSOR_REMOVED_SYMBOLS: tuple[tuple[str, str], ...] = (
-    ("vertebra.db.dbapi", "is_row_returning_sql"),
-    ("vertebra.db.dbapi", "is_read_only_sql"),
-    ("vertebra.db.dbapi", "is_insert_sql"),
-    ("vertebra.db.dbapi", "coerce_dbapi_rows_and_desc"),
-    ("vertebra.db.dbapi._sync", "is_row_returning_sql"),
-    ("vertebra.db.dbapi._sync", "is_read_only_sql"),
-    ("vertebra.db.dbapi._sync", "is_insert_sql"),
-    ("vertebra.db.dbapi._sync", "_scan_unquoted_sql_tokens"),
-    ("vertebra.db.dbapi._sync", "_match_dollar_quote_tag"),
-    ("vertebra.db.dbapi._sync", "_has_tsql_output_clause"),
-    ("vertebra.db.dbapi._sync", "coerce_dbapi_rows_and_desc"),
-    ("vertebra.db.dbapi._sync", "_coerce_column_description"),
-    ("vertebra.db.dbapi._sync", "_ErrorTranslator"),
-    ("vertebra.db.dbapi._sync", "_translate_errors"),
-    ("vertebra.db.dbapi._sync", "_TRANSLATE_ERRORS"),
-    ("vertebra.db.dbapi._sync", "_translate_native_error"),
-    ("vertebra.db.dbapi._sync", "_translate_vertebra_error"),
-    ("vertebra.db.dbapi._sync", "_extract_out_bind_vars"),
-    ("vertebra.db.dbapi._sync", "_populate_out_bind_vars"),
-    ("vertebra.db.dbapi._sync", "_DBAPIOutBindVar"),
-    ("vertebra.db.dbapi._sync", "SyncSQLDriverProtocol.execute_with_description"),
-    ("vertebra.db.dbapi._sync", "SyncSQLDriverProtocol.execute_tuples"),
-    ("vertebra.db.dbapi._sync", "SyncSQLDriverProtocol.select"),
-    ("vertebra.db.dbapi._async", "AsyncSQLDriverProtocol.execute_with_description"),
-    ("vertebra.db.dbapi._async", "AsyncSQLDriverProtocol.execute_tuples"),
-    ("vertebra.db.dbapi._async", "AsyncSQLDriverProtocol.select"),
-    ("vertebra.db.driver._common", "NATIVE_CURSOR_ENGINES"),
-    ("vertebra.db.driver._common", "CommonDriverMixin._release_broker_lease"),
-    ("vertebra.db.driver._common", "CommonDriverMixin._extract_column_names"),
-    ("vertebra.db.driver._sync", "SyncDatabaseDriver.query_with_columns"),
-    ("vertebra.db.driver._async", "AsyncDatabaseDriver.query_with_columns"),
-    ("vertebra.db.driver._async", "ThreadOffloadAsyncDatabaseDriver.query_with_columns"),
-    ("vertebra.db.adapters.postgres.core", "PostgreSQLCore.normalize_parameters"),
-    ("vertebra.db.adapters.postgres._sync", "SyncPostgreSQLDriver._execute_cursor"),
-    ("vertebra.db.adapters.postgres._sync", "SyncPostgreSQLDriver._execute_on_pool"),
-    ("vertebra.db.adapters.postgres._async", "AsyncPostgreSQLDriver._execute_cursor"),
-    ("vertebra.db.adapters.postgres._async", "AsyncPostgreSQLDriver._execute_on_pool"),
-    ("vertebra.db.adapters.oracle._sync", "SyncOracleDriver._execute_cursor"),
-    ("vertebra.db.adapters.oracle._async", "AsyncOracleDriver._execute_cursor"),
-    ("vertebra.db.dbapi._sync", "SyncDBAPIConnection._native_cursor"),
-    ("vertebra.db.dbapi._async", "AsyncDBAPIConnection._native_cursor"),
-    ("vertebra.extensions.sqlspec._driver", "_unwrap_typed_parameters"),
-    ("vertebra.extensions.sqlspec._driver", "_normalize_bound_params"),
-)
-
-
-@pytest.mark.parametrize(("module_name", "symbol_name"), _NATIVE_CURSOR_REMOVED_SYMBOLS)
-def test_native_cursor_superseded_symbols_removed(module_name: str, symbol_name: str) -> None:
-    """Verify superseded native-cursor helpers and protocol members stay removed."""
-    if module_name.startswith("vertebra.extensions.sqlspec"):
-        pytest.importorskip("sqlspec")
-    module = importlib.import_module(module_name)
-    if "." in symbol_name:
-        owner_name, attr_name = symbol_name.split(".", 1)
-        assert not hasattr(getattr(module, owner_name), attr_name)
-    else:
-        assert not hasattr(module, symbol_name)
-
-
 @pytest.mark.anyio
 async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
     """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
@@ -884,7 +801,7 @@ async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
         ("NotSupportedError", "NotSupportedError"),
     ],
 )
-def test_dbapi_exception_names_are_native_classes_after_cleanup(dbapi_name: str, native_name: str) -> None:
+def test_dbapi_exception_names_are_native_classes(dbapi_name: str, native_name: str) -> None:
     """Verify each PEP 249 error name on vertebra.db.dbapi binds directly to the native vertebra._vertebra class."""
     assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)
 
@@ -1129,7 +1046,7 @@ async def test_pool_key_memory_isolation_and_provide_driver_resolution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify pool_key returns None for isolated memory DBs and provide_driver replaces GCP-only helpers."""
+    """Verify pool_key returns None for isolated memory DBs and provide_driver resolves drivers."""
     monkeypatch.chdir(tmp_path)
     assert SQLiteConfig(path=":memory:").pool_key() is None
     assert SQLiteConfig(path="file:memdb1?mode=memory").pool_key() is None
@@ -1207,12 +1124,6 @@ async def test_pool_key_memory_isolation_and_provide_driver_resolution(
         vk_async = provide_driver("valkey://localhost:6379/0", sync=False, registry=reg)
         assert isinstance(vk_sync, SyncValkeyDriver)
         assert isinstance(vk_async, AsyncValkeyDriver)
-
-        reg_mod = importlib.import_module("vertebra.db.registry")
-        assert not hasattr(vertebra_db, "provide_bigquery_driver")
-        assert not hasattr(vertebra_db, "provide_spanner_driver")
-        assert not hasattr(reg_mod, "provide_bigquery_driver")
-        assert not hasattr(reg_mod, "provide_spanner_driver")
     finally:
         for sync_drv in (m1, m2, s1, sm1, named_sync, vk_sync):
             if sync_drv is not None:

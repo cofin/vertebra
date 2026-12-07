@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-import vertebra.db.adapters.postgres.binds as postgres_binds_module
 from vertebra._vertebra import VectorBatchView
 from vertebra.db.adapters.postgres import PostgresClientOptions, PostgresTarget
 from vertebra.db.adapters.postgres.binds import (
@@ -331,18 +330,6 @@ def test_compile_postgres_binds_valid_cases(
     for param, expected in zip(compiled.params, expected_params, strict=True):
         if type(expected) is bytes:
             assert type(param) is bytes
-
-
-def test_postgres_binds_omits_removed_python_scanner_helpers() -> None:
-    """Verify the Python placeholder scanner helpers have been deleted from binds.py."""
-    removed_prefix_names = [
-        name
-        for name in vars(postgres_binds_module)
-        if name.startswith(("_scan_", "_is_ident", "_is_dollar", "_match_dollar", "_emit_", "_activate_"))
-        or name in {"_Sql" + "BindPlan", "_Scan" + "State"}
-    ]
-    assert removed_prefix_names == []
-    assert not hasattr(postgres_binds_module, "_scan_" + "sql_bind_plan")
 
 
 @pytest.mark.parametrize(

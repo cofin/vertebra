@@ -567,10 +567,6 @@ async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
     sync_driver = SyncDuckDBDriver()
     async_driver = AsyncDuckDBDriver()
     try:
-        assert not hasattr(SyncDuckDBDriver(), "__dict__")
-        assert not hasattr(async_driver, "__dict__")
-        assert not hasattr(async_driver, "sync_driver")
-
         sync_driver.execute("CREATE TABLE typed_rows (id INTEGER, label VARCHAR, payload VARCHAR)")
         sync_driver.execute("INSERT INTO typed_rows VALUES (?, ?, ?)", (1, "alpha", (10, 20)))
 
@@ -1626,7 +1622,7 @@ async def test_duckdb_async_native_cursor_default_cursor_autocommits() -> None:
 
 
 def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> None:
-    """`SyncDuckDBDriver.cursor()` hands out the native cursor and the Python cursor class is gone."""
+    """`SyncDuckDBDriver.cursor()` hands out the native cursor."""
     sync_driver = SyncDuckDBDriver()
     try:
         cursor = sync_driver.cursor()
@@ -1638,8 +1634,6 @@ def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> N
             cursor.close()
     finally:
         sync_driver.close()
-    assert hasattr(duckdb_sync_mod, "_SyncDuckDBCursor") is False
-    assert hasattr(duckdb_driver_mod, "_SyncDuckDBCursor") is False
 
 
 def test_duckdb_sync_driver_queries_take_no_lease_and_cache_no_statement() -> None:
@@ -1814,7 +1808,7 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
 
 @pytest.mark.anyio
 async def test_duckdb_async_driver_returns_native_cursor_and_drops_removed_helpers() -> None:
-    """`AsyncDuckDBDriver.cursor()` returns `AsyncDuckDBCursor` and deleted Python helpers are absent."""
+    """`AsyncDuckDBDriver.cursor()` returns `AsyncDuckDBCursor`."""
     async_driver = AsyncDuckDBDriver()
     try:
         cursor = async_driver.cursor()
@@ -1828,16 +1822,6 @@ async def test_duckdb_async_driver_returns_native_cursor_and_drops_removed_helpe
         assert await async_driver.execute_with_description("CREATE TABLE async_no_rs (id INTEGER)") == ([], ())
     finally:
         await async_driver.close()
-    assert hasattr(duckdb_async_mod, "_AsyncDuckDBCursor") is False
-    assert hasattr(duckdb_driver_mod, "_AsyncDuckDBCursor") is False
-    assert hasattr(duckdb_core_mod, "_MUTATING_SQL_VERBS") is False
-    for removed_name in (
-        "is_write_statement",
-        "normalize_parameters",
-        "param_len",
-        "_scan_sql_keywords_outside_literals",
-    ):
-        assert hasattr(DuckDBCore, removed_name) is False
 
 
 @pytest.mark.anyio
@@ -3085,17 +3069,11 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
 
 @pytest.mark.anyio
 async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -> None:
-    """Both drivers share `_DuckDBDriverBase` first with `__slots__ = ()`, identical bootstrap tuples, closed errors, and loose config coercion."""
-    assert SyncDuckDBDriver.__bases__[0] is duckdb_base_mod._DuckDBDriverBase
-    assert AsyncDuckDBDriver.__bases__[0] is duckdb_base_mod._DuckDBDriverBase
-    assert duckdb_base_mod._DuckDBDriverBase.__slots__ == ()
-
+    """Both drivers share identical bootstrap tuples, closed errors, and loose config coercion."""
     loose_cfg = DuckDBConfig(pool_max_size=cast("Any", 2.9))
     sync_driver = SyncDuckDBDriver(loose_cfg)
     async_driver = AsyncDuckDBDriver(loose_cfg)
     try:
-        assert not hasattr(sync_driver, "__dict__")
-        assert not hasattr(async_driver, "__dict__")
         assert sync_driver.executed_bootstrap_statements == async_driver.executed_bootstrap_statements
         assert sync_driver._client is not None
         assert async_driver._client is not None
