@@ -8,6 +8,7 @@ import importlib.util
 import os
 import socket
 import sys
+import threading
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,9 +23,10 @@ from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
-from vertebra.server import _dispatch, _responses
+from vertebra.server import _dispatch
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
+from vertebra.server._dispatch import dispatch_batch, partition_batch
 from vertebra.server._fastpath import (
     PayloadTooLargeError,
     extract_scope_body_fast,
@@ -412,7 +414,7 @@ def test_compile_handler_spec_specializes_simple_extractors() -> None:
 
 
 def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify Worker._process_batch native_only executes mixed sync and async routes without partition_batch."""
+    """Verify Worker.run native_only executes mixed sync and async routes without partition_batch."""
     import vertebra.server.worker as worker_mod
 
     def sync_ok() -> bytes:
@@ -421,9 +423,8 @@ def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatc
     async def async_ok() -> bytes:
         return b"async-ok"
 
-    compiled = compile_handler_table({1: sync_ok, 2: async_ok})
     submitted_raw: list[Any] = []
-    driven_async: list[tuple[int, int]] = []
+    driven_async: list[tuple[int, int, bytes]] = []
 
     def fail_partition(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("partition_batch must not be called on native_only batches")
@@ -434,52 +435,47 @@ def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatc
     def fake_drive_native_batch(items: list[tuple[int, Any, int]], *, loop_obj: Any = None) -> int:
         del loop_obj
         for req_id, coro, status in items:
-            driven_async.append((req_id, status))
-            coro.close()
+            result = asyncio.run(coro)
+            driven_async.append((req_id, status, result))
         return len(items)
 
+    batch = [
+        Request.from_parts("GET", "/sync", b"", request_id=101, handler_id=1),
+        Request.from_parts("GET", "/async", b"", request_id=102, handler_id=2),
+        Request.from_parts("GET", "/missing", b"", request_id=103, handler_id=99),
+    ]
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod, "get_batch", lambda _timeout: batch)
     monkeypatch.setattr(worker_mod, "partition_batch", fail_partition)
     monkeypatch.setattr(worker_mod, "submit_batch_raw", fake_submit_batch_raw)
     monkeypatch.setattr(worker_mod, "drive_native_batch", fake_drive_native_batch)
 
-    worker = Worker({1: sync_ok, 2: async_ok}, max_batches=1)
-    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        batch = [
-            Request.from_parts("GET", "/sync", b"", request_id=101, handler_id=1),
-            Request.from_parts("GET", "/async", b"", request_id=102, handler_id=2),
-            Request.from_parts("GET", "/missing", b"", request_id=103, handler_id=99),
-        ]
-        worker._process_batch(
-            batch,
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=False,
-            native_only=True,
-            loop_pool=loop_pool,
-        )
-    finally:
-        loop_pool.stop()
+    worker = Worker({1: sync_ok, 2: async_ok}, max_batches=1, batch_timeout_ms=10)
+    worker.run()
 
     assert submitted_raw == [(101, 200, b"sync-ok"), (103, 404, b"not found")]
-    assert driven_async == [(102, 200)]
+    assert driven_async == [(102, 200, b"async-ok")]
 
 
 def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _run_inline_event_loop skips clear_request_notification on call_soon turns and sleeps after grace yield."""
+    """Verify Worker.run inline event loop skips clear_request_notification on call_soon turns and sleeps after grace yield."""
     import vertebra.server.worker as worker_mod
 
     clear_calls = 0
     prepare_calls = 0
     cancel_calls = 0
     processed_batches: list[int] = []
+    stop_event = threading.Event()
     batches: list[Any] = [
         [Request.from_parts("GET", "/one", b"", request_id=1, handler_id=1)],
         None,
         None,
     ]
     poll_idx = 0
+
+    async def async_dummy() -> bytes:
+        return b"ok"
 
     def fake_try_get_batch() -> Any:
         nonlocal poll_idx
@@ -500,38 +496,22 @@ def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pyte
     def fake_prepare() -> bool:
         nonlocal prepare_calls
         prepare_calls += 1
-        worker._max_batches = 1
+        stop_event.set()
         return True
 
-    def fake_process_batch(self: Worker, batch: Any, **_kwargs: Any) -> None:
-        del self
-        processed_batches.append(len(batch))
-
+    r_fd, w_fd = os.pipe()
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker_mod, "try_get_batch", fake_try_get_batch)
     monkeypatch.setattr(worker_mod, "clear_request_notification", fake_clear)
     monkeypatch.setattr(worker_mod, "cancel_request_sleep", fake_cancel)
     monkeypatch.setattr(worker_mod, "prepare_request_sleep", fake_prepare)
-    monkeypatch.setattr(Worker, "_process_batch", fake_process_batch)
+    monkeypatch.setattr(worker_mod, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
 
-    r_fd, w_fd = os.pipe()
-    worker = Worker({1: lambda: b"ok"}, max_batches=10)
-    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+    worker = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=10, stop_event=stop_event, batch_timeout_ms=50)
     try:
-        worker._run_inline_event_loop(
-            notify_fd=r_fd,
-            timeout_sec=0.05,
-            compiled_handlers=compile_handler_table({1: lambda: b"ok"}),
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            native_only=True,
-            single_root_asgi=None,
-            single_root_rsgi=None,
-            loop_pool=loop_pool,
-            executor=None,
-        )
+        worker.run()
     finally:
-        loop_pool.stop()
         os.close(r_fd)
         os.close(w_fd)
 
@@ -544,12 +524,12 @@ def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pyte
 def test_worker_native_only_async_error_passes_request_to_custom_error_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify native_only passes the real Request to custom error_handler when an async route raises."""
+    """Verify Worker.run native_only passes the real Request to custom error_handler when an async route raises."""
     import vertebra.server.worker as worker_mod
-    from vertebra._vertebra import Response
 
     seen_paths: list[str] = []
     submitted: list[Any] = []
+    stop_event = threading.Event()
 
     async def boom() -> bytes:
         msg = "boom"
@@ -560,22 +540,27 @@ def test_worker_native_only_async_error_passes_request_to_custom_error_handler(
         seen_paths.append(request.path)
         return Response(status=418, body=b"handled", request_id=request.request_id)
 
-    monkeypatch.setattr(worker_mod, "submit_response", submitted.append)
-    compiled = compile_handler_table({1: boom})
-    worker = Worker({1: boom}, error_handler=custom_error_handler, max_batches=1)
-    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        worker._process_batch(
-            [Request.from_parts("GET", "/failing-async", b"", request_id=77, handler_id=1)],
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=False,
-            native_only=True,
-            loop_pool=loop_pool,
-        )
-    finally:
-        loop_pool.stop()
+    def fake_submit_response(resp: Any) -> None:
+        submitted.append(resp)
+        stop_event.set()
+
+    pending_batches: list[list[Request]] = [
+        [Request.from_parts("GET", "/failing-async", b"", request_id=77, handler_id=1)],
+    ]
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if pending_batches:
+            return pending_batches.pop(0)
+        stop_event.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker_mod, "submit_response", fake_submit_response)
+
+    worker = Worker({1: boom}, error_handler=custom_error_handler, stop_event=stop_event, batch_timeout_ms=10)
+    worker.run()
 
     assert seen_paths == ["/failing-async"]
     assert len(submitted) == 1
@@ -584,7 +569,7 @@ def test_worker_native_only_async_error_passes_request_to_custom_error_handler(
 
 
 def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _on_notify_readable invokes clear_request_notification on real reader wakeups."""
+    """Verify Worker.run inline event loop invokes clear_request_notification on real reader wakeups."""
     import vertebra.server.worker as worker_mod
 
     clear_calls = 0
@@ -592,6 +577,9 @@ def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: p
     r_fd, w_fd = os.pipe()
     os.set_blocking(r_fd, False)
     woke = False
+
+    async def async_dummy() -> bytes:
+        return b"ok"
 
     def fake_try_get_batch() -> Any:
         if woke:
@@ -610,34 +598,18 @@ def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: p
             os.write(w_fd, b"x")
         return True
 
-    def fake_process_batch(self: Worker, batch: Any, **_kwargs: Any) -> None:
-        del self
-        processed_batches.append(len(batch))
-
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker_mod, "try_get_batch", fake_try_get_batch)
     monkeypatch.setattr(worker_mod, "clear_request_notification", fake_clear)
     monkeypatch.setattr(worker_mod, "cancel_request_sleep", lambda: None)
     monkeypatch.setattr(worker_mod, "prepare_request_sleep", fake_prepare)
-    monkeypatch.setattr(Worker, "_process_batch", fake_process_batch)
+    monkeypatch.setattr(worker_mod, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
 
-    worker = Worker({1: lambda: b"ok"}, max_batches=1)
-    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+    worker = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=1, batch_timeout_ms=50)
     try:
-        worker._run_inline_event_loop(
-            notify_fd=r_fd,
-            timeout_sec=0.05,
-            compiled_handlers=compile_handler_table({1: lambda: b"ok"}),
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            native_only=True,
-            single_root_asgi=None,
-            single_root_rsgi=None,
-            loop_pool=loop_pool,
-            executor=None,
-        )
+        worker.run()
     finally:
-        loop_pool.stop()
         os.close(r_fd)
         os.close(w_fd)
 
@@ -683,13 +655,19 @@ def test_dispatch_submits_topic_subscription_marker(
 ) -> None:
     """A native handler returning a marker, alone or as a tuple body, completes with one attach frame."""
     from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured
-    from vertebra.server._dispatch import _try_submit_native_special_return
+
+    def handler() -> Any:
+        return raw_factory(TopicSubscription("mcp:s"))
+
+    compiled = compile_handler_table({1: handler})
+    req = Request.from_parts("GET", "/events", b"", request_id=42, handler_id=1)
+    submitted: list[Response] = []
 
     init_transport()
     _sse_capture()
     try:
-        outcome = _try_submit_native_special_return(raw_factory(TopicSubscription("mcp:s")), 42)
-        assert outcome is True
+        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+        assert submitted == []
         frames = _sse_captured()
         assert [frame["op"] for frame in frames] == ["attach"]
         assert (frames[0]["request_id"], frames[0]["status"]) == (42, expected_status)
@@ -702,13 +680,22 @@ def test_dispatch_submits_topic_subscription_marker(
 def test_marker_does_not_enter_stream_iteration() -> None:
     """A marker never becomes a progressive stream: no data frame is submitted."""
     from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured
-    from vertebra.server._dispatch import _try_submit_native_special_return
+
+    def handler() -> Any:
+        return (200, None, TopicSubscription("t"))
+
+    compiled = compile_handler_table({1: handler})
+    req = Request.from_parts("GET", "/events", b"", request_id=3, handler_id=1)
+    submitted: list[Response] = []
 
     init_transport()
     _sse_capture()
     try:
-        _try_submit_native_special_return((200, None, TopicSubscription("t")), 3)
-        assert all(frame["op"] == "attach" for frame in _sse_captured())
+        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+        assert submitted == []
+        frames = _sse_captured()
+        assert frames
+        assert all(frame["op"] == "attach" for frame in frames)
     finally:
         _sse_capture(False)
 
@@ -748,13 +735,16 @@ def test_native_batch_submits_buffered_frontend_response_structs(
     expected_status: int,
     expected_content_type: str,
     expected_body: bytes,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A native handler returning an HTMX fragment or Inertia page completes with its own status, headers, and body."""
-    submitted: list[Response] = []
-    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
 
-    assert _dispatch._try_submit_native_special_return(raw, 7) is True
+    def handler() -> Any:
+        return raw
+
+    compiled = compile_handler_table({1: handler})
+    req = Request.from_parts("GET", "/page", b"", request_id=7, handler_id=1)
+    submitted: list[Response] = []
+    dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
 
     assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
         (7, expected_status, expected_body)
@@ -763,14 +753,21 @@ def test_native_batch_submits_buffered_frontend_response_structs(
     assert headers["content-type"] == expected_content_type
 
 
-def test_native_batch_leaves_plain_struct_for_json_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A plain msgspec.Struct return is not submitted as a special response, so the caller encodes it as JSON."""
-    submitted: list[Response] = []
-    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+def test_native_batch_leaves_plain_struct_for_json_encoding() -> None:
+    """A plain msgspec.Struct return is encoded as JSON by dispatch_batch rather than treated as a special response."""
 
-    assert _dispatch._try_submit_native_special_return(_OrderStatus(order_id=3), 7) is False
-    assert _responses._is_potential_special_return(_OrderStatus(order_id=3)) is False
-    assert submitted == []
+    def handler() -> _OrderStatus:
+        return _OrderStatus(order_id=3)
+
+    compiled = compile_handler_table({1: handler})
+    req = Request.from_parts("GET", "/order", b"", request_id=7, handler_id=1)
+    submitted: list[Response] = []
+    dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+
+    assert len(submitted) == 1
+    assert submitted[0].request_id == 7
+    assert submitted[0].status == 200
+    assert msgspec.json.decode(bytes(submitted[0].body)) == {"order_id": 3, "status": "shipped"}
 
 
 @pytest.mark.anyio
@@ -943,12 +940,11 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
 def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify EventLoopPool(size=2) skips drive_native_batch and spawns async handlers across the pool."""
-    import threading
-
+    """Verify Worker.run with multi-shard EventLoopPool skips drive_native_batch and spawns async handlers across the pool."""
     import vertebra.server.worker as worker_mod
 
     submitted = threading.Event()
+    stop_event = threading.Event()
     raw_items: list[tuple[Any, ...]] = []
 
     async def async_ok() -> bytes:
@@ -962,27 +958,28 @@ def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
     def capture_raw(req_id: int, status: int, body: Any, *rest: Any) -> None:
         raw_items.append((req_id, status, bytes(body), *rest))
         submitted.set()
+        stop_event.set()
 
+    pending_batches: list[list[Request]] = [
+        [Request.from_parts("GET", "/async", b"", request_id=501, handler_id=1)],
+    ]
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if pending_batches:
+            return pending_batches.pop(0)
+        submitted.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
     monkeypatch.setattr(worker_mod, "drive_native_batch", fail_drive_native)
     monkeypatch.setattr(worker_mod, "submit_response_raw", capture_raw)
 
-    compiled = compile_handler_table({1: async_ok})
-    worker = Worker({1: async_ok})
-    pool = EventLoopPool(size=2)
-    try:
-        worker._process_batch(
-            [Request.from_parts("GET", "/async", b"", request_id=501, handler_id=1)],
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=False,
-            native_only=True,
-            loop_pool=pool,
-        )
-        assert submitted.wait(timeout=2.0)
-    finally:
-        pool.stop()
+    worker = Worker({1: async_ok}, stop_event=stop_event, batch_timeout_ms=10)
+    worker.run()
 
+    assert submitted.is_set()
     assert raw_items == [(501, 200, b"multi-loop-ok")]
 
 
@@ -1125,7 +1122,7 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
 
 
 def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify compile_handler_table pre-merges route exception contexts once with zero per-request merges."""
+    """Verify Worker.run pre-merges route exception contexts once with zero per-request merges."""
     import vertebra.server.worker as worker_mod
     from vertebra.framework._app import Vertebra
     from vertebra.framework._router import get
@@ -1145,39 +1142,45 @@ def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: 
         raise _CustomBoom
 
     app = Vertebra(route_handlers=[boom])
-    worker = Worker(app, error_handler=base_error_handler)
-    compiled = compile_handler_table(worker._handlers, exception_context=worker._exception_context)
+    compiled = compile_handler_table(
+        app._handlers,
+        exception_context=ExceptionDispatchContext(error_handler=base_error_handler),
+    )
     hid = next(iter(compiled))
     merged_ctx = compiled[hid].exception_context
     assert merged_ctx is not None
     assert _CustomBoom in merged_ctx.exception_handlers
     assert merged_ctx.error_handler is base_error_handler
 
-    def fail_merge_route(_self: ExceptionDispatchContext, _route_ctx: ExceptionDispatchContext | None) -> Any:
-        msg = "merge_route must not run per request when contexts are pre-merged"
-        raise AssertionError(msg)
+    orig_merge_route = ExceptionDispatchContext.merge_route
+    dispatch_started = False
+
+    def guarded_merge_route(
+        self: ExceptionDispatchContext,
+        route_ctx: ExceptionDispatchContext | None,
+    ) -> ExceptionDispatchContext:
+        if dispatch_started:
+            msg = "merge_route must not run per request when contexts are pre-merged"
+            raise AssertionError(msg)
+        return orig_merge_route(self, route_ctx)
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        nonlocal dispatch_started
+        dispatch_started = True
+        return [
+            Request.from_parts("GET", "/boom", b"", request_id=11, handler_id=hid),
+            Request.from_parts("GET", "/boom", b"", request_id=12, handler_id=hid),
+        ]
 
     submitted: list[Response] = []
-    monkeypatch.setattr(ExceptionDispatchContext, "merge_route", fail_merge_route)
+    monkeypatch.setattr(ExceptionDispatchContext, "merge_route", guarded_merge_route)
+    monkeypatch.setattr(worker_mod, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker_mod, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker_mod, "get_batch", fake_get_batch)
     monkeypatch.setattr(worker_mod, "submit_response", submitted.append)
 
-    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        worker._process_batch(
-            [
-                Request.from_parts("GET", "/boom", b"", request_id=11, handler_id=hid),
-                Request.from_parts("GET", "/boom", b"", request_id=12, handler_id=hid),
-            ],
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            native_only=True,
-            loop_pool=loop_pool,
-            contexts_premerged=True,
-        )
-    finally:
-        loop_pool.stop()
+    worker = Worker(app, error_handler=base_error_handler, max_batches=1, batch_timeout_ms=10)
+    worker.run()
 
     assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
         (11, 418, b"route-teapot"),

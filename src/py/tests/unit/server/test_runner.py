@@ -17,7 +17,6 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Controller, Router, get, handler_id, post
 from vertebra.framework.di import (
     Dependency,
-    DIContext,
     DIRegistrationError,
     MissingProviderError,
     Provider,
@@ -35,8 +34,7 @@ from vertebra.framework.params import (
     RequestBody,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server import _dispatch, _guards, _responses, worker
-from vertebra.server._asgi._runner import AsgiRunner
+from vertebra.server import _responses, worker
 from vertebra.server._dispatch import (
     _MOUNT_HANDLER_MASK,
     _ZPAGES_HANDLER_ID,
@@ -664,7 +662,6 @@ class _NoPathAccessRequest:
 
 def test_sync_native_batch_runs_inline_without_executor_or_double_execution() -> None:
     """Default sync native routes run inline without ThreadPoolExecutor or single-item double execution."""
-    init_transport()
     caller_tid = threading.get_ident()
     seen_tids: list[int] = []
     dict_calls = 0
@@ -682,38 +679,37 @@ def test_sync_native_batch_runs_inline_without_executor_or_double_execution() ->
     compiled = compile_handler_table({1: h_bytes, 2: h_dict})
     exec_spy = _CountingExecutor()
     pool = EventLoopPool(size=1)
-    w = Worker({1: h_bytes, 2: h_dict})
     try:
         single_dict_batch = [Request.from_parts("GET", "/json", b"", request_id=901, handler_id=2)]
-        w._process_batch(
-            single_dict_batch,
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            loop_pool=pool,
+        single_results = _dispatch_collect(
+            partition_batch(single_dict_batch, compiled, []),
+            pool=pool,
             executor=exec_spy,
         )
         assert dict_calls == 1
         assert exec_spy.submit_calls == 0
+        assert [(resp.request_id, resp.status, resp.body) for resp in single_results] == [
+            (901, 200, b'{"count":1}'),
+        ]
 
         multi_batch = [
             Request.from_parts("GET", "/b1", b"", request_id=902, handler_id=1),
             Request.from_parts("GET", "/b2", b"", request_id=903, handler_id=1),
             Request.from_parts("GET", "/j1", b"", request_id=904, handler_id=2),
         ]
-        w._process_batch(
-            multi_batch,
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            loop_pool=pool,
+        multi_results = _dispatch_collect(
+            partition_batch(multi_batch, compiled, []),
+            pool=pool,
             executor=exec_spy,
         )
         assert dict_calls == 2
         assert exec_spy.submit_calls == 0
         assert all(tid == caller_tid for tid in seen_tids)
+        assert [(resp.request_id, resp.status, resp.body) for resp in multi_results] == [
+            (902, 200, b"ok"),
+            (903, 200, b"ok"),
+            (904, 200, b'{"count":2}'),
+        ]
     finally:
         exec_spy.shutdown(wait=True)
         pool.stop()
@@ -873,7 +869,6 @@ def test_partition_batch_o1_mount_handler_id_without_path_scan() -> None:
 
 def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Same-thread uvloop add_reader loop drains SHM batches on a single thread and honours max_batches."""
-    init_transport()
     read_fd, write_fd = os.pipe()
     os.set_blocking(read_fd, False)
     seen_threads: list[int] = []
@@ -885,29 +880,17 @@ def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.
         seen_threads.append(threading.get_ident())
         return b"inline-loop"
 
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: read_fd)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker, "try_get_batch", lambda: pending_batches.pop(0) if pending_batches else None)
     monkeypatch.setattr(worker, "clear_request_notification", lambda: None)
 
-    pool = EventLoopPool(size=1, inline_single_loop=True)
     w = Worker({1: async_route}, max_batches=1, batch_timeout_ms=10)
-    compiled = compile_handler_table({1: async_route})
     try:
         os.write(write_fd, b"\x01")
-        w._run_inline_event_loop(
-            notify_fd=read_fd,
-            timeout_sec=0.01,
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=False,
-            single_root_asgi=None,
-            single_root_rsgi=None,
-            loop_pool=pool,
-            executor=None,
-        )
+        w.run()
         assert seen_threads == [threading.get_ident()]
     finally:
-        pool.stop()
         os.close(read_fd)
         os.close(write_fd)
 
@@ -915,9 +898,12 @@ def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.
 def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Worker._process_batch passes single_root_asgi.dispatch_app so __vertebra_fastpath__ executes."""
+    """Verify Worker.run passes single_root_asgi.dispatch_app so __vertebra_fastpath__ executes."""
 
     class _FakeFastPath:
+        def __init__(self) -> None:
+            self.wrapped_app: Any = None
+
         async def dispatch(self, *_args: Any, **_kwargs: Any) -> None:
             return None
 
@@ -925,13 +911,17 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
             async def _wrapped(scope: Any, receive: Any, send: Any) -> None:
                 await fallback_app(scope, receive, send)
 
+            self.wrapped_app = _wrapped
             return _wrapped
 
     class _RootAsgiApp:
         def __init__(self) -> None:
             self.__vertebra_fastpath__ = _FakeFastPath()
 
-        async def __call__(self, _scope: Any, _receive: Any, send: Any) -> None:
+        async def __call__(self, scope: Any, _receive: Any, send: Any) -> None:
+            if scope["type"] == "lifespan":
+                msg = "lifespan not supported"
+                raise NotImplementedError(msg)
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
@@ -943,35 +933,24 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
             return _make_request(handler_id=0)
 
     app = _RootAsgiApp()
-    asgi_runner = AsgiRunner(app)
     captured_apps: list[Any] = []
 
     def _spy_drive_asgi_batch(target_app: Any, batch_obj: Any, **_kwargs: Any) -> None:
         _ = batch_obj
         captured_apps.append(target_app)
 
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker, "get_batch", lambda _timeout: _RequestBatchStub())
     monkeypatch.setattr(worker, "RequestBatch", _RequestBatchStub)
     monkeypatch.setattr(worker, "drive_asgi_batch", _spy_drive_asgi_batch)
 
-    pool = EventLoopPool(size=1)
-    w = Worker({}, mounts=[("/", asgi_runner, "asgi")])
-    try:
-        assert asgi_runner.dispatch_app is not app
-        w._process_batch(
-            _RequestBatchStub(),
-            compiled_handlers={},
-            mount_runners=[("/", asgi_runner, "asgi")],
-            mount_lookup={"/": (asgi_runner, "asgi")},
-            all_sync_native=False,
-            single_root_asgi=asgi_runner,
-            single_root_rsgi=None,
-            loop_pool=pool,
-            executor=None,
-        )
-        assert captured_apps == [asgi_runner.dispatch_app]
-    finally:
-        asgi_runner.close()
-        pool.stop()
+    w = Worker({}, mounts=[("", app, "asgi")], max_batches=1, batch_timeout_ms=10)
+    w.run()
+
+    assert app.__vertebra_fastpath__.wrapped_app is not None
+    assert app.__vertebra_fastpath__.wrapped_app is not app
+    assert captured_apps == [app.__vertebra_fastpath__.wrapped_app]
 
 
 class _OrderInput(msgspec.Struct, frozen=True, gc=False):
@@ -1370,20 +1349,30 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     assert replies[0].status == 403
     assert teardown_events == ["enter", "exit"]
 
-    unauth_app = Vertebra(route_handlers=[guarded])
+    observed_contexts: list[SecurityContext] = []
+
+    def capture_security_context(sec_ctx: SecurityContext) -> bool:
+        observed_contexts.append(sec_ctx)
+        return True
+
+    @get("/guarded-unauth", guards=(capture_security_context, requires_role("admin")))
+    def guarded_unauth(tag: Annotated[str, Dependency("tag")]) -> dict[str, str]:
+        return {"tag": tag}
+
+    unauth_app = Vertebra(
+        route_handlers=[guarded, guarded_unauth],
+        dependencies={"tag": Provider.value("ok", key="tag", scope="request")},
+    )
     unauth_compiled = compile_handler_table(unauth_app._handlers)
-    unauth_req = _make_request(handler_id=hid, request_id=2, path="/guarded")
-    with DIContext(
-        unauth_app.dependency_registry,
-        "request",
-        parent=unauth_app.dependency_context,
-        seeds={Request: unauth_req},
-        allow_lazy_seeds=True,
-    ) as req_ctx:
-        resolved = _guards._resolve_security_context_sync(req_ctx)
-        assert resolved == SecurityContext(principal=None)
-    unauth_replies = _dispatch_collect(partition_batch([unauth_req], unauth_compiled, []))
-    assert unauth_replies[0].status == 403
+    unauth_di_req = _make_request(
+        handler_id=handler_id("GET", "/guarded-unauth"),
+        request_id=2,
+        path="/guarded-unauth",
+    )
+    unauth_req = _make_request(handler_id=hid, request_id=3, path="/guarded")
+    unauth_replies = _dispatch_collect(partition_batch([unauth_di_req, unauth_req], unauth_compiled, []))
+    assert observed_contexts == [SecurityContext(principal=None)]
+    assert [reply.status for reply in unauth_replies] == [403, 403]
 
 
 def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> None:
@@ -1906,14 +1895,13 @@ def test_zpages_handler_id_distinct_from_mount_mask() -> None:
 def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Worker._process_batch intercepts _ZPAGES_HANDLER_ID ahead of all_sync_native handlers."""
+    """Verify Worker.run intercepts _ZPAGES_HANDLER_ID ahead of all_sync_native handlers."""
     called_handlers: list[int] = []
 
     def sync_handler() -> bytes:
         called_handlers.append(1)
         return b"ok"
 
-    compiled = compile_handler_table({1: sync_handler})
     raw_submissions: list[tuple[int, int, bytes, bytes | None]] = []
 
     def fake_submit_response_raw(
@@ -1924,21 +1912,17 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     ) -> None:
         raw_submissions.append((request_id, status, body, content_type))
 
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
+    )
     monkeypatch.setattr(worker, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("sync-native-zpages")
-    w = Worker({1: sync_handler}, zpages=zpages)
-    pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        w._process_batch(
-            [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            loop_pool=pool,
-        )
-    finally:
-        pool.stop()
+    w = Worker({1: sync_handler}, zpages=zpages, max_batches=1, batch_timeout_ms=10)
+    w.run()
 
     assert called_handlers == []
     assert len(raw_submissions) == 1
@@ -1955,7 +1939,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     monkeypatch: pytest.MonkeyPatch,
     fastpath: str,
 ) -> None:
-    """Verify Worker._process_batch intercepts _ZPAGES_HANDLER_ID ahead of single_root_{asgi,rsgi,wsgi}."""
+    """Verify Worker.run intercepts _ZPAGES_HANDLER_ID ahead of single_root_{asgi,rsgi,wsgi}."""
 
     class _FakeRequestBatch(list[Any]):
         pass
@@ -1978,30 +1962,44 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     ) -> None:
         raw_submissions.append((request_id, status, body, content_type))
 
+    async def asgi_mount(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+        if scope["type"] == "lifespan":
+            msg = "lifespan not supported"
+            raise NotImplementedError(msg)
+
+    class _RsgiMount:
+        async def __rsgi__(self, _scope: Any, _proto: Any) -> None:
+            return None
+
+    def wsgi_mount(_environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    mount_targets: dict[str, Any] = {
+        "asgi": asgi_mount,
+        "rsgi": _RsgiMount(),
+        "wsgi": wsgi_mount,
+    }
+
+    shards = 2 if fastpath == "wsgi" else 1
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: shards)
     monkeypatch.setattr(worker, "RequestBatch", _FakeRequestBatch)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: _FakeRequestBatch(
+            [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]
+        ),
+    )
     monkeypatch.setattr(worker, "drive_asgi_batch", fail_driver("asgi"))
     monkeypatch.setattr(worker, "drive_rsgi_batch", fail_driver("rsgi"))
     monkeypatch.setattr(worker, "drive_wsgi_batch", fail_driver("wsgi"))
     monkeypatch.setattr(worker, "submit_response_raw", fake_submit_response_raw)
 
     zpages = ZPagesRegistry(f"single-root-{fastpath}")
-    w = Worker({}, zpages=zpages)
-    pool = EventLoopPool(size=1, inline_single_loop=True)
-    sentinel_adapter: Any = object()
-    try:
-        w._process_batch(
-            _FakeRequestBatch([_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]),
-            compiled_handlers={},
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=False,
-            loop_pool=pool,
-            single_root_asgi=sentinel_adapter if fastpath == "asgi" else None,
-            single_root_rsgi=sentinel_adapter if fastpath == "rsgi" else None,
-            single_root_wsgi=sentinel_adapter if fastpath == "wsgi" else None,
-        )
-    finally:
-        pool.stop()
+    w = Worker({}, mounts=[("", mount_targets[fastpath], fastpath)], zpages=zpages, max_batches=1, batch_timeout_ms=10)
+    w.run()
 
     assert driver_calls == []
     assert len(raw_submissions) == 1
@@ -2017,6 +2015,7 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
 ) -> None:
     """Verify /taskz on a multi-shard EventLoopPool runs asynchronously and excludes the probe task."""
     submitted = threading.Event()
+    stop_event = threading.Event()
     raw_submissions: list[tuple[int, int, bytes, bytes | None]] = []
 
     def fake_submit_response_raw(
@@ -2027,12 +2026,26 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
     ) -> None:
         raw_submissions.append((request_id, status, body, content_type))
         submitted.set()
+        stop_event.set()
 
+    batches: list[list[Request]] = [
+        [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz")],
+    ]
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if batches:
+            return batches.pop(0)
+        submitted.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker, "get_batch", fake_get_batch)
     monkeypatch.setattr(worker, "submit_response_raw", fake_submit_response_raw)
+
     zpages = ZPagesRegistry("sharded-taskz")
-    w = Worker({}, zpages=zpages)
-    pool = EventLoopPool(size=2)
-    zpages.register_loop_pool("worker", pool)
+    extra_pool = EventLoopPool(size=2)
+    zpages.register_loop_pool("extra", extra_pool)
     started = threading.Event()
     release = threading.Event()
 
@@ -2042,17 +2055,15 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
             await asyncio.sleep(0.01)
 
     try:
-        pool.spawn(active_background_job(), worker_index=0, name="shard-active-job")
+        extra_pool.spawn(active_background_job(), worker_index=0, name="shard-active-job")
         assert started.wait(timeout=2.0)
 
-        w._handle_zpage_request(
-            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz"),
-            pool,
-        )
-        assert submitted.wait(timeout=2.0)
+        w = Worker({}, zpages=zpages, stop_event=stop_event, batch_timeout_ms=10)
+        w.run()
+        assert submitted.is_set()
     finally:
         release.set()
-        pool.stop()
+        extra_pool.stop()
 
     assert len(raw_submissions) == 1
     req_id, status, body, content_type = raw_submissions[0]
@@ -2065,38 +2076,18 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
     assert _TASKZ_PROBE_TASK_NAME not in task_names
 
 
-def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify /taskz on an inline single loop with no remote loops submits synchronously."""
-    raw_submissions: list[tuple[int, int, bytes, bytes | None]] = []
-
-    def fake_submit_response_raw(
-        request_id: int,
-        status: int,
-        body: bytes,
-        content_type: bytes | None = None,
-    ) -> None:
-        raw_submissions.append((request_id, status, body, content_type))
-
-    monkeypatch.setattr(worker, "submit_response_raw", fake_submit_response_raw)
+def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync() -> None:
+    """Verify /taskz on an inline single loop with no remote loops resolves synchronously."""
     zpages = ZPagesRegistry("inline-taskz")
-    w = Worker({}, zpages=zpages)
     pool = EventLoopPool(size=1, inline_single_loop=True)
     zpages.register_loop_pool("worker", pool)
     try:
-        w._handle_zpage_request(
-            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=56, path="/taskz"),
-            pool,
-        )
+        assert zpages.has_remote_loops() is False
+        status, body = zpages.handle_zpage("/taskz")
     finally:
         pool.stop()
 
-    assert len(raw_submissions) == 1
-    req_id, status, body, content_type = raw_submissions[0]
-    assert req_id == 56
     assert status == 200
-    assert content_type == _JSON_CONTENT_TYPE_COMPACT
     payload = decode_json(body)
     assert "worker.shard.0" in payload["loops"]
 
@@ -2185,18 +2176,18 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
         msg = "broker snapshot failed"
         raise RuntimeError(msg)
 
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz")],
+    )
     monkeypatch.setattr(worker, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("broken-broker")
     zpages.register_broker("bad", broken_broker)
-    w = Worker({}, zpages=zpages)
-    pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        w._handle_zpage_request(
-            _make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz"),
-            pool,
-        )
-    finally:
-        pool.stop()
+    w = Worker({}, zpages=zpages, max_batches=1, batch_timeout_ms=10)
+    w.run()
 
     assert raw_submissions == [
         (77, 500, b'{"error":"zpages_internal_error"}', _JSON_CONTENT_TYPE_COMPACT),
@@ -2220,16 +2211,25 @@ def grpc_frames() -> Iterator[list[tuple[int, dict[bytes, bytes], bytes]]]:
     _set_stream_sink(None)
 
 
-def _drive_native(stream: Any, via_rust: bool) -> object:
+def _drive_native(stream: Any, via_rust: bool) -> list[Response]:
     from vertebra._vertebra import drive_native_batch
 
     if not via_rust:
-        return _dispatch._try_submit_native_special_return(stream, stream.request_id)
+
+        def sync_handler() -> Any:
+            return stream
+
+        compiled = compile_handler_table({1: sync_handler})
+        req = _make_request(handler_id=1, request_id=stream.request_id, path="/grpc")
+        submitted: list[Response] = []
+        dispatch_batch(partition_batch([req], compiled, []), [], None, submit=submitted.append)
+        return submitted
 
     async def handler() -> Any:
         return stream
 
-    return drive_native_batch([(stream.request_id, handler())])
+    assert drive_native_batch([(stream.request_id, handler())]) == 1
+    return []
 
 
 @pytest.mark.parametrize("via_rust", [True, False])
@@ -2242,7 +2242,7 @@ def test_dispatch_treats_grpc_response_stream_as_submitted(
     stream = GrpcResponseStream(4101)
     stream.reply(b"done")
     assert len(grpc_frames) == 2
-    assert _drive_native(stream, via_rust) == 1
+    assert _drive_native(stream, via_rust) == []
     assert len(grpc_frames) == 2
 
 
@@ -2380,11 +2380,20 @@ def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_sub
         return (202, [("content-type", "text/plain")], iter([b"alpha", b"beta"]))
 
     app = Vertebra(route_handlers=[tuple_route, stream_route], before_send=[hook])
-    w = Worker(app._handlers, app_obj=app)
-    compiled = compile_handler_table(app._handlers, exception_context=w._exception_context)
+    w = Worker(app._handlers, app_obj=app, max_batches=1, batch_timeout_ms=10)
 
     submitted_responses: list[Response] = []
     submitted_frames: list[tuple[int, int, int, Any, bytes]] = []
+    monkeypatch.setattr(worker, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(
+        worker,
+        "get_batch",
+        lambda _timeout: [
+            _make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
+            _make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
+        ],
+    )
     monkeypatch.setattr(worker, "submit_response", submitted_responses.append)
     monkeypatch.setattr(worker, "submit_response_raw", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -2393,22 +2402,7 @@ def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_sub
         lambda req_id, status, flags, headers, chunk: submitted_frames.append((req_id, status, flags, headers, chunk)),
     )
 
-    pool = EventLoopPool(size=1, inline_single_loop=True)
-    try:
-        w._process_batch(
-            [
-                _make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
-                _make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
-            ],
-            compiled_handlers=compiled,
-            mount_runners=[],
-            mount_lookup={},
-            all_sync_native=True,
-            loop_pool=pool,
-            contexts_premerged=True,
-        )
-    finally:
-        pool.stop()
+    w.run()
 
     assert hook.before_send_calls == []
     assert hook.direct_events == [(501, "/tuple", 201), (502, "/stream", 202)]
