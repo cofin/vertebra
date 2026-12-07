@@ -11,15 +11,18 @@ import time
 from collections.abc import AsyncGenerator, Generator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import msgspec
 import pytest
-from litestar_queues import QueueConfig, QueueService, Worker, WorkerConfig, task
+from litestar_queues import QueueConfig, QueueService, TaskListPage, Worker, WorkerConfig, task
 from litestar_queues.backends.base import BaseQueueBackend
 from litestar_queues.backends.memory import InMemoryQueueBackend
+from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
+from litestar_queues.events import EventHistoryExtraColumn
+from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
 
 from tests.unit.framework.queue_test_doubles import StatefulAsyncQueueStore
@@ -1439,7 +1442,7 @@ class _ClaimOnlyQueueStore:
 async def test_store_queue_backend_claim_task_fallback_releases_other_entries_without_burning_attempts() -> None:
     """Verify claim_task over a store without claim_job returns non-target entries with their attempt intact."""
     store = _ClaimOnlyQueueStore()
-    backend = StoreQueueBackend(store=store)
+    backend = StoreQueueBackend(store=cast("Any", store))
     first_id = uuid4()
     second_id = uuid4()
     await store.enqueue(QueueEntry(job_id=str(first_id), queue="default", task_name="a", payload=b"{}", max_attempts=3))
@@ -1490,3 +1493,276 @@ def test_shm_backend_imports_cleanly_without_litestar_queues_and_fails_on_backen
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@task("vertebra_test_di_exclusion_unique", unique_by="arguments")
+async def _di_exclusion_unique_task(
+    order_id: str,
+    config: NamedDependency[_QueueTestConfigService],
+    typed_cfg: TypeDependency[_QueueTestConfigService],
+    task_id: NamedDependency[str],
+    *extra_args: Any,
+    **extra_kwargs: Any,
+) -> dict[str, Any]:
+    return {
+        "order_id": order_id,
+        "app_name": config.app_name,
+        "typed_app_name": typed_cfg.app_name,
+        "task_id": task_id,
+        "extra_args": list(extra_args),
+        "extra_kwarg_keys": sorted(key for key in extra_kwargs if key != "_task_context"),
+    }
+
+
+@pytest.mark.anyio
+async def test_di_task_dependency_provider_parameter_exclusion_and_execution() -> None:
+    """Verify dependency_parameter_names excludes DI kwargs from enqueue/identity while injecting on run."""
+    cfg = _QueueTestConfigService("VertebraQueues")
+    registry = DIRegistry(
+        [
+            Provider.value(cfg, key="config"),
+            Provider.value(cfg),
+        ]
+    )
+    provider = DITaskDependencyProvider(registry)
+
+    assert provider.dependency_parameter_names(_di_exclusion_unique_task) == frozenset(
+        {"config", "typed_cfg", "task_id"}
+    )
+
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    queue_config = QueueConfig(
+        task_dependency_provider=provider,
+        worker=WorkerConfig(placement="external"),
+    )
+
+    async with QueueService(queue_config, queue_backend=backend) as service:
+        with pytest.raises(TypeError, match="attempt context"):
+            await service.enqueue(_di_exclusion_unique_task, "ord-1", config="spoofed")
+
+        with pytest.raises(TypeError, match="attempt context"):
+            await service.enqueue(_di_exclusion_unique_task, "ord-1", task_id="spoofed-id")
+
+        first = await service.enqueue(_di_exclusion_unique_task, "ord-1")
+        second = await service.enqueue(_di_exclusion_unique_task, "ord-1")
+        third = await service.enqueue(_di_exclusion_unique_task, "ord-2")
+
+        assert first.record is not None
+        assert second.record is not None
+        assert third.record is not None
+        assert first.record.key is not None
+        assert second.record.key == first.record.key
+        assert third.record.key != first.record.key
+
+        claimed = await backend.claim_task(first.id)
+        assert claimed is not None
+        executed = await service.execute_record(claimed)
+        assert executed.status == "completed"
+        assert executed.result == {
+            "order_id": "ord-1",
+            "app_name": "VertebraQueues",
+            "typed_app_name": "VertebraQueues",
+            "task_id": str(first.id),
+            "extra_args": [],
+            "extra_kwarg_keys": [],
+        }
+
+
+@pytest.mark.anyio
+async def test_store_queue_backend_list_tasks_filters_and_pagination() -> None:
+    """Verify StoreQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    service = QueueService(QueueConfig(worker=WorkerConfig(placement="external")), queue_backend=backend)
+
+    rec_pending = await backend.enqueue("task.alpha", queue="q-a", key="key-pending")
+    await asyncio.sleep(0.002)
+    rec_scheduled = await backend.enqueue(
+        "task.alpha",
+        queue="q-a",
+        key="key-sched",
+        scheduled_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    await asyncio.sleep(0.002)
+    rec_running = await backend.enqueue("task.beta", queue="q-b", key="key-run")
+    assert await backend.claim_task(rec_running.id) is not None
+    await asyncio.sleep(0.002)
+    rec_completed = await backend.enqueue("task.alpha", queue="q-a", key="key-done")
+    assert await backend.claim_task(rec_completed.id) is not None
+    assert await backend.complete_task(rec_completed.id, result="ok") is not None
+    await asyncio.sleep(0.002)
+    rec_failed = await backend.enqueue("task.beta", queue="q-b", key="key-fail")
+    assert await backend.claim_task(rec_failed.id) is not None
+    assert await backend.fail_task(rec_failed.id, error="boom", retry=False) is not None
+    await asyncio.sleep(0.002)
+    rec_cancelled = await backend.enqueue("task.gamma", queue="q-a", key="key-cancel")
+    assert await backend.cancel_task(rec_cancelled.id) is True
+
+    all_page = await backend.list_tasks(limit=10, offset=0)
+    assert isinstance(all_page, TaskListPage)
+    assert all_page.total == 6
+    assert all_page.limit == 10
+    assert all_page.offset == 0
+    assert all_page.has_more is False
+    assert [item.id for item in all_page.items] == [
+        rec_cancelled.id,
+        rec_failed.id,
+        rec_completed.id,
+        rec_running.id,
+        rec_scheduled.id,
+        rec_pending.id,
+    ]
+
+    page_one = await backend.list_tasks(limit=2, offset=0)
+    assert page_one.total == 6
+    assert page_one.has_more is True
+    assert [item.id for item in page_one.items] == [rec_cancelled.id, rec_failed.id]
+
+    page_two = await backend.list_tasks(limit=2, offset=2)
+    assert page_two.total == 6
+    assert page_two.has_more is True
+    assert [item.id for item in page_two.items] == [rec_completed.id, rec_running.id]
+
+    page_three = await backend.list_tasks(limit=2, offset=4)
+    assert page_three.total == 6
+    assert page_three.has_more is False
+    assert [item.id for item in page_three.items] == [rec_scheduled.id, rec_pending.id]
+
+    assert [item.id for item in (await backend.list_tasks(status="pending")).items] == [rec_pending.id]
+    assert [item.id for item in (await backend.list_tasks(status="scheduled")).items] == [rec_scheduled.id]
+    assert [item.id for item in (await backend.list_tasks(status="running")).items] == [rec_running.id]
+    assert [item.id for item in (await backend.list_tasks(status="completed")).items] == [rec_completed.id]
+    assert [item.id for item in (await backend.list_tasks(status="failed")).items] == [rec_failed.id]
+    assert [item.id for item in (await backend.list_tasks(status="cancelled")).items] == [rec_cancelled.id]
+
+    multi_status = await backend.list_tasks(status=("pending", "completed", "failed"))
+    assert multi_status.total == 3
+    assert [item.id for item in multi_status.items] == [rec_failed.id, rec_completed.id, rec_pending.id]
+
+    empty_status = await backend.list_tasks(status=())
+    assert empty_status.items == []
+    assert empty_status.total == 0
+    assert empty_status.has_more is False
+
+    queue_filtered = await backend.list_tasks(queue="q-b")
+    assert [item.id for item in queue_filtered.items] == [rec_failed.id, rec_running.id]
+
+    task_filtered = await backend.list_tasks(task_name="task.alpha")
+    assert [item.id for item in task_filtered.items] == [rec_completed.id, rec_scheduled.id, rec_pending.id]
+
+    key_filtered = await service.list_tasks(key="key-done")
+    assert key_filtered.total == 1
+    assert [item.id for item in key_filtered.items] == [rec_completed.id]
+
+    with pytest.raises(QueueConfigurationError):
+        await backend.list_tasks(limit=0)
+    with pytest.raises(QueueConfigurationError):
+        await backend.list_tasks(offset=-1)
+    with pytest.raises(QueueConfigurationError):
+        await backend.list_tasks(status=cast("Any", "not-a-status"))
+
+
+@pytest.mark.anyio
+async def test_shm_queue_backend_list_tasks_filters_and_pagination() -> None:
+    """Verify SHMQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
+    ring_name = f"vertebra-list-tasks-ring-{uuid4().hex}"
+    backend = SHMQueueBackend(ring_name=ring_name)
+    try:
+        rec_pending = await backend.enqueue("task.alpha", queue="q-a", key="shm-pending")
+        await asyncio.sleep(0.002)
+        rec_scheduled = await backend.enqueue(
+            "task.alpha",
+            queue="q-a",
+            key="shm-sched",
+            scheduled_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        await asyncio.sleep(0.002)
+        rec_running = await backend.enqueue("task.beta", queue="q-b", key="shm-run")
+        assert await backend.claim_task(rec_running.id) is not None
+        await asyncio.sleep(0.002)
+        rec_completed = await backend.enqueue("task.alpha", queue="q-a", key="shm-done")
+        assert await backend.claim_task(rec_completed.id) is not None
+        assert await backend.complete_task(rec_completed.id, result="ok") is not None
+        await asyncio.sleep(0.002)
+        rec_cancelled = await backend.enqueue("task.gamma", queue="q-b", key="shm-cancel")
+        assert await backend.cancel_task(rec_cancelled.id) is True
+
+        all_page = await backend.list_tasks(limit=10, offset=0)
+        assert isinstance(all_page, TaskListPage)
+        assert all_page.total == 5
+        assert all_page.has_more is False
+        assert [item.id for item in all_page.items] == [
+            rec_cancelled.id,
+            rec_completed.id,
+            rec_running.id,
+            rec_scheduled.id,
+            rec_pending.id,
+        ]
+
+        paged = await backend.list_tasks(limit=2, offset=1)
+        assert paged.total == 5
+        assert paged.limit == 2
+        assert paged.offset == 1
+        assert paged.has_more is True
+        assert [item.id for item in paged.items] == [rec_completed.id, rec_running.id]
+
+        multi_status = await backend.list_tasks(status=("pending", "completed"))
+        assert multi_status.total == 2
+        assert [item.id for item in multi_status.items] == [rec_completed.id, rec_pending.id]
+
+        assert [item.id for item in (await backend.list_tasks(status="running")).items] == [rec_running.id]
+        assert [item.id for item in (await backend.list_tasks(status="scheduled")).items] == [rec_scheduled.id]
+        assert [item.id for item in (await backend.list_tasks(queue="q-b")).items] == [rec_cancelled.id, rec_running.id]
+        assert [item.id for item in (await backend.list_tasks(task_name="task.alpha")).items] == [
+            rec_completed.id,
+            rec_scheduled.id,
+            rec_pending.id,
+        ]
+        assert [item.id for item in (await backend.list_tasks(key="shm-sched")).items] == [rec_scheduled.id]
+
+        empty_status = await backend.list_tasks(status=())
+        assert empty_status.items == []
+        assert empty_status.total == 0
+
+        with pytest.raises(QueueConfigurationError):
+            await backend.list_tasks(limit=0)
+        with pytest.raises(QueueConfigurationError):
+            await backend.list_tasks(offset=-1)
+    finally:
+        await backend.close()
+        ShmQueueRing.unlink(ring_name)
+
+
+def test_create_sqlspec_queue_config_forwards_016_options() -> None:
+    """Verify create_sqlspec_queue_config forwards 0.16.0 SQLSpecBackendConfig and QueueConfig options."""
+    primary_cfg = MagicMock()
+    primary_cfg.is_replica = False
+    primary_cfg._is_replica = False
+    primary_cfg.driver_features = {}
+    heartbeat_cfg = MagicMock()
+    heartbeat_cfg.is_replica = False
+    heartbeat_cfg._is_replica = False
+    heartbeat_cfg.driver_features = {}
+
+    extra_col = EventHistoryExtraColumn(name="tenant_id", source="tenant_id", indexed=True)
+    cfg = create_sqlspec_queue_config(
+        sqlspec_config=primary_cfg,
+        migration_mode="versioned",
+        terminal_ttl=3600.0,
+        heartbeat_pool_config=heartbeat_cfg,
+        event_history_extra_columns=(extra_col,),
+        column_map={"task_key": "dedup_key"},
+        native_json_columns=("metadata_json", "result_json"),
+        execution_backends={"local": "local"},
+    )
+
+    assert isinstance(cfg.queue_backend, SQLSpecBackendConfig)
+    assert cfg.queue_backend.migration_mode == "versioned"
+    assert cfg.queue_backend.terminal_ttl == 3600.0
+    assert cfg.queue_backend.heartbeat_pool_config is heartbeat_cfg
+    assert cfg.queue_backend.event_history_extra_columns == (extra_col,)
+    assert cfg.queue_backend.column_map["task_key"] == "dedup_key"
+    assert cfg.queue_backend.native_json_columns == frozenset({"metadata_json", "result_json"})
+    assert cfg.execution_backends == {"local": "local"}
+    assert cfg.resolved_execution_backends() == {"local": "local"}

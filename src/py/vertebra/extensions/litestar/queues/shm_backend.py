@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         QueuedTaskRecord,
         QueueStatistics,
         StaleTaskRecoveryResult,
+        TaskListPage,
         TaskRequest,
         TaskReservation,
         TaskStatus,
@@ -351,6 +352,53 @@ class _SHMQueueBackendImpl:
             if record is not None:
                 records.append(record)
         return records
+
+    async def list_tasks(
+        self,
+        *,
+        status: TaskStatus | Sequence[TaskStatus] | None = None,
+        queue: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> TaskListPage:
+        """Return a paginated slice of SHM task records ordered newest first."""
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+        statuses, resolved_limit, resolved_offset = base_mod.normalize_task_list_query(
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        if statuses == ():
+            return cast(
+                "TaskListPage",
+                models_mod.TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0),
+            )
+        status_set = set(statuses) if statuses is not None else None
+        matched = [
+            record
+            for _, _, record in self._all_records_with_raw()
+            if base_mod.record_matches_filters(
+                record,
+                statuses=status_set,
+                queue=queue,
+                task_name=task_name,
+                key=key,
+            )
+        ]
+        matched.sort(key=lambda record: (record.created_at, str(record.id)), reverse=True)
+        page_items = matched[resolved_offset : resolved_offset + resolved_limit]
+        return cast(
+            "TaskListPage",
+            models_mod.TaskListPage(
+                items=page_items,
+                limit=resolved_limit,
+                offset=resolved_offset,
+                total=len(matched),
+            ),
+        )
 
     async def notify_worker_control(self, worker_id: str | None) -> None:
         """Publish a cross-process worker-control hint via SHM."""
