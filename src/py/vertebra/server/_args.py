@@ -11,6 +11,7 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.framework._app import State, Vertebra
+from vertebra.framework._router import Route
 from vertebra.framework.di import (
     DependencyKey,
     DIContext,
@@ -28,6 +29,7 @@ from vertebra.framework.params import (
     extract_param_declaration,
 )
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._principal import AuthorizationSnapshot
 
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
@@ -37,12 +39,15 @@ __all__ = (
     "_bind_guard_param_readers",
     "_build_default_route_registry",
     "_build_no_di_flat_invoker",
+    "_build_request_seeds",
     "_build_sync_arg_resolver",
     "_can_solve_subgraph_sync_fast",
     "_compile_handler_param_plans",
 )
 
-_FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset({Request, Vertebra, State, SecurityContext, Principal})
+_FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
+    {Request, Route, Vertebra, State, SecurityContext, Principal, AuthorizationSnapshot}
+)
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 _EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
 _EMPTY_SEED_MAP: MappingProxyType[DependencyKey, Any] = MappingProxyType({})
@@ -191,11 +196,30 @@ def _build_default_route_registry(
     registry.register_seed(Vertebra, scope="app")
     registry.register_seed(State, scope="app")
     registry.register_seed(Request, scope="request")
+    registry.register_seed(Route, scope="request")
     registry.register_seed(SecurityContext, scope="request")
     registry.register_seed(Principal, scope="request")
+    registry.register_seed(AuthorizationSnapshot, scope="request")
     if dependencies:
         registry.register_many(dependencies)
     return registry.freeze()
+
+
+def _build_request_seeds(
+    request: Request,
+    *,
+    seed_request: bool,
+    bound_route: Route | None,
+    seed_route: bool,
+) -> Mapping[DependencyKey, Any]:
+    """Build the per-request DI seed mapping for Request and Route seeds."""
+    if seed_request and seed_route and bound_route is not None:
+        return {Request: request, Route: bound_route}
+    if seed_request:
+        return {Request: request}
+    if seed_route and bound_route is not None:
+        return {Route: bound_route}
+    return _EMPTY_SEED_MAP
 
 
 def _unwrap_optional_type(annotation: Any) -> tuple[Any, bool]:
@@ -215,13 +239,15 @@ def _match_seed_annotation(
 ) -> tuple[type[Any] | None, bool]:
     """Match a framework seed or registered seed type annotation, returning ``(seed_type, allows_none)``."""
     inner, allows_none = _unwrap_optional_type(annotation)
-    if isinstance(inner, type):
-        if inner in _FRAMEWORK_SEED_TYPES:
-            return inner, allows_none
+    origin = get_origin(inner)
+    candidate = origin if isinstance(origin, type) else inner
+    if isinstance(candidate, type):
+        if candidate in _FRAMEWORK_SEED_TYPES:
+            return candidate, allows_none
         if route_registry is not None:
-            provider = route_registry.providers.get(inner)
+            provider = route_registry.providers.get(candidate)
             if provider is not None and provider.is_seed:
-                return inner, allows_none
+                return candidate, allows_none
     return None, False
 
 
@@ -670,6 +696,8 @@ def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tupl
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     if (not plan.has_di_params and not plan.has_di_context_param) or registry is None:
 
@@ -694,8 +722,15 @@ def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tupl
             _req_idx: int | None = req_idx,
             _h_idx: int | None = handler_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
         ) -> tuple[Any, ...]:
-            seeds: Mapping[DependencyKey, Any] = {Request: request} if _seed_req else _EMPTY_SEED_MAP
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             return tuple(
                 _assemble_sync_fast_args(_plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx)
             )
@@ -716,6 +751,8 @@ def _build_scoped_sync_arg_resolver(
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     if plan.has_req_scope and req_idx is not None:
         if plan.has_handler_scope and handler_idx is not None:
@@ -729,9 +766,16 @@ def _build_scoped_sync_arg_resolver(
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
                 _seed_req: bool = seed_req,
+                _bound_route: Route | None = bound_route,
+                _seed_route: bool = seed_route,
             ) -> tuple[Any, ...]:
                 validated = _extract(request)
-                seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+                seeds = _build_request_seeds(
+                    request,
+                    seed_request=_seed_req,
+                    bound_route=_bound_route,
+                    seed_route=_seed_route,
+                )
                 with (
                     DIContext(
                         _reg,
@@ -758,9 +802,16 @@ def _build_scoped_sync_arg_resolver(
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
         ) -> tuple[Any, ...]:
             validated = _extract(request)
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             with DIContext(
                 _reg,
                 "request",

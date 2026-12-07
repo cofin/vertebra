@@ -41,6 +41,7 @@ from vertebra.framework._router import (
     TypeEncodersInput,
     _compile_path_template,
     _make_handler_id,
+    _merge_layer_auth_opt,
     _normalize_path,
     normalize_prefix,
 )
@@ -57,6 +58,7 @@ from vertebra.framework.di import (
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
 from vertebra.server._offload import OffloadPlan
@@ -72,6 +74,7 @@ if TYPE_CHECKING:
         ProxyHeadersConfig,
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
+    from vertebra.framework.security._policy import AuthenticationPolicy
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
@@ -165,6 +168,7 @@ class Vertebra:
         openapi_config: Any = None,
         type_encoders: TypeEncodersInput = None,
         opt: Mapping[str, Any] | None = None,
+        auth: AuthenticationPolicy | None = None,
         parameters: ParametersInput = None,
         tags: Sequence[str] = (),
         on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
@@ -175,6 +179,7 @@ class Vertebra:
     ) -> None:
         """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
         initial_parameters = list(coerce_layer_parameters(parameters))
+        initial_opt = _merge_layer_auth_opt(opt, auth, layer="Vertebra")
         app_config = AppConfig(
             route_handlers=list(route_handlers),
             dependencies=coerce_dependencies(dependencies),
@@ -198,7 +203,7 @@ class Vertebra:
             stores=dict(stores) if stores else {},
             openapi_config=openapi_config,
             type_encoders=dict(type_encoders) if type_encoders else {},
-            opt=dict(opt) if opt else {},
+            opt=initial_opt,
             parameters=initial_parameters,
             debug=bool(debug),
             cross_origin_isolation=cross_origin_isolation,
@@ -611,7 +616,7 @@ class Vertebra:
         if "request" in self._dependency_scopes:
             active_req_seeds = tuple(
                 key
-                for key in (Request, SecurityContext, Principal)
+                for key in (Request, Route, SecurityContext, Principal, AuthorizationSnapshot)
                 if key in route_registry.providers and route_registry.providers[key].is_seed
             )
             req_scope_index = route_registry.validate_scope(
@@ -794,6 +799,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a handler for one or more HTTP methods."""
         methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -809,6 +815,7 @@ class Vertebra:
                 raise RouteNameCollisionError(msg)
         normalized = _normalize_path(path)
         coerced_params = coerce_layer_parameters(parameters)
+        merged_opt = _merge_layer_auth_opt(opt, auth, layer="Vertebra.route")
 
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             segments = _compile_path_template(normalized)
@@ -826,7 +833,7 @@ class Vertebra:
                         tags=tuple(tags),
                         status_code=status_code,
                         exception_handlers=dict(exception_handlers) if exception_handlers else {},
-                        opt=dict(opt) if opt else {},
+                        opt=dict(merged_opt),
                         parameters=coerced_params,
                         type_encoders=dict(type_encoders) if type_encoders else {},
                         name=name,
@@ -853,6 +860,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a GET handler."""
         return self._route(
@@ -870,6 +878,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def post(
@@ -888,6 +897,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a POST handler."""
         return self._route(
@@ -905,6 +915,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def put(
@@ -923,6 +934,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PUT handler."""
         return self._route(
@@ -940,6 +952,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def delete(
@@ -958,6 +971,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a DELETE handler."""
         return self._route(
@@ -975,6 +989,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def patch(
@@ -993,6 +1008,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PATCH handler."""
         return self._route(
@@ -1010,6 +1026,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def head(
@@ -1028,6 +1045,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a HEAD handler."""
         return self._route(
@@ -1045,6 +1063,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def options(
@@ -1063,6 +1082,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register an OPTIONS handler."""
         return self._route(
@@ -1080,6 +1100,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     def mount(
@@ -1425,6 +1446,7 @@ class Vertebra:
                 opt=merged_opt,
                 parameters=merged_params,
                 type_encoders=merged_encoders,
+                auth=None,
             )
             wrapped.__vertebra_bound_route__ = updated_route
             wrapped.__vertebra_app_hooks__ = (
@@ -1494,6 +1516,7 @@ class Vertebra:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Create and register a Route on this Vertebra instance."""
         return self.route(
@@ -1511,6 +1534,7 @@ class Vertebra:
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
+            auth=auth,
         )
 
     @staticmethod
@@ -1535,8 +1559,10 @@ class Vertebra:
             registry.register_seed(State, scope="app")
         if "request" in registry.scopes:
             registry.register_seed(Request, scope="request")
+            registry.register_seed(Route, scope="request")
             registry.register_seed(SecurityContext, scope="request")
             registry.register_seed(Principal, scope="request")
+            registry.register_seed(AuthorizationSnapshot, scope="request")
         if dependencies:
             registry.register_many(dependencies)
         return registry.freeze()
