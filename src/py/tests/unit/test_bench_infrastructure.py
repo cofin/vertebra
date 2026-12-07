@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,13 @@ from tools.benchmarks.targets import (
 )
 
 
-def test_targets_vtb_shm_asgi_4w_target_exists() -> None:
-    assert "vtb-shm-asgi-4w" in ALL_TARGETS
+@pytest.mark.parametrize(
+    "target_registry",
+    [ALL_TARGETS, VERTEBRA_TARGETS],
+    ids=["all-targets", "vertebra-targets"],
+)
+def test_targets_vtb_shm_asgi_4w_registered(target_registry: Collection[str]) -> None:
+    assert "vtb-shm-asgi-4w" in target_registry
 
 
 def test_targets_vtb_shm_asgi_4w_port() -> None:
@@ -49,10 +55,6 @@ def test_targets_vtb_shm_asgi_4w_port() -> None:
 def test_targets_vtb_shm_asgi_4w_workers_env() -> None:
     target = ALL_TARGETS["vtb-shm-asgi-4w"]
     assert target.env["VERTEBRA_WORKERS"] == "4"
-
-
-def test_targets_vtb_shm_asgi_4w_in_vertebra_targets() -> None:
-    assert "vtb-shm-asgi-4w" in VERTEBRA_TARGETS
 
 
 def test_targets_baseline_targets_defined() -> None:
@@ -70,40 +72,32 @@ def test_targets_no_port_collisions() -> None:
     assert len(ports) == len(set(ports))
 
 
-def test_scenarios_default_includes_plaintext() -> None:
-    assert "plaintext" in DEFAULT_SCENARIOS
-
-
-def test_scenarios_default_includes_echo() -> None:
-    assert "echo" in DEFAULT_SCENARIOS
-
-
-def test_scenarios_default_includes_io() -> None:
-    assert "io_10ms" in DEFAULT_SCENARIOS
+@pytest.mark.parametrize(
+    ("scenario", "scenarios"),
+    [
+        ("plaintext", DEFAULT_SCENARIOS),
+        ("echo", DEFAULT_SCENARIOS),
+        ("io_10ms", DEFAULT_SCENARIOS),
+        ("echo", MULTIWORKER_SCENARIOS),
+        ("body_100k", FULL_SCENARIOS),
+    ],
+    ids=["default-plaintext", "default-echo", "default-io", "multiworker-echo", "full-body-100k"],
+)
+def test_scenarios_membership(scenario: str, scenarios: Collection[str]) -> None:
+    assert scenario in scenarios
 
 
 def test_scenarios_full_has_all_scenarios() -> None:
     assert len(FULL_SCENARIOS) == len(SCENARIOS)
 
 
-def test_scenarios_multiworker_includes_echo() -> None:
-    assert "echo" in MULTIWORKER_SCENARIOS
-
-
 def test_scenarios_body_100k_not_in_default() -> None:
     assert "body_100k" not in DEFAULT_SCENARIOS
 
 
-def test_scenarios_body_100k_in_full() -> None:
-    assert "body_100k" in FULL_SCENARIOS
-
-
-def test_endpoint_coverage_asgi_app_has_all_paths() -> None:
-    assert callable(asgi_app)
-
-
-def test_endpoint_coverage_wsgi_app_has_io10() -> None:
-    assert callable(wsgi_app)
+@pytest.mark.parametrize("app", [asgi_app, wsgi_app], ids=["asgi", "wsgi"])
+def test_endpoint_coverage_app_callable(app: object) -> None:
+    assert callable(app)
 
 
 def test_endpoint_coverage_vertebra_native_app_has_handlers() -> None:

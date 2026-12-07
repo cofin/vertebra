@@ -1,5 +1,6 @@
-import os
 from dataclasses import dataclass
+
+import pytest
 
 from vertebra.typing import UNSET, Empty
 from vertebra.utils.config_tools import get_env
@@ -8,11 +9,11 @@ from vertebra.utils.serializers import encode_json
 from vertebra.utils.type_guards import dataclass_to_dict
 
 
-def test_env_coercion() -> None:
-    os.environ["VERTEBRA_TEST_INT"] = "42"
+def test_env_coercion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERTEBRA_TEST_INT", "42")
     assert get_env("VERTEBRA_TEST_INT", 0, int) == 42
 
-    os.environ["VERTEBRA_TEST_BOOL"] = "true"
+    monkeypatch.setenv("VERTEBRA_TEST_BOOL", "true")
     assert get_env("VERTEBRA_TEST_BOOL", False, bool) is True
 
 

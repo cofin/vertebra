@@ -57,24 +57,29 @@ from vertebra.server._handler_spec import compile_handler_table
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
 
 
-def test_handler_id_stability_same_method_path_same_id() -> None:
-    assert _make_handler_id("GET", "/ping") == _make_handler_id("GET", "/ping")
+@pytest.mark.parametrize(
+    ("lhs", "rhs"),
+    [
+        (("GET", "/ping"), ("GET", "/ping")),
+        (("get", "/ping"), ("GET", "/ping")),
+    ],
+    ids=["same-method-and-path", "method-normalized-to-upper"],
+)
+def test_handler_id_stability_equal(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
+    assert _make_handler_id(*lhs) == _make_handler_id(*rhs)
 
 
-def test_handler_id_stability_different_method_different_id() -> None:
-    assert _make_handler_id("GET", "/ping") != _make_handler_id("POST", "/ping")
-
-
-def test_handler_id_stability_different_path_different_id() -> None:
-    assert _make_handler_id("GET", "/ping") != _make_handler_id("GET", "/pong")
-
-
-def test_handler_id_stability_case_sensitive_path() -> None:
-    assert _make_handler_id("GET", "/Ping") != _make_handler_id("GET", "/ping")
-
-
-def test_handler_id_stability_method_normalized_to_upper() -> None:
-    assert _make_handler_id("get", "/ping") == _make_handler_id("GET", "/ping")
+@pytest.mark.parametrize(
+    ("lhs", "rhs"),
+    [
+        (("GET", "/ping"), ("POST", "/ping")),
+        (("GET", "/ping"), ("GET", "/pong")),
+        (("GET", "/Ping"), ("GET", "/ping")),
+    ],
+    ids=["different-method", "different-path", "case-sensitive-path"],
+)
+def test_handler_id_stability_distinct(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
+    assert _make_handler_id(*lhs) != _make_handler_id(*rhs)
 
 
 def test_handler_id_stability_path_normalized_via_app_route() -> None:

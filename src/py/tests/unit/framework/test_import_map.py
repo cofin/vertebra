@@ -16,46 +16,46 @@ from vertebra.build._import_map import (
 from vertebra.utils.serializers import decode_json
 
 
-def test_parse_package_spec_simple_package() -> None:
-    assert ImportMapGenerator.parse_spec("react@^19") == ("react", "^19")
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("react@^19", ("react", "^19")),
+        ("@tanstack/router@^1", ("@tanstack/router", "^1")),
+        ("lodash", ("lodash", "")),
+        ("@types/react", ("@types/react", "")),
+        ("react@19.0.0", ("react", "19.0.0")),
+        ("react@~18.2", ("react", "~18.2")),
+    ],
+    ids=[
+        "simple-package",
+        "scoped-package",
+        "no-version",
+        "scoped-no-version",
+        "exact-version",
+        "tilde-version",
+    ],
+)
+def test_parse_package_spec(spec: str, expected: tuple[str, str]) -> None:
+    assert ImportMapGenerator.parse_spec(spec) == expected
 
 
-def test_parse_package_spec_scoped_package() -> None:
-    assert ImportMapGenerator.parse_spec("@tanstack/router@^1") == ("@tanstack/router", "^1")
-
-
-def test_parse_package_spec_no_version() -> None:
-    assert ImportMapGenerator.parse_spec("lodash") == ("lodash", "")
-
-
-def test_parse_package_spec_scoped_no_version() -> None:
-    assert ImportMapGenerator.parse_spec("@types/react") == ("@types/react", "")
-
-
-def test_parse_package_spec_exact_version() -> None:
-    assert ImportMapGenerator.parse_spec("react@19.0.0") == ("react", "19.0.0")
-
-
-def test_parse_package_spec_tilde_version() -> None:
-    assert ImportMapGenerator.parse_spec("react@~18.2") == ("react", "~18.2")
-
-
-def test_generate_import_map_basic() -> None:
-    js = JsConfig(dependencies=("react@^19",))
+@pytest.mark.parametrize(
+    ("dependency", "package_name", "expected_target"),
+    [
+        ("react@^19", "react", "npm:react@^19"),
+        ("@tanstack/router@^1", "@tanstack/router", "npm:@tanstack/router@^1"),
+        ("lodash", "lodash", "npm:lodash"),
+    ],
+    ids=["basic", "scoped", "no-version"],
+)
+def test_generate_import_map_single_dependency(
+    dependency: str,
+    package_name: str,
+    expected_target: str,
+) -> None:
+    js = JsConfig(dependencies=(dependency,))
     result = ImportMapGenerator.generate(js)
-    assert result["imports"]["react"] == "npm:react@^19"
-
-
-def test_generate_import_map_scoped_dependency() -> None:
-    js = JsConfig(dependencies=("@tanstack/router@^1",))
-    result = ImportMapGenerator.generate(js)
-    assert result["imports"]["@tanstack/router"] == "npm:@tanstack/router@^1"
-
-
-def test_generate_import_map_no_version_dependency() -> None:
-    js = JsConfig(dependencies=("lodash",))
-    result = ImportMapGenerator.generate(js)
-    assert result["imports"]["lodash"] == "npm:lodash"
+    assert result["imports"][package_name] == expected_target
 
 
 def test_generate_import_map_empty_config() -> None:
