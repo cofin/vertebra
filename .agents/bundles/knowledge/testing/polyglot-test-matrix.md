@@ -131,9 +131,9 @@ sources:
   - id: src-spanner-stack-regressions
     resource: src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
     title: Actual Spanner driver stack execution over external client ports
-  - id: src-verify-postgres-wheel
-    resource: tools/scripts/verify_postgres_wheel.py
-    title: Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier
+  - id: src-verify-wheels
+    resource: tools/scripts/verify_wheels.py
+    title: Table-driven companion and standalone wheel isolation verifier
   - id: src-pg-dataplane-tests
     resource: src/py/tests/unit/db/test_rls.py
     title: PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests
@@ -237,7 +237,7 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 | `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 13 extensions (`_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey`) | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
 | `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 16 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
 | `make py-test` | `make dev` + `mypy.stubtest` across all 13 extensions + `uv run pytest src/py/tests -v` | `.pyi` stub parity plus Python suites under [`src/py/tests/`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] (zero third-party `duckdb` dependency outside `--group bench`). |
-| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, `sqlite`, `duckdb`, `mysql`, `mssql`, `oracle`, `postgres` via [`verify_postgres_wheel.py`](../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel], `redis`, `valkey`, `storage`, `bigquery`, `spanner`, `bundler`), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
+| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, and the 12 companion/standalone crates via [`verify_wheels.py`](../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels]), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
 | `make ts-test` | `cd src/ts/vertebra-client && NODE_OPTIONS="--localstorage-file=..." bun run test` | Vitest suites under [`package.json`](../../../../src/ts/vertebra-client/package.json)[^src-package-json], including behavioral React/Vue/Svelte and Angular/HTMX/Vite adapter suites. |
 | `make lint-all` | `biome check .` + `tsc --noEmit` + `ruff check` & `ruff format --check` + `mypy` (`src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,benchmarks,docs}`, `docs/examples`) + `pyright src/py/vertebra` + `tools/scripts/check_extras.py` + fail-loud 13-extension `find_spec` & `mypy.stubtest` + `cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings` | Read-only CI lint, strict TS + Python type-check, extras parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
 | `make docs` | `scan_public_docstrings` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
@@ -342,7 +342,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/alchemy/test_cache.py` — Alchemy cache regions unit tests.
 [^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
 [^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py` — Actual Spanner driver stack execution over external client ports.
-[^src-verify-postgres-wheel]: `tools/scripts/verify_postgres_wheel.py` — Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier.
+[^src-verify-wheels]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel isolation verifier.
 [^src-pg-dataplane-tests]: `src/py/tests/unit/db/test_rls.py` — PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests.
 [^src-db-cdc-tests]: `src/py/tests/unit/db/test_cdc.py` — ChangeFeed CDC spill bridge and logical emit unit tests.
 [^src-datafusion-tests]: `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py` — Embedded DataFusion engine, object store parquet, and memfd SHM unit tests.

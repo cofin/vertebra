@@ -286,13 +286,6 @@ sqlite-test:                                        ## Run vertebra-sqlite Rust 
 	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k sqlite -v
 	@echo "${OK} SQLite tests passed"
 
-.PHONY: sqlite-wheel-check
-sqlite-wheel-check:                                 ## Build vertebra-sqlite wheel and verify payload isolation
-	@mkdir -p /tmp/vtb-wheels-sqlite && rm -f /tmp/vtb-wheels-sqlite/*.whl
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-sqlite/Cargo.toml --out /tmp/vtb-wheels-sqlite
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-sqlite --wheel-glob "vertebra_sqlite-*.whl" --extension-prefix "vertebra/_sqlite"
-	@echo "${OK} vertebra-sqlite wheel isolation verified"
-
 .PHONY: duckdb-test
 duckdb-test:                                        ## Run vertebra-duckdb Rust + Python unit and conformance tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
@@ -300,13 +293,6 @@ duckdb-test:                                        ## Run vertebra-duckdb Rust 
 	@uv run python -m mypy.stubtest vertebra._duckdb
 	@uv run pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
 	@echo "${OK} DuckDB tests passed"
-
-.PHONY: duckdb-wheel-check
-duckdb-wheel-check:                                 ## Build vertebra-duckdb wheel and verify payload isolation
-	@mkdir -p /tmp/vtb-wheels-duckdb && rm -f /tmp/vtb-wheels-duckdb/*.whl
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-duckdb/Cargo.toml --out /tmp/vtb-wheels-duckdb
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-duckdb --wheel-glob "vertebra_duckdb-*.whl" --extension-prefix "vertebra/_duckdb"
-	@echo "${OK} vertebra-duckdb wheel isolation verified"
 
 .PHONY: mysql-test
 mysql-test:                                         ## Run MySQL Rust crate tests, stubtest, and Python MySQL test suites
@@ -316,13 +302,6 @@ mysql-test:                                         ## Run MySQL Rust crate test
 	@uv run pytest src/py/tests/unit/db/adapters/mysql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
 	@echo "${OK} MySQL tests passed"
 
-.PHONY: mysql-wheel-check
-mysql-wheel-check:                                  ## Build vertebra-mysql wheel and verify PEP 420 namespace isolation
-	@rm -rf /tmp/vtb-wheels-mysql && mkdir -p /tmp/vtb-wheels-mysql
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-mysql/Cargo.toml --out /tmp/vtb-wheels-mysql
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-mysql --wheel-glob "vertebra_mysql-*.whl" --extension-prefix "vertebra/_mysql" --forbid-python-files
-	@echo "${OK} vertebra-mysql wheel isolation verified"
-
 .PHONY: mssql-test
 mssql-test:                                         ## Run Rust and Python SQL Server (vertebra-mssql) tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
@@ -330,14 +309,6 @@ mssql-test:                                         ## Run Rust and Python SQL S
 	@uv run python -m mypy.stubtest vertebra._mssql
 	@uv run pytest src/py/tests/unit/db/adapters/mssql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
 	@echo "${OK} MSSQL tests passed"
-
-.PHONY: mssql-wheel-check
-mssql-wheel-check:                                  ## Build vertebra-mssql wheel and verify isolated archive layout
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-wheels-mssql && mkdir -p /tmp/vtb-wheels-mssql
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-mssql/Cargo.toml --out /tmp/vtb-wheels-mssql
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-mssql --wheel-glob "vertebra_mssql-*.whl" --extension-prefix "vertebra/_mssql" --forbid-python-files
-	@echo "${OK} vertebra-mssql wheel layout verified"
 
 .PHONY: oracle-test
 oracle-test:                                        ## Run Oracle Rust unit tests, stubtest, and Python unit tests
@@ -347,24 +318,12 @@ oracle-test:                                        ## Run Oracle Rust unit test
 	@PYTHONPATH="src/py:." uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle src/py/tests/integration/db/test_oracle_native.py -v
 	@echo "${OK} Oracle tests passed"
 
-.PHONY: oracle-wheel-check
-oracle-wheel-check:                                 ## Build vertebra-core and vertebra-oracle wheels and verify isolated fail-loud contract
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_oracle_wheel.py
-	@echo "${OK} Oracle wheel isolation verified"
-
 .PHONY: postgres-test
 postgres-test:                                      ## Run vertebra-postgres Rust tests and _postgres stubtest
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --locked
 	@uv run --no-sync python -m mypy.stubtest vertebra._postgres
 	@echo "${OK} PostgreSQL extension tests passed"
-
-.PHONY: postgres-wheel-check
-postgres-wheel-check:                               ## Build and verify standalone vertebra-postgres wheel, sdist, and 14-class isolation
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_postgres_wheel.py
-	@echo "${OK} PostgreSQL wheel and sdist verified"
 
 .PHONY: redis-test
 redis-test:                                         ## Run vertebra-redis Rust unit tests, stubtest, and Python tests
@@ -374,14 +333,6 @@ redis-test:                                         ## Run vertebra-redis Rust u
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
 	@echo "${OK} Redis tests passed"
 
-.PHONY: redis-wheel-check
-redis-wheel-check:                                  ## Build vertebra-redis wheel and verify isolated archive layout
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-wheels-redis && mkdir -p /tmp/vtb-wheels-redis
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-redis/Cargo.toml --out /tmp/vtb-wheels-redis
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-redis --wheel-glob "vertebra_redis-*.whl" --extension-prefix "vertebra/_redis" --forbid-python-files
-	@echo "${OK} vertebra-redis wheel layout verified"
-
 .PHONY: valkey-test
 valkey-test:                                         ## Run vertebra-valkey Rust unit tests, stubtest, and Python tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
@@ -389,14 +340,6 @@ valkey-test:                                         ## Run vertebra-valkey Rust
 	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._valkey
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
 	@echo "${OK} Valkey tests passed"
-
-.PHONY: valkey-wheel-check
-valkey-wheel-check:                                  ## Build vertebra-valkey wheel and verify isolated archive layout
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-wheels-valkey && mkdir -p /tmp/vtb-wheels-valkey
-	@uv run --no-sync maturin build --manifest-path src/rs/vertebra-valkey/Cargo.toml --out /tmp/vtb-wheels-valkey
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/_wheel_verify.py --wheel-dir /tmp/vtb-wheels-valkey --wheel-glob "vertebra_valkey-*.whl" --extension-prefix "vertebra/_valkey" --forbid-python-files
-	@echo "${OK} vertebra-valkey wheel layout verified"
 
 .PHONY: core-wheel-check
 core-wheel-check:                                   ## Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run
@@ -409,29 +352,13 @@ core-wheel-check:                                   ## Build relocatable vertebr
 	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-core-smoke-venv/bin/vtb --wheel-dir /tmp/vtb-core-wheel --workdir /tmp/vtb-core-smoke-app
 	@echo "${OK} Core wheel and vtb run smoke verified"
 
-.PHONY: storage-wheel-check
-storage-wheel-check:                                ## Build vertebra-core and vertebra-storage wheels and verify isolated fail-loud contract
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_storage_wheel.py --package storage
-	@echo "${OK} Storage wheel isolation verified"
+WHEEL_PACKAGES := storage bigquery spanner bundler oracle postgres sqlite duckdb mysql mssql redis valkey
 
-.PHONY: bigquery-wheel-check
-bigquery-wheel-check:                               ## Build vertebra-core and vertebra-bigquery wheels and verify isolated fail-loud contract
+.PHONY: $(addsuffix -wheel-check,$(WHEEL_PACKAGES))
+$(addsuffix -wheel-check,$(WHEEL_PACKAGES)): %-wheel-check: ## Build and verify one companion wheel (PKG-wheel-check)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_storage_wheel.py --package bigquery
-	@echo "${OK} BigQuery wheel isolation verified"
-
-.PHONY: spanner-wheel-check
-spanner-wheel-check:                                ## Build vertebra-core and vertebra-spanner wheels and verify isolated fail-loud contract
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_storage_wheel.py --package spanner
-	@echo "${OK} Spanner wheel isolation verified"
-
-.PHONY: bundler-wheel-check
-bundler-wheel-check:                                ## Build vertebra-core and vertebra-bundler wheels and verify isolated fail-loud contract
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_storage_wheel.py --package bundler
-	@echo "${OK} Bundler wheel isolation verified"
+	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package $*
+	@echo "${OK} vertebra-$* wheel isolation verified"
 
 .PHONY: test
 test: rs-test py-test ts-test                       ## Run all tests (Rust, Python, TypeScript)
@@ -728,9 +655,9 @@ postgres-bench:                                     ## Run comparative PostgreSQ
 postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode and comparator suite passes offline
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync ruff check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py tools/scripts/verify_postgres_wheel.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
-	@uv run --no-sync ruff format --check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py tools/scripts/verify_postgres_wheel.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
-	@uv run --no-sync mypy tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py tools/scripts/verify_postgres_wheel.py
+	@uv run --no-sync ruff check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
+	@uv run --no-sync ruff format --check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
+	@uv run --no-sync mypy tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py
 	@uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q
 	@echo "${OK} PostgreSQL benchmark checks passed"
 

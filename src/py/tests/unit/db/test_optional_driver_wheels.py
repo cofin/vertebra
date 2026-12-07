@@ -13,20 +13,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tools.scripts.verify_postgres_wheel import (
-    verify_core_wheel_excludes_postgres_binary_and_stub,
-    verify_postgres_sdist_contents,
-    verify_postgres_wheel_contents,
-)
-from tools.scripts.verify_storage_wheel import (
+from tools.scripts.verify_wheels import (
     COMPANION_SPECS,
+    STANDALONE_SPECS,
     CompanionPackage,
+    StandalonePackage,
     verify_companion_sdist_contents,
     verify_companion_wheel_contents,
     verify_core_wheel_excludes_companion,
+    verify_standalone_package,
 )
-from tools.scripts.verify_storage_wheel import (
-    main as verify_storage_wheel_main,
+from tools.scripts.verify_wheels import (
+    main as verify_wheels_main,
 )
 
 from vertebra import _vertebra
@@ -235,34 +233,38 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
     return path
 
 
-@pytest.mark.parametrize("package", ["storage", "bigquery", "spanner", "bundler"])
+@pytest.mark.parametrize("package", ["storage", "bigquery", "spanner", "bundler", "oracle", "postgres"])
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
-    """verify_storage_wheel accepts clean companion/core archives and rejects leaks or missing stubs."""
+    """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
     spec = COMPANION_SPECS[package]
     binary_entry = f"{spec.binary_prefix}.cpython-312-x86_64-linux-gnu.so"
+    core_required = spec.required_entries or (spec.core_sentinel,)
 
     core_ok = _write_wheel_archive(
         tmp_path / f"core-{package}-ok.whl",
-        {spec.core_sentinel: b"", "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b""},
+        {
+            **{entry: b"" for entry in core_required},
+            "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"",
+        },
     )
     verify_core_wheel_excludes_companion(core_ok, package=package)
 
     core_leaked = _write_wheel_archive(
         tmp_path / f"core-{package}-leak.whl",
-        {spec.core_sentinel: b"", spec.stub_entry: b""},
+        {**{entry: b"" for entry in core_required}, spec.stub_entry: b""},
     )
     with pytest.raises(RuntimeError, match="leaked optional extension artifacts"):
         verify_core_wheel_excludes_companion(core_leaked, package=package)
 
     companion_ok = _write_wheel_archive(
         tmp_path / f"{package}-ok.whl",
-        {spec.stub_entry: b"", binary_entry: b""},
+        {spec.stub_entry: b"", binary_entry: b"\x7fELF"},
     )
     verify_companion_wheel_contents(companion_ok, package=package)
 
     leaked_py = _write_wheel_archive(
         tmp_path / f"{package}-leaked-py.whl",
-        {spec.stub_entry: b"", binary_entry: b"", "vertebra/__init__.py": b""},
+        {spec.stub_entry: b"", binary_entry: b"\x7fELF", "vertebra/__init__.py": b""},
     )
     with pytest.raises(RuntimeError, match="unexpected vertebra/ entries"):
         verify_companion_wheel_contents(leaked_py, package=package)
@@ -270,14 +272,14 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
     sibling_stub = "vertebra/_mysql.pyi"
     leaked_stub = _write_wheel_archive(
         tmp_path / f"{package}-leaked-stub.whl",
-        {spec.stub_entry: b"", binary_entry: b"", sibling_stub: b""},
+        {spec.stub_entry: b"", binary_entry: b"\x7fELF", sibling_stub: b""},
     )
     with pytest.raises(RuntimeError, match="unexpected vertebra/ entries"):
         verify_companion_wheel_contents(leaked_stub, package=package)
 
     missing_stub = _write_wheel_archive(
         tmp_path / f"{package}-missing-stub.whl",
-        {binary_entry: b""},
+        {binary_entry: b"\x7fELF"},
     )
     with pytest.raises(RuntimeError, match="missing"):
         verify_companion_wheel_contents(missing_stub, package=package)
@@ -286,8 +288,8 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
         tmp_path / f"{package}-dup-so.whl",
         {
             spec.stub_entry: b"",
-            binary_entry: b"",
-            f"{spec.binary_prefix}.abi3.so": b"",
+            binary_entry: b"\x7fELF",
+            f"{spec.binary_prefix}.abi3.so": b"\x7fELF",
         },
     )
     with pytest.raises(RuntimeError, match="Expected exactly 1"):
@@ -309,11 +311,87 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
         verify_companion_sdist_contents(sdist_missing, package=package)
 
 
-@pytest.mark.parametrize("package", ["storage", "bigquery", "spanner", "bundler"])
-def test_companion_isolation_runtime_and_makefile_targets(tmp_path: Path, package: CompanionPackage) -> None:
-    """Core _vertebra excludes companion symbols, CLI rejects --all archive flags, and make -n resolves targets."""
+@pytest.mark.parametrize(
+    ("package", "forbidden_lib"),
+    [
+        ("oracle", "libclntsh"),
+        ("postgres", "libpq"),
+    ],
+)
+def test_companion_wheel_verifier_rejects_forbidden_native_libs(
+    tmp_path: Path,
+    package: CompanionPackage,
+    forbidden_lib: str,
+) -> None:
+    """verify_companion_wheel_contents rejects forbidden external C libraries in oracle and postgres wheels."""
     spec = COMPANION_SPECS[package]
-    assert not hasattr(_vertebra, spec.leaked_core_attr)
+    binary_entry = f"{spec.binary_prefix}.cpython-312-x86_64-linux-gnu.so"
+    bad_wheel = _write_wheel_archive(
+        tmp_path / f"{package}-forbidden.whl",
+        {
+            spec.stub_entry: b"",
+            binary_entry: f"\x7fELF\x00{forbidden_lib}.so.1\x00".encode("latin-1"),
+        },
+    )
+    with pytest.raises(RuntimeError, match=f"forbidden {package} C libraries"):
+        verify_companion_wheel_contents(bad_wheel, package=package)
+
+
+@pytest.mark.parametrize("package", ["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey"])
+def test_standalone_wheel_verifier_checks_isolation_and_cli(
+    tmp_path: Path,
+    package: StandalonePackage,
+) -> None:
+    """verify_wheels accepts clean standalone wheels and rejects unexpected namespace or Python files."""
+    spec = STANDALONE_SPECS[package]
+    clean_dir = tmp_path / f"{package}-clean"
+    clean_dir.mkdir()
+    _write_wheel_archive(
+        clean_dir / f"vertebra_{package}-0.3.0-cp312-cp312-linux_x86_64.whl",
+        {
+            f"{spec.extension_prefix}.pyi": b"",
+            f"{spec.extension_prefix}.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+        },
+    )
+    verified = verify_standalone_package(package, repo_root=_REPO_ROOT, wheel_dir=clean_dir)
+    assert verified.name.startswith(f"vertebra_{package}-")
+    assert verify_wheels_main(["--package", package, "--wheel-dir", str(clean_dir)]) == 0
+
+    leak_dir = tmp_path / f"{package}-leak"
+    leak_dir.mkdir()
+    _write_wheel_archive(
+        leak_dir / f"vertebra_{package}-0.3.0-cp312-cp312-linux_x86_64.whl",
+        {
+            f"{spec.extension_prefix}.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+            "vertebra/__init__.py": b"",
+        },
+    )
+    with pytest.raises(RuntimeError, match="Unexpected payload files"):
+        verify_standalone_package(package, repo_root=_REPO_ROOT, wheel_dir=leak_dir)
+
+
+@pytest.mark.parametrize(
+    "package",
+    [
+        "storage",
+        "bigquery",
+        "spanner",
+        "bundler",
+        "oracle",
+        "postgres",
+        "sqlite",
+        "duckdb",
+        "mysql",
+        "mssql",
+        "redis",
+        "valkey",
+    ],
+)
+def test_companion_isolation_runtime_and_makefile_targets(package: str) -> None:
+    """Core _vertebra excludes companion symbols and make -n resolves every wheel-check target to verify_wheels.py."""
+    if package in COMPANION_SPECS:
+        spec = COMPANION_SPECS[package]
+        assert not hasattr(_vertebra, spec.leaked_core_attr)
     proc = subprocess.run(
         ["make", "-n", f"{package}-wheel-check"],
         cwd=_REPO_ROOT,
@@ -322,9 +400,7 @@ def test_companion_isolation_runtime_and_makefile_targets(tmp_path: Path, packag
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert f"verify_storage_wheel.py --package {package}" in proc.stdout
-    with pytest.raises(ValueError, match="cannot be combined with --all"):
-        verify_storage_wheel_main(["--all", "--companion-wheel", str(tmp_path / "dummy.whl")])
+    assert f"verify_wheels.py --package {package}" in proc.stdout
 
 
 def _has_pg_comparator_dep(dep: object) -> bool:
@@ -333,44 +409,6 @@ def _has_pg_comparator_dep(dep: object) -> bool:
     if isinstance(dep, dict):
         return dep.get("include-group") == "postgres-bench"
     return False
-
-
-def test_postgres_wheel_and_sdist_verifier_checks_isolation(tmp_path: Path) -> None:
-    """verify_postgres_wheel validates clean core, binary+stub wheel, sdist layout, and Makefile target."""
-    pg_binary = "vertebra/_postgres.cpython-312-x86_64-linux-gnu.so"
-    core_ok = _write_wheel_archive(
-        tmp_path / "core-pg-ok.whl",
-        {
-            "vertebra/db/adapters/postgres/driver.py": b"",
-            "vertebra/db/adapters/postgres/_sync.py": b"",
-            "vertebra/db/adapters/postgres/_async.py": b"",
-            "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"",
-        },
-    )
-    verify_core_wheel_excludes_postgres_binary_and_stub(core_ok)
-
-    pg_ok = _write_wheel_archive(
-        tmp_path / "pg-ok.whl",
-        {"vertebra/_postgres.pyi": b"", pg_binary: b"\x7fELF"},
-    )
-    verify_postgres_wheel_contents(pg_ok)
-
-    sdist_ok = _write_sdist_archive(
-        tmp_path / "vertebra_postgres-0.3.0.tar.gz",
-        "vertebra_postgres-0.3.0",
-        {"Cargo.toml": b"", "build.rs": b"", "src/lib.rs": b"", "vertebra/_postgres.pyi": b""},
-    )
-    verify_postgres_sdist_contents(sdist_ok)
-
-    proc = subprocess.run(
-        ["make", "-n", "postgres-wheel-check"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "verify_postgres_wheel.py" in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -386,7 +424,7 @@ def test_postgres_core_wheel_verifier_rejects_native_leaks(
     extra_entries: dict[str, bytes],
     expected_error: str,
 ) -> None:
-    """verify_core_wheel_excludes_postgres_binary_and_stub fails when core ships `_postgres` or sibling binaries."""
+    """verify_core_wheel_excludes_companion fails when core ships `_postgres` or sibling binaries."""
     entries: dict[str, bytes] = {
         "vertebra/db/adapters/postgres/driver.py": b"",
         "vertebra/db/adapters/postgres/_sync.py": b"",
@@ -395,55 +433,7 @@ def test_postgres_core_wheel_verifier_rejects_native_leaks(
     }
     bad_core = _write_wheel_archive(tmp_path / "core-bad.whl", entries)
     with pytest.raises(RuntimeError, match=expected_error):
-        verify_core_wheel_excludes_postgres_binary_and_stub(bad_core)
-
-
-@pytest.mark.parametrize(
-    ("wheel_entries", "expected_error"),
-    [
-        ({"vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b"\x7fELF"}, "missing vertebra/_postgres.pyi"),
-        (
-            {
-                "vertebra/_postgres.pyi": b"",
-                "vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
-                "vertebra/_postgres.abi3.so": b"\x7fELF",
-            },
-            "Expected exactly 1 vertebra/_postgres",
-        ),
-        (
-            {
-                "vertebra/_postgres.pyi": b"",
-                "vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
-                "vertebra/_oracle.pyi": b"",
-            },
-            "unexpected vertebra/ entries",
-        ),
-        (
-            {
-                "vertebra/_postgres.pyi": b"",
-                "vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
-                "vertebra/__init__.py": b"",
-            },
-            "unexpected vertebra/ entries",
-        ),
-        (
-            {
-                "vertebra/_postgres.pyi": b"",
-                "vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b"\x7fELF\x00libpq.so.5\x00",
-            },
-            "forbidden PostgreSQL C libraries",
-        ),
-    ],
-)
-def test_postgres_wheel_verifier_rejects_malformed_archives_and_libpq(
-    tmp_path: Path,
-    wheel_entries: dict[str, bytes],
-    expected_error: str,
-) -> None:
-    """verify_postgres_wheel_contents rejects missing stubs, extra Python/sibling files, and libpq linkage."""
-    bad_wheel = _write_wheel_archive(tmp_path / "pg-bad.whl", wheel_entries)
-    with pytest.raises(RuntimeError, match=expected_error):
-        verify_postgres_wheel_contents(bad_wheel)
+        verify_core_wheel_excludes_companion(bad_core, package="postgres")
 
 
 @pytest.mark.parametrize(
@@ -454,12 +444,12 @@ def test_postgres_wheel_verifier_rejects_malformed_archives_and_libpq(
     ],
 )
 def test_postgres_sdist_verifier_rejects_missing_files(tmp_path: Path, sdist_entries: dict[str, bytes]) -> None:
-    """verify_postgres_sdist_contents rejects sdists missing Cargo.toml or `_postgres.pyi`."""
+    """verify_companion_sdist_contents rejects sdists missing Cargo.toml or `_postgres.pyi`."""
     bad_sdist = _write_sdist_archive(
         tmp_path / "vertebra_postgres-bad.tar.gz", "vertebra_postgres-0.3.0", sdist_entries
     )
     with pytest.raises(RuntimeError, match="missing required entries"):
-        verify_postgres_sdist_contents(bad_sdist)
+        verify_companion_sdist_contents(bad_sdist, package="postgres")
 
 
 def test_postgres_missing_dependency_fail_loud_probes_without_native_extension(monkeypatch: pytest.MonkeyPatch) -> None:

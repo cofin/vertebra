@@ -72,8 +72,8 @@ sources:
     resource: tools/docs/scan_public_docstrings.py
     title: "Public docstring scanners"
   - id: verify-storage
-    resource: tools/scripts/verify_storage_wheel.py
-    title: "Table-driven companion wheel verifier"
+    resource: tools/scripts/verify_wheels.py
+    title: "Table-driven companion and standalone wheel verifier"
   - id: ts-agent
     resource: src/ts/vertebra-client/src/agent/index.ts
     title: "MCP, A2A, agent stream, and workflow clients"
@@ -292,7 +292,7 @@ The chapter is planned with 29 tasks: 28 are pending, `0` are blocked, and `1` i
 [^cargo]: `src/rs/Cargo.toml` — Rust workspace manifest.
 [^review-setup]: `tools/scripts/review_setup.py` — Agentic review setup validator.
 [^docstrings]: `tools/docs/scan_public_docstrings.py` — Public docstring scanners.
-[^verify-storage]: `tools/scripts/verify_storage_wheel.py` — Table-driven companion wheel verifier.
+[^verify-storage]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel verifier.
 [^ts-agent]: `src/ts/vertebra-client/src/agent/index.ts` — MCP, A2A, agent stream, and workflow clients.
 [^biome]: `src/ts/vertebra-client/biome.json` — Biome lint configuration.
 [^guidelines]: `.agents/bundles/product/product-guidelines.md` — Naming, layout, and hot-path rules.

@@ -119,8 +119,8 @@ sources:
   resource: src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
   title: Python bulk transfer, multipart, checksum, and backend wiring tests
 - id: verify-storage-wheel
-  resource: tools/scripts/verify_storage_wheel.py::main
-  title: Companion wheel and sdist isolation verifier for storage, bigquery, spanner, and bundler
+  resource: tools/scripts/verify_wheels.py::main
+  title: Table-driven companion and standalone wheel isolation verifier
 ---
 
 # Object Storage, Streaming & Presigning
@@ -164,7 +164,7 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 
 ## Tests
 
-Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../../../src/rs/vertebra-storage/tests/it/main.rs)[^tests-storage-engine]; Python unit tests live in [`test_storage_core_and_ranges.py`](../../../../../src/py/tests/unit/storage/test_storage_core_and_ranges.py)[^tests-storage-core], [`test_storage_arrow_and_streaming.py`](../../../../../src/py/tests/unit/storage/test_storage_arrow_and_streaming.py)[^tests-storage-arrow], and [`test_storage_bulk_checksums_and_backends.py`](../../../../../src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py)[^tests-storage-bulk]; wheel isolation is verified by [`verify_storage_wheel.py`](../../../../../tools/scripts/verify_storage_wheel.py)[^verify-storage-wheel] and `make {storage,bigquery,spanner,bundler}-wheel-check`.
+Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../../../src/rs/vertebra-storage/tests/it/main.rs)[^tests-storage-engine]; Python unit tests live in [`test_storage_core_and_ranges.py`](../../../../../src/py/tests/unit/storage/test_storage_core_and_ranges.py)[^tests-storage-core], [`test_storage_arrow_and_streaming.py`](../../../../../src/py/tests/unit/storage/test_storage_arrow_and_streaming.py)[^tests-storage-arrow], and [`test_storage_bulk_checksums_and_backends.py`](../../../../../src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py)[^tests-storage-bulk]; wheel isolation is verified by [`verify_wheels.py`](../../../../../tools/scripts/verify_wheels.py)[^verify-storage-wheel] and `make {storage,bigquery,spanner,bundler}-wheel-check`.
 
 [^core-gcp-auth]: `src/rs/vertebra-core/src/gcp_auth/mod.rs` — Shared Rust GCP OAuth2 token cache and capsule name.
 [^core-gcp-identity]: `src/rs/vertebra-core/src/gcp_identity.rs` — Audience-scoped GCP OIDC ID token cache.
@@ -195,4 +195,4 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^tests-storage-core]: `src/py/tests/unit/storage/test_storage_core_and_ranges.py` — Python core CRUD, range, and conditional check tests.
 [^tests-storage-arrow]: `src/py/tests/unit/storage/test_storage_arrow_and_streaming.py` — Python Arrow, Parquet, IPC streaming, and buffered reader/writer tests.
 [^tests-storage-bulk]: `src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` — Python bulk transfer, multipart, checksum, and backend wiring tests.
-[^verify-storage-wheel]: `tools/scripts/verify_storage_wheel.py::main` — Companion wheel and sdist isolation verifier for `storage`, `bigquery`, `spanner`, and `bundler`.
+[^verify-storage-wheel]: `tools/scripts/verify_wheels.py::main` — Table-driven companion and standalone wheel isolation verifier.
