@@ -14,7 +14,7 @@ generated:
   at: '2026-11-21T01:16:00Z'
 sources:
 - id: sqlite-cursor
-  resource: src/rs/vertebra-sqlite/src/py_client.rs::SyncSQLiteCursor
+  resource: src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
   title: Reference native cursor implementation
 - id: dbapi-module
   resource: src/py/vertebra/db/dbapi/_sync.py
@@ -82,7 +82,7 @@ Vertebra keeps a single exception hierarchy rooted in the `DatabaseError` tree f
 - The Oracle relay stays on by default and keeps a configuration switch.
 - `except dbapi.DatabaseError` also catches interface errors, and `dbapi.Error` cannot be distinguished from `dbapi.DatabaseError`. Callers that need to separate them catch `InterfaceError` first [^dbapi-module].
 
-[^sqlite-cursor]: `src/rs/vertebra-sqlite/src/py_client.rs::SyncSQLiteCursor` — Reference native cursor implementation.
+[^sqlite-cursor]: `src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Reference native cursor implementation.
 [^dbapi-module]: `src/py/vertebra/db/dbapi/_sync.py` — DB-API exception classes, module globals, and connection.
 [^sqlspec-base]: `src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver` — SQLSpec adapter base yielding the native cursor.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Lease acquisition at connection checkout.
