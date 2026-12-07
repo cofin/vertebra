@@ -150,7 +150,7 @@ sources:
     resource: src/py/tests/unit/db/adapters/spanner/test_tools.py
     title: Native provider ownership, lazy resolution, policy and driver error regressions
   - id: src-provider-schema-regressions
-    resource: src/py/tests/unit/agent/test_core_and_observability.py
+    resource: src/py/tests/unit/agent/test_tools.py
     title: Neutral provider schema and validation boundaries
   - id: src-provider-snapshot-regressions
     resource: src/py/tests/unit/agent/test_runtime_and_workflows.py
@@ -342,7 +342,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-datafusion-tests]: `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py` — Embedded DataFusion engine, object store parquet, and memfd SHM unit tests.
 [^src-postgres-bench-tests]: `src/py/tests/unit/tools/test_postgres_benchmarks.py` — Offline PostgreSQL benchmark schema and comparator CLI unit tests.
 [^src-provider-regressions]: `src/py/tests/unit/db/adapters/spanner/test_tools.py` — Native provider ownership, lazy resolution, policy and driver error regressions.
-[^src-provider-schema-regressions]: `src/py/tests/unit/agent/test_core_and_observability.py` — Neutral provider schema and validation boundaries.
+[^src-provider-schema-regressions]: `src/py/tests/unit/agent/test_tools.py` — Neutral provider schema and validation boundaries.
 [^src-provider-snapshot-regressions]: `src/py/tests/unit/agent/test_runtime_and_workflows.py` — Approval binding and nested invocation ownership across controlled suspension.
 [^src-db-channels-dialers-tests]: `src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py` — Cloud SQL and AlloyDB zero-sidecar mTLS dialer tests.
 [^src-framework-channels-tests]: `src/py/tests/unit/framework/test_channels.py` — Engine-neutral ChannelBus fan-out, replay, notification, and change-source pump tests.

@@ -1,0 +1,428 @@
+"""Unit tests for agent core identity sources (IAP, JWKS, mTLS, SPIFFE)."""
+
+import json
+import time
+from types import SimpleNamespace
+from typing import Any, cast
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
+
+from tests.unit._wire import StubRequester, SyncStubRequester
+from vertebra._vertebra import HttpResponse
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    LoweredHeaders,
+)
+from vertebra.agent.core.guards import (
+    BearerAuthGuard,
+    GuardChain,
+    RequireAuthenticated,
+    UnauthorizedError,
+)
+from vertebra.agent.core.identity import (
+    IAP_ASSERTION_HEADER,
+    IAP_ISSUER,
+    CallableIdentitySource,
+    IapIdentitySource,
+    IdentityRequest,
+    JwksIdentitySource,
+    MtlsIdentitySource,
+    extract_principal_identifier,
+    is_agent_caller,
+    is_agent_principal,
+    is_spiffe_uri,
+    parse_spiffe_uri,
+)
+from vertebra.framework.security import JWKSConfig, JWKSVerifier
+from vertebra.utils.serializers import encode_json_bytes
+
+
+@pytest.mark.parametrize(
+    "cidrs,message", [((), "at least one trusted proxy CIDR"), (("not-a-cidr",), "Invalid trusted proxy CIDR")]
+)
+def test_identity_source_config_errors(cidrs: tuple[str, ...], message: str) -> None:
+    """Invalid proxy policies fail during construction."""
+    with pytest.raises(ValueError, match=message):
+        MtlsIdentitySource(trusted_proxies=cidrs)
+
+
+def test_identity_source_rejects_noncallable() -> None:
+    """A non-callable identity resolver cannot produce a working policy."""
+    with pytest.raises(TypeError, match="must be callable"):
+        CallableIdentitySource(resolver=cast("Any", "x"))
+
+
+@pytest.mark.parametrize(
+    "bad_audience",
+    [
+        "",
+        "   ",
+        "http://example.com",
+        "https://user:pass@example.com/path",
+        "https://example.com/path?query=1",
+        "/projects/abc/global/backendServices/1",
+    ],
+)
+def test_iap_identity_source_rejects_malformed_audience(bad_audience: str) -> None:
+    """Verify IapIdentitySource validates Google Cloud /projects/<number>/... and https:// audiences eagerly."""
+    with pytest.raises(ValueError, match="Invalid IAP audience"):
+        IapIdentitySource(bad_audience)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_user", "expected_email"),
+    [
+        ("valid", "accounts.google.com:12345", "alice@example.com"),
+        ("wrong_key", None, None),
+        ("wrong_audience", None, None),
+        ("expired", None, None),
+        ("plain_email_only", None, None),
+    ],
+)
+def test_iap_identity_source_es256_verification(
+    scenario: str,
+    expected_user: str | None,
+    expected_email: str | None,
+) -> None:
+    """Verify ES256 signed IAP assertion validation and fail-closed behavior on spoofed or expired headers."""
+    audience = "/projects/123456789/global/backendServices/987654321"
+    valid_key = ec.generate_private_key(ec.SECP256R1())
+    wrong_key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(valid_key.public_key()))
+    public_jwk["kid"] = "iap-test-kid-1"
+    source = IapIdentitySource(audience, jwks={"keys": [public_jwk]})
+
+    if scenario == "plain_email_only":
+        headers = {"x-goog-authenticated-user-email": "accounts.google.com:attacker@example.com"}
+        assert source.resolve(IdentityRequest(headers=headers)) is None
+        return
+
+    now = int(time.time())
+    signing_key = wrong_key if scenario == "wrong_key" else valid_key
+    token_aud = "/projects/999/global/backendServices/1" if scenario == "wrong_audience" else audience
+    token_exp = now - 60 if scenario == "expired" else now + 300
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": token_aud,
+            "sub": "accounts.google.com:12345",
+            "email": "alice@example.com",
+            "iat": now - 10,
+            "exp": token_exp,
+        },
+        signing_key,
+        algorithm="ES256",
+        headers={"kid": "iap-test-kid-1"},
+    )
+    resolved = source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: token}))
+    if expected_user is None:
+        assert resolved is None
+    else:
+        assert resolved is not None
+        assert resolved.user_id == expected_user
+        assert resolved.email == expected_email
+        assert resolved.auth_scheme == "iap"
+
+
+def test_iap_identity_source_unreachable_jwk_url_fails_closed() -> None:
+    """Verify JWK endpoint transport errors fail closed (None) without leaking exceptions."""
+    audience = "/projects/123456789/global/backendServices/987654321"
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = int(time.time())
+    token = jwt.encode(
+        {"iss": IAP_ISSUER, "aud": audience, "sub": "user-1", "iat": now, "exp": now + 60},
+        key,
+        algorithm="ES256",
+        headers={"kid": "missing-kid"},
+    )
+    failing_client = SyncStubRequester(lambda *_args: HttpResponse(503, content=b"unavailable"))
+    source = IapIdentitySource(
+        audience,
+        key_url="https://127.0.0.1:1/unreachable-jwks",
+        sync_client=failing_client,
+    )
+    assert source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: token})) is None
+
+
+@pytest.mark.parametrize(
+    ("min_refresh_interval_seconds", "expected_fetches"),
+    [
+        pytest.param(3600.0, 1, id="refetch-held-back-inside-interval"),
+        pytest.param(0.0, 3, id="refetch-on-every-miss-without-interval"),
+    ],
+)
+def test_iap_identity_source_limits_key_set_refetches_for_unknown_key_ids(
+    min_refresh_interval_seconds: float,
+    expected_fetches: int,
+) -> None:
+    """An unknown key id refetches the key set at most once per interval, and cached keys keep verifying."""
+    audience = "/projects/123456789/global/backendServices/987654321"
+    known_key = ec.generate_private_key(ec.SECP256R1())
+    rotated_key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(known_key.public_key()))
+    public_jwk["kid"] = "iap-known-kid"
+    fetched_urls: list[str] = []
+
+    def serve_jwk_set(_method: str, url: str, _headers: Any, _body: Any) -> HttpResponse:
+        fetched_urls.append(url)
+        return HttpResponse(200, content=encode_json_bytes({"keys": [public_jwk]}))
+
+    key_url = "https://keys.example.test/iap-jwk"
+    source = IapIdentitySource(
+        audience,
+        key_url=key_url,
+        min_refresh_interval_seconds=min_refresh_interval_seconds,
+        sync_client=SyncStubRequester(serve_jwk_set),
+    )
+    now = int(time.time())
+    claims = {"iss": IAP_ISSUER, "aud": audience, "sub": "user-1", "iat": now, "exp": now + 60}
+    unknown = jwt.encode(claims, rotated_key, algorithm="ES256", headers={"kid": "iap-rotated-kid"})
+    known = jwt.encode(claims, known_key, algorithm="ES256", headers={"kid": "iap-known-kid"})
+
+    unknown_request = IdentityRequest(headers={IAP_ASSERTION_HEADER: unknown})
+    assert [source.resolve(unknown_request) for _ in range(3)] == [None, None, None]
+    assert fetched_urls == [key_url] * expected_fetches
+
+    resolved = source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: known}))
+    assert resolved is not None
+    assert resolved.user_id == "user-1"
+    assert fetched_urls == [key_url] * expected_fetches
+
+
+def test_iap_identity_source_rejects_negative_refresh_interval() -> None:
+    """IapIdentitySource refuses a negative minimum refresh interval."""
+    with pytest.raises(ValueError, match="min_refresh_interval_seconds must be non-negative"):
+        IapIdentitySource("/projects/123456789/global/backendServices/987654321", min_refresh_interval_seconds=-1.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("token_case", "expect_valid"),
+    [
+        ("valid", True),
+        ("missing", False),
+        ("expired", False),
+        ("tampered", False),
+        ("wrong_audience", False),
+    ],
+)
+async def test_jwks_identity_source_agent_context_and_bearer_guard(
+    token_case: str,
+    expect_valid: bool,
+) -> None:
+    """Verify JwksIdentitySource, AgentContext, and BearerAuthGuard propagate claims and reject invalid JWTs."""
+    rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_doc = json.loads(RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+    jwk_doc["kid"] = "agent-rsa-1"
+    jwk_doc["alg"] = "RS256"
+    jwk_doc["use"] = "sig"
+
+    def _jwks_response(*_: Any) -> HttpResponse:
+        return HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]}))
+
+    sync_client = SyncStubRequester(_jwks_response)
+    async_client = StubRequester(_jwks_response)
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.com/.well-known/jwks.json",
+            issuer="https://idp.example.com",
+            audience="agent-api",
+        ),
+        async_client=async_client,
+        sync_client=sync_client,
+    )
+    source = JwksIdentitySource(verifier)
+    bearer_guard = BearerAuthGuard(verifier, required_scopes=("agents:run",))
+    auth_guard = RequireAuthenticated(jwks_verifier=verifier, required_scopes=("agents:run",))
+
+    try:
+        now = int(time.time())
+        headers: dict[str, str] = {}
+        if token_case != "missing":
+            signing_key = other_priv if token_case == "tampered" else rsa_priv
+            exp = now - 60 if token_case == "expired" else now + 300
+            aud = "wrong-aud" if token_case == "wrong_audience" else "agent-api"
+            token = jwt.encode(
+                {
+                    "sub": "user-42",
+                    "tenant_id": "tenant-alpha",
+                    "scope": "agents:run tools:read",
+                    "iss": "https://idp.example.com",
+                    "aud": aud,
+                    "exp": exp,
+                },
+                signing_key,
+                algorithm="RS256",
+                headers={"kid": "agent-rsa-1"},
+            )
+            headers["Authorization"] = f"Bearer {token}"
+
+        ctx_sync = AgentContext.from_headers(headers, identity_source=source)
+        fake_conn = SimpleNamespace(
+            headers=headers,
+            scope={"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]},
+        )
+        ctx_with_headers = AgentContext(metadata={"headers": headers})
+
+        if expect_valid:
+            assert ctx_sync.identity.is_authenticated is True
+            assert ctx_sync.identity.user_id == "user-42"
+            assert ctx_sync.identity.tenant_id == "tenant-alpha"
+            assert ctx_sync.identity.scopes == ("agents:run", "tools:read")
+            assert ctx_sync.identity.auth_scheme == "jwt"
+
+            await GuardChain((bearer_guard,)).execute(AgentContext(), connection=fake_conn, route_handler="route")
+            conn_identity = fake_conn.scope["user"]
+            assert isinstance(conn_identity, CallerIdentity)
+            assert conn_identity.user_id == "user-42"
+            assert conn_identity.tenant_id == "tenant-alpha"
+            assert conn_identity.scopes == ("agents:run", "tools:read")
+
+            await auth_guard(ctx_with_headers)
+            assert ctx_with_headers.identity.user_id == "user-42"
+            assert ctx_with_headers.identity.tenant_id == "tenant-alpha"
+            assert ctx_with_headers.identity.scopes == ("agents:run", "tools:read")
+        else:
+            assert ctx_sync.identity.is_authenticated is False
+            assert ctx_sync.identity.user_id is None
+            assert ctx_sync.identity.scopes == ()
+
+            with pytest.raises(UnauthorizedError) as exc_info:
+                await GuardChain((bearer_guard,)).execute(AgentContext(), connection=fake_conn, route_handler="route")
+            assert exc_info.value.status_code == 401
+
+            with pytest.raises(UnauthorizedError) as guard_exc:
+                await auth_guard(ctx_with_headers)
+            assert guard_exc.value.status_code == 401
+            assert ctx_with_headers.identity.is_authenticated is False
+    finally:
+        await verifier.aclose()
+        verifier.close()
+
+
+def test_iap_identity_source_custom_header_https_aud_lifetime_and_federated_claims() -> None:
+    """IapIdentitySource supports HTTPS/callable audiences, custom headers, lifetime caps, and federated claims."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    pub_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    pub_jwk["kid"] = "fed-1"
+    now = int(time.time())
+
+    source = IapIdentitySource(
+        lambda req: f"https://svc.example.com{req.raw_path}",
+        header_name="X-Proxy-Assertion",
+        issuer="https://proxy.example.com",
+        jwks={"keys": [pub_jwk]},
+        max_lifetime_seconds=300,
+        additional_claim_names=("org_unit", "missing_claim"),
+    )
+    claims = {
+        "iss": "https://proxy.example.com",
+        "aud": "https://svc.example.com/mcp",
+        "sub": "accounts.google.com:555",
+        "email": "dev@example.com",
+        "identity_source": "workforce",
+        "workforce_identity": "pool/user-555",
+        "iam_principal": "principal://agents.global.example/ns/prod/a/1",
+        "hd": "example.com",
+        "azp": "client-xyz",
+        "org_unit": "platform",
+        "iat": now,
+        "exp": now + 180,
+    }
+    tok = jwt.encode(claims, key, algorithm="ES256", headers={"kid": "fed-1"})
+
+    resolved = source.resolve(IdentityRequest(headers={"x-proxy-assertion": tok}, raw_path="/mcp"))
+    assert resolved is not None
+    assert resolved.user_id == "accounts.google.com:555"
+    assert resolved.identity_source == "workforce"
+    assert resolved.workforce_identity == "pool/user-555"
+    assert resolved.iam_principal == "principal://agents.global.example/ns/prod/a/1"
+    assert resolved.hd == "example.com"
+    assert resolved.azp == "client-xyz"
+    assert dict(resolved.additional_claims) == {"org_unit": "platform"}
+    with pytest.raises(TypeError):
+        resolved.additional_claims["extra"] = "blocked"
+
+    dup_headers = LoweredHeaders.from_pairs([("x-proxy-assertion", tok), ("x-proxy-assertion", tok)], lowered=True)
+    assert source.resolve(IdentityRequest(headers=dup_headers, raw_path="/mcp")) is None
+    assert (
+        source.resolve(IdentityRequest(headers={"x-proxy-assertion": tok, "X-Proxy-Assertion": tok}, raw_path="/mcp"))
+        is None
+    )
+
+    too_long = jwt.encode({**claims, "exp": now + 601}, key, algorithm="ES256", headers={"kid": "fed-1"})
+    assert source.resolve(IdentityRequest(headers={"x-proxy-assertion": too_long}, raw_path="/mcp")) is None
+
+    oversized = IapIdentitySource("https://svc.example.com/mcp", jwks={"keys": [pub_jwk]}, max_assertion_bytes=16)
+    assert oversized.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: tok})) is None
+
+    oversized_jwks_source = IapIdentitySource(
+        "https://svc.example.com/mcp",
+        key_url="https://keys.example.test/jwks",
+        max_jwks_bytes=8,
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [pub_jwk]}))),
+    )
+    assert oversized_jwks_source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: tok})) is None
+
+    optional_sub_source = IapIdentitySource(
+        "https://svc.example.com/mcp",
+        issuer="https://proxy.example.com",
+        jwks={"keys": [pub_jwk]},
+        subject_required=False,
+    )
+    no_sub_tok = jwt.encode(
+        {"iss": "https://proxy.example.com", "aud": "https://svc.example.com/mcp", "iat": now, "exp": now + 60},
+        key,
+        algorithm="ES256",
+        headers={"kid": "fed-1"},
+    )
+    no_sub_identity = optional_sub_source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: no_sub_tok}))
+    assert no_sub_identity is not None
+    assert no_sub_identity.is_authenticated is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_spiffe", "expected_agent"),
+    [
+        ("spiffe://example.org/ns/default/sa/worker", True, True),
+        ("spiffe://trust.domain", True, True),
+        ("spiffe://UPPER.example/sa/a", False, False),
+        ("spiffe://example.org/a/../b", False, False),
+        ("spiffe://example.org/a?q=1", False, False),
+        ("spiffe://example.org:8443/a", False, False),
+        ("principal://agents.global.123/locations/global/agents/a1", False, True),
+        ("principalSet://agents.global.123/groups/g1", False, True),
+        ("principal://agents-nonprod.global.123/agents/a1", False, True),
+        ("principalSet://agents-nonprod.global.123/groups/g1", False, True),
+        ("principal://agents.global.", False, False),
+        ("accounts.google.com:12345", False, False),
+    ],
+)
+def test_spiffe_and_agent_principal_helpers(value: str, expected_spiffe: bool, expected_agent: bool) -> None:
+    """Validate SPIFFE URI parsing and federated agent principal prefix classification."""
+    assert is_spiffe_uri(value) is expected_spiffe
+    assert is_agent_principal(value) is expected_agent
+    if expected_spiffe:
+        parsed = parse_spiffe_uri(value)
+        assert parsed is not None
+        assert parsed.uri == value
+
+
+def test_extract_principal_identifier_prefers_iam_principal_over_sub() -> None:
+    """extract_principal_identifier and is_agent_caller read iam_principal before sub/user_id."""
+    claims = {"sub": "user-123", "iam_principal": "principal://agents.global.1/a/1"}
+    assert extract_principal_identifier(claims) == "principal://agents.global.1/a/1"
+    assert is_agent_caller(claims) is True
+
+    identity = CallerIdentity(user_id="user-123", iam_principal="spiffe://example.org/agent")
+    assert extract_principal_identifier(identity) == "spiffe://example.org/agent"
+    assert is_agent_caller(identity) is True
+
+    human = CallerIdentity(user_id="user-123")
+    assert extract_principal_identifier(human) == "user-123"
+    assert is_agent_caller(human) is False
