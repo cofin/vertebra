@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t08
 title: OpenAPI securitySchemes Emission and Auth Package Lazy Exports
-state: pending
+state: completed
+commit: 86551e6d
 sources:
   - id: openapi
     path: ../../../../../src/py/vertebra/framework/openapi.py

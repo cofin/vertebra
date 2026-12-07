@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t10
 title: Security User Guides, CLI Reference Sync, and Changelogs
-state: pending
+state: completed
+commit: 09e3439b
 sources:
   - id: framework_docs
     path: ../../../../../docs/usage/framework-features.md

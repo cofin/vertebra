@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t09
 title: End-to-End Security Platform Integration Tests
-state: pending
+state: completed
+commit: b900610e
 sources:
   - id: security_plugin
     path: ../../../../../src/py/vertebra/framework/security/plugin.py

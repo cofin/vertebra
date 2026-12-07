@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t07
 title: OAuth Token Retention, Refresh/Revoke, Account Linking, and Encrypted Token Vault
-state: pending
+state: completed
+commit: d46c0426
 sources:
   - id: oauth
     path: ../../../../../src/py/vertebra/framework/auth/oauth.py

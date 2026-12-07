@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t03
 title: Layered Auth Policies, Generic Principal, AuthorizationSnapshot, Controllers, and DI-in-Guards
-state: pending
+state: completed
+commit: 5db86583
 sources:
   - id: guards
     path: ../../../../../src/py/vertebra/server/_guards.py

@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t06
 title: Account Flows, Purpose Tokens, Local Password Auth, RFC 6238 TOTP MFA, and API Keys
-state: pending
+state: completed
+commit: c8b44952
 sources:
   - id: auth_init
     path: ../../../../../src/py/vertebra/framework/auth/__init__.py

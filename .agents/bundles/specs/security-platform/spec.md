@@ -44,16 +44,16 @@ Completes Vertebra's first-party native security platform across Stages 5A, 5B, 
 
 ## Task Checklist
 
-- [ ] [t01: PyO3 Response.set_header In-Place Header Replacement](tasks/t01-rust-response-set-header.md)
-- [ ] [t02: Security Crypto, Events, AccessTokenRevocationStore, Rate-Limit Operations, and Step-Up Primitives](tasks/t02-security-primitives-crypto-events-revocation-operations.md)
-- [ ] [t03: Layered Auth Policies, Generic Principal, AuthorizationSnapshot, Controllers, and DI-in-Guards](tasks/t03-policy-principal-authorization-and-di-guards.md)
-- [ ] [t04: WebSocket Connect Tokens, Epoch Checks, and WebViewOriginPolicy.allowed_native_origins](tasks/t04-websocket-security-and-native-origins.md)
-- [ ] [t05: SecurityPlugin Stage 5A/5B Wiring, Auth Sessions, Shared RateLimitStore, Security Headers, CSRF 0.10.0, JWT Revocation, and vtb security CLI](tasks/t05-security-plugin-sessions-ratelimit-headers-csrf-cli.md)
-- [ ] [t06: Account Flows, Purpose Tokens, Local Password Auth, RFC 6238 TOTP MFA, and API Keys](tasks/t06-local-accounts-mfa-api-keys-and-purpose-tokens.md)
-- [ ] [t07: OAuth Token Retention, Refresh/Revoke, Account Linking, and Encrypted Token Vault](tasks/t07-oauth-account-linking-and-token-vault.md)
-- [ ] [t08: OpenAPI securitySchemes Emission and Auth Package Lazy Exports](tasks/t08-openapi-security-schemes-and-auth-exports.md)
-- [ ] [t09: End-to-End Security Platform Integration Tests](tasks/t09-end-to-end-security-integration-tests.md)
-- [ ] [t10: Security User Guides, CLI Reference Sync, and Changelogs](tasks/t10-spec4-docs-and-changelog.md)
+- [x] [98e94ab9] [t01: PyO3 Response.set_header In-Place Header Replacement](tasks/t01-rust-response-set-header.md)
+- [x] [efb65db5] [t02: Security Crypto, Events, AccessTokenRevocationStore, Rate-Limit Operations, and Step-Up Primitives](tasks/t02-security-primitives-crypto-events-revocation-operations.md)
+- [x] [5db86583] [t03: Layered Auth Policies, Generic Principal, AuthorizationSnapshot, Controllers, and DI-in-Guards](tasks/t03-policy-principal-authorization-and-di-guards.md)
+- [x] [ad84e8a5] [t04: WebSocket Connect Tokens, Epoch Checks, and WebViewOriginPolicy.allowed_native_origins](tasks/t04-websocket-security-and-native-origins.md)
+- [x] [a077a149] [t05: SecurityPlugin Stage 5A/5B Wiring, Auth Sessions, Shared RateLimitStore, Security Headers, CSRF 0.10.0, JWT Revocation, and vtb security CLI](tasks/t05-security-plugin-sessions-ratelimit-headers-csrf-cli.md)
+- [x] [c8b44952] [t06: Account Flows, Purpose Tokens, Local Password Auth, RFC 6238 TOTP MFA, and API Keys](tasks/t06-local-accounts-mfa-api-keys-and-purpose-tokens.md)
+- [x] [d46c0426] [t07: OAuth Token Retention, Refresh/Revoke, Account Linking, and Encrypted Token Vault](tasks/t07-oauth-account-linking-and-token-vault.md)
+- [x] [86551e6d] [t08: OpenAPI securitySchemes Emission and Auth Package Lazy Exports](tasks/t08-openapi-security-schemes-and-auth-exports.md)
+- [x] [b900610e] [t09: End-to-End Security Platform Integration Tests](tasks/t09-end-to-end-security-integration-tests.md)
+- [x] [09e3439b] [t10: Security User Guides, CLI Reference Sync, and Changelogs](tasks/t10-spec4-docs-and-changelog.md)
 
 ## Verification Gate
 

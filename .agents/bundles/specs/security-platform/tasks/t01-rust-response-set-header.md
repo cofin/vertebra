@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t01
 title: PyO3 Response.set_header In-Place Header Replacement
-state: pending
+state: completed
+commit: 98e94ab9
 sources:
   - id: py_response
     path: ../../../../../src/rs/vertebra-py/src/response.rs

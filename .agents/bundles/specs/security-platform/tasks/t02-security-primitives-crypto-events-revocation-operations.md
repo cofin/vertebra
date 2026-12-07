@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t02
 title: Security Crypto, Events, AccessTokenRevocationStore, Rate-Limit Operations, and Step-Up Primitives
-state: pending
+state: completed
+commit: efb65db5
 sources:
   - id: security_init
     path: ../../../../../src/py/vertebra/framework/security/__init__.py

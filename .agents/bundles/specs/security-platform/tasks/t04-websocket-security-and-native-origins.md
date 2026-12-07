@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t04
 title: WebSocket Connect Tokens, Epoch Checks, and WebViewOriginPolicy.allowed_native_origins
-state: pending
+state: completed
+commit: ad84e8a5
 sources:
   - id: realtime_auth
     path: ../../../../../src/py/vertebra/framework/realtime_auth.py

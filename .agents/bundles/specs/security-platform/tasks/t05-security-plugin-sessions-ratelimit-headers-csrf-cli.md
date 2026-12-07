@@ -4,7 +4,8 @@ kind: task
 flow_id: security-platform
 task_id: t05
 title: SecurityPlugin Stage 5A/5B Wiring, Auth Sessions, Shared RateLimitStore, Security Headers, CSRF 0.10.0, JWT Revocation, and vtb security CLI
-state: pending
+state: completed
+commit: a077a149
 sources:
   - id: security_plugin
     path: ../../../../../src/py/vertebra/framework/security/plugin.py
