@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::time::Instant;
 use vertebra_core::gcp_auth::{
@@ -310,7 +310,7 @@ impl ScopedTokenProvider {
         let cached = self
             .admin_cache
             .lock()
-            .expect("admin_cache lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let cache = match cached {
             Some(c) => c,
@@ -322,7 +322,10 @@ impl ScopedTokenProvider {
                         .map_err(PostgresError::Auth)
                 })
                 .await?;
-                let mut guard = self.admin_cache.lock().expect("admin_cache lock poisoned");
+                let mut guard = self
+                    .admin_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 *guard = Some(Arc::clone(&built));
                 built
             }
@@ -440,7 +443,7 @@ impl ScopedTokenProvider {
         let cached = self
             .login_caches
             .lock()
-            .expect("login_caches lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .cloned();
 
@@ -457,7 +460,7 @@ impl ScopedTokenProvider {
                 let mut guard = self
                     .login_caches
                     .lock()
-                    .expect("login_caches lock poisoned");
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard.insert(key.clone(), Arc::clone(&built));
                 built
             }

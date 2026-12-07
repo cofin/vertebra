@@ -2,7 +2,7 @@
 //! and bounded jittered reconnect recovery over `PostgresReplicationConnection`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
@@ -94,6 +94,10 @@ struct SupervisorShared {
 }
 
 impl SupervisorShared {
+    fn lock_state(&self) -> MutexGuard<'_, SupervisorState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn notify(&self) {
         self.events.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
@@ -205,7 +209,7 @@ impl ReplicationSupervisor {
     pub async fn next_event(&self) -> Result<Option<ReplicationEventDelivery>, PostgresError> {
         let mut events_rx = self.shared.events.subscribe();
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if state.receiver_reserved {
                 return Err(PostgresError::Interface(
                     "replication already has a pending receiver or delivery".into(),
@@ -219,7 +223,7 @@ impl ReplicationSupervisor {
 
         loop {
             let active_session = {
-                let mut state = self.shared.state.lock().unwrap();
+                let mut state = self.shared.lock_state();
                 let _ = events_rx.borrow_and_update();
 
                 if let Some(Err(error)) = state.terminal.clone() {
@@ -295,7 +299,7 @@ impl ReplicationSupervisor {
                         continue;
                     };
                     let commit_lsn = record.commit_end_lsn();
-                    let mut state = self.shared.state.lock().unwrap();
+                    let mut state = self.shared.lock_state();
                     if state.closing || matches!(state.terminal, Some(Err(_))) {
                         continue;
                     }
@@ -322,7 +326,7 @@ impl ReplicationSupervisor {
                         Err(_) => false,
                     };
                     let should_wait = {
-                        let mut state = self.shared.state.lock().unwrap();
+                        let mut state = self.shared.lock_state();
                         if state.closing
                             || state.reconnecting
                             || matches!(state.terminal, Some(Err(_)))
@@ -351,7 +355,7 @@ impl ReplicationSupervisor {
                 }
                 Err(_) => {
                     let should_wait = {
-                        let state = self.shared.state.lock().unwrap();
+                        let state = self.shared.lock_state();
                         !state.closing
                             && state.terminal.is_none()
                             && !state.reconnecting
@@ -367,7 +371,7 @@ impl ReplicationSupervisor {
 
     /// Return the latest verified identity, monotonic acknowledged LSN, and generation counter.
     pub fn resume(&self) -> PostgresReplicationResume {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.lock_state();
         PostgresReplicationResume {
             identity: state.last_identity.clone(),
             acknowledged_lsn: state.acknowledged_lsn,
@@ -379,7 +383,7 @@ impl ReplicationSupervisor {
     /// entering or requiring an ambient Tokio runtime.
     pub fn cancel(&self) {
         let (active, closing_session) = {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             state.closing = true;
             state.reconnecting = false;
             if state.terminal.is_none() {
@@ -400,7 +404,7 @@ impl ReplicationSupervisor {
     /// Acknowledge a published Commit boundary on the matching live `generation`.
     pub fn acknowledge(&self, generation: u64, commit_end_lsn: u64) -> Result<u64, PostgresError> {
         let acked = {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if state.closing || matches!(state.terminal, Some(Err(_))) {
                 return Err(PostgresError::Interface(
                     "replication supervisor is closed".into(),
@@ -432,7 +436,7 @@ impl ReplicationSupervisor {
     /// acknowledging undelivered records, or cancel pending reconnect backoff immediately.
     pub async fn shutdown(&self) -> Result<(), PostgresError> {
         let session_opt = {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if let Some(result) = state.terminal.clone() {
                 return result;
             }
@@ -452,7 +456,7 @@ impl ReplicationSupervisor {
         };
 
         let final_result = {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             state.closing_session = None;
             state.terminal.get_or_insert(result).clone()
         };
@@ -463,7 +467,7 @@ impl ReplicationSupervisor {
 
     /// Report whether graceful shutdown, synchronous cancellation, or terminal completion has occurred.
     pub fn is_closed(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.lock_state();
         state.closing || state.terminal.is_some()
     }
 }
@@ -497,7 +501,7 @@ struct SupervisorReservation {
 
 impl Drop for SupervisorReservation {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().receiver_reserved = false;
+        self.shared.lock_state().receiver_reserved = false;
         self.shared.notify();
     }
 }
@@ -505,7 +509,7 @@ impl Drop for SupervisorReservation {
 impl Drop for ReplicationEventDelivery {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            let mut state = self.reservation.shared.state.lock().unwrap();
+            let mut state = self.reservation.shared.lock_state();
             if !state.closing
                 && !matches!(state.terminal, Some(Err(_)))
                 && let Some(active) = state.active.as_mut()
@@ -526,7 +530,7 @@ impl ReplicationEventDelivery {
     /// Publish this event on its matching live generation, registering Commit boundaries for
     /// subsequent [`ReplicationSupervisor::acknowledge`] calls.
     pub fn publish(mut self) -> Result<ReplicationStreamEvent, PostgresError> {
-        let mut state = self.reservation.shared.state.lock().unwrap();
+        let mut state = self.reservation.shared.lock_state();
         if state.closing || matches!(state.terminal, Some(Err(_))) {
             let _ = self.event.take();
             return Err(PostgresError::Interface(
@@ -565,7 +569,7 @@ struct WorkerExitGuard {
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
         let should_notify = {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if !state.closing && state.terminal.is_none() && state.active.is_none() {
                 state.reconnecting = false;
                 state.terminal = Some(Err(PostgresError::Interface(
@@ -598,7 +602,7 @@ async fn run_supervisor_worker(
 
     loop {
         let current = {
-            let state = shared.state.lock().unwrap();
+            let state = shared.lock_state();
             let _ = control_rx.borrow_and_update();
             if state.closing || state.terminal.is_some() {
                 return;
@@ -624,7 +628,7 @@ async fn run_supervisor_worker(
 
         let session_err = match outcome {
             Ok(()) => {
-                let mut state = shared.state.lock().unwrap();
+                let mut state = shared.lock_state();
                 if state.closing {
                     state.terminal.get_or_insert(Ok(()));
                     drop(state);
@@ -636,7 +640,7 @@ async fn run_supervisor_worker(
         };
 
         {
-            let mut state = shared.state.lock().unwrap();
+            let mut state = shared.lock_state();
             let _ = control_rx.borrow_and_update();
             if state.closing {
                 state.active = None;
@@ -674,7 +678,7 @@ async fn run_supervisor_worker(
             }
 
             let (resume_lsn, expected_identity) = {
-                let mut state = shared.state.lock().unwrap();
+                let mut state = shared.lock_state();
                 let _ = control_rx.borrow_and_update();
                 if state.closing {
                     state.reconnecting = false;
@@ -717,7 +721,7 @@ async fn run_supervisor_worker(
                     ) {
                         Ok(session) => Arc::new(session),
                         Err(err) => {
-                            let mut state = shared.state.lock().unwrap();
+                            let mut state = shared.lock_state();
                             state.reconnecting = false;
                             state.terminal.get_or_insert(Err(err));
                             drop(state);
@@ -726,7 +730,7 @@ async fn run_supervisor_worker(
                         }
                     };
 
-                    let mut state = shared.state.lock().unwrap();
+                    let mut state = shared.lock_state();
                     if state.closing {
                         new_session.cancel();
                         state.reconnecting = false;
@@ -764,7 +768,7 @@ async fn run_supervisor_worker(
                     if !is_retryable_replication_error(&err, slot_active)
                         || attempt + 1 >= MAX_RAW_RECONNECT_ATTEMPTS
                     {
-                        let mut state = shared.state.lock().unwrap();
+                        let mut state = shared.lock_state();
                         state.reconnecting = false;
                         state.terminal.get_or_insert(Err(err));
                         drop(state);
@@ -779,7 +783,7 @@ async fn run_supervisor_worker(
 
 async fn wait_until_closing(control_rx: &mut watch::Receiver<u64>, shared: &SupervisorShared) {
     loop {
-        if shared.state.lock().unwrap().closing {
+        if shared.lock_state().closing {
             return;
         }
         if control_rx.changed().await.is_err() {
@@ -789,7 +793,7 @@ async fn wait_until_closing(control_rx: &mut watch::Receiver<u64>, shared: &Supe
 }
 
 fn finish_cancelled_reconnect(shared: &SupervisorShared) {
-    let mut state = shared.state.lock().unwrap();
+    let mut state = shared.lock_state();
     state.reconnecting = false;
     state.terminal.get_or_insert(Ok(()));
     drop(state);

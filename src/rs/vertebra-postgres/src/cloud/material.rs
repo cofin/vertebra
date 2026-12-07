@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -223,7 +223,11 @@ pub struct CloudMaterialCache {
 
 impl fmt::Debug for CloudMaterialCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let len = self.slots.lock().map(|g| g.len()).unwrap_or(0);
+        let len = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         f.debug_struct("CloudMaterialCache")
             .field("keys", &len)
             .finish()
@@ -239,10 +243,7 @@ impl CloudMaterialCache {
     }
 
     pub(crate) fn slot_for(&self, key: CloudMaterialKey) -> KeySlot {
-        let mut guard = self
-            .slots
-            .lock()
-            .expect("CloudMaterialCache slots lock poisoned");
+        let mut guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
             guard
                 .entry(key)
@@ -252,9 +253,10 @@ impl CloudMaterialCache {
 
     /// Evict any cached material for `key`.
     pub fn invalidate(&self, key: &CloudMaterialKey) {
-        if let Ok(mut guard) = self.slots.lock() {
-            guard.remove(key);
-        }
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 }
 

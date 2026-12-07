@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -236,26 +236,23 @@ pub(crate) struct SessionShared {
 
 impl SessionShared {
     pub(super) fn lock_inner(&self) -> MutexGuard<'_, SessionInner> {
-        self.inner.lock().expect("SessionHandle lock poisoned")
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn inner_mut(&mut self) -> &mut SessionInner {
-        self.inner.get_mut().expect("SessionHandle lock poisoned")
+        self.inner.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn lock_cancel_dial_hook(&self) -> MutexGuard<'_, Option<CancelDialHook>> {
         self.cancel_dial_hook
             .lock()
-            .expect("cancel_dial_hook poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for SessionShared {
     fn drop(&mut self) {
-        let inner = match self.inner.get_mut() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
         let active_pipe = inner.active_pipeline.take();
         let retire_pending = inner.retire_pending || inner.ambient_cancel_failed;
         if active_pipe.is_none() && !retire_pending {

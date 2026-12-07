@@ -2901,13 +2901,24 @@ mod tests {
             py.detach(|| {
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while !released.load(Ordering::SeqCst)
-                    && ctl.state.lock().unwrap().in_flight.contains(&1)
+                    && ctl
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .in_flight
+                        .contains(&1)
                     && Instant::now() < deadline
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });
-            assert!(ctl.state.lock().unwrap().in_flight.is_empty());
+            assert!(
+                ctl.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .in_flight
+                    .is_empty()
+            );
         });
     }
 }

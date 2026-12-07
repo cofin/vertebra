@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -206,7 +206,7 @@ impl std::fmt::Debug for PostgresPool {
 
 impl PostgresPool {
     fn lock_inner(&self) -> MutexGuard<'_, PoolInner> {
-        self.inner.lock().expect("PostgresPool lock poisoned")
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Validate configuration and construct a [`PostgresPool`] with zero network or credential I/O.
@@ -1104,5 +1104,115 @@ fn check_connection_idle_alive(conn: &mut PostgresConnection) -> bool {
             conn.mark_closed();
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RawPostgresOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn auth_ok_and_ready() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&frame(b'R', &0i32.to_be_bytes()));
+        out.extend_from_slice(&frame(b'S', b"client_encoding\0UTF8\0"));
+        out.extend_from_slice(&frame(b'S', b"DateStyle\0ISO, MDY\0"));
+        out.extend_from_slice(&frame(b'S', b"TimeZone\0UTC\0"));
+        out.extend_from_slice(&frame(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+        out.extend_from_slice(&frame(b'Z', b"I"));
+        out
+    }
+
+    async fn serve_mock_backend(listener: TcpListener) {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = i32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len - 4];
+                if sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                if sock.write_all(&auth_ok_and_ready()).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let tag = hdr[0];
+                    let flen = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                    let mut fbody = vec![0u8; flen - 4];
+                    if sock.read_exact(&mut fbody).await.is_err() {
+                        break;
+                    }
+                    if tag == b'X' {
+                        break;
+                    }
+                    if tag == b'Q' {
+                        let mut resp = Vec::new();
+                        resp.extend_from_slice(&frame(b'C', b"DISCARD ALL\0"));
+                        resp.extend_from_slice(&frame(b'Z', b"I"));
+                        let _ = sock.write_all(&resp).await;
+                    }
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_pool_lock_recovers_for_checkout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_mock_backend(listener));
+
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+        raw.port = i64::from(port);
+        raw.sslmode = "disable".to_string();
+        let cfg = PostgresConfig::validate(raw).unwrap();
+        let opts = PostgresPoolOptions {
+            min_size: 1,
+            max_size: 1,
+            acquire_timeout: Duration::from_secs(2),
+            reset_timeout: Duration::from_secs(2),
+            close_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let pool = PostgresPool::new(cfg, opts).unwrap();
+        let initial = pool.acquire().await.unwrap();
+        initial.release().await.unwrap();
+        assert_eq!(pool.stats().idle, 1);
+
+        let poison_pool = Arc::clone(&pool);
+        let join = std::thread::spawn(move || {
+            let _guard = poison_pool.lock_inner();
+            panic!("simulated panic while holding PostgresPool lock");
+        })
+        .join();
+        assert!(join.is_err());
+        assert!(pool.inner.is_poisoned());
+
+        assert_eq!(pool.stats().idle, 1);
+        let lease = pool.acquire().await.unwrap();
+        assert_eq!(pool.stats().borrowed, 1);
+        lease.release().await.unwrap();
+        assert_eq!(pool.stats().idle, 1);
+
+        pool.close(Duration::from_secs(2)).await.unwrap();
+        server.abort();
     }
 }

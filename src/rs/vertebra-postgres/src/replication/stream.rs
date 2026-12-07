@@ -1,6 +1,6 @@
 //! Split-owned logical replication transport and independent standby status writer.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
@@ -48,6 +48,10 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn lock_state(&self) -> MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn signal_records(&self) {
         self.revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -60,7 +64,7 @@ impl SessionShared {
     }
 
     fn finish(&self, result: Result<(), PostgresError>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if result.is_err() || state.closing {
             state.closing = true;
             while state.queue.pop().is_some() {}
@@ -160,7 +164,7 @@ impl PostgresReplicationConnection {
                 };
                 tokio::pin!(transport);
                 loop {
-                    let deadline = owner.state.lock().unwrap().deadline;
+                    let deadline = owner.lock_state().deadline;
                     if let Some(deadline) = deadline {
                         break tokio::time::timeout_at(deadline, &mut transport)
                             .await
@@ -191,7 +195,7 @@ impl ReplicationSession {
     pub async fn next(&self) -> Result<Option<ReplicationDelivery>, PostgresError> {
         let mut changes = self.shared.revision.subscribe();
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if state.receiver_reserved {
                 return Err(PostgresError::Interface(
                     "replication already has a pending receiver or delivery".into(),
@@ -204,7 +208,7 @@ impl ReplicationSession {
         };
         loop {
             {
-                let mut state = self.shared.state.lock().unwrap();
+                let mut state = self.shared.lock_state();
                 if let Some(Err(error)) = state.terminal.clone() {
                     if !state.error_delivered {
                         state.error_delivered = true;
@@ -247,17 +251,12 @@ impl ReplicationSession {
 
     /// Return received write progress and commit-fenced flush/apply positions.
     pub fn status_positions(&self) -> (u64, u64, u64) {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .feedback
-            .status_positions()
+        self.shared.lock_state().feedback.status_positions()
     }
 
     /// Acknowledge an exact previously published Commit boundary.
     pub fn acknowledge(&self, commit_end_lsn: u64) -> Result<u64, PostgresError> {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.lock_state();
         if state.closing {
             return Err(PostgresError::Interface(
                 "replication session is closed".into(),
@@ -271,13 +270,13 @@ impl ReplicationSession {
 
     /// Report whether graceful shutdown or terminal cancellation has begun.
     pub fn is_closed(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.lock_state();
         state.closing || state.terminal.is_some()
     }
 
     /// Fence the session and abort its owned tasks without entering a runtime.
     pub fn cancel(&self) {
-        self.shared.state.lock().unwrap().closing = true;
+        self.shared.lock_state().closing = true;
         self.shared.finish(Ok(()));
         self.worker.abort();
     }
@@ -285,7 +284,7 @@ impl ReplicationSession {
     /// Send final feedback and CopyDone under the configured shutdown deadline.
     pub async fn shutdown(&self) -> Result<(), PostgresError> {
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             state.closing = true;
             state
                 .deadline
@@ -301,7 +300,7 @@ impl ReplicationSession {
     pub async fn wait_closed(&self) -> Result<(), PostgresError> {
         let mut changes = self.shared.revision.subscribe();
         loop {
-            if let Some(result) = self.shared.state.lock().unwrap().terminal.clone() {
+            if let Some(result) = self.shared.lock_state().terminal.clone() {
                 return result;
             }
             changes
@@ -324,7 +323,7 @@ struct ReceiverReservation {
 
 impl Drop for ReceiverReservation {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().receiver_reserved = false;
+        self.shared.lock_state().receiver_reserved = false;
         self.shared.signal_records();
     }
 }
@@ -332,7 +331,7 @@ impl Drop for ReceiverReservation {
 impl Drop for ReplicationDelivery {
     fn drop(&mut self) {
         if let Some(record) = self.record.take() {
-            let mut state = self.reservation.shared.state.lock().unwrap();
+            let mut state = self.reservation.shared.lock_state();
             if !state.closing {
                 state.front = Some(record);
             }
@@ -348,7 +347,7 @@ impl ReplicationDelivery {
 
     /// Publish one record, making an exact Commit boundary acknowledgeable.
     pub fn publish(mut self) -> Result<ReplicationRecord, PostgresError> {
-        let mut state = self.reservation.shared.state.lock().unwrap();
+        let mut state = self.reservation.shared.lock_state();
         if state.closing {
             return Err(PostgresError::Interface(
                 "replication session is closed".into(),
@@ -374,13 +373,13 @@ async fn run_reader(
     let mut changes = shared.revision.subscribe();
     let mut pending = None;
     loop {
-        if shared.state.lock().unwrap().closing {
+        if shared.lock_state().closing {
             drop(pending);
             drop(decoder);
             drain_backend(&mut reader, &mut read_buf, false).await?;
             return Ok(reader);
         }
-        if shared.state.lock().unwrap().feedback.unacked_count() >= MAX_UNACKED_COMMITS {
+        if shared.lock_state().feedback.unacked_count() >= MAX_UNACKED_COMMITS {
             changes
                 .changed()
                 .await
@@ -395,7 +394,7 @@ async fn run_reader(
                 ));
             }
             {
-                let mut state = shared.state.lock().unwrap();
+                let mut state = shared.lock_state();
                 if state.queue.can_accept(bytes) {
                     state.queue.push(record)?;
                 } else {
@@ -413,12 +412,7 @@ async fn run_reader(
         }
         if let Some(record) = decoder.next_record(identity, &mut catalog, &codec_ctx)? {
             if let Some(lsn) = record.commit_end_lsn() {
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .feedback
-                    .record_received_commit(lsn)?;
+                shared.lock_state().feedback.record_received_commit(lsn)?;
             }
             pending = Some(record);
             continue;
@@ -441,7 +435,7 @@ async fn run_reader(
             ReplicationBackendMessage::Standard(Message::CopyDone) => {
                 decoder.finish_clean_eof()?;
                 {
-                    let mut state = shared.state.lock().unwrap();
+                    let mut state = shared.lock_state();
                     state.reader_eof = true;
                     state
                         .deadline
@@ -476,7 +470,7 @@ async fn write_status(
     writer: &mut WriteHalf<ConnectionStream>,
     shared: &SessionShared,
 ) -> Result<(), PostgresError> {
-    let (write, flush, apply) = shared.state.lock().unwrap().feedback.status_positions();
+    let (write, flush, apply) = shared.lock_state().feedback.status_positions();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -508,7 +502,7 @@ async fn run_writer(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let stopping = {
-            let state = shared.state.lock().unwrap();
+            let state = shared.lock_state();
             state.closing || state.reader_eof
         };
         if stopping {
@@ -528,7 +522,7 @@ async fn run_writer(
             result = changes.changed() => {
                 if result.is_err() { return Ok(writer); }
                 let stopping = {
-                    let state = shared.state.lock().unwrap();
+                    let state = shared.lock_state();
                     state.closing || state.reader_eof
                 };
                 if !stopping { write_status(&mut writer, shared).await?; }
