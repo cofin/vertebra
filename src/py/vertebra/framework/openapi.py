@@ -45,6 +45,11 @@ from vertebra.framework.params import (
     merge_parameter_kwargs,
 )
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security._policy import (
+    RUNTIME_PLAN_OPT_KEY,
+    AuthenticationMechanism,
+    SecurityRuntimePlan,
+)
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 
@@ -461,13 +466,14 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class OpenAPISpecBuilder:
     """Constructs OpenAPI 3.1/3.2 documents from route metadata and msgspec.Struct types."""
 
-    __slots__ = ("_config", "_paths", "_schemas")
+    __slots__ = ("_config", "_paths", "_schemas", "_security_schemes")
 
     def __init__(self, config: OpenAPIConfig | None = None) -> None:
         """Initialize builder with OpenAPI configuration."""
         self._config = config or OpenAPIConfig()
         self._paths: dict[str, dict[str, Any]] = {}
         self._schemas: dict[str, dict[str, Any]] = {}
+        self._security_schemes: dict[str, dict[str, Any]] = {}
 
     @property
     def config(self) -> OpenAPIConfig:
@@ -482,6 +488,7 @@ class OpenAPISpecBuilder:
         excluded_paths = _excluded_paths_for_config(cfg)
         schema_plugins = app.plugins.openapi
         di_plugins = app.plugins.di
+        scheme_names = _register_security_schemes(builder, app.state.get("security_plugin"))
         for route in app.routes:
             route_registry = _resolve_app_route_registry(app, route)
             builder.add_route(
@@ -490,8 +497,13 @@ class OpenAPISpecBuilder:
                 schema_plugins=schema_plugins,
                 di_plugins=di_plugins,
                 di_registry=route_registry,
+                security_scheme_names=scheme_names,
             )
         return builder
+
+    def add_security_scheme(self, name: str, scheme: dict[str, Any]) -> None:
+        """Register an OpenAPI Security Scheme Object under ``components.securitySchemes``."""
+        self._security_schemes[name] = dict(scheme)
 
     def add_route(
         self,
@@ -501,6 +513,7 @@ class OpenAPISpecBuilder:
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
         di_plugins: Sequence[DIPlugin] = (),
         di_registry: DIRegistry | None = None,
+        security_scheme_names: Mapping[str, str] | None = None,
     ) -> None:
         """Inspect a single Route and register its OpenAPI operation, parameters, and schemas."""
         if not route.include_in_schema or route.opt.get("exclude_from_schema"):
@@ -598,6 +611,17 @@ class OpenAPISpecBuilder:
             if decl.location != "body" and (decl.constraints is None or decl.constraints.include_in_schema is not False)
         ]
 
+        raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+        effective_scheme_names = (
+            security_scheme_names
+            if security_scheme_names is not None
+            else {name: name for name in self._security_schemes}
+        )
+        security = _build_operation_security(
+            raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None,
+            effective_scheme_names,
+        )
+
         self.add_operation(
             path=route.path,
             method=route.method,
@@ -608,6 +632,7 @@ class OpenAPISpecBuilder:
             parameters=parameters or None,
             tags=route.tags,
             schema_plugins=schema_plugins,
+            security=security,
         )
 
     def add_operation(
@@ -622,6 +647,7 @@ class OpenAPISpecBuilder:
         parameters: list[dict[str, Any]] | None = None,
         tags: tuple[str, ...] = (),
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
+        security: list[dict[str, list[str]]] | None = None,
     ) -> None:
         """Register an HTTP operation in the OpenAPI path map."""
         method_lower = method.lower()
@@ -634,6 +660,10 @@ class OpenAPISpecBuilder:
             op["tags"] = list(tags)
         if parameters:
             op["parameters"] = list(parameters)
+        if security is not None:
+            op["security"] = [
+                {scheme_name: list(scopes) for scheme_name, scopes in entry.items()} for entry in security
+            ]
         resolved_body = self._resolve_schema_object(
             request_body_schema,
             schema_plugins=schema_plugins,
@@ -666,13 +696,38 @@ class OpenAPISpecBuilder:
             },
             "paths": dict(self._paths),
         }
+        components: dict[str, Any] = {}
         if self._schemas:
-            doc["components"] = {"schemas": dict(self._schemas)}
+            components["schemas"] = dict(self._schemas)
+        if self._security_schemes:
+            components["securitySchemes"] = dict(self._security_schemes)
+        if components:
+            doc["components"] = components
         return doc
 
     def to_json(self) -> str:
         """Serialize the complete OpenAPI specification dictionary to formatted JSON."""
         return format_json(self.build())
+
+    def _set_operation_security(
+        self,
+        path: str,
+        method: str,
+        security: list[dict[str, list[str]]] | None,
+    ) -> None:
+        """Set or remove the OpenAPI ``security`` array on an existing operation."""
+        path_item = self._paths.get(path)
+        if path_item is None:
+            return
+        op = path_item.get(method.lower())
+        if op is None:
+            return
+        if security is None:
+            op.pop("security", None)
+        else:
+            op["security"] = [
+                {scheme_name: list(scopes) for scheme_name, scopes in entry.items()} for entry in security
+            ]
 
     def _resolve_schema_object(
         self,
@@ -1026,8 +1081,10 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         "_config",
         "_di_plugins",
         "_excluded_paths",
+        "_pending_security_routes",
         "_plugins_resolved",
         "_schema_plugins",
+        "_security_scheme_names",
     )
 
     def __init__(self, config: OpenAPIConfig | None = None) -> None:
@@ -1039,9 +1096,11 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self._app_config: AppConfig | None = None
         self._app_plugins: Sequence[Any] | None = None
         self._base_di_registry: DIRegistry | None = None
+        self._pending_security_routes: list[Route] = []
         self._plugins_resolved = False
         self._di_plugins: tuple[DIPlugin, ...] = ()
         self._schema_plugins: tuple[OpenAPISchemaPlugin, ...] = ()
+        self._security_scheme_names: dict[str, str] = {}
 
     @property
     def config(self) -> OpenAPIConfig:
@@ -1051,6 +1110,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
     @property
     def builder(self) -> OpenAPISpecBuilder:
         """Incremental OpenAPISpecBuilder accumulated across app init and route registration."""
+        self._sync_pending_security()
         return self._builder
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
@@ -1070,9 +1130,11 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self._app_config = app_config
         self._app_plugins = app_config.plugins
         self._base_di_registry = None
+        self._pending_security_routes = []
         self._plugins_resolved = False
         self._di_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, DIPlugin))
         self._schema_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, OpenAPISchemaPlugin))
+        self._security_scheme_names = {}
         if self._bind_app not in app_config.on_app_ready:
             app_config.on_app_ready.append(self._bind_app)
 
@@ -1083,7 +1145,10 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
                 Route(
                     method="GET",
                     path=self._config.schema_path,
-                    handler=self._make_openapi_schema_handler(self._builder),
+                    handler=self._make_openapi_schema_handler(
+                        self._builder,
+                        sync_security=self._sync_pending_security,
+                    ),
                     tags=(),
                     include_in_schema=False,
                 )
@@ -1128,6 +1193,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
                 except DIGraphError:
                     self._base_di_registry = None
             self._plugins_resolved = True
+        self._sync_security_schemes()
         route_registry = self._resolve_route_di_registry(route)
         self._builder.add_route(
             route,
@@ -1135,11 +1201,48 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
             schema_plugins=self._schema_plugins,
             di_plugins=self._di_plugins,
             di_registry=route_registry,
+            security_scheme_names=self._security_scheme_names,
         )
+        if RUNTIME_PLAN_OPT_KEY not in route.opt and self._resolve_security_plugin() is not None:
+            self._pending_security_routes.append(route)
 
     def _bind_app(self, app: Vertebra) -> None:
         """Retain the live ``Vertebra`` instance once initialization completes."""
         self._app = app
+        self._sync_security_schemes()
+        self._sync_pending_security()
+
+    def _resolve_security_plugin(self) -> Any | None:
+        """Return the active ``SecurityPlugin`` registered in app state, if present."""
+        if self._app is not None:
+            plugin = self._app.state.get("security_plugin")
+            if plugin is not None:
+                return plugin
+        if self._app_config is not None:
+            return self._app_config.state.get("security_plugin")
+        return None
+
+    def _sync_security_schemes(self) -> None:
+        """Extract security schemes from the active ``SecurityPlugin`` into the builder."""
+        security_plugin = self._resolve_security_plugin()
+        if security_plugin is None:
+            return
+        self._security_scheme_names = _register_security_schemes(self._builder, security_plugin)
+
+    def _sync_pending_security(self) -> None:
+        """Apply compiled route security plans for routes observed before ``SecurityPlugin.receive_route``."""
+        if not self._pending_security_routes:
+            return
+        self._sync_security_schemes()
+        remaining: list[Route] = []
+        for route in self._pending_security_routes:
+            raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+            if isinstance(raw_plan, SecurityRuntimePlan):
+                security = _build_operation_security(raw_plan, self._security_scheme_names)
+                self._builder._set_operation_security(route.path, route.method, security)
+            else:
+                remaining.append(route)
+        self._pending_security_routes = remaining
 
     def _resolve_route_di_registry(self, route: Route) -> DIRegistry | None:
         """Resolve the frozen ``DIRegistry`` applicable to ``route`` for transitive parameter discovery."""
@@ -1182,10 +1285,16 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         return occupied
 
     @staticmethod
-    def _make_openapi_schema_handler(builder: OpenAPISpecBuilder) -> Callable[[], dict[str, Any]]:
+    def _make_openapi_schema_handler(
+        builder: OpenAPISpecBuilder,
+        *,
+        sync_security: Callable[[], None] | None = None,
+    ) -> Callable[[], dict[str, Any]]:
         """Build the GET handler serving the live OpenAPI specification dictionary."""
 
         def _openapi_schema() -> dict[str, Any]:
+            if sync_security is not None:
+                sync_security()
             return builder.build()
 
         _openapi_schema.__name__ = "openapi_schema"
@@ -1284,3 +1393,76 @@ def _resolve_app_route_registry(app: Vertebra, route: Route) -> DIRegistry:
     if route.dependencies:
         return app.dependency_registry.merge(route.dependencies).freeze()
     return app.dependency_registry
+
+
+def _register_security_schemes(
+    builder: OpenAPISpecBuilder,
+    security_plugin: Any,
+) -> dict[str, str]:
+    """Extract OpenAPI security schemes from ``security_plugin`` and return mechanism-to-scheme names."""
+    if security_plugin is None:
+        return {}
+    mechanisms: Sequence[Any] = getattr(security_plugin, "_mechanisms", ())
+    if not mechanisms:
+        return {}
+    has_jwt_bearer = (
+        getattr(security_plugin, "jwt_auth", None) is not None
+        or getattr(security_plugin, "jwks_verifier", None) is not None
+    )
+    iap_sources: Sequence[Any] = getattr(security_plugin, "_iap_sources", ())
+    iap_headers: dict[str, str] = {}
+    for entry in iap_sources:
+        if isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[0], str) and isinstance(entry[1], str):
+            iap_headers[entry[0]] = entry[1]
+    resolved_cookie = getattr(security_plugin, "_resolved_session_cookie", None)
+    if not isinstance(resolved_cookie, str) or not resolved_cookie:
+        cfg = getattr(security_plugin, "config", None)
+        cfg_cookie = getattr(cfg, "session_cookie", None)
+        resolved_cookie = cfg_cookie if isinstance(cfg_cookie, str) and cfg_cookie else "__Host-session"
+
+    scheme_name_by_mech: dict[str, str] = {}
+    for mech in mechanisms:
+        if not isinstance(mech, AuthenticationMechanism):
+            continue
+        scheme_name = mech.security_scheme_name or mech.name
+        scheme: dict[str, Any] | None = None
+        if isinstance(mech.security_scheme, Mapping) and mech.security_scheme:
+            scheme = dict(mech.security_scheme)
+        elif mech.name == "bearer" and (has_jwt_bearer or mech.header_credential):
+            scheme = {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
+        elif mech.name in iap_headers:
+            scheme = {"type": "apiKey", "in": "header", "name": iap_headers[mech.name]}
+        elif mech.session_capable or mech.security_scheme_in == "cookie":
+            scheme = {"type": "apiKey", "in": "cookie", "name": resolved_cookie}
+        if scheme is not None:
+            builder.add_security_scheme(scheme_name, scheme)
+            scheme_name_by_mech[mech.name] = scheme_name
+    return scheme_name_by_mech
+
+
+def _build_operation_security(
+    plan: SecurityRuntimePlan | None,
+    scheme_name_by_mech: Mapping[str, str],
+) -> list[dict[str, list[str]]] | None:
+    """Convert a compiled ``SecurityRuntimePlan`` into an OpenAPI per-operation ``security`` list."""
+    if plan is None or plan.is_public or plan.is_excluded or not plan.alternatives:
+        return None
+    requirements: list[dict[str, list[str]]] = []
+    for alternative in plan.alternatives:
+        entry: dict[str, list[str]] = {}
+        for req in alternative:
+            scheme_name = scheme_name_by_mech.get(req.name)
+            if scheme_name is None:
+                continue
+            existing = entry.get(scheme_name)
+            if existing is None:
+                entry[scheme_name] = list(req.scopes)
+            elif req.scopes:
+                entry[scheme_name] = list(dict.fromkeys((*existing, *req.scopes)))
+        if entry and entry not in requirements:
+            requirements.append(entry)
+    if not requirements:
+        return None
+    if plan.is_optional:
+        requirements.append({})
+    return requirements
