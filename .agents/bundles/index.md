@@ -51,6 +51,6 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
 
 ## 3. Specifications, Research & Activity Log
 
-- **[`specs/`](specs/index.md)** — Active specifications: [Native Drivers for Databricks SQL, MongoDB, IBM Db2 LUW, and Sybase](specs/native-drivers-expansion/spec.md) (`planned`), with its feasibility brief [`research/native-drivers-for-remaining-engines_20261205.md`](specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md). Completed specs are archived into the knowledge chapters above.
+- **[`specs/`](specs/index.md)** — Active specifications: [Native Drivers for Databricks SQL, MongoDB, IBM Db2 LUW, and Sybase](specs/native-drivers-expansion/spec.md) (`planned`), with its feasibility brief [`research/native-drivers-for-remaining-engines_20261205.md`](specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md), and [Native HTTP Middleware, Request Logging, Stores & Sessions, Alchemy Plugin, and Ergonomic Queues](specs/native-http-and-data-ergonomics/spec.md) (`in_progress`). Completed specs are archived into the knowledge chapters above.
 - **[`research/`](research/index.md)** — Open technical research briefs: [`upstream-sqlspec-direct-arrow-write.md`](research/upstream-sqlspec-direct-arrow-write.md).
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows.
