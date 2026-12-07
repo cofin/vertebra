@@ -1,6 +1,9 @@
 //! Bundler -- Main bundler implementation using OXC
 
-use crate::config::{BundleConfig, BundleDevConfig, BundleOutput, BundleResult};
+use crate::config::{
+    BundleConfig, BundleDevConfig, BundleEntrySpec, BundleOutput, BundleResult,
+    validate_entry_target, validate_output_name,
+};
 use crate::errors::{BundlerError, Result};
 use crate::hmr::{HmrEvent, SourceWatcher, drain_hmr_events};
 use crossbeam_channel::Receiver;
@@ -13,8 +16,10 @@ use oxc_transformer::{TransformOptions, Transformer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 /// Main bundler class exposed to Python via PyO3
@@ -202,59 +207,165 @@ impl Bundler {
     }
 }
 
+struct PlannedOutput {
+    rel_path: String,
+    contents: String,
+    is_entry: bool,
+    target: String,
+}
+
+fn normalize_relative_output_path(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    parts.join("/")
+}
+
+fn compute_output_rel_path(spec: &BundleEntrySpec, entry_path: &Path, code: &str) -> String {
+    let base_rel = match spec.output_name.as_deref() {
+        Some(explicit) => {
+            let normalized = normalize_relative_output_path(explicit);
+            if Path::new(&normalized).extension().is_some() {
+                normalized
+            } else {
+                format!("{normalized}.js")
+            }
+        }
+        None => {
+            let entry_stem = entry_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "bundle".to_string());
+            format!("{entry_stem}.js")
+        }
+    };
+
+    if spec.target == "service-worker" || !spec.hash {
+        return base_rel;
+    }
+
+    let digest = Sha256::digest(code.as_bytes());
+    let short_hash = &hex::encode(digest)[..8];
+    let rel_path = Path::new(&base_rel);
+    let stem = rel_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bundle".to_string());
+    let ext = rel_path
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "js".to_string());
+    let hashed_name = format!("{stem}.{short_hash}.{ext}");
+    match rel_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            format!("{}/{hashed_name}", parent.to_string_lossy())
+        }
+        _ => hashed_name,
+    }
+}
+
 impl Bundler {
-    /// Internal build implementation
+    /// Internal build implementation supporting single-entry and multi-entry targets.
     fn build_internal(&self, config: &BundleConfig) -> Result<BundleResult> {
         let start = Instant::now();
-        let mut outputs = Vec::new();
         let warnings = Vec::new();
 
-        let entry_path = config.entry_path();
-        let out_dir = config.output_path();
+        let effective_entries: Vec<BundleEntrySpec> = if !config.entries.is_empty() {
+            config.entries.clone()
+        } else if !config.entry.trim().is_empty() {
+            vec![BundleEntrySpec {
+                entry: config.entry.clone(),
+                target: "browser".to_string(),
+                output_name: None,
+                hash: false,
+            }]
+        } else {
+            return Err(BundlerError::Transform(
+                "BundleConfig requires a non-empty 'entry' or 'entries' list".to_string(),
+            ));
+        };
 
-        // Ensure output directory exists
-        fs::create_dir_all(&out_dir)?;
-
-        // Read and transform entry file
-        let source = fs::read_to_string(&entry_path).map_err(BundlerError::Io)?;
-
-        let (mut final_code, sourcemap) = transform_internal(
-            entry_path.to_string_lossy().as_ref(),
-            &source,
-            config.minify,
-            &config.target,
-            config.sourcemap,
-        )?;
-
-        // Determine output filename
-        let entry_stem = entry_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "bundle".to_string());
-        let output_name = format!("{}.js", entry_stem);
-        let output_path = out_dir.join(&output_name);
-
-        if config.sourcemap {
-            let map_name = format!("{}.js.map", entry_stem);
-            let map_path = out_dir.join(&map_name);
-            if let Some(map_str) = sourcemap {
-                fs::write(&map_path, &map_str)?;
-                outputs.push(BundleOutput::new(map_name, map_str.len() as u64, false));
-                final_code.push_str(&format!("\n//# sourceMappingURL={}.js.map\n", entry_stem));
+        for spec in &effective_entries {
+            validate_entry_target(&spec.target).map_err(BundlerError::Transform)?;
+            if let Some(ref name) = spec.output_name {
+                validate_output_name(name).map_err(BundlerError::Transform)?;
             }
         }
 
-        // Write output
-        fs::write(&output_path, &final_code)?;
+        let mut planned: Vec<PlannedOutput> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
 
-        outputs.push(BundleOutput::new(
-            output_name,
-            final_code.len() as u64,
-            true,
-        ));
+        for spec in &effective_entries {
+            let entry_path = PathBuf::from(&spec.entry);
+            let source = fs::read_to_string(&entry_path).map_err(BundlerError::Io)?;
+
+            let (mut final_code, sourcemap) = transform_internal(
+                entry_path.to_string_lossy().as_ref(),
+                &source,
+                config.minify,
+                &config.target,
+                config.sourcemap,
+            )?;
+
+            let output_rel = compute_output_rel_path(spec, &entry_path, &final_code);
+            if !seen_paths.insert(output_rel.clone()) {
+                return Err(BundlerError::Transform(format!(
+                    "Duplicate bundle output path detected: '{output_rel}'"
+                )));
+            }
+
+            if config.sourcemap
+                && let Some(map_str) = sourcemap
+            {
+                let map_rel = format!("{output_rel}.map");
+                if !seen_paths.insert(map_rel.clone()) {
+                    return Err(BundlerError::Transform(format!(
+                        "Duplicate bundle sourcemap path detected: '{map_rel}'"
+                    )));
+                }
+                let map_basename = Path::new(&map_rel)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| map_rel.clone());
+                final_code.push_str(&format!("\n//# sourceMappingURL={map_basename}\n"));
+                planned.push(PlannedOutput {
+                    rel_path: map_rel,
+                    contents: map_str,
+                    is_entry: false,
+                    target: spec.target.clone(),
+                });
+            }
+
+            planned.push(PlannedOutput {
+                rel_path: output_rel,
+                contents: final_code,
+                is_entry: true,
+                target: spec.target.clone(),
+            });
+        }
+
+        let out_dir = config.output_path();
+        fs::create_dir_all(&out_dir)?;
+
+        let mut outputs = Vec::with_capacity(planned.len());
+        for item in planned {
+            let full_path = out_dir.join(&item.rel_path);
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&full_path, &item.contents)?;
+            outputs.push(BundleOutput::new(
+                item.rel_path,
+                item.contents.len() as u64,
+                item.is_entry,
+                item.target,
+            ));
+        }
 
         let duration_ms = start.elapsed().as_millis() as u64;
-
         Ok(BundleResult::new(outputs, duration_ms, warnings))
     }
 }
@@ -326,7 +437,6 @@ mod tests {
         let result = transform_internal("test.ts", ts_source, false, "es2022", false);
         assert!(result.is_ok(), "Transform failed: {:?}", result.err());
         let (output, _) = result.unwrap();
-        // TypeScript type annotations should be stripped
         assert!(
             !output.contains(": string"),
             "Type annotation not stripped: {}",
@@ -337,7 +447,6 @@ mod tests {
             "Type annotation not stripped: {}",
             output
         );
-        // But the runtime code should remain
         assert!(output.contains("greeting"));
         assert!(output.contains("hello"));
         assert!(output.contains("return a + b"));
@@ -349,7 +458,6 @@ mod tests {
         let result = transform_internal("test.js", source, true, "es2022", false);
         assert!(result.is_ok(), "Minify failed: {:?}", result.err());
         let (output, _) = result.unwrap();
-        // Minified code should be shorter (less whitespace)
         assert!(output.len() < source.len(), "Minified output not shorter");
         assert!(output.contains("greeting"));
         assert!(output.contains("hello"));
@@ -369,6 +477,7 @@ mod tests {
             minify: false,
             sourcemap: true,
             target: "es2022".to_string(),
+            entries: Vec::new(),
         };
 
         let bundler = Bundler::default();
@@ -381,16 +490,15 @@ mod tests {
             build_result
                 .outputs
                 .iter()
-                .any(|o| o.path == "main.js" && o.is_entry)
+                .any(|o| o.path == "main.js" && o.is_entry && o.target == "browser")
         );
         assert!(
             build_result
                 .outputs
                 .iter()
-                .any(|o| o.path == "main.js.map" && !o.is_entry)
+                .any(|o| o.path == "main.js.map" && !o.is_entry && o.target == "browser")
         );
 
-        // Verify JS output file was written and contains sourcemap reference
         let output_file = out_dir.join("main.js");
         assert!(output_file.exists(), "Output file not written");
         let content = fs::read_to_string(&output_file).unwrap();
@@ -398,9 +506,144 @@ mod tests {
         assert!(!content.contains(": number"));
         assert!(content.contains("//# sourceMappingURL=main.js.map"));
 
-        // Verify map file was written
         let map_file = out_dir.join("main.js.map");
         assert!(map_file.exists(), "Sourcemap file not written");
+    }
+
+    #[test]
+    fn test_build_multi_entry_browser_and_service_worker() {
+        let tmp = TempDir::new().unwrap();
+        let app_entry = tmp.path().join("app.ts");
+        let sw_entry = tmp.path().join("sw.ts");
+        let out_dir = tmp.path().join("dist");
+
+        fs::write(&app_entry, "export const appVersion: number = 1;\n").unwrap();
+        fs::write(
+            &sw_entry,
+            "self.addEventListener('install', (e: Event) => { console.log(e); });\n",
+        )
+        .unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            true,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: app_entry.to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("assets/app.js".to_string()),
+                    hash: true,
+                },
+                BundleEntrySpec {
+                    entry: sw_entry.to_string_lossy().to_string(),
+                    target: "service-worker".to_string(),
+                    output_name: Some("sw.js".to_string()),
+                    hash: true,
+                },
+            ],
+        );
+
+        let bundler = Bundler::default();
+        let res = bundler.build_internal(&config).unwrap();
+        assert_eq!(res.outputs.len(), 4);
+
+        let app_out = res
+            .outputs
+            .iter()
+            .find(|o| o.is_entry && o.target == "browser")
+            .unwrap();
+        assert!(app_out.path.starts_with("assets/app."));
+        assert!(app_out.path.ends_with(".js"));
+        assert_ne!(app_out.path, "assets/app.js");
+
+        let sw_out = res
+            .outputs
+            .iter()
+            .find(|o| o.is_entry && o.target == "service-worker")
+            .unwrap();
+        assert_eq!(sw_out.path, "sw.js");
+        assert!(out_dir.join("sw.js").exists());
+        assert!(out_dir.join("sw.js.map").exists());
+
+        let sw_content = fs::read_to_string(out_dir.join("sw.js")).unwrap();
+        assert!(!sw_content.contains("HMR"));
+        assert!(!sw_content.contains("import.meta.hot"));
+        assert!(sw_content.contains("//# sourceMappingURL=sw.js.map"));
+    }
+
+    #[test]
+    fn test_build_rejects_invalid_target_and_duplicate_outputs() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a.ts");
+        let b = tmp.path().join("b.ts");
+        let out_dir = tmp.path().join("dist");
+        fs::write(&a, "export const a = 1;\n").unwrap();
+        fs::write(&b, "export const b = 2;\n").unwrap();
+
+        let bad_target = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![BundleEntrySpec {
+                entry: a.to_string_lossy().to_string(),
+                target: "web-worker".to_string(),
+                output_name: None,
+                hash: false,
+            }],
+        );
+        let bundler = Bundler::default();
+        assert!(matches!(
+            bundler.build_internal(&bad_target),
+            Err(BundlerError::Transform(_))
+        ));
+
+        let dup_config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: a.to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("same.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: b.to_string_lossy().to_string(),
+                    target: "service-worker".to_string(),
+                    output_name: Some("same.js".to_string()),
+                    hash: false,
+                },
+            ],
+        );
+        let err = bundler.build_internal(&dup_config).unwrap_err();
+        assert!(matches!(err, BundlerError::Transform(_)));
+        assert!(!out_dir.join("same.js").exists());
+
+        let traversal_config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![BundleEntrySpec {
+                entry: a.to_string_lossy().to_string(),
+                target: "service-worker".to_string(),
+                output_name: Some("../escape.js".to_string()),
+                hash: false,
+            }],
+        );
+        assert!(matches!(
+            bundler.build_internal(&traversal_config),
+            Err(BundlerError::Transform(_))
+        ));
     }
 
     #[test]

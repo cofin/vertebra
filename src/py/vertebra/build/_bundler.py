@@ -10,23 +10,43 @@ if TYPE_CHECKING:
     from vertebra._bundler import (
         BundleConfig,
         BundleDevConfig,
+        BundleEntrySpec,
         BundleOutput,
         Bundler,
         BundleResult,
         IsolatedDeclarationsGenerator,
+        JsTestCaseResult,
+        JsTestFileResult,
+        JsTestReport,
+        NpmInstallConfig,
+        NpmInstallResult,
+        NpmResolvedPackage,
         SourceWatcher,
+        install_npm_packages,
         minify_css,
+        read_js_lockfile,
+        run_js_tests,
     )
 
 __all__ = (
     "BundleConfig",
     "BundleDevConfig",
+    "BundleEntrySpec",
     "BundleOutput",
     "BundleResult",
     "Bundler",
     "IsolatedDeclarationsGenerator",
+    "JsTestCaseResult",
+    "JsTestFileResult",
+    "JsTestReport",
+    "NpmInstallConfig",
+    "NpmInstallResult",
+    "NpmResolvedPackage",
     "SourceWatcher",
+    "install_npm_packages",
     "minify_css",
+    "read_js_lockfile",
+    "run_js_tests",
 )
 
 _EXPORTS = frozenset(__all__)

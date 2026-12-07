@@ -6618,10 +6618,12 @@ dependencies = [
 name = "vertebra-bundler"
 version = "0.11.0"
 dependencies = [
+ "base64 0.22.1",
  "brotli",
  "criterion",
  "crossbeam-channel",
  "flate2",
+ "hex",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
@@ -6631,11 +6633,18 @@ dependencies = [
  "oxc_transformer",
  "pyo3",
  "pyo3-build-config",
+ "reqwest 0.13.5",
  "rolldown-notify",
  "rolldown-notify-debouncer-mini",
  "rquickjs",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zstd",
 ]
 

@@ -24,6 +24,15 @@ pub enum BundlerError {
     #[error("SSR pool exhausted — all workers busy")]
     PoolExhausted,
 
+    #[error("npm error: {0}")]
+    Npm(String),
+
+    #[error("Lockfile error: {0}")]
+    Lockfile(String),
+
+    #[error("JS test runner error: {0}")]
+    TestRunner(String),
+
     #[error("Lock poisoned: {0}")]
     Poisoned(&'static str),
 }

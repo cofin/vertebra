@@ -30,16 +30,27 @@ oxc_transformer = "0.155"
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 
-# QuickJS for SSR
-rquickjs = { version = "0.14", features = ["classes", "properties", "parallel"] }
+# QuickJS for SSR and JS test runner
+rquickjs = { version = "0.14", features = ["classes", "properties", "parallel", "loader"] }
 
 # Async runtime / channels
 crossbeam-channel = { workspace = true }
+tokio = { workspace = true }
 
-# Static asset precompression
+# Static asset precompression & npm tarball extraction
 brotli = "7.0"
 flate2 = { workspace = true }
+tar = { workspace = true }
 zstd = { workspace = true }
+
+# Native npm resolver, lockfiles & integrity verification
+base64 = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 # Utilities
 thiserror = { workspace = true }
