@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import types
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,10 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.cli import cli
+from vertebra.cli.errors import EXIT_CONFIG_ERROR
+from vertebra.framework import Vertebra
+from vertebra.framework.di import Provider
+from vertebra.framework.queues import QueueConfig, QueueService
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -169,3 +174,41 @@ def test_dev_configures_parent_logging(
 
     assert result.exit_code == 0, result.output
     assert dev_launch["logging"] == expected
+
+
+def test_dev_with_workers_preflight_rejects_app_without_queue_before_supervisor(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+) -> None:
+    """vtb dev --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
+    mod_name = "_vtb_test_dev_no_queue"
+    mod = types.ModuleType(mod_name)
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    result = runner.invoke(cli, ["dev", f"{mod_name}:app", "--with-workers", "--no-banner"])
+
+    assert result.exit_code == EXIT_CONFIG_ERROR, result.output
+    assert "env" not in dev_launch
+    assert "QueuePlugin" in result.output
+
+
+def test_dev_with_workers_preflight_accepts_di_registered_queue_service(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+) -> None:
+    """vtb dev --with-workers proceeds to run_supervisor when QueueService is registered via DI."""
+    qs = QueueService(QueueConfig(backend_url="memory://"))
+    mod_name = "_vtb_test_dev_di_queue"
+    mod = types.ModuleType(mod_name)
+    mod.__dict__["app"] = Vertebra(
+        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
+    )
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    result = runner.invoke(cli, ["dev", f"{mod_name}:app", "--with-workers", "--no-banner"])
+
+    assert result.exit_code == 0, result.output
+    assert dev_launch["env"]["VERTEBRA_WITH_WORKERS"] == "1"

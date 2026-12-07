@@ -13,8 +13,11 @@ from click.testing import CliRunner
 
 from vertebra.cli.run import run
 from vertebra.cli.workers import workers
+from vertebra.framework import Vertebra
+from vertebra.framework.di import Provider
 from vertebra.framework.queues import (
     LaneConfig,
+    QueueConfig,
     QueueService,
     WorkerRunner,
 )
@@ -256,3 +259,80 @@ def test_resolve_queue_service_rejects_missing_or_invalid_targets(bad_target: An
     """WorkerRunner.resolve_queue_service raises ImproperConfigurationError for missing or wrong-typed bindings."""
     with pytest.raises(ImproperConfigurationError, match="vertebra_queue_service"):
         WorkerRunner.resolve_queue_service(bad_target)
+
+
+def test_resolve_queue_service_missing_error_mentions_state_key_and_queue_plugin() -> None:
+    """Missing QueueService error cites both vertebra_queue_service and QueuePlugin."""
+    app = Vertebra()
+    with pytest.raises(ImproperConfigurationError) as exc_info:
+        WorkerRunner.resolve_queue_service(app)
+    message = str(exc_info.value)
+    assert QUEUE_SERVICE_STATE_KEY in message
+    assert "QueuePlugin" in message
+
+
+def test_resolve_queue_service_from_di_type_and_named_keys() -> None:
+    """WorkerRunner.resolve_queue_service resolves app-scoped QueueService registered only in DI."""
+    type_svc = QueueService(QueueConfig(backend_url="memory://"))
+    app_by_type = Vertebra(
+        dependencies={QueueService: Provider.value(type_svc, key=QueueService, scope="app")},
+    )
+    assert QUEUE_SERVICE_STATE_KEY not in app_by_type.state
+    assert WorkerRunner.resolve_queue_service(app_by_type) is type_svc
+
+    named_svc = QueueService(QueueConfig(backend_url="memory://"))
+    app_by_name = Vertebra(
+        dependencies={"queue_service": Provider.value(named_svc, key="queue_service", scope="app")},
+    )
+    assert QUEUE_SERVICE_STATE_KEY not in app_by_name.state
+    assert WorkerRunner.resolve_queue_service(app_by_name) is named_svc
+
+    app_both = Vertebra(
+        dependencies={
+            QueueService: Provider.value(type_svc, key=QueueService, scope="app"),
+            "queue_service": Provider.value(named_svc, key="queue_service", scope="app"),
+        },
+    )
+    assert WorkerRunner.resolve_queue_service(app_both) is type_svc
+
+    state_svc = QueueService(QueueConfig(backend_url="memory://"))
+    app_state_priority = Vertebra(
+        state={QUEUE_SERVICE_STATE_KEY: state_svc},
+        dependencies={QueueService: Provider.value(type_svc, key=QueueService, scope="app")},
+    )
+    assert WorkerRunner.resolve_queue_service(app_state_priority) is state_svc
+
+
+@pytest.mark.parametrize("scope", ["request", "handler"])
+def test_resolve_queue_service_rejects_non_app_scoped_di_provider(scope: str) -> None:
+    """Non-app-scoped DI QueueService providers raise ImproperConfigurationError."""
+    svc = QueueService(QueueConfig(backend_url="memory://"))
+    app = Vertebra(
+        dependencies={QueueService: Provider.value(svc, key=QueueService, scope=scope)},
+    )
+    with pytest.raises(ImproperConfigurationError, match="app-scoped"):
+        WorkerRunner.resolve_queue_service(app)
+
+
+def test_resolve_queue_service_rejects_async_di_provider() -> None:
+    """Async app-scoped DI QueueService providers raise ImproperConfigurationError."""
+    svc = QueueService(QueueConfig(backend_url="memory://"))
+
+    async def provide_queue() -> QueueService:
+        return svc
+
+    app = Vertebra(
+        dependencies={QueueService: Provider(provide_queue, key=QueueService, scope="app")},
+    )
+    with pytest.raises(ImproperConfigurationError, match="QueuePlugin"):
+        WorkerRunner.resolve_queue_service(app)
+
+
+@pytest.mark.parametrize("dep_key", [QueueService, "queue_service"])
+def test_resolve_queue_service_rejects_wrong_type_di_provider(dep_key: Any) -> None:
+    """App-scoped DI providers returning a non-QueueService raise ImproperConfigurationError."""
+    app = Vertebra(
+        dependencies={dep_key: Provider.value("not-a-queue-service", key=dep_key, scope="app")},
+    )
+    with pytest.raises(ImproperConfigurationError, match="expected QueueService"):
+        WorkerRunner.resolve_queue_service(app)
