@@ -47,7 +47,6 @@ from vertebra.server._fastpath_core import (
     step_coro_sync,
     unregister_fastpath_provider,
 )
-from vertebra.typing import Empty
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -163,8 +162,8 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
             self.headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_hdrs}
 
         async def body(self) -> bytes:
-            conn_state: Any = ScopeState.from_scope(self.scope)
-            if conn_state.body is not Empty and conn_state.body is not None:
+            conn_state = ScopeState.from_scope(self.scope)
+            if isinstance(conn_state.body, (bytes, bytearray, memoryview)):
                 return bytes(conn_state.body)
             msg = await self._receive()
             return bytes(msg.get("body", b""))
