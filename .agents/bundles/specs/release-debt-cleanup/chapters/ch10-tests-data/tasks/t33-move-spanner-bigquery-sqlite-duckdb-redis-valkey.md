@@ -6,7 +6,7 @@ title: "Split Spanner, BigQuery, SQLite, DuckDB, and Redis/Valkey tests"
 description: "Move and split Spanner, BigQuery, SQLite, DuckDB, and Redis/Valkey db tests into mirrored engine directories and update Makefile targets."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -76,13 +76,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 538a806a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Spanner, BigQuery, SQLite, DuckDB, Redis/Valkey moved/split + Makefile updated; 9187 collected, 930 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T06:55:00Z"
+commit: 538a806a
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

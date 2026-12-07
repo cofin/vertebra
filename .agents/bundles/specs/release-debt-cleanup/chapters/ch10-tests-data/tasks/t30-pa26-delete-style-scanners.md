@@ -6,7 +6,7 @@ title: "Delete style and tombstone source scanners"
 description: "Remove the PA-26 candidate scanners from the two import-boundary files and keep the import-boundary gates."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 7115d99d
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-26 style and tombstone source scanners removed + CHANGELOG entry; 213 passed; pre-move baseline 9187 locked"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T06:55:00Z"
+commit: 7115d99d
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

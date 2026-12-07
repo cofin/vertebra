@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Database and Extension Tests"
 description: "Delete tombstone, structure-pin, and private-detail tests, parametrize twins, share doubles, and move src/py/tests/unit/{db,extensions}/ into a layout that mirrors the source packages."
 status: stable
-state: planned
+state: active
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -18,11 +18,11 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-current_task: ch10-tests-data:t01
-last_verified_checkpoint: null
+current_task: ch10-tests-data:t50
+last_verified_checkpoint: 4e0a8876
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
+updated_at: "2026-12-07T06:55:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
@@ -204,36 +204,36 @@ Three misplaced files leave `extensions/`: `test_codegen_suite.py` to `unit/buil
 
 ## 5. Implementation Plan
 
-- [ ] ch10-tests-data:t01 — Delete db tombstone and structure-pin tests (tasks/t01-db-pins.md)
-- [ ] ch10-tests-data:t02 — Delete SQLSpec tombstone and structure-pin tests (tasks/t02-sqlspec-pins.md)
-- [ ] ch10-tests-data:t03 — Delete data-plane and host-framework extension tombstones and pins (tasks/t03-extension-pins.md)
-- [ ] ch10-tests-data:t08 — Replace SQLSpec cache-hit executor identity pins (tasks/t08-sqlspec-private-pins.md)
-- [ ] ch10-tests-data:t09 — Replace broker lease private-detail pins (tasks/t09-lease-private-pins.md)
-- [ ] ch10-tests-data:t10 — Remove tests of deleted defensive branches (tasks/t10-defensive-branch-residue.md)
-- [ ] ch10-tests-data:t11 — Replace wall-clock waits in db tests (tasks/t11-db-wallclock-waits.md)
-- [ ] ch10-tests-data:t12 — Fix fixed SHM name and extension waits (tasks/t12-ext-shm-name-and-waits.md)
-- [ ] ch10-tests-data:t13 — Hoist shared db doubles into one module (tasks/t13-shared-db-doubles.md)
-- [ ] ch10-tests-data:t14 — Move engine doubles out of test modules (tasks/t14-engine-doubles-out-of-tests.md)
-- [ ] ch10-tests-data:t15 — Hoist shared SQLSpec doubles into one module (tasks/t15-sqlspec-doubles.md)
-- [ ] ch10-tests-data:t16 — Share one pipeline exit contract across engines (tasks/t16-pipeline-exit-contract.md)
-- [ ] ch10-tests-data:t17 — Parametrize relational and cloud db twin tests (tasks/t17-twins-db-relational-cloud.md)
-- [ ] ch10-tests-data:t18 — Parametrize Postgres, Redis, and Valkey twin tests (tasks/t18-twins-db-postgres-redis-valkey.md)
-- [ ] ch10-tests-data:t19 — Parametrize SQLSpec and extension twin tests (tasks/t19-twins-extensions.md)
-- [ ] ch10-tests-data:t25 — Share SQLSpec adapter registration and error contracts (tasks/t25-adapter-contract-registry.md)
-- [ ] ch10-tests-data:t26 — Share SQLSpec ADK store and reconcile contracts (tasks/t26-adapter-contract-adk-reconcile.md)
-- [ ] ch10-tests-data:t27 — Rename ticket and version labels in tests (tasks/t27-stale-test-labels.md)
-- [ ] ch10-tests-data:t28 — Collect db source scanners into one file (tasks/t28-collect-db-scanners.md)
-- [ ] ch10-tests-data:t29 — Collect extension source scanners into one file (tasks/t29-collect-ext-scanners.md)
-- [ ] ch10-tests-data:t30 — Delete style and tombstone source scanners (tasks/t30-pa26-delete-style-scanners.md)
-- [ ] ch10-tests-data:t31 — Move and split Postgres doubles and test files (tasks/t31-move-postgres.md)
-- [ ] ch10-tests-data:t32 — Split Oracle, MySQL, and MSSQL tests into engine directories (tasks/t32-move-oracle-mysql-mssql.md)
-- [ ] ch10-tests-data:t33 — Split Spanner, BigQuery, SQLite, DuckDB, and Redis/Valkey tests (tasks/t33-move-spanner-bigquery-sqlite-duckdb-redis-valkey.md)
-- [ ] ch10-tests-data:t34 — Move db core, dialer, DB-API, and broker tests (tasks/t34-move-db-core-dialers-dbapi-broker.md)
-- [ ] ch10-tests-data:t35 — Split SQLSpec adapter and core test files (tasks/t35-move-sqlspec.md)
-- [ ] ch10-tests-data:t36 — Split SQLAlchemy, alchemy, storage, GCP, and drop-in tests (tasks/t36-move-sqlalchemy-alchemy-gcp-dropin.md)
-- [ ] ch10-tests-data:t37 — Move host-framework tests and misplaced files (tasks/t37-move-host-frameworks-misplaced.md)
-- [ ] ch10-tests-data:t49 — Verify native-drivers-expansion alignment to the engine layout (tasks/t49-native-drivers-test-paths.md)
-- [ ] ch10-tests-data:t50 — Document the db and extension test layout (tasks/t50-docs-test-layout.md)
+- [x] [215d1369] ch10-tests-data:t01 — Delete db tombstone and structure-pin tests (tasks/t01-db-pins.md)
+- [x] [58e36e11] ch10-tests-data:t02 — Delete SQLSpec tombstone and structure-pin tests (tasks/t02-sqlspec-pins.md)
+- [x] [25e950d2] ch10-tests-data:t03 — Delete data-plane and host-framework extension tombstones and pins (tasks/t03-extension-pins.md)
+- [x] [4fdf7dd0] ch10-tests-data:t08 — Replace SQLSpec cache-hit executor identity pins (tasks/t08-sqlspec-private-pins.md)
+- [x] [50cda042] ch10-tests-data:t09 — Replace broker lease private-detail pins (tasks/t09-lease-private-pins.md)
+- [x] [50cda042] ch10-tests-data:t10 — Remove tests of deleted defensive branches (tasks/t10-defensive-branch-residue.md)
+- [x] [c9a2ea9f] ch10-tests-data:t11 — Replace wall-clock waits in db tests (tasks/t11-db-wallclock-waits.md)
+- [x] [f75c54fe] ch10-tests-data:t12 — Fix fixed SHM name and extension waits (tasks/t12-ext-shm-name-and-waits.md)
+- [x] [42dc1fc9] ch10-tests-data:t13 — Hoist shared db doubles into one module (tasks/t13-shared-db-doubles.md)
+- [x] [72151e7a] ch10-tests-data:t14 — Move engine doubles out of test modules (tasks/t14-engine-doubles-out-of-tests.md)
+- [x] [f2164e4a] ch10-tests-data:t15 — Hoist shared SQLSpec doubles into one module (tasks/t15-sqlspec-doubles.md)
+- [x] [fbc0d59b] ch10-tests-data:t16 — Share one pipeline exit contract across engines (tasks/t16-pipeline-exit-contract.md)
+- [x] [249b86d1] ch10-tests-data:t17 — Parametrize relational and cloud db twin tests (tasks/t17-twins-db-relational-cloud.md)
+- [x] [b906b97e] ch10-tests-data:t18 — Parametrize Postgres, Redis, and Valkey twin tests (tasks/t18-twins-db-postgres-redis-valkey.md)
+- [x] [755b1b61] ch10-tests-data:t19 — Parametrize SQLSpec and extension twin tests (tasks/t19-twins-extensions.md)
+- [x] [e72cb33f] ch10-tests-data:t25 — Share SQLSpec adapter registration and error contracts (tasks/t25-adapter-contract-registry.md)
+- [x] [67ee7939] ch10-tests-data:t26 — Share SQLSpec ADK store and reconcile contracts (tasks/t26-adapter-contract-adk-reconcile.md)
+- [x] [4cea6b39] ch10-tests-data:t27 — Rename ticket and version labels in tests (tasks/t27-stale-test-labels.md)
+- [x] [ce5c66ff] ch10-tests-data:t28 — Collect db source scanners into one file (tasks/t28-collect-db-scanners.md)
+- [x] [62d428c0] ch10-tests-data:t29 — Collect extension source scanners into one file (tasks/t29-collect-ext-scanners.md)
+- [x] [7115d99d] ch10-tests-data:t30 — Delete style and tombstone source scanners (tasks/t30-pa26-delete-style-scanners.md)
+- [x] [376da801] ch10-tests-data:t31 — Move and split Postgres doubles and test files (tasks/t31-move-postgres.md)
+- [x] [96866faf] ch10-tests-data:t32 — Split Oracle, MySQL, and MSSQL tests into engine directories (tasks/t32-move-oracle-mysql-mssql.md)
+- [x] [538a806a] ch10-tests-data:t33 — Split Spanner, BigQuery, SQLite, DuckDB, and Redis/Valkey tests (tasks/t33-move-spanner-bigquery-sqlite-duckdb-redis-valkey.md)
+- [x] [c9781388] ch10-tests-data:t34 — Move db core, dialer, DB-API, and broker tests (tasks/t34-move-db-core-dialers-dbapi-broker.md)
+- [x] [4b7a0882] ch10-tests-data:t35 — Split SQLSpec adapter and core test files (tasks/t35-move-sqlspec.md)
+- [x] [94421fea] ch10-tests-data:t36 — Split SQLAlchemy, alchemy, storage, GCP, and drop-in tests (tasks/t36-move-sqlalchemy-alchemy-gcp-dropin.md)
+- [x] [77fe92be] ch10-tests-data:t37 — Move host-framework tests and misplaced files (tasks/t37-move-host-frameworks-misplaced.md)
+- [x] [77fe92be] ch10-tests-data:t49 — Verify native-drivers-expansion alignment to the engine layout (tasks/t49-native-drivers-test-paths.md)
+- [x] [4e0a8876] ch10-tests-data:t50 — Document the db and extension test layout (tasks/t50-docs-test-layout.md)
 
 ### Execution Order
 
@@ -266,7 +266,7 @@ Each task adds its own targeted `pytest ... -q --tb=short -n auto` command. The 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned with 30 pending tasks (`0` blocked, `0` deferred); none has started. PA-26 is approved and `t30` is pending. Execution waits for `ch03-data-plane`, `ch04-db-adapters`, `ch05-sqlspec`, and `ch06-host-frameworks` to complete.
+All 30 tasks are complete (`0` pending, `0` blocked, `0` deferred) and verified at `4e0a8876` (`9,187` collected tests preserved across all move batches: `9,148` under `db/` + `extensions/` and `39` in the four relocated files; Fast Chapter Gate, strict `mypy` across 180 files, and `review_setup validate` green). Awaiting dual independent review (`code-reviewer` + `quality-reviewer`) before closeout.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R1-R9 and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-db-extensions.md` — Scout audit of database and extension tests.

@@ -6,7 +6,7 @@ title: "Hoist shared SQLSpec doubles into one module"
 description: "Create tests/unit/extensions/sqlspec/_doubles.py with cursor, stream, pool, and bind-connection doubles."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -49,13 +49,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: f2164e4a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Shared extensions/sqlspec/_doubles.py extracted; 1498 passed; 0 test-to-test imports"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T06:55:00Z"
+commit: f2164e4a
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

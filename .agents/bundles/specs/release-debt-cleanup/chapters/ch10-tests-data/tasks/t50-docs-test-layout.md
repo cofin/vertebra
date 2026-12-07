@@ -6,7 +6,7 @@ title: "Document the db and extension test layout"
 description: "Describe the per-engine test layout in the test matrix and sweep for stale references."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -31,13 +31,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 4e0a8876
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Documented mirrored db/extension layout in polyglot-test-matrix.md and testing/index.md; 0 missing test paths; Fast Chapter Gate + strict mypy (180 files) green"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T06:55:00Z"
+commit: 4e0a8876
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
