@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 
 import pyarrow as pa
 
+from tests.unit.db._doubles import CountingAwaitable
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.postgres.binds import compile_postgres_binds
 from vertebra.db.adapters.postgres.types import (
@@ -28,6 +29,10 @@ from vertebra.db.adapters.postgres.types import (
 )
 
 __all__ = (
+    "CountingAsyncClient",
+    "CountingAsyncPool",
+    "CountingSyncClient",
+    "CountingSyncPool",
     "FakeAsyncPostgresArrowStream",
     "FakeAsyncPostgresClient",
     "FakeAsyncPostgresCopyIn",
@@ -1857,3 +1862,450 @@ class FakeDirectClientFactory:
         client = FakeAsyncPostgresClient(self.cluster, release_hook=None, client_kwargs=kwargs)
         self.opened_clients.append(client)
         return client
+
+
+class CountingSyncClient(FakeSyncPostgresClient):
+    """Sync client double recording single-call and cursor invocations."""
+
+    def __init__(self, cluster: FakePostgresCluster, *, release_hook: Any = None) -> None:
+        super().__init__(cluster, release_hook=release_hook)
+        self.calls: list[str] = []
+        self._in_single_call = False
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Record external cursor creation and delegate to the parent client."""
+        if not self._in_single_call:
+            self.calls.append("cursor")
+        return super().cursor(lazy_begin=lazy_begin)
+
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Record a fetch_rows call and delegate to the parent client."""
+        self.calls.append("fetch_rows")
+        self._in_single_call = True
+        try:
+            return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Record a fetch_dicts call and delegate to the parent client."""
+        self.calls.append("fetch_dicts")
+        self._in_single_call = True
+        try:
+            return super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a fetch_value call and delegate to the parent client."""
+        self.calls.append("fetch_value")
+        self._in_single_call = True
+        try:
+            return super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, None]:
+        """Record an execute_dml call and delegate to the parent client."""
+        self.calls.append("execute_dml")
+        self._in_single_call = True
+        try:
+            return super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+
+class CountingSyncPool(FakeSyncPostgresPool):
+    """Sync pool double recording direct single-call, cursor, and acquire invocations."""
+
+    def __init__(
+        self,
+        cluster: FakePostgresCluster,
+        *,
+        max_size: int = 4,
+        cursor_wrapper: Callable[[Any], Any] | None = None,
+    ) -> None:
+        super().__init__(cluster, max_size=max_size)
+        self.calls: list[str] = []
+        self.recorded_calls: list[tuple[str, str, Any, Sequence[int] | None, float | None]] = []
+        self.clients: list[CountingSyncClient] = []
+        self._in_single_call = False
+        self._cursor_wrapper = cursor_wrapper
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Record external cursor creation and optionally wrap the returned cursor."""
+        if not self._in_single_call:
+            self.calls.append("cursor")
+        cur = super().cursor(lazy_begin=lazy_begin)
+        return self._cursor_wrapper(cur) if self._cursor_wrapper is not None else cur
+
+    def acquire(self) -> CountingSyncClient:
+        """Record external client checkout and return a counting sync client."""
+        if not self._in_single_call:
+            self.calls.append("acquire")
+        if self.closed:
+            msg = "FakeSyncPostgresPool is closed"
+            raise InterfaceError(msg)
+        if self.idle:
+            client = self.idle.pop()
+            assert isinstance(client, CountingSyncClient)
+            client.closed = False
+            self.active.append(client)
+            return client
+        if len(self.active) >= self.max_size:
+            msg = "FakeSyncPostgresPool capacity exhausted"
+            raise PoolExhaustedError(msg)
+        client = CountingSyncClient(self.cluster, release_hook=self._release_client)
+        self.active.append(client)
+        self.clients.append(client)
+        return client
+
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Record a pool fetch_rows call and delegate to the parent pool."""
+        self.calls.append("fetch_rows")
+        self.recorded_calls.append(("fetch_rows", sql, params, parameter_oids, timeout))
+        self._in_single_call = True
+        try:
+            return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Record a pool fetch_dicts call and delegate to the parent pool."""
+        self.calls.append("fetch_dicts")
+        self.recorded_calls.append(("fetch_dicts", sql, params, parameter_oids, timeout))
+        self._in_single_call = True
+        try:
+            return super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a pool fetch_value call and delegate to the parent pool."""
+        self.calls.append("fetch_value")
+        self.recorded_calls.append(("fetch_value", sql, params, parameter_oids, timeout))
+        self._in_single_call = True
+        try:
+            return super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, None]:
+        """Record a pool execute_dml call and delegate to the parent pool."""
+        self.calls.append("execute_dml")
+        self.recorded_calls.append(("execute_dml", sql, params, parameter_oids, timeout))
+        self._in_single_call = True
+        try:
+            return super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        finally:
+            self._in_single_call = False
+
+
+class CountingAsyncClient(FakeAsyncPostgresClient):
+    """Async client double recording single-call invocations and counting awaits."""
+
+    def __init__(
+        self,
+        cluster: FakePostgresCluster,
+        *,
+        await_counter: list[int],
+        release_hook: Any = None,
+    ) -> None:
+        super().__init__(cluster, release_hook=release_hook)
+        self.calls: list[str] = []
+        self.await_counter = await_counter
+        self.last_awaitable: CountingAwaitable | None = None
+        self._single_call_depth = 0
+
+    def _enter_single_call(self) -> None:
+        self._single_call_depth += 1
+
+    def _exit_single_call(self) -> None:
+        self._single_call_depth -= 1
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Record external cursor creation and delegate to the parent client."""
+        if self._single_call_depth == 0:
+            self.calls.append("cursor")
+        return super().cursor(lazy_begin=lazy_begin)
+
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a fetch_rows call and return a counting awaitable."""
+        self.calls.append("fetch_rows")
+        awaitable = CountingAwaitable(
+            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a fetch_dicts call and return a counting awaitable."""
+        self.calls.append("fetch_dicts")
+        awaitable = CountingAwaitable(
+            super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a fetch_value call and return a counting awaitable."""
+        self.calls.append("fetch_value")
+        awaitable = CountingAwaitable(
+            super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record an execute_dml call and return a counting awaitable."""
+        self.calls.append("execute_dml")
+        awaitable = CountingAwaitable(
+            super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+
+class CountingAsyncPool(FakeAsyncPostgresPool):
+    """Async pool double recording direct single-call, cursor, acquire, and await counts."""
+
+    def __init__(
+        self,
+        cluster: FakePostgresCluster,
+        *,
+        max_size: int = 4,
+        cursor_wrapper: Callable[[Any], Any] | None = None,
+    ) -> None:
+        super().__init__(cluster, max_size=max_size)
+        self.calls: list[str] = []
+        self.recorded_calls: list[tuple[str, str, Any, Sequence[int] | None, float | None]] = []
+        self.await_counter: list[int] = [0]
+        self.clients: list[CountingAsyncClient] = []
+        self.last_awaitable: CountingAwaitable | None = None
+        self._single_call_depth = 0
+        self._cursor_wrapper = cursor_wrapper
+
+    @property
+    def await_count(self) -> int:
+        """Return the number of counted awaits executed through this pool or its clients."""
+        return self.await_counter[0]
+
+    def reset_counts(self) -> None:
+        """Clear recorded call names and reset the shared await counter."""
+        self.calls.clear()
+        self.await_counter[0] = 0
+
+    def _enter_single_call(self) -> None:
+        self._single_call_depth += 1
+
+    def _exit_single_call(self) -> None:
+        self._single_call_depth -= 1
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Record external cursor creation and optionally wrap the returned cursor."""
+        if self._single_call_depth == 0:
+            self.calls.append("cursor")
+        cur = super().cursor(lazy_begin=lazy_begin)
+        return self._cursor_wrapper(cur) if self._cursor_wrapper is not None else cur
+
+    async def acquire(self) -> CountingAsyncClient:
+        """Record external client checkout and return a counting async client."""
+        if self._single_call_depth == 0:
+            self.calls.append("acquire")
+        if self.closed:
+            msg = "FakeAsyncPostgresPool is closed"
+            raise InterfaceError(msg)
+        self.acquire_calls += 1
+        if self.idle:
+            client = self.idle.pop()
+            assert isinstance(client, CountingAsyncClient)
+            client.closed = False
+            self.active.append(client)
+            return client
+        if len(self.active) >= self.max_size:
+            msg = "FakeAsyncPostgresPool capacity exhausted"
+            raise PoolExhaustedError(msg)
+        client = CountingAsyncClient(
+            self.cluster,
+            await_counter=self.await_counter,
+            release_hook=self._release_client,
+        )
+        self.active.append(client)
+        self.clients.append(client)
+        return client
+
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a pool fetch_rows call and return a counting awaitable."""
+        self.calls.append("fetch_rows")
+        self.recorded_calls.append(("fetch_rows", sql, params, parameter_oids, timeout))
+        awaitable = CountingAwaitable(
+            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a pool fetch_dicts call and return a counting awaitable."""
+        self.calls.append("fetch_dicts")
+        self.recorded_calls.append(("fetch_dicts", sql, params, parameter_oids, timeout))
+        awaitable = CountingAwaitable(
+            super().fetch_dicts(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a pool fetch_value call and return a counting awaitable."""
+        self.calls.append("fetch_value")
+        self.recorded_calls.append(("fetch_value", sql, params, parameter_oids, timeout))
+        awaitable = CountingAwaitable(
+            super().fetch_value(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a pool execute_dml call and return a counting awaitable."""
+        self.calls.append("execute_dml")
+        self.recorded_calls.append(("execute_dml", sql, params, parameter_oids, timeout))
+        awaitable = CountingAwaitable(
+            super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable

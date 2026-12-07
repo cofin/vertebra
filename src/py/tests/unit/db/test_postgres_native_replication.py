@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.unit.db.postgres_notification_harness import _DrainerController
 from vertebra._postgres import (
     AsyncPostgresClient,
     AsyncPostgresPool,
@@ -251,68 +252,6 @@ def _pgoutput_message(
 def _pgoutput_commit(flags: int, commit_lsn: int, commit_end_lsn: int, commit_ts_us: int) -> bytes:
     """Encode a pgoutput Commit ('C') payload."""
     return b"C" + struct.pack("!BQQq", flags, commit_lsn, commit_end_lsn, commit_ts_us)
-
-
-class _DrainerController:
-    """Deterministic pause/inspect/resume controller for loop._vertebra_postgres_completion_drainer."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Install add_reader wrapper on loop to capture the Postgres completion drainer fd."""
-        self._loop = loop
-        self._fd: int | None = None
-        self._callback: Callable[..., Any] | None = None
-        self._args: tuple[Any, ...] = ()
-        self._paused = False
-        orig_add_reader = loop.add_reader
-
-        def _wrapped_add_reader(fd: Any, callback: Callable[..., Any], *args: Any) -> None:
-            if type(callback).__name__ in ("_DbCompletionDrainer", "_RustCompletionDrainer") and self._fd is None:
-                self._fd = int(fd)
-                self._callback = callback
-                self._args = args
-            orig_add_reader(fd, callback, *args)
-
-        self._orig_add_reader = orig_add_reader
-        loop_any: Any = loop
-        loop_any.add_reader = _wrapped_add_reader
-
-    def pause(self) -> None:
-        """Detach the completion drainer fd from the event loop selector while keeping the ring live."""
-        assert self._fd is not None
-        if not self._paused:
-            self._loop.remove_reader(self._fd)
-            self._paused = True
-
-    def resume(self) -> None:
-        """Re-register the completion drainer fd on the event loop selector if paused."""
-        if self._paused and self._fd is not None and self._callback is not None:
-            self._orig_add_reader(self._fd, self._callback, *self._args)
-            self._paused = False
-
-    def drain_once(self) -> None:
-        """Synchronously invoke the captured _DbCompletionDrainer callback once."""
-        assert self._callback is not None
-        self._callback(*self._args)
-
-    async def wait_until_signaled(self, *, timeout: float) -> bool:
-        """Await readability of the paused completion eventfd without consuming it."""
-        if self._fd is None:
-            return False
-        ready = asyncio.Event()
-        fd = self._fd
-
-        def _on_readable() -> None:
-            self._loop.remove_reader(fd)
-            ready.set()
-
-        self._orig_add_reader(fd, _on_readable)
-        try:
-            await asyncio.wait_for(ready.wait(), timeout=timeout)
-            return True
-        except TimeoutError:
-            return False
-        finally:
-            self._loop.remove_reader(fd)
 
 
 @dataclass

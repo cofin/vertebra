@@ -15,7 +15,13 @@ from sqlspec.core.parameters import ParameterStyle, TypedParameter
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import UniqueViolationError
 
-from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.db.postgres_ports import (
+    CountingAsyncPool,
+    CountingSyncPool,
+    FakeAsyncPostgresPool,
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
@@ -926,12 +932,10 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             await self._inner.close()
 
     if asynchronous:
-
-        class _CountingAsyncPool(FakeAsyncPostgresPool):
-            def cursor(self, *, lazy_begin: bool = False) -> Any:
-                return _AsyncCountingCursor(super().cursor(lazy_begin=lazy_begin))
-
-        native_async = AsyncPostgreSQLDriver(cfg, pool=_CountingAsyncPool(cluster))
+        native_async = AsyncPostgreSQLDriver(
+            cfg,
+            pool=CountingAsyncPool(cluster, cursor_wrapper=_AsyncCountingCursor),
+        )
         adapter_async = PostgresAsyncDriver(
             native_async,
             statement_config=PostgresAsyncConfig(cfg).statement_config,
@@ -981,11 +985,10 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             await native_async.close()
         return
 
-    class _CountingSyncPool(FakeSyncPostgresPool):
-        def cursor(self, *, lazy_begin: bool = False) -> Any:
-            return _SyncCountingCursor(super().cursor(lazy_begin=lazy_begin))
-
-    native_sync = SyncPostgreSQLDriver(cfg, pool=_CountingSyncPool(cluster))
+    native_sync = SyncPostgreSQLDriver(
+        cfg,
+        pool=CountingSyncPool(cluster, cursor_wrapper=_SyncCountingCursor),
+    )
     adapter_sync = PostgresSyncDriver(
         native_sync,
         statement_config=PostgresSyncConfig(cfg).statement_config,

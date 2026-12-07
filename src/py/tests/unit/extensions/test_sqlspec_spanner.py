@@ -25,7 +25,11 @@ from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
-from tests.unit.db.test_spanner import FakeAsyncSpannerClient, FakeSpannerClient
+from tests.unit.db.adapters.spanner._doubles import (
+    ClosableFakeSpannerClient,
+    FakeAsyncSpannerClient,
+    FakeSpannerClient,
+)
 from vertebra.db import NotSupportedError
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver
 from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
@@ -66,15 +70,6 @@ from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig
 from vertebra.typing import ImproperConfigurationError
 
 
-class _ClosableFakeSpannerClient(FakeSpannerClient):
-    """FakeSpannerClient implementing SyncSpannerClientProtocol.close."""
-
-    __slots__ = ()
-
-    def close(self) -> None:
-        return None
-
-
 class _ClosableFakeAsyncSpannerClient(FakeAsyncSpannerClient):
     """FakeAsyncSpannerClient implementing AsyncSpannerClientProtocol.close."""
 
@@ -92,7 +87,7 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
             instance_id="test-inst",
             database_id="sqlspec-sync-db",
         ),
-        client=_ClosableFakeSpannerClient(),
+        client=ClosableFakeSpannerClient(),
     )
     config = SpannerSyncConfig(
         project_id="test-proj",
@@ -206,7 +201,7 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
     shim.close()
 
 
-class _StoreFakeSpannerClient(_ClosableFakeSpannerClient):
+class _StoreFakeSpannerClient(ClosableFakeSpannerClient):
     """FakeSpannerClient extended with Spanner JSON, ScaNN, FTS, and MERGE shims for SQLite."""
 
     def __init__(self) -> None:
@@ -529,7 +524,7 @@ async def test_spanner_async_config_and_async_stores() -> None:
     assert await eq.ack(evt["event_id"]) is True
 
 
-class _ArrowOptionsSpannerClient(_ClosableFakeSpannerClient):
+class _ArrowOptionsSpannerClient(ClosableFakeSpannerClient):
     """External Spanner client port recording partition and staleness options."""
 
     def __init__(self) -> None:
@@ -845,7 +840,7 @@ async def test_spanner_async_stores_offload_sync_driver_calls_off_event_loop() -
 @pytest.mark.anyio
 async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
     """SQLSpec sync and async Spanner drivers reject max_commit_delay_ms on batch_write."""
-    sync_backing = _ClosableFakeSpannerClient()
+    sync_backing = ClosableFakeSpannerClient()
     sync_core = SyncSpannerDriver(SpannerConfig(), client=sync_backing)
     async_core = AsyncSpannerDriver(SpannerConfig(), client=_ClosableFakeAsyncSpannerClient(sync_backing))
     sync_cfg = SpannerSyncConfig(sync_core.config, connection_instance=sync_core)
@@ -867,7 +862,7 @@ async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None
 @pytest.mark.anyio
 async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence() -> None:
     """provide_session begins/commits/rolls back RW transactions, defaults transaction=False to autocommit, and prioritizes active_snapshot."""
-    fake_client = _ClosableFakeSpannerClient()
+    fake_client = ClosableFakeSpannerClient()
     sync_core = SyncSpannerDriver(
         SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="tx-lifecycle-db"),
         client=fake_client,
@@ -966,7 +961,7 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
     assert async_cfg._cached_core is None
     assert async_cfg._cached_sync_core is None
 
-    class _BrokenSpannerClient(_ClosableFakeSpannerClient):
+    class _BrokenSpannerClient(ClosableFakeSpannerClient):
         def query(
             self,
             sql: str,
@@ -1321,7 +1316,7 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
 ) -> None:
     """Verify GoogleSQL and Spangres SQL ranking builders and missing-table empty returns."""
 
-    class _MissingTableClient(_ClosableFakeSpannerClient):
+    class _MissingTableClient(ClosableFakeSpannerClient):
         def query(
             self,
             sql: str,

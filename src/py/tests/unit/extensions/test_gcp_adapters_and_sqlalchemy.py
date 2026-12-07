@@ -28,7 +28,11 @@ from sqlalchemy.schema import CreateTable
 import vertebra._bigquery as bigquery_native
 import vertebra._spanner as spanner_native
 import vertebra.agent as vertebra_agent
-from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
+from tests.unit.db.adapters.spanner._doubles import (
+    ClosableFakeSpannerClient,
+    FakeAsyncReadWriteTransaction,
+    FakeAsyncSpannerCursor,
+)
 from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request, SyncGcpTokenCache
@@ -422,15 +426,6 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
     assert s1 is s2 is s3 is s4 is s5
 
 
-class _ClosableFakeSpannerClient(FakeSpannerClient):
-    """FakeSpannerClient implementing SyncSpannerClientProtocol.close."""
-
-    __slots__ = ()
-
-    def close(self) -> None:
-        return None
-
-
 class _BigQueryToolClient:
     """BigQuery wire port recording requests made by the real adapter."""
 
@@ -784,7 +779,7 @@ class _AsyncBigQueryToolClient:
         self.client.close()
 
 
-class _SpannerToolClient(_ClosableFakeSpannerClient):
+class _SpannerToolClient(ClosableFakeSpannerClient):
     """Spanner wire port recording read-only snapshot bounds and queries."""
 
     def __init__(self) -> None:
@@ -970,7 +965,7 @@ async def test_governed_mcp_and_a2a_gcp_database_tools() -> None:
             database_id="orders-db",
             endpoint="http://localhost:9010",
         ),
-        client=_ClosableFakeSpannerClient(),
+        client=ClosableFakeSpannerClient(),
     )
     spanner_driver.update_ddl(["CREATE TABLE orders (id INT64 NOT NULL, status STRING(32)) PRIMARY KEY (id)"])
     tools = build_tools(BigQueryToolProvider(bq_driver, maximum_bytes_billed=1_000), confirmation_gate=gate)
@@ -1050,7 +1045,7 @@ def gcp_database_tools() -> dict[str, Any]:
             database_id="orders-db",
             endpoint="http://localhost:9010",
         ),
-        client=_ClosableFakeSpannerClient(),
+        client=ClosableFakeSpannerClient(),
     )
     return build_tools(BigQueryToolProvider(bq_driver, maximum_bytes_billed=1_000)) | build_tools(
         SpannerToolProvider(spanner_driver)
@@ -1354,7 +1349,7 @@ def test_spanner_alembic_impl_batches_ddl_in_exec_and_offline_sql() -> None:
     batched_calls: list[list[str]] = []
     executed_dml: list[Any] = []
 
-    class _RecordingSpannerClient(_ClosableFakeSpannerClient):
+    class _RecordingSpannerClient(ClosableFakeSpannerClient):
         def update_ddl(self, statements: Sequence[str] | str) -> str:
             stmt_list = [statements] if isinstance(statements, str) else list(statements)
             batched_calls.append(stmt_list)

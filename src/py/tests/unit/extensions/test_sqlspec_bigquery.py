@@ -21,7 +21,7 @@ from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
-from tests.unit.db.test_bigquery import _MockBigQueryRestServer
+from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import BigQueryError, SyncGcpTokenCache
 from vertebra.db import ArrowCursor, NotFoundError, NotSupportedError
@@ -1117,7 +1117,7 @@ async def test_bigquery_async_config_driver_and_async_stores() -> None:
 @pytest.mark.parametrize("config_created", [False, True])
 def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(config_created: bool) -> None:
     """Real BigQuery driver requests retain each SQLSpec read result and session transaction."""
-    server = _MockBigQueryRestServer()
+    server = MockBigQueryRestServer()
     core = CoreSyncBigQueryDriver(BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}"))
     driver = (
         BigQuerySyncConfig(project_id="test-proj", connection_instance=core).create_driver()
@@ -1164,7 +1164,7 @@ def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(config_cr
 @pytest.mark.parametrize("config_created", [False, True])
 async def test_bigquery_async_statement_stack_preserves_rows_over_native_rest_port(config_created: bool) -> None:
     """Async BigQuery stack execution retains native session requests and separate row sets."""
-    server = _MockBigQueryRestServer()
+    server = MockBigQueryRestServer()
     core = CoreAsyncBigQueryDriver(BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}"))
     driver = (
         BigQueryAsyncConfig(project_id="test-proj", connection_instance=core).create_driver()

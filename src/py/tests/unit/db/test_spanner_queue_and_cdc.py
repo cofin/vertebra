@@ -12,7 +12,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db.test_spanner import FakeSpannerClient
+from tests.unit.db.adapters.spanner._doubles import FakeSpannerClient
 from vertebra._vertebra import NotSupportedError, SpannerAbortedError
 from vertebra.db.adapters import spanner
 from vertebra.db.adapters.spanner import (
