@@ -123,7 +123,7 @@ class _NativeEmbeddingQueryPort:
 
     def close(self) -> None:
         """Keep the externally owned connection port available for assertions."""
-        return None
+        return
 
 
 class _PgEmbeddingRowPort:

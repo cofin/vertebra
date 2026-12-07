@@ -140,7 +140,7 @@ def _stub_is_write_sql(sql: str) -> bool:
             break
         trimmed = trimmed[end + 2 :].lstrip()
     upper = trimmed.upper()
-    return not (upper.startswith("SELECT") or upper.startswith("WITH"))
+    return not upper.startswith(("SELECT", "WITH"))
 
 
 def _stub_is_var_placeholder(value: Any) -> bool:

@@ -671,7 +671,7 @@ class _BaseSHMBrokerTransport:
             lease_slot=lease.slot_index if lease is not None else 0,
             lease_generation=lease.generation if lease is not None else 0,
             sql=sql or None,
-            params=resolved_params if resolved_params else None,
+            params=resolved_params or None,
             savepoint=savepoint,
             chunk_rows=chunk_rows,
         )

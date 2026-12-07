@@ -145,8 +145,8 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
             if route_ctx.exception_handlers
             else self.exception_handlers
         )
-        merged_after = route_ctx.after_exception if route_ctx.after_exception else self.after_exception
-        merged_before = route_ctx.before_send if route_ctx.before_send else self.before_send
+        merged_after = route_ctx.after_exception or self.after_exception
+        merged_before = route_ctx.before_send or self.before_send
         merged_encoders: Mapping[Any, Callable[[Any], Any]] | None
         if route_ctx.type_encoders:
             merged_encoders = (

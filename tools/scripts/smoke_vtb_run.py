@@ -171,8 +171,7 @@ class VtbRunSmoke:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             sock.listen(1)
-            port = int(sock.getsockname()[1])
-        return port
+            return int(sock.getsockname()[1])
 
     @staticmethod
     def format_early_exit(

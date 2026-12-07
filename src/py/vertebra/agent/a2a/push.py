@@ -144,9 +144,7 @@ class PushNotificationDispatcher:
             msg = f"Webhook URL targets cloud metadata: {hostname}"
             raise ValueError(msg)
 
-        if not effective_allow_insecure and (
-            hostname == "localhost" or hostname.endswith(".local") or hostname.endswith(".internal")
-        ):
+        if not effective_allow_insecure and (hostname == "localhost" or hostname.endswith((".local", ".internal"))):
             msg = f"Webhook URL targets internal hostname: {hostname}"
             raise ValueError(msg)
 

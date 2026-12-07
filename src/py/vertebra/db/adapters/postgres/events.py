@@ -14,8 +14,8 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.postgres.types import PostgresReplicationIdentity
 
 __all__ = (
-    "EventSessionRegistry",
     "AsyncPostgresNotificationDriver",
+    "EventSessionRegistry",
     "PostgresReplicationDriver",
     "SyncPostgresNotificationDriver",
 )

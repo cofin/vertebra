@@ -103,7 +103,7 @@ class Command(_BaseCommand):
         di_registry: DIRegistry,
         app_di_context: DIContext | None = None,
     ) -> None:
-        effective_queues = queues if queues else ["default"]
+        effective_queues = queues or ["default"]
         lanes = [
             LaneConfig(
                 queue_name=q,

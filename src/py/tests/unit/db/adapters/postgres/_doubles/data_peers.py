@@ -873,7 +873,7 @@ def _catalog_discovery_reply(sql_q: str, tx_status: bytes) -> bytes:
     )
     where_tail = sql_q.partition("WHERE ")[2]
     matched_rows = [row for row in cat_rows if row[0] is not None and row[0] in where_tail]
-    selected_rows = matched_rows if matched_rows else list(cat_rows)
+    selected_rows = matched_rows or list(cat_rows)
     parts = [_pg_row_desc_typed(cat_cols, [0] * len(cat_cols))]
     parts.extend(_pg_raw_data_row([None if c is None else c.encode("utf-8") for c in row]) for row in selected_rows)
     parts.append(_pg_frame(b"C", f"SELECT {len(selected_rows)}\x00".encode("ascii")))

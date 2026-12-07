@@ -25,10 +25,10 @@ else:
 
 __all__ = (
     "AuthenticatedPrincipal",
-    "JWTAuthBackend",
-    "JWTAuthGuard",
     "JWKSConfig",
     "JWKSVerifier",
+    "JWTAuthBackend",
+    "JWTAuthGuard",
     "RateLimitGuard",
 )
 

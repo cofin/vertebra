@@ -240,7 +240,6 @@ class CapacityLimiter:
 
     def __enter__(self) -> None:
         """Enter synchronous context (no-op for async limiter)."""
-        pass
 
     def __exit__(
         self,

@@ -907,7 +907,7 @@ def test_worker_main_shm_transport_initialized_once(monkeypatch: pytest.MonkeyPa
     def fake_get_batch(timeout_ms: int = 100) -> None:
         del timeout_ms
         stop_event.set()
-        return None
+        return
 
     fake_app = SimpleNamespace(_handlers={}, mounts=[])
     orig_worker_cls = server_worker_module.Worker

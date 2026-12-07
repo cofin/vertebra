@@ -546,7 +546,7 @@ class LifecycleHandlers(CoreBase):
 
     async def _handle_initialized_notif(self, params: dict[str, Any] | None, context: AgentContext) -> None:
         """Process notifications/initialized confirmation."""
-        return None
+        return
 
     def _client_supports_ui(self, context: AgentContext | None) -> bool:
         if context is None or self._apps_binding is None:

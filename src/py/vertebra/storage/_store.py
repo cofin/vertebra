@@ -66,12 +66,12 @@ if TYPE_CHECKING:
     from vertebra.storage._signing import SigningConfig
 
 __all__ = (
+    "ArtifactReference",
     "AsyncGcpIdTokenCache",
     "AsyncGcpTokenCache",
     "AsyncObjectStore",
     "AsyncReadableFile",
     "AsyncWritableFile",
-    "ArtifactReference",
     "AzureConfig",
     "GCSConfig",
     "GcpIdTokenSnapshot",

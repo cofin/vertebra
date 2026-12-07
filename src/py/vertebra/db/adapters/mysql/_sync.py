@@ -352,7 +352,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Execute a multi-result query or `CALL` procedure and return all result sets."""
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
-        bound = params if params else None
+        bound = params or None
         sets = self._run_with_client(lambda client: client.fetch_all_sets(compiled_sql, bound))
         return [[dict(r) for r in rs] for rs in sets]
 
@@ -368,7 +368,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Execute a `SELECT` query and materialize results into a `VTBARROW` `ArrowCursor`."""
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
-        bound = params if params else None
+        bound = params or None
         native_cursor = self._run_with_client(
             lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
         )
@@ -387,7 +387,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Stream a `SELECT` query as bounded `VTBARROW` `ArrowCursor` chunks."""
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
-        bound = params if params else None
+        bound = params or None
         batches = self._run_with_client(
             lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
         )

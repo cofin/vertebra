@@ -749,12 +749,8 @@ def _resolve_live_config(
         emulator = os.environ.get("SPANNER_EMULATOR_HOST", "").strip()
         if not dsn and not emulator:
             pytest.skip("Spanner conformance requires VERTEBRA_CONFORMANCE_SPANNER_DSN or SPANNER_EMULATOR_HOST")
-        resolved_dsn = (
-            dsn
-            if dsn
-            else (
-                f"spanner://projects/test-project/instances/test-instance/databases/test-db?endpoint=http://{emulator}"
-            )
+        resolved_dsn = dsn or (
+            f"spanner://projects/test-project/instances/test-instance/databases/test-db?endpoint=http://{emulator}"
         )
         return SpannerConfig.from_url(resolved_dsn)
     for env_key in spec.env_dsn_vars:

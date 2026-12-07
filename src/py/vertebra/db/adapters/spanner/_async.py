@@ -456,7 +456,7 @@ class AsyncSpannerDriver(
         tag: str | None = None,
     ) -> list[int]:
         """Execute multiple DML statements asynchronously in a single `ExecuteBatchDml` RPC."""
-        effective_tx_tag = transaction_tag or (tag if tag else None)
+        effective_tx_tag = transaction_tag or (tag or None)
         if not statements:
             return []
         if self._active_transaction is not None:
@@ -640,7 +640,7 @@ class AsyncSpannerDriver(
         exclude_txn_from_change_streams: bool = False,
     ) -> T:
         """Execute an async or sync `fn(tx)` inside an interactive `ReadWrite` transaction with abort retry."""
-        effective_tag = transaction_tag or (tag if tag else None)
+        effective_tag = transaction_tag or (tag or None)
         attempts = max(1, int(max_attempts))
         previous_transaction_id: bytes | None = None
         attempt = 0

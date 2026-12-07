@@ -531,7 +531,7 @@ def caller_identity_from_principal(
 ) -> CallerIdentity:
     """Convert a verified ``AuthenticatedPrincipal`` into a ``CallerIdentity``."""
     claims = principal.claims
-    user_id = principal.sub if principal.sub else None
+    user_id = principal.sub or None
     raw_email = claims.get("email")
     email = raw_email if isinstance(raw_email, str) and raw_email else None
     raw_tenant = claims.get(tenant_claim)

@@ -105,7 +105,7 @@ def _reject_memory_url(url: str) -> None:
     if url.startswith("memory://"):
         msg = "Redis driver does not support memory:// URLs"
         raise ImproperConfigurationError(msg)
-    if url.startswith("valkey://") or url.startswith("valkeys://"):
+    if url.startswith(("valkey://", "valkeys://")):
         msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
         raise ImproperConfigurationError(msg)
 

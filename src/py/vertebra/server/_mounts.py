@@ -356,7 +356,7 @@ async def _cancel_and_await_task(task: asyncio.Task[Any]) -> None:
 
 async def _drain_loop_tick() -> None:
     """Yield one event-loop turn so queued call_soon_threadsafe cancellations run."""
-    return None
+    return
 
 
 class _AsgiMountRunner:

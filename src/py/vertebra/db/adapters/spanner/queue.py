@@ -75,9 +75,9 @@ if TYPE_CHECKING:
     )
 
 __all__ = (
-    "AsyncSpannerQueueStore",
     "SPANNER_QUEUE_STORE_DDL_GOOGLESQL",
     "SPANNER_QUEUE_STORE_DDL_SPANGRES",
+    "AsyncSpannerQueueStore",
     "SyncSpannerQueueStore",
     "compute_spanner_shard_id",
     "farm_fingerprint64",

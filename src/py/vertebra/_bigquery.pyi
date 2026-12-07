@@ -108,43 +108,33 @@ class SyncBigQueryClient:
         token_cache: object | None = None,
     ) -> SyncBigQueryClient:
         """Initialize a synchronous BigQuery client handle."""
-        ...
     @property
     def project_id(self) -> str:
         """Return the configured Google Cloud project ID."""
-        ...
     @property
     def dataset_id(self) -> str | None:
         """Return the default BigQuery dataset ID, if configured."""
-        ...
     @property
     def location(self) -> str | None:
         """Return the default BigQuery job location, if configured."""
-        ...
     @property
     def rest_endpoint(self) -> str:
         """Return the effective BigQuery REST v2 endpoint URL."""
-        ...
     @property
     def storage_endpoint(self) -> str:
         """Return the effective BigQuery Storage API gRPC endpoint URL."""
-        ...
     @property
     def maximum_bytes_billed(self) -> int | None:
         """Return the per-query byte billing cap, if configured."""
-        ...
     @property
     def job_timeout_ms(self) -> int | None:
         """Return the default query job timeout in milliseconds, if configured."""
-        ...
     @property
     def priority(self) -> str | None:
         """Return the default query priority (`INTERACTIVE` or `BATCH`), if configured."""
-        ...
     @property
     def pool_size(self) -> int:
         """Return the configured channel pool size."""
-        ...
     def query(
         self,
         sql: str,
@@ -159,14 +149,12 @@ class SyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> BigQueryQueryResult:
         """Execute a GoogleSQL query via `jobs.query` and paginate through `jobs.getQueryResults`."""
-        ...
     def dry_run(
         self,
         sql: str,
         params_json: str | None = None,
     ) -> BigQueryDryRunResult:
         """Validate `sql` via `jobs.insert(dryRun=True)` and return byte and schema estimates."""
-        ...
     def read_table_arrow(
         self,
         project_id: str,
@@ -178,7 +166,6 @@ class SyncBigQueryClient:
         compression: str = "LZ4_FRAME",
     ) -> ArrowCursor:
         """Stream a BigQuery table via the Storage Read API into a zero-copy `ArrowCursor`."""
-        ...
     def append_arrow(
         self,
         parent_table: str,
@@ -193,10 +180,8 @@ class SyncBigQueryClient:
         they never truncate or replace existing table data. Empty buffers and zero-row Arrow batches return
         `appended_rows=0` without opening a write stream.
         """
-        ...
     def close(self) -> None:
         """Close the client handle."""
-        ...
     def cursor(
         self,
         *,
@@ -211,7 +196,6 @@ class SyncBigQueryClient:
         lazy_begin: bool = False,
     ) -> SyncBigQueryCursor:
         """Create a synchronous PEP 249 cursor backed by this BigQuery client."""
-        ...
 
 @final
 class SyncBigQueryCursor:
@@ -222,48 +206,37 @@ class SyncBigQueryCursor:
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, bool | None], ...] | None:
         """Return the column descriptions of the current result set, or `None`."""
-        ...
     @property
     def rowcount(self) -> int:
         """Return the row or DML count of the last statement, or `-1`."""
-        ...
     @property
     def lastrowid(self) -> int | None:
         """Return `None` (BigQuery does not report last insert rowids)."""
-        ...
     @property
     def query_metadata(self) -> dict[str, Any] | None:
         """Return job metadata for the last executed query, or `None` before any."""
-        ...
     def execute(
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> Self:
         """Run one query job and buffer its rows, description, and metadata."""
-        ...
     def executemany(
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
     ) -> Self:
         """Run one query job per parameter set in order and sum DML row counts."""
-        ...
     def fetchone(self) -> tuple[Any, ...] | None:
         """Return the next buffered row, or `None` when exhausted."""
-        ...
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
         """Return up to `size` buffered rows, defaulting to `arraysize`."""
-        ...
     def fetchall(self) -> list[tuple[Any, ...]]:
         """Return every remaining buffered row."""
-        ...
     def close(self) -> None:
         """Close the cursor and drop its buffered rows."""
-        ...
     def __enter__(self) -> Self:
         """Enter a context manager block returning this cursor."""
-        ...
     def __exit__(
         self,
         exc_type: object = None,
@@ -271,7 +244,6 @@ class SyncBigQueryCursor:
         traceback: object = None,
     ) -> bool:
         """Close the cursor on context manager exit."""
-        ...
 
 @final
 class AsyncBigQueryClient:
@@ -298,43 +270,33 @@ class AsyncBigQueryClient:
         token_cache: object | None = None,
     ) -> AsyncBigQueryClient:
         """Initialize an asynchronous BigQuery client handle."""
-        ...
     @property
     def project_id(self) -> str:
         """Return the configured Google Cloud project ID."""
-        ...
     @property
     def dataset_id(self) -> str | None:
         """Return the default BigQuery dataset ID, if configured."""
-        ...
     @property
     def location(self) -> str | None:
         """Return the default BigQuery job location, if configured."""
-        ...
     @property
     def rest_endpoint(self) -> str:
         """Return the effective BigQuery REST v2 endpoint URL."""
-        ...
     @property
     def storage_endpoint(self) -> str:
         """Return the effective BigQuery Storage API gRPC endpoint URL."""
-        ...
     @property
     def maximum_bytes_billed(self) -> int | None:
         """Return the per-query byte billing cap, if configured."""
-        ...
     @property
     def job_timeout_ms(self) -> int | None:
         """Return the default query job timeout in milliseconds, if configured."""
-        ...
     @property
     def priority(self) -> str | None:
         """Return the default query priority (`INTERACTIVE` or `BATCH`), if configured."""
-        ...
     @property
     def pool_size(self) -> int:
         """Return the configured channel pool size."""
-        ...
     def query(
         self,
         sql: str,
@@ -349,14 +311,12 @@ class AsyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> Awaitable[BigQueryQueryResult]:
         """Execute a GoogleSQL query asynchronously on the shared Tokio runtime."""
-        ...
     def dry_run(
         self,
         sql: str,
         params_json: str | None = None,
     ) -> Awaitable[BigQueryDryRunResult]:
         """Validate `sql` asynchronously via `jobs.insert(dryRun=True)`."""
-        ...
     def read_table_arrow(
         self,
         project_id: str,
@@ -368,7 +328,6 @@ class AsyncBigQueryClient:
         compression: str = "LZ4_FRAME",
     ) -> Awaitable[ArrowCursor]:
         """Stream a BigQuery table asynchronously into a zero-copy `ArrowCursor`."""
-        ...
     def append_arrow(
         self,
         parent_table: str,
@@ -383,10 +342,8 @@ class AsyncBigQueryClient:
         they never truncate or replace existing table data. Empty buffers and zero-row Arrow batches return
         `appended_rows=0` without opening a write stream.
         """
-        ...
     def close(self) -> None:
         """Close the client handle."""
-        ...
     def cursor(
         self,
         *,
@@ -401,7 +358,6 @@ class AsyncBigQueryClient:
         lazy_begin: bool = False,
     ) -> AsyncBigQueryCursor:
         """Create an asynchronous PEP 249 cursor backed by this BigQuery client."""
-        ...
 
 @final
 class AsyncBigQueryCursor:
@@ -412,42 +368,32 @@ class AsyncBigQueryCursor:
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, bool | None], ...] | None:
         """Return the column descriptions of the current result set, or `None`."""
-        ...
     @property
     def rowcount(self) -> int:
         """Return the row or DML count of the last statement, or `-1`."""
-        ...
     @property
     def lastrowid(self) -> int | None:
         """Return `None` (BigQuery does not report last insert rowids)."""
-        ...
     @property
     def query_metadata(self) -> dict[str, Any] | None:
         """Return job metadata for the last executed query, or `None` before any."""
-        ...
     def execute(
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> Awaitable[Self]:
         """Run one query job asynchronously and buffer its rows, description, and metadata."""
-        ...
     def executemany(
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
     ) -> Awaitable[Self]:
         """Run one query job per parameter set in order asynchronously and sum DML row counts."""
-        ...
     def fetchone(self) -> Awaitable[tuple[Any, ...] | None]:
         """Return the next buffered row, or `None` when exhausted."""
-        ...
     def fetchmany(self, size: int | None = None) -> Awaitable[list[tuple[Any, ...]]]:
         """Return up to `size` buffered rows, defaulting to `arraysize`."""
-        ...
     def fetchall(self) -> Awaitable[list[tuple[Any, ...]]]:
         """Return every remaining buffered row."""
-        ...
     def close(self) -> Awaitable[None]:
         """Close the cursor and drop its buffered rows."""
-        ...

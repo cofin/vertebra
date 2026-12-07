@@ -798,7 +798,7 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
         async def dispatch(self, scope: Any, receive: Any, send: Any) -> None:
             del scope, send
             await receive()
-            return None
+            return
 
     seen_after_body: list[str] = []
 

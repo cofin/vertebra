@@ -7,13 +7,13 @@ FREE_THREADED: bool
 GIL_USED: bool
 
 __all__ = [
+    "FREE_THREADED",
+    "GIL_USED",
     "BundleConfig",
     "BundleDevConfig",
     "BundleOutput",
     "BundleResult",
     "Bundler",
-    "FREE_THREADED",
-    "GIL_USED",
     "IsolatedDeclarationsGenerator",
     "SSRPool",
     "SSRResult",

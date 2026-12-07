@@ -309,7 +309,7 @@ def _reject_valkey_url(url: str) -> None:
     if lower.startswith("memory://"):
         msg = "Valkey driver does not support memory:// URLs"
         raise ImproperConfigurationError(msg)
-    if lower.startswith("redis://") or lower.startswith("rediss://"):
+    if lower.startswith(("redis://", "rediss://")):
         msg = "redis:// URLs are not supported by the Valkey driver; use vertebra.db.adapters.redis instead."
         raise ImproperConfigurationError(msg)
 
@@ -335,9 +335,9 @@ def _build_valkey_client_config(mod: Any, config: ValkeyConfig) -> Any:
         enable_gcp_memorystore_iam=config.effective_iam_enabled,
         token_provider=config.token_provider or config.iam_token_provider,
         cluster_enabled=(config.topology == "cluster" or config.cluster_enabled),
-        cluster_nodes=cluster_nodes_list if cluster_nodes_list else None,
+        cluster_nodes=cluster_nodes_list or None,
         sentinel_service_name=config.effective_sentinel_master_name,
-        sentinel_nodes=sentinel_nodes_list if sentinel_nodes_list else None,
+        sentinel_nodes=sentinel_nodes_list or None,
         pool_max_size=config.max_connections,
         tls_profile=config.tls_profile,
         protocol_resp3=(config.protocol == 3),

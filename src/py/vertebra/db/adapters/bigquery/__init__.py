@@ -27,8 +27,6 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
 
 __all__ = (
-    "BigQueryToolProvider",
-    "BigQueryEmbeddingPushdown",
     "BIGQUERY_DIALECT_TAG",
     "DEFAULT_BIGQUERY_REST_ENDPOINT",
     "DEFAULT_BIGQUERY_STORAGE_ENDPOINT",
@@ -36,6 +34,8 @@ __all__ = (
     "BigQueryConfig",
     "BigQueryCore",
     "BigQueryDryRunResult",
+    "BigQueryEmbeddingPushdown",
+    "BigQueryToolProvider",
     "ObjectRef",
     "ObjectTableConfig",
     "SyncBigQueryDriver",

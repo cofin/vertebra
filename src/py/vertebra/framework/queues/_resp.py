@@ -37,9 +37,9 @@ __all__ = (
     "REDIS_QUEUE_DIALECT",
     "VALKEY_QUEUE_DIALECT",
     "AsyncRESPQueueStore",
+    "AsyncRESPStreamClient",
     "RESPQueueDialect",
     "RESPQueueStoreBase",
-    "AsyncRESPStreamClient",
     "RESPStreamQueueBackend",
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
@@ -633,7 +633,7 @@ class RESPStreamQueueBackend:
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
-        return None
+        return
 
     async def close(self) -> None:
         """Close client connections."""

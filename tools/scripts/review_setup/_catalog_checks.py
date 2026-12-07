@@ -129,11 +129,7 @@ def check_manifest(
         orphan_source_files: list[str] = []
         non_cross_cutting_areas = [a for a in manifest.areas.values() if not a.cross_cutting]
         for tf in tracked_files:
-            if (
-                tf.startswith("src/rs/")
-                or tf.startswith("src/py/vertebra/")
-                or tf.startswith("src/ts/vertebra-client/src/")
-            ):
+            if tf.startswith(("src/rs/", "src/py/vertebra/", "src/ts/vertebra-client/src/")):
                 owned = any(_matches_any(tf, area.paths) for area in non_cross_cutting_areas)
                 if not owned:
                     orphan_source_files.append(tf)
@@ -311,7 +307,7 @@ def check_suppressions(repo_root: Path, manifest: ReviewManifest | None) -> list
             sub_idx = idx + 1
             while sub_idx < len(lines):
                 sub_line = lines[sub_idx].strip()
-                if sub_line.startswith("### ") or sub_line.startswith("---"):
+                if sub_line.startswith(("### ", "---")):
                     break
                 for tag in ("Applies to", "Scope", "Do not flag", "Why"):
                     marker = f"- **{tag}**:"

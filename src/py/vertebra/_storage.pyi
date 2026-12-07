@@ -7,17 +7,17 @@ FREE_THREADED: bool
 GIL_USED: bool
 
 __all__ = [
+    "FREE_THREADED",
+    "GIL_USED",
     "AsyncMultipartUpload",
     "AsyncObjectStore",
     "AsyncStreamReader",
-    "FREE_THREADED",
-    "GIL_USED",
     "ObjectMeta",
-    "TaskAwaitable",
     "StorageBuffer",
     "SyncMultipartUpload",
     "SyncObjectStore",
     "SyncStreamReader",
+    "TaskAwaitable",
     "assemble_gcs_iam_v4_url",
     "build_gcs_v4_canonical_request",
     "py_chunk_r2_uniform_parts",

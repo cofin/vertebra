@@ -496,7 +496,7 @@ class InMemoryBigQueryEngine:
                 return 1
 
         if "VERTEBRA_ADK_MEMORIES" in upper:
-            if upper.startswith("INSERT ") or upper.startswith("MERGE "):
+            if upper.startswith(("INSERT ", "MERGE ")):
                 self.memories = [m for m in self.memories if m.get("id") != params.get("id")]
                 self.memories.append(dict(params))
                 return 1
@@ -542,7 +542,7 @@ class InMemoryBigQueryEngine:
             return 1
 
         if "VERTEBRA_ADK_ARTIFACTS" in upper:
-            if upper.startswith("INSERT ") or upper.startswith("MERGE "):
+            if upper.startswith(("INSERT ", "MERGE ")):
                 self.artifacts.append(dict(params))
                 return 1
             if upper.startswith("DELETE "):

@@ -196,7 +196,7 @@ class ServiceVersionMatrix:
         resolved_env = os.environ if environ is None else environ
         env_var = cls.version_env_var(key)
         raw_version = resolved_env.get(env_var, "").strip()
-        version = raw_version if raw_version else cls.DEFAULTS[key]
+        version = raw_version or cls.DEFAULTS[key]
         family_map = cls.FIXTURES[key]
         if version not in family_map:
             allowed_versions = ", ".join(sorted(family_map))

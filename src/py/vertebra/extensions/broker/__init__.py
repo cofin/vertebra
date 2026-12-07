@@ -56,7 +56,6 @@ __all__ = (
     "BrokerMetrics",
     "BrokerPlugin",
     "BrokerSegmentInUseError",
-    "SyncBrokerStream",
     "ChannelMessage",
     "DbRpcHeader",
     "DbRpcOp",
@@ -67,6 +66,7 @@ __all__ = (
     "ShutdownReport",
     "StatementPlan",
     "SyncBrokerLeaseSource",
+    "SyncBrokerStream",
     "SyncConnectionLease",
     "SyncSHMBrokerTransport",
 )

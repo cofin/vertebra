@@ -392,7 +392,7 @@ def serialize_litestar_http_exception(exc: Exception) -> tuple[int, list[tuple[b
     detail = getattr(exc, "detail", "")
     payload: dict[str, Any] = {
         "status_code": status_code,
-        "detail": detail if detail else str(exc),
+        "detail": detail or str(exc),
     }
     extra = getattr(exc, "extra", None)
     if extra is not None:

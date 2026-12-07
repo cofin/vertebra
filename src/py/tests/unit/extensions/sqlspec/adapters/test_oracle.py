@@ -1437,10 +1437,10 @@ class _InMemoryOracleADKState:
             existing["state"] = bound["state"]
             existing["update_time"] = now
             return ADKExecResult(1)
-        if query.startswith("INSERT INTO adk_app_state") or query.startswith("UPDATE adk_app_state"):
+        if query.startswith(("INSERT INTO adk_app_state", "UPDATE adk_app_state")):
             self.app_states[str(bound["app_name"])] = {"state": bound["state"]}
             return ADKExecResult(1)
-        if query.startswith("INSERT INTO adk_user_state") or query.startswith("UPDATE adk_user_state"):
+        if query.startswith(("INSERT INTO adk_user_state", "UPDATE adk_user_state")):
             self.user_states[(str(bound["app_name"]), str(bound["user_id"]))] = {"state": bound["state"]}
             return ADKExecResult(1)
         if query.startswith("INSERT INTO adk_event"):

@@ -25,8 +25,8 @@ if TYPE_CHECKING:
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (
-    "JWTAuthGuard",
     "JWKSVerifier",
+    "JWTAuthGuard",
 )
 
 

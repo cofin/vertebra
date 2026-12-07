@@ -98,7 +98,7 @@ class StaticTokenSource:
 
     def invalidate(self) -> None:
         """Keep static tokens immutable on HTTP 401."""
-        return None
+        return
 
 
 class OidcTokenSource:
@@ -367,7 +367,7 @@ class _StdioRelay:
         if isinstance(self._in_stream, AsyncIterable):
             return None
         line = await anyio.to_thread.run_sync(self._in_stream.readline)
-        return line if line else None
+        return line or None
 
     async def _emit_line(self, payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace").strip()

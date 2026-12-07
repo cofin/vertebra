@@ -164,7 +164,7 @@ def merge_parameter_kwargs(base: ParameterKwarg, override: ParameterKwarg) -> Pa
     resolved_default = override.default if override.default is not Empty else base.default
     resolved_required = override.required if override.required is not None else base.required
     resolved_include = override.include_in_schema if override.include_in_schema is False else base.include_in_schema
-    resolved_doc_only = override.documentation_only if override.documentation_only else base.documentation_only
+    resolved_doc_only = override.documentation_only or base.documentation_only
 
     kwargs: dict[str, Any] = {
         "name": resolved_name,

@@ -446,7 +446,7 @@ def extract_bigquery_job_config(
                 named[param_name] = encoded
             else:
                 positional.append(encoded)
-        merged_params = named if named else positional
+        merged_params = named or positional
 
     max_bytes = getattr(job_config, "maximum_bytes_billed", None)
     if max_bytes is not None:

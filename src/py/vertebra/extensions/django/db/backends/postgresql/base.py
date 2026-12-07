@@ -273,7 +273,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
 
     def no_limit_value(self) -> None:
         """Return None so unbounded PostgreSQL OFFSET queries omit LIMIT."""
-        return None
+        return
 
     def deferrable_sql(self) -> str:
         """Return DEFERRABLE INITIALLY DEFERRED constraint suffix."""

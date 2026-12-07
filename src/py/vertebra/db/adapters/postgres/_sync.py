@@ -429,7 +429,7 @@ class SyncPostgreSQLDriver(
             try:
                 result: PostgresArrowResult = client.select_to_arrow(
                     annotated_sql,
-                    compiled_params if compiled_params else None,
+                    compiled_params or None,
                     parameter_oids=parameter_oids,
                     timeout=timeout,
                     threshold_rows=threshold_rows,
@@ -471,7 +471,7 @@ class SyncPostgreSQLDriver(
                 client, owns_client = self._acquire_session_client()
                 stream = client.stream_arrow_batches(
                     annotated_sql,
-                    compiled_params if compiled_params else None,
+                    compiled_params or None,
                     parameter_oids=parameter_oids,
                     batch_size=batch_size,
                     columns=columns,

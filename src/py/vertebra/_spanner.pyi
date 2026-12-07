@@ -74,52 +74,40 @@ class SyncSpannerCursor:
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, None], ...] | None:
         """Return PEP 249 column metadata tuples, or `None` when no result set is active."""
-        ...
     @property
     def rowcount(self) -> int:
         """Return the affected or buffered row count, or `-1` when unavailable."""
-        ...
     @property
     def lastrowid(self) -> Any | None:
         """Return the last inserted row identifier, or `None` for Spanner."""
-        ...
     @property
     def arraysize(self) -> int:
         """Return the default row batch size used by `fetchmany()`."""
-        ...
     @arraysize.setter
     def arraysize(self, value: int) -> None:
         """Set the default row batch size used by `fetchmany()`."""
-        ...
     def execute(
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] = (),
     ) -> SyncSpannerCursor:
         """Execute a query, DML, or DDL statement and buffer its result on this cursor."""
-        ...
     def executemany(
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
     ) -> SyncSpannerCursor:
         """Execute a DML statement for each parameter set as one batch-DML call."""
-        ...
     def fetchone(self) -> tuple[Any, ...] | None:
         """Return the next buffered row tuple, or `None` when exhausted."""
-        ...
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
         """Return up to `size` buffered row tuples, defaulting to `arraysize`."""
-        ...
     def fetchall(self) -> list[tuple[Any, ...]]:
         """Return all remaining buffered row tuples."""
-        ...
     def close(self) -> None:
         """Close the cursor idempotently and release buffered rows."""
-        ...
     def __enter__(self) -> SyncSpannerCursor:
         """Enter a context manager block returning this cursor."""
-        ...
     def __exit__(
         self,
         exc_type: type[BaseException] | None = None,
@@ -127,7 +115,6 @@ class SyncSpannerCursor:
         traceback: Any | None = None,
     ) -> bool:
         """Exit a context manager block and close this cursor."""
-        ...
 
 @final
 class AsyncSpannerCursor:
@@ -136,49 +123,38 @@ class AsyncSpannerCursor:
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, None], ...] | None:
         """Return PEP 249 column metadata tuples, or `None` when no result set is active."""
-        ...
     @property
     def rowcount(self) -> int:
         """Return the affected or buffered row count, or `-1` when unavailable."""
-        ...
     @property
     def lastrowid(self) -> Any | None:
         """Return the last inserted row identifier, or `None` for Spanner."""
-        ...
     @property
     def arraysize(self) -> int:
         """Return the default row batch size used by `fetchmany()`."""
-        ...
     @arraysize.setter
     def arraysize(self, value: int) -> None:
         """Set the default row batch size used by `fetchmany()`."""
-        ...
     def execute(
         self,
         sql: str,
         params: str | Sequence[Any] | Mapping[str, Any] = (),
     ) -> Awaitable[AsyncSpannerCursor]:
         """Execute a query, DML, or DDL statement asynchronously and buffer its result."""
-        ...
     def executemany(
         self,
         sql: str,
         seq_of_params: Sequence[str | Sequence[Any] | Mapping[str, Any]],
     ) -> Awaitable[AsyncSpannerCursor]:
         """Execute a DML statement for each parameter set asynchronously as one batch-DML call."""
-        ...
     def fetchone(self) -> Awaitable[tuple[Any, ...] | None]:
         """Return the next buffered row tuple asynchronously, or `None` when exhausted."""
-        ...
     def fetchmany(self, size: int | None = None) -> Awaitable[list[tuple[Any, ...]]]:
         """Return up to `size` buffered row tuples asynchronously, defaulting to `arraysize`."""
-        ...
     def fetchall(self) -> Awaitable[list[tuple[Any, ...]]]:
         """Return all remaining buffered row tuples asynchronously."""
-        ...
     def close(self) -> Awaitable[None]:
         """Close the cursor idempotently and release buffered rows asynchronously."""
-        ...
 
 @final
 class SyncSpannerReadWriteTransaction:
@@ -187,7 +163,6 @@ class SyncSpannerReadWriteTransaction:
     @property
     def transaction_id(self) -> bytes:
         """Return the server-assigned Cloud Spanner transaction identifier bytes."""
-        ...
     def query(
         self,
         sql: str,
@@ -195,7 +170,6 @@ class SyncSpannerReadWriteTransaction:
         request_tag: str | None = None,
     ) -> SpannerQueryResult:
         """Execute a SQL query inside this transaction and return result columns, schema, and rows."""
-        ...
     def execute_dml(
         self,
         sql: str,
@@ -203,23 +177,19 @@ class SyncSpannerReadWriteTransaction:
         request_tag: str | None = None,
     ) -> int:
         """Execute a DML statement inside this transaction and return the affected row count."""
-        ...
     def execute_batch_dml(
         self,
         statements_json: str,
         request_tag: str | None = None,
     ) -> list[int]:
         """Execute a batch of DML statements inside this transaction and return per-statement row counts."""
-        ...
     def commit(
         self,
         mutations_json: str | None = None,
     ) -> SpannerCommitResult:
         """Commit this transaction with optional buffered mutations and return commit statistics."""
-        ...
     def rollback(self) -> None:
         """Explicitly roll back this transaction."""
-        ...
     def cursor(
         self,
         *,
@@ -227,7 +197,6 @@ class SyncSpannerReadWriteTransaction:
         param_encoder: Callable[[Any], str | None] | None = None,
     ) -> SyncSpannerCursor:
         """Create a synchronous PEP 249 cursor bound to this transaction."""
-        ...
 
 @final
 class AsyncSpannerReadWriteTransaction:
@@ -236,7 +205,6 @@ class AsyncSpannerReadWriteTransaction:
     @property
     def transaction_id(self) -> bytes:
         """Return the server-assigned Cloud Spanner transaction identifier bytes."""
-        ...
     def query(
         self,
         sql: str,
@@ -244,7 +212,6 @@ class AsyncSpannerReadWriteTransaction:
         request_tag: str | None = None,
     ) -> Awaitable[SpannerQueryResult]:
         """Execute a SQL query inside this transaction asynchronously."""
-        ...
     def execute_dml(
         self,
         sql: str,
@@ -252,23 +219,19 @@ class AsyncSpannerReadWriteTransaction:
         request_tag: str | None = None,
     ) -> Awaitable[int]:
         """Execute a DML statement inside this transaction asynchronously."""
-        ...
     def execute_batch_dml(
         self,
         statements_json: str,
         request_tag: str | None = None,
     ) -> Awaitable[list[int]]:
         """Execute a batch of DML statements inside this transaction asynchronously."""
-        ...
     def commit(
         self,
         mutations_json: str | None = None,
     ) -> Awaitable[SpannerCommitResult]:
         """Commit this transaction with optional buffered mutations asynchronously."""
-        ...
     def rollback(self) -> Awaitable[None]:
         """Explicitly roll back this transaction asynchronously."""
-        ...
     def cursor(
         self,
         *,
@@ -276,7 +239,6 @@ class AsyncSpannerReadWriteTransaction:
         param_encoder: Callable[[Any], str | None] | None = None,
     ) -> AsyncSpannerCursor:
         """Create an asynchronous PEP 249 cursor bound to this transaction."""
-        ...
 
 @final
 class SyncSpannerClient:
@@ -303,39 +265,30 @@ class SyncSpannerClient:
         token_cache: object | None = None,
     ) -> SyncSpannerClient:
         """Initialize a synchronous Cloud Spanner client handle."""
-        ...
     @property
     def database(self) -> str:
         """Return the full `projects/{p}/instances/{i}/databases/{d}` resource URI."""
-        ...
     @property
     def database_role(self) -> str | None:
         """Return the configured fine-grained access control database role, if any."""
-        ...
     @property
     def endpoint(self) -> str:
         """Return the effective Cloud Spanner Data API gRPC endpoint."""
-        ...
     @property
     def admin_endpoint(self) -> str | None:
         """Return the configured Cloud Spanner Database Admin REST endpoint, if any."""
-        ...
     @property
     def dialect(self) -> str:
         """Return the SQL dialect (`googlesql` or `spangres`)."""
-        ...
     @property
     def pool_size(self) -> int:
         """Return the configured gRPC channel pool size."""
-        ...
     @property
     def route_to_leader_enabled(self) -> bool:
         """Return whether leader-aware routing headers are enabled."""
-        ...
     @property
     def max_commit_delay_ms(self) -> int | None:
         """Return the configured maximum commit batching delay in milliseconds, if any."""
-        ...
     def query(
         self,
         sql: str,
@@ -344,7 +297,6 @@ class SyncSpannerClient:
         staleness_ms: int = 0,
     ) -> SpannerQueryResult:
         """Execute a streaming SQL read at the requested staleness bound."""
-        ...
     def execute_dml(
         self,
         sql: str,
@@ -353,7 +305,6 @@ class SyncSpannerClient:
         transaction_tag: str | None = None,
     ) -> int:
         """Execute a transactional DML statement and return the affected row count."""
-        ...
     def execute_batch_dml(
         self,
         statements_json: str,
@@ -361,7 +312,6 @@ class SyncSpannerClient:
         transaction_tag: str | None = None,
     ) -> list[int]:
         """Execute a batch of DML statements and return per-statement affected row counts."""
-        ...
     def execute_partitioned_dml(
         self,
         sql: str,
@@ -369,7 +319,6 @@ class SyncSpannerClient:
         exclude_txn_from_change_streams: bool = False,
     ) -> int:
         """Execute a Partitioned DML statement and return the lower-bound affected row count."""
-        ...
     def apply_mutations(
         self,
         mutations_json: str,
@@ -378,7 +327,6 @@ class SyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> SpannerCommitResult:
         """Commit a JSON-encoded list of Spanner mutations and return commit statistics."""
-        ...
     def load_from_arrow(
         self,
         table: str,
@@ -391,20 +339,17 @@ class SyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> int:
         """Stream an Arrow C Data Interface producer, capsule, or IPC buffer directly into Spanner mutations."""
-        ...
     def batch_write(
         self,
         mutation_groups_json: str,
         exclude_txn_from_change_streams: bool = False,
     ) -> list[SpannerBatchWriteResult]:
         """Commit independent mutation groups via `BatchWrite` and return per-group statuses."""
-        ...
     def update_ddl(
         self,
         statements: Sequence[str],
     ) -> str:
         """Execute one or more schema DDL statements via `UpdateDatabaseDdl`."""
-        ...
     def partitioned_query(
         self,
         sql: str,
@@ -415,7 +360,6 @@ class SyncSpannerClient:
         staleness_ms: int = 0,
     ) -> SpannerQueryResult:
         """Execute a parallel `PartitionQuery` read with optional Spanner Data Boost."""
-        ...
     def begin_read_write_transaction(
         self,
         transaction_tag: str | None = None,
@@ -424,7 +368,6 @@ class SyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> SyncSpannerReadWriteTransaction:
         """Open a stateful synchronous interactive ReadWrite transaction handle."""
-        ...
     def cursor(
         self,
         *,
@@ -436,10 +379,8 @@ class SyncSpannerClient:
         lazy_begin: bool = False,
     ) -> SyncSpannerCursor:
         """Create a synchronous PEP 249 cursor backed by this client."""
-        ...
     def close(self) -> None:
         """Close the client handle."""
-        ...
 
 @final
 class AsyncSpannerClient:
@@ -466,39 +407,30 @@ class AsyncSpannerClient:
         token_cache: object | None = None,
     ) -> AsyncSpannerClient:
         """Initialize an asynchronous Cloud Spanner client handle."""
-        ...
     @property
     def database(self) -> str:
         """Return the full `projects/{p}/instances/{i}/databases/{d}` resource URI."""
-        ...
     @property
     def database_role(self) -> str | None:
         """Return the configured fine-grained access control database role, if any."""
-        ...
     @property
     def endpoint(self) -> str:
         """Return the effective Cloud Spanner Data API gRPC endpoint."""
-        ...
     @property
     def admin_endpoint(self) -> str | None:
         """Return the configured Cloud Spanner Database Admin REST endpoint, if any."""
-        ...
     @property
     def dialect(self) -> str:
         """Return the SQL dialect (`googlesql` or `spangres`)."""
-        ...
     @property
     def pool_size(self) -> int:
         """Return the configured gRPC channel pool size."""
-        ...
     @property
     def route_to_leader_enabled(self) -> bool:
         """Return whether leader-aware routing headers are enabled."""
-        ...
     @property
     def max_commit_delay_ms(self) -> int | None:
         """Return the configured maximum commit batching delay in milliseconds, if any."""
-        ...
     def query(
         self,
         sql: str,
@@ -507,7 +439,6 @@ class AsyncSpannerClient:
         staleness_ms: int = 0,
     ) -> Awaitable[SpannerQueryResult]:
         """Execute a streaming SQL read asynchronously on the shared Tokio runtime."""
-        ...
     def execute_dml(
         self,
         sql: str,
@@ -516,7 +447,6 @@ class AsyncSpannerClient:
         transaction_tag: str | None = None,
     ) -> Awaitable[int]:
         """Execute a transactional DML statement asynchronously."""
-        ...
     def execute_batch_dml(
         self,
         statements_json: str,
@@ -524,7 +454,6 @@ class AsyncSpannerClient:
         transaction_tag: str | None = None,
     ) -> Awaitable[list[int]]:
         """Execute a batch of DML statements asynchronously."""
-        ...
     def execute_partitioned_dml(
         self,
         sql: str,
@@ -532,7 +461,6 @@ class AsyncSpannerClient:
         exclude_txn_from_change_streams: bool = False,
     ) -> Awaitable[int]:
         """Execute a Partitioned DML statement asynchronously."""
-        ...
     def apply_mutations(
         self,
         mutations_json: str,
@@ -541,7 +469,6 @@ class AsyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> Awaitable[SpannerCommitResult]:
         """Commit a JSON-encoded list of Spanner mutations asynchronously."""
-        ...
     def load_from_arrow(
         self,
         table: str,
@@ -554,20 +481,17 @@ class AsyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> Awaitable[int]:
         """Asynchronously stream an Arrow C Data Interface producer, capsule, or IPC buffer into Spanner mutations."""
-        ...
     def batch_write(
         self,
         mutation_groups_json: str,
         exclude_txn_from_change_streams: bool = False,
     ) -> Awaitable[list[SpannerBatchWriteResult]]:
         """Commit independent mutation groups asynchronously via `BatchWrite`."""
-        ...
     def update_ddl(
         self,
         statements: Sequence[str],
     ) -> Awaitable[str]:
         """Execute one or more schema DDL statements asynchronously via `UpdateDatabaseDdl`."""
-        ...
     def partitioned_query(
         self,
         sql: str,
@@ -578,7 +502,6 @@ class AsyncSpannerClient:
         staleness_ms: int = 0,
     ) -> Awaitable[SpannerQueryResult]:
         """Execute a parallel `PartitionQuery` read asynchronously with optional Data Boost."""
-        ...
     def begin_read_write_transaction(
         self,
         transaction_tag: str | None = None,
@@ -587,7 +510,6 @@ class AsyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> Awaitable[AsyncSpannerReadWriteTransaction]:
         """Open a stateful asynchronous interactive ReadWrite transaction handle."""
-        ...
     def cursor(
         self,
         *,
@@ -599,7 +521,5 @@ class AsyncSpannerClient:
         lazy_begin: bool = False,
     ) -> AsyncSpannerCursor:
         """Create an asynchronous PEP 249 cursor backed by this client."""
-        ...
     def close(self) -> None:
         """Close the client handle."""
-        ...

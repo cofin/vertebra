@@ -1011,7 +1011,7 @@ class ClosableFakeSpannerClient(FakeSpannerClient):
 
     def close(self) -> None:
         """Keep the backing SQLite database open when the client is closed."""
-        return None
+        return
 
 
 class FakeAsyncReadWriteTransaction:

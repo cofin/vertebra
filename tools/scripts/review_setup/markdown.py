@@ -67,7 +67,7 @@ class MarkdownDocument(msgspec.Struct, frozen=True, gc=False):
 
         for line_idx, line in enumerate(lines, start=1):
             stripped = line.strip()
-            if stripped.startswith("```") or stripped.startswith("~~~~"):
+            if stripped.startswith(("```", "~~~~")):
                 current_fence = stripped[:3]
                 if not in_code_fence:
                     in_code_fence = True

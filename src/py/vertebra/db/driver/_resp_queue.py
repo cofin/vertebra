@@ -236,7 +236,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
 
     def ensure_schema(self) -> None:
         """Schema-less RESP store initialization no-op."""
-        return None
+        return
 
     def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry and return its assigned job_id."""
@@ -574,7 +574,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
 
     async def ensure_schema(self) -> None:
         """Schema-less RESP store initialization no-op."""
-        return None
+        return
 
     async def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry and return its assigned job_id."""

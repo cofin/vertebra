@@ -14,8 +14,6 @@ from rich.console import RenderableType
 
 __all__ = (
     "ACCENT",
-    "Console",
-    "ContentProvider",
     "ERROR",
     "MUTED",
     "SECONDARY",
@@ -27,6 +25,8 @@ __all__ = (
     "SYM_SUCCESS",
     "SYM_WARNING",
     "WARNING",
+    "Console",
+    "ContentProvider",
     "console",
     "get_shutdown_blocks",
     "get_startup_blocks",

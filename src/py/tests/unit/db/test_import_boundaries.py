@@ -84,10 +84,7 @@ def test_capability_exports_on_driver_and_lazy_db_root_with_zero_upward_imports(
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name == "vertebra.db"
-        or name.startswith("vertebra.db.")
-        or name == "vertebra.embeddings"
-        or name.startswith("vertebra.embeddings.")
+        if name in {"vertebra.db", "vertebra.embeddings"} or name.startswith(("vertebra.db.", "vertebra.embeddings."))
     }
     try:
         fresh_db = importlib.import_module("vertebra.db")
@@ -98,11 +95,8 @@ def test_capability_exports_on_driver_and_lazy_db_root_with_zero_upward_imports(
         assert not any(name == "vertebra.embeddings" or name.startswith("vertebra.embeddings.") for name in sys.modules)
     finally:
         for name in list(sys.modules):
-            if (
-                name == "vertebra.db"
-                or name.startswith("vertebra.db.")
-                or name == "vertebra.embeddings"
-                or name.startswith("vertebra.embeddings.")
+            if name in {"vertebra.db", "vertebra.embeddings"} or name.startswith(
+                ("vertebra.db.", "vertebra.embeddings.")
             ):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)

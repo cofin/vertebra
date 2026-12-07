@@ -18,13 +18,13 @@ from vertebra.utils.serializers import (
 )
 
 __all__ = (
+    "WASM_MAGIC_HEADER",
     "WASMExecutionError",
     "WASMHttpEnvelope",
     "WASMHttpResponse",
     "WASMModuleConfig",
     "WASMPluginHost",
     "WASMSandboxPolicy",
-    "WASM_MAGIC_HEADER",
 )
 
 WASM_MAGIC_HEADER: bytes = b"\x00asm\x01\x00\x00\x00"

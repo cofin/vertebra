@@ -41,8 +41,8 @@ __all__ = (
     "test_examples_directory_inventory",
     "test_examples_do_not_reference_pytest_tmp_path",
     "test_live_example_streams_state",
-    "test_native_example_responses",
     "test_markdown_code_blocks_and_snippets_fit_viewport_width",
+    "test_native_example_responses",
     "test_standalone_example_executes",
     "test_wasm_example_serves_page_and_module",
 )

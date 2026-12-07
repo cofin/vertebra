@@ -736,7 +736,7 @@ class AsgiRunner:
 
     def _to_native_response(self, resp: AsgiResponse, request_id: int) -> _NativeResponse:
         """Convert an ``AsgiResponse`` to a Rust ``Response`` without extra body copies."""
-        hdr_arg: Any = resp.raw_headers if resp.raw_headers else (list(resp.headers) or None)
+        hdr_arg: Any = resp.raw_headers or (list(resp.headers) or None)
         req_id = resp.request_id or request_id
         if resp.file_path is not None:
             try:

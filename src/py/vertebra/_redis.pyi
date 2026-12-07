@@ -8,11 +8,11 @@ FREE_THREADED: bool
 GIL_USED: Final[bool] = False
 
 __all__ = [
+    "FREE_THREADED",
+    "GIL_USED",
     "AsyncRedisClient",
     "AsyncRedisListener",
     "AsyncRedisPipeline",
-    "FREE_THREADED",
-    "GIL_USED",
     "SyncRedisClient",
     "SyncRedisListener",
     "SyncRedisPipeline",

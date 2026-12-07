@@ -104,7 +104,7 @@ def _sql_placeholders_to_sqlite(sql: str) -> tuple[str, list[int] | None]:
                 continue
         out.append(ch)
         i += 1
-    return "".join(out), positions if positions else None
+    return "".join(out), positions or None
 
 
 def _strip_leading_sql_comments(sql: str) -> str:
@@ -789,7 +789,7 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
     ) -> FakeSyncPostgresCursor:
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
-        compiled_params = compiled.params if compiled.params else None
+        compiled_params = compiled.params or None
         if self._client is not None:
             if self._lazy_begin and not self._client.in_transaction:
                 self._client.begin()
@@ -1430,7 +1430,7 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
     ) -> FakeAsyncPostgresCursor:
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
-        compiled_params = compiled.params if compiled.params else None
+        compiled_params = compiled.params or None
         if self._client is not None:
             if self._lazy_begin and not self._client.in_transaction:
                 await self._client.begin()

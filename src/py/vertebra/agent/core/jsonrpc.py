@@ -15,7 +15,6 @@ import msgspec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
-    "CallableShape",
     "FRAME_KIND_BATCH_REQUEST",
     "FRAME_KIND_NOTIFICATION",
     "FRAME_KIND_RESPONSE",
@@ -23,15 +22,16 @@ __all__ = [
     "INTERNAL_ERROR",
     "INVALID_PARAMS",
     "INVALID_REQUEST",
+    "MAX_REFLECTED_METHOD_LENGTH",
+    "METHOD_NOT_FOUND",
+    "PARSE_ERROR",
+    "UNKNOWN_CALL_SHAPE",
+    "CallableShape",
     "JSONRPCError",
     "JSONRPCException",
     "JSONRPCRequest",
     "JSONRPCResponse",
     "JSONRPCRouter",
-    "MAX_REFLECTED_METHOD_LENGTH",
-    "METHOD_NOT_FOUND",
-    "PARSE_ERROR",
-    "UNKNOWN_CALL_SHAPE",
     "callable_shape",
     "parse_request",
     "truncate_method_name",

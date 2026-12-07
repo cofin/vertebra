@@ -17,10 +17,10 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "GCS_DEFAULT_SCOPES",
     "ArtifactReference",
     "AzureConfig",
     "GCSConfig",
-    "GCS_DEFAULT_SCOPES",
     "HTTPConfig",
     "LocalConfig",
     "MemoryConfig",

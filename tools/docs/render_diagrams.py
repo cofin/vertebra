@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 __all__ = (
-    "DIAGRAM_SPECS",
-    "DiagramPalette",
     "DARK_PALETTE",
+    "DIAGRAM_SPECS",
     "LIGHT_PALETTE",
+    "DiagramPalette",
     "main",
     "render_all_diagrams",
     "render_circuit_breaker",

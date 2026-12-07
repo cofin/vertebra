@@ -139,7 +139,7 @@ class LedgerValidator:
                 sub_idx = idx + 1
                 while sub_idx < len(lines):
                     sub_line = lines[sub_idx].strip()
-                    if sub_line.startswith("### ") or sub_line.startswith("## "):
+                    if sub_line.startswith(("### ", "## ")):
                         break
                     for field_name in ("Finding", "Evidence", "Fix", "Confidence", "Status"):
                         marker = f"- **{field_name}**:"

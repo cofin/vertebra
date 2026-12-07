@@ -40,10 +40,10 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.row import Row
 
 __all__ = (
+    "NO_VALUE",
     "AsyncCacheRegion",
     "CacheConfig",
     "CacheManager",
-    "NO_VALUE",
     "SyncCacheRegion",
     "ZeroCopyServiceMixin",
     "create_cache_config",

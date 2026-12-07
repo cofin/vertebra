@@ -287,7 +287,7 @@ class SyncBrokerPool(Pool):
         if isinstance(raw_key, tuple):
             return "|".join(str(part) for part in raw_key)
         rendered = str(raw_key)
-        return rendered if rendered else None
+        return rendered or None
 
     @staticmethod
     def _await_if_needed(value: Any) -> Any:

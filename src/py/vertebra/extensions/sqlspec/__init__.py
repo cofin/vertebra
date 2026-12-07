@@ -264,6 +264,8 @@ if TYPE_CHECKING:
     )
 
 __all__ = (
+    "SQLSPEC_PLUGIN_PRIORITY",
+    "SQLSPEC_STATE_KEY",
     "ArrowCursor",
     "ArrowFlightSerializer",
     "AsyncAdapterConfig",
@@ -428,8 +430,6 @@ __all__ = (
     "ProxySyncConfig",
     "ProxySyncDriver",
     "ProxySyncSessionContext",
-    "SQLSPEC_PLUGIN_PRIORITY",
-    "SQLSPEC_STATE_KEY",
     "SQLSpecAsyncProvider",
     "SQLSpecPlugin",
     "SQLSpecSyncProvider",

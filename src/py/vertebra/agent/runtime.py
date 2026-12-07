@@ -217,7 +217,7 @@ class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     @property
     def effective_messages(self) -> tuple[AgentMessage, ...]:
         """Return the transcript history from history or messages."""
-        return self.history if self.history else self.messages
+        return self.history or self.messages
 
 
 class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):

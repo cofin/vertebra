@@ -43,16 +43,16 @@ if TYPE_CHECKING:
     )
 
 __all__ = (
+    "DEFAULT_SPANNER_ENDPOINT",
+    "SPANGRES_DIALECT_TAG",
+    "SPANNER_GOOGLESQL_DIALECT_TAG",
     "AsyncSpannerChangeStreamSource",
     "AsyncSpannerDriver",
     "AsyncSpannerQueueStore",
     "AsyncSpannerSnapshot",
     "AsyncSpannerTransaction",
-    "DEFAULT_SPANNER_ENDPOINT",
     "Mutation",
     "MutationGroup",
-    "SPANGRES_DIALECT_TAG",
-    "SPANNER_GOOGLESQL_DIALECT_TAG",
     "SpannerChangeStreamRecord",
     "SpannerChildPartition",
     "SpannerConfig",

@@ -94,7 +94,7 @@ def mcp_tool(
             ui_block["visibility"] = validated_visibility
         if ui_block:
             merged_meta["ui"] = ui_block
-    final_meta = merged_meta if merged_meta else None
+    final_meta = merged_meta or None
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         target_fn: Any = fn
