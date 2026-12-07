@@ -12,7 +12,7 @@ from typing import Any
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
-from vertebra.agent.core.schema import ConfirmationPredicate, Tool
+from vertebra.agent.core.schema import ConfirmationPredicate, Tool, strip_docstring_sections
 from vertebra.agent.mcp.models import (
     MCPIcon,
     PromptArgument,
@@ -101,7 +101,7 @@ def mcp_tool(
         target_fn._mcp_tool_meta = {
             "name": resolved_name or fn.__name__,
             "title": title or "",
-            "description": description or inspect.getdoc(fn) or "",
+            "description": description if description is not None else strip_docstring_sections(inspect.getdoc(fn)),
             "requires_confirmation": requires_confirmation,
             "timeout_seconds": validated_timeout,
             "annotations": dict(annotations or {}),
@@ -159,7 +159,7 @@ def prompt(
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         prompt_name = name or fn.__name__
-        prompt_desc = description or inspect.getdoc(fn) or ""
+        prompt_desc = description if description is not None else strip_docstring_sections(inspect.getdoc(fn))
         target_fn: Any = fn
         target_fn._mcp_prompt = {
             "name": prompt_name,
@@ -307,7 +307,7 @@ class SkillController(PromptController):
                             bound_tool,
                             name=meta.get("name") or attr_name,
                             title=meta.get("title") or "",
-                            description=meta.get("description") or inspect.getdoc(bound_tool) or "",
+                            description=meta.get("description") or strip_docstring_sections(inspect.getdoc(bound_tool)),
                             requires_confirmation=meta.get("requires_confirmation", False),
                             timeout_seconds=meta.get("timeout_seconds"),
                             webmcp=bool(meta.get("webmcp", False)),

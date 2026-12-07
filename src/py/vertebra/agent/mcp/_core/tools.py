@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 import msgspec
 
-from vertebra.agent.core.context import AgentContext, bind_agent_context, current_agent_context, reset_agent_context
+from vertebra.agent.core.context import (
+    AgentContext,
+    bind_agent_context,
+    current_agent_context,
+    freeze_request_meta,
+    reset_agent_context,
+)
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
@@ -20,6 +26,7 @@ from vertebra.agent.mcp._core.base import (
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
+    CONFIRMED_ACTION_CONTEXT_KEY,
     MAX_STATEFUL_INPUT_ROUNDS,
     PERMISSION_DENIED,
     RATE_LIMITED,
@@ -35,6 +42,8 @@ from vertebra.agent.mcp.models import (
     ToolCallOutput,
 )
 from vertebra.agent.mcp.mrtr import (
+    _CONFIRMATION_INPUT_KEY,
+    _CONFIRMATION_STATE_KEY,
     CONTINUATION_CONTEXT_KEY,
     MCPInputRequest,
     MCPInputRequired,
@@ -43,6 +52,15 @@ from vertebra.agent.mcp.mrtr import (
     check_request,
     check_response,
 )
+from vertebra.framework.di import (
+    DependencyBinding,
+    DependencyKey,
+    DIContext,
+    DIRegistrationError,
+    DIRegistry,
+    MissingProviderError,
+)
+from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
@@ -52,6 +70,7 @@ if TYPE_CHECKING:
 __all__ = ("ToolHandlers",)
 
 logger = logging.getLogger("vertebra.agent.mcp.service")
+_UNSET_META: Final[object] = object()
 
 
 class ToolHandlers(CoreBase):
@@ -200,7 +219,7 @@ class ToolHandlers(CoreBase):
                 if not allow_continuation:
                     self._raise_confirmation_required(tool_name, call_id, arguments, caller)
                 else:
-                    return confirmed, self._issue_confirmation_continuation(
+                    return confirmed, await self._issue_confirmation_continuation(
                         "tools/call", params, caller, tool_name, arguments
                     )
             else:
@@ -219,11 +238,13 @@ class ToolHandlers(CoreBase):
         arguments: dict[str, Any],
         meta: Any,
         caller: AgentContext | None,
-        task_caller: AgentContext | None,
         active_bindings: tuple[ExtensionBinding, ...],
         *,
         stateless: bool,
         allow_background: bool,
+        confirmed: bool = False,
+        confirmed_action: str | None = None,
+        frozen_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
             task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
@@ -231,6 +252,13 @@ class ToolHandlers(CoreBase):
                 promote = self.config.task_promoter(spec, arguments, caller)
                 selected = await promote if inspect.isawaitable(promote) else promote
                 if selected and task_binding in active_bindings:
+                    task_caller = self._context_with_continuation(
+                        caller,
+                        None,
+                        confirmed=confirmed,
+                        confirmed_action=confirmed_action,
+                        meta=frozen_meta,
+                    )
                     task = await self.start_tool_task(target_tool, arguments, task_caller)
                     return task_binding.format_task(task)
                 if selected == "required":
@@ -247,6 +275,13 @@ class ToolHandlers(CoreBase):
             and isinstance(meta, dict)
             and meta.get("io.modelcontextprotocol/task")
         ):
+            task_caller = self._context_with_continuation(
+                caller,
+                None,
+                confirmed=confirmed,
+                confirmed_action=confirmed_action,
+                meta=frozen_meta,
+            )
             task = await self.start_tool_task(target_tool, arguments, task_caller)
             return self._with_meta(
                 "tools/call",
@@ -303,7 +338,9 @@ class ToolHandlers(CoreBase):
             self._raise_guard_error(tool_name, exc)
 
         stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
-        meta = params.get("_meta", {})
+        raw_meta = params.get("_meta")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        frozen_meta: Mapping[str, Any] | None = freeze_request_meta(raw_meta) if isinstance(raw_meta, Mapping) else None
         call_id = str(params.get("callId", "call_0"))
 
         (
@@ -319,13 +356,16 @@ class ToolHandlers(CoreBase):
 
         resumed_continuation: MCPStepContinuation | None = None
         confirmed_via_continuation = False
+        confirmed_action: str | None = None
         if not consumed_request_state:
-            continuation_outcome = self._consume_continuation("tools/call", params, caller)
+            continuation_outcome = await self._consume_continuation("tools/call", params, caller)
             if isinstance(continuation_outcome, dict):
                 return continuation_outcome
             if isinstance(continuation_outcome, MCPStepContinuation):
                 if self._is_confirmation_continuation(continuation_outcome):
-                    self._verify_confirmation_continuation(continuation_outcome, tool_name, arguments, caller)
+                    confirmed_action = self._verify_confirmation_continuation(
+                        continuation_outcome, tool_name, arguments, caller
+                    )
                     confirmed_via_continuation = True
                 else:
                     resumed_continuation = continuation_outcome
@@ -346,27 +386,44 @@ class ToolHandlers(CoreBase):
             if confirmation_continuation is not None:
                 return confirmation_continuation
 
-        task_caller = self._context_with_continuation(caller, None, confirmed=confirmed)
         promoted_task = await self._maybe_promote_tool_task(
             target_tool,
             spec,
             arguments,
             meta,
             caller,
-            task_caller,
             active_bindings,
             stateless=stateless,
             allow_background=allow_background,
+            confirmed=confirmed,
+            confirmed_action=confirmed_action,
+            frozen_meta=frozen_meta,
         )
         if promoted_task is not None:
             return promoted_task
 
-        exec_ctx = self._context_with_continuation(caller, resumed_continuation, confirmed=confirmed)
+        borrow_http_ctx = (
+            caller is not None
+            and bool(caller.metadata.get("mcp_http_transport"))
+            and caller.meta is None
+            and resumed_continuation is None
+            and not confirmed
+            and confirmed_action is None
+        )
+        if borrow_http_ctx and caller is not None:
+            caller.meta = frozen_meta
+            exec_ctx: AgentContext | None = caller
+        else:
+            exec_ctx = self._context_with_continuation(
+                caller,
+                resumed_continuation,
+                confirmed=confirmed,
+                confirmed_action=confirmed_action,
+                meta=frozen_meta,
+            )
         with self.telemetry.span_tool(tool_name, call_id):
             try:
-                raw_result = await self._invoke_with_context(
-                    target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
-                )
+                raw_result = await self._invoke_tool_with_di(target_tool, arguments, exec_ctx, caller)
                 rounds = 0
                 while isinstance(raw_result, MCPInputRequired):
                     self._ensure_continuation_allowed(allow_continuation)
@@ -378,12 +435,40 @@ class ToolHandlers(CoreBase):
                             raw_result,
                             timeout_s=self.config.confirmation_timeout_seconds,
                         )
-                        exec_ctx = self._context_with_continuation(caller, fulfilled, confirmed=confirmed)
-                        raw_result = await self._invoke_with_context(
-                            target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
-                        )
+                        if self._is_confirmation_continuation(fulfilled):
+                            response = fulfilled.input_responses.get(_CONFIRMATION_INPUT_KEY)
+                            self._assert_confirmation_accepted(tool_name, response)
+                            raw_state = (
+                                fulfilled.state.get(_CONFIRMATION_STATE_KEY)
+                                if isinstance(fulfilled.state, Mapping)
+                                else None
+                            )
+                            action_id = (
+                                raw_state.get("confirmation_id")
+                                if isinstance(raw_state, Mapping) and isinstance(raw_state.get("confirmation_id"), str)
+                                else confirmed_action
+                            )
+                            confirmed = True
+                            confirmed_action = action_id
+                            exec_ctx = self._context_with_continuation(
+                                caller,
+                                None,
+                                confirmed=True,
+                                confirmed_action=confirmed_action,
+                                meta=frozen_meta,
+                            )
+                        else:
+                            exec_ctx = self._context_with_continuation(
+                                caller,
+                                fulfilled,
+                                confirmed=confirmed,
+                                confirmed_action=confirmed_action,
+                                meta=frozen_meta,
+                            )
+                        raw_result = await self._invoke_tool_with_di(target_tool, arguments, exec_ctx, caller)
                         continue
-                    return self._issue_continuation("tools/call", params, caller, raw_result)
+                    bound_required = self._bind_confirmation_state(raw_result, tool_name, arguments, caller)
+                    return await self._issue_continuation("tools/call", params, caller, bound_required)
                 result = self._format_tool_output(raw_result, is_error=False)
                 output_schema = target_tool.output_schema
                 if (
@@ -405,8 +490,9 @@ class ToolHandlers(CoreBase):
                         ],
                         "isError": True,
                     }
-                if caller is not None and active_bindings:
-                    result = await self._project_tool_result(active_bindings, tool_name, result, caller)
+                projection_ctx = exec_ctx if exec_ctx is not None else caller
+                if projection_ctx is not None and active_bindings:
+                    result = await self._project_tool_result(active_bindings, tool_name, result, projection_ctx)
                 if defer_stateless_meta and stateless:
                     return result
                 return self._with_meta("tools/call", result)
@@ -428,6 +514,9 @@ class ToolHandlers(CoreBase):
                         "isError": True,
                     },
                 )
+            finally:
+                if borrow_http_ctx and caller is not None:
+                    caller.meta = None
 
     @staticmethod
     def _context_with_continuation(
@@ -435,21 +524,219 @@ class ToolHandlers(CoreBase):
         continuation: MCPStepContinuation | None,
         *,
         confirmed: bool = False,
+        confirmed_action: str | None = None,
+        meta: Any = _UNSET_META,
     ) -> AgentContext | None:
         """Return a request-local context copy carrying call state without mutating ``context``.
 
-        The copy holds ``continuation`` under ``CONTINUATION_CONTEXT_KEY`` when one is resumed and
-        ``CONFIRMATION_CONTEXT_KEY`` when ``confirmed`` is True, so a handler can tell that the
-        call was already confirmed and skip a second confirmation round.
+        The copy holds ``continuation`` under ``CONTINUATION_CONTEXT_KEY`` when one is resumed,
+        ``CONFIRMATION_CONTEXT_KEY`` when ``confirmed`` is True, ``CONFIRMED_ACTION_CONTEXT_KEY``
+        when an imperative confirmation action was verified, and frozen caller ``meta`` when supplied.
         """
-        if context is None or (continuation is None and not confirmed):
-            return context
-        forked = context.fork()
+        meta_supplied = meta is not _UNSET_META
+        if context is None:
+            if (
+                continuation is None
+                and not confirmed
+                and confirmed_action is None
+                and (not meta_supplied or meta is None)
+            ):
+                return None
+            forked = AgentContext(meta=meta if meta_supplied else None)
+        else:
+            meta_changed = meta_supplied and meta != context.meta
+            if continuation is None and not confirmed and confirmed_action is None and not meta_changed:
+                return context
+            forked = context.fork()
+            if meta_supplied:
+                forked.meta = meta
         if continuation is not None:
             forked.metadata[CONTINUATION_CONTEXT_KEY] = continuation
         if confirmed:
             forked.metadata[CONFIRMATION_CONTEXT_KEY] = True
+        if confirmed_action is not None:
+            forked.metadata[CONFIRMED_ACTION_CONTEXT_KEY] = confirmed_action
         return forked
+
+    async def _invoke_tool_with_di(
+        self,
+        target_tool: Tool,
+        arguments: dict[str, Any],
+        exec_ctx: AgentContext | None,
+        caller: AgentContext | None,
+    ) -> Any:
+        """Invoke ``target_tool`` with request/handler-scoped native DI and LIFO teardown when bindings exist."""
+        eff_registry = self._di_registry
+        if eff_registry is None:
+            return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+
+        mcp_registry = self._get_mcp_di_registry(eff_registry)
+        bindings = mcp_registry.resolve_callable_bindings(target_tool.fn)
+        di_bindings = [
+            binding
+            for binding in bindings
+            if not binding.is_variadic
+            and (binding.marker is not None or unwrap_optional_type(binding.annotation) in (DIRegistry, DIContext))
+        ]
+        if not di_bindings:
+            return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+
+        for binding in di_bindings:
+            if binding.name in arguments:
+                raise ToolArgumentError(
+                    param_name=binding.name,
+                    message=f"Argument '{binding.name}' collides with an injected dependency or context parameter",
+                    pointer=f"/{binding.name}",
+                )
+
+        parent_app_ctx = self._app_di_context
+        if (
+            parent_app_ctx is None
+            and "app" in mcp_registry.scopes
+            and any(provider.scope == "app" for provider in mcp_registry.providers.values())
+        ):
+            parent_app_ctx = self._get_or_create_owned_app_di_context(mcp_registry)
+
+        request_seeds: dict[DependencyKey, Any] = {}
+        if exec_ctx is not None:
+            provider = mcp_registry.providers.get(AgentContext)
+            if provider is not None and provider.is_seed and provider.scope == "request":
+                request_seeds[AgentContext] = exec_ctx
+
+        if "request" in mcp_registry.scopes and "handler" in mcp_registry.scopes:
+            async with (
+                DIContext(
+                    mcp_registry,
+                    "request",
+                    parent=parent_app_ctx,
+                    seeds=request_seeds,
+                    allow_lazy_seeds=True,
+                ) as request_ctx,
+                DIContext(
+                    mcp_registry,
+                    "handler",
+                    parent=request_ctx,
+                    allow_lazy_seeds=True,
+                ) as handler_ctx,
+            ):
+                resolved_deps = await self._resolve_tool_di_kwargs(
+                    target_tool.name, di_bindings, mcp_registry, handler_ctx
+                )
+                return await self._invoke_with_context(
+                    target_tool.call,
+                    exec_ctx,
+                    caller,
+                    arguments,
+                    context=exec_ctx,
+                    resolved_dependencies=resolved_deps,
+                )
+        if "request" in mcp_registry.scopes:
+            async with DIContext(
+                mcp_registry,
+                "request",
+                parent=parent_app_ctx,
+                seeds=request_seeds,
+                allow_lazy_seeds=True,
+            ) as request_ctx:
+                resolved_deps = await self._resolve_tool_di_kwargs(
+                    target_tool.name, di_bindings, mcp_registry, request_ctx
+                )
+                return await self._invoke_with_context(
+                    target_tool.call,
+                    exec_ctx,
+                    caller,
+                    arguments,
+                    context=exec_ctx,
+                    resolved_dependencies=resolved_deps,
+                )
+        innermost_scope = mcp_registry.scopes[-1]
+        if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
+            resolved_deps = await self._resolve_tool_di_kwargs(
+                target_tool.name, di_bindings, mcp_registry, parent_app_ctx
+            )
+            return await self._invoke_with_context(
+                target_tool.call,
+                exec_ctx,
+                caller,
+                arguments,
+                context=exec_ctx,
+                resolved_dependencies=resolved_deps,
+            )
+        async with DIContext(
+            mcp_registry,
+            innermost_scope,
+            parent=parent_app_ctx,
+            allow_lazy_seeds=True,
+        ) as active_ctx:
+            resolved_deps = await self._resolve_tool_di_kwargs(target_tool.name, di_bindings, mcp_registry, active_ctx)
+            return await self._invoke_with_context(
+                target_tool.call,
+                exec_ctx,
+                caller,
+                arguments,
+                context=exec_ctx,
+                resolved_dependencies=resolved_deps,
+            )
+
+    def _get_mcp_di_registry(self, registry: DIRegistry) -> DIRegistry:
+        if registry.is_frozen and ("request" not in registry.scopes or AgentContext in registry.providers):
+            return registry
+        provider_count = len(registry.providers)
+        is_frozen = registry.is_frozen
+        with self._di_lock:
+            cached = self._mcp_di_registry_cache.get(registry)
+            if cached is not None and cached[0] == provider_count and cached[1] == is_frozen:
+                return cached[2]
+            derived = registry.merge()
+            if "request" in derived.scopes and AgentContext not in derived.providers:
+                derived.register_seed(AgentContext, scope="request")
+            derived.freeze()
+            self._mcp_di_registry_cache[registry] = (provider_count, is_frozen, derived)
+            return derived
+
+    def _get_or_create_owned_app_di_context(self, registry: DIRegistry) -> DIContext:
+        with self._di_lock:
+            existing = self._owned_app_di_contexts.get(registry)
+            if existing is not None:
+                return existing
+            created = DIContext(registry, "app", allow_lazy_seeds=True)
+            self._owned_app_di_contexts[registry] = created
+            return created
+
+    @staticmethod
+    async def _resolve_tool_di_kwargs(
+        tool_name: str,
+        di_bindings: list[DependencyBinding],
+        mcp_registry: DIRegistry,
+        active_ctx: DIContext,
+    ) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for binding in di_bindings:
+            candidate = unwrap_optional_type(binding.annotation)
+            if candidate is DIRegistry:
+                resolved[binding.name] = mcp_registry
+                continue
+            if candidate is DIContext:
+                resolved[binding.name] = active_ctx
+                continue
+            dep_key = binding.dependency_key
+            if dep_key is None:
+                if binding.has_default:
+                    continue
+                msg = (
+                    f"MCP tool {tool_name!r} parameter {binding.name!r} "
+                    "declares a TypeDependency marker without a concrete type annotation"
+                )
+                raise DIRegistrationError(msg)
+            if dep_key not in mcp_registry.providers:
+                if binding.has_default:
+                    continue
+                raise MissingProviderError(
+                    dep_key,
+                    consumer=f"MCP tool {tool_name!r} parameter {binding.name!r}",
+                )
+            resolved[binding.name] = await active_ctx.solve(dep_key)
+        return resolved
 
     async def _invoke_with_context(
         self,
@@ -459,8 +746,9 @@ class ToolHandlers(CoreBase):
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        """Invoke a resource reader or prompt getter with ``exec_ctx`` bound as the active context."""
-        if exec_ctx is not None and exec_ctx is not caller:
+        """Invoke a resource reader, prompt getter, or tool with ``exec_ctx`` bound as the active context."""
+        del caller
+        if exec_ctx is not None and current_agent_context() is not exec_ctx:
             token = bind_agent_context(exec_ctx)
             try:
                 value = fn(*args, **kwargs)
@@ -530,7 +818,25 @@ class ToolHandlers(CoreBase):
     def _is_confirmation_continuation(continuation: MCPStepContinuation) -> bool:
         return isinstance(continuation.state, Mapping) and _CONFIRMATION_STATE_KEY in continuation.state
 
-    def _issue_confirmation_continuation(
+    def _bind_confirmation_state(
+        self,
+        required: MCPInputRequired,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        context: AgentContext | None,
+    ) -> MCPInputRequired:
+        if not isinstance(required.state, Mapping) or _CONFIRMATION_STATE_KEY not in required.state:
+            return required
+        raw_state = required.state[_CONFIRMATION_STATE_KEY]
+        bound_entry = dict(raw_state) if isinstance(raw_state, Mapping) else {}
+        bound_entry["tool"] = tool_name
+        bound_entry["arguments_digest"] = self._arguments_digest(arguments)
+        bound_entry["owner"] = self.caller_owner(context)
+        merged_state = dict(required.state)
+        merged_state[_CONFIRMATION_STATE_KEY] = bound_entry
+        return msgspec.structs.replace(required, state=merged_state)
+
+    async def _issue_confirmation_continuation(
         self,
         method: str,
         params: Mapping[str, Any],
@@ -552,7 +858,7 @@ class ToolHandlers(CoreBase):
                 }
             },
         )
-        return manager.issue(method, params, context, self._client_capabilities(context), required)
+        return await manager.aissue(method, params, context, self._client_capabilities(context), required)
 
     def _verify_confirmation_continuation(
         self,
@@ -560,7 +866,7 @@ class ToolHandlers(CoreBase):
         tool_name: str,
         arguments: Mapping[str, Any],
         context: AgentContext | None,
-    ) -> None:
+    ) -> str | None:
         raw_state = continuation.state.get(_CONFIRMATION_STATE_KEY) if isinstance(continuation.state, Mapping) else None
         if (
             not isinstance(raw_state, Mapping)
@@ -573,6 +879,8 @@ class ToolHandlers(CoreBase):
             )
         response = continuation.input_responses.get(_CONFIRMATION_INPUT_KEY)
         self._assert_confirmation_accepted(tool_name, response)
+        action_id = raw_state.get("confirmation_id")
+        return action_id if isinstance(action_id, str) and action_id else None
 
     @staticmethod
     def _assert_confirmation_accepted(tool_name: str, response: Any) -> None:
@@ -636,7 +944,7 @@ class ToolHandlers(CoreBase):
             received[name] = check_response(input_req, raw_response)
         return MCPStepContinuation(state=requested.state, input_responses=received)
 
-    def _consume_continuation(
+    async def _consume_continuation(
         self,
         method: str,
         params: Mapping[str, Any],
@@ -647,12 +955,12 @@ class ToolHandlers(CoreBase):
         manager = self._get_continuation_manager(create_ephemeral=False)
         if context is None or manager is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
-        continuation = manager.consume(method, params, context, self._client_capabilities(context))
+        continuation = await manager.aconsume(method, params, context, self._client_capabilities(context))
         if isinstance(continuation, MCPInputRequired):
-            return self._issue_continuation(method, params, context, continuation)
+            return await self._issue_continuation(method, params, context, continuation)
         return continuation
 
-    def _issue_continuation(
+    async def _issue_continuation(
         self,
         method: str,
         params: Mapping[str, Any],
@@ -663,7 +971,7 @@ class ToolHandlers(CoreBase):
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
         manager = self._get_continuation_manager(create_ephemeral=True)
         assert manager is not None
-        return manager.issue(method, params, context, self._client_capabilities(context), requested)
+        return await manager.aissue(method, params, context, self._client_capabilities(context), requested)
 
     def _check_raw_content_blob_size(self, block: Mapping[str, Any]) -> None:
         block_type = block.get("type")
@@ -818,8 +1126,6 @@ class ToolHandlers(CoreBase):
             )
 
 
-_CONFIRMATION_INPUT_KEY: Final = "confirm"
-_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
 
 

@@ -56,7 +56,12 @@ from vertebra.agent.mcp.models import (
     TextContent,
     ToolCallOutput,
 )
-from vertebra.agent.mcp.registry import MCPAppAudience, RegistryChangeKind, ToolRegistry
+from vertebra.agent.mcp.registry import (
+    MCPAppAudience,
+    RegistryChangeKind,
+    ToolRegistry,
+    infer_http_method_annotations,
+)
 from vertebra.agent.mcp.routes import (
     AsgiMCPApp,
     MCPHttpHandler,
@@ -80,6 +85,7 @@ from vertebra.agent.mcp.sessions import (
 from vertebra.agent.mcp.skills import (
     SKILL_FILE_NAME,
     SKILL_URI_PREFIX,
+    AsyncSkillSource,
     FilesystemSkillSource,
     MCPSkillsConfig,
     Skill,
@@ -109,7 +115,16 @@ from vertebra.agent.mcp.webmcp import (
 )
 
 if TYPE_CHECKING:
-    from vertebra.agent.mcp.mrtr import MCPInputRequest, MCPInputRequired, MCPStepContinuation, MRTRManager
+    from vertebra.agent.mcp.mrtr import (
+        AsyncMCPContinuationStore,
+        CacheMRTRStore,
+        MCPInputRequest,
+        MCPInputRequired,
+        MCPStepContinuation,
+        MRTRManager,
+        RedisMRTRStore,
+        confirm_tool_call,
+    )
 
 __all__ = [
     "CONFIRMATION_CONTEXT_KEY",
@@ -132,7 +147,10 @@ __all__ = [
     "UI_MIME_TYPE",
     "UNSUPPORTED_PROTOCOL_VERSION",
     "AsgiMCPApp",
+    "AsyncMCPContinuationStore",
+    "AsyncSkillSource",
     "BlobContent",
+    "CacheMRTRStore",
     "ContentBlock",
     "EmbeddedResourceContent",
     "ExtensionBinding",
@@ -164,6 +182,7 @@ __all__ = [
     "PromptController",
     "PromptEntry",
     "PromptMessage",
+    "RedisMRTRStore",
     "RegistryChangeKind",
     "ResourceEntry",
     "ResourceLinkContent",
@@ -188,8 +207,10 @@ __all__ = [
     "WsgiMCPApp",
     "build_webmcp_manifest",
     "build_well_known_mcp_document",
+    "confirm_tool_call",
     "decode_mcp_header_value",
     "encode_mcp_header_value",
+    "infer_http_method_annotations",
     "mcp_prompt",
     "mcp_request_headers",
     "mcp_resource",
@@ -204,10 +225,14 @@ __all__ = [
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "AsyncMCPContinuationStore": ("vertebra.agent.mcp.mrtr", "AsyncMCPContinuationStore"),
+    "CacheMRTRStore": ("vertebra.agent.mcp.mrtr", "CacheMRTRStore"),
     "MCPInputRequest": ("vertebra.agent.mcp.mrtr", "MCPInputRequest"),
     "MCPInputRequired": ("vertebra.agent.mcp.mrtr", "MCPInputRequired"),
     "MCPStepContinuation": ("vertebra.agent.mcp.mrtr", "MCPStepContinuation"),
     "MRTRManager": ("vertebra.agent.mcp.mrtr", "MRTRManager"),
+    "RedisMRTRStore": ("vertebra.agent.mcp.mrtr", "RedisMRTRStore"),
+    "confirm_tool_call": ("vertebra.agent.mcp.mrtr", "confirm_tool_call"),
 }
 
 __getattr__, __dir__ = agent_lazy_exports(__name__, __all__, _EXPORT_MAP)

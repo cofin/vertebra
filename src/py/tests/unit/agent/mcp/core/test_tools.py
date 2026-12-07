@@ -2,8 +2,8 @@
 
 import dataclasses
 import datetime
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncGenerator, Generator, Mapping
+from typing import Annotated, Any
 
 import anyio
 import msgspec
@@ -20,6 +20,7 @@ from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
     current_agent_context,
+    freeze_request_meta,
 )
 from vertebra.agent.core.guards import (
     BudgetExceededError,
@@ -39,22 +40,38 @@ from vertebra.agent.mcp import (
     PERMISSION_DENIED,
     RATE_LIMITED,
     BlobContent,
+    CacheMRTRStore,
     MCPConfig,
     MCPCore,
     MCPHttpRequest,
+    MRTRManager,
     PromptArgument,
     PromptMessage,
     SkillController,
     TextContent,
     ToolCallOutput,
     ToolRegistry,
+    confirm_tool_call,
     mcp_tool,
 )
+from vertebra.agent.mcp._core.base import CONFIRMED_ACTION_CONTEXT_KEY
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
+from vertebra.cache import AsyncCacheStore
+from vertebra.framework import Vertebra
+from vertebra.framework.di import (
+    Dependency,
+    DIContext,
+    DIRegistry,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.validation import FrozenDict
 
 
 @pytest.mark.anyio
@@ -953,3 +970,304 @@ async def test_mcp_blob_precheck_rejects_oversized_base64() -> None:
     assert resp.status == 200
     assert b"max_blob_bytes" in resp.body
     await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
+    """MCPCore resolves request/handler/app DI bindings, runs LIFO teardown, rejects spoofing, and works in tasks."""
+    events: list[str] = []
+
+    class AppConfig:
+        def __init__(self, env: str) -> None:
+            self.env = env
+
+    class RequestDB:
+        def __init__(self, user: str) -> None:
+            self.user = user
+
+    def make_app_cfg() -> AppConfig:
+        events.append("app:enter")
+        return AppConfig("prod")
+
+    def make_request_db(ctx: TypeDependency[AgentContext]) -> Generator[RequestDB]:
+        events.append("req:enter")
+        try:
+            yield RequestDB(ctx.identity.user_id or "anon")
+        finally:
+            events.append("req:exit")
+
+    async def make_handler_token() -> AsyncGenerator[str]:
+        events.append("handler:enter")
+        try:
+            yield "tok-42"
+        finally:
+            events.append("handler:exit")
+
+    registry = DIRegistry(
+        {
+            AppConfig: Provider(make_app_cfg, key=AppConfig, scope="app"),
+            RequestDB: Provider(make_request_db, key=RequestDB, scope="request"),
+            "token": Provider(make_handler_token, key="token", scope="handler"),
+        }
+    )
+
+    @mcp_tool(name="di_query")
+    async def di_query(
+        q: str,
+        cfg: TypeDependency[AppConfig],
+        db: TypeDependency[RequestDB],
+        token: NamedDependency[str],
+        reg: DIRegistry,
+        di_ctx: DIContext,
+    ) -> dict[str, Any]:
+        events.append(f"tool:{q}")
+        return {
+            "q": q,
+            "env": cfg.env,
+            "user": db.user,
+            "token": token,
+            "has_reg": isinstance(reg, DIRegistry),
+            "scope": di_ctx.scope,
+        }
+
+    core = MCPCore()
+    core.bind_di(registry)
+    core.registry.register_tool(di_query)
+
+    listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+    assert list(listed[0]["inputSchema"]["properties"].keys()) == ["q"]
+
+    caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    call_res = await _rpc_payload(core, "tools/call", {"name": "di_query", "arguments": {"q": "hello"}}, context=caller)
+    assert call_res["result"]["structuredContent"] == {
+        "q": "hello",
+        "env": "prod",
+        "user": "alice",
+        "token": "tok-42",
+        "has_reg": True,
+        "scope": "handler",
+    }
+    assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
+
+    spoof_res = await _rpc_payload(
+        core,
+        "tools/call",
+        {"name": "di_query", "arguments": {"q": "bad", "token": "forged"}},
+        context=caller,
+    )
+    assert spoof_res["error"]["code"] == INVALID_PARAMS
+    assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
+
+    task_res = await _rpc_payload(
+        core,
+        "tools/call",
+        {
+            "name": "di_query",
+            "arguments": {"q": "bg"},
+            "_meta": {"io.modelcontextprotocol/task": True},
+        },
+        context=caller,
+    )
+    task_id = task_res["result"]["task"]["taskId"]
+    completed = await core.task_store.wait_for_result(task_id, owner_id="t1:alice", timeout_s=2)
+    assert completed.result is not None
+    assert completed.result["structuredContent"]["q"] == "bg"
+    assert completed.result["structuredContent"]["user"] == "alice"
+    assert events[-4:] == ["req:enter", "handler:enter", "tool:bg", "handler:exit"] or events[-5:] == [
+        "req:enter",
+        "handler:enter",
+        "tool:bg",
+        "handler:exit",
+        "req:exit",
+    ]
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_native_mount_binds_app_di_registry() -> None:
+    """AgentPlugin._mount_native_protocols binds app.dependency_registry and app.dependency_context to MCPCore."""
+
+    class Greeter:
+        def greet(self, who: str) -> str:
+            return f"hi {who}"
+
+    @mcp_tool(name="say_hi")
+    def say_hi(who: str, greeter: Annotated[Greeter, Dependency(Greeter)]) -> str:
+        return greeter.greet(who)
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()), tools=[say_hi])
+    app = Vertebra(
+        dependencies={Greeter: Provider(Greeter, key=Greeter, scope="app")},
+        plugins=[plugin],
+    )
+    assert plugin.mcp_service is not None
+    assert plugin.mcp_service._di_registry is app.dependency_registry
+    assert plugin.mcp_service._app_di_context is app.dependency_context
+
+    res = await _rpc_payload(plugin.mcp_service, "tools/call", {"name": "say_hi", "arguments": {"who": "ada"}})
+    assert res["result"]["content"][0]["text"] == "hi ada"
+    await plugin.mcp_service.aclose()
+
+
+@pytest.mark.anyio
+async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
+    """params._meta is deeply frozen onto execution and task contexts without mutating the caller context."""
+    deep: dict[str, Any] = {"leaf": [1, 2]}
+    current = deep
+    for idx in range(250):
+        nested: dict[str, Any] = {"lvl": idx}
+        current["child"] = nested
+        current = nested
+    frozen_deep = freeze_request_meta(deep)
+    assert isinstance(frozen_deep, FrozenDict)
+    assert frozen_deep["leaf"] == (1, 2)
+    with pytest.raises(TypeError):
+        frozen_deep["x"] = 1
+
+    observed: list[Any] = []
+
+    @tool(name="inspect_meta")
+    def inspect_meta(context: AgentContext) -> dict[str, Any]:
+        observed.append(context.meta)
+        assert isinstance(context.meta, FrozenDict)
+        assert isinstance(context.meta["tags"], tuple)
+        assert isinstance(context.meta["nested"], FrozenDict)
+        assert context.fork().meta is context.meta
+        with pytest.raises(TypeError):
+            cast_meta: Any = context.meta
+            cast_meta["mutated"] = True
+        return {"trace": context.meta["trace"], "tags": list(context.meta["tags"])}
+
+    core = MCPCore()
+    core.registry.register_tool(inspect_meta)
+    caller = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="t1"))
+    assert caller.meta is None
+
+    res = await _rpc_payload(
+        core,
+        "tools/call",
+        {
+            "name": "inspect_meta",
+            "arguments": {},
+            "_meta": {"trace": "abc", "tags": ["a", "b"], "nested": {"k": [1, 2]}},
+        },
+        context=caller,
+    )
+    assert res["result"]["structuredContent"] == {"trace": "abc", "tags": ["a", "b"]}
+    assert caller.meta is None
+    assert len(observed) == 1
+
+    task_res = await _rpc_payload(
+        core,
+        "tools/call",
+        {
+            "name": "inspect_meta",
+            "arguments": {},
+            "_meta": {"trace": "bg-trace", "tags": ["t"], "nested": {"k": []}, "io.modelcontextprotocol/task": True},
+        },
+        context=caller,
+    )
+    task_id = task_res["result"]["task"]["taskId"]
+    completed = await core.task_store.wait_for_result(task_id, owner_id="t1:u1", timeout_s=2)
+    assert completed.result is not None
+    assert completed.result["structuredContent"] == {"trace": "bg-trace", "tags": ["t"]}
+    assert caller.meta is None
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_imperative_confirm_tool_call_with_async_mrtr_store_and_task_promotion() -> None:
+    """Imperative confirm_tool_call drives async MRTR confirmation and propagates confirmed_action to tasks."""
+    cache = AsyncCacheStore("memory://")
+    manager = MRTRManager(
+        signing_key=b"s" * 32,
+        store=CacheMRTRStore(cache),
+        namespace="confirm-test",
+    )
+    executed: list[str] = []
+
+    @tool(name="purge_records")
+    async def purge_records(target: str) -> Any:
+        prompt = confirm_tool_call(f"Purge {target}?", confirmation_id=f"purge:{target}")
+        if prompt is not None:
+            return prompt
+        ctx = current_agent_context()
+        assert ctx is not None
+        assert ctx.metadata.get(CONFIRMED_ACTION_CONTEXT_KEY) == f"purge:{target}"
+        executed.append(target)
+        return {"purged": target}
+
+    core = MCPCore(config=MCPConfig(continuation=manager))
+    core.registry.register_tool(purge_records)
+    caller = AgentContext(
+        identity=CallerIdentity(user_id="alice", tenant_id="t1"),
+        metadata={
+            "mcp_stateless_mode": True,
+            "mcp_client_capabilities": {"elicitation": {"form": {}}},
+        },
+    )
+
+    first = await core.handle_tool_call({"name": "purge_records", "arguments": {"target": "logs"}}, context=caller)
+    assert first["resultType"] == "input_required"
+    assert "requestState" in first
+    assert first["inputRequests"]["confirm"]["method"] == "elicitation/create"
+    assert executed == []
+
+    second = await core.handle_tool_call(
+        {
+            "name": "purge_records",
+            "arguments": {"target": "logs"},
+            "requestState": first["requestState"],
+            "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+        },
+        context=caller,
+    )
+    assert second["structuredContent"] == {"purged": "logs"}
+    assert executed == ["logs"]
+
+    declined_first = await core.handle_tool_call(
+        {"name": "purge_records", "arguments": {"target": "audit"}}, context=caller
+    )
+    with pytest.raises(JSONRPCException) as decline_exc:
+        await core.handle_tool_call(
+            {
+                "name": "purge_records",
+                "arguments": {"target": "audit"},
+                "requestState": declined_first["requestState"],
+                "inputResponses": {"confirm": {"action": "decline"}},
+            },
+            context=caller,
+        )
+    assert decline_exc.value.error.code == CONFIRMATION_REQUIRED
+    assert executed == ["logs"]
+
+    task_core = MCPCore(config=MCPConfig(continuation=manager, session_task_dialect=True))
+    task_core.registry.register_tool(purge_records)
+    session_caller = AgentContext(
+        identity=CallerIdentity(user_id="alice", tenant_id="t1"),
+        metadata={"mcp_client_capabilities": {"elicitation": {"form": {}}}},
+    )
+    first_task_round = await task_core.handle_tool_call(
+        {"name": "purge_records", "arguments": {"target": "bg-logs"}},
+        context=session_caller,
+    )
+    assert first_task_round["resultType"] == "input_required"
+    promoted_res = await task_core.handle_tool_call(
+        {
+            "name": "purge_records",
+            "arguments": {"target": "bg-logs"},
+            "_meta": {"io.modelcontextprotocol/task": True},
+            "requestState": first_task_round["requestState"],
+            "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+        },
+        context=session_caller,
+    )
+    task_id = promoted_res["task"]["taskId"]
+    completed_task = await task_core.task_store.wait_for_result(task_id, owner_id="t1:alice", timeout_s=2)
+    assert completed_task.result is not None
+    assert completed_task.result["structuredContent"] == {"purged": "bg-logs"}
+    assert executed == ["logs", "bg-logs"]
+
+    await task_core.aclose()
+    await core.aclose()
+    await cache.aclose()

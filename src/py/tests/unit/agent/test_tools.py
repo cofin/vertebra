@@ -3,18 +3,21 @@
 import subprocess
 import sys
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
 
 from vertebra.agent.core.schema import (
+    SchemaBuilder,
     Tool,
     ToolArgumentError,
+    strip_docstring_sections,
     tool,
 )
-from vertebra.agent.mcp.controllers import mcp_resource, mcp_tool, resource
+from vertebra.agent.mcp.controllers import mcp_resource, mcp_tool, prompt, resource
 from vertebra.agent.mcp.models import MCPIcon
 from vertebra.agent.tools import build_tools
+from vertebra.framework.di import Dependency, DIContext, DIRegistry, NamedDependency, TypeDependency
 
 
 class _TypedToolProvider:
@@ -255,3 +258,92 @@ def test_agent_planning_and_workflow_fresh_interpreter_import_order(import_order
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.anyio
+async def test_schema_builder_strips_native_di_annotations_and_rejects_spoofing() -> None:
+    """Native DI markers and DI container types are stripped from inputSchema and rejected if spoofed."""
+
+    class Service:
+        pass
+
+    assert SchemaBuilder.is_stripped_annotation(TypeDependency[Service]) is True
+    assert SchemaBuilder.is_stripped_annotation(NamedDependency[Service]) is True
+    assert SchemaBuilder.is_stripped_annotation(Annotated[Service, Dependency("svc")]) is True
+    assert SchemaBuilder.is_stripped_annotation(DIRegistry) is True
+    assert SchemaBuilder.is_stripped_annotation(DIContext) is True
+    assert SchemaBuilder.is_stripped_annotation(DIRegistry | None) is True
+    assert SchemaBuilder.is_stripped_annotation("DIContext") is True
+    assert SchemaBuilder.is_stripped_annotation(str) is False
+
+    def query_items(
+        q: str,
+        svc: TypeDependency[Service],
+        named_svc: NamedDependency[Service],
+        explicit: Annotated[Service, Dependency("custom_svc")],
+        registry: DIRegistry,
+        di_ctx: DIContext,
+    ) -> str:
+        return f"{q}:{type(svc).__name__}:{type(named_svc).__name__}:{type(explicit).__name__}:{registry is not None}:{di_ctx is not None}"
+
+    tool_obj = Tool(query_items, name="query_items")
+    assert list(tool_obj.input_schema["properties"].keys()) == ["q"]
+    assert tool_obj.input_schema.get("required") == ["q"]
+
+    for spoof_key in ("svc", "named_svc", "explicit", "registry", "di_ctx"):
+        with pytest.raises(ToolArgumentError) as exc_info:
+            await tool_obj.call({"q": "ok", spoof_key: "forged"})
+        assert exc_info.value.param_name == spoof_key
+
+
+def test_strip_docstring_sections_and_tool_prompt_descriptions() -> None:
+    """strip_docstring_sections removes Google, NumPy, and Sphinx sections from tool and prompt docstrings."""
+    google_doc = """Search catalog records.
+
+    Returns matching entries with scores.
+
+    Args:
+        query: Search expression.
+
+    Returns:
+        List of matching items.
+    """
+    numpy_doc = """Compute totals.
+
+    Parameters
+    ----------
+    values : list[int]
+        Input numbers.
+    """
+    sphinx_doc = """Fetch user profile.
+
+    :param user_id: Identifier of the user.
+    :returns: Serialized profile.
+    """
+
+    assert strip_docstring_sections(google_doc) == "Search catalog records.\n\nReturns matching entries with scores."
+    assert strip_docstring_sections(numpy_doc) == "Compute totals."
+    assert strip_docstring_sections(sphinx_doc) == "Fetch user profile."
+    assert strip_docstring_sections(None) == ""
+
+    @mcp_tool()
+    def search_fn(query: str) -> str:
+        """Run a full-text search.
+
+        Args:
+            query: Search text.
+        """
+        return query
+
+    @prompt()
+    def review_prompt(code: str) -> str:
+        """Review code for correctness.
+
+        :param code: Source snippet.
+        """
+        return code
+
+    search_tool = Tool(search_fn)
+    assert search_tool.description == "Run a full-text search."
+    assert cast("Any", search_fn)._mcp_tool_meta["description"] == "Run a full-text search."
+    assert cast("Any", review_prompt)._mcp_prompt["description"] == "Review code for correctness."

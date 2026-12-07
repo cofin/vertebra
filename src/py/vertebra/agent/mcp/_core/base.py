@@ -40,12 +40,14 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.skills_binding import SkillsBinding
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
     from vertebra.agent.telemetry import AgentTelemetryRecorder
+    from vertebra.framework.di import DIContext, DIRegistry
 
 __all__ = (
     "CACHEABLE_METHODS",
     "CONFIRMATION_CONTEXT_KEY",
     "CONFIRMATION_REQUIRED",
     "CONFIRMATION_TOKEN_META_KEY",
+    "CONFIRMED_ACTION_CONTEXT_KEY",
     "EXTENSION_OWNABLE_METHODS",
     "MAX_STATEFUL_INPUT_ROUNDS",
     "MCP_LOG_LEVEL_INDEX",
@@ -65,6 +67,8 @@ RATE_LIMITED: int = -32005
 CONFIRMATION_TOKEN_META_KEY: str = "vertebra/confirmationToken"
 CONFIRMATION_CONTEXT_KEY: str = "mcp.confirmation_approved"
 """`AgentContext.metadata` key set to True on the tool's execution context once `MCPCore` has confirmed the call."""
+CONFIRMED_ACTION_CONTEXT_KEY: str = "mcp.confirmed_action"
+"""`AgentContext.metadata` key carrying the approved ``confirmation_id`` for imperative ``confirm_tool_call()``."""
 CACHEABLE_METHODS: frozenset[str] = frozenset(
     {
         "server/discover",
@@ -125,6 +129,11 @@ class CoreBase:
     _binding_generation: int
     _prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None
     _subscription_authorizer_shape: CallableShape | None
+    _di_registry: DIRegistry | None
+    _app_di_context: DIContext | None
+    _di_lock: threading.Lock
+    _mcp_di_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]]
+    _owned_app_di_contexts: dict[DIRegistry, DIContext]
 
     if TYPE_CHECKING:
 
@@ -311,6 +320,8 @@ class CoreBase:
             continuation: MCPStepContinuation | None,
             *,
             confirmed: bool = False,
+            confirmed_action: str | None = None,
+            meta: Any = ...,
         ) -> AgentContext | None: ...
 
         async def _invoke_with_context(
@@ -322,6 +333,14 @@ class CoreBase:
             **kwargs: Any,
         ) -> Any: ...
 
+        async def _invoke_tool_with_di(
+            self,
+            target_tool: Tool,
+            arguments: dict[str, Any],
+            exec_ctx: AgentContext | None,
+            caller: AgentContext | None,
+        ) -> Any: ...
+
         async def _fulfill_stateful_input_requests(
             self,
             context: AgentContext | None,
@@ -330,14 +349,14 @@ class CoreBase:
             timeout_s: float | None = None,
         ) -> MCPStepContinuation: ...
 
-        def _consume_continuation(
+        async def _consume_continuation(
             self,
             method: str,
             params: Mapping[str, Any],
             context: AgentContext | None,
         ) -> MCPStepContinuation | dict[str, Any] | None: ...
 
-        def _issue_continuation(
+        async def _issue_continuation(
             self,
             method: str,
             params: Mapping[str, Any],

@@ -1,64 +1,88 @@
 """Caller-scoped continuation grants for MCP multi-round-trip requests."""
 
+from __future__ import annotations
+
+import asyncio
 import base64
 import hashlib
 import hmac
+import math
 import secrets
 import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from threading import Lock
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, runtime_checkable
 from urllib.parse import urlsplit
 
 import msgspec
 
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 __all__ = (
+    "CONFIRMED_ACTION_CONTEXT_KEY",
     "CONTINUATION_CONTEXT_KEY",
+    "AsyncMCPContinuationStore",
+    "CacheMRTRStore",
     "MCPContinuationRecord",
     "MCPContinuationStore",
     "MCPInputRequest",
     "MCPInputRequired",
     "MCPStepContinuation",
     "MRTRManager",
+    "RedisMRTRStore",
+    "confirm_tool_call",
 )
 
-CONTINUATION_CONTEXT_KEY = "mcp.continuation"
+CONTINUATION_CONTEXT_KEY: Final = "mcp.continuation"
+CONFIRMED_ACTION_CONTEXT_KEY: Final = "mcp.confirmed_action"
 
 
 class MCPInputRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
     """One MCP server-to-client request carried in a continuation result."""
 
     method: Literal["elicitation/create", "roots/list", "sampling/createMessage"]
+    """Server-to-client MCP request method name."""
     params: dict[str, Any] | None = None
+    """Optional JSON-RPC parameter mapping for the input request."""
 
 
 class MCPInputRequired(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Describe a follow-up round returned by an MCP action."""
 
     input_requests: dict[str, MCPInputRequest] = msgspec.field(default_factory=dict)
+    """Named map of server-to-client input requests awaiting client fulfillment."""
     state: dict[str, Any] | None = None
+    """Optional server-owned continuation state restored on redemption."""
     received_responses: dict[str, dict[str, Any]] = msgspec.field(default_factory=dict)
+    """Validated client responses already collected across earlier rounds."""
 
 
 class MCPStepContinuation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Validated application state and input available for a resumed action."""
 
     input_responses: dict[str, dict[str, Any]]
+    """Validated map of client responses keyed by input request name."""
     state: dict[str, Any] | None = None
+    """Optional server-owned continuation state attached when the round was issued."""
 
 
 class MCPContinuationRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Store a grant and its deadline independently of the retry's JSON-RPC ID."""
 
     digest: bytes
+    """SHA-256 binding digest over caller identity, method, and semantic parameters."""
     expires_at: float
+    """Absolute Unix timestamp in seconds when this continuation expires."""
     input_required: MCPInputRequired
+    """Issued follow-up descriptor preserved for redemption validation."""
 
 
 class MCPContinuationStore(Protocol):
@@ -75,6 +99,159 @@ class MCPContinuationStore(Protocol):
     def take(self, identifier: str, now: float) -> bool:
         """Remove a non-expired grant exactly once."""
         ...
+
+
+@runtime_checkable
+class AsyncMCPContinuationStore(Protocol):
+    """Async continuation store supporting atomic issue and one-time consumption."""
+
+    async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
+        """Insert a grant if absent and capacity permits, returning True on success."""
+        ...
+
+    async def consume(self, identifier: str) -> MCPContinuationRecord | None:
+        """Atomically remove and return a non-expired grant, or None."""
+        ...
+
+
+class RedisMRTRStore:
+    """Async shared MRTR continuation store backed by Redis or Valkey."""
+
+    _GETDEL_LUA: ClassVar[str] = (
+        "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
+    )
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        key_prefix: str = "vtb:mcp:mrtr:",
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._client = client
+        self._key_prefix = key_prefix
+        self._clock = clock
+
+    async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
+        """Atomically insert an expiring continuation record via ``SET key val EX ttl NX``."""
+        ttl = max(1, math.ceil(ttl_seconds))
+        key = f"{self._key_prefix}{identifier}"
+        payload = encode_json_bytes(record)
+        inserted = await maybe_await(self._client.set(key, payload, ex=ttl, nx=True))
+        return bool(inserted)
+
+    async def consume(self, identifier: str) -> MCPContinuationRecord | None:
+        """Atomically fetch and delete a continuation record via ``GETDEL`` or Lua fallback."""
+        key = f"{self._key_prefix}{identifier}"
+        raw = await self._atomic_getdel(key)
+        if raw is None:
+            return None
+        record = decode_json(raw if isinstance(raw, (bytes, str)) else bytes(raw), type=MCPContinuationRecord)
+        return record if record.expires_at > self._clock() else None
+
+    async def _atomic_getdel(self, key: str) -> Any:
+        getdel_fn = getattr(self._client, "getdel", None)
+        if callable(getdel_fn):
+            try:
+                return await maybe_await(getdel_fn(key))
+            except Exception as exc:
+                eval_fn = getattr(self._client, "eval", None)
+                if callable(eval_fn) and _is_missing_getdel_error(exc):
+                    return await maybe_await(eval_fn(self._GETDEL_LUA, 1, key))
+                raise
+        eval_fn = getattr(self._client, "eval", None)
+        if callable(eval_fn):
+            return await maybe_await(eval_fn(self._GETDEL_LUA, 1, key))
+        msg = "RedisMRTRStore client must implement 'getdel' or 'eval'"
+        raise TypeError(msg)
+
+
+class CacheMRTRStore:
+    """Async MRTR continuation store backed by ``SyncCacheStore`` or ``AsyncCacheStore``."""
+
+    def __init__(
+        self,
+        store: SyncCacheStore | AsyncCacheStore,
+        *,
+        key_prefix: str = "vtb:mcp:mrtr:",
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._store = store
+        self._key_prefix = key_prefix
+        self._clock = clock
+        self._lock = asyncio.Lock()
+
+    async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
+        """Insert a continuation record only if absent with the requested TTL."""
+        key = f"{self._key_prefix}{identifier}"
+        payload = encode_json_bytes(record)
+        return bool(await maybe_await(self._store.add(key, payload, ttl=ttl_seconds)))
+
+    async def consume(self, identifier: str) -> MCPContinuationRecord | None:
+        """Atomically remove and return an unexpired continuation record, or None."""
+        key = f"{self._key_prefix}{identifier}"
+        async with self._lock:
+            raw = await maybe_await(self._store.get(key))
+            if raw is None:
+                return None
+            removed = await maybe_await(self._store.delete(key))
+            if not removed:
+                return None
+        record = decode_json(raw, type=MCPContinuationRecord)
+        return record if record.expires_at > self._clock() else None
+
+
+def confirm_tool_call(message: str, *, confirmation_id: str) -> MCPInputRequired | None:
+    """Request explicit client approval for one action before performing its side effects.
+
+    Returns ``None`` when the active ``AgentContext`` already carries an approved confirmation
+    matching ``confirmation_id``, otherwise returns an ``MCPInputRequired`` elicitation round.
+    """
+    if not confirmation_id.strip():
+        msg = "confirmation_id must be a non-empty string"
+        raise ValueError(msg)
+    ctx = current_agent_context()
+    if ctx is None:
+        msg = "No active AgentContext is bound for confirm_tool_call()"
+        raise RuntimeError(msg)
+    confirmed_action = ctx.metadata.get(CONFIRMED_ACTION_CONTEXT_KEY)
+    if confirmed_action == confirmation_id:
+        return None
+    if confirmed_action is not None:
+        raise _invalid("Confirmed action does not match requested confirmation_id")
+    caps = ctx.metadata.get("mcp_client_capabilities")
+    elicitation = caps.get("elicitation") if isinstance(caps, Mapping) else None
+    if not isinstance(elicitation, Mapping) or (elicitation and not isinstance(elicitation.get("form"), Mapping)):
+        raise JSONRPCException(
+            JSONRPCError(
+                code=-32021,
+                message="Tool confirmation requires elicitation",
+                data={"requiredCapabilities": {"elicitation": {"form": {}}}},
+            )
+        )
+    return MCPInputRequired(
+        input_requests={
+            _CONFIRMATION_INPUT_KEY: MCPInputRequest(
+                method="elicitation/create",
+                params={
+                    "mode": "form",
+                    "message": message,
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "confirm": {
+                                "type": "boolean",
+                                "title": "Confirm execution",
+                                "description": message,
+                            }
+                        },
+                        "required": ["confirm"],
+                    },
+                },
+            )
+        },
+        state={_CONFIRMATION_STATE_KEY: {"confirmation_id": confirmation_id}},
+    )
 
 
 def check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
@@ -163,7 +340,8 @@ class MRTRManager:
         self,
         *,
         signing_key: bytes | None = None,
-        store: MCPContinuationStore | None = None,
+        store: MCPContinuationStore | AsyncMCPContinuationStore | None = None,
+        namespace: str = "",
         ttl_seconds: float = 300,
         capacity: int = 4096,
         clock: Callable[[], float] = time.time,
@@ -175,7 +353,22 @@ class MRTRManager:
         if store is not None and signing_key is None:
             raise ValueError("A shared MCP continuation store requires a configured signing key")
         self._key = signing_key if signing_key is not None else secrets.token_bytes(32)
-        self._store = store if store is not None else _MemoryStore(capacity)
+        self._namespace = namespace
+        self._key_prefix = f"{hashlib.sha256(namespace.encode('utf-8')).hexdigest()[:32]}:" if namespace else ""
+        self._sync_store: MCPContinuationStore | None
+        self._async_store: AsyncMCPContinuationStore | None
+        if store is None:
+            self._sync_store = _MemoryStore(capacity)
+            self._async_store = None
+        elif _is_sync_continuation_store(store):
+            self._sync_store = store
+            self._async_store = store if isinstance(store, AsyncMCPContinuationStore) else None
+        elif isinstance(store, AsyncMCPContinuationStore):
+            self._sync_store = None
+            self._async_store = store
+        else:
+            msg = "store must implement MCPContinuationStore or AsyncMCPContinuationStore"
+            raise TypeError(msg)
         self._clock = clock
         self._ttl_seconds = ttl_seconds
 
@@ -187,7 +380,106 @@ class MRTRManager:
         capabilities: Mapping[str, Any],
         requested: MCPInputRequired,
     ) -> dict[str, Any]:
-        """Issue a bounded grant for a permitted operation and its current inputs."""
+        """Issue a bounded grant synchronously for a permitted operation and its current inputs."""
+        if self._sync_store is None:
+            msg = "Async MCP continuation store requires aissue() instead of sync issue()"
+            raise TypeError(msg)
+        identifier, record, now = self._prepare_issue(method, params, context, capabilities, requested)
+        if not self._sync_store.save(self._storage_key(identifier), record, now):
+            raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
+        return self._format_issued(identifier, requested)
+
+    async def aissue(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+        requested: MCPInputRequired,
+    ) -> dict[str, Any]:
+        """Issue a bounded grant asynchronously for either sync or async continuation stores."""
+        identifier, record, now = self._prepare_issue(method, params, context, capabilities, requested)
+        storage_key = self._storage_key(identifier)
+        if self._async_store is not None:
+            saved = await self._async_store.issue(storage_key, record, self._ttl_seconds)
+        else:
+            assert self._sync_store is not None
+            saved = self._sync_store.save(storage_key, record, now)
+        if not saved:
+            raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
+        return self._format_issued(identifier, requested)
+
+    def consume(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+    ) -> MCPStepContinuation | MCPInputRequired | None:
+        """Validate and redeem a retry synchronously, or ask for the remaining inputs."""
+        if self._sync_store is None:
+            msg = "Async MCP continuation store requires aconsume() instead of sync consume()"
+            raise TypeError(msg)
+        identifier = self._parse_consume_identifier(method, params)
+        if identifier is None:
+            return None
+        invalid_state = "MCP requestState is invalid, expired, or already used"
+        storage_key = self._storage_key(identifier)
+        record = self._sync_store.get(storage_key)
+        if (
+            record is None
+            or record.expires_at <= self._clock()
+            or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
+        ):
+            raise _invalid(invalid_state)
+        outcome = self._validate_record_responses(record, params, capabilities)
+        if not self._sync_store.take(storage_key, self._clock()):
+            raise _invalid(invalid_state)
+        return outcome
+
+    async def aconsume(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+    ) -> MCPStepContinuation | MCPInputRequired | None:
+        """Atomically redeem a retry asynchronously before validating input responses."""
+        identifier = self._parse_consume_identifier(method, params)
+        if identifier is None:
+            return None
+        invalid_state = "MCP requestState is invalid, expired, or already used"
+        storage_key = self._storage_key(identifier)
+        now = self._clock()
+        if self._async_store is not None:
+            record = await self._async_store.consume(storage_key)
+            if (
+                record is None
+                or record.expires_at <= now
+                or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
+            ):
+                raise _invalid(invalid_state)
+        else:
+            assert self._sync_store is not None
+            record = self._sync_store.get(storage_key)
+            if (
+                record is None
+                or record.expires_at <= now
+                or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
+            ):
+                raise _invalid(invalid_state)
+            if not self._sync_store.take(storage_key, now):
+                raise _invalid(invalid_state)
+        return self._validate_record_responses(record, params, capabilities)
+
+    def _prepare_issue(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+        requested: MCPInputRequired,
+    ) -> tuple[str, MCPContinuationRecord, float]:
         if method not in _METHODS:
             raise _invalid("This MCP method cannot request additional input")
         if not requested.input_requests and requested.state is None:
@@ -203,8 +495,9 @@ class MRTRManager:
             expires_at=now + self._ttl_seconds,
             input_required=deepcopy(requested),
         )
-        if not self._store.save(identifier, record, now):
-            raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
+        return identifier, record, now
+
+    def _format_issued(self, identifier: str, requested: MCPInputRequired) -> dict[str, Any]:
         result: dict[str, Any] = {
             "resultType": "input_required",
             "requestState": f"{identifier}.{self._signature(identifier)}",
@@ -213,14 +506,7 @@ class MRTRManager:
             result["inputRequests"] = msgspec.to_builtins(requested.input_requests)
         return result
 
-    def consume(
-        self,
-        method: str,
-        params: Mapping[str, Any],
-        context: AgentContext,
-        capabilities: Mapping[str, Any],
-    ) -> MCPStepContinuation | MCPInputRequired | None:
-        """Validate and redeem a retry, or ask for the remaining inputs."""
+    def _parse_consume_identifier(self, method: str, params: Mapping[str, Any]) -> str | None:
         if "requestState" not in params:
             if "inputResponses" in params:
                 raise _invalid("MCP inputResponses requires requestState")
@@ -232,14 +518,14 @@ class MRTRManager:
         identifier, separator, signature = token.partition(".")
         if not separator or len(identifier) != 43 or not hmac.compare_digest(signature, self._signature(identifier)):
             raise _invalid(invalid_state)
-        record = self._store.get(identifier)
-        if (
-            record is None
-            or record.expires_at <= self._clock()
-            or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
-        ):
-            raise _invalid(invalid_state)
+        return identifier
 
+    @staticmethod
+    def _validate_record_responses(
+        record: MCPContinuationRecord,
+        params: Mapping[str, Any],
+        capabilities: Mapping[str, Any],
+    ) -> MCPStepContinuation | MCPInputRequired:
         incoming = params.get("inputResponses", {})
         if not isinstance(incoming, dict):
             raise _invalid("MCP inputResponses must be an object")
@@ -252,20 +538,39 @@ class MRTRManager:
                 received[name] = check_response(request, incoming[name])
             else:
                 missing[name] = request
-        if not self._store.take(identifier, self._clock()):
-            raise _invalid(invalid_state)
         if missing:
             return MCPInputRequired(input_requests=missing, state=requested.state, received_responses=received)
         return MCPStepContinuation(state=requested.state, input_responses=received)
 
+    def _storage_key(self, identifier: str) -> str:
+        return f"{self._key_prefix}{identifier}"
+
     def _signature(self, identifier: str) -> str:
-        signature = hmac.digest(self._key, identifier.encode("ascii"), "sha256")
+        payload = f"{self._namespace}:{identifier}".encode() if self._namespace else identifier.encode("ascii")
+        signature = hmac.digest(self._key, payload, "sha256")
         return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
 
 
+_CONFIRMATION_INPUT_KEY: Final = "confirm"
+_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 _CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
 _TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
+
+
+def _is_sync_continuation_store(store: Any) -> TypeGuard[MCPContinuationStore]:
+    return (
+        callable(getattr(store, "save", None))
+        and callable(getattr(store, "get", None))
+        and callable(getattr(store, "take", None))
+    )
+
+
+def _is_missing_getdel_error(exc: Exception) -> bool:
+    if isinstance(exc, (AttributeError, NotImplementedError)):
+        return True
+    text = str(exc).lower()
+    return "unknown command" in text or "getdel" in text and "not supported" in text
 
 
 class _MemoryStore:

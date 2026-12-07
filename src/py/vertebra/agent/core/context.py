@@ -30,6 +30,7 @@ __all__ = [
     "bind_agent_context",
     "current_agent_context",
     "enter_request_task",
+    "freeze_request_meta",
     "reset_agent_context",
     "sanitize_user_snapshot",
 ]
@@ -256,6 +257,7 @@ class AgentContext:
         progress_reporter: ProgressReporter | None = None,
         trace_context: Any = None,
         metadata: dict[str, Any] | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> None:
         self.identity = identity if identity is not None else _ANONYMOUS_IDENTITY
         self.session_id = session_id
@@ -264,6 +266,7 @@ class AgentContext:
         self.progress_reporter = progress_reporter if progress_reporter is not None else ProgressReporter()
         self.trace_context = trace_context
         self.metadata = metadata if metadata is not None else {}
+        self.meta: Mapping[str, Any] | None = meta
 
     @classmethod
     def current(cls) -> "AgentContext | None":
@@ -431,6 +434,7 @@ class AgentContext:
             progress_reporter=self.progress_reporter,
             trace_context=self.trace_context,
             metadata=dict(self.metadata),
+            meta=self.meta,
         )
 
     @staticmethod
@@ -466,6 +470,37 @@ def current_agent_context() -> AgentContext | None:
 def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | None]:
     """Bind an AgentContext to the current execution task."""
     return _CURRENT_AGENT_CONTEXT.set(ctx)
+
+
+def freeze_request_meta(value: Any) -> Any:
+    """Iteratively freeze nested mappings into ``FrozenDict`` and lists into ``tuple``."""
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: dict[str, Any] = {"v": value}
+    stack: list[tuple[Any, Any, Any, bool]] = [(root, "v", value, False)]
+    while stack:
+        parent, key, current, visited = stack.pop()
+        if isinstance(current, Mapping):
+            if visited:
+                parent[key] = FrozenDict(current)
+            else:
+                copied: dict[Any, Any] = {}
+                stack.append((parent, key, copied, True))
+                for child_key, item in current.items():
+                    if isinstance(item, (Mapping, list)):
+                        stack.append((copied, child_key, item, False))
+                    else:
+                        copied[child_key] = item
+        elif isinstance(current, list):
+            if visited:
+                parent[key] = tuple(current)
+            else:
+                copied_list = list(current)
+                stack.append((parent, key, copied_list, True))
+                for idx, item in enumerate(current):
+                    if isinstance(item, (Mapping, list)):
+                        stack.append((copied_list, idx, item, False))
+    return root["v"]
 
 
 def sanitize_user_snapshot(mapping: Mapping[Any, Any]) -> dict[str, Any]:

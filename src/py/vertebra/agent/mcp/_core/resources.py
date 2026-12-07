@@ -61,11 +61,30 @@ class ResourceHandlers(CoreBase):
             return subpath in skill.files or any(file_path.startswith(f"{subpath}/") for file_path in skill.files)
         return False
 
+    async def _ais_resolvable_resource_uri(self, uri: str, context: AgentContext) -> bool:
+        if self.registry.get_resource(uri) is not None:
+            return True
+        if self.registry.match_resource_template(uri) is not None:
+            return True
+        if uri.startswith("skill://") and self.skill_catalog is not None:
+            raw = uri.removeprefix("skill://").strip("/")
+            if not raw:
+                return False
+            parts = raw.split("/", 1)
+            skill = await self.skill_catalog.aget_skill(context, parts[0])
+            if skill is None:
+                return False
+            if len(parts) == 1:
+                return True
+            subpath = parts[1]
+            return subpath in skill.files or any(file_path.startswith(f"{subpath}/") for file_path in skill.files)
+        return False
+
     async def _combined_resources(self, context: AgentContext) -> list[ResourceEntry]:
         merged: dict[str, ResourceEntry] = {}
         binding = self._skills_binding
         if self.config.skills_enabled and self.skill_catalog is not None:
-            for entry in self.skill_catalog.resource_entries():
+            for entry in await self.skill_catalog.aresource_entries(context):
                 if (
                     binding is None
                     or not binding.has_authorization
@@ -123,6 +142,31 @@ class ResourceHandlers(CoreBase):
                     getter=_skill_getter,
                 )
         self._prompts_map = (generations, merged)
+        return merged
+
+    async def _acombined_prompts_map(self, context: AgentContext) -> dict[str, PromptEntry]:
+        """Return registry and request-scoped skill prompts by name."""
+        if self.skill_catalog is None or not self.skill_catalog.has_dynamic_sources:
+            return self._combined_prompts_map()
+        merged: dict[str, PromptEntry] = {p.name: p for p in self.registry.list_prompts()}
+        if (
+            self.config.skills_enabled
+            and self.skill_catalog.expose_as_prompts
+            and (self._skills_binding is None or not self._skills_binding.has_authorization)
+        ):
+            for skill in await self.skill_catalog.alist_skills(context):
+                if skill.name in merged:
+                    continue
+
+                def _skill_getter(_body: str = skill.body, **_: Any) -> list[PromptMessage]:
+                    return [PromptMessage(role="user", content=TextContent(text=_body))]
+
+                merged[skill.name] = PromptEntry(
+                    name=skill.name,
+                    description=skill.description,
+                    arguments=(),
+                    getter=_skill_getter,
+                )
         return merged
 
     @staticmethod
@@ -215,8 +259,8 @@ class ResourceHandlers(CoreBase):
             ):
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resource is unavailable"))
             try:
-                descriptor = self.skill_catalog.get_file_descriptor(uri)
-                file_bytes = await self.skill_catalog.read_file(uri)
+                descriptor = await self.skill_catalog.aget_file_descriptor(context, uri)
+                file_bytes = await self.skill_catalog.aread_file(context, uri)
                 mime_type = "text/markdown"
                 content_meta: dict[str, Any] | None = None
                 if descriptor is not None:
@@ -255,7 +299,7 @@ class ResourceHandlers(CoreBase):
             stateless = bool(context.metadata.get("mcp_stateless_mode"))
             res_entry = self.registry.get_resource(uri)
             if res_entry is not None:
-                resumed = self._consume_continuation("resources/read", params, context)
+                resumed = await self._consume_continuation("resources/read", params, context)
                 if isinstance(resumed, dict):
                     return resumed
                 exec_ctx = self._context_with_continuation(
@@ -275,7 +319,7 @@ class ResourceHandlers(CoreBase):
                             exec_ctx = self._context_with_continuation(context, fulfilled)
                             res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, context)
                             continue
-                        return self._issue_continuation("resources/read", params, context, res_val)
+                        return await self._issue_continuation("resources/read", params, context, res_val)
                 item: dict[str, Any] = {
                     "uri": res_entry.uri,
                     "mimeType": res_entry.mimeType,
@@ -287,7 +331,7 @@ class ResourceHandlers(CoreBase):
 
             matched = self.registry.match_resource_template(uri)
             if matched is not None:
-                resumed_tmpl = self._consume_continuation("resources/read", params, context)
+                resumed_tmpl = await self._consume_continuation("resources/read", params, context)
                 if isinstance(resumed_tmpl, dict):
                     return resumed_tmpl
                 exec_ctx = self._context_with_continuation(
@@ -308,7 +352,7 @@ class ResourceHandlers(CoreBase):
                             exec_ctx = self._context_with_continuation(context, fulfilled)
                             res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, context, **variables)
                             continue
-                        return self._issue_continuation("resources/read", params, context, res_val)
+                        return await self._issue_continuation("resources/read", params, context, res_val)
                 tmpl_item: dict[str, Any] = {
                     "uri": uri,
                     "mimeType": tmpl.mimeType,
@@ -361,7 +405,7 @@ class ResourceHandlers(CoreBase):
                 JSONRPCError(code=INVALID_PARAMS, message="Missing required 'uri' in resources/subscribe parameters")
             )
         uri = str(params["uri"])
-        if not self._is_resolvable_resource_uri(uri):
+        if not await self._ais_resolvable_resource_uri(uri, context):
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message=f"Unknown or unresolvable resource URI: {uri}")
             )
@@ -429,7 +473,7 @@ class ResourceHandlers(CoreBase):
     async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """List registered prompt templates and opt-in skill prompts with cursor pagination."""
         cursor = params.get("cursor") if params is not None else None
-        prompts_map = self._combined_prompts_map()
+        prompts_map = await self._acombined_prompts_map(context)
         prompts = [prompts_map[k] for k in sorted(prompts_map.keys())]
         page = paginate_sequence(prompts, cursor=cursor, page_size=50)
 
@@ -461,13 +505,13 @@ class ResourceHandlers(CoreBase):
             arguments = {}
 
         with self.telemetry.span_prompt(prompt_name):
-            prompt_entry = self._combined_prompts_map().get(prompt_name)
+            prompt_entry = (await self._acombined_prompts_map(context)).get(prompt_name)
             if prompt_entry is None:
                 msg = f"Prompt not found: {prompt_name}"
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
             stateless = bool(context.metadata.get("mcp_stateless_mode"))
-            resumed_prompt = self._consume_continuation("prompts/get", params, context)
+            resumed_prompt = await self._consume_continuation("prompts/get", params, context)
             if isinstance(resumed_prompt, dict):
                 return resumed_prompt
             exec_ctx = self._context_with_continuation(
@@ -494,7 +538,7 @@ class ResourceHandlers(CoreBase):
                                 prompt_entry.getter, exec_ctx, context, **arguments
                             )
                             continue
-                        return self._issue_continuation("prompts/get", params, context, raw_messages)
+                        return await self._issue_continuation("prompts/get", params, context, raw_messages)
                 except JSONRPCException:
                     raise
                 except ToolArgumentError as exc:

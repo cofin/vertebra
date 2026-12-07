@@ -1,5 +1,7 @@
 """Unit tests for MCPCore skills catalog, integrity verification, and skills/read_file."""
 
+from collections.abc import Sequence
+
 import pytest
 
 from tests.unit.agent.mcp._doubles import (
@@ -7,19 +9,25 @@ from tests.unit.agent.mcp._doubles import (
 )
 from vertebra.agent.core.context import (
     AgentContext,
+    CallerIdentity,
 )
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
 )
 from vertebra.agent.mcp import (
+    AsyncSkillSource,
     MCPConfig,
     MCPCore,
+    MCPHttpHandler,
     MCPHttpRequest,
+    MCPSkillsConfig,
     Skill,
     SkillCatalog,
+    SkillFile,
     SkillIntegrityError,
 )
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
+from vertebra.agent.mcp.skills_binding import SkillsBinding
 
 
 @pytest.mark.anyio
@@ -114,5 +122,91 @@ async def test_mcp_skills_read_file_and_client_methods() -> None:
     assert isinstance(log_res, dict)
     with pytest.raises(ValueError, match="Invalid MCP log level"):
         await client.set_logging_level("verbose")
+
+    await core.aclose()
+
+
+class _TenantAsyncSkillSource:
+    def __init__(self) -> None:
+        self._skills_by_tenant: dict[str, list[Skill]] = {
+            "acme": [
+                Skill.from_content(
+                    "---\nname: acme-runbook\ndescription: Acme ops\n---\nAcme instructions",
+                    files={"notes/ops.txt": "acme-only"},
+                )
+            ],
+            "globex": [
+                Skill.from_content(
+                    "---\nname: globex-runbook\ndescription: Globex ops\n---\nGlobex instructions",
+                    files={"notes/ops.txt": "globex-only"},
+                )
+            ],
+        }
+
+    async def list_skills(self, context: AgentContext | None) -> Sequence[Skill]:
+        tenant = context.identity.tenant_id if context is not None else "default"
+        return list(self._skills_by_tenant.get(tenant, ()))
+
+    async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+        for skill in await self.list_skills(context):
+            if skill.name == name:
+                return skill
+        return None
+
+    async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+        del context, skill
+        assert file.content_bytes is not None
+        return file.content_bytes
+
+
+@pytest.mark.anyio
+async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_well_known() -> None:
+    """Dynamic AsyncSkillSource serves per-tenant skills in session/stateless modes and is omitted from well-known."""
+    source = _TenantAsyncSkillSource()
+    assert isinstance(source, AsyncSkillSource)
+    catalog = SkillCatalog.from_config(MCPSkillsConfig(paths=(), sources=(source,)))
+    assert catalog.has_dynamic_sources is True
+
+    core = MCPCore(config=MCPConfig(skills_enabled=True), skill_catalog=catalog)
+    handler = MCPHttpHandler(core)
+    assert handler.well_known()["skills"] == []
+
+    acme_ctx = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="acme"))
+    globex_ctx = AgentContext(identity=CallerIdentity(user_id="u2", tenant_id="globex"))
+
+    acme_list = (await _rpc_payload(core, "skills/list", context=acme_ctx))["result"]["skills"]
+    globex_list = (await _rpc_payload(core, "skills/list", context=globex_ctx))["result"]["skills"]
+    assert [s["name"] for s in acme_list] == ["acme-runbook"]
+    assert [s["name"] for s in globex_list] == ["globex-runbook"]
+
+    acme_read = (
+        await _rpc_payload(
+            core,
+            "skills/read_file",
+            {"name": "acme-runbook", "path": "notes/ops.txt"},
+            context=acme_ctx,
+        )
+    )["result"]
+    assert acme_read["contents"][0]["text"] == "acme-only"
+
+    cross_get = await _rpc_payload(core, "skills/get", {"name": "acme-runbook"}, context=globex_ctx)
+    assert cross_get["error"]["code"] == INVALID_PARAMS
+
+    acme_res = (await _rpc_payload(core, "resources/list", context=acme_ctx))["result"]["resources"]
+    assert any(r["uri"] == "skill://acme-runbook/notes/ops.txt" for r in acme_res)
+    assert not any("globex-runbook" in r["uri"] for r in acme_res)
+
+    acme_dir = (
+        await _rpc_payload(core, "resources/directory/read", {"uri": "skill://acme-runbook"}, context=acme_ctx)
+    )["result"]["files"]
+    assert "notes/ops.txt" in acme_dir
+
+    binding = SkillsBinding(catalog)
+    stateless_acme = (await binding.list_skills({}, acme_ctx))["skills"]
+    stateless_globex = (await binding.list_skills({}, globex_ctx))["skills"]
+    assert [entry["frontmatter"]["name"] for entry in stateless_acme] == ["acme-runbook"]
+    assert [entry["frontmatter"]["name"] for entry in stateless_globex] == ["globex-runbook"]
+    stateless_read = await binding.read_resource({"uri": "skill://globex-runbook/notes/ops.txt"}, globex_ctx)
+    assert stateless_read["contents"][0]["text"] == "globex-only"
 
     await core.aclose()

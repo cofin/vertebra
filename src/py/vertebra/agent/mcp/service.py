@@ -77,6 +77,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.mrtr import MRTRManager
+    from vertebra.framework.di import DIContext, DIRegistry
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -119,11 +120,25 @@ class MCPCore(
         skill_catalog: SkillCatalog | MCPSkillsConfig | None = None,
         confirmation_gate: ConfirmationGate | None = None,
         session_store: MCPSessionStore | CacheMCPSessionStore | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> None:
         self.config = config if config is not None else MCPConfig()
         self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
-        self.registry = registry if registry is not None else ToolRegistry(confirmation_gate=self.confirmation_gate)
+        self.registry = (
+            registry
+            if registry is not None
+            else ToolRegistry(
+                confirmation_gate=self.confirmation_gate,
+                infer_http_method_annotations=self.config.infer_http_method_annotations,
+            )
+        )
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
+        self._di_registry: DIRegistry | None = di_registry
+        self._app_di_context: DIContext | None = app_di_context
+        self._di_lock = threading.Lock()
+        self._mcp_di_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]] = {}
+        self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._owned_sync_cache = None
         self._owned_async_cache: AsyncCacheStore | None = None
         self._owned_stream_broker: CacheSseStreamBroker | None = None
@@ -236,6 +251,15 @@ class MCPCore(
             self._resolved_broker = broker
             self._owned_stream_broker = None
 
+    def bind_di(
+        self,
+        registry: DIRegistry,
+        app_context: DIContext | None = None,
+    ) -> None:
+        """Bind a native Vertebra ``DIRegistry`` and optional app-scoped ``DIContext`` for tool DI."""
+        self._di_registry = registry
+        self._app_di_context = app_context
+
     def mark_native_mount(self) -> None:
         """Record that a native Vertebra route serves this core, so its streams may use the ingress hub.
 
@@ -307,6 +331,9 @@ class MCPCore(
         if self._owned_async_cache is not None:
             await self._owned_async_cache.aclose()
             self._owned_async_cache = None
+        for owned_di_ctx in list(self._owned_app_di_contexts.values()):
+            await owned_di_ctx.aclose()
+        self._owned_app_di_contexts.clear()
         self._close_owned_sync_cache()
 
     def validate(self) -> None:
@@ -368,6 +395,7 @@ class MCPCore(
                 cancellation_token=raw_context.cancellation_token,
                 trace_context=raw_context.trace_context,
                 metadata=dict(raw_context.metadata),
+                meta=raw_context.meta,
             )
         else:
             context = raw_context
@@ -674,6 +702,12 @@ class MCPCore(
             key = context.identity.owner_key()
             return str(key) if key is not None else None
         return None
+
+    @property
+    def _has_protected_skills(self) -> bool:
+        return (self._skills_binding is not None and self._skills_binding.has_authorization) or (
+            self.skill_catalog is not None and self.skill_catalog.has_dynamic_sources
+        )
 
     def _resolve_broker(self) -> SseStreamBroker:
         if self._configured_broker is not None:
