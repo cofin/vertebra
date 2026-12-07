@@ -40,11 +40,7 @@ fn extract_sqlite_arrow_input(
     source: &Bound<'_, PyAny>,
 ) -> Result<ArrowFfiInput, SqliteClientError> {
     if let Some(ffi_input) =
-        try_extract_arrow_ffi(py, source).map_err(|e| SqliteClientError::Data {
-            message: e.to_string(),
-            code: None,
-            sqlstate: Some("22000"),
-        })?
+        try_extract_arrow_ffi(py, source).map_err(|e| SqliteClientError::data(e.to_string()))?
     {
         return Ok(ffi_input);
     }
@@ -55,25 +51,17 @@ fn extract_sqlite_arrow_input(
         let raw: Vec<u8> = source
             .call_method0("read_bytes")
             .and_then(|b| b.extract::<Vec<u8>>())
-            .map_err(|e: PyErr| SqliteClientError::Data {
-                message: e.to_string(),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
+            .map_err(|e: PyErr| SqliteClientError::data(e.to_string()))?;
         return decode_arrow_ipc_or_vtbarrow(&raw);
     }
-    if let Some(bytes) = copy_contiguous_buffer(source).map_err(|e| SqliteClientError::Data {
-        message: e.to_string(),
-        code: None,
-        sqlstate: Some("22000"),
-    })? {
+    if let Some(bytes) =
+        copy_contiguous_buffer(source).map_err(|e| SqliteClientError::data(e.to_string()))?
+    {
         return decode_arrow_ipc_or_vtbarrow(&bytes);
     }
-    Err(SqliteClientError::Programming {
-        message: "SQLite load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes".to_string(),
-        code: None,
-        sqlstate: Some("42000"),
-    })
+    Err(SqliteClientError::programming(
+        "SQLite load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes",
+    ))
 }
 
 fn scalar_to_sqlite_value(scalar: &DbRpcScalar) -> SqliteValue {
@@ -109,11 +97,9 @@ fn validate_savepoint_name(raw: &str) -> Result<String, SqliteClientError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(SqliteClientError::Programming {
-            message: format!("invalid SQLite savepoint identifier `{raw}`"),
-            code: None,
-            sqlstate: Some("42000"),
-        });
+        return Err(SqliteClientError::programming(format!(
+            "invalid SQLite savepoint identifier `{raw}`"
+        )));
     }
     Ok(trimmed.to_string())
 }
@@ -660,11 +646,7 @@ impl CursorState {
 }
 
 fn cursor_state_err(py: Python<'_>, err: CursorStateError) -> PyErr {
-    let programming = |message: &str| SqliteClientError::Programming {
-        message: message.to_string(),
-        code: None,
-        sqlstate: None,
-    };
+    let programming = |message: &str| SqliteClientError::programming_with_state(message, None);
     let client_err = match err {
         CursorStateError::Closed => SqliteClientError::InvalidInput("cursor is closed".to_string()),
         CursorStateError::InvalidArraysize => programming("arraysize must be at least 1"),
@@ -1091,14 +1073,8 @@ impl AsyncSQLiteCursor {
                     run(&pool, op_id)
                 })
                 .await;
-                let result = joined.unwrap_or_else(|e| {
-                    Err(SqliteClientError::Operational {
-                        message: e.to_string(),
-                        code: None,
-                        sqlstate: Some("08000"),
-                        is_transient: false,
-                    })
-                });
+                let result =
+                    joined.unwrap_or_else(|e| Err(SqliteClientError::operational(e.to_string())));
                 match result {
                     Ok(outcome) => Ok((outcome, guard)),
                     Err(err) => Err((err, guard)),
@@ -1583,12 +1559,7 @@ impl AsyncSQLiteClient {
             async move {
                 tokio::task::spawn_blocking(move || pool.run_with_op_id(op_id, &sql_owned, bound))
                     .await
-                    .map_err(|e| SqliteClientError::Operational {
-                        message: e.to_string(),
-                        code: None,
-                        sqlstate: Some("08000"),
-                        is_transient: false,
-                    })?
+                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             move |py, outcome| {
                 last_rowid.store(outcome.lastrowid.unwrap_or(0), Ordering::Release);
@@ -1703,12 +1674,7 @@ impl AsyncSQLiteClient {
                     pool.execute_with_op_id(op_id, sql_owned, bound)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
@@ -1738,12 +1704,7 @@ impl AsyncSQLiteClient {
                     pool.execute_many_with_op_id(op_id, sql_owned, seq)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
@@ -1771,12 +1732,7 @@ impl AsyncSQLiteClient {
                     pool.execute_script_with_op_id(op_id, script_owned)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -1806,12 +1762,7 @@ impl AsyncSQLiteClient {
                     pool.execute_pipeline_with_op_id(op_id, ops, use_savepoint)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, results| {
                 let py_list = PyList::empty(py);
@@ -1849,12 +1800,7 @@ impl AsyncSQLiteClient {
                     pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             arrow_payload_to_py_cursor,
             |py, err| err.into_py_err(py),
@@ -1886,12 +1832,7 @@ impl AsyncSQLiteClient {
                     pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
             |py, err| err.into_py_err(py),
@@ -1922,12 +1863,7 @@ impl AsyncSQLiteClient {
                     pool.backup_to_with_op_id(op_id, target_owned, pages_per_step, sleep_ms)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -1958,12 +1894,7 @@ impl AsyncSQLiteClient {
                     pool.restore_from_with_op_id(op_id, source_owned, pages_per_step, sleep_ms)
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -1986,12 +1917,7 @@ impl AsyncSQLiteClient {
             async move {
                 tokio::task::spawn_blocking(move || pool.begin_with_op_id(op_id, mode_owned))
                     .await
-                    .map_err(|e| SqliteClientError::Operational {
-                        message: e.to_string(),
-                        code: None,
-                        sqlstate: Some("08000"),
-                        is_transient: false,
-                    })?
+                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -2012,12 +1938,7 @@ impl AsyncSQLiteClient {
             async move {
                 tokio::task::spawn_blocking(move || pool.commit_with_op_id(op_id))
                     .await
-                    .map_err(|e| SqliteClientError::Operational {
-                        message: e.to_string(),
-                        code: None,
-                        sqlstate: Some("08000"),
-                        is_transient: false,
-                    })?
+                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -2038,12 +1959,7 @@ impl AsyncSQLiteClient {
             async move {
                 tokio::task::spawn_blocking(move || pool.rollback_with_op_id(op_id))
                     .await
-                    .map_err(|e| SqliteClientError::Operational {
-                        message: e.to_string(),
-                        code: None,
-                        sqlstate: Some("08000"),
-                        is_transient: false,
-                    })?
+                    .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),
@@ -2067,12 +1983,7 @@ impl AsyncSQLiteClient {
                     Ok::<(), SqliteClientError>(())
                 })
                 .await
-                .map_err(|e| SqliteClientError::Operational {
-                    message: e.to_string(),
-                    code: None,
-                    sqlstate: Some("08000"),
-                    is_transient: false,
-                })?
+                .map_err(|e| SqliteClientError::operational(e.to_string()))?
             },
             |py, ()| Ok(py.None()),
             |py, err| err.into_py_err(py),

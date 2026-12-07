@@ -94,13 +94,9 @@ fn normalize_begin_sql(mode: &str) -> Result<&'static str, SqliteClientError> {
         "DEFERRED" => Ok("BEGIN DEFERRED"),
         "IMMEDIATE" => Ok("BEGIN IMMEDIATE"),
         "EXCLUSIVE" => Ok("BEGIN EXCLUSIVE"),
-        _ => Err(SqliteClientError::Programming {
-            message: format!(
-                "invalid BEGIN transaction mode `{mode}`; expected '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'"
-            ),
-            code: None,
-            sqlstate: Some("42000"),
-        }),
+        _ => Err(SqliteClientError::programming(format!(
+            "invalid BEGIN transaction mode `{mode}`; expected '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'"
+        ))),
     }
 }
 
@@ -142,12 +138,9 @@ impl WorkerSlot {
     ) -> Result<T, SqliteClientError> {
         let mut guard = self.conn.lock();
         let Some(conn) = guard.as_mut() else {
-            return Err(SqliteClientError::Operational {
-                message: "SQLite connection is closed".to_string(),
-                code: None,
-                sqlstate: Some("08000"),
-                is_transient: false,
-            });
+            return Err(SqliteClientError::operational(
+                "SQLite connection is closed",
+            ));
         };
         let res = run_flagged_op(&self.interrupts, op_id, &self.running_op, || {
             f(conn, self.last_rowid.as_ref())

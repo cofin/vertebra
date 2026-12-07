@@ -311,11 +311,9 @@ impl BoundParams {
                                 .map_err(SqliteClientError::from_rusqlite)?;
                         }
                         None => {
-                            return Err(SqliteClientError::Programming {
-                                message: format!("unknown parameter name `{key}`"),
-                                code: None,
-                                sqlstate: Some("42000"),
-                            });
+                            return Err(SqliteClientError::programming(format!(
+                                "unknown parameter name `{key}`"
+                            )));
                         }
                     }
                 }
