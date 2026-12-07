@@ -102,11 +102,11 @@ sources:
     resource: src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts
     title: Behavioral Vitest suite for Angular, HTMX, and Vite @vertebra/client adapters
   - id: src-tests-unit-agent-mcp-core-py
-    resource: src/py/tests/unit/agent/test_mcp_core_and_plugin.py
-    title: MCP core dispatch, ToolRegistry provider, confirmations, and plugin routing conformance suite
+    resource: src/py/tests/unit/agent/mcp/core/test_lifecycle.py
+    title: MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under unit/agent/mcp/core/
   - id: src-tests-unit-agent-mcp-sessions-py
-    resource: src/py/tests/unit/agent/test_mcp_protocol_sessions_and_sse.py
-    title: MCP protocol negotiation, session store, batching, and SSE conformance suite
+    resource: src/py/tests/unit/agent/mcp/test_sessions.py
+    title: MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under unit/agent/mcp/
   - id: src-tests-unit-agent-mcp-skills-py
     resource: src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py
     title: MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite
@@ -326,8 +326,8 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ts-tests-agent-test-ts]: `src/ts/vertebra-client/tests/agent.test.ts` — TypeScript Vitest suite for agent, router, and WebMCP client modules.
 [^src-ts-tests-react-vue-svelte-ts]: `src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts` — Behavioral Vitest suite for React, Vue, and Svelte adapters.
 [^src-ts-tests-angular-htmx-vite-ts]: `src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts` — Behavioral Vitest suite for Angular, HTMX, and Vite adapters.
-[^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/test_mcp_core_and_plugin.py` — MCP core dispatch, ToolRegistry provider, confirmations, and plugin routing conformance suite.
-[^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/test_mcp_protocol_sessions_and_sse.py` — MCP protocol negotiation, session store, batching, and SSE conformance suite.
+[^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.
+[^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/mcp/test_sessions.py` — MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under `src/py/tests/unit/agent/mcp/`.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
 [^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
 [^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests.
