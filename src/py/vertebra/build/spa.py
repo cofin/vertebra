@@ -365,11 +365,8 @@ def _publish(stage: Path, output: Path, previous: Path) -> None:
             _validate_output_ownership(output)
         _backup_output(output, previous)
     try:
-        if output.exists():
-            _clear_directory_children(output)
-            with contextlib.suppress(OSError):
-                output.rmdir()
-        _place_stage(stage, output)
+        _remove_tree_if_present(output)
+        _place_tree(stage, output)
     except Exception:
         if had_output:
             _restore_output(previous, output)
@@ -391,32 +388,21 @@ def _backup_output(output: Path, previous: Path) -> None:
             raise
 
 
-def _place_stage(stage: Path, output: Path) -> None:
+def _place_tree(source: Path, output: Path) -> None:
     if output.exists():
-        _copy_directory_children(stage, output)
+        _copy_directory_children(source, output)
         return
     try:
-        stage.rename(output)
+        source.rename(output)
     except OSError as exc:
         if exc.errno not in _CROSS_DEVICE_ERRNOS:
             raise
-        shutil.copytree(stage, output, symlinks=True)
+        shutil.copytree(source, output, symlinks=True)
 
 
 def _restore_output(previous: Path, output: Path) -> None:
-    if output.exists():
-        _clear_directory_children(output)
-        with contextlib.suppress(OSError):
-            output.rmdir()
-    if output.exists():
-        _copy_directory_children(previous, output)
-        return
-    try:
-        previous.rename(output)
-    except OSError as exc:
-        if exc.errno not in _CROSS_DEVICE_ERRNOS:
-            raise
-        shutil.copytree(previous, output, symlinks=True)
+    _remove_tree_if_present(output)
+    _place_tree(previous, output)
 
 
 def _clear_directory_children(directory: Path) -> None:

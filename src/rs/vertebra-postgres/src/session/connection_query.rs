@@ -212,11 +212,7 @@ impl PostgresConnection {
             .iter()
             .zip(resolved.parameters.iter())
             .map(|(&oid, param)| {
-                if matches!(param.value, crate::result::PgValue::Text(_)) || oid == 0 {
-                    crate::result::Format::Text
-                } else {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                }
+                crate::metadata::param_bind_format(oid, &param.value, &self.type_catalog)
             })
             .collect();
         let result_formats: Vec<crate::result::Format> = description
@@ -423,13 +419,10 @@ impl PostgresConnection {
             .iter()
             .zip(resolved.parameters.iter())
             .map(|(&oid, param)| {
-                if !result_formats.is_empty()
-                    && oid != 0
-                    && !matches!(param.value, crate::result::PgValue::Text(_))
-                {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                } else {
+                if result_formats.is_empty() {
                     crate::result::Format::Text
+                } else {
+                    crate::metadata::param_bind_format(oid, &param.value, &self.type_catalog)
                 }
             })
             .collect();
@@ -1049,11 +1042,7 @@ pub(super) async fn setup_named_portal_on_conn(
         .iter()
         .zip(resolved.parameters.iter())
         .map(|(&oid, param)| {
-            if oid != 0 && !matches!(param.value, crate::result::PgValue::Text(_)) {
-                crate::codecs::format_for_oid_with_catalog(oid, &conn.type_catalog)
-            } else {
-                crate::result::Format::Text
-            }
+            crate::metadata::param_bind_format(oid, &param.value, &conn.type_catalog)
         })
         .collect();
     let result_formats = vec![crate::result::Format::Text];

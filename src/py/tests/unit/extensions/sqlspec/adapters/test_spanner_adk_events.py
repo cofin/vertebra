@@ -1130,13 +1130,12 @@ def test_spanner_event_queue_table_and_index_options() -> None:
         },
     )
     gsql_store = SpannerEventQueueStore(gsql_cfg)
-    gsql_table_ddl = gsql_store._table_ddl()
-    gsql_index_ddl = gsql_store._index_ddl()
-    assert gsql_table_ddl.endswith(
+    gsql_ddl = gsql_store.ddl_statements()
+    assert len(gsql_ddl) == 2
+    assert gsql_ddl[0].endswith(
         "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY)), OPTIONS (version_retention_period = '1d')"
     )
-    assert gsql_index_ddl is not None
-    assert gsql_index_ddl.endswith(
+    assert gsql_ddl[1].endswith(
         "STORING (payload_json, metadata_json, created_at, expires_at) OPTIONS (null_filtered = true)"
     )
 
@@ -1154,10 +1153,10 @@ def test_spanner_event_queue_table_and_index_options() -> None:
         },
     )
     spangres_store = SpannerEventQueueStore(spangres_cfg)
-    assert "OPTIONS" not in spangres_store._table_ddl()
-    spangres_index_ddl = spangres_store._index_ddl()
-    assert spangres_index_ddl is not None
-    assert "OPTIONS" not in spangres_index_ddl
+    spangres_ddl = spangres_store.ddl_statements()
+    assert len(spangres_ddl) == 2
+    assert "OPTIONS" not in spangres_ddl[0]
+    assert "OPTIONS" not in spangres_ddl[1]
 
     blank_cfg = SpannerSyncConfig(
         project_id="test-proj",
@@ -1173,18 +1172,28 @@ def test_spanner_event_queue_table_and_index_options() -> None:
         },
     )
     blank_store = SpannerEventQueueStore(blank_cfg)
-    assert blank_store._table_ddl().endswith("ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))")
-    blank_index_ddl = blank_store._index_ddl()
-    assert blank_index_ddl is not None
-    assert blank_index_ddl.endswith("STORING (payload_json, metadata_json, created_at, expires_at)")
+    blank_ddl = blank_store.ddl_statements()
+    assert len(blank_ddl) == 2
+    assert blank_ddl[0].endswith("ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))")
+    assert blank_ddl[1].endswith("STORING (payload_json, metadata_json, created_at, expires_at)")
 
-    for key, bad_val in (("table_options", 123), ("index_options", True), ("table_options", ["opt"])):
-        bad_cfg = SpannerSyncConfig(
-            project_id="test-proj",
-            instance_id="test-inst",
-            database_id="events-bad-db",
-            share_pool=False,
-            extension_config={"events": {key: bad_val}},
-        )
-        with pytest.raises(ImproperConfigurationError, match=key):
-            SpannerEventQueueStore(bad_cfg)
+
+@pytest.mark.parametrize(
+    ("key", "bad_val"),
+    [
+        ("table_options", 123),
+        ("index_options", True),
+        ("table_options", ["opt"]),
+    ],
+)
+def test_spanner_event_queue_rejects_invalid_ddl_option_types(key: str, bad_val: Any) -> None:
+    """SpannerEventQueueStore rejects non-string table_options and index_options values."""
+    bad_cfg = SpannerSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-bad-db",
+        share_pool=False,
+        extension_config={"events": {key: bad_val}},
+    )
+    with pytest.raises(ImproperConfigurationError, match=key):
+        SpannerEventQueueStore(bad_cfg)

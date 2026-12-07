@@ -124,6 +124,15 @@ impl OwnedTextResult {
     }
 }
 
+#[inline]
+pub(crate) fn param_bind_format(oid: u32, value: &PgValue, catalog: &TypeCatalog) -> Format {
+    if matches!(value, PgValue::Text(_)) || oid == 0 {
+        Format::Text
+    } else {
+        format_for_oid_with_catalog(oid, catalog)
+    }
+}
+
 pub(crate) fn ensure_no_temporal_text(value: &PgValue) -> Result<(), PostgresError> {
     match value {
         PgValue::TemporalText { .. } => Err(PostgresError::Data(

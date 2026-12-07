@@ -370,6 +370,67 @@ def test_typescript_generators_defend_against_duplicate_operation_ids_and_empty_
     _assert_no_duplicate_namespace_types(types_dts)
 
 
+def test_typescript_generator_deduplicates_duplicate_websocket_channel_keys() -> None:
+    """Direct TypeScriptGenerator.generate deduplicates duplicate WebSocket channel keys preferring canonical paths."""
+
+    async def ws_handler(room_id: str) -> str:
+        return room_id
+
+    ws_slash = RouteMetadata(
+        operation_id="ws.rooms_slash",
+        handler_fn=ws_handler,
+        source_file=Path("rooms.py"),
+        params={"room_id": PrimitiveType("number")},
+        return_type=PrimitiveType("string"),
+        path="/ws/rooms/{room_id}/",
+        method="WEBSOCKET",
+        handler_name="ws_handler",
+        protocol="websocket",
+        channel_key="ws_rooms",
+        receive_schema=PrimitiveType("number"),
+        send_schema=PrimitiveType("boolean"),
+    )
+    ws_canonical = RouteMetadata(
+        operation_id="ws.rooms",
+        handler_fn=ws_handler,
+        source_file=Path("rooms.py"),
+        params={"room_id": PrimitiveType("string")},
+        return_type=PrimitiveType("string"),
+        path="/ws/rooms/{room_id}",
+        method="WEBSOCKET",
+        handler_name="ws_handler",
+        protocol="websocket",
+        channel_key="ws_rooms",
+        receive_schema=PrimitiveType("string"),
+        send_schema=PrimitiveType("string"),
+    )
+
+    types_dts = TypeScriptGenerator().generate([ws_slash, ws_canonical])
+    assert 'export type WebSocketRouteName = "ws_rooms";' in types_dts
+
+    path_params_match = re.search(
+        r"export interface WebSocketRoutePathParams \{(.*?)\n\}",
+        types_dts,
+        flags=re.DOTALL,
+    )
+    assert path_params_match is not None
+    assert path_params_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { room_id: string; };' in path_params_match.group(1)
+
+    payloads_match = re.search(
+        r"export interface WebSocketChannelPayloads \{(.*?)\n\}",
+        types_dts,
+        flags=re.DOTALL,
+    )
+    assert payloads_match is not None
+    assert payloads_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { receive: string; send: string };' in payloads_match.group(1)
+
+    routes_ts = render_routes_ts([ws_slash, ws_canonical])
+    assert routes_ts.count('"ws_rooms":') == 1
+    assert '"ws_rooms": { method: "WS", path: "/ws/rooms/{room_id}" }' in routes_ts
+
+
 def _extract_routes_object_entries(routes_ts: str) -> list[tuple[str, str]]:
     """Return ``(operation_id, path)`` pairs from the ``export const routes`` block."""
     match = re.search(r"export const routes = \{(.*?)\} as const;", routes_ts, flags=re.DOTALL)

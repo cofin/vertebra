@@ -644,12 +644,7 @@ class Worker:
 
         if self._app_obj is not None:
             app_state = getattr(self._app_obj, "state", None)
-            has_state_key = app_state is not None and (
-                QUEUE_SERVICE_STATE_KEY in app_state
-                if isinstance(app_state, Mapping)
-                else hasattr(app_state, QUEUE_SERVICE_STATE_KEY)
-            )
-            if has_state_key or self._has_queue_service_dependency(self._app_obj) or app_state is not None:
+            if app_state is not None or self._has_queue_service_dependency(self._app_obj):
                 return WorkerRunner.resolve_queue_service(self._app_obj)
 
         if first_stateful_target is not None:

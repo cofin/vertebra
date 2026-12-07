@@ -854,16 +854,23 @@ def _compile_vector_distance_duckdb(element: _VectorDistance, compiler: SQLCompi
     if element.approximate:
         msg = f"Unsupported approximate vector distance metric for DuckDB: {element.metric!r}"
         raise NotImplementedError(msg)
-    dim = getattr(element.left.type, "dimensions", None)
-    if dim is None:
-        dim = getattr(element.right.type, "dimensions", None)
+    left_dim = getattr(element.left.type, "dimensions", None)
+    right_dim = getattr(element.right.type, "dimensions", None)
+    dim = left_dim if left_dim is not None else right_dim
     functions = _DUCKDB_LIST_FUNCTIONS if dim is None else _DUCKDB_ARRAY_FUNCTIONS
     fn = functions.get(element.metric)
     if fn is None:
         msg = f"Unsupported vector distance metric for DuckDB: {element.metric!r}"
         raise NotImplementedError(msg)
-    left_sql = compiler.process(element.left, **kw)
-    right_sql = compiler.process(cast(element.right, element.right.type), **kw)
+    if dim is not None:
+        target_type: Any = Vector(dim)
+        left_expr = cast(element.left, target_type) if left_dim is None else element.left
+        right_expr = cast(element.right, target_type)
+    else:
+        left_expr = element.left
+        right_expr = cast(element.right, element.right.type)
+    left_sql = compiler.process(left_expr, **kw)
+    right_sql = compiler.process(right_expr, **kw)
     return f"{fn}({left_sql}, {right_sql})"
 
 

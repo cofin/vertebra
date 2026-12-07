@@ -318,6 +318,29 @@ def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
             assert var_rows[0][3] == pytest.approx(-1.0)
             assert var_rows[1][0] == 2
             assert var_rows[1][1] == pytest.approx(1.0)
+
+            fixed_vs_var_sql = str(select(items.c.fixed.cosine_distance(items.c.var)).compile(dialect=duck_dialect))
+            assert "array_cosine_distance(duck_vectors.fixed, CAST(duck_vectors.var AS FLOAT[3]))" in fixed_vs_var_sql
+
+            var_vs_fixed_sql = str(select(items.c.var.cosine_distance(items.c.fixed)).compile(dialect=duck_dialect))
+            assert (
+                "array_cosine_distance(CAST(duck_vectors.var AS FLOAT[3]), CAST(duck_vectors.fixed AS FLOAT[3]))"
+                in var_vs_fixed_sql
+            )
+
+            mixed_rows = conn.execute(
+                select(
+                    items.c.id,
+                    items.c.fixed.cosine_distance(items.c.var).label("fv"),
+                    items.c.var.cosine_distance(items.c.fixed).label("vf"),
+                ).order_by(items.c.id)
+            ).fetchall()
+            assert mixed_rows[0][0] == 1
+            assert mixed_rows[0][1] == pytest.approx(0.0)
+            assert mixed_rows[0][2] == pytest.approx(0.0)
+            assert mixed_rows[1][0] == 2
+            assert mixed_rows[1][1] == pytest.approx(0.0)
+            assert mixed_rows[1][2] == pytest.approx(0.0)
     finally:
         engine.dispose()
 

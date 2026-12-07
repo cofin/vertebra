@@ -981,3 +981,51 @@ def test_vtb_run_with_workers_preflight_checks_mounted_apps(
     )
     assert fail_res.exit_code == EXIT_CONFIG_ERROR, fail_res.output
     assert supervisor_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("mount_target", "expected_fragment"),
+    [
+        pytest.param("not_a_valid_mount_target", "module:attr", id="malformed-in-app-mount"),
+        pytest.param("_vtb_test_run_broken_mount:broken_factory()", "boom-factory", id="broken-factory-mount"),
+    ],
+)
+def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_mount(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_target: str,
+    expected_fragment: str,
+) -> None:
+    """vtb run --with-workers fails closed with EXIT_CONFIG_ERROR on malformed or failing mount targets."""
+    broken_mod_name = "_vtb_test_run_broken_mount"
+    broken_mod = types.ModuleType(broken_mod_name)
+
+    def broken_factory() -> Any:
+        msg = "boom-factory"
+        raise RuntimeError(msg)
+
+    broken_mod.__dict__["broken_factory"] = broken_factory
+
+    base_mod_name = "_vtb_test_run_bad_mount_base"
+    base_mod = types.ModuleType(base_mod_name)
+    base_app = Vertebra()
+    base_app._mounts.append(("/sub", mount_target, "auto"))
+    base_mod.__dict__["app"] = base_app
+
+    monkeypatch.setitem(sys.modules, broken_mod_name, broken_mod)
+    monkeypatch.setitem(sys.modules, base_mod_name, base_mod)
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    supervisor_called = False
+
+    def fail_if_called(**_kwargs: Any) -> int:
+        nonlocal supervisor_called
+        supervisor_called = True
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_if_called)
+
+    res = runner.invoke(cli, ["run", f"{base_mod_name}:app", "--with-workers", "--no-banner"])
+    assert res.exit_code == EXIT_CONFIG_ERROR, res.output
+    assert supervisor_called is False
+    assert expected_fragment in res.output

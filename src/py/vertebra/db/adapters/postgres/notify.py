@@ -382,7 +382,7 @@ class SyncPostgresNotificationSource(
 ):
     """Publish PostgreSQL notifications and stream live SyncPostgresListener frames."""
 
-    __slots__ = ("_close_generation", "_generation", "_subscription_lock")
+    __slots__ = ("_close_generation", "_generation", "_state_lock", "_subscription_lock")
 
     def __init__(
         self,
@@ -402,6 +402,7 @@ class SyncPostgresNotificationSource(
             reconnect=reconnect,
         )
         self._subscription_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._generation = 0
         self._close_generation = 0
 
@@ -422,24 +423,32 @@ class SyncPostgresNotificationSource(
             self._validate_direct_session_config()
         with self._subscription_lock:
             self._subscribed_channels.update(dict.fromkeys(validated))
-            listener = self._listener
+            with self._state_lock:
+                listener = self._listener
             if listener is not None and not listener.closed:
                 listener.subscribe(validated)
                 return
-            if self._listening or not callable(open_listener):
+            if not callable(open_listener):
                 return
-            self._listener = None
-            close_gen = self._close_generation
+            with self._state_lock:
+                if self._listening:
+                    return
+                self._listener = None
+                close_gen = self._close_generation
             initial_channels = tuple(self._subscribed_channels)
             opened = open_listener(
                 initial_channels,
                 queue_capacity=self._queue_capacity,
                 reconnect=self._reconnect,
             )
-            if self._close_generation != close_gen:
+            close_opened = False
+            with self._state_lock:
+                if self._close_generation != close_gen:
+                    close_opened = True
+                else:
+                    self._listener = opened
+            if close_opened:
                 opened.close()
-                return
-            self._listener = opened
 
     def unsubscribe(self, channels: Sequence[str]) -> None:
         """Atomically validate channels and synchronize both desired and active UNLISTEN state."""
@@ -449,7 +458,8 @@ class SyncPostgresNotificationSource(
         with self._subscription_lock:
             for channel in validated:
                 self._subscribed_channels.pop(channel, None)
-            listener = self._listener
+            with self._state_lock:
+                listener = self._listener
             if listener is not None and not listener.closed:
                 listener.unsubscribe(validated)
 
@@ -459,11 +469,12 @@ class SyncPostgresNotificationSource(
 
     def close(self) -> None:
         """Idempotently close any active notification listener handle."""
-        self._generation += 1
-        self._close_generation += 1
-        self._listening = False
-        listener = self._listener
-        self._listener = None
+        with self._state_lock:
+            self._generation += 1
+            self._close_generation += 1
+            self._listening = False
+            listener = self._listener
+            self._listener = None
         if listener is not None:
             listener.close()
 
@@ -500,9 +511,10 @@ class SyncPostgresNotificationSource(
     ) -> None:
         """Converge subscribe or unsubscribe deltas raced across open_listener before activation."""
         with self._subscription_lock:
-            if self._generation != generation or listener.closed:
-                return
-            self._listener = listener
+            with self._state_lock:
+                if self._generation != generation or listener.closed:
+                    return
+                self._listener = listener
             desired = tuple(self._subscribed_channels)
             initial_set = set(initial_channels)
             desired_set = set(desired)
@@ -511,13 +523,20 @@ class SyncPostgresNotificationSource(
             added = tuple(ch for ch in desired if ch not in initial_set)
             removed = tuple(ch for ch in initial_channels if ch not in desired_set)
             try:
-                if added and self._generation == generation and not listener.closed:
-                    listener.subscribe(added)
-                if removed and self._generation == generation and not listener.closed:
-                    listener.unsubscribe(removed)
+                if added:
+                    with self._state_lock:
+                        can_subscribe = self._generation == generation and not listener.closed
+                    if can_subscribe:
+                        listener.subscribe(added)
+                if removed:
+                    with self._state_lock:
+                        can_unsubscribe = self._generation == generation and not listener.closed
+                    if can_unsubscribe:
+                        listener.unsubscribe(removed)
             except (InterfaceError, DatabaseError):
-                if self._generation != generation:
-                    return
+                with self._state_lock:
+                    if self._generation != generation:
+                        return
                 raise
 
 
@@ -670,21 +689,28 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
         if self._closed:
             raise StopIteration
         if not self._started:
-            if self._source._listening:
+            with self._source._state_lock:
+                already_listening = self._source._listening
+            if already_listening:
                 self._closed = True
                 msg = "SyncPostgresNotificationSource.listen() is already active on this source"
                 raise InterfaceError(msg)
             open_listener = self._source._resolve_open_listener()
             self._source._validate_direct_session_config()
-            self._source._generation += 1
-            self._generation = self._source._generation
-            self._started = True
-            self._source._listening = True
+            with self._source._state_lock:
+                if self._source._listening:
+                    self._closed = True
+                    msg = "SyncPostgresNotificationSource.listen() is already active on this source"
+                    raise InterfaceError(msg)
+                self._source._generation += 1
+                self._generation = self._source._generation
+                self._started = True
+                self._source._listening = True
             stale = False
             adopted: SyncPostgresListener | None = None
             initial_channels: tuple[str, ...] = ()
             try:
-                with self._source._subscription_lock:
+                with self._source._subscription_lock, self._source._state_lock:
                     if self._source._generation != self._generation:
                         self._closed = True
                         stale = True
@@ -701,14 +727,18 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                         queue_capacity=self._source._queue_capacity,
                         reconnect=self._source._reconnect,
                     )
-                    if self._source._generation != self._generation:
+                    with self._source._state_lock:
+                        is_stale = self._source._generation != self._generation
+                    if is_stale:
                         self._closed = True
                         listener.close()
                         stale = True
                     else:
                         self._listener = listener
                         self._source._reconcile_initial_channels(listener, initial_channels, self._generation)
-                        if self._source._generation != self._generation:
+                        with self._source._state_lock:
+                            reconcile_stale = self._source._generation != self._generation
+                        if reconcile_stale:
                             self.close()
                             stale = True
             except StopIteration:
@@ -746,18 +776,19 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
 
     def close(self) -> None:
         """Idempotently close the underlying native listener and release source ownership."""
-        if self._closed:
-            return
-        self._closed = True
-        listener = self._listener
-        self._listener = None
-        if self._started:
-            self._started = False
-            if self._source._generation == self._generation:
-                self._source._generation += 1
-                if listener is not None and self._source._listener is listener:
-                    self._source._listener = None
-                self._source._listening = False
+        with self._source._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            listener = self._listener
+            self._listener = None
+            if self._started:
+                self._started = False
+                if self._source._generation == self._generation:
+                    self._source._generation += 1
+                    if listener is not None and self._source._listener is listener:
+                        self._source._listener = None
+                    self._source._listening = False
         if listener is not None:
             listener.close()
 

@@ -488,7 +488,15 @@ def preflight_colocated_workers(app: Any, *, mounts: Sequence[MountSpec] = ()) -
     try:
         WorkerRunner.resolve_queue_service(app)
     except ImproperConfigurationError as exc:
-        if _mounts_provide_queue_service(app, mounts):
+        try:
+            has_mount_queue = _mounts_provide_queue_service(app, mounts)
+        except (ValueError, RuntimeError, OSError) as mount_exc:
+            raise CLIError(
+                f"Failed to resolve mounted application during worker preflight: {mount_exc}",
+                hint="Fix the mount specification or application factory, or pass --no-workers.",
+                exit_code=EXIT_CONFIG_ERROR,
+            ) from mount_exc
+        if has_mount_queue:
             return
         raise CLIError(
             str(exc),
@@ -545,26 +553,27 @@ def _resolve_static_dir(project_dir: Path) -> Path | None:
 
 def _mounts_provide_queue_service(app: Any, mounts: Sequence[MountSpec]) -> bool:
     """Return whether any in-app or CLI mount provides a resolvable QueueService."""
+    candidates: list[tuple[str, Any]] = []
     app_mounts = getattr(app, "mounts", None)
     if isinstance(app_mounts, (list, tuple)):
-        for entry in app_mounts:
-            if not isinstance(entry, tuple) or len(entry) < 2:
-                continue
-            mount_target = entry[1]
-            if isinstance(mount_target, str):
-                try:
-                    mount_target = resolve_mount_target(mount_target, prefix=str(entry[0]))
-                except (ImportError, AttributeError, ValueError, RuntimeError, OSError):
-                    return True
-            with contextlib.suppress(ImproperConfigurationError):
-                WorkerRunner.resolve_queue_service(mount_target)
-                return True
+        candidates.extend(
+            (str(entry[0]), entry[1]) for entry in app_mounts if isinstance(entry, tuple) and len(entry) >= 2
+        )
+    candidates.extend((mount_spec.prefix, mount_spec.target) for mount_spec in mounts)
 
-    for mount_spec in mounts:
-        try:
-            mount_target = resolve_mount_target(mount_spec.target, prefix=mount_spec.prefix)
-        except (ImportError, AttributeError, ValueError, RuntimeError, OSError):
-            return True
+    for prefix, target in candidates:
+        mount_target = target
+        if isinstance(mount_target, str):
+            try:
+                mount_target = resolve_mount_target(mount_target, prefix=prefix)
+            except (ImportError, AttributeError):
+                logger.debug(
+                    "Deferring unimportable mount %r (%s) during worker preflight",
+                    prefix,
+                    target,
+                    exc_info=True,
+                )
+                return True
         with contextlib.suppress(ImproperConfigurationError):
             WorkerRunner.resolve_queue_service(mount_target)
             return True
