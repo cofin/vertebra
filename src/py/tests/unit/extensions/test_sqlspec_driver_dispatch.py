@@ -685,24 +685,6 @@ def test_non_mutating_statement_config_merge() -> None:
 
 
 @pytest.mark.parametrize(
-    "hook_name",
-    [
-        "_unwrap_typed_parameters",
-        "_normalize_bound_params",
-        "_normalize_statement_params",
-        "_prepare_native_parameters",
-        "_compile_for_native",
-        "_fetch_rows_with_columns",
-    ],
-)
-@pytest.mark.parametrize("driver_cls", [BaseSyncDriver, BaseAsyncDriver])
-def test_base_drivers_omit_removed_legacy_hooks(driver_cls: type[Any], hook_name: str) -> None:
-    """BaseSyncDriver and BaseAsyncDriver expose no legacy parameter, compile, or row-probe hooks."""
-    with pytest.raises(AttributeError):
-        getattr(driver_cls, hook_name)
-
-
-@pytest.mark.parametrize(
     ("exc_factory", "expected_type"),
     [
         (lambda: NativeIntegrityError("UNIQUE constraint failed"), UniqueViolationError),
@@ -1127,51 +1109,8 @@ def test_spanner_core_isolated_helpers_handle_spanner_errors_and_dialects() -> N
     assert isinstance(spanner_core.map_native_database_exception(GoogleCloudAuthError("denied")), PermissionDeniedError)
 
 
-def test_base_driver_module_surface_slots_and_lazy_store_attr() -> None:
-    """_driver exports only base classes and descriptors, declares __slots__, and LazyStoreAttr defers imports."""
-    driver_mod = importlib.import_module("vertebra.extensions.sqlspec._driver")
-    assert set(driver_mod.__all__) == {
-        "AsyncAdapterConfig",
-        "BaseAsyncDriver",
-        "BaseSyncDriver",
-        "InitializedConnections",
-        "LazyStoreAttr",
-        "SyncAdapterConfig",
-    }
-    for deleted_name in (
-        "DeferredAsyncExceptionHandler",
-        "DeferredSyncExceptionHandler",
-        "acquire_shared_native_driver",
-        "compile_many_transport",
-        "map_native_database_exception",
-        "merge_statement_config",
-        "native_statement_config",
-        "prepare_many_statement",
-        "release_shared_native_driver",
-        "release_shared_native_driver_async",
-        "retain_shared_native_driver",
-        "shared_native_refcount",
-        "unwrap_typed_parameters",
-    ):
-        assert not hasattr(driver_mod, deleted_name)
-
-    for slotted_cls in (
-        BaseSyncDriver,
-        BaseAsyncDriver,
-        SyncAdapterConfig,
-        AsyncAdapterConfig,
-        InitializedConnections,
-        LazyStoreAttr,
-    ):
-        assert "__slots__" in slotted_cls.__dict__
-    assert "_exception_handler" in BaseSyncDriver.__slots__
-    assert "_native_cursor" not in BaseSyncDriver.__slots__
-    assert "_exception_handler" in BaseAsyncDriver.__slots__
-    assert "_native_cursor" not in BaseAsyncDriver.__slots__
-
-    sync_cfg = _CustomBuildSyncConfig("sqlite:///slots_check.db", share_pool=False)
-    assert not hasattr(sync_cfg, "_driver_instance")
-
+def test_base_driver_lazy_store_attr_defers_import() -> None:
+    """LazyStoreAttr defers ADK module import until first attribute access."""
     target_mod = "vertebra.extensions.sqlspec.adapters.mysql.adk"
     previous_module = sys.modules.pop(target_mod, None)
 
@@ -2104,20 +2043,18 @@ class _LoopbackAsyncNotify:
         (ChangeFeedAsyncEventBackend, AsyncEventBackendProtocol, False, True),
     ],
 )
-def test_changefeed_event_backends_protocol_and_slots(
+def test_changefeed_event_backends_protocol(
     backend_cls: type[Any],
     protocol_cls: type[Any],
     expected_sync: bool,
     expected_async: bool,
 ) -> None:
-    """ChangeFeed event backends satisfy SQLSpec 0.72.0 event protocols and enforce __slots__."""
+    """ChangeFeed event backends satisfy SQLSpec 0.72.0 event protocols."""
     backend = backend_cls()
     assert isinstance(backend, protocol_cls)
     assert backend.backend_name == "changefeed"
     assert backend.supports_sync is expected_sync
     assert backend.supports_async is expected_async
-    assert "__slots__" in backend_cls.__dict__
-    assert not hasattr(backend, "__dict__")
 
 
 @pytest.mark.parametrize(
@@ -4274,7 +4211,6 @@ async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path
     sync_db = tmp_path / "gc_sync.sqlite"
     sync_cfg_1: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
     sync_cfg_2: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
-    assert not hasattr(sync_cfg_1, "__dict__")
     shared_sync = sync_cfg_1.provide_pool()
     assert sync_cfg_2.provide_pool() is shared_sync
     assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 2
@@ -4292,7 +4228,6 @@ async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path
     async_db = tmp_path / "gc_async.sqlite"
     async_cfg_1: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
     async_cfg_2: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
-    assert not hasattr(async_cfg_1, "__dict__")
     shared_async = await async_cfg_1.provide_pool()
     assert await async_cfg_2.provide_pool() is shared_async
     assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 2

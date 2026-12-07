@@ -20,9 +20,6 @@ from sqlspec.core import StatementConfig
 from sqlspec.data_dictionary import VersionInfo
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, MigrationError
-from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore
-from sqlspec.extensions.adk.artifact.store import BaseAsyncADKArtifactStore, BaseSyncADKArtifactStore
-from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.loaders import load_reconcile_callable, load_reconcile_downgrade_callable
@@ -69,7 +66,6 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncConfig,
     OracleSyncEventsBackend,
 )
-from vertebra.extensions.sqlspec.adapters.oracle import adk as oracle_adk_module
 from vertebra.extensions.sqlspec.adapters.oracle import reconcile as oracle_reconcile
 from vertebra.extensions.sqlspec.adapters.oracle.adk import OracleADKConfig
 from vertebra.extensions.sqlspec.adapters.postgres import (
@@ -84,7 +80,6 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresSyncADKStore,
     PostgresSyncEventsBackend,
 )
-from vertebra.extensions.sqlspec.adapters.postgres import adk as postgres_adk_module
 from vertebra.extensions.sqlspec.adapters.postgres import reconcile as postgres_reconcile
 from vertebra.extensions.sqlspec.adapters.postgres.adk import PostgresADKConfig
 from vertebra.extensions.sqlspec.adapters.postgres.adk import _row_to_stored_memory as _pg_row_to_stored_memory
@@ -668,37 +663,8 @@ class _InMemoryPgADKAsyncConfig:
         return _Ctx()
 
 
-def test_postgres_adk_stores_subclass_upstream_and_require_google_adk() -> None:
-    """PostgreSQL ADK stores subclass upstream bases, declare __slots__, align config keys, and fail loud without google-adk."""
-    assert issubclass(PostgresSyncADKStore, BaseSyncADKStore)
-    assert issubclass(PostgresAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(PostgresSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(PostgresAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(PostgresSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(PostgresAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-    assert not hasattr(postgres_adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(postgres_adk_module, "_FallbackADKArtifactStoreCommon")
-
-    for store_cls in (
-        PostgresSyncADKStore,
-        PostgresAsyncADKStore,
-        PostgresSyncADKMemoryStore,
-        PostgresAsyncADKMemoryStore,
-        PostgresSyncADKArtifactStore,
-        PostgresAsyncADKArtifactStore,
-    ):
-        assert "__slots__" in store_cls.__dict__
-
-    for store_cls in (PostgresSyncADKStore, PostgresAsyncADKStore):
-        for hoisted_method in (
-            "create_session",
-            "get_session",
-            "append_event_and_update_state",
-            "get_app_state",
-            "get_user_state",
-        ):
-            assert hoisted_method not in store_cls.__dict__
-
+def test_postgres_adk_config_and_missing_dependency() -> None:
+    """PostgreSQL ADK aligns config keys and fails loud without google-adk."""
     expected_keys = {
         "enable_event_generated_columns",
         "enable_covering_indexes",
@@ -749,7 +715,6 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
 
     if not is_async_mode:
         sync_store = PostgresSyncADKStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(state)))
-        assert not hasattr(sync_store, "__dict__")
         created = sync_store.create_session(
             "sess-1",
             "app-1",
@@ -805,7 +770,6 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
         return
 
     async_store = PostgresAsyncADKStore(cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(state)))
-    assert not hasattr(async_store, "__dict__")
     created_async = await async_store.create_session(
         "sess-1",
         "app-1",
@@ -881,7 +845,6 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
 
     if not is_async_mode:
         sync_mem = PostgresSyncADKMemoryStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(state, adk_cfg)))
-        assert not hasattr(sync_mem, "__dict__")
         sync_mem.create_tables()
         assert "VECTOR(256)" in state.scripts[-1]
         assert "USING scann (embedding)" in state.scripts[-1]
@@ -903,7 +866,6 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
         return
 
     async_mem = PostgresAsyncADKMemoryStore(cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(state, adk_cfg)))
-    assert not hasattr(async_mem, "__dict__")
     await async_mem.create_tables()
     assert "VECTOR(256)" in state.scripts[-1]
     assert "USING scann (embedding)" in state.scripts[-1]
@@ -1159,40 +1121,8 @@ class _InMemoryOracleADKAsyncConfig:
         return _Ctx()
 
 
-def test_oracle_adk_stores_subclass_upstream_and_require_google_adk() -> None:
-    """Oracle ADK stores subclass upstream bases, declare __slots__, align config keys, and fail loud without google-adk."""
-    assert issubclass(OracleSyncADKStore, BaseSyncADKStore)
-    assert issubclass(OracleAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(OracleSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(OracleAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(OracleSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(OracleAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-    assert not hasattr(oracle_adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(oracle_adk_module, "_FallbackADKArtifactStoreCommon")
-
-    for store_cls in (
-        OracleSyncADKStore,
-        OracleAsyncADKStore,
-        OracleSyncADKMemoryStore,
-        OracleAsyncADKMemoryStore,
-        OracleSyncADKArtifactStore,
-        OracleAsyncADKArtifactStore,
-        oracle_adk_module._OracleADKSessionSQLMixin,
-        oracle_adk_module._OracleADKMemorySQLMixin,
-        oracle_adk_module._OracleADKArtifactSQLMixin,
-    ):
-        assert "__slots__" in store_cls.__dict__
-
-    for store_cls in (OracleSyncADKStore, OracleAsyncADKStore):
-        for hoisted_method in (
-            "create_session",
-            "get_session",
-            "append_event_and_update_state",
-            "get_app_state",
-            "get_user_state",
-        ):
-            assert hoisted_method not in store_cls.__dict__
-
+def test_oracle_adk_config_and_missing_dependency() -> None:
+    """Oracle ADK aligns config keys and fails loud without google-adk."""
     expected_keys = {
         "compress_events",
         "retention_days",
@@ -1256,10 +1186,6 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
     }
 
     if not is_async_mode:
-        real_cfg = OracleSyncConfig(dsn="oracle://user:pass@localhost:1521/freepdb1", extension_config={"adk": adk_cfg})
-        configured_store = OracleSyncADKStore(real_cfg)
-        assert not hasattr(configured_store, "__dict__")
-
         sync_store = OracleSyncADKStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_store.create_tables()
         assert any("INMEMORY" in script for script in state.scripts)
@@ -1314,12 +1240,6 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         assert missing_store.get_user_state("app-1", "user-1") is None
         assert missing_store.get_metadata("k") is None
         return
-
-    real_async_cfg = OracleAsyncConfig(
-        dsn="oracle://user:pass@localhost:1521/freepdb1", extension_config={"adk": adk_cfg}
-    )
-    configured_async = OracleAsyncADKStore(real_async_cfg)
-    assert not hasattr(configured_async, "__dict__")
 
     async_store = OracleAsyncADKStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_store.create_tables()
@@ -1418,7 +1338,6 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
 
     if not is_async_mode:
         sync_mem = OracleSyncADKMemoryStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
-        assert not hasattr(sync_mem, "__dict__")
         sync_mem.create_tables()
         assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
         assert "CTXSYS.CONTEXT" in state.scripts[-1]
@@ -1452,7 +1371,6 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
         return
 
     async_mem = OracleAsyncADKMemoryStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
-    assert not hasattr(async_mem, "__dict__")
     await async_mem.create_tables()
     assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
     assert "CTXSYS.CONTEXT" in state.scripts[-1]

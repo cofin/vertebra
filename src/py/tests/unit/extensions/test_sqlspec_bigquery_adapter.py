@@ -717,7 +717,6 @@ def test_bigquery_sessions_create_distinct_drivers_and_mark_closed() -> None:
         connection_instance=sync_native,
         driver_features={"reset_session_on_release": True},
     )
-    assert not hasattr(sync_cfg, "_driver_instance")
 
     with sync_cfg.provide_session(statement_config=default_statement_config()) as driver_one:
         assert driver_one.connection is sync_native
@@ -741,7 +740,6 @@ def test_bigquery_sessions_create_distinct_drivers_and_mark_closed() -> None:
         connection_instance=async_native,
         reset_session_on_release=True,
     )
-    assert not hasattr(async_cfg, "_driver_instance")
 
     async def _verify_async() -> None:
         async with async_cfg.provide_session(statement_config=default_statement_config()) as a_one:

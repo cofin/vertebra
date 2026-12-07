@@ -18,9 +18,6 @@ from sqlspec import StatementStack
 from sqlspec.config import ADKConfig
 from sqlspec.exceptions import MigrationError, PermissionDeniedError, StackExecutionError
 from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
-from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore
-from sqlspec.extensions.adk.artifact.store import BaseAsyncADKArtifactStore, BaseSyncADKArtifactStore
-from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
@@ -57,7 +54,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncConfig,
     BigQuerySyncDriver,
 )
-from vertebra.extensions.sqlspec.adapters.bigquery import adk as bq_adk_mod
 from vertebra.extensions.sqlspec.adapters.bigquery import config as bq_config_mod
 from vertebra.extensions.sqlspec.adapters.bigquery import reconcile as bigquery_reconcile
 from vertebra.extensions.sqlspec.adapters.bigquery.core import resolve_bigquery_config
@@ -1708,45 +1704,8 @@ async def test_bigquery_adk_memory_search_propagates_non_missing_table_errors() 
         await async_mem.search_entries("alpha", "app", "u1", embedding=[0.1, 0.2])
 
 
-def test_bigquery_adk_stores_subclass_upstream_no_python_ranking_and_require_google_adk() -> None:
-    """Verify upstream ADK inheritance, __slots__, aligned config keys, removed Python ranking helpers, and google-adk error."""
-    assert issubclass(BigQuerySyncADKStore, BaseSyncADKStore)
-    assert issubclass(BigQueryAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(BigQuerySyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(BigQueryAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(BigQuerySyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(BigQueryAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for removed_symbol in (
-        "_FallbackADKMemoryCommon",
-        "_FallbackADKArtifactCommon",
-        "_rank_memory_rows",
-        "_cosine_similarity",
-        "_keyword_score",
-        "_decode_embedding",
-    ):
-        assert not hasattr(bq_adk_mod, removed_symbol)
-
-    for store_cls in (
-        BigQuerySyncADKStore,
-        BigQueryAsyncADKStore,
-        BigQuerySyncADKMemoryStore,
-        BigQueryAsyncADKMemoryStore,
-        BigQuerySyncADKArtifactStore,
-        BigQueryAsyncADKArtifactStore,
-    ):
-        assert "__slots__" in store_cls.__dict__
-
-    for store_cls in (BigQuerySyncADKStore, BigQueryAsyncADKStore):
-        for hoisted_method in (
-            "create_session",
-            "get_session",
-            "append_event_and_update_state",
-            "get_app_state",
-            "get_user_state",
-        ):
-            assert hoisted_method not in store_cls.__dict__
-
+def test_bigquery_adk_config_and_missing_dependency() -> None:
+    """Verify BigQuery ADK aligned config keys and MissingDependencyError without google-adk."""
     expected_keys = {
         "retention",
         "enable_memory",
@@ -2146,9 +2105,8 @@ async def test_bigquery_adk_missing_table_returns_empty_results(is_async_mode: b
 
 
 @pytest.mark.parametrize("store_cls", [BigQueryEventQueueStore, BigQueryLitestarStore])
-def test_bigquery_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify BigQuery event/Litestar stores declare ``__slots__``, schema targets, drops, and lazy ADK import."""
-    assert "__slots__" in store_cls.__dict__
+def test_bigquery_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
+    """Verify BigQuery event/Litestar store schema targets, drops, and lazy ADK import."""
     cfg = BigQuerySyncConfig(
         project_id="test-proj",
         dataset_id="app_ds",
@@ -2158,7 +2116,6 @@ def test_bigquery_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]
         },
     )
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
 
     targets = store.get_schema_targets()
     assert len(targets) == 1

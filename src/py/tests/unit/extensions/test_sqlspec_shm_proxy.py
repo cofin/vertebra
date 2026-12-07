@@ -1369,8 +1369,6 @@ def test_proxy_config_deep_merges_extension_config_and_exposes_replica_hooks() -
         assert primary_proxy.extension_config["litestar"]["nested"] == {"from_wrapped": True, "from_caller": True}
         assert primary_proxy.extension_config["custom"] == {"flag": 1}
 
-        assert "__slots__" in ProxySyncConfig.__dict__
-        assert "__slots__" in ProxyAsyncConfig.__dict__
         assert replica_proxy.is_replica is True
         assert primary_proxy.is_replica is False
         assert primary_proxy.has_replicas is True

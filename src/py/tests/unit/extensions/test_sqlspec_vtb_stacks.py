@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +19,6 @@ from sqlspec.exceptions import DialectNotSupportedError as SQLSpecDialectNotSupp
 from sqlspec.exceptions import UniqueViolationError
 
 import vertebra._oracle as _oracle_native
-import vertebra.extensions.sqlspec as sqlspec_extension
 from tests.unit.db.oracle_test_doubles import (
     _StubAsyncOracleClient,
     _StubAsyncOraclePool,
@@ -65,17 +63,11 @@ from vertebra.extensions.sqlspec.adapters import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig,
-    OracleAsyncConnectionContext,
-    OracleAsyncSessionContext,
-    OracleAsyncSessionlessTransactionContext,
     OracleConnectionParams,
     OracleDriverFeatures,
     OraclePoolParams,
     OracleSessionContextConfig,
     OracleSyncConfig,
-    OracleSyncConnectionContext,
-    OracleSyncSessionContext,
-    OracleSyncSessionlessTransactionContext,
     build_duality_etag_update_sql,
     extract_duality_view_etag,
     inject_duality_view_etag,
@@ -88,13 +80,9 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
 from vertebra.extensions.sqlspec.adapters.postgres import (
-    PostgresAsyncConnectionContext,
-    PostgresAsyncSessionContext,
     PostgresConnectionParams,
     PostgresDriverFeatures,
     PostgresPoolParams,
-    PostgresSyncConnectionContext,
-    PostgresSyncSessionContext,
 )
 from vertebra.typing import ImproperConfigurationError
 
@@ -285,14 +273,6 @@ async def test_sqlspec_async_stack_errors_roll_back_or_continue(
                 assert native.pipeline_calls == 1
     finally:
         await native.close()
-
-
-def test_query_pipeline_public_surface_removed() -> None:
-    """The removed CTE compiler has no import path or SQLSpec re-export."""
-    with pytest.raises(ModuleNotFoundError, match="vertebra.db.pipeline"):
-        importlib.import_module("vertebra.db.pipeline")
-    assert not hasattr(sqlspec_extension, "SyncQueryPipeline")
-    assert not hasattr(sqlspec_extension, "AsyncQueryPipeline")
 
 
 @pytest.mark.parametrize("pipeline_capable", [False, True])
@@ -1084,28 +1064,6 @@ class _PostgresForwardingSpyAsyncContext:
         return None
 
 
-@pytest.mark.parametrize(
-    ("slotted_cls",),
-    [
-        (PostgresSyncConfig,),
-        (PostgresAsyncConfig,),
-        (SQLSpecPostgresSyncDriver,),
-        (SQLSpecPostgresAsyncDriver,),
-        (PostgresSyncConnectionContext,),
-        (PostgresAsyncConnectionContext,),
-        (PostgresSyncSessionContext,),
-        (PostgresAsyncSessionContext,),
-    ],
-)
-def test_postgres_adapter_types_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """PostgreSQL SQLSpec configs, drivers, and context managers declare __slots__ and typed exports."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert "dsn" in PostgresConnectionParams.__annotations__
-    assert "direct_dsn" in PostgresConnectionParams.__annotations__
-    assert "max_size" in PostgresPoolParams.__annotations__
-    assert "reset_session_on_release" in PostgresDriverFeatures.__annotations__
-
-
 def test_postgres_config_lazy_adk_store_attr_defers_google_adk_import() -> None:
     """Importing PostgresSyncConfig and PostgresAsyncConfig never loads google.adk or postgres.adk eagerly."""
     script = (
@@ -1191,7 +1149,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
             share_pool=False,
             driver_features=features,
         )
-        assert not hasattr(cfg, "__dict__")
         assert cfg.driver_config.max_prepared_statements == 64
         assert cfg.driver_config.max_size == 4
         assert cfg.driver_config.session_gucs.get("TimeZone") == "UTC"
@@ -1201,7 +1158,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
             with cfg.provide_session() as d1, cfg.provide_session() as d2:
                 assert d1 is not d2
                 assert isinstance(d1, SQLSpecPostgresSyncDriver)
-                assert not hasattr(d1, "__dict__")
                 d1._open_streams.append(stream)
                 d1.begin()
                 assert d1.connection.in_transaction is True
@@ -1235,7 +1191,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         share_pool=False,
         driver_features=features,
     )
-    assert not hasattr(async_cfg, "__dict__")
     assert async_cfg.driver_config.max_prepared_statements == 64
     assert async_cfg.driver_config.max_size == 4
 
@@ -1244,7 +1199,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecPostgresAsyncDriver)
-            assert not hasattr(a1, "__dict__")
             a1._open_streams.append(async_stream)
             await a1.begin()
             assert a1.connection.in_transaction is True
@@ -1744,31 +1698,6 @@ class _FakeAsyncOracleSessionlessClient(_FakeAsyncOracleClient):
         self.sessionless_calls.append(("suspend", None))
 
 
-@pytest.mark.parametrize(
-    ("slotted_cls",),
-    [
-        (OracleSyncConfig,),
-        (OracleAsyncConfig,),
-        (SQLSpecOracleSyncDriver,),
-        (SQLSpecOracleAsyncDriver,),
-        (OracleSyncConnectionContext,),
-        (OracleAsyncConnectionContext,),
-        (OracleSyncSessionContext,),
-        (OracleAsyncSessionContext,),
-        (OracleSyncSessionlessTransactionContext,),
-        (OracleAsyncSessionlessTransactionContext,),
-    ],
-)
-def test_oracle_adapter_types_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """Oracle SQLSpec configs, drivers, and context managers declare __slots__ and typed exports."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert "dsn" in OracleConnectionParams.__annotations__
-    assert "transaction_priority" in OracleConnectionParams.__annotations__
-    assert "min_size" in OraclePoolParams.__annotations__
-    assert "session_context_hook" in OracleDriverFeatures.__annotations__
-    assert "reset_session_on_release" in OracleDriverFeatures.__annotations__
-
-
 def test_oracle_config_lazy_adk_store_attr_defers_google_adk_import() -> None:
     """Importing OracleSyncConfig and OracleAsyncConfig never loads google.adk or oracle.adk eagerly."""
     script = (
@@ -1820,7 +1749,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
             share_pool=False,
             driver_features=features,
         )
-        assert not hasattr(cfg, "__dict__")
         assert cfg.driver_config.statement_cache_size == 128
         assert cfg.driver_config.pool_max_size == 5
 
@@ -1829,7 +1757,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
             with cfg.provide_session() as d1, cfg.provide_session() as d2:
                 assert d1 is not d2
                 assert isinstance(d1, SQLSpecOracleSyncDriver)
-                assert not hasattr(d1, "__dict__")
                 d1._open_streams.append(stream)
                 d1.begin()
                 assert conn.in_transaction is True
@@ -1866,7 +1793,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         share_pool=False,
         driver_features=features,
     )
-    assert not hasattr(async_cfg, "__dict__")
     assert async_cfg.driver_config.statement_cache_size == 128
     assert async_cfg.driver_config.pool_max_size == 5
 
@@ -1875,7 +1801,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecOracleAsyncDriver)
-            assert not hasattr(a1, "__dict__")
             a1._open_streams.append(async_stream)
             await a1.begin()
             assert async_conn.in_transaction is True

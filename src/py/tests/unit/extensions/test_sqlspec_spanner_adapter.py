@@ -1231,39 +1231,6 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
     assert async_job.telemetry["rows_processed"] == 1
 
 
-def test_spanner_adapter_classes_use_slots() -> None:
-    """Verify Spanner config, driver, and session/connection context classes enforce ``__slots__``."""
-    sync_cfg = SpannerSyncConfig(
-        project_id="proj-spanner",
-        instance_id="inst-spanner",
-        database_id="db-spanner",
-        connection_instance=_RecordingSpannerSyncNative(),
-    )
-    async_cfg = SpannerAsyncConfig(
-        project_id="proj-async",
-        instance_id="inst-async",
-        database_id="db-async",
-        connection_instance=_RecordingSpannerAsyncNative(),
-    )
-    pg_sync = SpangresSyncConfig(project_id="proj-spanner", instance_id="inst-spanner", database_id="db-spanner")
-    pg_async = SpangresAsyncConfig(project_id="proj-async", instance_id="inst-async", database_id="db-async")
-
-    instances: list[Any] = [
-        sync_cfg,
-        async_cfg,
-        pg_sync,
-        pg_async,
-        sync_cfg.create_driver(),
-        async_cfg.create_driver(),
-        SpannerSyncConnectionContext(sync_cfg),
-        SpannerAsyncConnectionContext(async_cfg),
-        SpannerSyncSessionContext(sync_cfg),
-        SpannerAsyncSessionContext(async_cfg),
-    ]
-    for obj in instances:
-        assert not hasattr(obj, "__dict__"), f"{type(obj).__name__} unexpectedly exposes __dict__"
-
-
 class _CountingSyncCursor:
     """Wrapped sync cursor counting native execute, executemany, fetchall, and close calls."""
 

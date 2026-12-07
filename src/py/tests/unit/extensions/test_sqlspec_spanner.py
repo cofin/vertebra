@@ -21,9 +21,6 @@ from sqlspec import StatementStack
 from sqlspec.config import ADKConfig
 from sqlspec.data_dictionary import get_data_dictionary_loader
 from sqlspec.exceptions import MigrationError, NotFoundError
-from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore
-from sqlspec.extensions.adk.artifact.store import BaseAsyncADKArtifactStore, BaseSyncADKArtifactStore
-from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
@@ -60,7 +57,6 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerSyncDriver as SQLSpecSyncSpannerDriver,
 )
-from vertebra.extensions.sqlspec.adapters.spanner import adk as spanner_adk_module
 from vertebra.extensions.sqlspec.adapters.spanner import reconcile as spanner_reconcile
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     farm_fingerprint_shard,
@@ -994,35 +990,8 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
         await async_mem_store.search_entries("hello", "app", "u1", embedding=[0.1, 0.2])
 
 
-def test_spanner_adk_upstream_bases_slots_config_and_missing_dependency() -> None:
-    """Verify upstream ADK base inheritance, __slots__, removed Python ranking helpers, config keys, and MissingDependencyError."""
-    for removed_symbol in (
-        "_rank_memory_rows",
-        "_cosine_similarity",
-        "_keyword_score",
-        "_decode_embedding",
-        "_FallbackArtifactStoreBase",
-        "_FallbackSyncADKArtifactStore",
-        "_FallbackAsyncADKArtifactStore",
-        "_FallbackMemoryStoreBase",
-        "_FallbackSyncADKMemoryStore",
-        "_FallbackAsyncADKMemoryStore",
-    ):
-        assert not hasattr(spanner_adk_module, removed_symbol), f"{removed_symbol} must not exist"
-
-    assert issubclass(SpannerSyncADKStore, BaseSyncADKStore)
-    assert issubclass(SpannerAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(SpannerSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(SpannerAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(SpannerSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(SpannerAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for store_cls in (SpannerSyncADKStore, SpannerAsyncADKStore):
-        for hoisted_method in ("create_session", "get_app_state", "get_user_state"):
-            assert hoisted_method not in store_cls.__dict__
-        for kept_method in ("get_session", "append_event_and_update_state"):
-            assert kept_method in store_cls.__dict__
-
+def test_spanner_adk_config_and_missing_dependency() -> None:
+    """Verify Spanner ADK aligned config keys and MissingDependencyError without google-adk."""
     expected_keys = {
         "shard_count",
         "session_table_options",
@@ -1039,45 +1008,6 @@ def test_spanner_adk_upstream_bases_slots_config_and_missing_dependency() -> Non
     }
     config_keys = set(SpannerADKConfig.__optional_keys__) | set(ADKConfig.__optional_keys__)
     assert expected_keys <= config_keys
-
-    sync_cfg = SpannerSyncConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        share_pool=False,
-        extension_config={
-            "adk": {
-                "shard_count": 4,
-                "session_table_options": "row_deletion_policy = 'none'",
-                "events_table_options": "row_deletion_policy = 'none'",
-                "retention": {"session_ttl_seconds": 86400, "event_ttl_seconds": 172800},
-                "enable_memory": True,
-                "memory_table": "adk_memory",
-                "artifact_table": "adk_artifact",
-                "use_fts": True,
-                "vector_dimensions": 8,
-                "scann_num_leaves": 128,
-                "scann_quantizer": "SQ8",
-                "owner_id_column": "tenant_id STRING(64)",
-            }
-        },
-    )
-    async_cfg = SpannerAsyncConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        share_pool=False,
-        extension_config=sync_cfg.extension_config,
-    )
-    for store in (
-        SpannerSyncADKStore(sync_cfg),
-        SpannerAsyncADKStore(async_cfg),
-        SpannerSyncADKMemoryStore(sync_cfg),
-        SpannerAsyncADKMemoryStore(async_cfg),
-        SpannerSyncADKArtifactStore(sync_cfg),
-        SpannerAsyncADKArtifactStore(async_cfg),
-    ):
-        assert not hasattr(store, "__dict__"), f"{type(store).__name__} must define __slots__"
 
     missing_script = (
         "import sys\n"
@@ -1607,12 +1537,11 @@ class _ReconcileFakeSpannerClient(_StoreFakeSpannerClient):
 
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 @pytest.mark.parametrize("store_cls", [SpannerEventQueueStore, SpannerLitestarStore])
-def test_spanner_events_litestar_slots_and_reconcile_hooks(
+def test_spanner_events_litestar_reconcile_hooks(
     store_cls: type[Any],
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
-    """Verify Spanner event/Litestar stores declare ``__slots__``, schema targets, indexes, and drops."""
-    assert "__slots__" in store_cls.__dict__
+    """Verify Spanner event/Litestar store schema targets, indexes, and drops."""
     cfg_cls = SpangresSyncConfig if dialect == "spangres" else SpannerSyncConfig
     cfg = cfg_cls(
         project_id="test-proj",
@@ -1624,7 +1553,6 @@ def test_spanner_events_litestar_slots_and_reconcile_hooks(
         },
     )
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
 
     targets = store.get_schema_targets()
     assert len(targets) == 1

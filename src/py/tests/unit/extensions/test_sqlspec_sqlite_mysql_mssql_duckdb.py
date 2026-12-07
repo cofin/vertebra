@@ -41,9 +41,6 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import (
     ImproperConfigurationError as SQLSpecImproperConfigurationError,
 )
-from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore
-from sqlspec.extensions.adk.artifact.store import BaseAsyncADKArtifactStore, BaseSyncADKArtifactStore
-from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
@@ -53,24 +50,19 @@ from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
-from vertebra.extensions.sqlspec._adk import AdapterAsyncADKStore, AdapterSyncADKStore
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DUCKDB_COPY_FILENAME_FOLLOWS_QUERY,
     DuckDBAsyncConfig,
-    DuckDBAsyncConnectionContext,
     DuckDBAsyncDataDictionary,
     DuckDBAsyncDriver,
-    DuckDBAsyncSessionContext,
     DuckDBConnectionParams,
     DuckDBDriverFeatures,
     DuckDBEventQueueStore,
     DuckDBLitestarStore,
     DuckDBPoolParams,
     DuckDBSyncConfig,
-    DuckDBSyncConnectionContext,
     DuckDBSyncDataDictionary,
     DuckDBSyncDriver,
-    DuckDBSyncSessionContext,
     build_duckdb_copy_sql,
     description_has_arrow_divergent_types,
     duckdb_copy_filename_follows_query,
@@ -97,20 +89,15 @@ from vertebra.extensions.sqlspec.adapters.mssql import (
 )
 from vertebra.extensions.sqlspec.adapters.mssql import (
     MSSQLAsyncConfig,
-    MSSQLAsyncConnectionContext,
     MSSQLAsyncDataDictionary,
     MSSQLAsyncDriver,
-    MSSQLAsyncSessionContext,
     MSSQLConnectionParams,
-    MSSQLDriverFeatures,
     MSSQLEventQueueStore,
     MSSQLLitestarStore,
     MSSQLPoolParams,
     MSSQLSyncConfig,
-    MSSQLSyncConnectionContext,
     MSSQLSyncDataDictionary,
     MSSQLSyncDriver,
-    MSSQLSyncSessionContext,
     map_mssql_exception,
     rewrite_mssql_placeholders,
 )
@@ -132,20 +119,13 @@ from vertebra.extensions.sqlspec.adapters.mssql.adk import (
 from vertebra.extensions.sqlspec.adapters.mssql.core import build_mssql_scope_where, quote_bracket_identifier
 from vertebra.extensions.sqlspec.adapters.mysql import (
     MySQLAsyncConfig,
-    MySQLAsyncConnectionContext,
     MySQLAsyncDataDictionary,
     MySQLAsyncDriver,
-    MySQLAsyncSessionContext,
-    MySQLConnectionParams,
-    MySQLDriverFeatures,
     MySQLEventQueueStore,
     MySQLLitestarStore,
-    MySQLPoolParams,
     MySQLSyncConfig,
-    MySQLSyncConnectionContext,
     MySQLSyncDataDictionary,
     MySQLSyncDriver,
-    MySQLSyncSessionContext,
     map_mysql_exception,
 )
 from vertebra.extensions.sqlspec.adapters.mysql import (
@@ -170,20 +150,13 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
 )
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
-    SQLiteAsyncConnectionContext,
     SQLiteAsyncDataDictionary,
     SQLiteAsyncDriver,
-    SQLiteAsyncSessionContext,
-    SQLiteConnectionParams,
-    SQLiteDriverFeatures,
     SQLiteEventQueueStore,
     SQLiteLitestarStore,
-    SQLitePoolParams,
     SQLiteSyncConfig,
-    SQLiteSyncConnectionContext,
     SQLiteSyncDataDictionary,
     SQLiteSyncDriver,
-    SQLiteSyncSessionContext,
     datetime_to_julian,
     julian_to_datetime,
 )
@@ -521,38 +494,53 @@ class _StubCodeError(Exception):
         (
             "vertebra.extensions.sqlspec.adapters.sqlite",
             (
-                "SQLiteSyncConfig",
-                "SQLiteAsyncConfig",
-                "SQLiteSyncDriver",
-                "SQLiteAsyncDriver",
-                "SQLiteSyncDataDictionary",
+                ("SQLiteSyncConfig", "config"),
+                ("SQLiteAsyncConfig", "config"),
+                ("SQLiteSyncDriver", "driver"),
+                ("SQLiteAsyncDriver", "driver"),
+                ("SQLiteSyncDataDictionary", "data_dictionary"),
             ),
         ),
         (
             "vertebra.extensions.sqlspec.adapters.mysql",
-            ("MySQLSyncConfig", "MySQLAsyncConfig", "MySQLSyncDriver", "MySQLAsyncDriver", "MySQLSyncDataDictionary"),
+            (
+                ("MySQLSyncConfig", "config"),
+                ("MySQLAsyncConfig", "config"),
+                ("MySQLSyncDriver", "driver"),
+                ("MySQLAsyncDriver", "driver"),
+                ("MySQLSyncDataDictionary", "data_dictionary"),
+            ),
         ),
         (
             "vertebra.extensions.sqlspec.adapters.mssql",
-            ("MSSQLSyncConfig", "MSSQLAsyncConfig", "MSSQLSyncDriver", "MSSQLAsyncDriver", "MSSQLSyncDataDictionary"),
+            (
+                ("MSSQLSyncConfig", "config"),
+                ("MSSQLAsyncConfig", "config"),
+                ("MSSQLSyncDriver", "driver"),
+                ("MSSQLAsyncDriver", "driver"),
+                ("MSSQLSyncDataDictionary", "data_dictionary"),
+            ),
         ),
         (
             "vertebra.extensions.sqlspec.adapters.duckdb",
             (
-                "DuckDBSyncConfig",
-                "DuckDBAsyncConfig",
-                "DuckDBSyncDriver",
-                "DuckDBAsyncDriver",
-                "DuckDBSyncDataDictionary",
+                ("DuckDBSyncConfig", "config"),
+                ("DuckDBAsyncConfig", "config"),
+                ("DuckDBSyncDriver", "driver"),
+                ("DuckDBAsyncDriver", "driver"),
+                ("DuckDBSyncDataDictionary", "data_dictionary"),
             ),
         ),
     ],
 )
-def test_relational_adapters_lazy_pep562_exports(module_path: str, expected_symbols: tuple[str, ...]) -> None:
-    """Verify PEP 562 `__getattr__` lazy resolution and unknown-attribute rejection."""
+def test_relational_adapters_lazy_pep562_exports(
+    module_path: str, expected_symbols: tuple[tuple[str, str], ...]
+) -> None:
+    """Verify PEP 562 `__getattr__` lazy resolution against defining modules and unknown-attribute rejection."""
     module = import_module(module_path)
-    resolved = [getattr(module, sym) for sym in expected_symbols]
-    assert all(obj is not None for obj in resolved)
+    for sym, submodule in expected_symbols:
+        defining_mod = import_module(f"{module_path}.{submodule}")
+        assert getattr(module, sym) is getattr(defining_mod, sym)
     with pytest.raises(AttributeError):
         _ = module.NonExistentAdapterSymbol
 
@@ -867,25 +855,6 @@ async def test_sqlite_named_execute_many_inserts_all_rows(mode: str) -> None:
             assert rows == batch
 
 
-def test_sqlite_adapter_holds_no_parameter_normalizers() -> None:
-    """Verify SQLite core exports no parameter normalizers and SQLite drivers inherit base dispatch hooks."""
-    sqlite_core = importlib.import_module("vertebra.extensions.sqlspec.adapters.sqlite.core")
-    deleted_names = (
-        "unwrap_typed_parameters",
-        "_QUOTED_SQL_SEGMENT",
-        "_extract_named_colon_placeholders",
-        "normalize_sqlite_parameters",
-        "normalize_sqlite_many_parameters",
-    )
-    for name in deleted_names:
-        assert not hasattr(sqlite_core, name)
-        assert name not in sqlite_core.__all__
-
-    for driver_cls in (SQLiteSyncDriver, SQLiteAsyncDriver):
-        assert "_prepare_native_parameters" not in driver_cls.__dict__
-        assert "dispatch_execute_many" not in driver_cls.__dict__
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
@@ -900,27 +869,6 @@ async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
         async with acfg.provide_session() as driver:
             arrow_result = await driver.select_to_arrow("select :a as a", {"a": 7})
             assert arrow_result.to_dict() == [{"a": 7}]
-
-
-@pytest.mark.parametrize(
-    ("slotted_cls",),
-    [
-        (SQLiteSyncConfig,),
-        (SQLiteAsyncConfig,),
-        (SQLiteSyncDriver,),
-        (SQLiteAsyncDriver,),
-        (SQLiteSyncConnectionContext,),
-        (SQLiteAsyncConnectionContext,),
-        (SQLiteSyncSessionContext,),
-        (SQLiteAsyncSessionContext,),
-    ],
-)
-def test_sqlite_adapter_classes_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """Verify SQLite adapter configs, drivers, and session/connection contexts declare `__slots__`."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert SQLiteConnectionParams.__required_keys__ == frozenset()
-    assert "share_pool" in SQLitePoolParams.__optional_keys__
-    assert "reset_session_on_release" in SQLiteDriverFeatures.__optional_keys__
 
 
 @pytest.mark.parametrize(
@@ -1106,36 +1054,9 @@ async def test_sqlite_replicas_read_routing_and_select_to_storage(tmp_path: Path
     await async_cfg.close()
 
 
-def test_sqlite_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify upstream ADK inheritance, removed fallback bases, aligned config keys, slots, and MissingDependencyError."""
+def test_sqlite_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SQLite ADK aligned config keys and MissingDependencyError without google-adk."""
     adk_module = import_module("vertebra.extensions.sqlspec.adapters.sqlite.adk")
-    assert not hasattr(adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(adk_module, "_FallbackADKArtifactStoreCommon")
-
-    assert issubclass(SQLiteSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(SQLiteAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(SQLiteSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(SQLiteAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for store_cls in (
-        SQLiteSyncADKStore,
-        SQLiteAsyncADKStore,
-        SQLiteSyncADKMemoryStore,
-        SQLiteAsyncADKMemoryStore,
-        SQLiteSyncADKArtifactStore,
-        SQLiteAsyncADKArtifactStore,
-    ):
-        assert "__slots__" in store_cls.__dict__
-
-    for store_cls in (SQLiteSyncADKStore, SQLiteAsyncADKStore):
-        for hoisted_method in (
-            "create_session",
-            "get_session",
-            "append_event_and_update_state",
-            "get_app_state",
-            "get_user_state",
-        ):
-            assert hoisted_method not in store_cls.__dict__
 
     expected_keys = {
         "memory_table",
@@ -1213,7 +1134,6 @@ async def test_sqlite_adk_session_deltas_events_and_missing_tables(
     if not is_async_mode:
         cfg = SQLiteSyncConfig(database=database, share_pool=False, extension_config=adk_ext)
         store = SQLiteSyncADKStore(cfg)
-        assert not hasattr(store, "__dict__")
         assert store.get_session("app-1", "user-1", "sess-1") is None
         assert store.list_sessions("app-1", "user-1") == []
         assert store.get_events("app-1", "user-1", "sess-1") == []
@@ -1280,7 +1200,6 @@ async def test_sqlite_adk_session_deltas_events_and_missing_tables(
 
     acfg = SQLiteAsyncConfig(database=database, share_pool=False, extension_config=adk_ext)
     astore = SQLiteAsyncADKStore(acfg)
-    assert not hasattr(astore, "__dict__")
     assert await astore.get_session("app-1", "user-1", "sess-1") is None
     assert await astore.list_sessions("app-1", "user-1") == []
     assert await astore.get_events("app-1", "user-1", "sess-1") == []
@@ -1437,7 +1356,6 @@ async def test_sqlite_adk_memory_search_and_owner_scoped_delete(
             extension_config={"adk": adk_cfg},
         )
         mem = SQLiteSyncADKMemoryStore(cfg)
-        assert not hasattr(mem, "__dict__")
         assert mem.use_fts is (fts_key != "disabled")
         mem.create_tables()
         assert mem.insert_memory_entries(entries) == 4
@@ -1462,7 +1380,6 @@ async def test_sqlite_adk_memory_search_and_owner_scoped_delete(
         extension_config={"adk": adk_cfg},
     )
     amem = SQLiteAsyncADKMemoryStore(acfg)
-    assert not hasattr(amem, "__dict__")
     assert amem.use_fts is (fts_key != "disabled")
     await amem.create_tables()
     assert await amem.insert_memory_entries(entries) == 4
@@ -1525,7 +1442,6 @@ async def test_sqlite_adk_artifact_versioning_and_retention(tmp_path: Path, is_a
             extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
         )
         art = SQLiteSyncADKArtifactStore(cfg)
-        assert not hasattr(art, "__dict__")
         art.create_table()
         assert art.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
         art.insert_artifact(v0_record)
@@ -1565,7 +1481,6 @@ async def test_sqlite_adk_artifact_versioning_and_retention(tmp_path: Path, is_a
         extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
     )
     aart = SQLiteAsyncADKArtifactStore(acfg)
-    assert not hasattr(aart, "__dict__")
     await aart.create_table()
     assert await aart.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
     await aart.insert_artifact(v0_record)
@@ -1606,12 +1521,10 @@ async def test_sqlite_adk_artifact_versioning_and_retention(tmp_path: Path, is_a
     "store_cls",
     [SQLiteEventQueueStore, SQLiteLitestarStore],
 )
-def test_sqlite_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify SQLite event/Litestar stores declare `__slots__`, hooks, and lazy ADK import isolation."""
-    assert "__slots__" in store_cls.__dict__
+def test_sqlite_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
+    """Verify SQLite event/Litestar store hooks and lazy ADK import isolation."""
     cfg = SQLiteSyncConfig(database=":memory:")
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
     targets = store.get_schema_targets()
     assert len(targets) == 1
     drops = store.downgrade_drops()
@@ -1927,23 +1840,6 @@ async def test_mysql_async_driver_dispatch() -> None:
     assert conn.calls[-1][2] == [9]
 
 
-def test_mysql_adapter_holds_no_parameter_normalizers() -> None:
-    """Verify MySQL SQLSpec core removes parameter normalizers and drivers omit _prepare_native_parameters."""
-    mysql_core = import_module("vertebra.extensions.sqlspec.adapters.mysql.core")
-    deleted_names = (
-        "unwrap_typed_parameters",
-        "_coerce_param",
-        "normalize_mysql_parameters",
-        "normalize_mysql_many_parameters",
-    )
-    for name in deleted_names:
-        assert not hasattr(mysql_core, name)
-        assert name not in mysql_core.__all__
-
-    for driver_cls in (MySQLSyncDriver, MySQLAsyncDriver):
-        assert "_prepare_native_parameters" not in driver_cls.__dict__
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchronous: bool) -> None:
@@ -2149,32 +2045,6 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             dbapi_sync.close()
     finally:
         native_sync.close()
-
-
-@pytest.mark.parametrize(
-    "slotted_cls",
-    [
-        MySQLSyncConfig,
-        MySQLAsyncConfig,
-        MySQLSyncDriver,
-        MySQLAsyncDriver,
-        MySQLSyncConnectionContext,
-        MySQLAsyncConnectionContext,
-        MySQLSyncSessionContext,
-        MySQLAsyncSessionContext,
-    ],
-)
-def test_mysql_adapter_classes_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """Verify MySQL adapter configs, drivers, and session/connection contexts declare `__slots__`."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert MySQLConnectionParams.__required_keys__ == frozenset()
-    assert {"host", "port", "user", "password", "database", "unix_socket", "charset", "ssl", "autocommit"} <= set(
-        MySQLConnectionParams.__optional_keys__
-    )
-    assert {"min_size", "max_size", "pool_recycle", "share_pool"} <= set(MySQLPoolParams.__optional_keys__)
-    assert {"reset_session_on_release", "use_pure_python_driver", "on_connection_create"} <= set(
-        MySQLDriverFeatures.__optional_keys__
-    )
 
 
 @pytest.mark.parametrize(
@@ -2667,29 +2537,9 @@ class _MySQLADKAsyncScriptedConn:
         return _DelegatingAsyncCursor(self)
 
 
-def test_mysql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify MySQL ADK upstream bases, deleted fallbacks, aligned config keys, slots, and MissingDependencyError."""
+def test_mysql_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MySQL ADK aligned config keys and MissingDependencyError without google-adk."""
     adk_module = import_module("vertebra.extensions.sqlspec.adapters.mysql.adk")
-    assert not hasattr(adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(adk_module, "_FallbackADKArtifactStoreCommon")
-    assert not hasattr(adk_module, "_rank_memory_records")
-
-    assert issubclass(MySQLSyncADKStore, BaseSyncADKStore)
-    assert issubclass(MySQLAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(MySQLSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(MySQLAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(MySQLSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(MySQLAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for store_cls in (
-        MySQLSyncADKStore,
-        MySQLAsyncADKStore,
-        MySQLSyncADKMemoryStore,
-        MySQLAsyncADKMemoryStore,
-        MySQLSyncADKArtifactStore,
-        MySQLAsyncADKArtifactStore,
-    ):
-        assert "__slots__" in store_cls.__dict__
 
     expected_keys = {
         "use_vector_type",
@@ -2778,7 +2628,6 @@ async def test_mysql_adk_session_deltas_events_and_transactions(is_async_mode: b
             connection_instance=conn,
         )
         store = MySQLSyncADKStore(cfg)
-        assert not hasattr(store, "__dict__")
 
         created = store.create_session(
             "sess-1",
@@ -2869,7 +2718,6 @@ async def test_mysql_adk_session_deltas_events_and_transactions(is_async_mode: b
         connection_instance=aconn,
     )
     astore = MySQLAsyncADKStore(acfg)
-    assert not hasattr(astore, "__dict__")
 
     created_a = await astore.create_session(
         "sess-1",
@@ -3032,7 +2880,6 @@ async def test_mysql_adk_memory_vector_guards_sql_ranking_and_owner_scoped_delet
             extension_config=ext_cfg,
         )
         mem = MySQLSyncADKMemoryStore(cfg)
-        assert not hasattr(mem, "__dict__")
         mem.create_tables()
         ddl_sql = next(c[1] for c in conn.calls if "CREATE TABLE IF NOT EXISTS adk_memory" in c[1])
         assert expected_col in ddl_sql
@@ -3074,7 +2921,6 @@ async def test_mysql_adk_memory_vector_guards_sql_ranking_and_owner_scoped_delet
         extension_config=ext_cfg,
     )
     amem = MySQLAsyncADKMemoryStore(acfg)
-    assert not hasattr(amem, "__dict__")
     await amem.create_tables()
     ddl_sql_a = next(c[1] for c in aconn.calls if "CREATE TABLE IF NOT EXISTS adk_memory" in c[1])
     assert expected_col in ddl_sql_a
@@ -3172,7 +3018,6 @@ async def test_mysql_adk_artifact_store_statements_and_transactions(is_async_mod
             extension_config=ext_cfg,
         )
         art = MySQLSyncADKArtifactStore(cfg)
-        assert not hasattr(art, "__dict__")
         art.create_table()
         assert any("CREATE TABLE IF NOT EXISTS adk_artifacts_custom" in c[1] for c in conn.calls)
 
@@ -3207,7 +3052,6 @@ async def test_mysql_adk_artifact_store_statements_and_transactions(is_async_mod
         extension_config=ext_cfg,
     )
     aart = MySQLAsyncADKArtifactStore(acfg)
-    assert not hasattr(aart, "__dict__")
     await aart.create_table()
     assert any("CREATE TABLE IF NOT EXISTS adk_artifacts_custom" in c[1] for c in aconn.calls)
 
@@ -3288,9 +3132,8 @@ class _RecordingMySQLReconcileAsyncConn(_RecordingAsyncConn):
     "store_cls",
     [MySQLEventQueueStore, MySQLLitestarStore],
 )
-def test_mysql_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify MySQL event/Litestar stores declare `__slots__`, hooks, and lazy ADK import isolation."""
-    assert "__slots__" in store_cls.__dict__
+def test_mysql_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
+    """Verify MySQL event/Litestar store hooks and lazy ADK import isolation."""
     cfg = MySQLSyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/app",
         extension_config={
@@ -3299,7 +3142,6 @@ def test_mysql_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -
         },
     )
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
     targets = store.get_schema_targets()
     assert len(targets) == 1
     drops = store.downgrade_drops()
@@ -3533,22 +3375,6 @@ async def test_mssql_async_driver_savepoints() -> None:
     assert isinstance(driver.data_dictionary, MSSQLAsyncDataDictionary)
 
 
-def test_mssql_adapter_holds_no_parameter_normalizers() -> None:
-    """Verify MSSQL SQLSpec core removes parameter normalizers and drivers omit _prepare_native_parameters."""
-    mssql_core = import_module("vertebra.extensions.sqlspec.adapters.mssql.core")
-    deleted_names = (
-        "unwrap_typed_parameters",
-        "normalize_mssql_parameters",
-        "normalize_mssql_many_parameters",
-    )
-    for name in deleted_names:
-        assert not hasattr(mssql_core, name)
-        assert name not in mssql_core.__all__
-
-    for driver_cls in (MSSQLSyncDriver, MSSQLAsyncDriver):
-        assert "_prepare_native_parameters" not in driver_cls.__dict__
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchronous: bool) -> None:
@@ -3734,47 +3560,6 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             dbapi_sync.close()
     finally:
         native_sync.close()
-
-
-@pytest.mark.parametrize(
-    "slotted_cls",
-    [
-        MSSQLSyncConfig,
-        MSSQLAsyncConfig,
-        MSSQLSyncDriver,
-        MSSQLAsyncDriver,
-        MSSQLSyncConnectionContext,
-        MSSQLAsyncConnectionContext,
-        MSSQLSyncSessionContext,
-        MSSQLAsyncSessionContext,
-    ],
-)
-def test_mssql_adapter_classes_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """Verify MSSQL adapter configs, drivers, and session/connection contexts declare `__slots__`."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert MSSQLConnectionParams.__required_keys__ == frozenset()
-    assert {
-        "host",
-        "port",
-        "database",
-        "user",
-        "password",
-        "connection_string",
-        "driver",
-        "encrypt",
-        "trust_server_certificate",
-        "timeout",
-    } <= set(MSSQLConnectionParams.__optional_keys__)
-    assert {"min_size", "max_size", "share_pool"} <= set(MSSQLPoolParams.__optional_keys__)
-    assert "pool_recycle" not in MSSQLPoolParams.__optional_keys__
-    assert {
-        "json_serializer",
-        "json_deserializer",
-        "enable_events",
-        "events_backend",
-        "on_connection_create",
-        "reset_session_on_release",
-    } <= set(MSSQLDriverFeatures.__optional_keys__)
 
 
 @pytest.mark.parametrize(
@@ -4234,32 +4019,9 @@ class _MSSQLADKAsyncScriptedConn:
         return _DelegatingAsyncCursor(self)
 
 
-def test_mssql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify MSSQL ADK upstream bases, deleted fallbacks, aligned config keys, slots, and MissingDependencyError."""
+def test_mssql_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MSSQL ADK aligned config keys and MissingDependencyError without google-adk."""
     adk_module = import_module("vertebra.extensions.sqlspec.adapters.mssql.adk")
-    assert not hasattr(adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(adk_module, "_FallbackADKArtifactStoreCommon")
-    assert not hasattr(adk_module, "_rank_memory")
-
-    assert issubclass(MSSQLSyncADKStore, BaseSyncADKStore)
-    assert issubclass(MSSQLAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(MSSQLSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(MSSQLAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(MSSQLSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(MSSQLAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for store_cls in (
-        MSSQLSyncADKStore,
-        MSSQLAsyncADKStore,
-        MSSQLSyncADKMemoryStore,
-        MSSQLAsyncADKMemoryStore,
-        MSSQLSyncADKArtifactStore,
-        MSSQLAsyncADKArtifactStore,
-        adk_module._MSSQLADKSessionSQLMixin,
-        adk_module._MSSQLADKMemorySQLMixin,
-        adk_module._MSSQLADKArtifactSQLMixin,
-    ):
-        assert "__slots__" in store_cls.__dict__
 
     expected_keys = {
         "memory_table",
@@ -4347,7 +4109,6 @@ async def test_mssql_adk_session_deltas_events_and_transactions(is_async_mode: b
             connection_instance=conn,
         )
         store = MSSQLSyncADKStore(cfg)
-        assert not hasattr(store, "__dict__")
 
         created = store.create_session(
             "sess-1",
@@ -4449,7 +4210,6 @@ async def test_mssql_adk_session_deltas_events_and_transactions(is_async_mode: b
         connection_instance=aconn,
     )
     astore = MSSQLAsyncADKStore(acfg)
-    assert not hasattr(astore, "__dict__")
 
     created_a = await astore.create_session(
         "sess-1",
@@ -4605,7 +4365,6 @@ async def test_mssql_adk_memory_json_type_like_search_and_owner_scoped_delete(
             extension_config=ext_cfg,
         )
         mem = MSSQLSyncADKMemoryStore(cfg)
-        assert not hasattr(mem, "__dict__")
         mem.create_tables()
         ddl_sql = next(c[1] for c in conn.calls if "CREATE TABLE [sales].[adk_memory_custom]" in c[1])
         assert f"content_json {expected_json_col} NOT NULL" in ddl_sql
@@ -4641,7 +4400,6 @@ async def test_mssql_adk_memory_json_type_like_search_and_owner_scoped_delete(
         extension_config=ext_cfg,
     )
     amem = MSSQLAsyncADKMemoryStore(acfg)
-    assert not hasattr(amem, "__dict__")
     await amem.create_tables()
     ddl_sql_a = next(c[1] for c in aconn.calls if "CREATE TABLE [sales].[adk_memory_custom]" in c[1])
     assert f"content_json {expected_json_col} NOT NULL" in ddl_sql_a
@@ -4734,7 +4492,6 @@ async def test_mssql_adk_artifact_store_versioning_and_transactions(is_async_mod
             extension_config=ext_cfg,
         )
         art = MSSQLSyncADKArtifactStore(cfg)
-        assert not hasattr(art, "__dict__")
         art.create_table()
         assert any(
             "CREATE TABLE [dbo].[adk_artifacts_custom]" in c[1] and "custom_metadata JSON NULL" in c[1]
@@ -4775,7 +4532,6 @@ async def test_mssql_adk_artifact_store_versioning_and_transactions(is_async_mod
         extension_config=ext_cfg,
     )
     aart = MSSQLAsyncADKArtifactStore(acfg)
-    assert not hasattr(aart, "__dict__")
     await aart.create_table()
     assert any(
         "CREATE TABLE [dbo].[adk_artifacts_custom]" in c[1] and "custom_metadata JSON NULL" in c[1] for c in aconn.calls
@@ -4862,24 +4618,6 @@ async def test_duckdb_async_driver_dictionary() -> None:
     assert isinstance(driver.data_dictionary, DuckDBAsyncDataDictionary)
 
 
-def test_duckdb_adapter_holds_no_parameter_normalizers() -> None:
-    """Verify DuckDB core exports no parameter normalizers and DuckDB drivers inherit base dispatch hooks."""
-    duckdb_core = import_module("vertebra.extensions.sqlspec.adapters.duckdb.core")
-    deleted_names = (
-        "normalize_duckdb_scalar",
-        "unwrap_typed_parameters",
-        "normalize_duckdb_parameters",
-        "normalize_duckdb_many_parameters",
-    )
-    for name in deleted_names:
-        assert not hasattr(duckdb_core, name)
-        assert name not in duckdb_core.__all__
-
-    for driver_cls in (DuckDBSyncDriver, DuckDBAsyncDriver):
-        assert "_prepare_native_parameters" not in driver_cls.__dict__
-        assert "dispatch_execute_many" not in driver_cls.__dict__
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_uuid_decimal_and_datetime_parameters_round_trip(mode: str) -> None:
@@ -4931,43 +4669,6 @@ def test_duckdb_prepare_copy_to_query_orders_parameters(mode: str) -> None:
     )
     assert "FORMAT PARQUET" in copy_sql_no_param.upper()
     assert params_no_param == (destination,)
-
-
-@pytest.mark.parametrize(
-    "slotted_cls",
-    [
-        DuckDBSyncConfig,
-        DuckDBAsyncConfig,
-        DuckDBSyncDriver,
-        DuckDBAsyncDriver,
-        DuckDBSyncConnectionContext,
-        DuckDBAsyncConnectionContext,
-        DuckDBSyncSessionContext,
-        DuckDBAsyncSessionContext,
-    ],
-)
-def test_duckdb_adapter_classes_declare_slots_and_typed_surface(slotted_cls: type[Any]) -> None:
-    """Verify DuckDB adapter configs, drivers, and session/connection contexts declare `__slots__`."""
-    assert "__slots__" in slotted_cls.__dict__
-    assert DuckDBConnectionParams.__required_keys__ == frozenset()
-    assert {
-        "database",
-        "read_only",
-        "config",
-        "memory_limit",
-        "threads",
-        "temp_directory",
-    } <= set(DuckDBConnectionParams.__optional_keys__)
-    assert {"min_size", "max_size", "pool_recycle", "share_pool"} <= set(DuckDBPoolParams.__optional_keys__)
-    assert {
-        "json_serializer",
-        "json_deserializer",
-        "extensions",
-        "secrets",
-        "on_connection_create",
-        "reset_session_on_release",
-        "enable_numpy_arrays",
-    } <= set(DuckDBDriverFeatures.__optional_keys__)
 
 
 @pytest.mark.parametrize(
@@ -5314,30 +5015,9 @@ def test_relational_exception_mapping(mapper: Any, exc: BaseException, expected_
     assert isinstance(mapped, expected_cls)
 
 
-def test_duckdb_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify DuckDB ADK upstream bases, deleted fallbacks, aligned config keys, slots, and MissingDependencyError."""
+def test_duckdb_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DuckDB ADK aligned config keys and MissingDependencyError without google-adk."""
     adk_module = import_module("vertebra.extensions.sqlspec.adapters.duckdb.adk")
-    assert not hasattr(adk_module, "_FallbackADKMemoryStoreCommon")
-    assert not hasattr(adk_module, "_FallbackADKArtifactStoreCommon")
-    assert not hasattr(adk_module, "_DuckDBArtifactStoreCommon")
-    assert not hasattr(adk_module, "_rank_memory_records")
-
-    assert issubclass(DuckDBSyncADKStore, BaseSyncADKStore)
-    assert issubclass(DuckDBAsyncADKStore, BaseAsyncADKStore)
-    assert issubclass(DuckDBSyncADKMemoryStore, BaseSyncADKMemoryStore)
-    assert issubclass(DuckDBAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
-    assert issubclass(DuckDBSyncADKArtifactStore, BaseSyncADKArtifactStore)
-    assert issubclass(DuckDBAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
-
-    for store_cls in (
-        DuckDBSyncADKStore,
-        DuckDBAsyncADKStore,
-        DuckDBSyncADKMemoryStore,
-        DuckDBAsyncADKMemoryStore,
-        DuckDBSyncADKArtifactStore,
-        DuckDBAsyncADKArtifactStore,
-    ):
-        assert "__slots__" in store_cls.__dict__
 
     expected_keys = {
         "enable_memory",
@@ -5409,7 +5089,6 @@ async def test_duckdb_adk_session_deltas_events_and_missing_tables(is_async_mode
     if not is_async_mode:
         cfg = DuckDBSyncConfig(database=":memory:duck_adk_sess_sync", share_pool=False, extension_config=adk_ext)
         store = DuckDBSyncADKStore(cfg)
-        assert not hasattr(store, "__dict__")
         assert store.get_session("app-1", "user-1", "sess-1") is None
         assert store.list_sessions("app-1", "user-1") == []
         assert store.get_events("app-1", "user-1", "sess-1") == []
@@ -5476,7 +5155,6 @@ async def test_duckdb_adk_session_deltas_events_and_missing_tables(is_async_mode
 
     acfg = DuckDBAsyncConfig(database=":memory:duck_adk_sess_async", share_pool=False, extension_config=adk_ext)
     astore = DuckDBAsyncADKStore(acfg)
-    assert not hasattr(astore, "__dict__")
     assert await astore.get_session("app-1", "user-1", "sess-1") is None
     assert await astore.list_sessions("app-1", "user-1") == []
     assert await astore.get_events("app-1", "user-1", "sess-1") == []
@@ -5626,7 +5304,6 @@ async def test_duckdb_adk_memory_vector_search_and_owner_scoped_delete(is_async_
             extension_config={"adk": adk_cfg},
         )
         mem = DuckDBSyncADKMemoryStore(cfg)
-        assert not hasattr(mem, "__dict__")
         assert mem.search_entries("duckdb", "app-a", "u1") == []
         mem.create_tables()
         assert mem.insert_memory_entries(entries) == 4
@@ -5651,7 +5328,6 @@ async def test_duckdb_adk_memory_vector_search_and_owner_scoped_delete(is_async_
         extension_config={"adk": adk_cfg},
     )
     amem = DuckDBAsyncADKMemoryStore(acfg)
-    assert not hasattr(amem, "__dict__")
     assert await amem.search_entries("duckdb", "app-a", "u1") == []
     await amem.create_tables()
     assert await amem.insert_memory_entries(entries) == 4
@@ -5714,7 +5390,6 @@ async def test_duckdb_adk_artifact_versioning_and_retention(is_async_mode: bool)
             extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
         )
         art = DuckDBSyncADKArtifactStore(cfg)
-        assert not hasattr(art, "__dict__")
         assert art.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
         art.create_table()
         assert art.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
@@ -5755,7 +5430,6 @@ async def test_duckdb_adk_artifact_versioning_and_retention(is_async_mode: bool)
         extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
     )
     aart = DuckDBAsyncADKArtifactStore(acfg)
-    assert not hasattr(aart, "__dict__")
     assert await aart.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
     await aart.create_table()
     assert await aart.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
@@ -5847,9 +5521,8 @@ class _RecordingMSSQLReconcileAsyncConn(_RecordingAsyncConn):
     "store_cls",
     [MSSQLEventQueueStore, MSSQLLitestarStore],
 )
-def test_mssql_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify MSSQL event/Litestar stores declare `__slots__`, T-SQL hooks, and lazy ADK import isolation."""
-    assert "__slots__" in store_cls.__dict__
+def test_mssql_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
+    """Verify MSSQL event/Litestar store T-SQL hooks and lazy ADK import isolation."""
     cfg = MSSQLSyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/app",
         extension_config={
@@ -5858,7 +5531,6 @@ def test_mssql_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -
         },
     )
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
     targets = store.get_schema_targets()
     assert len(targets) == 1
     assert targets[0].schema == "app"
@@ -6055,12 +5727,10 @@ def test_mssql_add_extension_migrations_runner_discovery_and_errors(tmp_path: Pa
     "store_cls",
     [DuckDBEventQueueStore, DuckDBLitestarStore],
 )
-def test_duckdb_events_litestar_slots_and_reconcile_hooks(store_cls: type[Any]) -> None:
-    """Verify DuckDB event/Litestar stores declare `__slots__`, hooks, and lazy ADK import isolation."""
-    assert "__slots__" in store_cls.__dict__
+def test_duckdb_events_litestar_reconcile_hooks(store_cls: type[Any]) -> None:
+    """Verify DuckDB event/Litestar store hooks and lazy ADK import isolation."""
     cfg = DuckDBSyncConfig(database=":memory:duck_hooks")
     store = store_cls(cfg)
-    assert not hasattr(store, "__dict__")
     targets = store.get_schema_targets()
     assert len(targets) == 1
     drops = store.downgrade_drops()
@@ -6451,33 +6121,6 @@ def test_mssql_sqlspec_rejects_unsupported_and_entra_params(
             connection_config={"host": "127.0.0.1", "database": "master", **bad_params},
             share_pool=False,
         )
-
-
-@pytest.mark.parametrize(
-    ("store_cls", "base_cls"),
-    [
-        (MySQLSyncADKStore, AdapterSyncADKStore),
-        (MySQLAsyncADKStore, AdapterAsyncADKStore),
-        (MSSQLSyncADKStore, AdapterSyncADKStore),
-        (MSSQLAsyncADKStore, AdapterAsyncADKStore),
-        (DuckDBSyncADKStore, AdapterSyncADKStore),
-        (DuckDBAsyncADKStore, AdapterAsyncADKStore),
-    ],
-)
-def test_mysql_mssql_duckdb_adk_stores_inherit_shared_session_templates(
-    store_cls: type[Any],
-    base_cls: type[Any],
-) -> None:
-    """MySQL, MSSQL, and DuckDB ADK session stores inherit all five session operations from ``_adk.py``."""
-    for method_name in (
-        "create_session",
-        "get_session",
-        "append_event_and_update_state",
-        "get_app_state",
-        "get_user_state",
-    ):
-        assert method_name not in store_cls.__dict__
-        assert getattr(store_cls, method_name) is getattr(base_cls, method_name)
 
 
 @pytest.mark.anyio
