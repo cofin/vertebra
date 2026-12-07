@@ -43,8 +43,8 @@ sources:
 
 <!-- truth: start -->
 - `make review-route BASE=origin/main` maps modified files to owning areas and shards (covering all 13 PyO3 extensions under `[areas.pyo3-bridge]`).
-- `make lint` / `make lint-all` enforce `tsc --noEmit`, `pyright src/py/vertebra`, `tools/scripts/check_extras.py`, and fail-loud 13-extension `mypy.stubtest`; `make review-check` runs local agentic review validation on demand.
-- `make bench-check BASELINE=pre-refactor` enforces `<= 3%` throughput regression and `<= 5%` latency increase.
+- `make lint` / `make lint-all` enforce `bun run typecheck` (`tsc --noEmit` and `tsc -p tsconfig.test.json`), bare `pyright` (`src/py/vertebra` and `tools`), `tools/scripts/check_extras.py`, `tools/scripts/check_package_metadata.py`, and fail-loud 13-extension `mypy.stubtest`; `make review-check` runs local agentic review validation on demand.
+- `make bench-check BASELINE=pre-cleanup` runs `rs-bench` and enforces `<= 3%` throughput regression and `<= 5%` latency increase.
 - Every false-positive suppression is cataloged in `false-positive-suppressions.md` with concrete evidence.
 <!-- truth: end -->
 
@@ -58,15 +58,15 @@ The Vertebra agentic review system provides automated, manifest-driven static an
    - `areas.toml` defines area manifests, ownership patterns, shard paths, validation budgets, and static subagent tool lists (omitting runtime-only dynamic MCP multiplexer tools `call_mcp_tool`, `list_resources`, and `read_resource` from `.agents/agents/*.md` frontmatter so custom subagents launch cleanly against the static tool registry). `[areas.pyo3-bridge]` owns all 13 native extensions (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-mssql`, `vertebra-postgres`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-sqlite`, `vertebra-redis`, `vertebra-valkey`) and their `.pyi` stubs.
    - `make review-route BASE=origin/main` routes changed repository files to their designated area reviewers.
 2. **Review Execution, Static Type/Extras Gates, and Ledger Validation**:
-   - Area reviewers audit code against authoritative checklists (`RT-01..12`, `HTTP-01..12`, `FFI-01..10`, `PY-01..12`, etc.).
+   - Area reviewers audit code against authoritative checklists (`RT-01..12`, `HTTP-01..12`, `FFI-01..10`, `PY-01..14`, etc.).
    - `make review-check` enforces AST-level Python structural invariants in [`tools/scripts/review_setup/validator.py`](../../../../tools/scripts/review_setup/validator.py)[^src-tools-scripts-review-setup-py], including `PY-07` (clean domain naming without `Vertebra*`, `Native*`, `*VtbDialect`, or `X = Y` compatibility aliases) and `PY-08` (centralized `vertebra.typing` re-exports without `vertebra._typing` imports outside `typing.py` and `vertebra.utils.module_loader` usage).
-   - `make lint` and `make lint-all` ([`Makefile`](../../../../Makefile)[^src-makefile]) run `bunx tsc --noEmit` alongside Biome, `uv run --no-sync` across Ruff, Mypy, and `pyright src/py/vertebra`, bidirectional extras verification via [`tools/scripts/check_extras.py`](../../../../tools/scripts/check_extras.py)[^src-check-extras-py], fail-loud extension presence checks + `mypy.stubtest` across all 13 extensions, Rust `cargo fmt` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings`, and `make review-check`.
+   - `make lint` and `make lint-all` ([`Makefile`](../../../../Makefile)[^src-makefile]) compose `lint-ts`, `lint-py`, `stubtest`, and `lint-rs`: Biome + `bun run typecheck` (`tsc --noEmit` and `tsc -p tsconfig.test.json`), `uv run --no-sync` across Ruff, Mypy, and bare `pyright` (`src/py/vertebra` and `tools`), bidirectional extras verification via [`tools/scripts/check_extras.py`](../../../../tools/scripts/check_extras.py)[^src-check-extras-py], package metadata verification via `tools/scripts/check_package_metadata.py`, fail-loud extension presence checks + `mypy.stubtest` across all 13 extensions, and Rust `cargo fmt` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`.
    - Findings adhere to machine-validated Markdown ledgers checked via `uv run --no-sync python -m tools.scripts.review_setup ledger <path>`.
 3. **Benchmark Regression Gate**:
-   - `make rs-bench`: Runs Rust Criterion benchmarks.
+   - `make rs-bench`: Runs Rust Criterion benchmarks (`vertebra-core`, `vertebra-http`, `vertebra-postgres`).
    - `make bench-micro`: Measures hot-path primitive and warm import latencies.
-   - `make bench-baseline NAME=pre-refactor`: Records authoritative baseline metrics.
-   - `make bench-check BASELINE=pre-refactor`: Ensures zero regressions exceeding 3% throughput drop or 5% latency increase.
+   - `make bench-baseline NAME=pre-cleanup`: Runs `rs-bench` and records authoritative baseline metrics.
+   - `make bench-check BASELINE=pre-cleanup`: Runs `rs-bench` and ensures zero regressions exceeding 3% throughput drop or 5% latency increase.
 
 Provenance sources: [^src-review-core-references-areas-toml], [^src-tools-benchmarks-cli-py].
 

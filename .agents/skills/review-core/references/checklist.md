@@ -61,6 +61,8 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **PY-10**: Hot path: no `inspect.signature` per request, one loop wake per batch, no per-request `asyncio.create_task` unless the direct-drive path cannot apply. Verify: `_dispatch.py` and `_asgi/_runner.py`.
 - **PY-11**: Async code never blocks the loop (file/network/subprocess via anyio or thread offload); worker shutdown cancels and awaits tasks. Verify: `server/worker.py` shutdown paths.
 - **PY-12**: Public API changes update `__all__`, `.pyi` stubs, and knowledge `domains/` chapters in the same change. Verify: exports diff.
+- **PY-13**: Boundary-only validation (R1): validate only at untrusted boundaries (public API arguments, wire/protocol decode, FFI, optional imports, host-framework objects); never add redundant `isinstance`, `hasattr`, `getattr`-with-default, `callable`, or `inspect.isawaitable` re-checks on values produced by Vertebra code or declared in its stubs. Verify: `make lint-all` (Pyright `reportUnnecessary*`, Mypy `warn_unreachable` and `redundant-expr`) and diff inspection.
+- **PY-14**: No swallowed errors (R2): avoid blind `except Exception` or `contextlib.suppress(Exception)` around Vertebra code; narrow catches to concrete failure types, and where a boundary or cancellation-safe cleanup must catch broadly, log with traceback context or re-raise. Verify: `make lint-all` (Ruff `BLE001`, `S110`, `S112`) and diff inspection.
 
 ## TS: TypeScript client and bundler
 

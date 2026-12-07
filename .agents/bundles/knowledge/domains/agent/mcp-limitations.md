@@ -43,7 +43,7 @@ sources:
   resource: src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
   title: Background A2A webhook dispatcher
 - id: mcp-ts-client
-  resource: src/ts/vertebra-client/src/agent/index.ts::McpClient
+  resource: src/ts/vertebra-client/src/agent/mcp.ts::McpClient
   title: TypeScript MCP client and explicit session negotiation
 - id: mcp-identity
   resource: src/py/vertebra/agent/core/identity.py::MtlsIdentitySource
@@ -80,6 +80,6 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^mcp-sse]: `src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots.
 [^a2a-task-cache]: `src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore` — `SyncCacheStore`-backed A2A task store.
 [^a2a-push]: `src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher` — Background A2A webhook dispatcher.
-[^mcp-ts-client]: `src/ts/vertebra-client/src/agent/index.ts::McpClient` — Stateless MCP `2026-07-28` TypeScript client SDK.
+[^mcp-ts-client]: `src/ts/vertebra-client/src/agent/mcp.ts::McpClient` — Stateless MCP `2026-07-28` TypeScript client SDK.
 [^mcp-identity]: `src/py/vertebra/agent/core/identity.py::MtlsIdentitySource` — Immediate-peer proxy policy.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native` — Header-only native context forwarding.
