@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -30,6 +31,7 @@ from vertebra._vertebra import (
     encode_oracle_vector_f32,
     encode_pgvector_f32,
 )
+from vertebra._vertebra import AsyncGcpTokenCache as CoreAsyncGcpTokenCache
 from vertebra.db.adapters.bigquery import BigQueryEmbeddingPushdown
 from vertebra.db.adapters.oracle import OracleEmbeddingPushdown
 from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown
@@ -1344,3 +1346,27 @@ def test_vertex_embedder_microbatch_drain_starts_outside_queue_lock_under_eager_
     vectors = asyncio.run(run())
     assert [vector.dimensions for vector in vectors] == [4] * 6
     assert _LockProbingVertexEmbedder.lock_probes == [True, True]
+
+
+def test_google_embedder_uses_vertebra_gcp_token_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify VertexEmbedder resolves and caches CoreAsyncGcpTokenCache."""
+    adc_path = tmp_path / "embedder_adc.json"
+    adc_path.write_text(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+    embedder = VertexEmbedder("gemini-embedding-001", project="test-proj")
+    resolved_cache = embedder._ensure_token_cache()
+    assert isinstance(resolved_cache, CoreAsyncGcpTokenCache)
+    assert embedder._ensure_token_cache() is resolved_cache
