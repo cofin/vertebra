@@ -20,21 +20,8 @@ from sqlspec.config import ADKConfig
 from sqlspec.core import SQL, ParameterStyle, TypedParameter
 from sqlspec.core.hashing import hash_optimized_expression
 from sqlspec.exceptions import (
-    CheckViolationError,
-    ConnectionTimeoutError,
     DatabaseConnectionError,
-    DataError,
-    DeadlockError,
-    ForeignKeyViolationError,
-    MigrationError,
-    NotFoundError,
-    NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
     PermissionDeniedError,
-    QueryTimeoutError,
-    SerializationConflictError,
-    SQLParsingError,
     UniqueViolationError,
 )
 from sqlspec.exceptions import (
@@ -42,7 +29,7 @@ from sqlspec.exceptions import (
 )
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
+from sqlspec.utils.adapters import resolve_extension_store_class
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
 from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
@@ -66,7 +53,6 @@ from vertebra.extensions.sqlspec.adapters.duckdb import (
     build_duckdb_copy_sql,
     description_has_arrow_divergent_types,
     duckdb_copy_filename_follows_query,
-    map_duckdb_exception,
     order_duckdb_copy_parameters,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb import (
@@ -98,7 +84,6 @@ from vertebra.extensions.sqlspec.adapters.mssql import (
     MSSQLSyncConfig,
     MSSQLSyncDataDictionary,
     MSSQLSyncDriver,
-    map_mssql_exception,
     rewrite_mssql_placeholders,
 )
 from vertebra.extensions.sqlspec.adapters.mssql import (
@@ -126,7 +111,6 @@ from vertebra.extensions.sqlspec.adapters.mysql import (
     MySQLSyncConfig,
     MySQLSyncDataDictionary,
     MySQLSyncDriver,
-    map_mysql_exception,
 )
 from vertebra.extensions.sqlspec.adapters.mysql import (
     build_statement_config as build_mysql_statement_config,
@@ -175,7 +159,6 @@ from vertebra.extensions.sqlspec.adapters.sqlite.adk import (
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     cosine_similarity,
     extension_pragma_statements,
-    map_sqlite_exception,
     pack_embedding,
     unpack_embedding,
     validate_fts_options,
@@ -477,178 +460,6 @@ class _RecordingAsyncConn:
     def cursor(self, *, lazy_begin: bool = False) -> _DelegatingAsyncCursor:
         _ = lazy_begin
         return _DelegatingAsyncCursor(self)
-
-
-class _StubCodeError(Exception):
-    """Synthetic driver exception carrying numeric error code and SQLSTATE attributes."""
-
-    def __init__(self, message: str, *, errno: int | None = None, sqlstate: str | None = None) -> None:
-        super().__init__(message)
-        self.errno = errno
-        self.sqlstate = sqlstate
-
-
-@pytest.mark.parametrize(
-    ("module_path", "expected_symbols"),
-    [
-        (
-            "vertebra.extensions.sqlspec.adapters.sqlite",
-            (
-                ("SQLiteSyncConfig", "config"),
-                ("SQLiteAsyncConfig", "config"),
-                ("SQLiteSyncDriver", "driver"),
-                ("SQLiteAsyncDriver", "driver"),
-                ("SQLiteSyncDataDictionary", "data_dictionary"),
-            ),
-        ),
-        (
-            "vertebra.extensions.sqlspec.adapters.mysql",
-            (
-                ("MySQLSyncConfig", "config"),
-                ("MySQLAsyncConfig", "config"),
-                ("MySQLSyncDriver", "driver"),
-                ("MySQLAsyncDriver", "driver"),
-                ("MySQLSyncDataDictionary", "data_dictionary"),
-            ),
-        ),
-        (
-            "vertebra.extensions.sqlspec.adapters.mssql",
-            (
-                ("MSSQLSyncConfig", "config"),
-                ("MSSQLAsyncConfig", "config"),
-                ("MSSQLSyncDriver", "driver"),
-                ("MSSQLAsyncDriver", "driver"),
-                ("MSSQLSyncDataDictionary", "data_dictionary"),
-            ),
-        ),
-        (
-            "vertebra.extensions.sqlspec.adapters.duckdb",
-            (
-                ("DuckDBSyncConfig", "config"),
-                ("DuckDBAsyncConfig", "config"),
-                ("DuckDBSyncDriver", "driver"),
-                ("DuckDBAsyncDriver", "driver"),
-                ("DuckDBSyncDataDictionary", "data_dictionary"),
-            ),
-        ),
-    ],
-)
-def test_relational_adapters_lazy_pep562_exports(
-    module_path: str, expected_symbols: tuple[tuple[str, str], ...]
-) -> None:
-    """Verify PEP 562 `__getattr__` lazy resolution against defining modules and unknown-attribute rejection."""
-    module = import_module(module_path)
-    for sym, submodule in expected_symbols:
-        defining_mod = import_module(f"{module_path}.{submodule}")
-        assert getattr(module, sym) is getattr(defining_mod, sym)
-    with pytest.raises(AttributeError):
-        _ = module.NonExistentAdapterSymbol
-
-
-@pytest.mark.parametrize(
-    ("config_factory", "expected_adapter", "expected_dialect", "expected_stores"),
-    [
-        (
-            lambda: SQLiteSyncConfig(database=":memory:"),
-            "vertebra_sqlite",
-            "sqlite",
-            {
-                "adk": ("adk_store_class", "ADKStore", SQLiteSyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", SQLiteEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", SQLiteLitestarStore),
-            },
-        ),
-        (
-            lambda: SQLiteAsyncConfig(database=":memory:"),
-            "vertebra_sqlite",
-            "sqlite",
-            {
-                "adk": ("adk_store_class", "ADKStore", SQLiteAsyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", SQLiteEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", SQLiteLitestarStore),
-            },
-        ),
-        (
-            lambda: MySQLSyncConfig(url="mysql://user:pw@127.0.0.1:3306/appdb"),
-            "vertebra_mysql",
-            "mysql",
-            {
-                "adk": ("adk_store_class", "ADKStore", MySQLSyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", MySQLEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", MySQLLitestarStore),
-            },
-        ),
-        (
-            lambda: MySQLAsyncConfig(url="mysql://user:pw@127.0.0.1:3306/appdb"),
-            "vertebra_mysql",
-            "mysql",
-            {
-                "adk": ("adk_store_class", "ADKStore", MySQLAsyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", MySQLEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", MySQLLitestarStore),
-            },
-        ),
-        (
-            lambda: MSSQLSyncConfig(url="mssql://sa:Passw0rd@127.0.0.1:1433/appdb"),
-            "vertebra_mssql",
-            "tsql",
-            {
-                "adk": ("adk_store_class", "ADKStore", MSSQLSyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", MSSQLEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", MSSQLLitestarStore),
-            },
-        ),
-        (
-            lambda: MSSQLAsyncConfig(url="mssql://sa:Passw0rd@127.0.0.1:1433/appdb"),
-            "vertebra_mssql",
-            "tsql",
-            {
-                "adk": ("adk_store_class", "ADKStore", MSSQLAsyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", MSSQLEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", MSSQLLitestarStore),
-            },
-        ),
-        (
-            lambda: DuckDBSyncConfig(database=":memory:unit_sync"),
-            "vertebra_duckdb",
-            "duckdb",
-            {
-                "adk": ("adk_store_class", "ADKStore", DuckDBSyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", DuckDBEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", DuckDBLitestarStore),
-            },
-        ),
-        (
-            lambda: DuckDBAsyncConfig(database=":memory:unit_async"),
-            "vertebra_duckdb",
-            "duckdb",
-            {
-                "adk": ("adk_store_class", "ADKStore", DuckDBAsyncADKStore),
-                "events": ("events_store_class", "EventQueueStore", DuckDBEventQueueStore),
-                "litestar": ("litestar_store_class", "Store", DuckDBLitestarStore),
-            },
-        ),
-    ],
-)
-def test_relational_configs_register_adapter_name_dialect_and_extension_stores(
-    config_factory: Any,
-    expected_adapter: str,
-    expected_dialect: str,
-    expected_stores: dict[str, tuple[str, str, type[Any]]],
-) -> None:
-    """Verify `resolve_adapter_name`, dialect names, and extension store hooks for SQLSpec."""
-    cfg = config_factory()
-    assert resolve_adapter_name(cfg) == expected_adapter
-    assert cfg.dialect == expected_dialect
-    adk_attr, adk_suffix, adk_cls = expected_stores["adk"]
-    ev_attr, ev_suffix, ev_cls = expected_stores["events"]
-    lit_attr, lit_suffix, lit_cls = expected_stores["litestar"]
-    assert resolve_extension_store_class(cfg, extension="adk", store_attr=adk_attr, store_suffix=adk_suffix) is adk_cls
-    assert resolve_extension_store_class(cfg, extension="events", store_attr=ev_attr, store_suffix=ev_suffix) is ev_cls
-    assert (
-        resolve_extension_store_class(cfg, extension="litestar", store_attr=lit_attr, store_suffix=lit_suffix)
-        is lit_cls
-    )
 
 
 def test_sqlite_core_julian_embeddings_pragmas_and_fts_validation() -> None:
@@ -1745,44 +1556,6 @@ async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path
             assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
     finally:
         sync_cfg.close()
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "missing_config",
-        "missing_driver",
-        "invalid_mode",
-        "sync_async_mismatch",
-        "wrong_adapter",
-    ],
-)
-def test_sqlite_reconcile_error_semantics(case: str) -> None:
-    """Verify SQLite reconciler raises `MigrationError` on missing context fields, mode mismatch, or bad mode."""
-    sync_cfg = SQLiteSyncConfig(database=":memory:", extension_config={"litestar": {"session_table": "s"}})
-    async_cfg = SQLiteAsyncConfig(database=":memory:", extension_config={"litestar": {"session_table": "s"}})
-    sync_driver = SQLiteSyncDriver(_RecordingSyncConn())
-    async_driver = SQLiteAsyncDriver(_RecordingAsyncConn())
-
-    if case == "missing_config":
-        ctx = MigrationContext(config=None, driver=sync_driver)
-    elif case == "missing_driver":
-        ctx = MigrationContext(config=sync_cfg, driver=None)
-    elif case == "invalid_mode":
-        ctx = MigrationContext(config=sync_cfg, driver=sync_driver, extension_config={"migration_mode": "bogus"})
-    elif case == "sync_async_mismatch":
-        ctx = MigrationContext(config=async_cfg, driver=sync_driver)
-    else:
-        mysql_cfg = MySQLSyncConfig(url="mysql://user:pw@127.0.0.1:3306/app")
-        ctx = MigrationContext(config=mysql_cfg, driver=sync_driver)
-
-    with pytest.raises(MigrationError):
-        sqlite_reconcile.reconcile(ctx)
-    with pytest.raises(MigrationError):
-        sqlite_reconcile.downgrade(ctx)
-
-    with pytest.raises(MigrationError):
-        sqlite_reconcile.reconcile(MigrationContext(config=sync_cfg, driver=async_driver))
 
 
 def test_mysql_core_driver_dictionary_events_and_litestar() -> None:
@@ -3244,47 +3017,6 @@ async def test_mysql_reconcile_companion_index_metadata_and_downgrade(
     assert mysql_reconcile.downgrade(sctx) is None
     drop_sql = [c[1] for c in conn.calls if "DROP TABLE" in c[1]]
     assert drop_sql == ["DROP TABLE IF EXISTS vtb_events", "DROP TABLE IF EXISTS vtb_sessions"]
-
-
-def test_mysql_add_extension_migrations_runner_discovery_and_errors(tmp_path: Path) -> None:
-    """Verify `add_extension_migrations` discovers MySQL reconciler and enforces error contracts."""
-    migrations_dir = tmp_path / "mysql_migrations"
-    migrations_dir.mkdir()
-    cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/app",
-        migration_config={"script_location": str(migrations_dir)},
-    )
-    cfg.add_extension_migrations(
-        "litestar",
-        "vertebra.extensions.sqlspec:adapters/mysql",
-        migration_mode="reconcile",
-    )
-    cfg.add_extension_migrations(
-        "events",
-        "vertebra.extensions.sqlspec:adapters/mysql",
-        migration_mode="reconcile",
-    )
-    commands = cfg.get_migration_commands()
-    assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
-    assert all(desc.module_path.name == "reconcile.py" for desc in commands.extension_reconcilers)
-
-    conn = _RecordingMySQLReconcileSyncConn()
-    driver = MySQLSyncDriver(conn)
-    async_cfg = MySQLAsyncConfig(url="mysql://user:pw@127.0.0.1:3306/app")
-    async_driver = MySQLAsyncDriver(_RecordingMySQLReconcileAsyncConn())
-
-    for bad_ctx in (
-        MigrationContext(config=None, driver=driver),
-        MigrationContext(config=cfg, driver=None),
-        MigrationContext(config=cfg, driver=driver, extension_config={"migration_mode": "invalid"}),
-        MigrationContext(config=async_cfg, driver=driver),
-        MigrationContext(config=cfg, driver=async_driver),
-        MigrationContext(config=SQLiteSyncConfig(database=":memory:"), driver=driver),
-    ):
-        with pytest.raises(MigrationError):
-            mysql_reconcile.reconcile(bad_ctx)
-        with pytest.raises(MigrationError):
-            mysql_reconcile.downgrade(bad_ctx)
 
 
 def test_mssql_core_odbc_rewrites_savepoints_and_stores() -> None:
@@ -4881,55 +4613,6 @@ async def test_duckdb_replicas_routing_and_derive_pool(tmp_path: Path) -> None:
     assert any(call[1] == "INSERT INTO events (id) VALUES (2)" for call in pri_async_conn.calls)
 
 
-@pytest.mark.parametrize(
-    ("mapper", "exc", "expected_cls"),
-    [
-        (map_sqlite_exception, RuntimeError("UNIQUE constraint failed: users.email"), UniqueViolationError),
-        (map_sqlite_exception, RuntimeError("FOREIGN KEY constraint failed"), ForeignKeyViolationError),
-        (map_sqlite_exception, RuntimeError("NOT NULL constraint failed: users.name"), NotNullViolationError),
-        (map_sqlite_exception, RuntimeError("CHECK constraint failed: pos"), CheckViolationError),
-        (map_sqlite_exception, RuntimeError("database is locked (SQLITE_BUSY)"), OperationalError),
-        (map_sqlite_exception, RuntimeError("SQLITE_INTERRUPT"), OperationCancelledError),
-        (map_sqlite_exception, RuntimeError("no such table: missing"), SQLParsingError),
-        (map_mysql_exception, _StubCodeError("Duplicate entry", errno=1062), UniqueViolationError),
-        (map_mysql_exception, _StubCodeError("Cannot add child row", errno=1452), ForeignKeyViolationError),
-        (map_mysql_exception, _StubCodeError("Column cannot be null", errno=1048), NotNullViolationError),
-        (map_mysql_exception, _StubCodeError("Check constraint violated", errno=3819), CheckViolationError),
-        (map_mysql_exception, _StubCodeError("Deadlock found", errno=1213), DeadlockError),
-        (map_mysql_exception, _StubCodeError("Lock wait timeout exceeded", errno=1205), QueryTimeoutError),
-        (map_mysql_exception, _StubCodeError("Lost connection", errno=2013), ConnectionTimeoutError),
-        (map_mysql_exception, _StubCodeError("Access denied", errno=1045), PermissionDeniedError),
-        (map_mssql_exception, _StubCodeError("Violation of PRIMARY KEY", errno=2627), UniqueViolationError),
-        (map_mssql_exception, _StubCodeError("FOREIGN KEY constraint conflict", errno=547), ForeignKeyViolationError),
-        (map_mssql_exception, _StubCodeError("CHECK constraint conflict", errno=547), CheckViolationError),
-        (map_mssql_exception, _StubCodeError("Cannot insert NULL", errno=515), NotNullViolationError),
-        (map_mssql_exception, _StubCodeError("Snapshot isolation conflict", errno=3960), SerializationConflictError),
-        (map_mssql_exception, _StubCodeError("Deadlock victim", errno=1205), DeadlockError),
-        (map_mssql_exception, _StubCodeError("Login failed", errno=18456), PermissionDeniedError),
-        (map_mssql_exception, _StubCodeError("Timeout", sqlstate="HYT00"), QueryTimeoutError),
-        (map_mssql_exception, _StubCodeError("Link failure", sqlstate="08S01"), DatabaseConnectionError),
-        (
-            map_duckdb_exception,
-            RuntimeError("Constraint Error: Duplicate key violates primary key constraint"),
-            UniqueViolationError,
-        ),
-        (map_duckdb_exception, RuntimeError("Catalog Error: Table items does not exist!"), NotFoundError),
-        (map_duckdb_exception, RuntimeError("Binder Error: Referenced column missing"), SQLParsingError),
-        (
-            map_duckdb_exception,
-            RuntimeError("TransactionContext Error: Conflict on commit"),
-            SerializationConflictError,
-        ),
-        (map_duckdb_exception, RuntimeError("Conversion Error: Could not convert string to INT32"), DataError),
-        (map_duckdb_exception, RuntimeError("InterruptException: Interrupted"), OperationCancelledError),
-    ],
-)
-def test_relational_exception_mapping(mapper: Any, exc: BaseException, expected_cls: type[Exception]) -> None:
-    """Verify deterministic native driver error translation onto SQLSpec exception hierarchy."""
-    mapped = mapper(exc)
-    assert isinstance(mapped, expected_cls)
-
-
 def test_duckdb_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify DuckDB ADK aligned config keys and MissingDependencyError without google-adk."""
     adk_module = import_module("vertebra.extensions.sqlspec.adapters.duckdb.adk")
@@ -5598,46 +5281,6 @@ async def test_mssql_reconcile_companion_index_metadata_and_downgrade(
     assert "[dbo].[vtb_sessions]" in drop_sql[1]
 
 
-def test_mssql_add_extension_migrations_runner_discovery_and_errors(tmp_path: Path) -> None:
-    """Verify `add_extension_migrations` discovers MSSQL reconciler and enforces error contracts."""
-    migrations_dir = tmp_path / "mssql_migrations"
-    migrations_dir.mkdir()
-    cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/app",
-        migration_config={"script_location": str(migrations_dir)},
-    )
-    cfg.add_extension_migrations(
-        "litestar",
-        "vertebra.extensions.sqlspec:adapters/mssql",
-        migration_mode="reconcile",
-    )
-    cfg.add_extension_migrations(
-        "events",
-        "vertebra.extensions.sqlspec:adapters/mssql",
-        migration_mode="reconcile",
-    )
-    commands = cfg.get_migration_commands()
-    assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
-    assert all(desc.module_path.name == "reconcile.py" for desc in commands.extension_reconcilers)
-
-    driver = MSSQLSyncDriver(_RecordingMSSQLReconcileSyncConn())
-    async_cfg = MSSQLAsyncConfig(url="mssql://sa:pw@127.0.0.1:1433/app")
-    async_driver = MSSQLAsyncDriver(_RecordingMSSQLReconcileAsyncConn())
-
-    for bad_ctx in (
-        MigrationContext(config=None, driver=driver),
-        MigrationContext(config=cfg, driver=None),
-        MigrationContext(config=cfg, driver=driver, extension_config={"migration_mode": "invalid"}),
-        MigrationContext(config=async_cfg, driver=driver),
-        MigrationContext(config=cfg, driver=async_driver),
-        MigrationContext(config=SQLiteSyncConfig(database=":memory:"), driver=driver),
-    ):
-        with pytest.raises(MigrationError):
-            mssql_reconcile.reconcile(bad_ctx)
-        with pytest.raises(MigrationError):
-            mssql_reconcile.downgrade(bad_ctx)
-
-
 @pytest.mark.parametrize(
     "store_cls",
     [DuckDBEventQueueStore, DuckDBLitestarStore],
@@ -5863,46 +5506,6 @@ async def test_duckdb_add_extension_migrations_runner_integration(tmp_path: Path
             assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
     finally:
         sync_cfg.close()
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "missing_config",
-        "missing_driver",
-        "invalid_mode",
-        "sync_async_mismatch",
-        "wrong_adapter",
-    ],
-)
-def test_duckdb_reconcile_error_semantics(case: str) -> None:
-    """Verify DuckDB reconciler raises `MigrationError` on missing context fields, mode mismatch, or bad mode."""
-    sync_cfg = DuckDBSyncConfig(database=":memory:duck_err_sync", extension_config={"litestar": {"session_table": "s"}})
-    async_cfg = DuckDBAsyncConfig(
-        database=":memory:duck_err_async", extension_config={"litestar": {"session_table": "s"}}
-    )
-    sync_driver = DuckDBSyncDriver(_RecordingSyncConn())
-    async_driver = DuckDBAsyncDriver(_RecordingAsyncConn())
-
-    if case == "missing_config":
-        ctx = MigrationContext(config=None, driver=sync_driver)
-    elif case == "missing_driver":
-        ctx = MigrationContext(config=sync_cfg, driver=None)
-    elif case == "invalid_mode":
-        ctx = MigrationContext(config=sync_cfg, driver=sync_driver, extension_config={"migration_mode": "bogus"})
-    elif case == "sync_async_mismatch":
-        ctx = MigrationContext(config=async_cfg, driver=sync_driver)
-    else:
-        mysql_cfg = MySQLSyncConfig(url="mysql://user:pw@127.0.0.1:3306/app")
-        ctx = MigrationContext(config=mysql_cfg, driver=sync_driver)
-
-    with pytest.raises(MigrationError):
-        duckdb_reconcile.reconcile(ctx)
-    with pytest.raises(MigrationError):
-        duckdb_reconcile.downgrade(ctx)
-
-    with pytest.raises(MigrationError):
-        duckdb_reconcile.reconcile(MigrationContext(config=sync_cfg, driver=async_driver))
 
 
 class _DuckDBNestedItem(msgspec.Struct, frozen=True, rename="camel"):

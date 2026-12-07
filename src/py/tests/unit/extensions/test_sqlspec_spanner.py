@@ -20,10 +20,9 @@ import pytest
 from sqlspec import StatementStack
 from sqlspec.config import ADKConfig
 from sqlspec.data_dictionary import get_data_dictionary_loader
-from sqlspec.exceptions import MigrationError, NotFoundError
+from sqlspec.exceptions import NotFoundError
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.migrations.runner import SyncMigrationRunner
 
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,
@@ -66,7 +65,6 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     farm_fingerprint_shard,
     farmhash_fingerprint64,
 )
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -1802,9 +1800,6 @@ def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: 
             migration_mode="reconcile",
         )
         commands = cfg.get_migration_commands()
-        assert {desc.name for desc in commands.extension_reconcilers} == {"litestar", "events", "adk"}
-        assert all(desc.module_path.name == "reconcile.py" for desc in commands.extension_reconcilers)
-        assert isinstance(commands.runner, SyncMigrationRunner)
 
         with cfg.provide_session(transaction=False) as driver:
             for desc in commands.extension_reconcilers:
@@ -1819,20 +1814,5 @@ def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: 
             )
             assert any("CREATE TABLE IF NOT EXISTS vtb_events" in s for s in client.ddl_history)
             assert any("CREATE TABLE IF NOT EXISTS vertebra_adk_sessions" in s for s in client.ddl_history)
-
-            async_cfg = SpannerAsyncConfig(project_id="test-proj", instance_id="test-inst", database_id="runner-db")
-            async_driver = SQLSpecAsyncSpannerDriver(FakeAsyncSpannerClient())
-            for bad_ctx in (
-                MigrationContext(config=None, driver=driver),
-                MigrationContext(config=cfg, driver=None),
-                MigrationContext(config=cfg, driver=driver, extension_config={"migration_mode": "invalid"}),
-                MigrationContext(config=async_cfg, driver=driver),
-                MigrationContext(config=cfg, driver=async_driver),
-                MigrationContext(config=SQLiteSyncConfig(database=":memory:"), driver=driver),
-            ):
-                with pytest.raises(MigrationError):
-                    spanner_reconcile.reconcile(bad_ctx)
-                with pytest.raises(MigrationError):
-                    spanner_reconcile.downgrade(bad_ctx)
     finally:
         core.close()

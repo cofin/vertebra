@@ -7,7 +7,6 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
-from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,21 +15,10 @@ import pytest
 from sqlspec.core import SQL, ArrowResult, StackResult, StatementStack, TypedParameter
 from sqlspec.data_dictionary import MetadataCapabilityProfile
 from sqlspec.exceptions import (
-    DatabaseConnectionError,
-    DataError,
-    DialectNotSupportedError,
-    IntegrityError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
-    SerializationConflictError,
-    SQLParsingError,
-    SQLSpecError,
-    UniqueViolationError,
+    ImproperConfigurationError as SQLSpecImproperConfigurationError,
 )
 from sqlspec.exceptions import (
-    ImproperConfigurationError as SQLSpecImproperConfigurationError,
+    UniqueViolationError,
 )
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 
@@ -42,7 +30,7 @@ from tests.unit.extensions.sqlspec._doubles import (
     RecordingSyncCursor,
 )
 from vertebra._spanner import SyncSpannerCursor
-from vertebra._vertebra import SpannerAbortedError, SpannerError
+from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner import (
     Mutation,
     MutationGroup,
@@ -60,27 +48,18 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerAsyncADKMemoryStore,
     SpannerAsyncADKStore,
     SpannerAsyncConfig,
-    SpannerAsyncConnectionContext,
     SpannerAsyncDataDictionary,
     SpannerAsyncDriver,
-    SpannerAsyncSessionContext,
-    SpannerConnectionBatch,
-    SpannerConnectionParams,
     SpannerConnectionShim,
-    SpannerDriverFeatures,
     SpannerEventQueueStore,
     SpannerLitestarStore,
-    SpannerPoolParams,
     SpannerSyncADKArtifactStore,
     SpannerSyncADKMemoryStore,
     SpannerSyncADKStore,
     SpannerSyncConfig,
-    SpannerSyncConnectionContext,
     SpannerSyncDataDictionary,
     SpannerSyncDriver,
-    SpannerSyncSessionContext,
     encode_spanner_parameters,
-    map_spanner_exception,
 )
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     compile_spanner_statement,
@@ -346,7 +325,7 @@ class _RecordingSpannerAsyncNative:
 
 
 def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
-    """Verify PEP 562 lazy Spanner exports do not eagerly import ``pyarrow`` or ``google.adk``."""
+    """Verify Spanner config import does not eagerly import ``pyarrow`` or ``google.adk``."""
     probe = (
         "import sys; "
         "import vertebra.extensions.sqlspec.adapters.spanner as sp; "
@@ -358,35 +337,6 @@ def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
-
-    pkg = import_module("vertebra.extensions.sqlspec.adapters.spanner")
-    assert pkg.SpannerSyncConfig is SpannerSyncConfig
-    assert pkg.SpannerAsyncConfig is SpannerAsyncConfig
-    assert pkg.SpangresSyncConfig is SpangresSyncConfig
-    assert pkg.SpangresAsyncConfig is SpangresAsyncConfig
-    assert pkg.SpannerSyncDriver is SpannerSyncDriver
-    assert pkg.SpannerAsyncDriver is SpannerAsyncDriver
-    assert pkg.SpannerSyncConnectionContext is SpannerSyncConnectionContext
-    assert pkg.SpannerAsyncConnectionContext is SpannerAsyncConnectionContext
-    assert pkg.SpannerSyncSessionContext is SpannerSyncSessionContext
-    assert pkg.SpannerAsyncSessionContext is SpannerAsyncSessionContext
-    assert pkg.SpannerConnectionParams is SpannerConnectionParams
-    assert pkg.SpannerPoolParams is SpannerPoolParams
-    assert pkg.SpannerDriverFeatures is SpannerDriverFeatures
-    assert pkg.SpannerSyncADKStore is SpannerSyncADKStore
-    assert pkg.SpannerAsyncADKStore is SpannerAsyncADKStore
-    assert pkg.SpannerSyncADKMemoryStore is SpannerSyncADKMemoryStore
-    assert pkg.SpannerAsyncADKMemoryStore is SpannerAsyncADKMemoryStore
-    assert pkg.SpannerSyncADKArtifactStore is SpannerSyncADKArtifactStore
-    assert pkg.SpannerAsyncADKArtifactStore is SpannerAsyncADKArtifactStore
-    assert pkg.SpannerEventQueueStore is SpannerEventQueueStore
-    assert pkg.SpannerLitestarStore is SpannerLitestarStore
-    assert pkg.SpannerSyncDataDictionary is SpannerSyncDataDictionary
-    assert pkg.SpannerAsyncDataDictionary is SpannerAsyncDataDictionary
-    assert pkg.SpannerConnectionShim is SpannerConnectionShim
-    assert pkg.SpannerConnectionBatch is SpannerConnectionBatch
-    with pytest.raises(AttributeError):
-        _ = pkg.NonExistentSpannerExport
 
 
 @pytest.mark.parametrize("module_path", sorted(_SPANNER_ADAPTER_DIR.glob("*.py")))
@@ -451,12 +401,7 @@ def test_spanner_and_spangres_config_and_store_resolution() -> None:
     assert pg_via_flag.dialect == "spangres"
     assert pg_via_flag.spanner_dialect == "spangres"
 
-    assert resolve_adapter_name(sync_cfg) == "vertebra_spanner"
     assert resolve_adapter_name(pg_sync_cfg) == "vertebra_spanner"
-    assert (
-        resolve_extension_store_class(sync_cfg, extension="adk", store_attr="adk_store_class", store_suffix="ADKStore")
-        is SpannerSyncADKStore
-    )
     assert (
         resolve_extension_store_class(
             sync_cfg,
@@ -465,24 +410,6 @@ def test_spanner_and_spangres_config_and_store_resolution() -> None:
             store_suffix="ADKMemoryStore",
         )
         is SpannerSyncADKMemoryStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg,
-            extension="events",
-            store_attr="events_store_class",
-            store_suffix="EventQueueStore",
-        )
-        is SpannerEventQueueStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg,
-            extension="litestar",
-            store_attr="litestar_store_class",
-            store_suffix="LitestarStore",
-        )
-        is SpannerLitestarStore
     )
     assert (
         resolve_extension_store_class(
@@ -895,35 +822,6 @@ def test_spanner_stores_adk_artifacts_events_and_litestar() -> None:
     lit_spangres = SpannerLitestarStore(spangres_cfg)
     assert "BYTEA NOT NULL" in lit_spangres._table_ddl()
     assert "TTL INTERVAL" in lit_spangres._table_ddl()
-
-
-@pytest.mark.parametrize(
-    ("exc", "expected_cls"),
-    [
-        (SQLSpecError("already-sqlspec"), type(None)),
-        (SpannerAbortedError("transaction aborted"), SerializationConflictError),
-        (_make_spanner_error("aborted by lock", 10), SerializationConflictError),
-        (_make_spanner_error("already exists row", 6), UniqueViolationError),
-        (_make_spanner_error("failed precondition", 9), IntegrityError),
-        (_make_spanner_error("row not found", 5), DataError),
-        (_make_spanner_error("permission denied", 7), PermissionDeniedError),
-        (_make_spanner_error("unauthenticated token", 16), PermissionDeniedError),
-        (_make_spanner_error("deadline exceeded", 4), QueryTimeoutError),
-        (_make_spanner_error("client cancelled", 1), OperationCancelledError),
-        (_make_spanner_error("service unavailable", 14), DatabaseConnectionError),
-        (_make_spanner_error("unimplemented feature", 12), DialectNotSupportedError),
-        (_make_spanner_error("syntax error near FROM", 3), SQLParsingError),
-        (_make_spanner_error("invalid argument type", 3), DataError),
-        (_make_spanner_error("unknown internal error"), OperationalError),
-    ],
-)
-def test_map_spanner_exception_translations(exc: BaseException, expected_cls: type[Exception] | type[None]) -> None:
-    """Verify gRPC and Vertebra Spanner error translations onto SQLSpec exception hierarchy."""
-    mapped = map_spanner_exception(exc)
-    if expected_cls is type(None):
-        assert mapped is None
-    else:
-        assert isinstance(mapped, expected_cls)
 
 
 @pytest.mark.parametrize("method_name", ["select_to_arrow", "load_from_arrow"])

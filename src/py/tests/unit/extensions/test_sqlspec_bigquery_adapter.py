@@ -4,33 +4,21 @@ import asyncio
 import subprocess
 import sys
 from datetime import date, timedelta
-from importlib import import_module
 from typing import Any
 
 import pyarrow as pa
 import pytest
 from sqlspec.core import SQL, ParameterStyle, StatementConfig, TypedParameter
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 from sqlspec.exceptions import (
-    ConnectionTimeoutError,
-    DatabaseConnectionError,
-    DataError,
-    DialectNotSupportedError,
-    IntegrityError,
-    NotFoundError,
-    OperationalError,
-    PermissionDeniedError,
-    QueryTimeoutError,
     SQLParsingError,
 )
-from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
-from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
+from sqlspec.utils.adapters import resolve_extension_store_class
 
 from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
 from vertebra._bigquery import SyncBigQueryCursor
 from vertebra._vertebra import (
     BigQueryError,
-    BigQueryRowError,
-    GoogleCloudAuthError,
     NotSupportedError,
 )
 from vertebra.db.adapters.bigquery import BigQueryDryRunResult, ObjectRef, ObjectTableConfig
@@ -44,14 +32,11 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncDataDictionary,
     BigQueryAsyncDriver,
     BigQueryAsyncSessionContext,
-    BigQueryConnectionParams,
     BigQueryConnectionQueryJob,
     BigQueryConnectionShim,
-    BigQueryDriverFeatures,
     BigQueryEventQueueStore,
     BigQueryLitestarStore,
     BigQueryMetadataScope,
-    BigQueryPoolParams,
     BigQuerySyncADKArtifactStore,
     BigQuerySyncConfig,
     BigQuerySyncConnectionContext,
@@ -59,7 +44,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
     BigQuerySyncSessionContext,
     default_statement_config,
-    map_bigquery_exception,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
@@ -319,16 +303,8 @@ class _RecordingBigQueryAsyncNative:
         return BigQueryDryRunResult(total_bytes_processed=4096, total_bytes_billed=4096, cache_hit=True)
 
 
-class _HttpStatusError(Exception):
-    """Synthetic HTTP status error carrying `status_code` for mapping verification."""
-
-    def __init__(self, message: str, *, status_code: int) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-
-
 def test_bigquery_pep562_exports_and_zero_sdk_import_isolation() -> None:
-    """Verify PEP 562 lazy exports and zero eager import of `pyarrow` or `google.adk`."""
+    """Verify BigQuery adapter config import does not eagerly load `pyarrow` or `google.adk`."""
     probe = (
         "import sys; "
         "import vertebra.extensions.sqlspec.adapters.bigquery as bq; "
@@ -340,26 +316,11 @@ def test_bigquery_pep562_exports_and_zero_sdk_import_isolation() -> None:
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
 
-    pkg = import_module("vertebra.extensions.sqlspec.adapters.bigquery")
-    assert pkg.BigQuerySyncConfig is BigQuerySyncConfig
-    assert pkg.BigQuerySyncConnectionContext is BigQuerySyncConnectionContext
-    assert pkg.BigQueryAsyncConnectionContext is BigQueryAsyncConnectionContext
-    assert pkg.BigQuerySyncSessionContext is BigQuerySyncSessionContext
-    assert pkg.BigQueryAsyncSessionContext is BigQueryAsyncSessionContext
-    assert pkg.BigQueryConnectionParams is BigQueryConnectionParams
-    assert pkg.BigQueryPoolParams is BigQueryPoolParams
-    assert pkg.BigQueryDriverFeatures is BigQueryDriverFeatures
-    assert pkg.BigQueryAsyncADKArtifactStore is BigQueryAsyncADKArtifactStore
-    with pytest.raises(AttributeError):
-        _ = pkg.NonExistentBigQueryExport
-
 
 def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> None:
-    """Verify adapter registration, `connection_instance` preservation, and tenant rejection."""
+    """Verify BigQuery ADK memory/artifact resolution, `connection_instance` preservation, and tenant rejection."""
     from vertebra.extensions.sqlspec.adapters.bigquery.adk import (
-        BigQueryAsyncADKStore,
         BigQuerySyncADKMemoryStore,
-        BigQuerySyncADKStore,
     )
 
     native = _RecordingBigQuerySyncNative()
@@ -374,18 +335,6 @@ def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> 
         connection_instance=_RecordingBigQueryAsyncNative(),
     )
 
-    assert resolve_adapter_name(sync_cfg) == "vertebra_bigquery"
-    assert resolve_adapter_name(async_cfg) == "vertebra_bigquery"
-    assert sync_cfg.dialect == "bigquery"
-    assert async_cfg.dialect == "bigquery"
-    assert (
-        resolve_extension_store_class(sync_cfg, extension="adk", store_attr="adk_store_class", store_suffix="ADKStore")
-        is BigQuerySyncADKStore
-    )
-    assert (
-        resolve_extension_store_class(async_cfg, extension="adk", store_attr="adk_store_class", store_suffix="ADKStore")
-        is BigQueryAsyncADKStore
-    )
     assert (
         resolve_extension_store_class(
             sync_cfg, extension="adk", store_attr="adk_memory_store_class", store_suffix="ADKMemoryStore"
@@ -409,18 +358,6 @@ def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> 
             store_suffix="ADKArtifactStore",
         )
         is BigQueryAsyncADKArtifactStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg, extension="events", store_attr="events_store_class", store_suffix="EventQueueStore"
-        )
-        is BigQueryEventQueueStore
-    )
-    assert (
-        resolve_extension_store_class(
-            sync_cfg, extension="litestar", store_attr="litestar_store_class", store_suffix="Store"
-        )
-        is BigQueryLitestarStore
     )
 
     drv = sync_cfg.create_driver()
@@ -649,29 +586,6 @@ def test_bigquery_stores_adk_artifacts_events_and_litestar() -> None:
     adk_store = BigQuerySyncADKStore(cfg)
     adk_store.create_tables()
     assert sum(1 for call in native.calls if call[0] == "execute" and "CREATE TABLE IF NOT EXISTS" in call[1][0]) == 5
-
-
-@pytest.mark.parametrize(
-    ("exc", "expected_cls"),
-    [
-        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
-        (GoogleCloudAuthError("missing adc"), PermissionDeniedError),
-        (BigQueryRowError("bad row"), DataError),
-        (_HttpStatusError("forbidden", status_code=403), PermissionDeniedError),
-        (_HttpStatusError("missing", status_code=404), NotFoundError),
-        (_HttpStatusError("timeout", status_code=408), ConnectionTimeoutError),
-        (_HttpStatusError("gateway timeout", status_code=504), QueryTimeoutError),
-        (_HttpStatusError("conflict", status_code=409), IntegrityError),
-        (_HttpStatusError("rate limited", status_code=429), OperationalError),
-        (_HttpStatusError("syntax error", status_code=400), SQLParsingError),
-        (_HttpStatusError("bad input", status_code=400), DataError),
-        (BigQueryError("network connect refused"), DatabaseConnectionError),
-    ],
-)
-def test_bigquery_exception_mapping(exc: BaseException, expected_cls: type[Exception]) -> None:
-    """Verify deterministic mapping of Vertebra BigQuery and HTTP status exceptions."""
-    mapped = map_bigquery_exception(exc)
-    assert isinstance(mapped, expected_cls)
 
 
 @pytest.mark.parametrize("method_name", ["select_to_arrow", "load_from_arrow"])

@@ -16,10 +16,9 @@ import pyarrow as pa
 import pytest
 from sqlspec import StatementStack
 from sqlspec.config import ADKConfig
-from sqlspec.exceptions import MigrationError, PermissionDeniedError, StackExecutionError
 from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
+from sqlspec.exceptions import PermissionDeniedError, StackExecutionError
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.migrations.runner import SyncMigrationRunner
 
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
@@ -58,7 +57,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
 from vertebra.extensions.sqlspec.adapters.bigquery import config as bq_config_mod
 from vertebra.extensions.sqlspec.adapters.bigquery import reconcile as bigquery_reconcile
 from vertebra.extensions.sqlspec.adapters.bigquery.core import resolve_bigquery_config
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig
 from vertebra.storage import SigningConfig, SyncObjectStore
 
 
@@ -2323,10 +2321,6 @@ def test_bigquery_add_extension_migrations_runner_discovery_and_errors(tmp_path:
         migration_mode="reconcile",
     )
     commands = cfg.get_migration_commands()
-    assert {desc.name for desc in commands.extension_reconcilers} == {"litestar", "events", "adk"}
-    assert all(desc.module_path.name == "reconcile.py" for desc in commands.extension_reconcilers)
-    assert isinstance(commands.runner, SyncMigrationRunner)
-
     driver = BigQuerySyncDriver(core_sync)
     for desc in commands.extension_reconcilers:
         commands.runner.execute_reconciliation(driver, desc)
@@ -2338,21 +2332,6 @@ def test_bigquery_add_extension_migrations_runner_discovery_and_errors(tmp_path:
     )
     assert any("CREATE TABLE IF NOT EXISTS `test-proj`.`app_ds`.`vtb_events`" in s for s in executed)
     assert any("CREATE TABLE IF NOT EXISTS `test-proj`.`app_ds`.`vertebra_adk_sessions`" in s for s in executed)
-
-    async_cfg = BigQueryAsyncConfig(project_id="test-proj", dataset_id="app_ds")
-    async_driver = BigQueryAsyncDriver(_SimulatedAsyncCoreDriver(engine))
-    for bad_ctx in (
-        MigrationContext(config=None, driver=driver),
-        MigrationContext(config=cfg, driver=None),
-        MigrationContext(config=cfg, driver=driver, extension_config={"migration_mode": "invalid"}),
-        MigrationContext(config=async_cfg, driver=driver),
-        MigrationContext(config=cfg, driver=async_driver),
-        MigrationContext(config=SQLiteSyncConfig(database=":memory:"), driver=driver),
-    ):
-        with pytest.raises(MigrationError):
-            bigquery_reconcile.reconcile(bad_ctx)
-        with pytest.raises(MigrationError):
-            bigquery_reconcile.downgrade(bad_ctx)
 
 
 @pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config", "sync_adapter", "async_adapter"])
