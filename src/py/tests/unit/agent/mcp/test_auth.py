@@ -15,7 +15,7 @@ from litestar import Litestar
 from litestar.testing import AsyncTestClient
 
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
-from tests.unit.agent.test_mcp_native_mount import NativeRoutes, stateless
+from tests.unit.agent.mcp._native_doubles import NativeRoutes, stateless
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import CallerIdentity
 from vertebra.agent.mcp.auth import (

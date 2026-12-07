@@ -7,6 +7,7 @@ from contextlib import aclosing
 import pytest
 from a2a.server.context import ServerCallContext
 from a2a.types import a2a_pb2 as proto
+from a2a.utils import errors as a2a_errors
 from a2a.utils.errors import (
     ContentTypeNotSupportedError,
     ExtensionSupportRequiredError,
@@ -37,12 +38,13 @@ from vertebra.agent.a2a.sdk import (
     A2ABindingsConfig,
     A2ACall,
     A2ARequestHandler,
+    _validate_a2a_version_headers,
     build_agent_card,
     serialize_push_event,
 )
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.a2a.signing import create_a2a_card_signer
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.utils.serializers import decode_json
 
 
@@ -318,3 +320,28 @@ def test_push_event_bytes_equal_the_protobuf_form(event: TaskStatusUpdateEvent |
     payload, media_type = serialize_push_event(event)
     assert media_type == "application/a2a+json"
     assert decode_json(payload) == MessageToDict(to_stream_response(sdk_module.event_to_wire(event)))
+
+
+def test_a2a_version_header_validation_checks_all_values_and_truncates() -> None:
+    """Duplicate or comma-separated invalid A2A-Version values fail with reflected value capped at 64 chars."""
+    long_ver = "9" * 120
+    with pytest.raises(a2a_errors.VersionNotSupportedError) as exc_info:
+        _validate_a2a_version_headers({"A2A-Version": f"1.0, {long_ver}"})
+    assert "9" * 64 in str(exc_info.value)
+    assert "9" * 65 not in str(exc_info.value)
+
+    dup = LoweredHeaders.from_pairs([("A2A-Version", "1.0"), ("A2A-Version", "2.0")])
+    with pytest.raises(a2a_errors.VersionNotSupportedError):
+        _validate_a2a_version_headers(dup)
+
+
+@pytest.mark.anyio
+async def test_a2a_extended_card_rejects_conflicting_path_and_param_tenant() -> None:
+    """GetExtendedAgentCard rejects conflicting URL path tenant and params.tenant with InvalidParamsError."""
+    card = AgentCard(name="tenant-agent")
+    service = A2AService(config=A2AConfig(agent_card=card, extended_card=card))
+    handler = A2ARequestHandler(service, options=A2ABindingsConfig())
+    caller = AgentContext(CallerIdentity(user_id="alice", tenant_id="tenant-a"))
+    call = A2ACall(headers={"A2A-Version": "1.0"}, transport="JSONRPC", context=caller, tenant="tenant-a")
+    with pytest.raises(a2a_errors.InvalidParamsError, match="Conflicting tenant selectors"):
+        await handler.extended_card(call, field_tenant="tenant-b")

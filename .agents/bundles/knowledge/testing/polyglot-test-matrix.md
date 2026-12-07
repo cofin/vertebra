@@ -108,7 +108,7 @@ sources:
     resource: src/py/tests/unit/agent/mcp/test_sessions.py
     title: MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under unit/agent/mcp/
   - id: src-tests-unit-agent-mcp-skills-py
-    resource: src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py
+    resource: src/py/tests/unit/agent/mcp/test_skills.py
     title: MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite
   - id: src-agent-mcp-registry-py
     resource: src/py/vertebra/agent/mcp/registry.py
@@ -328,7 +328,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ts-tests-angular-htmx-vite-ts]: `src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts` — Behavioral Vitest suite for Angular, HTMX, and Vite adapters.
 [^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/mcp/test_sessions.py` — MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under `src/py/tests/unit/agent/mcp/`.
-[^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
+[^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/mcp/test_skills.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
 [^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
 [^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests.
 [^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.

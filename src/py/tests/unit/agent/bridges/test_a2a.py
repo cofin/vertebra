@@ -8,11 +8,15 @@ from a2a.types import a2a_pb2 as proto
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill, DataPart, Message
+from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.bridges import mcp_service_to_a2a
 from vertebra.agent.bridges.a2a import A2AAgentBridge
 from vertebra.agent.bridges.mcp import MCPToolBridge, a2a_card_to_mcp_tools
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.schema import Tool, tool
+from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.telemetry.otel import TraceContext
@@ -219,3 +223,73 @@ async def test_tool_bridge_needs_no_optional_http_package(monkeypatch: pytest.Mo
     monkeypatch.setitem(sys.modules, "httpx2", None)
     async with WireServer(_v03_reply) as server, MCPToolBridge(_v03_card(f"{server.url}/rpc"), dialect="0.3") as bridge:
         assert await bridge.tools[0].invoke({"prompt": "Hello"}) == {"skill": "stock"}
+
+
+@pytest.mark.anyio
+async def test_bidirectional_mcp_and_a2a_bridges_preserve_trace_context() -> None:
+    """Verify MCP -> A2AAgentBridge -> MCPToolBridge -> MCP preserves unified trace context."""
+    mcp_service = MCPCore(config=MCPConfig(server_name="native-mcp"))
+
+    @tool(name="echo_uppercase", description="Converts input text to uppercase")
+    def echo_uppercase(prompt: str) -> str:
+        return prompt.upper()
+
+    mcp_service.registry.register_tool(echo_uppercase)
+
+    a2a_service = A2AAgentBridge.from_mcp_service(
+        mcp_service,
+        base_url="http://localhost:8000",
+        path="/a2a",
+        name="bridged-agent",
+    )
+    assert a2a_service.config.agent_card is not None
+    assert len(a2a_service.config.agent_card.skills) >= 1
+
+    helper_a2a = mcp_service_to_a2a(mcp_service, base_url="http://localhost:8000", path="/a2a")
+    assert helper_a2a.config.agent_card is not None
+
+    bridged_tools = MCPToolBridge.from_a2a_service(a2a_service, prefix="remote")
+    assert len(bridged_tools) == 1
+    target_tool = bridged_tools[0]
+    assert target_tool.name == "remote_echo_uppercase"
+
+    root_trace = TraceContext.generate()
+    TraceContext.set_current(root_trace)
+
+    res = await target_tool.invoke({"prompt": "vertebra rocks"})
+    assert res is not None
+    assert res.get("status", {}).get("state") == "completed"
+
+    spans = mcp_service.telemetry.span_exporter.get_spans()
+    assert len(spans) > 0
+    for span in spans:
+        assert span.trace_id == root_trace.trace_id
+
+
+def test_a2a_resolve_agent_card_and_bridge_deduplicate_skills_by_id() -> None:
+    """Duplicate skill IDs on AgentCard and A2AAgentBridge.from_mcp_service collapse keeping first-seen order."""
+    card = AgentCard(
+        name="dup",
+        skills=(
+            AgentSkill(id="search", name="First"),
+            AgentSkill(id="search", name="Duplicate"),
+            AgentSkill(id="summarize", name="Summarize"),
+        ),
+    )
+    service = A2AService(config=A2AConfig(agent_card=card))
+    resolved = service.resolve_agent_card()
+    assert resolved is not None
+    assert [(s.id, s.name) for s in resolved.skills] == [("search", "First"), ("summarize", "Summarize")]
+
+    mcp_core = MCPCore()
+
+    @tool(name="lookup", description="Lookup item")
+    def lookup_tool(q: str) -> str:
+        return q
+
+    mcp_core.registry.register_tool(lookup_tool)
+    fake_controller = type("Ctrl", (), {"to_agent_skill": lambda self: AgentSkill(id="lookup", name="SkillLookup")})()
+    mcp_core.registry.skill_controllers["lookup"] = fake_controller
+    bridged = A2AAgentBridge.from_mcp_service(mcp_core)
+    assert bridged.config.agent_card is not None
+    assert [(s.id, s.name) for s in bridged.config.agent_card.skills] == [("lookup", "SkillLookup")]

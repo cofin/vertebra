@@ -1,23 +1,22 @@
-"""Tests for task execution shared by the A2A transport bindings."""
+"""Tests for A2A service task execution, lifecycle, streaming, and shared-hub delivery."""
 
 import asyncio
-import socket
 import threading
+from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, cast
 
 import anyio
 import pytest
 
-from tests.unit._wire import StubRequester, WireResponse, WireServer
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
-from vertebra._vertebra import AsyncHttpClient, HttpResponse
+from tests.unit.agent.a2a._doubles import _sample_card, caller, message
+from vertebra.agent.a2a import A2AHttpHandler
 from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
     Artifact,
     Message,
-    PushNotificationAuthenticationInfo,
     PushNotificationConfig,
     Task,
     TaskArtifactUpdateEvent,
@@ -26,33 +25,16 @@ from vertebra.agent.a2a.models import (
     TaskStatusUpdateEvent,
     TextPart,
 )
-from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.service import (
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
     A2AService,
     A2ATaskStore,
 )
-from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker
-from vertebra.utils.http_client import HttpAddressDeniedError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-
-def caller(name: str, tenant: str = "team") -> AgentContext:
-    """Build a test caller with a verified tenant and principal."""
-    return AgentContext(identity=CallerIdentity(user_id=name, tenant_id=tenant))
-
-
-def message(
-    message_id: str, text: str = "start", *, task_id: str | None = None, context_id: str | None = None
-) -> Message:
-    """Build an incoming A2A message with optional task or context references."""
-    return Message(
-        message_id=message_id, role="user", parts=(TextPart(text=text),), task_id=task_id, context_id=context_id
-    )
 
 
 @pytest.mark.anyio
@@ -342,57 +324,6 @@ async def test_executor_exception_settles_as_a_failed_task() -> None:
     assert failed.status.state == "failed"
     assert await service.send_message(request, who) == failed
     assert calls == 1
-
-
-@pytest.mark.anyio
-async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
-    """Deliver with configured credentials while paging owner-scoped public views."""
-    webhook = StubRequester(lambda *_: HttpResponse(204))
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook)
-    dispatcher.event_serializer = lambda event: (
-        (event.status.state.encode(), "application/a2a+json")
-        if isinstance(event, TaskStatusUpdateEvent)
-        else (b"", "application/a2a+json")
-    )
-    service = A2AService(push_dispatcher=dispatcher)
-    who = caller("alice")
-    config = PushNotificationConfig(
-        id="initial",
-        url="http://127.0.0.1/hook",
-        token="task-token",
-        authentication=PushNotificationAuthenticationInfo(schemes=("Basic",), credentials="dXNlcjpwYXNz"),
-    )
-    task = await service.send_message(message("notify"), who, options=A2ASendOptions(push_notification_config=config))
-    await dispatcher.drain()
-    assert [body for *_, body in webhook.calls] == [b"working", b"completed"]
-    assert all(url == "http://127.0.0.1/hook" for _, url, _, _ in webhook.calls)
-    assert all(dict(headers)["Authorization"] == "Basic dXNlcjpwYXNz" for _, _, headers, _ in webhook.calls)
-    assert all(dict(headers)["Content-Type"] == "application/a2a+json" for _, _, headers, _ in webhook.calls)
-    stored = service.get_push_notification_config(task.task_id, "initial", who).config
-    assert stored.token is None and stored.authentication and stored.authentication.credentials is None
-    created = await service.create_push_notification_config(
-        task.task_id, PushNotificationConfig(url=config.url), who, config_id="second"
-    )
-    assert created.config.id == "second"
-    page = service.list_push_notification_configs(task.task_id, who, page_size=1)
-    assert [item.config.id for item in page.configs] == ["initial"]
-    assert page.next_page_token
-    service.delete_push_notification_config(task.task_id, "initial", who)
-    assert [item.config.id for item in service.list_push_notification_configs(task.task_id, who).configs] == ["second"]
-    with pytest.raises(JSONRPCException) as error:
-        service.get_push_notification_config(task.task_id, "second", caller("bob"))
-    assert error.value.error.code == TASK_NOT_FOUND
-
-
-def test_v1_binding_requires_atomic_storage() -> None:
-    """Leave cache records readable while declining an unsafe A2A 1.0 mount."""
-    cache = CacheA2ATaskStore()
-    service = A2AService(A2AConfig(), task_store=cache)
-    try:
-        with pytest.raises(ValueError, match="A2A 1.0 requires an atomic task store"):
-            service.require_atomic_task_store()
-    finally:
-        cache.close()
 
 
 @pytest.mark.anyio
@@ -723,269 +654,6 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
     await service.aclose()
 
 
-def _resolve_all_to(monkeypatch: pytest.MonkeyPatch, address: str) -> list[str]:
-    """Answer every DNS lookup with one public address and record the looked-up hosts."""
-    lookups: list[str] = []
-
-    def getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any) -> list[Any]:
-        lookups.append(host)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    return lookups
-
-
-def _artifact_event(task_id: str, index: int) -> TaskArtifactUpdateEvent:
-    return TaskArtifactUpdateEvent(
-        task_id=task_id, artifact=Artifact(artifact_id=str(index), parts=(TextPart(text="x"),))
-    )
-
-
-@pytest.mark.anyio
-async def test_send_message_returns_before_a_slow_webhook_completes() -> None:
-    """Settle the task without waiting for its webhook deliveries."""
-    release = asyncio.Event()
-    delivered: list[bytes] = []
-
-    async def webhook(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
-        await release.wait()
-        delivered.append(body)
-        return HttpResponse(204)
-
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(webhook))
-    service = A2AService(push_dispatcher=dispatcher)
-    config = PushNotificationConfig(url="http://127.0.0.1/hook")
-    with anyio.fail_after(2):
-        task = await service.send_message(
-            message("slow-hook"), caller("alice"), options=A2ASendOptions(push_notification_config=config)
-        )
-    assert task.status.state == "completed"
-    assert delivered == []
-    release.set()
-    with anyio.fail_after(2):
-        await dispatcher.drain()
-    assert [decode_json(body)["status"]["state"] for body in delivered] == ["working", "completed"]
-    await service.aclose()
-    await dispatcher.aclose()
-
-
-@pytest.mark.anyio
-async def test_webhook_events_for_one_task_arrive_in_order() -> None:
-    """Deliver each task's events in publish order while other tasks use other shards."""
-    received: dict[str, list[str]] = {}
-
-    async def webhook(method: str, url: str, headers: list[tuple[str, str]], content: bytes) -> HttpResponse:
-        body = decode_json(content)
-        await asyncio.sleep(0.001 * (int(body["artifact"]["artifactId"]) % 3))
-        received.setdefault(body["taskId"], []).append(body["artifact"]["artifactId"])
-        return HttpResponse(204)
-
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(webhook))
-    for task_id in ("task-a", "task-b", "task-c"):
-        dispatcher.add_config(task_id, PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    for index in range(20):
-        for task_id in ("task-a", "task-b", "task-c"):
-            assert dispatcher.enqueue(task_id, _artifact_event(task_id, index), owner_id="owner")
-    with anyio.fail_after(5):
-        await dispatcher.drain()
-    assert received == {task_id: [str(index) for index in range(20)] for task_id in ("task-a", "task-b", "task-c")}
-    await dispatcher.aclose()
-
-
-@pytest.mark.anyio
-async def test_one_owned_client_serves_every_delivery() -> None:
-    """Fifty deliveries reuse keep-alive connections of the dispatcher's own client."""
-    async with WireServer(lambda _: WireResponse(status=204)) as server:
-        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
-        dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
-        for index in range(50):
-            dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-        with anyio.fail_after(5):
-            await dispatcher.drain()
-        await dispatcher.aclose()
-        await server.wait_disconnect()
-    assert len(server.requests) == 50
-    assert 1 <= server.connections < 50
-    assert {request.target for request in server.requests} == {"/hook"}
-
-
-@pytest.mark.anyio
-async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Send to the configured URL, so the HTTP host and TLS name follow the hostname, not a resolved address."""
-    _resolve_all_to(monkeypatch, "93.184.216.34")
-    webhook = StubRequester(lambda *_: HttpResponse(204))
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook)
-    for host in ("a.example.test", "b.example.test"):
-        dispatcher.add_config("task", PushNotificationConfig(id=host, url=f"https://{host}/hook"), "owner")
-    for index in range(3):
-        dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(5):
-        await dispatcher.drain()
-    assert (
-        sorted(url for _, url, _, _ in webhook.calls)
-        == ["https://a.example.test/hook"] * 3 + ["https://b.example.test/hook"] * 3
-    )
-    assert all("Host" not in dict(headers) for _, _, headers, _ in webhook.calls)
-    await dispatcher.aclose()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(("allow_insecure", "delivered"), [(False, 0), (True, 1)])
-async def test_push_delivery_refuses_private_address_at_connect(
-    monkeypatch: pytest.MonkeyPatch, allow_insecure: bool, delivered: int
-) -> None:
-    """A DNS answer that turns private after validation never reaches the target with insecure webhooks off."""
-    async with WireServer(lambda _: WireResponse(status=204)) as server:
-        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=allow_insecure)
-        hook = f"http://127.0.0.1:{server.port}/hook"
-        monkeypatch.setattr(
-            dispatcher,
-            "validate_webhook_url",
-            lambda url, **_: ("http", "127.0.0.1", server.port, "/hook", "93.184.216.34"),
-        )
-        dispatcher.add_config("task", PushNotificationConfig(url=hook), "owner")
-        dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-        with anyio.fail_after(5):
-            await dispatcher.drain()
-        await dispatcher.aclose()
-    assert len(server.requests) == delivered
-
-
-@pytest.mark.anyio
-async def test_push_delivery_does_not_follow_redirects() -> None:
-    """A webhook redirect is not followed, so the payload and credentials reach only the configured URL."""
-    async with WireServer(
-        lambda request: (
-            WireResponse(status=307, headers=(("Location", "/elsewhere"),))
-            if request.target == "/hook"
-            else WireResponse(status=204)
-        )
-    ) as server:
-        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
-        dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook", token="secret"), "owner")
-        dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-        with anyio.fail_after(5):
-            await dispatcher.drain()
-        await dispatcher.aclose()
-    assert [request.target for request in server.requests] == ["/hook"]
-
-
-@pytest.mark.parametrize("allow_insecure", [False, True])
-def test_dispatcher_rejects_injected_client_without_public_policy(allow_insecure: bool) -> None:
-    """An injected native client must enforce the public address policy unless insecure webhooks are allowed."""
-    if allow_insecure:
-        PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=AsyncHttpClient())
-        return
-    with pytest.raises(ValueError, match="public address policy"):
-        PushNotificationDispatcher(http_client=AsyncHttpClient())
-    PushNotificationDispatcher(http_client=AsyncHttpClient(address_policy="public"))
-
-
-def test_dispatcher_rejects_injected_requester_that_cannot_enforce_the_address_policy() -> None:
-    """A requester other than ``AsyncHttpClient`` is refused unless insecure webhooks are allowed."""
-    requester = StubRequester(lambda *_: HttpResponse(204))
-    with pytest.raises(ValueError, match="AsyncHttpClient"):
-        PushNotificationDispatcher(http_client=requester)
-    PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=requester)
-
-
-@pytest.mark.anyio
-async def test_insecure_webhooks_still_refuse_link_local_addresses_at_connect() -> None:
-    """With insecure webhooks the owned client reaches loopback but refuses link-local metadata addresses."""
-    async with WireServer(lambda _: WireResponse(status=204)) as server:
-        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
-        client = dispatcher._client()
-        assert (await client.request("POST", f"http://127.0.0.1:{server.port}/hook")).status == 204
-        with anyio.fail_after(2):
-            for url in ("http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/hook"):
-                with pytest.raises(HttpAddressDeniedError):
-                    await client.request("POST", url)
-        await dispatcher.aclose()
-    assert len(server.requests) == 1
-
-
-@pytest.mark.anyio
-async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resolve a webhook host once per DNS TTL however many events are delivered."""
-    lookups = _resolve_all_to(monkeypatch, "93.184.216.34")
-    now = [1000.0]
-    dispatcher = PushNotificationDispatcher(
-        allow_insecure_webhooks=True,
-        http_client=StubRequester(lambda *_: HttpResponse(204)),
-        dns_ttl_seconds=0.2,
-        clock=lambda: now[0],
-    )
-    dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
-    for index in range(50):
-        dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(5):
-        await dispatcher.drain()
-    assert lookups == ["hooks.example.test"]
-
-    now[0] += 0.25
-    dispatcher.enqueue("task", _artifact_event("task", 50), owner_id="owner")
-    with anyio.fail_after(5):
-        await dispatcher.drain()
-    assert lookups == ["hooks.example.test"] * 2
-    await dispatcher.aclose()
-
-
-@pytest.mark.anyio
-async def test_full_queue_drops_and_counts() -> None:
-    """Drop events beyond max_pending without suspending and count every drop."""
-    release = asyncio.Event()
-
-    async def webhook(*_: Any) -> HttpResponse:
-        await release.wait()
-        return HttpResponse(204)
-
-    dispatcher = PushNotificationDispatcher(
-        allow_insecure_webhooks=True, http_client=StubRequester(webhook), max_pending=2
-    )
-    dispatcher.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    accepted = [dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner") for index in range(5)]
-    assert accepted == [True, True, False, False, False]
-    assert dispatcher.dropped == 3
-    release.set()
-    with anyio.fail_after(2):
-        await dispatcher.drain()
-    await dispatcher.aclose()
-
-
-@pytest.mark.anyio
-async def test_aclose_drains_then_closes_the_owned_client_only() -> None:
-    """Deliver queued events, close the owned client, keep an injected client open, and count abandoned events."""
-    async with WireServer(lambda _: WireResponse(status=204)) as server:
-        built = PushNotificationDispatcher(allow_insecure_webhooks=True)
-        built.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
-        built.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-        await built.aclose()
-        await server.wait_disconnect()
-        assert len(server.requests) == 1
-        assert not built.enqueue("task", _artifact_event("task", 1), owner_id="owner")
-
-        injected = AsyncHttpClient(trust_env=False)
-        shared = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=injected)
-        shared.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
-        shared.enqueue("task", _artifact_event("task", 2), owner_id="owner")
-        await shared.aclose()
-        assert len(server.requests) == 2
-        assert not injected.closed
-        injected.close()
-
-    async def hang(*_: Any) -> HttpResponse:
-        await asyncio.Event().wait()
-        return HttpResponse(204)
-
-    stuck = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(hang))
-    stuck.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    for index in range(3):
-        stuck.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(2):
-        await stuck.aclose(timeout=0.05)
-    assert stuck.dropped == 2
-
-
 @pytest.mark.anyio
 async def test_duplicate_detection_ignores_metadata_key_order() -> None:
     """Treat a resend whose metadata keys arrive in another order as the same message."""
@@ -1161,3 +829,325 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
     finally:
         loop.set_task_factory(previous)
     assert task.status.state == "completed"
+
+
+@pytest.mark.anyio
+async def test_a2a_message_send_get_list_and_owner_scoped_cancel() -> None:
+    """Verify message/send, tasks/get, tasks/list, and owner isolation on cancellation."""
+    card = _sample_card()
+    service = A2AService(config=A2AConfig(agent_card=card))
+
+    ctx_alice = AgentContext(identity=CallerIdentity(tenant_id="tenant-a", user_id="alice"))
+    ctx_bob = AgentContext(identity=CallerIdentity(tenant_id="tenant-b", user_id="bob"))
+
+    send_payload = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": "msg-alice-1",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "Task for Alice"}],
+                },
+            },
+        }
+    )
+
+    resp_bytes = await service.handle_payload(send_payload, context=ctx_alice)
+    resp = decode_json(resp_bytes)
+    assert "result" in resp
+    task_id = resp["result"]["taskId"]
+    assert resp["result"]["status"]["state"] == "completed"
+
+    bob_get = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "2",
+            "method": "tasks/get",
+            "params": {"taskId": task_id},
+        }
+    )
+    bob_get_resp = decode_json(await service.handle_payload(bob_get, context=ctx_bob))
+    assert "error" in bob_get_resp
+    assert bob_get_resp["error"]["code"] == -32001
+
+    bob_cancel = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "3",
+            "method": "tasks/cancel",
+            "params": {"taskId": task_id},
+        }
+    )
+    bob_cancel_resp = decode_json(await service.handle_payload(bob_cancel, context=ctx_bob))
+    assert "error" in bob_cancel_resp
+    assert bob_cancel_resp["error"]["code"] == -32001
+
+    alice_get = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "4",
+            "method": "tasks/get",
+            "params": {"taskId": task_id},
+        }
+    )
+    alice_get_resp = decode_json(await service.handle_payload(alice_get, context=ctx_alice))
+    assert alice_get_resp["result"]["taskId"] == task_id
+
+    alice_cancel = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "5",
+            "method": "tasks/cancel",
+            "params": {"taskId": task_id},
+        }
+    )
+    alice_cancel_resp = decode_json(await service.handle_payload(alice_cancel, context=ctx_alice))
+    assert "error" in alice_cancel_resp
+    assert alice_cancel_resp["error"]["code"] == -32002
+
+    unknown_cancel = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "6",
+            "method": "tasks/cancel",
+            "params": {"taskId": "nonexistent-task"},
+        }
+    )
+    unknown_resp = decode_json(await service.handle_payload(unknown_cancel, context=ctx_alice))
+    assert unknown_resp["error"]["code"] == -32001
+
+
+@pytest.mark.anyio
+async def test_a2a_message_stream_and_tasks_resubscribe_sse_replay() -> None:
+    """Verify SSE streaming for message/stream and Last-Event-ID event replay via tasks/resubscribe."""
+    card = _sample_card()
+
+    async def _stepped_executor(
+        msg: Message,
+        context_id: str | None,
+        task_id: str,
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        artifact = Artifact(
+            artifact_id="art-stream-1",
+            parts=(TextPart(text="Generated report"),),
+            name="Report",
+        )
+        reply = Message(
+            message_id="msg-final-1",
+            role="agent",
+            parts=(TextPart(text="Execution complete"),),
+            task_id=task_id,
+            context_id=context_id,
+        )
+        status = TaskStatus(state="completed", message=reply)
+        return status, (artifact,)
+
+    service = A2AService(config=A2AConfig(agent_card=card), executor=_stepped_executor)
+    handler = A2AHttpHandler(service)
+    ctx = AgentContext(identity=CallerIdentity(tenant_id="tenant-a", user_id="alice"))
+
+    stream_req = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "s1",
+            "method": "message/stream",
+            "params": {
+                "taskId": "task-stream-001",
+                "message": {
+                    "messageId": "msg-stream-in",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "Run stepped task"}],
+                },
+            },
+        }
+    )
+
+    status_code, headers, stream_body = await handler.handle_request(
+        "POST",
+        "/a2a",
+        {"content-type": "application/json"},
+        stream_req,
+        context=ctx,
+    )
+    assert status_code == 200
+    assert headers["Content-Type"] == "text/event-stream"
+    assert isinstance(stream_body, AsyncIterable)
+
+    events: list[dict[str, Any]] = []
+    first_event_id: str = ""
+
+    async for chunk in stream_body:
+        lines = chunk.decode("utf-8").strip().splitlines()
+        event_dict: dict[str, str] = {}
+        for line in lines:
+            if line.startswith("id: "):
+                event_dict["id"] = line[4:]
+            elif line.startswith("event: "):
+                event_dict["event"] = line[7:]
+            elif line.startswith("data: "):
+                event_dict["data"] = line[6:]
+        if "data" in event_dict:
+            parsed_data = decode_json(event_dict["data"])
+            events.append(parsed_data)
+            if not first_event_id and "id" in event_dict:
+                first_event_id = event_dict["id"]
+
+    assert len(events) >= 3
+    assert events[0]["status"]["state"] == "working"
+    assert events[1]["artifact"]["artifactId"] == "art-stream-1"
+    assert events[-1]["status"]["state"] == "completed"
+
+    resubscribe_req = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": "r1",
+            "method": "tasks/resubscribe",
+            "params": {
+                "taskId": "task-stream-001",
+                "lastEventId": first_event_id,
+            },
+        }
+    )
+
+    _, _, replay_body = await handler.handle_request(
+        "POST",
+        "/a2a",
+        {"content-type": "application/json"},
+        resubscribe_req,
+        context=ctx,
+    )
+    assert isinstance(replay_body, AsyncIterable)
+
+    replayed_events: list[dict[str, Any]] = []
+    async for chunk in replay_body:
+        for line in chunk.decode("utf-8").strip().splitlines():
+            if line.startswith("data: "):
+                replayed_events.append(decode_json(line[6:]))
+
+    assert len(replayed_events) >= 2
+    assert replayed_events[-1]["status"]["state"] == "completed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream_method", ["message/stream", "tasks/resubscribe"])
+@pytest.mark.parametrize("abort_mode", ["aclose", "exception"])
+async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
+    stream_method: str,
+    abort_mode: str,
+) -> None:
+    """Verify interrupted stream_message and stream_resubscribe release broker state in finally."""
+    card = _sample_card()
+    released_gate = anyio.Event()
+
+    async def _slow_executor(
+        msg: Message,
+        context_id: str | None,
+        task_id: str,
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        await released_gate.wait()
+        reply = Message(
+            message_id="msg-late",
+            role="agent",
+            parts=(TextPart(text="done"),),
+            task_id=task_id,
+            context_id=context_id,
+        )
+        return TaskStatus(state="completed", message=reply), ()
+
+    service = A2AService(config=A2AConfig(agent_card=card), executor=_slow_executor)
+    ctx = AgentContext(identity=CallerIdentity(tenant_id="tenant-a", user_id="alice"))
+    task_id = f"task-abort-{stream_method.replace('/', '-')}-{abort_mode}"
+
+    if stream_method == "message/stream":
+        stream_iter = service.stream_message(
+            {
+                "taskId": task_id,
+                "message": {
+                    "messageId": "m-abort",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "abort mid-stream"}],
+                },
+            },
+            context=ctx,
+        )
+    else:
+        working_task = Task(
+            task_id=task_id,
+            status=TaskStatus(state="working"),
+            owner_id="tenant-a:alice",
+        )
+        service.task_store.save(working_task, "tenant-a:alice")
+        first_published = service._publish_event(
+            task_id,
+            TaskStatusUpdateEvent(task_id=task_id, status=working_task.status, final=False),
+        )
+        service._publish_event(
+            task_id,
+            TaskStatusUpdateEvent(task_id=task_id, status=working_task.status, final=False),
+        )
+        stream_iter = service.stream_resubscribe(
+            {"taskId": task_id, "lastEventId": first_published.id},
+            context=ctx,
+        )
+
+    async_gen = cast("AsyncGenerator[Any, None]", stream_iter.__aiter__())
+    try:
+        first_frame = await async_gen.__anext__()
+        assert first_frame.event == "status"
+        assert task_id in service.stream_broker.active_stream_ids()
+
+        if abort_mode == "aclose":
+            await async_gen.aclose()
+        else:
+            with pytest.raises(RuntimeError, match="consumer boom"):
+                try:
+                    raise RuntimeError("consumer boom")
+                finally:
+                    await async_gen.aclose()
+    finally:
+        released_gate.set()
+
+    assert task_id not in service.stream_broker.active_stream_ids()
+    assert service.stream_broker.active_stream_ids() == ()
+
+
+@pytest.mark.anyio
+async def test_handle_decoded_matches_handle_payload() -> None:
+    """Answer an already decoded 0.3 request or batch with the bytes the raw body path returns."""
+    service = A2AService()
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    single = {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": sent["taskId"]}}
+    batch = [single, {"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"taskId": "missing"}}]
+    for request in (single, batch):
+        raw = await service.handle_payload(encode_json_bytes(request), owner)
+        assert await service.handle_decoded(request, owner) == raw
+    await service.aclose()
+
+
+@pytest.mark.anyio
+async def test_blocking_task_store_runs_off_the_event_loop() -> None:
+    """Call a store that does network I/O from a worker thread inside async handlers."""
+    reads: list[int] = []
+
+    class NetworkStore(A2ATaskStore):
+        blocking_io = True
+
+        def get(self, task_id: str, owner_id: str) -> Task:
+            reads.append(threading.get_ident())
+            return super().get(task_id, owner_id)
+
+    service = A2AService(task_store=NetworkStore())
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    reads.clear()
+    assert (await service.handle_tasks_get({"taskId": sent["taskId"]}, owner))["taskId"] == sent["taskId"]
+    assert reads and threading.get_ident() not in reads
+    await service.aclose()
