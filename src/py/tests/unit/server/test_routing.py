@@ -13,8 +13,11 @@ import pytest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
 from vertebra.framework._app import _make_handler_id
+from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
+    ParamSpec,
     Router,
+    _compile_path_extractor,
     delete,
     extract_path_params,
     get,
@@ -484,7 +487,7 @@ def test_router_path_params_bind_like_the_python_split(template: str, path: str,
 
 
 def test_router_path_params_raise_the_same_conversion_error() -> None:
-    """A value the converter rejects fails the same way whether it came from the router or the path."""
+    """A value the converter rejects raises 404 NotFoundException whether it came from the router or the path."""
     from vertebra._vertebra import Request
     from vertebra.framework import Vertebra
     from vertebra.server._handler_spec import compile_handler_spec
@@ -497,12 +500,46 @@ def test_router_path_params_raise_the_same_conversion_error() -> None:
 
     route_id = next(row.handler_id for row in app.handler_index.values() if row.path == "/items/{item_id:int}")
     invoker = compile_handler_spec(app._handlers[route_id]).invoker
-    errors: list[str] = []
+    errors: list[tuple[int, str]] = []
     for params in (None, {"item_id": "abc"}):
-        with pytest.raises(ValueError) as caught:
+        with pytest.raises(NotFoundException) as caught:
             invoker(Request.from_parts("GET", "/items/abc", None, 1, route_id, path_params=params))
-        errors.append(str(caught.value))
-    assert errors[0] == errors[1]
+        errors.append((caught.value.status_code, caught.value.detail))
+    assert errors == [(404, "Not Found"), (404, "Not Found")]
+
+
+@pytest.mark.parametrize(
+    ("template", "segments", "path", "raw_params"),
+    [
+        ("/items/{item_id:int}", ("items", ParamSpec("item_id", "int")), "/items/abc", {"item_id": "abc"}),
+        (
+            "/items/{item_id:uuid}",
+            ("items", ParamSpec("item_id", "uuid")),
+            "/items/not-a-uuid",
+            {"item_id": "not-a-uuid"},
+        ),
+        ("/flags/{flag:bool}", ("flags", ParamSpec("flag", "bool")), "/flags/maybe", {"flag": "maybe"}),
+    ],
+    ids=["int", "uuid", "bool"],
+)
+def test_compile_path_extractor_converter_mismatch_raises_not_found(
+    template: str,
+    segments: tuple[str | ParamSpec, ...],
+    path: str,
+    raw_params: dict[str, str],
+) -> None:
+    """_compile_path_extractor maps path converter ValueError to 404 while extract_path_params raises ValueError."""
+    from vertebra._vertebra import Request
+
+    extractor = _compile_path_extractor(segments)
+    for path_params in (None, raw_params):
+        with pytest.raises(NotFoundException) as exc_info:
+            extractor(Request.from_parts("GET", path, None, 1, path_params=path_params))
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Not Found"
+
+    with pytest.raises(ValueError):
+        extract_path_params(template, path)
 
 
 @pytest.mark.parametrize(

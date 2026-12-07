@@ -17,6 +17,7 @@ from vertebra.framework.params._markers import (
     ParamValidationError,
     RawBody,
     _constraint_signature,
+    _parse_msgspec_error,
 )
 from vertebra.utils.serializers import ZeroCopyCodecRegistry
 
@@ -253,10 +254,17 @@ class RequestParams:
         except ParamValidationError:
             raise
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
-            message = str(exc)
+            raw_message = str(exc)
+            if isinstance(exc, msgspec.ValidationError):
+                clean_message, key = _parse_msgspec_error(raw_message)
+            else:
+                clean_message, key = raw_message, None
+            entry: dict[str, Any] = {"message": clean_message, "source": "body"}
+            if key is not None:
+                entry["key"] = key
             raise ParamValidationError(
-                message,
-                errors=({"location": "body", "field": "body", "message": message},),
+                clean_message,
+                errors=(entry,),
                 status_code=400,
             ) from exc
 
@@ -334,8 +342,7 @@ type _CompiledQueryMultiDecl = tuple[str, ParamKey, str | None, ParamDeclaration
 
 _MISSING: Final[object] = object()
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
-_AT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"- at `\$\.([A-Za-z0-9_]+)(?:\.[^`]*)?`")
-_MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([A-Za-z0-9_]+)`")
+_SYNTHETIC_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_]+)(.*)$")
 
 
 def _merge_compatible_declarations(
@@ -464,7 +471,7 @@ def _resolve_missing_skip_validation(decl: ParamDeclaration) -> Any:
     message = f"Missing required {decl.location} parameter {decl.wire_name!r}"
     raise ParamValidationError(
         message,
-        errors=({"location": decl.location, "field": decl.wire_name, "message": message},),
+        errors=({"key": decl.wire_name, "message": message, "source": decl.location},),
         status_code=400,
     )
 
@@ -475,29 +482,25 @@ def _build_param_validation_error(
 ) -> ParamValidationError:
     """Convert a msgspec.ValidationError from the compiled struct into a structured ParamValidationError."""
     raw_message = str(exc)
-    field_name: str | None = None
-    match = _AT_FIELD_RE.search(raw_message)
-    if match is not None:
-        field_name = match.group(1)
-    else:
-        missing_match = _MISSING_FIELD_RE.search(raw_message)
-        if missing_match is not None:
-            field_name = missing_match.group(1)
+    clean_message, parsed_key = _parse_msgspec_error(raw_message)
 
-    if field_name is not None and field_name in field_keys_by_name:
-        location, wire_name = field_keys_by_name[field_name]
-        clean_message = raw_message.replace(f"$.{field_name}", f"{location}.{wire_name}").replace(
-            f"`{field_name}`", f"`{wire_name}`"
-        )
-        return ParamValidationError(
-            clean_message,
-            errors=({"location": location, "field": wire_name, "message": clean_message},),
-            status_code=400,
-        )
+    if parsed_key is not None:
+        root_match = _SYNTHETIC_FIELD_RE.match(parsed_key)
+        if root_match is not None:
+            field_name, subpath = root_match.group(1), root_match.group(2)
+            if field_name in field_keys_by_name and (not subpath or subpath[0] in ".["):
+                location, wire_name = field_keys_by_name[field_name]
+                resolved_key = f"{wire_name}{subpath}"
+                resolved_message = clean_message.replace(f"`{field_name}`", f"`{wire_name}`")
+                return ParamValidationError(
+                    resolved_message,
+                    errors=({"key": resolved_key, "message": resolved_message, "source": location},),
+                    status_code=400,
+                )
 
     return ParamValidationError(
-        raw_message,
-        errors=({"location": "request", "field": "", "message": raw_message},),
+        clean_message,
+        errors=({"message": clean_message},),
         status_code=400,
     )
 

@@ -297,9 +297,11 @@ def test_constraint_violation_raises_param_validation_error(
     assert isinstance(err, VertebraError)
     assert err.status_code == 400
     assert len(err.errors) == 1
-    assert err.errors[0]["location"] == "query"
-    assert err.errors[0]["field"] == expected_field
-    assert expected_field in err.errors[0]["message"]
+    assert err.errors[0]["source"] == "query"
+    assert err.errors[0]["key"] == expected_field
+    assert err.errors[0]["message"]
+    assert "- at `" not in err.errors[0]["message"]
+    assert "p_0" not in err.errors[0]["message"]
 
 
 def test_missing_required_parameter_raises_validation_error() -> None:
@@ -314,8 +316,9 @@ def test_missing_required_parameter_raises_validation_error() -> None:
     err = exc_info.value
     assert err.status_code == 400
     assert isinstance(err, msgspec.ValidationError)
-    assert err.errors[0]["location"] == "query"
-    assert err.errors[0]["field"] == "limit"
+    assert err.errors[0]["source"] == "query"
+    assert err.errors[0]["key"] == "limit"
+    assert "`limit`" in err.errors[0]["message"]
 
 
 @pytest.mark.parametrize(
@@ -502,8 +505,11 @@ def test_invalid_body_raises_param_validation_error() -> None:
     err = exc_info.value
     assert err.status_code == 400
     assert isinstance(err, msgspec.ValidationError)
-    assert err.errors[0]["location"] == "body"
-    assert err.errors[0]["field"] == "body"
+    assert err.errors[0] == {
+        "source": "body",
+        "key": "quantity",
+        "message": "Object missing required field `quantity`",
+    }
 
 
 def test_empty_body_uses_static_default_or_none() -> None:
@@ -570,8 +576,8 @@ def test_skip_validation_all_locations_and_missing_resolution() -> None:
 
     with pytest.raises(ParamValidationError) as exc_info:
         compiled.extract_and_validate(_make_request(headers={"Cookie": "sid=cookie-1"}), path_map={"item_id": "raw-id"})
-    assert exc_info.value.errors[0]["location"] == "header"
-    assert exc_info.value.errors[0]["field"] == "x-a"
+    assert exc_info.value.errors[0]["source"] == "header"
+    assert exc_info.value.errors[0]["key"] == "x-a"
 
 
 def test_sequence_query_mixed_with_scalar_query_extracts_last_scalar_value() -> None:
@@ -726,3 +732,138 @@ def test_layer_parameters_over_merge_consumer_override_and_orphans() -> None:
 
     with pytest.raises(ParamConflictError):
         apply_layer_parameters([], [HeaderParameter("X-Untyped")])
+
+
+class _NestedOrderItem(msgspec.Struct, frozen=True):
+    qty: int
+    price: float
+
+
+class _NestedOrderPayload(msgspec.Struct, frozen=True):
+    qty: int
+    items: list[_NestedOrderItem]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_key", "expected_message"),
+    [
+        (b'{"qty": "bad", "items": []}', "qty", "Expected `int`, got `str`"),
+        (
+            b'{"qty": 1, "items": [{"qty": 1, "price": "nope"}]}',
+            "items[0].price",
+            "Expected `float`, got `str`",
+        ),
+        (b'{"items": []}', "qty", "Object missing required field `qty`"),
+        (
+            b'{"qty": 1, "items": [{"qty": 1}]}',
+            "items[0].price",
+            "Object missing required field `price`",
+        ),
+    ],
+    ids=["top_level_field", "nested_array_field", "missing_root_field", "missing_nested_field"],
+)
+def test_body_validation_error_extracts_nested_key_and_strips_path_suffix(
+    body: bytes,
+    expected_key: str,
+    expected_message: str,
+) -> None:
+    """Body msgspec.ValidationError emits Litestar extra with nested key, source='body', and stripped message."""
+    decl = extract_param_declaration("payload", JSONBody[_NestedOrderPayload])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(body=body))
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert err.errors == ({"source": "body", "key": expected_key, "message": expected_message},)
+    assert "- at `" not in err.errors[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"{malformed", b"123"],
+    ids=["malformed_json_decode_error", "root_type_validation_error"],
+)
+def test_malformed_json_and_root_body_errors_omit_key(body: bytes) -> None:
+    """Malformed JSON DecodeError and root-level body errors emit source='body' without a key."""
+    decl = extract_param_declaration("payload", JSONBody[ItemPayload])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(body=body))
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert len(err.errors) == 1
+    assert err.errors[0]["source"] == "body"
+    assert "key" not in err.errors[0]
+    assert err.errors[0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("decl", "request_kwargs", "expected_source", "expected_key"),
+    [
+        (
+            extract_param_declaration("limit", FromQuery[int]),
+            {"query": "limit=not-an-int"},
+            "query",
+            "limit",
+        ),
+        (
+            extract_param_declaration("ids", FromQuery[list[int]]),
+            {"query": "ids=1&ids=bad"},
+            "query",
+            "ids[1]",
+        ),
+        (
+            extract_param_declaration("count", Annotated[int, HeaderParameter("X-Count")]),
+            {"headers": {"X-Count": "abc"}},
+            "header",
+            "x-count",
+        ),
+        (
+            extract_param_declaration("session_num", FromCookie[int]),
+            {"headers": {"Cookie": "session_num=bad"}},
+            "cookie",
+            "session_num",
+        ),
+        (
+            extract_param_declaration("item_id", FromPath[int], path_param_names={"item_id"}),
+            {"path_params": {"item_id": "bad"}},
+            "path",
+            "item_id",
+        ),
+    ],
+    ids=["query", "query_sequence_subpath", "header", "cookie", "path"],
+)
+def test_param_validation_errors_emit_litestar_extra_across_locations(
+    decl: ParamDeclaration | None,
+    request_kwargs: dict[str, Any],
+    expected_source: str,
+    expected_key: str,
+) -> None:
+    """Query, header, cookie, and path validation errors emit Litestar {key, message, source} entries."""
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(**request_kwargs))
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert len(err.errors) == 1
+    assert err.errors[0]["source"] == expected_source
+    assert err.errors[0]["key"] == expected_key
+    assert err.errors[0]["message"] == "Expected `int`, got `str`"
+
+
+def test_generic_param_validation_fallback_omits_source_and_key() -> None:
+    """Generic fallback when no synthetic field matches omits both source and key."""
+    from vertebra.framework.params._request import _build_param_validation_error
+
+    err = _build_param_validation_error(msgspec.ValidationError("Expected `object`, got `int`"), {})
+    assert err.status_code == 400
+    assert err.errors == ({"message": "Expected `object`, got `int`"},)

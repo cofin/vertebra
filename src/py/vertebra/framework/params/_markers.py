@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeVar
 
 import msgspec
@@ -37,6 +38,7 @@ __all__ = (
     "SkipValidation",
     "URLEncodedBody",
     "_constraint_signature",
+    "_parse_msgspec_error",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
@@ -331,6 +333,8 @@ _DOC_FIELDS: Final[tuple[str, ...]] = (
     "read_only",
     "const",
 )
+_AT_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\s*-\s+at\s+`\$([^`]*)`\s*$")
+_MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([^`]+)`")
 
 
 def _ascii_lower(value: str) -> str:
@@ -345,3 +349,23 @@ def _constraint_signature(marker: ParameterKwarg | None) -> tuple[Any, ...]:
     if marker is None:
         return (None,) * len(_CONSTRAINT_FIELDS)
     return tuple(getattr(marker, field) for field in _CONSTRAINT_FIELDS)
+
+
+def _parse_msgspec_error(raw_message: str) -> tuple[str, str | None]:
+    """Strip trailing msgspec path context and return ``(clean_message, key)``."""
+    at_match = _AT_SUFFIX_RE.search(raw_message)
+    if at_match is not None:
+        raw_path = at_match.group(1)
+        at_path = raw_path[1:] if raw_path.startswith(".") else raw_path
+        clean_message = raw_message[: at_match.start()].rstrip()
+    else:
+        at_path = ""
+        clean_message = raw_message
+
+    missing_match = _MISSING_FIELD_RE.search(clean_message)
+    if missing_match is not None:
+        missing_field = missing_match.group(1)
+        key = f"{at_path}.{missing_field}" if at_path else missing_field
+        return clean_message, key
+
+    return clean_message, (at_path or None)

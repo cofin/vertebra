@@ -32,6 +32,7 @@ from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     ExceptionLogMode,
     _collapse_exception_group,
+    _normalize_validation_error,
     apply_before_send_async,
     apply_before_send_sync,
     classify_exception_logging,
@@ -281,8 +282,8 @@ def test_param_validation_error_default_and_problem_details(caplog: pytest.LogCa
     """Unmapped ParamValidationError wraps to 400 JSON or RFC 9457 Problem Details with zero logs."""
     logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.param_validation")
     req = _make_request(path="/search", request_id=12)
-    errors = ({"loc": "query.limit", "msg": "too large"},)
-    exc = ParamValidationError("bad limit", errors=errors)
+    errors = ({"key": "limit", "message": "Expected `int` <= 100", "source": "query"},)
+    exc = ParamValidationError("Expected `int` <= 100", errors=errors)
 
     with caplog.at_level(logging.DEBUG, logger=logger.name):
         default_resp = handle_exception_sync(exc, req, ExceptionDispatchContext(), logger=logger)
@@ -291,8 +292,8 @@ def test_param_validation_error_default_and_problem_details(caplog: pytest.LogCa
     assert default_resp.request_id == 12
     default_payload = decode_json(default_resp.body)
     assert default_payload["status_code"] == 400
-    assert default_payload["detail"] == "bad limit"
-    assert default_payload["extra"] == [{"loc": "query.limit", "msg": "too large"}]
+    assert default_payload["detail"] == "Validation failed for GET /search"
+    assert default_payload["extra"] == [{"key": "limit", "message": "Expected `int` <= 100", "source": "query"}]
     assert caplog.records == []
 
     plugin = ProblemDetailsPlugin(ProblemDetailsConfig(enable_for_all_http_exceptions=True))
@@ -306,9 +307,16 @@ def test_param_validation_error_default_and_problem_details(caplog: pytest.LogCa
     assert _header_map(pd_resp)["content-type"] == PROBLEM_DETAILS_MEDIA_TYPE
     pd_payload = decode_json(pd_resp.body)
     assert pd_payload["status"] == 400
-    assert pd_payload["detail"] == "bad limit"
-    assert pd_payload["extra"] == [{"loc": "query.limit", "msg": "too large"}]
+    assert pd_payload["detail"] == "Validation failed for GET /search"
+    assert pd_payload["extra"] == [{"key": "limit", "message": "Expected `int` <= 100", "source": "query"}]
     assert caplog.records == []
+
+    custom_status_exc = ParamValidationError("unprocessable", errors=errors, status_code=422)
+    normalized_no_req = _normalize_validation_error(custom_status_exc, {})
+    assert isinstance(normalized_no_req, ValidationException)
+    assert normalized_no_req.status_code == 422
+    assert normalized_no_req.detail == "Validation failed"
+    assert normalized_no_req.extra == [{"key": "limit", "message": "Expected `int` <= 100", "source": "query"}]
 
     seen: list[type[Exception]] = []
 
@@ -337,7 +345,24 @@ def test_msgspec_validation_error_default_and_explicit_handler(caplog: pytest.Lo
     assert resp.status == 400
     assert resp.request_id == 19
     payload = decode_json(resp.body)
-    assert payload == {"status_code": 400, "detail": "bad int"}
+    assert payload == {
+        "status_code": 400,
+        "detail": "Validation failed for GET /users",
+        "extra": [{"message": "bad int"}],
+    }
+    assert caplog.records == []
+
+    nested_req = _make_request(method="POST", path="/orders", request_id=20)
+    nested_exc = msgspec.ValidationError("Expected `int`, got `str` - at `$.items[0].qty`")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        nested_resp = handle_exception_sync(nested_exc, nested_req, ExceptionDispatchContext(), logger=logger)
+
+    assert nested_resp.status == 400
+    assert decode_json(nested_resp.body) == {
+        "status_code": 400,
+        "detail": "Validation failed for POST /orders",
+        "extra": [{"message": "Expected `int`, got `str`", "key": "items[0].qty"}],
+    }
     assert caplog.records == []
 
     captured: list[type[Exception]] = []
