@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         LogHandler,
         LogOverflowPolicy,
         LogSink,
+        RequestLoggingConfig,
     )
     from vertebra.telemetry.otel import (
         DbPoolMetricSample,
@@ -53,6 +54,7 @@ __all__ = (
     "LoggingConfig",
     "ModelPricing",
     "OpenSpanInfo",
+    "RequestLoggingConfig",
     "SpanData",
     "SpanExporter",
     "SqlTracePropagator",
@@ -88,6 +90,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "LoggingConfig": ("vertebra.telemetry.logger", "LoggingConfig"),
     "ModelPricing": ("vertebra.telemetry.genai", "ModelPricing"),
     "OpenSpanInfo": ("vertebra.telemetry.plugin", "OpenSpanInfo"),
+    "RequestLoggingConfig": ("vertebra.telemetry.logger", "RequestLoggingConfig"),
     "SpanData": ("vertebra.telemetry.otel", "SpanData"),
     "SpanExporter": ("vertebra.telemetry.otel", "SpanExporter"),
     "SqlTracePropagator": ("vertebra.telemetry.db_propagation", "SqlTracePropagator"),

@@ -788,6 +788,9 @@ def _attach_realtime_mounts(app: Vertebra, raw: str | None) -> str | None:
 
 def _extract_offload_config_json(app: Any) -> str | None:
     if isinstance(app, Vertebra):
+        native_offload = app._vertebra_offload_config_json
+        if isinstance(native_offload, str) and native_offload:
+            return native_offload
         for _prefix, mounted_app, _protocol in app.mounts:
             if isinstance(mounted_app, str):
                 continue

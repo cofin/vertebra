@@ -9,11 +9,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
 from vertebra.typing import LifecycleHook
+
+if TYPE_CHECKING:
+    from vertebra.framework.middleware._config import (
+        AllowedHostsConfig,
+        CompressionConfig,
+        CORSConfig,
+        ProxyHeadersConfig,
+    )
+    from vertebra.framework.middleware._types import MiddlewareCallable
+    from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
     "AppConfig",
@@ -66,6 +76,12 @@ class AppConfig(msgspec.Struct, kw_only=True):
     di_check_graph_divergence_ignore: list[Any] = msgspec.field(default_factory=list)
     """Dependency keys excluded from shared-scope graph divergence checks."""
     guards: list[Callable[..., Any]] = msgspec.field(default_factory=list)
+    middleware: list[MiddlewareCallable] = msgspec.field(default_factory=list)
+    cors_config: CORSConfig | None = None
+    compression_config: CompressionConfig | None = None
+    proxy_headers_config: ProxyHeadersConfig | None = None
+    allowed_hosts_config: AllowedHostsConfig | None = None
+    request_logging_config: RequestLoggingConfig | None = None
     exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
     after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
     before_send: list[Callable[..., Any]] = msgspec.field(default_factory=list)

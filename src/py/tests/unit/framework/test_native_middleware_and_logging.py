@@ -1,0 +1,816 @@
+"""Unit tests for native Vertebra middleware chains, offload configs, RequestLoggingConfig, and TestClient parity."""
+
+from __future__ import annotations
+
+import gzip
+import logging
+import threading
+from typing import Any
+
+import pytest
+
+import vertebra
+from vertebra import (
+    AllowedHostsConfig,
+    CompressionConfig,
+    Controller,
+    CORSConfig,
+    HTTPException,
+    NextHandler,
+    ProxyHeadersConfig,
+    RequestLoggingConfig,
+    Router,
+    Vertebra,
+    compile_middleware_chain,
+    get,
+    post,
+)
+from vertebra._vertebra import Request, Response
+from vertebra.cli.plugin_registry import _extract_offload_config_json
+from vertebra.framework.middleware import (
+    MiddlewareProtocol,
+    build_builtin_middlewares,
+)
+from vertebra.server._dispatch import (
+    _compile_worker_middleware_pipeline,
+    dispatch_batch,
+    partition_batch,
+)
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
+from vertebra.server._loops import EventLoopPool
+from vertebra.server.worker import Worker, _resolve_app_middlewares
+from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
+from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.utils.serializers import decode_json
+
+
+def test_top_level_and_submodule_exports() -> None:
+    """Verify middleware configs, protocol, compiler, and RequestLoggingConfig are exported cleanly."""
+    assert vertebra.CORSConfig is CORSConfig
+    assert vertebra.CompressionConfig is CompressionConfig
+    assert vertebra.ProxyHeadersConfig is ProxyHeadersConfig
+    assert vertebra.AllowedHostsConfig is AllowedHostsConfig
+    assert vertebra.RequestLoggingConfig is RequestLoggingConfig
+    assert vertebra.MiddlewareProtocol is MiddlewareProtocol
+    assert vertebra.compile_middleware_chain is compile_middleware_chain
+
+
+def test_middleware_outer_to_inner_ordering_across_layers() -> None:
+    """Verify app -> router -> controller -> route middleware runs strictly outer-to-inner."""
+    events: list[str] = []
+
+    def _make_recorder(label: str) -> Any:
+        async def _mw(request: Request, call_next: NextHandler) -> Response:
+            events.append(f"{label}:before")
+            response = await call_next(request)
+            response.append_header("x-order", label)
+            events.append(f"{label}:after")
+            return response
+
+        return _mw
+
+    class ItemController(Controller):
+        path = "/items"
+        middleware = (_make_recorder("controller"),)
+
+        @get("/{item_id:int}", middleware=[_make_recorder("route")])
+        def get_item(self, item_id: int) -> dict[str, int]:
+            events.append("handler")
+            return {"id": item_id}
+
+    router = Router(
+        "/api",
+        route_handlers=[ItemController],
+        middleware=[_make_recorder("router")],
+    )
+    app = Vertebra(
+        route_handlers=[router],
+        middleware=[_make_recorder("app_outer"), _make_recorder("app_inner")],
+    )
+
+    with TestClient(app) as client:
+        resp = client.get("/api/items/42")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"id": 42}
+    assert events == [
+        "app_outer:before",
+        "app_inner:before",
+        "router:before",
+        "controller:before",
+        "route:before",
+        "handler",
+        "route:after",
+        "controller:after",
+        "router:after",
+        "app_inner:after",
+        "app_outer:after",
+    ]
+    assert resp.get_headers("x-order") == ["route", "controller", "router", "app_inner", "app_outer"]
+
+
+def test_sync_short_circuit_and_protocol_middleware() -> None:
+    """Verify sync short-circuiting middleware and MiddlewareProtocol objects work uniformly."""
+    handler_called = False
+
+    class HeaderTagMiddleware:
+        def __init__(self, header_name: str, header_value: str) -> None:
+            self._name = header_name
+            self._value = header_value
+
+        async def __call__(self, request: Request, call_next: NextHandler) -> Response:
+            response = await call_next(request)
+            response.append_header(self._name, self._value)
+            return response
+
+    def block_without_token(request: Request, call_next: NextHandler) -> Response | Any:
+        if request.headers.get("x-token") != "secret":
+            return Response(401, b"unauthorized", [("content-type", "text/plain")], request.request_id)
+        return call_next(request)
+
+    tagger = HeaderTagMiddleware("x-mw", "tagged")
+    assert isinstance(tagger, MiddlewareProtocol)
+
+    @get("/protected")
+    def protected() -> dict[str, bool]:
+        nonlocal handler_called
+        handler_called = True
+        return {"ok": True}
+
+    app = Vertebra(route_handlers=[protected], middleware=[tagger, block_without_token])
+
+    with TestClient(app) as client:
+        denied = client.get("/protected")
+        assert denied.status_code == 401
+        assert denied.text == "unauthorized"
+        assert denied.headers["x-mw"] == "tagged"
+        assert handler_called is False
+
+        allowed = client.get("/protected", headers={"x-token": "secret"})
+        assert allowed.status_code == 200
+        assert allowed.json() == {"ok": True}
+        assert allowed.headers["x-mw"] == "tagged"
+        assert handler_called is True
+
+
+def test_middleware_modifies_404_405_and_error_responses() -> None:
+    """Verify app and route middleware inspect and mutate headers on 404, 405, HTTPException, and 500."""
+    seen_statuses: list[int] = []
+
+    async def app_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        seen_statuses.append(response.status)
+        response.append_header("x-app-seen", str(response.status))
+        return response
+
+    async def route_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-route-seen", str(response.status))
+        return response
+
+    @get("/only-get", middleware=[route_mw])
+    def only_get() -> str:
+        return "ok"
+
+    @get("/http-err", middleware=[route_mw])
+    def http_err() -> str:
+        raise HTTPException(status_code=418, detail="teapot")
+
+    @get("/boom", middleware=[route_mw])
+    def boom() -> str:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    app = Vertebra(route_handlers=[only_get, http_err, boom], middleware=[app_mw])
+
+    with TestClient(app) as client:
+        r404 = client.get("/missing")
+        assert r404.status_code == 404
+        assert r404.headers["x-app-seen"] == "404"
+
+        r405 = client.post("/only-get")
+        assert r405.status_code == 405
+        assert r405.headers["x-app-seen"] == "405"
+        assert "GET" in r405.headers["allow"]
+
+        r418 = client.get("/http-err")
+        assert r418.status_code == 418
+        assert r418.headers["x-route-seen"] == "418"
+        assert r418.headers["x-app-seen"] == "418"
+
+        r500 = client.get("/boom")
+        assert r500.status_code == 500
+        assert r500.headers["x-route-seen"] == "500"
+        assert r500.headers["x-app-seen"] == "500"
+
+    assert seen_statuses == [404, 405, 418, 500]
+
+    with TestClient(app, raise_server_exceptions=True) as strict_client, pytest.raises(RuntimeError, match="boom"):
+        strict_client.get("/boom")
+
+
+def test_zero_overhead_fast_path_when_middleware_unused() -> None:
+    """Verify empty middleware produces zero wrapper closures and preserves sync/native fast paths."""
+
+    async def endpoint(request: Request) -> Response:
+        return Response(200, b"ok", None, request.request_id)
+
+    assert compile_middleware_chain((), endpoint) is endpoint
+
+    @get("/fast")
+    def fast_sync() -> str:
+        return "fast"
+
+    app = Vertebra(route_handlers=[fast_sync])
+    handler_fn = next(iter(app._handlers.values()))
+    spec = compile_handler_spec(handler_fn)
+    assert spec.is_async is False
+    assert _resolve_app_middlewares(app) == ()
+
+    client = TestClient(app, run_lifespan=False)
+    assert client._app_middleware_pipeline is None
+    assert client.get("/fast").text == "fast"
+
+
+def test_cors_config_validation_preflight_and_response_headers() -> None:
+    """Verify CORSConfig fails closed on wildcard+credentials and handles preflight and CORS responses."""
+    with pytest.raises(ValueError, match="allow_credentials"):
+        CORSConfig(allow_origins=("*",), allow_credentials=True)
+
+    with pytest.raises(ValueError, match="max_age"):
+        CORSConfig(max_age=-1)
+
+    @get("/data")
+    def data() -> dict[str, str]:
+        return {"hello": "cors"}
+
+    app = Vertebra(
+        route_handlers=[data],
+        cors_config=CORSConfig(
+            allow_origins=("https://app.example.com",),
+            allow_methods=("GET", "POST"),
+            allow_headers=("Authorization", "X-Custom"),
+            allow_credentials=True,
+            expose_headers=("X-Request-Id",),
+            max_age=300,
+        ),
+    )
+
+    with TestClient(app) as client:
+        preflight = client.options(
+            "/data",
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, X-Custom",
+            },
+        )
+        assert preflight.status_code == 204
+        assert preflight.headers["access-control-allow-origin"] == "https://app.example.com"
+        assert preflight.headers["access-control-allow-credentials"] == "true"
+        assert preflight.headers["access-control-allow-methods"] == "GET, POST"
+        assert preflight.headers["access-control-allow-headers"] == "Authorization, X-Custom"
+        assert preflight.headers["access-control-max-age"] == "300"
+        assert "Origin" in preflight.headers["vary"]
+
+        denied_origin = client.options(
+            "/data",
+            headers={
+                "Origin": "https://evil.example.com",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert denied_origin.status_code == 403
+
+        denied_method = client.options(
+            "/data",
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "DELETE",
+            },
+        )
+        assert denied_method.status_code == 400
+
+        actual = client.get("/data", headers={"Origin": "https://app.example.com"})
+        assert actual.status_code == 200
+        assert actual.headers["access-control-allow-origin"] == "https://app.example.com"
+        assert actual.headers["access-control-allow-credentials"] == "true"
+        assert actual.headers["access-control-expose-headers"] == "X-Request-Id"
+        assert "Origin" in actual.headers["vary"]
+
+
+def test_compression_config_gzip_threshold_vary_and_exclusions() -> None:
+    """Verify CompressionConfig compresses eligible payloads, respects minimum_size, and weakens strong ETags."""
+
+    @get("/large")
+    def large() -> Response:
+        payload = ('{"message":"' + ("vertebra" * 100) + '"}').encode("utf-8")
+        return Response(200, payload, [("content-type", "application/json"), ("etag", '"abc123"')])
+
+    @get("/small")
+    def small() -> dict[str, str]:
+        return {"ok": "tiny"}
+
+    @get("/raw")
+    def excluded_path() -> dict[str, str]:
+        return {"blob": "x" * 1000}
+
+    app = Vertebra(
+        route_handlers=[large, small, excluded_path],
+        compression_config=CompressionConfig(
+            backend="gzip",
+            minimum_size=128,
+            gzip_compression_level=6,
+            exclude_paths=("/raw",),
+        ),
+    )
+
+    with TestClient(app) as client:
+        compressed = client.get("/large", headers={"Accept-Encoding": "gzip"})
+        assert compressed.status_code == 200
+        assert compressed.headers["content-encoding"] == "gzip"
+        assert "Accept-Encoding" in compressed.headers["vary"]
+        assert compressed.headers["etag"] == 'W/"abc123"'
+        assert decode_json(gzip.decompress(compressed.content))["message"] == "vertebra" * 100
+
+        rejected = client.get("/large", headers={"Accept-Encoding": "gzip;q=0"})
+        assert rejected.status_code == 200
+        assert "content-encoding" not in rejected.headers
+        assert "Accept-Encoding" in rejected.headers["vary"]
+
+        tiny = client.get("/small", headers={"Accept-Encoding": "gzip"})
+        assert tiny.status_code == 200
+        assert "content-encoding" not in tiny.headers
+
+        skipped = client.get("/raw", headers={"Accept-Encoding": "gzip"})
+        assert skipped.status_code == 200
+        assert "content-encoding" not in skipped.headers
+
+
+def test_proxy_headers_trusted_vs_untrusted_and_hop_walk() -> None:
+    """Verify ProxyHeadersConfig walks XFF/Forwarded right-to-left for trusted peers and strips untrusted headers."""
+
+    @get("/whoami")
+    def whoami(request: Request) -> dict[str, Any]:
+        return {
+            "client": list(request.client) if request.client else None,
+            "scheme": request.scheme,
+            "host": request.host,
+            "xff": request.headers.get("x-forwarded-for"),
+            "xfcc": request.headers.get("x-forwarded-client-cert"),
+            "proxy_client": list(request.state["proxy_client"]) if "proxy_client" in request.state else None,
+            "proxy_scheme": request.state.get("proxy_scheme"),
+            "proxy_host": request.state.get("proxy_host"),
+        }
+
+    app = Vertebra(
+        route_handlers=[whoami],
+        proxy_headers_config=ProxyHeadersConfig(
+            trusted_hosts=("10.0.0.0/8", "127.0.0.1"),
+            trusted_proxy_hops=2,
+            strip_untrusted=True,
+        ),
+    )
+
+    with TestClient(app, client=("10.0.0.5", 44321)) as client:
+        trusted_resp = client.get(
+            "/whoami",
+            headers={
+                "X-Forwarded-For": "198.51.100.7, 203.0.113.9, 10.0.0.2",
+                "X-Forwarded-Proto": "https, http",
+                "X-Forwarded-Host": "public.example.com, internal.local",
+            },
+        )
+        assert trusted_resp.status_code == 200
+        body = trusted_resp.json()
+        assert body["client"] == ["203.0.113.9", 0]
+        assert body["scheme"] == "https"
+        assert body["host"] == "public.example.com"
+        assert body["proxy_client"] == ["203.0.113.9", 0]
+        assert body["proxy_scheme"] == "https"
+        assert body["proxy_host"] == "public.example.com"
+
+        rfc7239 = client.get(
+            "/whoami",
+            headers={
+                "Forwarded": 'for=203.0.113.44;proto=https;host="api.example.com", for=10.0.0.3;proto=http;host="edge.local"',
+            },
+        )
+        assert rfc7239.status_code == 200
+        rfc_body = rfc7239.json()
+        assert rfc_body["client"] == ["203.0.113.44", 0]
+        assert rfc_body["scheme"] == "https"
+        assert rfc_body["host"] == "api.example.com"
+
+        untrusted_resp = client.get(
+            "/whoami",
+            client=("198.51.100.99", 55555),
+            headers={
+                "X-Forwarded-For": "203.0.113.1",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "spoofed.example.com",
+                "X-Forwarded-Client-Cert": "Hash=abc",
+            },
+        )
+        assert untrusted_resp.status_code == 200
+        untrusted_body = untrusted_resp.json()
+        assert untrusted_body["client"] == ["198.51.100.99", 55555]
+        assert untrusted_body["scheme"] == "http"
+        assert untrusted_body["host"] == "testserver"
+        assert untrusted_body["xff"] is None
+        assert untrusted_body["xfcc"] is None
+
+
+@pytest.mark.anyio
+async def test_async_test_client_peer_override() -> None:
+    """Verify AsyncTestClient propagates default and per-request client peer tuples into Request.client."""
+
+    @get("/peer")
+    async def peer(request: Request) -> list[Any] | None:
+        return list(request.client) if request.client else None
+
+    app = Vertebra(route_handlers=[peer])
+    async with AsyncTestClient(app, client=("10.1.2.3", 9000)) as client:
+        default_resp = await client.get("/peer")
+        assert default_resp.json() == ["10.1.2.3", 9000]
+        override_resp = await client.get("/peer", client=("192.0.2.55", 12345))
+        assert override_resp.json() == ["192.0.2.55", 12345]
+
+
+def test_allowed_hosts_exact_wildcard_ipv6_exclusions_and_www_redirect() -> None:
+    """Verify AllowedHostsConfig handles exact, wildcard, IPv6, exclude_paths, www_redirect, and 400 rejection."""
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    @get("/health/live")
+    def health() -> str:
+        return "alive"
+
+    app = Vertebra(
+        route_handlers=[ping, health],
+        allowed_hosts_config=AllowedHostsConfig(
+            allowed_hosts=("example.com", "*.api.example.com", "[::1]"),
+            exclude_paths=("/health/*",),
+            www_redirect=True,
+        ),
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/ping", headers={"Host": "example.com:8080"}).status_code == 200
+        assert client.get("/ping", headers={"Host": "v1.api.example.com"}).status_code == 200
+        assert client.get("/ping", headers={"Host": "[::1]:8000"}).status_code == 200
+        assert client.get("/health/live", headers={"Host": "untrusted.invalid"}).status_code == 200
+
+        redir = client.get("/ping?a=1", headers={"Host": "www.example.com:8080"})
+        assert redir.status_code == 301
+        assert redir.headers["location"] == "http://example.com:8080/ping?a=1"
+
+        rejected = client.get("/ping", headers={"Host": "evil.com"})
+        assert rejected.status_code == 400
+
+    no_redir_app = Vertebra(
+        route_handlers=[ping],
+        allowed_hosts_config=AllowedHostsConfig(
+            allowed_hosts=("example.com",),
+            www_redirect=False,
+        ),
+    )
+    with TestClient(no_redir_app) as client:
+        assert client.get("/ping", headers={"Host": "www.example.com"}).status_code == 400
+
+
+def test_request_logging_config_fields_redaction_trace_and_sink(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify RequestLoggingConfig selects fields, redacts headers/cookies/body, extracts W3C trace, and emits."""
+    captured: list[dict[str, Any]] = []
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    span_id = "00f067aa0ba902b7"
+
+    @post("/login")
+    def login() -> Response:
+        return Response(
+            200,
+            b'{"ok":true}',
+            [
+                ("content-type", "application/json"),
+                ("set-cookie", "session=supersecret; HttpOnly"),
+                ("set-cookie", "theme=dark"),
+            ],
+        )
+
+    @get("/healthz")
+    def healthz() -> str:
+        return "ok"
+
+    app = Vertebra(
+        route_handlers=[login, healthz],
+        request_logging_config=RequestLoggingConfig(
+            request_fields=(
+                "method",
+                "path",
+                "client_ip",
+                "request_id",
+                "trace_id",
+                "span_id",
+                "headers",
+                "cookies",
+                "body",
+            ),
+            response_fields=("status", "body_size", "duration_ms", "response_headers", "response_cookies"),
+            obfuscate_headers=("Authorization", "X-Api-Key"),
+            obfuscate_cookies=("Session",),
+            obfuscate_body_fields=("Password",),
+            redacted_value="[REDACTED]",
+            exclude_paths=("/healthz",),
+            sink=captured.append,
+        ),
+    )
+
+    with TestClient(app, client=("203.0.113.10", 51000)) as client:
+        resp = client.post(
+            "/login",
+            headers={
+                "Authorization": "Bearer top-secret",
+                "X-API-KEY": "key-123",
+                "X-Safe": "visible",
+                "X-Request-Id": "req-abc-1",
+                "traceparent": f"00-{trace_id}-{span_id}-01",
+                "Cookie": "session=abc123; prefs=compact",
+            },
+            json={"username": "alice", "password": "hunter2"},
+        )
+        assert resp.status_code == 200
+        assert client.get("/healthz").status_code == 200
+
+    assert len(captured) == 1
+    rec = captured[0]
+    assert rec["method"] == "POST"
+    assert rec["path"] == "/login"
+    assert rec["client_ip"] == "203.0.113.10"
+    assert rec["request_id"] == "req-abc-1"
+    assert rec["trace_id"] == trace_id
+    assert rec["span_id"] == span_id
+    assert rec["status"] == 200
+    assert rec["body_size"] == len(b'{"ok":true}')
+    assert isinstance(rec["duration_ms"], float)
+    assert rec["headers"]["authorization"] == "[REDACTED]"
+    assert rec["headers"]["x-api-key"] == "[REDACTED]"
+    assert rec["headers"]["x-safe"] == "visible"
+    assert rec["cookies"] == {"session": "[REDACTED]", "prefs": "compact"}
+    assert rec["body"] == {"username": "alice", "password": "[REDACTED]"}
+    assert rec["response_cookies"] == {"session": "[REDACTED]", "theme": "dark"}
+
+    logger_name = "vertebra.test.request_logging"
+    text_app = Vertebra(
+        route_handlers=[healthz],
+        request_logging_config=RequestLoggingConfig(
+            request_fields=("method", "path", "trace_id", "span_id"),
+            response_fields=("status",),
+            logger_name=logger_name,
+            format="json",
+        ),
+    )
+    ctx = TraceContext(trace_id=trace_id, span_id=span_id, trace_flags=1)
+    token = TraceContext.set_current(ctx)
+    try:
+        with caplog.at_level(logging.INFO, logger=logger_name), TestClient(text_app) as client:
+            assert client.get("/healthz").status_code == 200
+    finally:
+        TraceContext.reset_current(token)
+
+    assert len(caplog.records) == 1
+    parsed = decode_json(caplog.records[0].getMessage())
+    assert parsed == {
+        "method": "GET",
+        "path": "/healthz",
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "status": 200,
+    }
+
+
+def test_telemetry_plugin_wires_request_logging_config() -> None:
+    """Verify TelemetryConfig.request_logging_config propagates onto Vertebra via TelemetryPlugin."""
+    records: list[dict[str, Any]] = []
+
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(
+            request_logging_config=RequestLoggingConfig(
+                request_fields=("method", "path", "trace_id", "span_id"),
+                response_fields=("status",),
+                sink=records.append,
+            )
+        )
+    )
+    app = Vertebra(route_handlers=[ping], plugins=[plugin])
+    assert app.request_logging_config is not None
+
+    with TestClient(app) as client:
+        resp = client.get("/ping")
+        assert resp.status_code == 200
+
+    assert len(records) == 1
+    assert records[0]["method"] == "GET"
+    assert records[0]["path"] == "/ping"
+    assert records[0]["status"] == 200
+    assert len(records[0]["trace_id"]) == 32
+    assert len(records[0]["span_id"]) == 16
+
+
+def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify build_offload_plan and _extract_offload_config_json emit exact Rust keys and skip Python fallbacks when active."""
+    sink_records: list[dict[str, Any]] = []
+
+    @get("/hello")
+    def hello() -> dict[str, str]:
+        return {"payload": "x" * 600}
+
+    plain_app = Vertebra(route_handlers=[hello])
+    assert plain_app.build_offload_plan() is None
+    assert plain_app._vertebra_offload_config_json is None
+    assert _extract_offload_config_json(plain_app) is None
+
+    app = Vertebra(
+        route_handlers=[hello],
+        cors_config=CORSConfig(
+            allow_origins=("https://app.example.com",),
+            allow_methods=("GET",),
+            allow_headers=("Authorization",),
+            allow_credentials=True,
+            expose_headers=("X-Trace-Id",),
+            max_age=900,
+        ),
+        compression_config=CompressionConfig(
+            backend="zstd",
+            minimum_size=256,
+            zstd_compression_level=5,
+            exclude_paths=("/raw", "/static/*"),
+        ),
+        proxy_headers_config=ProxyHeadersConfig(
+            trusted_hosts=("10.0.0.0/8",),
+            trusted_proxy_hops=2,
+            strip_untrusted=True,
+        ),
+        allowed_hosts_config=AllowedHostsConfig(
+            allowed_hosts=("example.com", "*.api.example.com"),
+            exclude_paths=("/healthz",),
+            www_redirect=True,
+            redirect_domains=("www.example.com",),
+        ),
+        request_logging_config=RequestLoggingConfig(
+            request_fields=("method", "path", "trace_id"),
+            response_fields=("status", "duration_ms"),
+            obfuscate_headers=("authorization",),
+            obfuscate_cookies=("session",),
+            redacted_value="***",
+            exclude_paths=("/metrics",),
+            format="json",
+            sink=sink_records.append,
+        ),
+    )
+
+    plan = app.build_offload_plan()
+    assert plan is not None
+    raw_json = _extract_offload_config_json(app)
+    assert raw_json is not None
+    decoded = decode_json(raw_json)
+    assert decoded == plan.to_server_config()
+
+    assert decoded["cors"] == {
+        "allow_origins": ["https://app.example.com"],
+        "allow_methods": ["GET"],
+        "allow_headers": ["Authorization"],
+        "allow_credentials": True,
+        "expose_headers": ["X-Trace-Id"],
+        "max_age": 900,
+        "allow_origin_regex": None,
+    }
+    assert decoded["compression"] == {
+        "backend": "zstd",
+        "minimum_size": 256,
+        "gzip_compress_level": 6,
+        "brotli_quality": 4,
+        "zstd_level": 5,
+        "exclude_patterns": ["/static/"],
+        "excluded_paths": ["/raw"],
+    }
+    assert decoded["proxy_headers"] == {
+        "trusted_hosts": ["10.0.0.0/8"],
+        "trusted_proxy_hops": 2,
+        "strip_untrusted": True,
+    }
+    assert decoded["allowed_hosts"] == {
+        "allowed_hosts": ["example.com", "*.api.example.com"],
+        "exclude_paths": ["/healthz"],
+        "www_redirect": True,
+        "redirect_domains": ["www.example.com"],
+    }
+    assert decoded["request_logging"] == {
+        "enabled": True,
+        "request_fields": ["method", "path", "trace_id"],
+        "response_fields": ["status", "duration_ms"],
+        "obfuscate_headers": ["authorization"],
+        "obfuscate_cookies": ["session"],
+        "redacted_value": "***",
+        "exclude_paths": ["/metrics"],
+        "format": "json",
+    }
+
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    active_without_sink = build_builtin_middlewares(
+        proxy_headers_config=app.proxy_headers_config,
+        allowed_hosts_config=app.allowed_hosts_config,
+        cors_config=app.cors_config,
+        compression_config=app.compression_config,
+        request_logging_config=RequestLoggingConfig(),
+    )
+    assert active_without_sink == ()
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/hello",
+            headers={
+                "Host": "untrusted.invalid",
+                "Origin": "https://app.example.com",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        assert resp.status_code == 200
+        assert "access-control-allow-origin" not in resp.headers
+        assert "content-encoding" not in resp.headers
+    assert len(sink_records) == 1
+
+
+@pytest.mark.anyio
+async def test_worker_middleware_pipeline_and_dispatch_batch() -> None:
+    """Verify Worker middleware pipeline and dispatch_batch run app and route middleware uniformly."""
+
+    async def app_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-worker-app", "yes")
+        return response
+
+    async def route_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-worker-route", "yes")
+        return response
+
+    @get("/work", middleware=[route_mw])
+    def work() -> dict[str, str]:
+        return {"status": "done"}
+
+    app = Vertebra(route_handlers=[work], middleware=[app_mw])
+    worker = Worker(app)
+    compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
+    app_mws = _resolve_app_middlewares(app)
+    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+
+    hid = next(iter(compiled))
+    req = Request.from_parts("GET", "/work", request_id=7, handler_id=hid, app=app)
+    resp = await pipeline(req)
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in resp.headers}
+    assert resp.status == 200
+    assert decode_json(resp.body) == {"status": "done"}
+    assert headers["x-worker-route"] == "yes"
+    assert headers["x-worker-app"] == "yes"
+
+    missing_req = Request.from_parts("GET", "/missing", request_id=8, handler_id=999999, app=app)
+    missing_resp = await pipeline(missing_req)
+    missing_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in missing_resp.headers}
+    assert missing_resp.status == 404
+    assert missing_headers["x-worker-app"] == "yes"
+
+    submitted: list[Response] = []
+    done = threading.Event()
+
+    def _capture_submit(response: Response) -> None:
+        submitted.append(response)
+        if len(submitted) >= 2:
+            done.set()
+
+    loop_pool = EventLoopPool(size=1, inline_single_loop=False)
+    try:
+        batch_plan = partition_batch([req, missing_req], compiled, ())
+        dispatch_batch(
+            batch_plan,
+            (),
+            loop_pool,
+            submit=_capture_submit,
+            exception_context=worker._exception_context,
+            contexts_premerged=True,
+            app_middleware=app_mws,
+        )
+        assert done.wait(timeout=2.0)
+    finally:
+        loop_pool.stop()
+
+    assert len(submitted) == 2
+    statuses = {r.request_id: r.status for r in submitted}
+    assert statuses == {7: 200, 8: 404}
