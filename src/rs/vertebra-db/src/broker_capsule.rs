@@ -1105,15 +1105,15 @@ pub enum PlaceholderStyle {
 }
 
 fn push_placeholder(out: &mut String, style: PlaceholderStyle, slot: usize) {
+    use std::fmt::Write as _;
+
     match style {
         PlaceholderStyle::QuestionMark => out.push('?'),
         PlaceholderStyle::DollarNumbered => {
-            out.push('$');
-            out.push_str(&slot.to_string());
+            let _ = write!(out, "${slot}");
         }
         PlaceholderStyle::ColonNumbered => {
-            out.push(':');
-            out.push_str(&slot.to_string());
+            let _ = write!(out, ":{slot}");
         }
     }
 }

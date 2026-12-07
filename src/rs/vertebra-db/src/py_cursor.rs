@@ -34,7 +34,8 @@ impl<V: Clone> PlanLruCache<V> {
     /// Look up `key`, promoting it to most-recently-used on hit.
     pub fn get(&mut self, key: &str) -> Option<V> {
         let val = self.entries.get(key).cloned()?;
-        if let Some(pos) = self.order.iter().position(|k| k.as_ref() == key)
+        if self.order.back().map(AsRef::as_ref) != Some(key)
+            && let Some(pos) = self.order.iter().rposition(|k| k.as_ref() == key)
             && let Some(entry_key) = self.order.remove(pos)
         {
             self.order.push_back(entry_key);
@@ -172,10 +173,9 @@ impl BufferedCursorState {
             return Ok(PyList::empty(py).unbind());
         }
         let end = self.pos.saturating_add(count).min(self.rows.len());
-        let slice = &self.rows[self.pos..end];
-        let items: Vec<Bound<'_, PyTuple>> = slice.iter().map(|r| r.bind(py).clone()).collect();
+        let list = PyList::new(py, &self.rows[self.pos..end])?;
         self.pos = end;
-        Ok(PyList::new(py, items)?.unbind())
+        Ok(list.unbind())
     }
 
     /// Fetch all remaining buffered rows as a Python `list[tuple]`.
@@ -184,10 +184,9 @@ impl BufferedCursorState {
         if self.description.is_none() || self.pos >= self.rows.len() {
             return Ok(PyList::empty(py).unbind());
         }
-        let slice = &self.rows[self.pos..];
-        let items: Vec<Bound<'_, PyTuple>> = slice.iter().map(|r| r.bind(py).clone()).collect();
+        let list = PyList::new(py, &self.rows[self.pos..])?;
         self.pos = self.rows.len();
-        Ok(PyList::new(py, items)?.unbind())
+        Ok(list.unbind())
     }
 
     /// Return a cloned reference to the active PEP 249 `description` tuple, if any.
@@ -443,7 +442,7 @@ mod tests {
 
     use super::{
         AttachingExecutingGuard, BufferedCursorState, BufferedExecutingGuard, CursorResultState,
-        build_description_7tuple, lock_state, rows_to_tuples,
+        PlanLruCache, build_description_7tuple, lock_state, rows_to_tuples,
     };
 
     #[derive(Default)]
@@ -639,6 +638,57 @@ mod tests {
             })
             .expect_err("error propagates");
             assert!(err.is_instance_of::<PyRuntimeError>(py));
+        });
+    }
+
+    #[test]
+    fn plan_lru_cache_mru_hit_promotion_and_eviction() {
+        let mut cache = PlanLruCache::new(2);
+        cache.insert("SELECT 1".into(), 1_u32);
+        cache.insert("SELECT 2".into(), 2_u32);
+        assert_eq!(cache.get("SELECT 2"), Some(2));
+        assert_eq!(cache.get("SELECT 1"), Some(1));
+        cache.insert("SELECT 3".into(), 3_u32);
+        assert_eq!(cache.get("SELECT 2"), None);
+        assert_eq!(cache.get("SELECT 1"), Some(1));
+        assert_eq!(cache.get("SELECT 3"), Some(3));
+    }
+
+    #[test]
+    fn buffered_cursor_state_fetchmany_and_fetchall_advance_cursor() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut state = BufferedCursorState::new();
+            let desc = build_description_7tuple(py, [("id", None, Some(false))])
+                .expect("build_description_7tuple");
+            let rows = rows_to_tuples(py, &[vec![1_i64], vec![2], vec![3], vec![4]], |py, v| {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            })
+            .expect("rows_to_tuples");
+            state.store(Some(desc), rows, 4, None);
+
+            let first_two = state.fetchmany(py, Some(2)).expect("fetchmany(2)");
+            assert_eq!(
+                first_two
+                    .bind(py)
+                    .extract::<Vec<(i64,)>>()
+                    .expect("extract first_two"),
+                vec![(1,), (2,)]
+            );
+            let rest = state.fetchall(py).expect("fetchall");
+            assert_eq!(
+                rest.bind(py)
+                    .extract::<Vec<(i64,)>>()
+                    .expect("extract rest"),
+                vec![(3,), (4,)]
+            );
+            assert!(
+                state
+                    .fetchall(py)
+                    .expect("empty fetchall")
+                    .bind(py)
+                    .is_empty()
+            );
         });
     }
 }
