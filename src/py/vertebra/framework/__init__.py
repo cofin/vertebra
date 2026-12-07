@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         queues,
         realtime_auth,
         security,
+        sessions,
         ssr,
         storage,
         stores,
@@ -151,6 +152,12 @@ if TYPE_CHECKING:
         query,
         subscription,
     )
+    from vertebra.framework.sessions import (
+        ServerSideSessionConfig,
+        ServerSideSessionMiddleware,
+        Session,
+        SessionPlugin,
+    )
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -228,7 +235,11 @@ __all__ = (
     "Router",
     "SerializationPlugin",
     "ServerException",
+    "ServerSideSessionConfig",
+    "ServerSideSessionMiddleware",
     "ServiceUnavailableException",
+    "Session",
+    "SessionPlugin",
     "SkipValidation",
     "State",
     "TooManyRequestsException",
@@ -276,6 +287,7 @@ __all__ = (
     "realtime_auth",
     "route",
     "security",
+    "sessions",
     "ssr",
     "storage",
     "stores",
@@ -308,6 +320,7 @@ __lazy_modules__ = [
     "vertebra.framework.queues",
     "vertebra.framework.realtime_auth",
     "vertebra.framework.security",
+    "vertebra.framework.sessions",
     "vertebra.framework.ssr",
     "vertebra.framework.storage",
     "vertebra.framework.stores",
@@ -389,7 +402,11 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "Router": ("vertebra.framework._router", "Router"),
     "SerializationPlugin": ("vertebra.framework._plugins", "SerializationPlugin"),
     "ServerException": ("vertebra.framework._exceptions", "ServerException"),
+    "ServerSideSessionConfig": ("vertebra.framework.sessions", "ServerSideSessionConfig"),
+    "ServerSideSessionMiddleware": ("vertebra.framework.sessions", "ServerSideSessionMiddleware"),
     "ServiceUnavailableException": ("vertebra.framework._exceptions", "ServiceUnavailableException"),
+    "Session": ("vertebra.framework.sessions", "Session"),
+    "SessionPlugin": ("vertebra.framework.sessions", "SessionPlugin"),
     "SkipValidation": ("vertebra.framework.params", "SkipValidation"),
     "State": ("vertebra.framework._app", "State"),
     "TooManyRequestsException": ("vertebra.framework._exceptions", "TooManyRequestsException"),
@@ -439,6 +456,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "queues": ("vertebra.framework.queues", ""),
     "realtime_auth": ("vertebra.framework.realtime_auth", ""),
     "security": ("vertebra.framework.security", ""),
+    "sessions": ("vertebra.framework.sessions", ""),
     "ssr": ("vertebra.framework.ssr", ""),
     "storage": ("vertebra.framework.storage", ""),
     "stores": ("vertebra.framework.stores", ""),

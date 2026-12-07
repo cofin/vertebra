@@ -126,6 +126,11 @@ if TYPE_CHECKING:
         query,
         subscription,
     )
+    from vertebra.framework.sessions import (
+        ServerSideSessionConfig,
+        Session,
+        SessionPlugin,
+    )
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -201,7 +206,10 @@ __all__ = (
     "Router",
     "SerializationPlugin",
     "ServerException",
+    "ServerSideSessionConfig",
     "ServiceUnavailableException",
+    "Session",
+    "SessionPlugin",
     "SkipValidation",
     "State",
     "TooManyRequestsException",
@@ -377,6 +385,7 @@ _MIDDLEWARE_EXPORTS = frozenset(
         "compile_middleware_chain",
     }
 )
+_SESSION_EXPORTS = frozenset({"ServerSideSessionConfig", "Session", "SessionPlugin"})
 _TELEMETRY_EXPORTS = frozenset({"RequestLoggingConfig"})
 _EMBEDDING_EXPORTS = frozenset({"Embedder", "VectorBatchView", "VectorView"})
 
@@ -441,6 +450,12 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import middleware
 
         value = getattr(middleware, name)
+        globals()[name] = value
+        return value
+    if name in _SESSION_EXPORTS:
+        from vertebra.framework import sessions
+
+        value = getattr(sessions, name)
         globals()[name] = value
         return value
     if name in _TELEMETRY_EXPORTS:
