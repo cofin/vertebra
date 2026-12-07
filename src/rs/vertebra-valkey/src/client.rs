@@ -1,26 +1,30 @@
-//! PyO3 client and pipeline bindings delegating to `vertebra_resp::client`.
+//! PyO3 client and pipeline bindings delegating to `vertebra_resp::py_commands`.
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::PyDict;
 use tokio::sync::Notify;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr_and_cancel};
 use vertebra_resp::client::py_helpers::{
-    PipelineBuilder, decode_hgetall_py, decode_pipeline_py, extract_bytes_arg, extract_bytes_list,
-    extract_command_arg, extract_hset_pairs, extract_pairs_bytes, extract_streams_arg,
-    extract_varargs_bytes, extract_zadd_members, parse_optional_keys, slot_map_to_py_dict,
-};
-use vertebra_resp::codec::{
-    RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, resp_to_py,
+    PipelineBuilder, extract_bytes_arg, extract_bytes_list, extract_command_arg,
+    extract_hset_pairs, extract_pairs_bytes, extract_streams_arg, extract_varargs_bytes,
+    extract_zadd_members, parse_optional_keys, slot_map_to_py_dict,
 };
 use vertebra_resp::config::{RespConfig, await_pending_python_token};
 use vertebra_resp::error::RespError;
-use vertebra_resp::streams::{
-    build_xack, build_xadd, build_xautoclaim, build_xdel, build_xgroup_create, build_xrange,
-    build_xreadgroup, build_zadd, decode_xautoclaim_py, decode_xrange_py, decode_xreadgroup_py,
+use vertebra_resp::py_commands::{
+    SetOptions, XAddOptions, XAutoClaimOptions, XReadGroupOptions, ZAddOptions, exec_command,
+    exec_decrby, exec_del, exec_eval, exec_evalsha, exec_exists, exec_expire, exec_flushdb,
+    exec_get, exec_hash_expire, exec_hash_field_query, exec_hdel, exec_hget, exec_hgetall,
+    exec_hset, exec_incrby, exec_mget, exec_pexpire, exec_ping, exec_pipeline, exec_pttl,
+    exec_publish, exec_scan, exec_scan_unlink_prefix, exec_script_load, exec_set, exec_ttl,
+    exec_unlink, exec_xack, exec_xadd, exec_xautoclaim, exec_xdel, exec_xgroup_create, exec_xrange,
+    exec_xreadgroup, exec_zadd, reply_bool, reply_bytes_as_str, reply_hgetall, reply_int,
+    reply_int_as_bool, reply_int_list, reply_none, reply_opt_bytes, reply_opt_bytes_list,
+    reply_pipeline, reply_pttl_strict, reply_pttl_strict_py, reply_resp, reply_scan, reply_str,
+    reply_xautoclaim_decoded, reply_xrange_decoded, reply_xreadgroup_decoded,
 };
 
 pub use vertebra_resp::client::{
@@ -125,6 +129,44 @@ fn resolve_engine_config(
     }
 }
 
+fn tracking_stats_dict(py: Python<'_>, engine: &RespEngine) -> PyResult<Py<PyAny>> {
+    let (hits, misses, invalidations, entries) = engine.tracking_stats();
+    let dict = PyDict::new(py);
+    dict.set_item("hits", hits)?;
+    dict.set_item("misses", misses)?;
+    dict.set_item("invalidations", invalidations)?;
+    dict.set_item("entries", entries)?;
+    Ok(dict.into_any().unbind())
+}
+
+fn extract_optional_bytes_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<u8>>> {
+    match obj {
+        Some(v) if !v.is_none() => extract_bytes_list(v),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn extract_optional_bytes_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
+    match obj {
+        Some(v) if !v.is_none() => extract_bytes_arg(v).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn extract_command_args(py: Python<'_>, args: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
+    let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
+    if items.is_empty() {
+        return Err(
+            RespError::programming("execute_command requires a command name").to_py_err(py),
+        );
+    }
+    let mut cmd = Vec::with_capacity(items.len());
+    for item in items {
+        cmd.push(extract_command_arg(&item)?);
+    }
+    Ok(cmd)
+}
+
 /// Synchronous native Valkey client releasing the Python GIL across blocking network calls.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
@@ -194,13 +236,7 @@ impl SyncValkeyClient {
     }
 
     pub fn tracking_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (hits, misses, invalidations, entries) = self.engine.tracking_stats();
-        let dict = PyDict::new(py);
-        dict.set_item("hits", hits)?;
-        dict.set_item("misses", misses)?;
-        dict.set_item("invalidations", invalidations)?;
-        dict.set_item("entries", entries)?;
-        Ok(dict.into_any().unbind())
+        tracking_stats_dict(py, &self.engine)
     }
 
     pub fn cached_keys(&self) -> Vec<String> {
@@ -247,36 +283,23 @@ impl SyncValkeyClient {
     }
 
     pub fn ping(&self, py: Python<'_>) -> PyResult<bool> {
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move { engine.ping().await })
+        self.exec(py, exec_ping(Arc::clone(&self.engine)))
     }
 
     pub fn get(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let res = exec_sync_valkey(py, &self.engine, async move {
-            engine.get_bytes(key_bytes).await
-        })?;
-        match res {
-            Some(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
-            None => Ok(py.None()),
-        }
+        let res = self.exec(
+            py,
+            exec_get(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+        )?;
+        reply_opt_bytes(py, res)
     }
 
     pub fn mget(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let key_list = extract_bytes_list(keys)?;
-        let engine = Arc::clone(&self.engine);
-        let res = exec_sync_valkey(py, &self.engine, async move {
-            engine.mget_bytes(key_list).await
-        })?;
-        let out = PyList::empty(py);
-        for item in res {
-            match item {
-                Some(b) => out.append(PyBytes::new(py, &b))?,
-                None => out.append(py.None())?,
-            }
-        }
-        Ok(out.into_any().unbind())
+        let res = self.exec(
+            py,
+            exec_mget(Arc::clone(&self.engine), extract_bytes_list(keys)?),
+        )?;
+        reply_opt_bytes_list(py, res)
     }
 
     #[pyo3(signature = (key, value, *, px = None, ex = None, nx = false, xx = false))]
@@ -290,115 +313,86 @@ impl SyncValkeyClient {
         nx: bool,
         xx: bool,
     ) -> PyResult<bool> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let val_bytes = extract_bytes_arg(value)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.set_bytes(key_bytes, val_bytes, px, ex, nx, xx).await
-        })
+        self.exec(
+            py,
+            exec_set(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_bytes_arg(value)?,
+                SetOptions { px, ex, nx, xx },
+            ),
+        )
     }
 
     #[pyo3(signature = (*keys))]
     pub fn delete(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<i64> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.multi_key_int_cmd("DEL", key_list, true).await
-        })
+        self.exec(
+            py,
+            exec_del(Arc::clone(&self.engine), extract_varargs_bytes(keys)?, true),
+        )
     }
 
     #[pyo3(signature = (*keys))]
     pub fn unlink(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<i64> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.multi_key_int_cmd("UNLINK", key_list, true).await
-        })
+        self.exec(
+            py,
+            exec_unlink(Arc::clone(&self.engine), extract_varargs_bytes(keys)?, true),
+        )
     }
 
     #[pyo3(signature = (*keys))]
     pub fn exists(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<i64> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.multi_key_int_cmd("EXISTS", key_list, false).await
-        })
+        self.exec(
+            py,
+            exec_exists(Arc::clone(&self.engine), extract_varargs_bytes(keys)?),
+        )
     }
 
     pub fn expire(&self, py: Python<'_>, key: &Bound<'_, PyAny>, seconds: i64) -> PyResult<bool> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let n = exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .single_key_int_arg_cmd("EXPIRE", key_bytes, Some(seconds), false)
-                .await
-        })?;
+        let n = self.exec(
+            py,
+            exec_expire(Arc::clone(&self.engine), extract_bytes_arg(key)?, seconds),
+        )?;
         Ok(n > 0)
     }
 
     pub fn pexpire(&self, py: Python<'_>, key: &Bound<'_, PyAny>, ms: i64) -> PyResult<bool> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let n = exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .single_key_int_arg_cmd("PEXPIRE", key_bytes, Some(ms), false)
-                .await
-        })?;
+        let n = self.exec(
+            py,
+            exec_pexpire(Arc::clone(&self.engine), extract_bytes_arg(key)?, ms),
+        )?;
         Ok(n > 0)
     }
 
     pub fn ttl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .single_key_int_arg_cmd("TTL", key_bytes, None, true)
-                .await
-        })
+        self.exec(
+            py,
+            exec_ttl(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+        )
     }
 
     pub fn pttl(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .single_key_int_arg_cmd("PTTL", key_bytes, None, true)
-                .await
-        })
+        let resp = self.exec(
+            py,
+            exec_pttl(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+        )?;
+        reply_pttl_strict(resp).map_err(|e| e.to_py_err(py))
     }
 
     #[pyo3(signature = (key, amount = 1))]
     pub fn incr(&self, py: Python<'_>, key: &Bound<'_, PyAny>, amount: i64) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![
-            b"INCRBY".to_vec(),
-            key_bytes.clone(),
-            amount.to_string().into_bytes(),
-        ];
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from INCRBY").to_py_err(py))
+        self.exec(
+            py,
+            exec_incrby(Arc::clone(&self.engine), extract_bytes_arg(key)?, amount),
+        )
     }
 
     #[pyo3(signature = (key, amount = 1))]
     pub fn decr(&self, py: Python<'_>, key: &Bound<'_, PyAny>, amount: i64) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![
-            b"DECRBY".to_vec(),
-            key_bytes.clone(),
-            amount.to_string().into_bytes(),
-        ];
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from DECRBY").to_py_err(py))
+        self.exec(
+            py,
+            exec_decrby(Arc::clone(&self.engine), extract_bytes_arg(key)?, amount),
+        )
     }
 
     #[pyo3(signature = (cursor = 0, *, match_pattern = None, count = None))]
@@ -409,23 +403,11 @@ impl SyncValkeyClient {
         match_pattern: Option<String>,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let engine = Arc::clone(&self.engine);
-        let (next_cur, keys) = exec_sync_valkey(py, &self.engine, async move {
-            engine.scan(cursor, match_pattern, count).await
-        })?;
-        let py_keys = PyList::empty(py);
-        for k in keys {
-            py_keys.append(PyBytes::new(py, &k))?;
-        }
-        Ok(PyTuple::new(
+        let res = self.exec(
             py,
-            [
-                next_cur.into_pyobject(py)?.into_any().unbind(),
-                py_keys.into_any().unbind(),
-            ],
-        )?
-        .into_any()
-        .unbind())
+            exec_scan(Arc::clone(&self.engine), cursor, match_pattern, count),
+        )?;
+        reply_scan(py, res)
     }
 
     #[pyo3(signature = (prefix, *, count = 200))]
@@ -435,19 +417,15 @@ impl SyncValkeyClient {
         prefix: &Bound<'_, PyAny>,
         count: u64,
     ) -> PyResult<i64> {
-        let prefix_bytes = extract_bytes_arg(prefix)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.scan_unlink_prefix(prefix_bytes, count).await
-        })
+        self.exec(
+            py,
+            exec_scan_unlink_prefix(Arc::clone(&self.engine), extract_bytes_arg(prefix)?, count),
+        )
     }
 
     #[pyo3(signature = (*, asynchronous = false))]
     pub fn flushdb(&self, py: Python<'_>, asynchronous: bool) -> PyResult<bool> {
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.flushdb(asynchronous).await
-        })
+        self.exec(py, exec_flushdb(Arc::clone(&self.engine), asynchronous))
     }
 
     pub fn publish(
@@ -456,14 +434,14 @@ impl SyncValkeyClient {
         channel: String,
         message: &Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let msg_bytes = extract_bytes_arg(message)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![b"PUBLISH".to_vec(), channel.into_bytes(), msg_bytes];
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            engine.execute_command_routed(cmd, &[], false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from PUBLISH").to_py_err(py))
+        self.exec(
+            py,
+            exec_publish(
+                Arc::clone(&self.engine),
+                channel,
+                extract_bytes_arg(message)?,
+            ),
+        )
     }
 
     #[pyo3(signature = (key, mapping, value = None))]
@@ -474,16 +452,14 @@ impl SyncValkeyClient {
         mapping: &Bound<'_, PyAny>,
         value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let pairs = extract_hset_pairs(py, mapping, value)?;
-        let cmd = build_hset_cmd(&key_bytes, &pairs);
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from HSET").to_py_err(py))
+        self.exec(
+            py,
+            exec_hset(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_hset_pairs(py, mapping, value)?,
+            ),
+        )
     }
 
     pub fn hget(
@@ -492,32 +468,23 @@ impl SyncValkeyClient {
         key: &Bound<'_, PyAny>,
         field: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_bytes = extract_bytes_arg(field)?;
-        let cmd = vec![b"HGET".to_vec(), key_bytes.clone(), field_bytes];
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, true).await
-        })?;
-        match resp.into_result().map_err(|e| e.to_py_err(py))? {
-            RespValue::Null => Ok(py.None()),
-            val => match val.as_bytes() {
-                Some(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
-                None => Ok(py.None()),
-            },
-        }
+        let res = self.exec(
+            py,
+            exec_hget(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_bytes_arg(field)?,
+            ),
+        )?;
+        reply_opt_bytes(py, res)
     }
 
     pub fn hgetall(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = vec![b"HGETALL".to_vec(), key_bytes.clone()];
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, true).await
-        })?;
-        decode_hgetall_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_hgetall(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+        )?;
+        reply_hgetall(py, resp)
     }
 
     #[pyo3(signature = (key, *fields))]
@@ -527,22 +494,14 @@ impl SyncValkeyClient {
         key: &Bound<'_, PyAny>,
         fields: &Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        if field_list.is_empty() {
-            return Err(RespError::programming("HDEL requires at least one field").to_py_err(py));
-        }
-        let mut cmd = Vec::with_capacity(2 + field_list.len());
-        cmd.push(b"HDEL".to_vec());
-        cmd.push(key_bytes.clone());
-        cmd.extend(field_list);
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from HDEL").to_py_err(py))
+        self.exec(
+            py,
+            exec_hdel(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_varargs_bytes(fields)?,
+            ),
+        )
     }
 
     #[pyo3(signature = (key, ttl_seconds, *fields, condition = None))]
@@ -624,11 +583,10 @@ impl SyncValkeyClient {
     }
 
     pub fn script_load(&self, py: Python<'_>, script: &Bound<'_, PyAny>) -> PyResult<String> {
-        let script_bytes = extract_bytes_arg(script)?;
-        let engine = Arc::clone(&self.engine);
-        exec_sync_valkey(py, &self.engine, async move {
-            engine.script_load(script_bytes).await
-        })
+        self.exec(
+            py,
+            exec_script_load(Arc::clone(&self.engine), extract_bytes_arg(script)?),
+        )
     }
 
     #[pyo3(signature = (script, keys = None, args = None))]
@@ -639,22 +597,16 @@ impl SyncValkeyClient {
         keys: Option<&Bound<'_, PyAny>>,
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let script_bytes = extract_bytes_arg(script)?;
-        let key_list = match keys {
-            Some(k) if !k.is_none() => extract_bytes_list(k)?,
-            _ => Vec::new(),
-        };
-        let arg_list = match args {
-            Some(a) if !a.is_none() => extract_bytes_list(a)?,
-            _ => Vec::new(),
-        };
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .eval_with_fallback(script_bytes, key_list, arg_list)
-                .await
-        })?;
-        resp_to_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_eval(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(script)?,
+                extract_optional_bytes_list(keys)?,
+                extract_optional_bytes_list(args)?,
+            ),
+        )?;
+        reply_resp(py, resp)
     }
 
     #[pyo3(signature = (sha1, keys = None, args = None, *, script = None))]
@@ -666,48 +618,24 @@ impl SyncValkeyClient {
         args: Option<&Bound<'_, PyAny>>,
         script: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let key_list = match keys {
-            Some(k) if !k.is_none() => extract_bytes_list(k)?,
-            _ => Vec::new(),
-        };
-        let arg_list = match args {
-            Some(a) if !a.is_none() => extract_bytes_list(a)?,
-            _ => Vec::new(),
-        };
-        let script_bytes = match script {
-            Some(s) if !s.is_none() => Some(extract_bytes_arg(s)?),
-            _ => None,
-        };
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            engine
-                .evalsha_with_optional_fallback(sha1, key_list, arg_list, script_bytes)
-                .await
-        })?;
-        resp_to_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_evalsha(
+                Arc::clone(&self.engine),
+                sha1,
+                extract_optional_bytes_list(keys)?,
+                extract_optional_bytes_list(args)?,
+                extract_optional_bytes_arg(script)?,
+            ),
+        )?;
+        reply_resp(py, resp)
     }
 
     #[pyo3(signature = (*args))]
     pub fn execute_command(&self, py: Python<'_>, args: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
-        if items.is_empty() {
-            return Err(
-                RespError::programming("execute_command requires a command name").to_py_err(py),
-            );
-        }
-        let mut cmd = Vec::with_capacity(items.len());
-        for item in items {
-            cmd.push(extract_command_arg(&item)?);
-        }
-        let (keys, read_only) = classify_generic_command(&cmd[0], &cmd);
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-            engine
-                .execute_command_routed(cmd, &key_refs, read_only)
-                .await
-        })?;
-        resp_to_py(py, resp)
+        let cmd = extract_command_args(py, args)?;
+        let resp = self.exec(py, exec_command(Arc::clone(&self.engine), cmd))?;
+        reply_resp(py, resp)
     }
 
     #[pyo3(signature = (key, group, id = "0", *, mkstream = false))]
@@ -719,14 +647,17 @@ impl SyncValkeyClient {
         id: &str,
         mkstream: bool,
     ) -> PyResult<bool> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xgroup_create(&key_bytes, &group, id, mkstream);
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        Ok(resp.as_bool_ok().unwrap_or(true))
+        self.exec(
+            py,
+            exec_xgroup_create(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                id.to_string(),
+                mkstream,
+                false,
+            ),
+        )
     }
 
     #[pyo3(signature = (key, fields, *, id = "*", maxlen = None, approximate = true, nomkstream = false))]
@@ -740,18 +671,21 @@ impl SyncValkeyClient {
         approximate: bool,
         nomkstream: bool,
     ) -> PyResult<String> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let pairs = extract_pairs_bytes(py, fields)?;
-        let cmd = build_xadd(&key_bytes, &pairs, id, maxlen, approximate, nomkstream)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_str()
-            .map(std::borrow::Cow::into_owned)
-            .ok_or_else(|| RespError::data("XADD returned non-string entry id").to_py_err(py))
+        let entry_id = self.exec(
+            py,
+            exec_xadd(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_pairs_bytes(py, fields)?,
+                XAddOptions {
+                    id: id.to_string(),
+                    maxlen,
+                    approximate,
+                    nomkstream,
+                },
+            ),
+        )?;
+        Ok(String::from_utf8_lossy(&entry_id).into_owned())
     }
 
     #[pyo3(signature = (group, consumer, streams, *, count = None, block_ms = None, noack = false))]
@@ -765,16 +699,21 @@ impl SyncValkeyClient {
         block_ms: Option<u64>,
         noack: bool,
     ) -> PyResult<Py<PyAny>> {
-        let stream_pairs = extract_streams_arg(streams)?;
-        let cmd = build_xreadgroup(&group, &consumer, &stream_pairs, count, block_ms, noack)
-            .map_err(|e| e.to_py_err(py))?;
-        let keys: Vec<Vec<u8>> = stream_pairs.into_iter().map(|(k, _)| k).collect();
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        decode_xreadgroup_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_xreadgroup(
+                Arc::clone(&self.engine),
+                group,
+                consumer,
+                extract_streams_arg(streams)?,
+                XReadGroupOptions {
+                    count,
+                    block_ms,
+                    noack,
+                },
+            ),
+        )?;
+        reply_xreadgroup_decoded(py, resp)
     }
 
     #[pyo3(signature = (key, group, *ids))]
@@ -785,16 +724,16 @@ impl SyncValkeyClient {
         group: String,
         ids: &Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let id_list = crate::pubsub::extract_string_args(ids)?;
-        let cmd = build_xack(&key_bytes, &group, &id_list).map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from XACK").to_py_err(py))
+        self.exec(
+            py,
+            exec_xack(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                crate::pubsub::extract_string_args(ids)?,
+                false,
+            ),
+        )
     }
 
     #[pyo3(signature = (key, group, consumer, min_idle_ms, start_id = "0-0", *, count = None, justid = false))]
@@ -809,22 +748,22 @@ impl SyncValkeyClient {
         count: Option<u64>,
         justid: bool,
     ) -> PyResult<Py<PyAny>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xautoclaim(
-            &key_bytes,
-            &group,
-            &consumer,
-            min_idle_ms,
-            start_id,
-            count,
-            justid,
-        );
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        decode_xautoclaim_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_xautoclaim(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                consumer,
+                XAutoClaimOptions {
+                    min_idle_ms,
+                    start_id: start_id.to_string(),
+                    count,
+                    justid,
+                },
+            ),
+        )?;
+        reply_xautoclaim_decoded(py, resp)
     }
 
     #[pyo3(signature = (key, min = "-", max = "+", *, count = None))]
@@ -836,14 +775,17 @@ impl SyncValkeyClient {
         max: &str,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xrange(&key_bytes, min, max, count);
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, true).await
-        })?;
-        decode_xrange_py(py, resp)
+        let resp = self.exec(
+            py,
+            exec_xrange(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                min.to_string(),
+                max.to_string(),
+                count,
+            ),
+        )?;
+        reply_xrange_decoded(py, resp)
     }
 
     #[pyo3(signature = (key, *ids))]
@@ -853,16 +795,15 @@ impl SyncValkeyClient {
         key: &Bound<'_, PyAny>,
         ids: &Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let id_list = crate::pubsub::extract_string_args(ids)?;
-        let cmd = build_xdel(&key_bytes, &id_list).map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from XDEL").to_py_err(py))
+        self.exec(
+            py,
+            exec_xdel(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                crate::pubsub::extract_string_args(ids)?,
+                false,
+            ),
+        )
     }
 
     #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
@@ -877,17 +818,22 @@ impl SyncValkeyClient {
         lt: bool,
         ch: bool,
     ) -> PyResult<i64> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let member_list = extract_zadd_members(py, members)?;
-        let cmd = build_zadd(&key_bytes, &member_list, nx, xx, gt, lt, ch)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        resp.as_i64()
-            .ok_or_else(|| RespError::data("Expected integer from ZADD").to_py_err(py))
+        self.exec(
+            py,
+            exec_zadd(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_zadd_members(py, members)?,
+                ZAddOptions {
+                    nx,
+                    xx,
+                    gt,
+                    lt,
+                    ch,
+                    allow_empty: false,
+                },
+            ),
+        )
     }
 
     #[pyo3(signature = (*, transaction = false))]
@@ -901,53 +847,54 @@ impl SyncValkeyClient {
 }
 
 impl SyncValkeyClient {
+    fn exec<F, T>(&self, py: Python<'_>, fut: F) -> PyResult<T>
+    where
+        F: std::future::Future<Output = Result<T, RespError>> + Send,
+        T: Send,
+    {
+        exec_sync_valkey(py, &self.engine, fut)
+    }
+
     fn exec_hash_expire_sync(
         &self,
         py: Python<'_>,
-        cmd_name: &str,
+        cmd_name: &'static str,
         key: &Bound<'_, PyAny>,
         ttl_val: i64,
         fields: &Bound<'_, PyAny>,
         condition: Option<String>,
     ) -> PyResult<Vec<i64>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        let cmd = build_hash_expire_cmd(
-            cmd_name,
-            &key_bytes,
-            ttl_val,
-            condition.as_deref(),
-            &field_list,
+        self.exec(
+            py,
+            exec_hash_expire(
+                Arc::clone(&self.engine),
+                cmd_name,
+                extract_bytes_arg(key)?,
+                ttl_val,
+                extract_varargs_bytes(fields)?,
+                condition,
+            ),
         )
-        .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine.execute_command_routed(cmd, &key_refs, false).await
-        })?;
-        decode_int_list(resp).map_err(|e| e.to_py_err(py))
     }
 
     fn exec_hash_query_sync(
         &self,
         py: Python<'_>,
-        cmd_name: &str,
+        cmd_name: &'static str,
         key: &Bound<'_, PyAny>,
         fields: &Bound<'_, PyAny>,
         read_only: bool,
     ) -> PyResult<Vec<i64>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        let cmd = build_hash_field_query_cmd(cmd_name, &key_bytes, &field_list)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        let resp = exec_sync_valkey(py, &self.engine, async move {
-            let key_refs = [key_bytes.as_slice()];
-            engine
-                .execute_command_routed(cmd, &key_refs, read_only)
-                .await
-        })?;
-        decode_int_list(resp).map_err(|e| e.to_py_err(py))
+        self.exec(
+            py,
+            exec_hash_field_query(
+                Arc::clone(&self.engine),
+                cmd_name,
+                extract_bytes_arg(key)?,
+                extract_varargs_bytes(fields)?,
+                read_only,
+            ),
+        )
     }
 }
 
@@ -1020,13 +967,7 @@ impl AsyncValkeyClient {
     }
 
     pub fn tracking_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (hits, misses, invalidations, entries) = self.engine.tracking_stats();
-        let dict = PyDict::new(py);
-        dict.set_item("hits", hits)?;
-        dict.set_item("misses", misses)?;
-        dict.set_item("invalidations", invalidations)?;
-        dict.set_item("entries", entries)?;
-        Ok(dict.into_any().unbind())
+        tracking_stats_dict(py, &self.engine)
     }
 
     pub fn cached_keys(&self) -> Vec<String> {
@@ -1059,7 +1000,7 @@ impl AsyncValkeyClient {
                 engine.close().await;
                 Ok(())
             },
-            |py, ()| Ok(py.None()),
+            reply_none,
         )
     }
 
@@ -1086,18 +1027,12 @@ impl AsyncValkeyClient {
                 engine.close().await;
                 Ok(false)
             },
-            |py, suppressed| Ok(PyBool::new(py, suppressed).to_owned().into_any().unbind()),
+            reply_bool,
         )
     }
 
     pub fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
-            py,
-            &self.engine.config,
-            async move { engine.ping().await },
-            |py, ok| Ok(PyBool::new(py, ok).to_owned().into_any().unbind()),
-        )
+        self.spawn_cmd(py, exec_ping(Arc::clone(&self.engine)), reply_bool)
     }
 
     pub fn get<'py>(
@@ -1105,16 +1040,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.get_bytes(key_bytes).await },
-            |py, opt| match opt {
-                Some(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
-                None => Ok(py.None()),
-            },
+            exec_get(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+            reply_opt_bytes,
         )
     }
 
@@ -1123,22 +1052,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         keys: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_list = extract_bytes_list(keys)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.mget_bytes(key_list).await },
-            |py, items| {
-                let list = PyList::empty(py);
-                for item in items {
-                    match item {
-                        Some(b) => list.append(PyBytes::new(py, &b))?,
-                        None => list.append(py.None())?,
-                    }
-                }
-                Ok(list.into_any().unbind())
-            },
+            exec_mget(Arc::clone(&self.engine), extract_bytes_list(keys)?),
+            reply_opt_bytes_list,
         )
     }
 
@@ -1153,14 +1070,15 @@ impl AsyncValkeyClient {
         nx: bool,
         xx: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let val_bytes = extract_bytes_arg(value)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.set_bytes(key_bytes, val_bytes, px, ex, nx, xx).await },
-            |py, ok| Ok(PyBool::new(py, ok).to_owned().into_any().unbind()),
+            exec_set(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_bytes_arg(value)?,
+                SetOptions { px, ex, nx, xx },
+            ),
+            reply_bool,
         )
     }
 
@@ -1170,13 +1088,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         keys: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.multi_key_int_cmd("DEL", key_list, true).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_del(Arc::clone(&self.engine), extract_varargs_bytes(keys)?, true),
+            reply_int,
         )
     }
 
@@ -1186,13 +1101,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         keys: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.multi_key_int_cmd("UNLINK", key_list, true).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_unlink(Arc::clone(&self.engine), extract_varargs_bytes(keys)?, true),
+            reply_int,
         )
     }
 
@@ -1202,13 +1114,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         keys: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_list = extract_varargs_bytes(keys)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.multi_key_int_cmd("EXISTS", key_list, false).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_exists(Arc::clone(&self.engine), extract_varargs_bytes(keys)?),
+            reply_int,
         )
     }
 
@@ -1218,17 +1127,10 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         seconds: i64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .single_key_int_arg_cmd("EXPIRE", key_bytes, Some(seconds), false)
-                    .await
-            },
-            |py, n| Ok(PyBool::new(py, n > 0).to_owned().into_any().unbind()),
+            exec_expire(Arc::clone(&self.engine), extract_bytes_arg(key)?, seconds),
+            reply_int_as_bool,
         )
     }
 
@@ -1238,17 +1140,10 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         ms: i64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .single_key_int_arg_cmd("PEXPIRE", key_bytes, Some(ms), false)
-                    .await
-            },
-            |py, n| Ok(PyBool::new(py, n > 0).to_owned().into_any().unbind()),
+            exec_pexpire(Arc::clone(&self.engine), extract_bytes_arg(key)?, ms),
+            reply_int_as_bool,
         )
     }
 
@@ -1257,17 +1152,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .single_key_int_arg_cmd("TTL", key_bytes, None, true)
-                    .await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_ttl(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+            reply_int,
         )
     }
 
@@ -1276,17 +1164,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .single_key_int_arg_cmd("PTTL", key_bytes, None, true)
-                    .await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_pttl(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+            reply_pttl_strict_py,
         )
     }
 
@@ -1297,23 +1178,10 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         amount: i64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![
-            b"INCRBY".to_vec(),
-            key_bytes.clone(),
-            amount.to_string().into_bytes(),
-        ];
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from INCRBY"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_incrby(Arc::clone(&self.engine), extract_bytes_arg(key)?, amount),
+            reply_int,
         )
     }
 
@@ -1324,23 +1192,10 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         amount: i64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![
-            b"DECRBY".to_vec(),
-            key_bytes.clone(),
-            amount.to_string().into_bytes(),
-        ];
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from DECRBY"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_decrby(Arc::clone(&self.engine), extract_bytes_arg(key)?, amount),
+            reply_int,
         )
     }
 
@@ -1352,26 +1207,10 @@ impl AsyncValkeyClient {
         match_pattern: Option<String>,
         count: Option<u64>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.scan(cursor, match_pattern, count).await },
-            |py, (next_cur, keys)| {
-                let py_keys = PyList::empty(py);
-                for k in keys {
-                    py_keys.append(PyBytes::new(py, &k))?;
-                }
-                Ok(PyTuple::new(
-                    py,
-                    [
-                        next_cur.into_pyobject(py)?.into_any().unbind(),
-                        py_keys.into_any().unbind(),
-                    ],
-                )?
-                .into_any()
-                .unbind())
-            },
+            exec_scan(Arc::clone(&self.engine), cursor, match_pattern, count),
+            reply_scan,
         )
     }
 
@@ -1382,13 +1221,10 @@ impl AsyncValkeyClient {
         prefix: &Bound<'_, PyAny>,
         count: u64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let prefix_bytes = extract_bytes_arg(prefix)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.scan_unlink_prefix(prefix_bytes, count).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_scan_unlink_prefix(Arc::clone(&self.engine), extract_bytes_arg(prefix)?, count),
+            reply_int,
         )
     }
 
@@ -1398,12 +1234,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         asynchronous: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.flushdb(asynchronous).await },
-            |py, ok| Ok(PyBool::new(py, ok).to_owned().into_any().unbind()),
+            exec_flushdb(Arc::clone(&self.engine), asynchronous),
+            reply_bool,
         )
     }
 
@@ -1413,18 +1247,14 @@ impl AsyncValkeyClient {
         channel: String,
         message: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let msg_bytes = extract_bytes_arg(message)?;
-        let engine = Arc::clone(&self.engine);
-        let cmd = vec![b"PUBLISH".to_vec(), channel.into_bytes(), msg_bytes];
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let resp = engine.execute_command_routed(cmd, &[], false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from PUBLISH"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_publish(
+                Arc::clone(&self.engine),
+                channel,
+                extract_bytes_arg(message)?,
+            ),
+            reply_int,
         )
     }
 
@@ -1436,20 +1266,14 @@ impl AsyncValkeyClient {
         mapping: &Bound<'_, PyAny>,
         value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let pairs = extract_hset_pairs(py, mapping, value)?;
-        let cmd = build_hset_cmd(&key_bytes, &pairs);
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from HSET"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_hset(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_hset_pairs(py, mapping, value)?,
+            ),
+            reply_int,
         )
     }
 
@@ -1459,25 +1283,14 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         field: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_bytes = extract_bytes_arg(field)?;
-        let cmd = vec![b"HGET".to_vec(), key_bytes.clone(), field_bytes];
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, true).await?;
-                match resp.into_result()? {
-                    RespValue::Null => Ok(None),
-                    val => Ok(val.as_bytes().map(Bytes::copy_from_slice)),
-                }
-            },
-            |py, opt| match opt {
-                Some(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
-                None => Ok(py.None()),
-            },
+            exec_hget(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_bytes_arg(field)?,
+            ),
+            reply_opt_bytes,
         )
     }
 
@@ -1486,17 +1299,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = vec![b"HGETALL".to_vec(), key_bytes.clone()];
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                engine.execute_command_routed(cmd, &key_refs, true).await
-            },
-            decode_hgetall_py,
+            exec_hgetall(Arc::clone(&self.engine), extract_bytes_arg(key)?),
+            reply_hgetall,
         )
     }
 
@@ -1507,26 +1313,14 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         fields: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        if field_list.is_empty() {
-            return Err(RespError::programming("HDEL requires at least one field").to_py_err(py));
-        }
-        let mut cmd = Vec::with_capacity(2 + field_list.len());
-        cmd.push(b"HDEL".to_vec());
-        cmd.push(key_bytes.clone());
-        cmd.extend(field_list);
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from HDEL"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_hdel(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_varargs_bytes(fields)?,
+            ),
+            reply_int,
         )
     }
 
@@ -1613,13 +1407,10 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         script: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let script_bytes = extract_bytes_arg(script)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move { engine.script_load(script_bytes).await },
-            |py, sha| Ok(sha.into_pyobject(py)?.into_any().unbind()),
+            exec_script_load(Arc::clone(&self.engine), extract_bytes_arg(script)?),
+            reply_str,
         )
     }
 
@@ -1631,25 +1422,15 @@ impl AsyncValkeyClient {
         keys: Option<&Bound<'_, PyAny>>,
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let script_bytes = extract_bytes_arg(script)?;
-        let key_list = match keys {
-            Some(k) if !k.is_none() => extract_bytes_list(k)?,
-            _ => Vec::new(),
-        };
-        let arg_list = match args {
-            Some(a) if !a.is_none() => extract_bytes_list(a)?,
-            _ => Vec::new(),
-        };
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .eval_with_fallback(script_bytes, key_list, arg_list)
-                    .await
-            },
-            resp_to_py,
+            exec_eval(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(script)?,
+                extract_optional_bytes_list(keys)?,
+                extract_optional_bytes_list(args)?,
+            ),
+            reply_resp,
         )
     }
 
@@ -1662,28 +1443,16 @@ impl AsyncValkeyClient {
         args: Option<&Bound<'_, PyAny>>,
         script: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_list = match keys {
-            Some(k) if !k.is_none() => extract_bytes_list(k)?,
-            _ => Vec::new(),
-        };
-        let arg_list = match args {
-            Some(a) if !a.is_none() => extract_bytes_list(a)?,
-            _ => Vec::new(),
-        };
-        let script_bytes = match script {
-            Some(s) if !s.is_none() => Some(extract_bytes_arg(s)?),
-            _ => None,
-        };
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                engine
-                    .evalsha_with_optional_fallback(sha1, key_list, arg_list, script_bytes)
-                    .await
-            },
-            resp_to_py,
+            exec_evalsha(
+                Arc::clone(&self.engine),
+                sha1,
+                extract_optional_bytes_list(keys)?,
+                extract_optional_bytes_list(args)?,
+                extract_optional_bytes_arg(script)?,
+            ),
+            reply_resp,
         )
     }
 
@@ -1693,29 +1462,8 @@ impl AsyncValkeyClient {
         py: Python<'py>,
         args: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
-        if items.is_empty() {
-            return Err(
-                RespError::programming("execute_command requires a command name").to_py_err(py),
-            );
-        }
-        let mut cmd = Vec::with_capacity(items.len());
-        for item in items {
-            cmd.push(extract_command_arg(&item)?);
-        }
-        let (keys, read_only) = classify_generic_command(&cmd[0], &cmd);
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
-            py,
-            &self.engine.config,
-            async move {
-                let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-                engine
-                    .execute_command_routed(cmd, &key_refs, read_only)
-                    .await
-            },
-            resp_to_py,
-        )
+        let cmd = extract_command_args(py, args)?;
+        self.spawn_cmd(py, exec_command(Arc::clone(&self.engine), cmd), reply_resp)
     }
 
     #[pyo3(signature = (key, group, id = "0", *, mkstream = false))]
@@ -1727,18 +1475,17 @@ impl AsyncValkeyClient {
         id: &str,
         mkstream: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xgroup_create(&key_bytes, &group, id, mkstream);
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                Ok(resp.as_bool_ok().unwrap_or(true))
-            },
-            |py, ok| Ok(PyBool::new(py, ok).to_owned().into_any().unbind()),
+            exec_xgroup_create(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                id.to_string(),
+                mkstream,
+                false,
+            ),
+            reply_bool,
         )
     }
 
@@ -1753,22 +1500,20 @@ impl AsyncValkeyClient {
         approximate: bool,
         nomkstream: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let pairs = extract_pairs_bytes(py, fields)?;
-        let cmd = build_xadd(&key_bytes, &pairs, id, maxlen, approximate, nomkstream)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_str()
-                    .map(std::borrow::Cow::into_owned)
-                    .ok_or_else(|| RespError::data("XADD returned non-string entry id"))
-            },
-            |py, s| Ok(s.into_pyobject(py)?.into_any().unbind()),
+            exec_xadd(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_pairs_bytes(py, fields)?,
+                XAddOptions {
+                    id: id.to_string(),
+                    maxlen,
+                    approximate,
+                    nomkstream,
+                },
+            ),
+            reply_bytes_as_str,
         )
     }
 
@@ -1783,19 +1528,20 @@ impl AsyncValkeyClient {
         block_ms: Option<u64>,
         noack: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let stream_pairs = extract_streams_arg(streams)?;
-        let cmd = build_xreadgroup(&group, &consumer, &stream_pairs, count, block_ms, noack)
-            .map_err(|e| e.to_py_err(py))?;
-        let keys: Vec<Vec<u8>> = stream_pairs.into_iter().map(|(k, _)| k).collect();
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-                engine.execute_command_routed(cmd, &key_refs, false).await
-            },
-            decode_xreadgroup_py,
+            exec_xreadgroup(
+                Arc::clone(&self.engine),
+                group,
+                consumer,
+                extract_streams_arg(streams)?,
+                XReadGroupOptions {
+                    count,
+                    block_ms,
+                    noack,
+                },
+            ),
+            reply_xreadgroup_decoded,
         )
     }
 
@@ -1807,20 +1553,16 @@ impl AsyncValkeyClient {
         group: String,
         ids: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let id_list = crate::pubsub::extract_string_args(ids)?;
-        let cmd = build_xack(&key_bytes, &group, &id_list).map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from XACK"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_xack(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                crate::pubsub::extract_string_args(ids)?,
+                false,
+            ),
+            reply_int,
         )
     }
 
@@ -1836,25 +1578,21 @@ impl AsyncValkeyClient {
         count: Option<u64>,
         justid: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xautoclaim(
-            &key_bytes,
-            &group,
-            &consumer,
-            min_idle_ms,
-            start_id,
-            count,
-            justid,
-        );
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                engine.execute_command_routed(cmd, &key_refs, false).await
-            },
-            decode_xautoclaim_py,
+            exec_xautoclaim(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                group,
+                consumer,
+                XAutoClaimOptions {
+                    min_idle_ms,
+                    start_id: start_id.to_string(),
+                    count,
+                    justid,
+                },
+            ),
+            reply_xautoclaim_decoded,
         )
     }
 
@@ -1867,17 +1605,16 @@ impl AsyncValkeyClient {
         max: &str,
         count: Option<u64>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let cmd = build_xrange(&key_bytes, min, max, count);
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                engine.execute_command_routed(cmd, &key_refs, true).await
-            },
-            decode_xrange_py,
+            exec_xrange(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                min.to_string(),
+                max.to_string(),
+                count,
+            ),
+            reply_xrange_decoded,
         )
     }
 
@@ -1888,20 +1625,15 @@ impl AsyncValkeyClient {
         key: &Bound<'_, PyAny>,
         ids: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let id_list = crate::pubsub::extract_string_args(ids)?;
-        let cmd = build_xdel(&key_bytes, &id_list).map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from XDEL"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_xdel(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                crate::pubsub::extract_string_args(ids)?,
+                false,
+            ),
+            reply_int,
         )
     }
 
@@ -1917,21 +1649,22 @@ impl AsyncValkeyClient {
         lt: bool,
         ch: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let member_list = extract_zadd_members(py, members)?;
-        let cmd = build_zadd(&key_bytes, &member_list, nx, xx, gt, lt, ch)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                resp.as_i64()
-                    .ok_or_else(|| RespError::data("Expected integer from ZADD"))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_zadd(
+                Arc::clone(&self.engine),
+                extract_bytes_arg(key)?,
+                extract_zadd_members(py, members)?,
+                ZAddOptions {
+                    nx,
+                    xx,
+                    gt,
+                    lt,
+                    ch,
+                    allow_empty: false,
+                },
+            ),
+            reply_int,
         )
     }
 
@@ -1946,6 +1679,20 @@ impl AsyncValkeyClient {
 }
 
 impl AsyncValkeyClient {
+    fn spawn_cmd<'py, F, T, MapOk>(
+        &self,
+        py: Python<'py>,
+        fut: F,
+        map_ok: MapOk,
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
+    where
+        F: std::future::Future<Output = Result<T, RespError>> + Send + 'static,
+        T: Send + 'static,
+        MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
+        spawn_valkey_cmd_task(py, &self.engine.config, fut, map_ok)
+    }
+
     fn exec_hash_expire_async<'py>(
         &self,
         py: Python<'py>,
@@ -1955,26 +1702,17 @@ impl AsyncValkeyClient {
         fields: &Bound<'_, PyAny>,
         condition: Option<String>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        let cmd = build_hash_expire_cmd(
-            cmd_name,
-            &key_bytes,
-            ttl_val,
-            condition.as_deref(),
-            &field_list,
-        )
-        .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-                decode_int_list(resp)
-            },
-            |py, ints| Ok(ints.into_pyobject(py)?.into_any().unbind()),
+            exec_hash_expire(
+                Arc::clone(&self.engine),
+                cmd_name,
+                extract_bytes_arg(key)?,
+                ttl_val,
+                extract_varargs_bytes(fields)?,
+                condition,
+            ),
+            reply_int_list,
         )
     }
 
@@ -1986,22 +1724,16 @@ impl AsyncValkeyClient {
         fields: &Bound<'_, PyAny>,
         read_only: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let key_bytes = extract_bytes_arg(key)?;
-        let field_list = extract_varargs_bytes(fields)?;
-        let cmd = build_hash_field_query_cmd(cmd_name, &key_bytes, &field_list)
-            .map_err(|e| e.to_py_err(py))?;
-        let engine = Arc::clone(&self.engine);
-        spawn_valkey_cmd_task(
+        self.spawn_cmd(
             py,
-            &self.engine.config,
-            async move {
-                let key_refs = [key_bytes.as_slice()];
-                let resp = engine
-                    .execute_command_routed(cmd, &key_refs, read_only)
-                    .await?;
-                decode_int_list(resp)
-            },
-            |py, ints| Ok(ints.into_pyobject(py)?.into_any().unbind()),
+            exec_hash_field_query(
+                Arc::clone(&self.engine),
+                cmd_name,
+                extract_bytes_arg(key)?,
+                extract_varargs_bytes(fields)?,
+                read_only,
+            ),
+            reply_int_list,
         )
     }
 }
@@ -2418,12 +2150,16 @@ macro_rules! define_valkey_pipeline {
 define_valkey_pipeline!(SyncValkeyPipeline, {
     pub fn execute(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let queued = self.inner.drain_all();
-        let engine = Arc::clone(&self.inner.engine);
-        let transaction = self.inner.transaction;
-        let items = exec_sync_valkey(py, &self.inner.engine, async move {
-            engine.execute_pipeline_commands(queued, transaction).await
-        })?;
-        decode_pipeline_py(py, items)
+        let items = exec_sync_valkey(
+            py,
+            &self.inner.engine,
+            exec_pipeline(
+                Arc::clone(&self.inner.engine),
+                queued,
+                self.inner.transaction,
+            ),
+        )?;
+        reply_pipeline(py, items)
     }
 
     pub fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -2445,13 +2181,15 @@ define_valkey_pipeline!(SyncValkeyPipeline, {
 define_valkey_pipeline!(AsyncValkeyPipeline, {
     pub fn execute<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         let queued = self.inner.drain_all();
-        let engine = Arc::clone(&self.inner.engine);
-        let transaction = self.inner.transaction;
         spawn_valkey_cmd_task(
             py,
             &self.inner.engine.effective_config(),
-            async move { engine.execute_pipeline_commands(queued, transaction).await },
-            decode_pipeline_py,
+            exec_pipeline(
+                Arc::clone(&self.inner.engine),
+                queued,
+                self.inner.transaction,
+            ),
+            reply_pipeline,
         )
     }
 
@@ -2468,8 +2206,6 @@ define_valkey_pipeline!(AsyncValkeyPipeline, {
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.inner.clear();
-        spawn_valkey_task(py, async move { Ok(false) }, |py, suppressed| {
-            Ok(PyBool::new(py, suppressed).to_owned().into_any().unbind())
-        })
+        spawn_valkey_task(py, async move { Ok(false) }, reply_bool)
     }
 });

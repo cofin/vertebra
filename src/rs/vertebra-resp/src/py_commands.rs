@@ -7,8 +7,14 @@ use bytes::Bytes;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
 
-use crate::client::{RespEngine, build_scan_cmd, build_script_exec_cmd, build_set_cmd};
-use crate::codec::{RespValue, resp_to_py};
+use crate::client::py_helpers::{decode_hgetall_py, decode_pipeline_py};
+use crate::client::{
+    PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_scan_cmd,
+    build_script_exec_cmd, build_set_cmd,
+};
+use crate::codec::{
+    RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, resp_to_py,
+};
 use crate::error::RespError;
 use crate::streams::{
     build_xack, build_xadd, build_xautoclaim, build_xdel, build_xgroup_create, build_xrange,
@@ -277,6 +283,76 @@ pub fn build_zrangebyscore_args(
 #[must_use]
 pub fn build_zrem_args(key: &[u8], members: &[Vec<u8>]) -> Vec<Vec<u8>> {
     build_zrem(key, members)
+}
+
+/// Build `INCRBY <key> <amount>`.
+#[must_use]
+pub fn build_incrby_args(key: &[u8], amount: i64) -> Vec<Vec<u8>> {
+    vec![
+        b"INCRBY".to_vec(),
+        key.to_vec(),
+        amount.to_string().into_bytes(),
+    ]
+}
+
+/// Build `DECRBY <key> <amount>`.
+#[must_use]
+pub fn build_decrby_args(key: &[u8], amount: i64) -> Vec<Vec<u8>> {
+    vec![
+        b"DECRBY".to_vec(),
+        key.to_vec(),
+        amount.to_string().into_bytes(),
+    ]
+}
+
+/// Build `HSET <key> <field> <value> ...`.
+#[must_use]
+pub fn build_hset_args(key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
+    build_hset_cmd(key, pairs)
+}
+
+/// Build `HGET <key> <field>`.
+#[must_use]
+pub fn build_hget_args(key: &[u8], field: &[u8]) -> Vec<Vec<u8>> {
+    vec![b"HGET".to_vec(), key.to_vec(), field.to_vec()]
+}
+
+/// Build `HGETALL <key>`.
+#[must_use]
+pub fn build_hgetall_args(key: &[u8]) -> Vec<Vec<u8>> {
+    vec![b"HGETALL".to_vec(), key.to_vec()]
+}
+
+/// Build `HDEL <key> <field> ...`.
+pub fn build_hdel_args(key: &[u8], fields: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, RespError> {
+    if fields.is_empty() {
+        return Err(RespError::programming("HDEL requires at least one field"));
+    }
+    let mut cmd = Vec::with_capacity(2 + fields.len());
+    cmd.push(b"HDEL".to_vec());
+    cmd.push(key.to_vec());
+    cmd.extend(fields.iter().cloned());
+    Ok(cmd)
+}
+
+/// Build Valkey 9.0 hash-field expiration (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`).
+pub fn build_hash_expire_args(
+    cmd_name: &str,
+    key: &[u8],
+    ttl_val: i64,
+    condition: Option<&str>,
+    fields: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, RespError> {
+    build_hash_expire_cmd(cmd_name, key, ttl_val, condition, fields)
+}
+
+/// Build Valkey 9.0 hash-field TTL query/persist (`HTTL`, `HPTTL`, `HPERSIST`).
+pub fn build_hash_field_query_args(
+    cmd_name: &str,
+    key: &[u8],
+    fields: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, RespError> {
+    build_hash_field_query_cmd(cmd_name, key, fields)
 }
 
 // --- Shared engine executors ---
@@ -555,6 +631,197 @@ pub async fn exec_zrem(
     engine.zrem(key, &members).await
 }
 
+/// Execute `PING`.
+pub async fn exec_ping(engine: Arc<RespEngine>) -> Result<bool, RespError> {
+    engine.ping().await
+}
+
+/// Execute `MGET <key>...`.
+pub async fn exec_mget(
+    engine: Arc<RespEngine>,
+    keys: Vec<Vec<u8>>,
+) -> Result<Vec<Option<Bytes>>, RespError> {
+    engine.mget_bytes(keys).await
+}
+
+/// Execute `EXISTS <key>...`.
+pub async fn exec_exists(engine: Arc<RespEngine>, keys: Vec<Vec<u8>>) -> Result<i64, RespError> {
+    engine.multi_key_int_cmd("EXISTS", keys, false).await
+}
+
+/// Execute `EXPIRE <key> <seconds>`.
+pub async fn exec_expire(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    seconds: i64,
+) -> Result<i64, RespError> {
+    engine
+        .single_key_int_arg_cmd("EXPIRE", key, Some(seconds), false)
+        .await
+}
+
+/// Execute `PEXPIRE <key> <ms>`.
+pub async fn exec_pexpire(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    ms: i64,
+) -> Result<i64, RespError> {
+    engine
+        .single_key_int_arg_cmd("PEXPIRE", key, Some(ms), false)
+        .await
+}
+
+/// Execute `TTL <key>`.
+pub async fn exec_ttl(engine: Arc<RespEngine>, key: Vec<u8>) -> Result<i64, RespError> {
+    engine.single_key_int_arg_cmd("TTL", key, None, true).await
+}
+
+async fn exec_single_key_i64(
+    engine: Arc<RespEngine>,
+    key: &[u8],
+    cmd: Vec<Vec<u8>>,
+    op: &str,
+) -> Result<i64, RespError> {
+    let key_refs = [key];
+    let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
+    resp.as_i64()
+        .ok_or_else(|| RespError::data(format!("Expected integer from {op}")))
+}
+
+/// Execute `INCRBY <key> <amount>`.
+pub async fn exec_incrby(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    amount: i64,
+) -> Result<i64, RespError> {
+    let cmd = build_incrby_args(&key, amount);
+    exec_single_key_i64(engine, &key, cmd, "INCRBY").await
+}
+
+/// Execute `DECRBY <key> <amount>`.
+pub async fn exec_decrby(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    amount: i64,
+) -> Result<i64, RespError> {
+    let cmd = build_decrby_args(&key, amount);
+    exec_single_key_i64(engine, &key, cmd, "DECRBY").await
+}
+
+/// Scan matching keys by prefix across primary shards and batch-`UNLINK` them.
+pub async fn exec_scan_unlink_prefix(
+    engine: Arc<RespEngine>,
+    prefix: Vec<u8>,
+    count: u64,
+) -> Result<i64, RespError> {
+    engine.scan_unlink_prefix(prefix, count).await
+}
+
+/// Execute `HSET <key> <field> <value> ...`.
+pub async fn exec_hset(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<i64, RespError> {
+    let cmd = build_hset_args(&key, &pairs);
+    exec_single_key_i64(engine, &key, cmd, "HSET").await
+}
+
+/// Execute `HGET <key> <field>`.
+pub async fn exec_hget(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    field: Vec<u8>,
+) -> Result<Option<Bytes>, RespError> {
+    let cmd = build_hget_args(&key, &field);
+    let key_refs = [key.as_slice()];
+    let resp = engine.execute_command_routed(cmd, &key_refs, true).await?;
+    match resp.into_result()? {
+        RespValue::Null => Ok(None),
+        val => Ok(val.as_bytes().map(Bytes::copy_from_slice)),
+    }
+}
+
+/// Execute `HGETALL <key>`.
+pub async fn exec_hgetall(engine: Arc<RespEngine>, key: Vec<u8>) -> Result<RespValue, RespError> {
+    let cmd = build_hgetall_args(&key);
+    let key_refs = [key.as_slice()];
+    engine.execute_command_routed(cmd, &key_refs, true).await
+}
+
+/// Execute `HDEL <key> <field> ...`.
+pub async fn exec_hdel(
+    engine: Arc<RespEngine>,
+    key: Vec<u8>,
+    fields: Vec<Vec<u8>>,
+) -> Result<i64, RespError> {
+    let cmd = build_hdel_args(&key, &fields)?;
+    exec_single_key_i64(engine, &key, cmd, "HDEL").await
+}
+
+/// Execute Valkey 9.0 hash-field expiration (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`).
+pub async fn exec_hash_expire(
+    engine: Arc<RespEngine>,
+    cmd_name: &'static str,
+    key: Vec<u8>,
+    ttl_val: i64,
+    fields: Vec<Vec<u8>>,
+    condition: Option<String>,
+) -> Result<Vec<i64>, RespError> {
+    let cmd = build_hash_expire_args(cmd_name, &key, ttl_val, condition.as_deref(), &fields)?;
+    let key_refs = [key.as_slice()];
+    let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
+    decode_int_list(resp)
+}
+
+/// Execute Valkey 9.0 hash-field TTL query/persist (`HTTL`, `HPTTL`, `HPERSIST`).
+pub async fn exec_hash_field_query(
+    engine: Arc<RespEngine>,
+    cmd_name: &'static str,
+    key: Vec<u8>,
+    fields: Vec<Vec<u8>>,
+    read_only: bool,
+) -> Result<Vec<i64>, RespError> {
+    let cmd = build_hash_field_query_args(cmd_name, &key, &fields)?;
+    let key_refs = [key.as_slice()];
+    let resp = engine
+        .execute_command_routed(cmd, &key_refs, read_only)
+        .await?;
+    decode_int_list(resp)
+}
+
+/// Execute `SCRIPT LOAD <script>` across primary shards.
+pub async fn exec_script_load(
+    engine: Arc<RespEngine>,
+    script: Vec<u8>,
+) -> Result<String, RespError> {
+    engine.script_load(script).await
+}
+
+/// Execute `EVALSHA` with optional `NOSCRIPT` fallback to `EVAL`.
+pub async fn exec_evalsha(
+    engine: Arc<RespEngine>,
+    sha1: String,
+    keys: Vec<Vec<u8>>,
+    args: Vec<Vec<u8>>,
+    fallback_script: Option<Vec<u8>>,
+) -> Result<RespValue, RespError> {
+    engine
+        .evalsha_with_optional_fallback(sha1, keys, args, fallback_script)
+        .await
+}
+
+/// Execute a typed pipeline batch (`transaction = true` wraps in `MULTI`/`EXEC`).
+pub async fn exec_pipeline(
+    engine: Arc<RespEngine>,
+    commands: Vec<QueuedCommand>,
+    transaction: bool,
+) -> Result<Vec<(PipelineDecoder, RespValue)>, RespError> {
+    engine
+        .execute_pipeline_commands(commands, transaction)
+        .await
+}
+
 // --- Shared reply-to-Python converters ---
 
 /// Convert `()` to Python `None`.
@@ -682,9 +949,32 @@ pub fn reply_xautoclaim_decoded(py: Python<'_>, val: RespValue) -> PyResult<Py<P
     decode_xautoclaim_py(py, val)
 }
 
-/// Convert an `XRANGE` [`RespValue`] into structured Python entries.
+/// Convert `XRANGE` [`RespValue`] into structured Python entries.
 pub fn reply_xrange_decoded(py: Python<'_>, val: RespValue) -> PyResult<Py<PyAny>> {
     decode_xrange_py(py, val)
+}
+
+/// Convert `String` to a Python `str`.
+pub fn reply_str(py: Python<'_>, s: String) -> PyResult<Py<PyAny>> {
+    Ok(s.into_pyobject(py)?.into_any().unbind())
+}
+
+/// Convert `Vec<i64>` to a Python `list[int]`.
+pub fn reply_int_list(py: Python<'_>, ints: Vec<i64>) -> PyResult<Py<PyAny>> {
+    Ok(ints.into_pyobject(py)?.into_any().unbind())
+}
+
+/// Convert an `HGETALL` [`RespValue`] into Python `dict[bytes, bytes]`.
+pub fn reply_hgetall(py: Python<'_>, val: RespValue) -> PyResult<Py<PyAny>> {
+    decode_hgetall_py(py, val)
+}
+
+/// Convert typed pipeline results into a Python `list`.
+pub fn reply_pipeline(
+    py: Python<'_>,
+    items: Vec<(PipelineDecoder, RespValue)>,
+) -> PyResult<Py<PyAny>> {
+    decode_pipeline_py(py, items)
 }
 
 #[cfg(test)]
@@ -905,5 +1195,66 @@ mod tests {
         assert_eq!(reply_pttl_or_missing(RespValue::Null), -2);
         assert_eq!(reply_pttl_strict(RespValue::Integer(5000)).unwrap(), 5000);
         assert!(reply_pttl_strict(RespValue::Null).is_err());
+    }
+
+    #[test]
+    fn test_counter_and_hash_builders() {
+        assert_eq!(
+            build_incrby_args(b"cnt", 5),
+            vec![b"INCRBY".to_vec(), b"cnt".to_vec(), b"5".to_vec()]
+        );
+        assert_eq!(
+            build_decrby_args(b"cnt", 3),
+            vec![b"DECRBY".to_vec(), b"cnt".to_vec(), b"3".to_vec()]
+        );
+        assert_eq!(
+            build_hset_args(b"h", &[(b"f1".to_vec(), b"v1".to_vec())]),
+            vec![
+                b"HSET".to_vec(),
+                b"h".to_vec(),
+                b"f1".to_vec(),
+                b"v1".to_vec()
+            ]
+        );
+        assert_eq!(
+            build_hget_args(b"h", b"f1"),
+            vec![b"HGET".to_vec(), b"h".to_vec(), b"f1".to_vec()]
+        );
+        assert_eq!(
+            build_hgetall_args(b"h"),
+            vec![b"HGETALL".to_vec(), b"h".to_vec()]
+        );
+        assert_eq!(
+            build_hdel_args(b"h", &[b"f1".to_vec(), b"f2".to_vec()]).unwrap(),
+            vec![
+                b"HDEL".to_vec(),
+                b"h".to_vec(),
+                b"f1".to_vec(),
+                b"f2".to_vec()
+            ]
+        );
+        assert!(build_hdel_args(b"h", &[]).is_err());
+        assert_eq!(
+            build_hash_expire_args("HEXPIRE", b"h", 30, Some("NX"), &[b"f1".to_vec()]).unwrap(),
+            vec![
+                b"HEXPIRE".to_vec(),
+                b"h".to_vec(),
+                b"30".to_vec(),
+                b"NX".to_vec(),
+                b"FIELDS".to_vec(),
+                b"1".to_vec(),
+                b"f1".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_hash_field_query_args("HTTL", b"h", &[b"f1".to_vec()]).unwrap(),
+            vec![
+                b"HTTL".to_vec(),
+                b"h".to_vec(),
+                b"FIELDS".to_vec(),
+                b"1".to_vec(),
+                b"f1".to_vec(),
+            ]
+        );
     }
 }
