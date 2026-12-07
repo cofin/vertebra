@@ -1,4 +1,4 @@
-"""Core protocols, value objects, exceptions, and task decorator for distributed queues."""
+"""Core protocols, value objects, exceptions, and capability contracts for distributed queues."""
 
 from __future__ import annotations
 
@@ -6,42 +6,80 @@ import os
 import random
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
     Final,
     Literal,
     Protocol,
-    overload,
     runtime_checkable,
 )
 
 import msgspec
 
+from vertebra.utils.module_loader import ensure_module
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from vertebra.framework.queues.task import task as task
+
 __all__ = (
     "TASK_RELEASED",
+    "TERMINAL_STATUSES",
     "CronLease",
     "CronSchedule",
     "DeadLetterEntry",
     "EnvelopeOutcome",
+    "JobCancelledError",
+    "NonRetryableError",
     "QueueBackend",
     "QueueBackendSettings",
     "QueueConfig",
+    "QueueControlCapable",
+    "QueueEventCapable",
+    "QueueIdentityCapable",
+    "QueueIntrospectionCapable",
+    "QueuePurgeCapable",
+    "QueueStatistics",
     "TaskDef",
     "TaskEnvelope",
+    "TaskIdentityError",
+    "TaskIdentityTooLargeError",
     "TaskLane",
+    "TaskListPage",
+    "TaskRecord",
     "TaskReleasedError",
     "TaskResultRecord",
     "TaskRetryPolicy",
+    "TaskStatus",
+    "job_cancelled",
     "make_claim_id",
+    "non_retryable",
     "task",
 )
 
 type TaskLane = Literal["cpu", "io", "agent"]
+
+type TaskStatus = Literal[
+    "pending",
+    "ready",
+    "scheduled",
+    "claimed",
+    "running",
+    "in_flight",
+    "completed",
+    "failed",
+    "dead_letter",
+    "cancelled",
+    "expired",
+]
+
+type UniqueBy = Literal["task", "arguments"]
+type UniqueUntil = Literal["terminal", "forever"]
+
+TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "dead_letter", "cancelled", "expired"})
 
 
 def make_claim_id(consumer_name: str) -> str:
@@ -58,6 +96,63 @@ class TaskReleasedError(Exception):
     have already released or handed off the claim on the backend; otherwise the lease remains
     held until its visibility timeout expires and burns an attempt.
     """
+
+
+class NonRetryableError(Exception):
+    """Raised by a task handler to bypass retries and route directly to the dead-letter queue."""
+
+    def __init__(self, message: str = "", *, cause: BaseException | None = None) -> None:
+        """Initialize the non-retryable error with an optional underlying cause."""
+        super().__init__(message)
+        self.cause = cause
+
+
+def non_retryable(error_or_message: BaseException | str) -> NonRetryableError:
+    """Wrap an exception or error message in ``NonRetryableError``."""
+    if isinstance(error_or_message, NonRetryableError):
+        return error_or_message
+    if isinstance(error_or_message, BaseException):
+        wrapped = NonRetryableError(str(error_or_message), cause=error_or_message)
+        wrapped.__cause__ = error_or_message
+        return wrapped
+    return NonRetryableError(str(error_or_message))
+
+
+class JobCancelledError(Exception):
+    """Raised when a running task is cancelled explicitly or via claim loss."""
+
+    def __init__(
+        self,
+        message: str = "Task execution cancelled",
+        *,
+        task_id: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        """Initialize the cancellation error with optional task identity and cause."""
+        super().__init__(message)
+        self.task_id = task_id
+        self.cause = cause
+
+
+def job_cancelled(
+    message: str = "Task execution cancelled",
+    *,
+    task_id: str | None = None,
+    cause: BaseException | None = None,
+) -> JobCancelledError:
+    """Build a ``JobCancelledError`` with optional task identity and cause."""
+    err = JobCancelledError(message, task_id=task_id, cause=cause)
+    if cause is not None:
+        err.__cause__ = cause
+    return err
+
+
+class TaskIdentityError(ValueError):
+    """Raised when task arguments cannot be deterministically encoded for uniqueness identity."""
+
+
+class TaskIdentityTooLargeError(TaskIdentityError):
+    """Raised when the encoded uniqueness identity payload exceeds the configured byte limit."""
 
 
 class EnvelopeOutcome:
@@ -109,6 +204,16 @@ class TaskDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     retry_policy: TaskRetryPolicy = msgspec.field(default_factory=TaskRetryPolicy)
     cron: CronSchedule | None = None
     timeout_seconds: float = 300.0
+    queue: str | None = None
+    priority: int = 0
+    expires_in: float | None = None
+    key: str | None = None
+    unique_by: UniqueBy | None = None
+    unique_until: UniqueUntil = "terminal"
+    sync_to_thread: bool | None = None
+    interval_seconds: float | None = None
+    initial_delay_seconds: float = 0.0
+    jitter_seconds: float = 0.0
 
 
 class TaskEnvelope(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
@@ -126,6 +231,9 @@ class TaskEnvelope(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
     idempotency_key: str | None = None
     traceparent: str | None = None
     receipt_handle: str | None = None
+    priority: int = 0
+    queue: str | None = None
+    expires_at: float | None = None
 
 
 class DeadLetterEntry(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
@@ -148,6 +256,65 @@ class TaskResultRecord(msgspec.Struct, frozen=True, kw_only=True):
     completed_at: float = 0.0
 
 
+class TaskRecord(msgspec.Struct, frozen=True, kw_only=True):
+    """Introspectable snapshot of a queued, running, or terminal task."""
+
+    task_id: str
+    task_name: str
+    status: str
+    lane: TaskLane = "io"
+    queue: str | None = None
+    priority: int = 0
+    attempt: int = 1
+    max_retries: int = 3
+    enqueued_at: float = 0.0
+    scheduled_at: float | None = None
+    expires_at: float | None = None
+    completed_at: float | None = None
+    idempotency_key: str | None = None
+    worker_id: str | None = None
+    result: Any = None
+    error: str | None = None
+    envelope: TaskEnvelope | None = None
+
+    @property
+    def id(self) -> str:
+        """Alias for ``task_id``."""
+        return self.task_id
+
+
+class TaskListPage(msgspec.Struct, frozen=True, kw_only=True):
+    """Paginated listing of ``TaskRecord`` snapshots with total count."""
+
+    items: tuple[TaskRecord, ...] = ()
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+    @property
+    def has_more(self) -> bool:
+        """Return True when additional pages exist beyond ``offset + len(items)``."""
+        return (self.offset + len(self.items)) < self.total
+
+
+class QueueStatistics(msgspec.Struct, frozen=True, kw_only=True):
+    """Aggregated queue counts across lifecycle states and dead-letter storage."""
+
+    pending: int = 0
+    ready: int = 0
+    scheduled: int = 0
+    running: int = 0
+    completed: int = 0
+    failed: int = 0
+    dead_letter: int = 0
+    cancelled: int = 0
+    expired: int = 0
+    total: int = 0
+    dlq: int = 0
+    by_status: dict[str, int] = msgspec.field(default_factory=dict)
+    queue: str | None = None
+
+
 class CronLease(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Distributed leader lease metadata for cron tick scheduling."""
 
@@ -157,10 +324,70 @@ class CronLease(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     last_slot: str | None = None
 
 
+def _default_queue_backend_kind() -> Literal["shm", "memory"]:
+    """Return the platform default queue backend kind (memory on Windows, shm on POSIX)."""
+    return "memory" if sys.platform == "win32" else "shm"
+
+
+class QueueBackendSettings(msgspec.Struct, frozen=True):
+    """Declarative configuration settings for QueueService backend initialization."""
+
+    kind: Literal[
+        "postgres",
+        "postgresql",
+        "oracle",
+        "redis",
+        "valkey",
+        "spanner",
+        "spanner+googlesql",
+        "spangres",
+        "spanner+spangres",
+        "sqlite",
+        "shm",
+        "memory",
+    ] = msgspec.field(default_factory=_default_queue_backend_kind)
+    """Queue backend identifier."""
+
+    dsn: str | None = None
+    """Optional connection URI overriding the default scheme."""
+
+    visibility_timeout_seconds: float = 30.0
+    """Visibility lease duration in seconds for claimed jobs."""
+
+    poll_interval_seconds: float = 1.0
+    """Fallback polling interval in seconds when no wakeup push channel exists."""
+
+    consumer_name: str = "vertebra-worker"
+    """Worker consumer identifier recorded on claimed jobs."""
+
+    driver: Any = None
+    """Optional pre-constructed asynchronous database driver."""
+
+    sync_driver: Any = None
+    """Optional pre-constructed synchronous database driver."""
+
+    store: Any = None
+    """Optional pre-constructed AsyncQueueStore."""
+
+    sync_store: Any = None
+    """Optional pre-constructed SyncQueueStore."""
+
+    on_drain: Callable[[], Awaitable[None] | None] | None = None
+    """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
+
+    @property
+    def backend_url(self) -> str:
+        """Equivalent connection URL string derived from ``dsn`` or ``kind``."""
+        if self.dsn:
+            return self.dsn
+        return f"{self.kind}://"
+
+
 class QueueConfig(msgspec.Struct, frozen=True, kw_only=True):
-    """Configuration for QueueService across memory, Redis, Valkey, PostgreSQL, Oracle, and Spanner backends."""
+    """Configuration for QueueService across memory, SQLite, SHM, Redis, Valkey, PostgreSQL, Oracle, and Spanner."""
 
     backend_url: str = "memory://"
+    backend: QueueBackendSettings | None = None
     default_lane: TaskLane = "io"
     max_concurrency: int = 32
     visibility_timeout_seconds: float = 60.0
@@ -246,117 +473,104 @@ class QueueBackend(Protocol):
         ...
 
 
-@overload
-def task(
-    fn: Callable[..., Any],
-    /,
-    *,
-    name: str | None = None,
-    lane: TaskLane = "io",
-    retry_policy: TaskRetryPolicy | None = None,
-    retry: TaskRetryPolicy | None = None,
-    cron: CronSchedule | None = None,
-    timeout_seconds: float = 300.0,
-) -> TaskDef: ...
+@runtime_checkable
+class QueueIntrospectionCapable(Protocol):
+    """Optional backend capability protocol for task inspection, listing, and statistics."""
+
+    async def get_task(self, task_id: str) -> Any:
+        """Retrieve metadata and current status for a single task."""
+        ...
+
+    async def list_tasks(
+        self,
+        status: str | None = None,
+        queue: str | None = None,
+        lane: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any:
+        """List tasks matching optional filters with pagination and total count."""
+        ...
+
+    async def get_statistics(self, queue: str | None = None) -> Any:
+        """Return aggregated per-status and DLQ counts."""
+        ...
 
 
-@overload
-def task(
-    fn: None = None,
-    *,
-    name: str | None = None,
-    lane: TaskLane = "io",
-    retry_policy: TaskRetryPolicy | None = None,
-    retry: TaskRetryPolicy | None = None,
-    cron: CronSchedule | None = None,
-    timeout_seconds: float = 300.0,
-) -> Callable[[Callable[..., Any]], TaskDef]: ...
+@runtime_checkable
+class QueueControlCapable(Protocol):
+    """Optional backend capability protocol for task cancellation and manual retries."""
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a pending, scheduled, or optionally running task."""
+        ...
+
+    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
+        """Re-enqueue a failed, dead-lettered, cancelled, or expired task."""
+        ...
 
 
-def task(
-    fn: Callable[..., Any] | None = None,
-    *,
-    name: str | None = None,
-    lane: TaskLane = "io",
-    retry_policy: TaskRetryPolicy | None = None,
-    retry: TaskRetryPolicy | None = None,
-    cron: CronSchedule | None = None,
-    timeout_seconds: float = 300.0,
-) -> TaskDef | Callable[[Callable[..., Any]], TaskDef]:
-    """Decorator registering a callable as a TaskDef."""
-    effective_retry = retry_policy or retry or TaskRetryPolicy()
+@runtime_checkable
+class QueuePurgeCapable(Protocol):
+    """Optional backend capability protocol for purging terminal task history."""
 
-    def _decorator(target: Callable[..., Any]) -> TaskDef:
-        return TaskDef(
-            name=name or target.__name__,
-            fn=target,
-            lane=lane,
-            retry_policy=effective_retry,
-            cron=cron,
-            timeout_seconds=timeout_seconds,
-        )
-
-    if fn is not None:
-        return _decorator(fn)
-    return _decorator
+    async def purge_terminal(
+        self,
+        older_than_seconds: float | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Delete terminal task records older than ``older_than_seconds`` up to ``limit``."""
+        ...
 
 
-def _default_queue_backend_kind() -> Literal["shm", "memory"]:
-    """Return the platform default queue backend kind (memory on Windows, shm on POSIX)."""
-    return "memory" if sys.platform == "win32" else "shm"
+@runtime_checkable
+class QueueIdentityCapable(Protocol):
+    """Optional backend capability protocol for durable uniqueness identity reservations."""
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Reserve a uniqueness identity key, returning True when newly acquired."""
+        ...
+
+    async def has_identity(self, key: str) -> bool:
+        """Return True when an active reservation exists for ``key``."""
+        ...
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        """Release a uniqueness identity reservation."""
+        ...
 
 
-class QueueBackendSettings(msgspec.Struct, frozen=True):
-    """Declarative configuration settings for QueueService backend initialization."""
+@runtime_checkable
+class QueueEventCapable(Protocol):
+    """Optional backend capability protocol for durable task lifecycle event storage."""
 
-    kind: Literal[
-        "postgres",
-        "postgresql",
-        "oracle",
-        "redis",
-        "valkey",
-        "spanner",
-        "spanner+googlesql",
-        "spangres",
-        "spanner+spangres",
-        "shm",
-        "memory",
-    ] = msgspec.field(default_factory=_default_queue_backend_kind)
-    """Queue backend identifier."""
+    async def append_event(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: bytes | str | Mapping[str, Any] = b"",
+    ) -> Any:
+        """Append a lifecycle event record for ``task_id``."""
+        ...
 
-    dsn: str | None = None
-    """Optional connection URI overriding the default scheme."""
-
-    visibility_timeout_seconds: float = 30.0
-    """Visibility lease duration in seconds for claimed jobs."""
-
-    poll_interval_seconds: float = 1.0
-    """Fallback polling interval in seconds when no wakeup push channel exists."""
-
-    consumer_name: str = "vertebra-worker"
-    """Worker consumer identifier recorded on claimed jobs."""
-
-    driver: Any = None
-    """Optional pre-constructed asynchronous database driver."""
-
-    sync_driver: Any = None
-    """Optional pre-constructed synchronous database driver."""
-
-    store: Any = None
-    """Optional pre-constructed AsyncQueueStore."""
-
-    sync_store: Any = None
-    """Optional pre-constructed SyncQueueStore."""
-
-    on_drain: Callable[[], Awaitable[None] | None] | None = None
-    """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
-
-    @property
-    def backend_url(self) -> str:
-        """Equivalent connection URL string derived from ``dsn`` or ``kind``."""
-        if self.dsn:
-            return self.dsn
-        return f"{self.kind}://"
+    async def list_events(
+        self,
+        task_id: str | None = None,
+        *,
+        event_type: str | None = None,
+        after_sequence: int | None = None,
+        limit: int = 100,
+    ) -> list[Any]:
+        """List persisted lifecycle events ordered by ascending sequence."""
+        ...
 
 
 class _TaskReleasedSentinel:
@@ -374,3 +588,13 @@ class _TaskReleasedSentinel:
 
 
 TASK_RELEASED: Final[_TaskReleasedSentinel] = _TaskReleasedSentinel()
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily re-export the ``task`` decorator from ``vertebra.framework.queues.task``."""
+    if name == "task":
+        value = ensure_module("vertebra.framework.queues.task").task
+        globals()["task"] = value
+        return value
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

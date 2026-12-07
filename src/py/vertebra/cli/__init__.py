@@ -49,6 +49,7 @@ def _build_cli() -> Any:
     init_mod = ensure_module("vertebra.cli.init")
     inspect_mod = ensure_module("vertebra.cli.inspect_cmd")
     js_mod = ensure_module("vertebra.cli.js")
+    queues_mod = ensure_module("vertebra.cli.queues")
     run_mod = ensure_module("vertebra.cli.run")
     workers_mod = ensure_module("vertebra.cli.workers")
 
@@ -88,6 +89,7 @@ def _build_cli() -> Any:
     root_cli.add_command(inspect_mod.routes)
     root_cli.add_command(inspect_mod.schema)
     root_cli.add_command(ai_mod.ai)
+    root_cli.add_command(queues_mod.queues)
     root_cli.add_command(workers_mod.workers)
     root_cli.add_command(build_mod.build, name="build")
     return root_cli

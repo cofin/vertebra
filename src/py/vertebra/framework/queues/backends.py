@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import ShmQueueRing
 from vertebra.framework.queues.base import (
+    TERMINAL_STATUSES,
     CronLease,
     DeadLetterEntry,
     QueueBackend,
@@ -17,6 +18,7 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    TaskRecord,
     TaskResultRecord,
 )
 from vertebra.framework.queues.memory import MemoryQueueBackend
@@ -24,6 +26,7 @@ from vertebra.framework.queues.oracle import OracleQueueBackend
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.redis import RedisQueueBackend
 from vertebra.framework.queues.spanner import SpannerQueueBackend
+from vertebra.framework.queues.sqlite import SQLiteQueueBackend
 from vertebra.framework.queues.valkey import ValkeyQueueBackend
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -37,6 +40,7 @@ __all__ = (
     "QueueBackend",
     "RedisQueueBackend",
     "SHMQueueBackend",
+    "SQLiteQueueBackend",
     "SpannerQueueBackend",
     "ValkeyQueueBackend",
 )
@@ -110,7 +114,7 @@ class SHMQueueBackend:
         now = time.time()
         is_scheduled = envelope.scheduled_at is not None and envelope.scheduled_at > now
         status = "scheduled" if is_scheduled else "ready"
-        payload = self._envelope_to_dict(envelope, status=status, seq=time.time_ns())
+        payload = self._envelope_to_dict(envelope, status=status, seq=time.time_ns(), expires_at=envelope.expires_at)
         ring.put_record(f"task:{envelope.task_id}", encode_json_bytes(payload))
         if not is_scheduled:
             self._emit_wakeup()
@@ -171,7 +175,9 @@ class SHMQueueBackend:
                 for rec_key, raw, data in parsed
                 if data.get("status") == "ready" and str(data.get("lane", "io")) == lane
             ]
-            lane_ready.sort(key=lambda item: (int(item[2].get("seq") or 0), item[0]))
+            lane_ready.sort(
+                key=lambda item: (-int(item[2].get("priority") or 0), int(item[2].get("seq") or 0), item[0])
+            )
             for rec_key, raw, data in lane_ready:
                 if len(claimed) >= batch_size:
                     break
@@ -282,6 +288,9 @@ class SHMQueueBackend:
             idempotency_key=envelope.idempotency_key,
             traceparent=envelope.traceparent,
             receipt_handle=None,
+            priority=envelope.priority,
+            queue=envelope.queue,
+            expires_at=envelope.expires_at,
         )
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(
@@ -355,9 +364,17 @@ class SHMQueueBackend:
             idempotency_key=envelope.idempotency_key,
             traceparent=envelope.traceparent,
             receipt_handle=None,
+            priority=envelope.priority,
+            queue=envelope.queue,
+            expires_at=envelope.expires_at,
         )
         new_status = "scheduled" if has_delay else "ready"
-        new_payload = self._envelope_to_dict(rescheduled_env, status=new_status, seq=time.time_ns())
+        new_payload = self._envelope_to_dict(
+            rescheduled_env,
+            status=new_status,
+            seq=time.time_ns(),
+            expires_at=rescheduled_env.expires_at,
+        )
         new_bytes = encode_json_bytes(new_payload)
         if not ring.cas_record(rec_key, raw, new_bytes):
             return None
@@ -453,6 +470,9 @@ class SHMQueueBackend:
             idempotency_key=env_dict.get("idempotency_key"),
             traceparent=env_dict.get("traceparent"),
             receipt_handle=None,
+            priority=int(env_dict.get("priority", 0)),
+            queue=env_dict.get("queue"),
+            expires_at=env_dict.get("expires_at"),
         )
         payload = self._envelope_to_dict(replayed_env, status="ready", seq=time.time_ns())
         ring.put_record(f"task:{replayed_env.task_id}", encode_json_bytes(payload))
@@ -580,6 +600,187 @@ class SHMQueueBackend:
                 return False
         return ring.cas_record(rec_key, raw, None)
 
+    async def has_identity(self, key: str) -> bool:
+        """Return True if an active non-expired identity reservation exists in SHM."""
+        raw = self.ring.get_record(f"ident:{key}")
+        if raw is None:
+            return False
+        existing = decode_json(raw)
+        if not isinstance(existing, dict):
+            return False
+        exp = existing.get("expires_at")
+        return exp is None or float(exp) > time.time()
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        """Release a held identity reservation and matching idempotency key in SHM."""
+        released = await self.release_identity(key, owner_id=expected_task_id)
+        idem_raw = self.ring.get_record(f"idem:{key}")
+        if (
+            idem_raw is not None
+            and (expected_task_id is None or idem_raw.decode("utf-8", errors="ignore") == expected_task_id)
+            and self.ring.cas_record(f"idem:{key}", idem_raw, None)
+        ):
+            released = True
+        return released
+
+    async def get_task(self, task_id: str) -> TaskRecord | None:
+        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from active, DLQ, or result SHM records."""
+        ring = self.ring
+        raw = ring.get_record(f"task:{task_id}")
+        if raw is not None:
+            data = decode_json(raw)
+            if isinstance(data, dict):
+                return self._dict_to_record(data)
+        for _, dlq_raw in ring.list_records("dlq:"):
+            dlq_data = decode_json(dlq_raw)
+            if isinstance(dlq_data, dict) and isinstance(dlq_data.get("envelope"), dict):
+                env_dict = dlq_data["envelope"]
+                if str(env_dict.get("task_id")) == task_id:
+                    return self._dlq_to_record(dlq_data)
+        res = self.get_result(task_id)
+        if res is not None:
+            return TaskRecord(
+                task_id=res.task_id,
+                task_name="",
+                status=res.status,
+                completed_at=res.completed_at or None,
+                result=res.result,
+                error=res.error,
+            )
+        return None
+
+    async def list_tasks(
+        self,
+        status: str | None = None,
+        queue: str | None = None,
+        lane: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TaskRecord], int]:
+        """List SHM task records matching optional filters with pagination and total count."""
+        by_id: dict[str, TaskRecord] = {}
+        ring = self.ring
+        for _, raw in ring.list_records("res:"):
+            data = decode_json(raw)
+            if isinstance(data, dict) and "task_id" in data:
+                tid = str(data["task_id"])
+                by_id[tid] = TaskRecord(
+                    task_id=tid,
+                    task_name=str(data.get("task_name", "")),
+                    status=str(data.get("status", "completed")),
+                    completed_at=float(data.get("completed_at", 0.0)) or None,
+                    result=data.get("result"),
+                    error=data.get("error"),
+                )
+        for _, raw in ring.list_records("dlq:"):
+            data = decode_json(raw)
+            if isinstance(data, dict) and isinstance(data.get("envelope"), dict):
+                rec = self._dlq_to_record(data)
+                by_id[rec.task_id] = rec
+        for _, raw in ring.list_records("task:"):
+            data = decode_json(raw)
+            if isinstance(data, dict) and "task_id" in data:
+                rec = self._dict_to_record(data)
+                by_id[rec.task_id] = rec
+
+        matched: list[TaskRecord] = []
+        for rec in by_id.values():
+            if status is not None and rec.status != status:
+                continue
+            if queue is not None and rec.queue != queue:
+                continue
+            if lane is not None and rec.lane != lane:
+                continue
+            if task_name is not None and rec.task_name != task_name:
+                continue
+            if key is not None and rec.idempotency_key != key:
+                continue
+            matched.append(rec)
+        matched.sort(key=lambda item: item.enqueued_at or item.completed_at or 0.0, reverse=True)
+        total = len(matched)
+        return matched[offset : offset + max(0, limit)], total
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return per-status, DLQ, and total counts stored in SHM."""
+        records, total = await self.list_tasks(queue=queue, limit=100_000, offset=0)
+        counts: dict[str, int] = {}
+        for rec in records:
+            counts[rec.status] = counts.get(rec.status, 0) + 1
+        dlq_count = sum(
+            1 for entry in await self.list_dlq(limit=100_000) if queue is None or entry.envelope.queue == queue
+        )
+        counts["dlq"] = dlq_count
+        counts["total"] = total
+        return counts
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a ready, scheduled, or optionally in-flight SHM task."""
+        ring = self.ring
+        rec_key = f"task:{task_id}"
+        raw = ring.get_record(rec_key)
+        if raw is None:
+            return False
+        data = decode_json(raw)
+        if not isinstance(data, dict):
+            return False
+        allowed = {"ready", "scheduled", "in_flight"} if include_running else {"ready", "scheduled"}
+        if data.get("status") not in allowed:
+            return False
+        if not ring.cas_record(rec_key, raw, None):
+            return False
+        self.store_result(
+            TaskResultRecord(
+                task_id=task_id,
+                status="cancelled",
+                error="Cancelled",
+                completed_at=time.time(),
+            )
+        )
+        return True
+
+    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
+        """Replay a dead-lettered SHM task matching ``task_id`` or ``dlq_id``."""
+        direct = await self.replay_dlq(task_id)
+        if direct is not None:
+            return direct
+        for entry in await self.list_dlq(limit=10_000):
+            if entry.envelope.task_id == task_id:
+                return await self.replay_dlq(entry.dlq_id)
+        return None
+
+    async def purge_terminal(
+        self,
+        older_than_seconds: float | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Purge terminal result and DLQ records from SHM while preserving forever identities."""
+        ring = self.ring
+        now = time.time()
+        cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
+        purged = 0
+        for rec_key, raw in ring.list_records("res:"):
+            if limit is not None and purged >= limit:
+                break
+            data = decode_json(raw)
+            if not isinstance(data, dict):
+                continue
+            status_val = str(data.get("status", ""))
+            completed_at = float(data.get("completed_at") or 0.0)
+            if status_val in TERMINAL_STATUSES and completed_at <= cutoff and ring.cas_record(rec_key, raw, None):
+                purged += 1
+        for rec_key, raw in ring.list_records("dlq:"):
+            if limit is not None and purged >= limit:
+                break
+            data = decode_json(raw)
+            if not isinstance(data, dict):
+                continue
+            failed_at = float(data.get("failed_at") or 0.0)
+            if failed_at <= cutoff and ring.cas_record(rec_key, raw, None):
+                purged += 1
+        return purged
+
     def store_result(self, record: TaskResultRecord) -> None:
         """Store a task execution result synchronously in SHM."""
         payload = {
@@ -681,10 +882,12 @@ class SHMQueueBackend:
             "idempotency_key": envelope.idempotency_key,
             "traceparent": envelope.traceparent,
             "receipt_handle": envelope.receipt_handle,
+            "priority": envelope.priority,
+            "queue": envelope.queue,
             "status": status,
             "seq": seq,
             "locked_until": locked_until,
-            "expires_at": expires_at,
+            "expires_at": expires_at if expires_at is not None else envelope.expires_at,
         }
 
     @staticmethod
@@ -706,6 +909,53 @@ class SHMQueueBackend:
             idempotency_key=data.get("idempotency_key"),
             traceparent=data.get("traceparent"),
             receipt_handle=data.get("receipt_handle") if receipt_handle is None else receipt_handle,
+            priority=int(data.get("priority", 0)),
+            queue=data.get("queue"),
+            expires_at=data.get("expires_at"),
+        )
+
+    @classmethod
+    def _dict_to_record(cls, data: dict[str, Any]) -> TaskRecord:
+        env = cls._dict_to_envelope(data)
+        raw_status = str(data.get("status", "ready"))
+        status_norm = "running" if raw_status == "in_flight" else raw_status
+        return TaskRecord(
+            task_id=env.task_id,
+            task_name=env.task_name,
+            status=status_norm,
+            lane=env.lane,
+            queue=env.queue,
+            priority=env.priority,
+            attempt=env.attempt,
+            max_retries=env.max_retries,
+            enqueued_at=env.enqueued_at,
+            scheduled_at=env.scheduled_at,
+            expires_at=env.expires_at,
+            idempotency_key=env.idempotency_key,
+            envelope=env,
+        )
+
+    @classmethod
+    def _dlq_to_record(cls, data: dict[str, Any]) -> TaskRecord:
+        env = cls._dict_to_envelope(data["envelope"])
+        err_type = str(data.get("error_type", "TaskExecutionError"))
+        err_msg = str(data.get("error_message", ""))
+        return TaskRecord(
+            task_id=env.task_id,
+            task_name=env.task_name,
+            status="dead_letter",
+            lane=env.lane,
+            queue=env.queue,
+            priority=env.priority,
+            attempt=env.attempt,
+            max_retries=env.max_retries,
+            enqueued_at=env.enqueued_at,
+            scheduled_at=env.scheduled_at,
+            expires_at=env.expires_at,
+            completed_at=float(data.get("failed_at", 0.0)) or None,
+            idempotency_key=env.idempotency_key,
+            error=f"{err_type}: {err_msg}" if err_msg else err_type,
+            envelope=env,
         )
 
 

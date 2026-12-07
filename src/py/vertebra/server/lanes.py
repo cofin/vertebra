@@ -95,6 +95,7 @@ class WorkerRunner:
 
     __slots__ = (
         "_app_di_context",
+        "_cancel_on_claim_loss",
         "_di_registry",
         "_drain_hooks_done",
         "_envelope_tasks",
@@ -103,15 +104,18 @@ class WorkerRunner:
         "_lame_duck",
         "_lane_counters",
         "_lanes",
+        "_last_purge_at",
         "_last_reap_at",
         "_metrics",
         "_on_drain",
+        "_purge_interval_seconds",
         "_queue_service",
         "_reap_interval_seconds",
         "_scheduler",
         "_semaphores",
         "_span_exporter",
         "_stopping",
+        "_terminal_retention_seconds",
     )
 
     def __init__(
@@ -126,6 +130,9 @@ class WorkerRunner:
         app_di_context: DIContext | None = None,
         heartbeat_interval_seconds: float = 10.0,
         reap_interval_seconds: float = 60.0,
+        purge_interval_seconds: float | None = None,
+        terminal_retention_seconds: float | None = None,
+        cancel_on_claim_loss: bool = True,
         on_drain: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         self._lanes: dict[str, LaneConfig] = {lane.queue_name: lane for lane in lanes}
@@ -146,6 +153,10 @@ class WorkerRunner:
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._reap_interval_seconds = max(0.0, reap_interval_seconds)
         self._last_reap_at: float = 0.0
+        self._purge_interval_seconds = purge_interval_seconds
+        self._terminal_retention_seconds = terminal_retention_seconds
+        self._last_purge_at: float = 0.0
+        self._cancel_on_claim_loss = cancel_on_claim_loss
         resolved_on_drain = on_drain
         if resolved_on_drain is None and queue_service is not None:
             resolved_on_drain = queue_service.config.on_drain
@@ -200,6 +211,21 @@ class WorkerRunner:
         return self._reap_interval_seconds
 
     @property
+    def purge_interval_seconds(self) -> float | None:
+        """Return the optional interval in seconds between periodic terminal purge sweeps."""
+        return self._purge_interval_seconds
+
+    @property
+    def terminal_retention_seconds(self) -> float | None:
+        """Return the optional retention age in seconds before terminal task records are purged."""
+        return self._terminal_retention_seconds
+
+    @property
+    def cancel_on_claim_loss(self) -> bool:
+        """Return whether executing tasks are cancelled when heartbeat detects claim loss or cancel request."""
+        return self._cancel_on_claim_loss
+
+    @property
     def is_stopping(self) -> bool:
         """Return whether runner shutdown has commenced."""
         return self._stopping
@@ -248,6 +274,7 @@ class WorkerRunner:
             return 0
 
         await self._maybe_reap_stale()
+        await self._maybe_purge_terminal()
         target_lanes = self._target_lanes()
         batch_limit = self._total_concurrency()
         envelopes = await self._queue_service.backend.dequeue(target_lanes, batch_size=batch_limit)
@@ -296,6 +323,7 @@ class WorkerRunner:
                 with contextlib.suppress(Exception):
                     await self._scheduler.tick()
             await self._maybe_reap_stale()
+            await self._maybe_purge_terminal()
             if self._queue_service is None:
                 await asyncio.sleep(poll_interval_s)
                 continue
@@ -476,6 +504,7 @@ class WorkerRunner:
                     f"expected QueueService, got {type(candidate).__name__}"
                 )
                 raise ImproperConfigurationError(msg)
+            WorkerRunner._auto_bind_app_di(target, candidate)
             return candidate
 
         dependency_registry = getattr(target, "dependency_registry", None)
@@ -488,6 +517,7 @@ class WorkerRunner:
                 queue_service_cls,
             )
             if resolved_di is not None:
+                WorkerRunner._auto_bind_app_di(target, resolved_di)
                 return resolved_di
 
         msg = (
@@ -530,6 +560,18 @@ class WorkerRunner:
             log.exception("Oneshot job %r failed with unhandled exception", job_name)
             return 1
         return 0
+
+    @staticmethod
+    def _auto_bind_app_di(target: Any, service: QueueService) -> None:
+        """Bind ``target``'s DI registry and app context onto ``service`` when unset."""
+        dep_reg = getattr(target, "dependency_registry", None)
+        dep_ctx = getattr(target, "dependency_context", None)
+        if dep_reg is None:
+            return
+        if service.di_registry is None or (
+            service.di_registry is dep_reg and service.app_di_context is None and dep_ctx is not None
+        ):
+            service.bind_di(dep_reg, dep_ctx)
 
     @staticmethod
     def _resolve_queue_service_from_di(
@@ -673,6 +715,20 @@ class WorkerRunner:
             return int(res)
         return 0
 
+    async def _maybe_purge_terminal(self, *, force: bool = False) -> int:
+        """Run ``QueueService.purge_terminal()`` at most once per ``purge_interval_seconds`` window."""
+        if self._queue_service is None or self._purge_interval_seconds is None or self._purge_interval_seconds <= 0.0:
+            return 0
+        now = time.monotonic()
+        if not force and self._last_purge_at > 0.0 and (now - self._last_purge_at) < self._purge_interval_seconds:
+            return 0
+        self._last_purge_at = now
+        with contextlib.suppress(Exception):
+            return await self._queue_service.purge_terminal(
+                older_than_seconds=self._terminal_retention_seconds,
+            )
+        return 0
+
     async def _process_envelope_guarded(
         self,
         env: TaskEnvelope,
@@ -693,13 +749,32 @@ class WorkerRunner:
         status = "ok"
         err_str: str | None = None
         assert self._queue_service is not None
-        backend = self._queue_service.backend
+        queue_service = self._queue_service
+        backend = queue_service.backend
         store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        worker_id = str(getattr(backend, "claim_id", None) or self._queue_service.config.consumer_name)
+        store_hb: Callable[..., Any] | None = getattr(store, "heartbeat", None) if store is not None else None
+        if not callable(store_hb):
+            store_hb = None
+        backend_hb: Callable[..., Any] | None = getattr(backend, "heartbeat", None) if store_hb is None else None
+        if not callable(backend_hb):
+            backend_hb = None
+        worker_id = str(getattr(backend, "claim_id", None) or queue_service.config.consumer_name)
         heartbeat_task: asyncio.Task[None] | None = None
         stop_heartbeat = asyncio.Event()
+        outcome_holder = queue_service.new_envelope_outcome()
+        exec_task: asyncio.Task[Any] | None = None
 
-        if store is not None and hasattr(store, "heartbeat") and callable(store.heartbeat):
+        if store_hb is not None or backend_hb is not None:
+            active_exec_task = asyncio.get_running_loop().create_task(
+                queue_service.process_envelope_with_outcome(
+                    env,
+                    di_registry=self._di_registry,
+                    app_di_context=self._app_di_context,
+                    outcome=outcome_holder,
+                ),
+                name=f"vertebra.worker.exec.{resolved_key}",
+            )
+            exec_task = active_exec_task
 
             async def _heartbeat_loop() -> None:
                 while not stop_heartbeat.is_set():
@@ -707,29 +782,48 @@ class WorkerRunner:
                         await asyncio.wait_for(stop_heartbeat.wait(), timeout=self._heartbeat_interval_seconds)
                     if stop_heartbeat.is_set():
                         break
+                    lost_claim = False
+                    cancel_reason = "Worker lost visibility claim"
                     with contextlib.suppress(Exception):
-                        res = store.heartbeat(
-                            [env.task_id],
-                            worker_id=worker_id,
-                            lease_seconds=self._heartbeat_interval_seconds * 3,
-                        )
+                        if store_hb is not None:
+                            res = store_hb(
+                                [env.task_id],
+                                worker_id=worker_id,
+                                lease_seconds=self._heartbeat_interval_seconds * 3,
+                            )
+                        else:
+                            assert backend_hb is not None
+                            res = _invoke_backend_heartbeat(
+                                backend_hb,
+                                env,
+                                worker_id=worker_id,
+                                lease_seconds=self._heartbeat_interval_seconds * 3,
+                            )
                         if inspect.isawaitable(res):
-                            await res
+                            res = await res
+                        lost_claim, cancel_reason = _detect_heartbeat_claim_loss(res, env.task_id)
+                    if lost_claim and self._cancel_on_claim_loss:
+                        queue_service.mark_task_cancelled(env.task_id, reason=cancel_reason)
+                        if not active_exec_task.done():
+                            active_exec_task.cancel()
+                        break
 
             heartbeat_task = asyncio.get_running_loop().create_task(
                 _heartbeat_loop(),
                 name=f"vertebra.worker.heartbeat.{resolved_key}",
             )
 
-        outcome_holder = self._queue_service.new_envelope_outcome()
         processed_count = 0
         try:
-            await self._queue_service.process_envelope_with_outcome(
-                env,
-                di_registry=self._di_registry,
-                app_di_context=self._app_di_context,
-                outcome=outcome_holder,
-            )
+            if exec_task is not None:
+                await exec_task
+            else:
+                await queue_service.process_envelope_with_outcome(
+                    env,
+                    di_registry=self._di_registry,
+                    app_di_context=self._app_di_context,
+                    outcome=outcome_holder,
+                )
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
             if outcome_holder.status == "released":
                 status = "released"
@@ -820,3 +914,32 @@ class WorkerRunner:
 parse_lanes = WorkerRunner.parse_lanes
 parse_lane_concurrency = WorkerRunner.parse_lane_concurrency
 run_oneshot = WorkerRunner.run_oneshot
+
+
+def _invoke_backend_heartbeat(
+    heartbeat_fn: Callable[..., Any],
+    env: TaskEnvelope,
+    *,
+    worker_id: str,
+    lease_seconds: float,
+) -> Any:
+    try:
+        sig = inspect.signature(heartbeat_fn)
+    except (TypeError, ValueError):
+        return heartbeat_fn(env, lease_seconds=lease_seconds)
+    params = list(sig.parameters.values())
+    if params and params[0].name == "task_ids":
+        return heartbeat_fn([env.task_id], worker_id=worker_id, lease_seconds=lease_seconds)
+    return heartbeat_fn(env, lease_seconds=lease_seconds)
+
+
+def _detect_heartbeat_claim_loss(result: Any, task_id: str) -> tuple[bool, str]:
+    if result is False or result == 0:
+        return True, "Worker lost visibility claim"
+    missed = getattr(result, "missed_job_ids", None)
+    if missed is not None and task_id in missed:
+        return True, "Worker lost visibility claim"
+    cancelled = getattr(result, "cancel_requested_job_ids", None)
+    if cancelled is not None and task_id in cancelled:
+        return True, "Cancellation requested by backend"
+    return False, ""

@@ -68,21 +68,35 @@ def execute_worker_cli(
         zpages = registered_zpages or ZPagesRegistry("vertebra-worker", lame_duck=lame_duck)
 
         async def _serve_workers() -> int:
+            queue_plugin = initial_state.get("queue_plugin") if isinstance(initial_state, MutableMapping) else None
+            run_app_lifespan = bool(getattr(queue_plugin, "run_app_lifespan", True))
             async with contextlib.AsyncExitStack() as async_stack:
-                if not isinstance(app, Vertebra):
-                    lifespan_fn = getattr(app, "lifespan", None)
-                    if callable(lifespan_fn):
-                        cm = lifespan_fn()
-                        if hasattr(cm, "__aenter__"):
-                            await async_stack.enter_async_context(
-                                cast("contextlib.AbstractAsyncContextManager[Any]", cm)
-                            )
+                if run_app_lifespan:
+                    if isinstance(app, Vertebra):
+                        await app.startup()
+                        async_stack.push_async_callback(app.shutdown)
+                    else:
+                        lifespan_fn = getattr(app, "lifespan", None)
+                        if callable(lifespan_fn):
+                            cm = lifespan_fn()
+                            if hasattr(cm, "__aenter__"):
+                                await async_stack.enter_async_context(
+                                    cast("contextlib.AbstractAsyncContextManager[Any]", cm)
+                                )
 
                 queue_service = WorkerRunner.resolve_queue_service(app)
+                app_di_registry = getattr(app, "dependency_registry", None)
+                app_di_context = getattr(app, "dependency_context", None)
+                purge_interval = getattr(queue_plugin, "purge_interval_seconds", None)
+                terminal_retention = getattr(queue_plugin, "terminal_retention_seconds", None)
                 runner = WorkerRunner(
                     lanes,
                     queue_service=queue_service,
                     lame_duck=lame_duck,
+                    di_registry=app_di_registry,
+                    app_di_context=app_di_context,
+                    purge_interval_seconds=purge_interval,
+                    terminal_retention_seconds=terminal_retention,
                     on_drain=queue_service.config.on_drain,
                 )
                 running_loop = asyncio.get_running_loop()

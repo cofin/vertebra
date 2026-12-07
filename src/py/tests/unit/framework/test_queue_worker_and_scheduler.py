@@ -678,7 +678,7 @@ async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
 
 @pytest.mark.anyio
 async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan() -> None:
-    """Verify TaskEnvelope/task_id request seeds, explicit kwargs precedence, and ASGI helpers forward DI v3."""
+    """Verify TaskEnvelope/task_id request seeds, DI override rejection at enqueue, and ASGI helpers forward DI v3."""
     registry = DIRegistry([Provider.value("job", key="prefix", scope="app")])
     app = SimpleNamespace(state={})
     qsvc = attach_queue_service(app, config=QueueConfig(backend_url="memory://"), di_registry=registry)
@@ -696,13 +696,14 @@ async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan()
         prefix: NamedDependency[str],
     ) -> str:
         recorded.append((label, envelope.task_id, task_id, f"{prefix}:{explicit_tid}"))
-        if len(recorded) == 2:
-            done.set()
+        done.set()
         return f"{prefix}:{label}"
 
-    qsvc.register(task(lane="io")(seeded_task))
+    wrapped_task = task(lane="io")(seeded_task)
+    qsvc.register(wrapped_task)
     env1 = await qsvc.enqueue("seeded_task", "first")
-    env2 = await qsvc.enqueue("seeded_task", "second", prefix="override")
+    with pytest.raises(TypeError, match="prefix"):
+        await qsvc.enqueue("seeded_task", "second", prefix="override")
 
     async with queue_lifespan(
         app,
@@ -712,9 +713,12 @@ async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan()
         assert active_service is qsvc
         await asyncio.wait_for(done.wait(), timeout=2.0)
 
+    direct_result = await wrapped_task("second", env1, env1.task_id, env1.task_id, prefix="override")
+    assert direct_result == "override:second"
+
     by_label = {row[0]: row for row in recorded}
     assert by_label["first"] == ("first", env1.task_id, env1.task_id, f"job:{env1.task_id}")
-    assert by_label["second"] == ("second", env2.task_id, env2.task_id, f"override:{env2.task_id}")
+    assert by_label["second"] == ("second", env1.task_id, env1.task_id, f"override:{env1.task_id}")
 
 
 @pytest.mark.anyio
