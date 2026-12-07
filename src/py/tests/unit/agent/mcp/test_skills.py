@@ -1644,3 +1644,68 @@ async def test_skill_from_content_async_source_shadowing_duplicates_and_integrit
     shadow_catalog.notify_list_changed()
     assert shadow_catalog.generation == prev_gen + 1
     assert notified == ["skills"]
+
+
+@pytest.mark.anyio
+async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_async_sources() -> None:
+    """Hybrid SkillCatalog loads static SkillSource entries when manual skills and AsyncSkillSource are combined."""
+    manual_only = Skill.build("manual-only", "Manual skill", body="Manual body")
+    manual_override = Skill.build("shared-name", "Manual override", body="Manual wins")
+    static_only = Skill.build("static-only", "Static source skill", body="Static body", files={"note.txt": "static"})
+    static_shadowed = Skill.build("shared-name", "Static shadowed", body="Static loses")
+    async_only = Skill.build("async-only", "Async source skill", body="Async body", files={"dyn.txt": "dynamic"})
+    async_shadowed = Skill.build("shared-name", "Async shadowed", body="Async loses")
+
+    class _StaticSource:
+        def load_skills(self) -> list[Skill]:
+            return [static_only, static_shadowed]
+
+    class _DynamicAsyncSource:
+        async def list_skills(self, context: AgentContext | None) -> list[Skill]:
+            del context
+            return [async_only, async_shadowed]
+
+        async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+            del context
+            if name == "async-only":
+                return async_only
+            if name == "shared-name":
+                return async_shadowed
+            return None
+
+        async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+            del context, skill
+            return file.content_bytes or b""
+
+    catalog = SkillCatalog(
+        skills=[manual_only, manual_override],
+        sources=[_StaticSource(), _DynamicAsyncSource()],
+    )
+
+    assert [s.name for s in catalog.list_skills()] == ["manual-only", "shared-name", "static-only"]
+    static_loaded = catalog.get_skill("static-only")
+    assert static_loaded is not None
+    assert static_loaded.description == "Static source skill"
+    shared_sync = catalog.get_skill("shared-name")
+    assert shared_sync is not None
+    assert shared_sync.description == "Manual override"
+
+    ctx = AgentContext()
+    async_listed = await catalog.alist_skills(ctx)
+    assert [(s.name, s.description) for s in async_listed] == [
+        ("async-only", "Async source skill"),
+        ("manual-only", "Manual skill"),
+        ("shared-name", "Manual override"),
+        ("static-only", "Static source skill"),
+    ]
+    fetched_static = await catalog.aget_skill(ctx, "static-only")
+    assert fetched_static is not None
+    assert fetched_static.body == "Static body"
+    fetched_shared = await catalog.aget_skill(ctx, "shared-name")
+    assert fetched_shared is not None
+    assert fetched_shared.description == "Manual override"
+    fetched_async = await catalog.aget_skill(ctx, "async-only")
+    assert fetched_async is not None
+    assert fetched_async.body == "Async body"
+    assert await catalog.aread_file(ctx, "skill://static-only/note.txt") == b"static"
+    assert await catalog.aread_file(ctx, "skill://async-only/dyn.txt") == b"dynamic"

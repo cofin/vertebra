@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import inspect
 import logging
+import re
 import sys
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -172,6 +173,7 @@ class FragmentEngine:
     ) -> str:
         """Render a component fragment asynchronously in ``static`` or ``island`` mode."""
         _validate_fragment_mode(mode)
+        _validate_extra_attrs(extra_attrs)
         normalized_props = _normalize_fragment_props(props)
         inner_html = await self._render_ssr_async(component, normalized_props)
         return self._format_fragment_output(
@@ -198,6 +200,7 @@ class FragmentEngine:
     ) -> str:
         """Render a component fragment synchronously in ``static`` or ``island`` mode."""
         _validate_fragment_mode(mode)
+        _validate_extra_attrs(extra_attrs)
         normalized_props = _normalize_fragment_props(props)
         inner_html = self._render_ssr_sync(component, normalized_props)
         return self._format_fragment_output(
@@ -221,6 +224,7 @@ class FragmentEngine:
                 return ""
             raise CircuitBreakerOpenError(f"Fragment SSR circuit breaker is open for {component}")
         payload = {"component": component, "props": props}
+        recorded = False
         try:
             render_fn = self._ssr_client.render
             if inspect.iscoroutinefunction(render_fn):
@@ -230,16 +234,21 @@ class FragmentEngine:
                 res = await raw if inspect.isawaitable(raw) else raw
             if breaker is not None:
                 breaker.record_success()
+                recorded = True
             return _extract_ssr_html(res)
         except Exception:
             if breaker is not None:
                 breaker.record_failure()
+                recorded = True
             if self._fallback_to_csr:
                 logger.warning(
                     "Fragment SSR render failed for %s; falling back to empty markup", component, exc_info=True
                 )
                 return ""
             raise
+        finally:
+            if breaker is not None and not recorded:
+                breaker.record_failure()
 
     def _render_ssr_sync(self, component: str, props: dict[str, Any]) -> str:
         if self._ssr_client is None:
@@ -258,20 +267,26 @@ class FragmentEngine:
                 return ""
             raise CircuitBreakerOpenError(f"Fragment SSR circuit breaker is open for {component}")
         payload = {"component": component, "props": props}
+        recorded = False
         try:
             res = render_fn(payload)
             if breaker is not None:
                 breaker.record_success()
+                recorded = True
             return _extract_ssr_html(res)
         except Exception:
             if breaker is not None:
                 breaker.record_failure()
+                recorded = True
             if self._fallback_to_csr:
                 logger.warning(
                     "Fragment SSR render failed for %s; falling back to empty markup", component, exc_info=True
                 )
                 return ""
             raise
+        finally:
+            if breaker is not None and not recorded:
+                breaker.record_failure()
 
     def _format_fragment_output(
         self,
@@ -294,9 +309,8 @@ class FragmentEngine:
                 attrs.append(f'id="{html.escape(element_id, quote=True)}"')
             if extra_attrs:
                 for attr_name, attr_val in extra_attrs.items():
-                    safe_name = html.escape(attr_name, quote=True)
                     safe_val = html.escape(attr_val, quote=True)
-                    attrs.append(f'{safe_name}="{safe_val}"')
+                    attrs.append(f'{attr_name}="{safe_val}"')
             nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
             escaped_props = escape_html_json(encode_json(props))
             attr_str = " ".join(attrs)
@@ -351,11 +365,24 @@ def _resolve_fragment_engine(name: str) -> FragmentEngine:
     return _DEFAULT_FRAGMENT_ENGINE
 
 
+_HTML_ATTR_NAME_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_.:-]*$")
+
+
 def _validate_fragment_mode(mode: str) -> None:
     """Ensure fragment rendering mode is ``static`` or ``island``."""
     if mode not in ("static", "island"):
         msg = f"Unsupported fragment mode {mode!r}; expected 'static' or 'island'"
         raise ValueError(msg)
+
+
+def _validate_extra_attrs(extra_attrs: Mapping[str, str] | None) -> None:
+    """Ensure every custom HTML attribute name matches the valid HTML attribute name grammar."""
+    if not extra_attrs:
+        return
+    for attr_name in extra_attrs:
+        if _HTML_ATTR_NAME_RE.fullmatch(attr_name) is None:
+            msg = f"Invalid HTML attribute name in extra_attrs: {attr_name!r}"
+            raise ValueError(msg)
 
 
 def _normalize_fragment_props(props: Mapping[str, Any] | msgspec.Struct | None) -> dict[str, Any]:

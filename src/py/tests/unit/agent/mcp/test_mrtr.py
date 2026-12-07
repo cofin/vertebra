@@ -16,6 +16,7 @@ from vertebra.agent.mcp.mrtr import (
     MCPStepContinuation,
     MRTRManager,
     RedisMRTRStore,
+    _compare_hash_digest,
     confirm_tool_call,
 )
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -349,3 +350,18 @@ def test_confirm_tool_call_validation_and_capability_checks() -> None:
         assert mismatch_exc.value.error.code == INVALID_PARAMS
     finally:
         reset_agent_context(tok)
+
+
+@pytest.mark.anyio
+async def test_mrtr_compare_hash_digest_utf8_and_async_sync_store_roundtrip() -> None:
+    """_compare_hash_digest compares UTF-8 bytes safely and MRTRManager aissue/aconsume work on sync stores."""
+    assert _compare_hash_digest("caf\u00e9", "caf\u00e9") is True
+    assert _compare_hash_digest("caf\u00e9", "cafe") is False
+
+    manager = MRTRManager()
+    caller = _caller("carol")
+    issued = await manager.aissue(_METHOD, _PARAMS, caller, _CAPABILITIES, MCPInputRequired(state={"step": 2}))
+    retry = {**_PARAMS, "requestState": issued["requestState"]}
+    consumed = await manager.aconsume(_METHOD, retry, caller, _CAPABILITIES)
+    assert isinstance(consumed, MCPStepContinuation)
+    assert consumed.state == {"step": 2}

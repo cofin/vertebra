@@ -225,8 +225,21 @@ class FrontendDoctor:
         candidate_dirs: list[Path] = [self.project_dir / "public"]
         if tauri_config is not None and tauri_config.public_dir:
             extra_public = (self.project_dir / tauri_config.public_dir).resolve()
-            if extra_public not in candidate_dirs:
-                candidate_dirs.append(extra_public)
+            if extra_public.is_relative_to(self.project_dir):
+                if extra_public not in candidate_dirs:
+                    candidate_dirs.append(extra_public)
+            else:
+                issues.append(
+                    DoctorIssue(
+                        check="protected_metadata_exposure",
+                        severity="warning",
+                        message=(
+                            f"Configured Tauri public_dir {tauri_config.public_dir!r} resolves outside "
+                            "the project root and was not scanned."
+                        ),
+                        fix_hint="Set [tool.vertebra.tauri].public_dir to a directory inside the project root.",
+                    )
+                )
 
         seen: set[Path] = set()
         for pub_dir in candidate_dirs:

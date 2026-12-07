@@ -639,3 +639,53 @@ def test_codegen_plugin_emit_all_with_csrf_inertia_and_asyncapi(tmp_path: Path) 
     assert callable(render_channels_ts)
     assert InertiaPageMetadata is not None
     assert AsyncAPIGenerator is not None
+
+
+def test_codegen_config_from_targets_maps_inertia_and_asyncapi_end_to_end(tmp_path: Path) -> None:
+    """CodegenConfig.from_targets maps inertia and asyncapi targets and emits all five expected files."""
+    inertia_plugin = InertiaPlugin(
+        InertiaConfig(
+            enabled=True,
+            static_props={"site": "Vertebra"},
+            shared_page_prop_types={"orgId": int},
+        )
+    )
+    asyncapi_plugin = AsyncAPIPlugin(
+        AsyncAPIConfig(title="Vertebra Events", version="1.2.0"),
+        servers={"prod": AsyncServerDef(host="ws.example.com", protocol="wss", pathname="/events")},
+    )
+    app = Vertebra(plugins=[inertia_plugin, asyncapi_plugin])
+
+    @app.get("/orders/{order_id:int}", name="orders.show", opt={"component": "Orders/Show"})
+    def show_order(order_id: int) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku="sku-1", quantity=1)
+
+    async def order_stream(order_id: int, data: CreateOrderInput) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku=data.sku, quantity=data.quantity)
+
+    app.add_route(Route(method="WEBSOCKET", path="/ws/orders/{order_id:int}", handler=order_stream, name="orders_ws"))
+
+    out_dir = tmp_path / "from-targets"
+    cfg = CodegenConfig.from_targets(["inertia", "asyncapi"], output_dir=out_dir)
+    assert cfg.enable_inertia_types is True
+    assert cfg.enable_asyncapi is True
+    assert cfg.enable_channels is True
+
+    routes = RouteCollector().collect(app)
+    written = CodegenPlugin(cfg).emit_all(routes, app=app)
+
+    for expected_file in ("inertia-pages.json", "page-props.ts", "inertia.d.ts", "asyncapi.json", "channels.ts"):
+        assert (out_dir / expected_file).is_file()
+    assert {"inertia_pages", "page_props", "inertia_dts", "asyncapi", "channels"}.issubset(written)
+
+    inertia_pages = decode_json((out_dir / "inertia-pages.json").read_text(encoding="utf-8"))
+    assert "Orders/Show" in inertia_pages["pages"]
+    assert inertia_pages["sharedProps"]["orgId"] == {"optional": False, "type": "number"}
+    assert "Orders/Show" in (out_dir / "page-props.ts").read_text(encoding="utf-8")
+    assert 'declare module "@inertiajs/core"' in (out_dir / "inertia.d.ts").read_text(encoding="utf-8")
+
+    asyncapi_doc = decode_json((out_dir / "asyncapi.json").read_text(encoding="utf-8"))
+    assert asyncapi_doc["info"]["title"] == "Vertebra Events"
+    assert 'export const WS_SERVER_URL = "wss://ws.example.com/events";' in (out_dir / "channels.ts").read_text(
+        encoding="utf-8"
+    )

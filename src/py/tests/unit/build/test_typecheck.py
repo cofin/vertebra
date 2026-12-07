@@ -21,6 +21,7 @@ from vertebra.build import (
     run_typecheck,
     verify_sha256,
 )
+from vertebra.build._typecheck import TSGO_CHECKSUMS, TypecheckError
 
 
 def _make_executable_script(path: Path, body: str) -> Path:
@@ -85,6 +86,75 @@ def test_resolve_tsgo_binary_offline_fails_actionably_when_uncached(
     cfg = TypecheckConfig(cache_dir=str(tmp_path), offline=True)
     with pytest.raises(RuntimeError, match="offline mode is enabled"):
         resolve_tsgo_binary(cfg)
+
+
+def test_resolve_tsgo_binary_fails_closed_when_checksum_is_unpinned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify default checksums contain no synthetic digests and unpinned versions fail closed."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    assert TSGO_CHECKSUMS == {}
+
+    called = False
+
+    def _unexpected_download(_url: str, _dest: Path) -> None:
+        nonlocal called
+        called = True
+
+    cfg = TypecheckConfig(cache_dir=str(tmp_path / "cache"))
+    with pytest.raises(TypecheckError) as exc_info:
+        resolve_tsgo_binary(cfg, downloader=_unexpected_download)
+
+    message = str(exc_info.value)
+    assert "--tsgo-bin" in message
+    assert TSGO_BIN_ENV in message
+    assert "SHA-256" in message
+    assert called is False
+
+
+def test_run_typecheck_honors_pyproject_tsgo_version_when_config_omits_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify [tool.vertebra.js].tsgo_version is used when TypecheckConfig(tsconfig=...) leaves tsgo_version unset."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    tsconfig = tmp_path / "tsconfig.app.json"
+    tsconfig.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        ('[project]\nname = "tsgo-version-test"\n\n[tool.vertebra.js]\ntsgo_version = "7.0.0-custom.1"\n'),
+        encoding="utf-8",
+    )
+
+    platform_tag = resolve_tsgo_platform()
+    cache_dir = tmp_path / "cache"
+    pinned_bin = resolve_tsgo_cache_path("7.0.0-custom.1", platform_tag, cache_dir=cache_dir)
+    pinned_bin.parent.mkdir(parents=True, exist_ok=True)
+    _make_executable_script(pinned_bin, 'import sys\nprint("custom-1")\nsys.exit(0)\n')
+
+    res = run_typecheck(
+        tmp_path,
+        TypecheckConfig(tsconfig="tsconfig.app.json", cache_dir=str(cache_dir)),
+    )
+    assert res.ok is True
+    assert res.binary == str(pinned_bin)
+    assert res.stdout.strip() == "custom-1"
+
+    override_bin = resolve_tsgo_cache_path("7.0.0-override.2", platform_tag, cache_dir=cache_dir)
+    override_bin.parent.mkdir(parents=True, exist_ok=True)
+    _make_executable_script(override_bin, 'import sys\nprint("override-2")\nsys.exit(0)\n')
+
+    override_res = run_typecheck(
+        tmp_path,
+        TypecheckConfig(
+            tsconfig="tsconfig.app.json",
+            tsgo_version="7.0.0-override.2",
+            cache_dir=str(cache_dir),
+        ),
+    )
+    assert override_res.ok is True
+    assert override_res.binary == str(override_bin)
+    assert override_res.stdout.strip() == "override-2"
 
 
 def test_resolve_tsgo_binary_verifies_sha256_before_activation_and_extracts_tgz(

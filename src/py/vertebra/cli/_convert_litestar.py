@@ -888,7 +888,7 @@ class _LitestarConverter:
                 suggestion='Pass explicit `scope="request"` or `scope="handler"` to `Provider(...)`.',
             )
         else:
-            scope_literal = '"request"'
+            scope_literal = '"handler"'
 
         if scope_literal is None:
             if not binding.aliased and isinstance(node.func, ast.Name):

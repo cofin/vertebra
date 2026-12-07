@@ -132,14 +132,9 @@ def test_load_fixture_msgspec_validation_and_strict_mode(tmp_path: Path) -> None
         load_fixture(tmp_path, "invalid", type=UserFixture)
 
 
-def test_path_confinement_rejects_traversal_absolute_nul_and_escaping_symlinks(tmp_path: Path) -> None:
-    """Reject traversal tokens, absolute paths, NUL bytes, and symlinks escaping fixtures_path."""
-    fixtures_dir = tmp_path / "fixtures"
-    fixtures_dir.mkdir()
-    outside = tmp_path / "secret.json"
-    outside.write_text('{"secret": true}', encoding="utf-8")
-
-    for bad_name in (
+@pytest.mark.parametrize(
+    "bad_name",
+    [
         "",
         "   ",
         ".",
@@ -147,13 +142,43 @@ def test_path_confinement_rejects_traversal_absolute_nul_and_escaping_symlinks(t
         "../secret.json",
         "sub/../../secret.json",
         "..\\secret.json",
-        str(outside),
         "/etc/passwd",
         "users\x00.json",
         "subdir/",
-    ):
-        with pytest.raises(FixtureError):
-            open_fixture_sync(fixtures_dir, bad_name)
+    ],
+    ids=[
+        "empty",
+        "whitespace",
+        "dot",
+        "parent-no-ext",
+        "parent-json",
+        "nested-traversal",
+        "backslash-traversal",
+        "unix-absolute",
+        "nul-byte",
+        "trailing-slash",
+    ],
+)
+def test_path_confinement_rejects_unsafe_fixture_names(tmp_path: Path, bad_name: str) -> None:
+    """Reject traversal tokens, absolute paths, empty names, trailing slashes, and NUL bytes."""
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+    outside = tmp_path / "secret.json"
+    outside.write_text('{"secret": true}', encoding="utf-8")
+
+    with pytest.raises(FixtureError):
+        open_fixture_sync(fixtures_dir, bad_name)
+
+
+def test_path_confinement_rejects_traversal_absolute_nul_and_escaping_symlinks(tmp_path: Path) -> None:
+    """Reject outside absolute paths, NUL bytes in base paths, and symlinks escaping fixtures_path."""
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+    outside = tmp_path / "secret.json"
+    outside.write_text('{"secret": true}', encoding="utf-8")
+
+    with pytest.raises(FixtureError):
+        open_fixture_sync(fixtures_dir, str(outside))
 
     with pytest.raises(FixtureError):
         open_fixture_sync(f"{fixtures_dir}\x00bad", "sample")

@@ -427,7 +427,7 @@ subprocess renderer instead.
 ### Circuit breaker, stdio IPC & component fragments
 
 Guard sidecar SSR calls with `SSRCircuitBreaker`, communicate with Node or Bun
-workers over length-framed stdio via `StdioIPCTransport`, and render isolated
+workers over newline-delimited JSON (NDJSON) stdio via `StdioIPCTransport`, and render isolated
 HTML islands with `FragmentEngine`, `ComponentResponse`, and `vite_fragment`:
 
 ```python

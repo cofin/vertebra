@@ -847,7 +847,9 @@ class ToolHandlers(CoreBase):
         if context is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
         manager = self._get_continuation_manager(create_ephemeral=True)
-        assert manager is not None
+        if manager is None:
+            msg = "MCP continuation manager could not be initialized"
+            raise RuntimeError(msg)
         required = MCPInputRequired(
             input_requests={_CONFIRMATION_INPUT_KEY: self._build_confirmation_input_request(tool_name, arguments)},
             state={
@@ -970,7 +972,9 @@ class ToolHandlers(CoreBase):
         if context is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
         manager = self._get_continuation_manager(create_ephemeral=True)
-        assert manager is not None
+        if manager is None:
+            msg = "MCP continuation manager could not be initialized"
+            raise RuntimeError(msg)
         return await manager.aissue(method, params, context, self._client_capabilities(context), requested)
 
     def _check_raw_content_blob_size(self, block: Mapping[str, Any]) -> None:

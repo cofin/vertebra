@@ -343,7 +343,7 @@ class BuildOrchestrator:
             routes = collector.collect(app)
 
             resolved_targets = targets if targets is not None else self.config.codegen_targets
-            CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes)
+            CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes, app=app)
             self.export_litestar_artifacts(app, output_dir=out)
 
             logger.info("Codegen complete: %d routes", len(routes))

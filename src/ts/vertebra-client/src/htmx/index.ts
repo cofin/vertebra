@@ -1,11 +1,5 @@
 import type { ClientConfig } from "../client/types";
-import {
-  CSRF_SAFE_METHODS,
-  type CsrfFetchOptions,
-  DEFAULT_CSRF_HEADER_NAME,
-  getCsrfToken,
-  isTrustedOrigin,
-} from "../csrf";
+import { type CsrfFetchOptions, DEFAULT_CSRF_HEADER_NAME, getCsrfToken, isSafeMethod, isTrustedOrigin } from "../csrf";
 
 /** Configuration options for {@link initHtmx}. */
 export interface HtmxConfig extends ClientConfig {
@@ -71,18 +65,6 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: s
   return Object.keys(headers).some((key) => key.toLowerCase() === lowerTarget);
 }
 
-function isSafeVerb(verb: string, safeMethods?: ReadonlySet<string> | readonly string[]): boolean {
-  if (safeMethods === undefined) {
-    return CSRF_SAFE_METHODS.has(verb);
-  }
-  for (const allowed of safeMethods) {
-    if (allowed.toUpperCase() === verb) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function applyHtmxCsrfHeader(
   config: HtmxConfig,
   detail: Record<string, unknown>,
@@ -93,7 +75,7 @@ function applyHtmxCsrfHeader(
     return;
   }
   const csrfOptions: CsrfFetchOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : {};
-  if (isSafeVerb(verb, csrfOptions.safeMethods)) {
+  if (isSafeMethod(verb, csrfOptions.safeMethods)) {
     return;
   }
   if (typeof detail.path !== "string" || !isTrustedOrigin(detail.path, csrfOptions.trustedOrigins)) {

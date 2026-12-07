@@ -472,34 +472,52 @@ def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | No
     return _CURRENT_AGENT_CONTEXT.set(ctx)
 
 
+_FREEZABLE_CONTAINERS = (Mapping, list, tuple, set)
+type _FreezeKind = Literal["mapping", "sequence", "set"]
+
+
 def freeze_request_meta(value: Any) -> Any:
-    """Iteratively freeze nested mappings into ``FrozenDict`` and lists into ``tuple``."""
-    if not isinstance(value, (Mapping, list)):
+    """Iteratively freeze nested mappings, lists, tuples, and sets while rejecting cyclic containers."""
+    if not isinstance(value, _FREEZABLE_CONTAINERS):
         return value
     root: dict[str, Any] = {"v": value}
-    stack: list[tuple[Any, Any, Any, bool]] = [(root, "v", value, False)]
+    seen: set[int] = set()
+    stack: list[tuple[Any, Any, Any, _FreezeKind | None, int]] = [(root, "v", value, None, 0)]
     while stack:
-        parent, key, current, visited = stack.pop()
-        if isinstance(current, Mapping):
-            if visited:
+        parent, key, current, kind, source_id = stack.pop()
+        if kind is not None:
+            seen.discard(source_id)
+            if kind == "mapping":
                 parent[key] = FrozenDict(current)
+            elif kind == "set":
+                parent[key] = frozenset(current)
             else:
-                copied: dict[Any, Any] = {}
-                stack.append((parent, key, copied, True))
-                for child_key, item in current.items():
-                    if isinstance(item, (Mapping, list)):
-                        stack.append((copied, child_key, item, False))
-                    else:
-                        copied[child_key] = item
-        elif isinstance(current, list):
-            if visited:
                 parent[key] = tuple(current)
-            else:
-                copied_list = list(current)
-                stack.append((parent, key, copied_list, True))
-                for idx, item in enumerate(current):
-                    if isinstance(item, (Mapping, list)):
-                        stack.append((copied_list, idx, item, False))
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            msg = "Cyclic reference in request metadata"
+            raise ValueError(msg)
+        seen.add(obj_id)
+        if isinstance(current, Mapping):
+            copied: dict[Any, Any] = {}
+            stack.append((parent, key, copied, "mapping", obj_id))
+            for child_key, item in current.items():
+                copied[child_key] = item
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied, child_key, item, None, 0))
+        elif isinstance(current, (list, tuple)):
+            copied_seq = list(current)
+            stack.append((parent, key, copied_seq, "sequence", obj_id))
+            for idx, item in enumerate(copied_seq):
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied_seq, idx, item, None, 0))
+        elif isinstance(current, set):
+            copied_set = list(current)
+            stack.append((parent, key, copied_set, "set", obj_id))
+            for idx, item in enumerate(copied_set):
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied_set, idx, item, None, 0))
     return root["v"]
 
 

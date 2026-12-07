@@ -116,7 +116,7 @@ provider function.
 
 | Litestar | Vertebra | Notes |
 | --- | --- | --- |
-| `Provide(fn, use_cache=False)` | `Provider(fn, scope="handler")` | Resolved per invocation |
+| `Provide(fn)` / `Provide(fn, use_cache=False)` | `Provider(fn, scope="handler")` | Resolved per invocation (Litestar default) |
 | `Provide(fn, use_cache=True)` | `Provider(fn, scope="request")` | Cached once per request; use `scope="app"` for singletons |
 | Decorator provider | `@provide(scope="request")` | Returns a `Provider` wrapping the decorated callable |
 | `Parameter(query="q")` | `QueryParameter` / `FromQuery[T]` | Explicit location-specific parameter extractor |
@@ -181,14 +181,14 @@ def get_repo() -> dict[str, str]:
 )
 async def search(
     repo: NamedDependency[dict[str, str]],
-    q: Annotated[str, QueryParameter(alias="q")] = "",
-    req_id: Annotated[str, HeaderParameter(alias="x-request-id")] = "",
+    q: Annotated[str, QueryParameter("q")] = "",
+    req_id: Annotated[str, HeaderParameter("x-request-id")] = "",
 ) -> dict[str, str]:
     return {"q": q, "req_id": req_id, "mode": repo["mode"]}
 
 
 @post("/echo", status_code=201)
-async def echo(data: Annotated[dict[str, str], JSONBody()]) -> dict[str, str]:
+async def echo(data: JSONBody[dict[str, str]]) -> dict[str, str]:
     return data
 
 

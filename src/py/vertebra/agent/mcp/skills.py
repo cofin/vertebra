@@ -554,7 +554,7 @@ class SkillCatalog:
         self._wire_source_skills: dict[str, Skill] = {}
         self._per_source_static: dict[int, list[Skill]] = {}
         self._wire_source_changed = False
-        source_skills = self._load_from_sources() if (self._sources and not skills) else {}
+        source_skills = self._load_from_sources() if self._sources else {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
 
     @property
@@ -1135,7 +1135,9 @@ _MAX_FRONTMATTER_CHARS = 128 * 1024
 def _json_yaml_loader() -> type[Any]:
     """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
     yaml_mod: Any = import_optional("yaml")
-    assert yaml_mod is not None
+    if yaml_mod is None:
+        msg = "PyYAML is required to load skill frontmatter"
+        raise RuntimeError(msg)
     base_loader: Any = yaml_mod.SafeLoader
     alias_event: Any = yaml_mod.AliasEvent
     composer_error: Any = yaml_mod.composer.ComposerError

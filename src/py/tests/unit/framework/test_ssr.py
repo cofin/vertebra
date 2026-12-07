@@ -15,6 +15,7 @@ from vertebra.framework import ssr as ssr_module
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.ssr import (
+    AsyncSSRClient,
     AsyncStdioSSRClient,
     CircuitBreakerOpenError,
     CircuitState,
@@ -29,7 +30,9 @@ from vertebra.framework.ssr import (
     SyncEmbeddedSSRClient,
     SyncSidecarSSRClient,
     SyncSSRClient,
+    create_async_ssr_client,
     create_ssr_client,
+    create_sync_ssr_client,
     render_page_shell,
 )
 from vertebra.server._handler_spec import compile_handler_spec
@@ -499,3 +502,135 @@ async def test_async_stdio_ssr_client_maps_ipc_timeout_to_ssr_render_timeout() -
     client = AsyncStdioSSRClient(transport=_TimeoutTransport(), timeout=0.1)
     with pytest.raises(SSRRenderTimeoutError):
         await client.render({"component": "SlowPage"})
+
+
+def test_render_page_shell_escapes_csp_nonce_preventing_attribute_breakout() -> None:
+    """render_page_shell HTML-escapes csp_nonce on both data-page and static-props script tags."""
+    malicious_nonce = 'abc" onload="alert(1)'
+    page = {"component": "Pages/Home", "props": {}, "url": "/", "version": "v1"}
+    rendered = render_page_shell(
+        page,
+        SSRResult(body="<main>ok</main>"),
+        csp_nonce=malicious_nonce,
+        static_props={"app": "Vertebra"},
+    )
+    expected_attr = 'nonce="abc&quot; onload=&quot;alert(1)"'
+    assert rendered.count(expected_attr) == 2
+    assert 'onload="alert(1)"' not in rendered
+
+
+def test_ssr_client_factories_and_plugin_forward_timeout_ms() -> None:
+    """SSRConfig.timeout_ms is forwarded through sync/async client factories and SSRPlugin."""
+    with patch("vertebra.framework.ssr.SyncEmbeddedSSRClient") as mock_sync:
+        mock_sync.return_value = MagicMock()
+        create_sync_ssr_client(mode="native", entry="/tmp/ssr.js", pool_size=2, timeout_ms=4321)
+        mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=4321)
+
+    with patch("vertebra.framework.ssr.AsyncEmbeddedSSRClient") as mock_async:
+        mock_async.return_value = MagicMock()
+        create_async_ssr_client(mode="native", entry="/tmp/ssr.js", pool_size=3, timeout_ms=5432)
+        mock_async.assert_called_once_with("/tmp/ssr.js", 3, timeout_ms=5432)
+
+    cfg = SSRConfig(mode="native", entry="/tmp/ssr.js", pool_size=2, timeout_ms=2750)
+    with patch("vertebra.framework.ssr.SyncEmbeddedSSRClient") as mock_sync:
+        mock_sync.return_value = MagicMock()
+        SyncSSRClient.from_config(cfg)
+        mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
+
+    with patch("vertebra.framework.ssr.AsyncEmbeddedSSRClient") as mock_async:
+        mock_async.return_value = MagicMock()
+        AsyncSSRClient.from_config(cfg)
+        mock_async.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
+
+    with patch("vertebra.framework.ssr.AsyncEmbeddedSSRClient") as mock_async:
+        mock_async.return_value = MagicMock()
+        SSRPlugin(cfg, async_mode=True)
+        mock_async.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
+
+    with patch("vertebra.framework.ssr.SyncEmbeddedSSRClient") as mock_sync:
+        mock_sync.return_value = MagicMock()
+        SSRPlugin(cfg, async_mode=False)
+        mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
+
+
+@pytest.mark.anyio
+async def test_stdio_ipc_transport_large_payload_cancellation_cleanup_and_reader_recovery(tmp_path: Path) -> None:
+    """StdioIPCTransport handles >128 KiB NDJSON lines, cleans _pending on cancel, and respawns after reader failure."""
+    with pytest.raises(ValueError, match="max_line_bytes"):
+        StdioIPCTransport((sys.executable, "-c", "pass"), max_line_bytes=512)
+
+    worker_script = tmp_path / "ipc_recovery_worker.py"
+    worker_script.write_text(
+        "\n".join(
+            [
+                "import json, os, sys, time",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    req_id = msg['id']",
+                "    mode = msg.get('mode', 'echo')",
+                "    if mode == 'large':",
+                "        body = 'X' * int(msg['size'])",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': body, 'pid': os.getpid()}}) + '\\n')",
+                "        sys.stdout.flush()",
+                "    elif mode == 'slow':",
+                "        time.sleep(0.5)",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late', 'pid': os.getpid()}}) + '\\n')",
+                "        sys.stdout.flush()",
+                "    else:",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'ok', 'pid': os.getpid()}}) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    large_transport = StdioIPCTransport(
+        (sys.executable, str(worker_script)),
+        default_timeout=5.0,
+    )
+    try:
+        large_size = 200 * 1024
+        large_res = await large_transport.send_request({"mode": "large", "size": large_size})
+        assert len(large_res["body"]) == large_size
+
+        slow_task = asyncio.create_task(large_transport.send_request({"mode": "slow"}, timeout=5.0))
+        await asyncio.sleep(0.05)
+        assert len(large_transport._pending) == 1
+        slow_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow_task
+        assert len(large_transport._pending) == 0
+
+        after_cancel = await large_transport.send_request({"mode": "echo"})
+        assert after_cancel["body"] == "ok"
+    finally:
+        await large_transport.close()
+
+    bounded_transport = StdioIPCTransport(
+        (sys.executable, str(worker_script)),
+        default_timeout=3.0,
+        max_restarts=2,
+        max_line_bytes=2048,
+    )
+
+    def _is_running(transport: StdioIPCTransport) -> bool:
+        return transport.is_running
+
+    try:
+        initial = await bounded_transport.send_request({"mode": "echo"})
+        first_pid = initial["pid"]
+        assert _is_running(bounded_transport) is True
+
+        with pytest.raises(IPCWorkerCrashError):
+            await bounded_transport.send_request({"mode": "large", "size": 8192})
+
+        assert _is_running(bounded_transport) is False
+        assert bounded_transport._process is None
+
+        recovered = await bounded_transport.send_request({"mode": "echo"})
+        assert recovered["body"] == "ok"
+        assert recovered["pid"] != first_pid
+        assert bounded_transport.restart_count == 1
+        assert _is_running(bounded_transport) is True
+    finally:
+        await bounded_transport.close()

@@ -1,8 +1,9 @@
 """Tests for the Inertia.js v3 protocol middleware."""
 
+import asyncio
 import threading
 from collections.abc import AsyncIterator, Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -1208,3 +1209,130 @@ async def test_inertia_async_middleware_consults_ssr_circuit_breaker_and_fallbac
     )
     with pytest.raises(CircuitBreakerOpenError):
         await strict_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+
+
+@pytest.mark.anyio
+async def test_inertia_async_middleware_cancelled_half_open_probe_does_not_wedge_breaker() -> None:
+    """Cancelling an in-flight HALF_OPEN SSR render releases the probe slot instead of wedging the breaker."""
+    now = [100.0]
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _CancellableAsyncSSR:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def render(self, page: dict[str, Any]) -> SSRResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("initial failure")
+            if self.calls == 2:
+                probe_started.set()
+                await release_probe.wait()
+            return SSRResult(body=f"<main>recovered:{page['component']}</main>")
+
+        def invalidate(self, paths: list[str] | None = None) -> None:
+            _ = paths
+
+        def stop(self) -> None:
+            return None
+
+        @staticmethod
+        def from_config(config: SSRConfig) -> AsyncSSRClient | None:
+            _ = config
+            return None
+
+    client = _CancellableAsyncSSR()
+    breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=10.0, clock=lambda: now[0])
+    mw = AsyncInertiaMiddleware(
+        InertiaConfig(version="v1", ssr=SSRConfig(fallback_to_csr=True)),
+        ssr_client=client,
+        circuit_breaker=breaker,
+    )
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
+    def _can_execute(cb: SSRCircuitBreaker) -> bool:
+        return cb.can_execute
+
+    first = await mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+    assert first.status == 200
+    assert _state(breaker) is CircuitState.OPEN
+
+    now[0] = 115.0
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    probe_task = asyncio.create_task(mw.process(_make_request(), InertiaResponse(component="Pages/Home")))
+    await probe_started.wait()
+    probe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe_task
+
+    assert _state(breaker) is CircuitState.OPEN
+    assert breaker._half_open_probe_in_flight is False
+
+    now[0] = 130.0
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    assert _can_execute(breaker) is True
+    recovered = await mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+    assert recovered.status == 200
+    assert b"<main>recovered:Pages/Home</main>" in recovered.body
+    assert _state(breaker) is CircuitState.CLOSED
+
+
+def test_inertia_sync_middleware_async_client_and_base_exception_do_not_wedge_half_open_breaker() -> None:
+    """SyncInertiaMiddleware checks coroutine render before acquiring HALF_OPEN and releases probe on BaseException."""
+    now = [50.0]
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
+    def _can_execute(cb: SSRCircuitBreaker) -> bool:
+        return cb.can_execute
+
+    breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=10.0, clock=lambda: now[0])
+    breaker.record_failure()
+    assert _state(breaker) is CircuitState.OPEN
+
+    now[0] = 65.0
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    async_mw = SyncInertiaMiddleware(
+        InertiaConfig(version="v1", ssr=SSRConfig(fallback_to_csr=True)),
+        ssr_client=cast("SyncSSRClient", _ThreadRecordingAsyncSSRClient()),
+        circuit_breaker=breaker,
+    )
+    fallback_resp = async_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+    assert fallback_resp.status == 200
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    assert _can_execute(breaker) is True
+
+    class _BaseExcError(BaseException):
+        pass
+
+    class _BaseExcSyncSSR(_MockSSRClient):
+        def render(self, page: dict[str, Any]) -> SSRResult:
+            _ = page
+            raise _BaseExcError("interrupted")
+
+    base_exc_mw = SyncInertiaMiddleware(
+        InertiaConfig(version="v1", ssr=SSRConfig(fallback_to_csr=True)),
+        ssr_client=_BaseExcSyncSSR(),
+        circuit_breaker=breaker,
+    )
+    with pytest.raises(_BaseExcError, match="interrupted"):
+        base_exc_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+
+    assert _state(breaker) is CircuitState.OPEN
+    assert breaker._half_open_probe_in_flight is False
+
+    now[0] = 80.0
+    assert _can_execute(breaker) is True
+    ok_mw = SyncInertiaMiddleware(
+        InertiaConfig(version="v1", ssr=SSRConfig(fallback_to_csr=True)),
+        ssr_client=_make_mock_ssr_client(),
+        circuit_breaker=breaker,
+    )
+    ok_resp = ok_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
+    assert ok_resp.status == 200
+    assert b"SSR Content" in ok_resp.body
+    assert _state(breaker) is CircuitState.CLOSED

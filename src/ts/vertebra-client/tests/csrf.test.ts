@@ -6,6 +6,7 @@ import {
   DEFAULT_CSRF_COOKIE_NAME,
   DEFAULT_CSRF_HEADER_NAME,
   getCsrfToken,
+  isSafeMethod,
   isTrustedOrigin,
 } from "../src/csrf";
 import * as rootExports from "../src/index";
@@ -280,6 +281,38 @@ describe("CSRF helpers (@vertebra/client/csrf)", () => {
       const secondHeaders = new Headers(fetchMock.mock.calls[1]?.[1]?.headers);
       expect(secondHeaders.get("x-override-csrf")).toBe("override-tok");
       expect(secondHeaders.has("x-custom-csrf")).toBe(false);
+    });
+
+    it("attaches CSRF header when called with a POST Request and no second init argument", async () => {
+      stubBrowserGlobals({ cookie: "vtb_csrf=no-init-tok", origin: "https://app.example" });
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const postReq = new Request("https://app.example/api/items", {
+        method: "POST",
+        headers: { "X-Existing": "kept" },
+      });
+      await csrfFetch(postReq);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [calledInput, calledInit] = fetchMock.mock.calls[0] ?? [];
+      expect(calledInput).toBe(postReq);
+      expect(calledInit).toBeDefined();
+      const headers = new Headers(calledInit?.headers);
+      expect(headers.get("x-csrf-token")).toBe("no-init-tok");
+      expect(headers.get("x-existing")).toBe("kept");
+
+      const getReq = new Request("https://app.example/api/items", { method: "GET" });
+      await csrfFetch(getReq);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1]).toEqual([getReq]);
+    });
+
+    it("exports isSafeMethod for shared case-insensitive safe HTTP method checks", () => {
+      expect(isSafeMethod("get")).toBe(true);
+      expect(isSafeMethod("OPTIONS")).toBe(true);
+      expect(isSafeMethod("POST")).toBe(false);
+      expect(isSafeMethod("post", ["post"])).toBe(true);
     });
   });
 });

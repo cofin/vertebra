@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, cast
 
 import msgspec
@@ -10,7 +11,7 @@ import pytest
 from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
 from vertebra.framework.fragments import ComponentResponse, FragmentEngine, vite_fragment
-from vertebra.framework.ssr import CircuitBreakerOpenError, SSRCircuitBreaker, SSRConfig, SSRResult
+from vertebra.framework.ssr import CircuitBreakerOpenError, CircuitState, SSRCircuitBreaker, SSRConfig, SSRResult
 from vertebra.framework.vite import ViteBridge, ViteConfig, clear_vite_bridges, register_vite_bridge
 from vertebra.testing import TestClient
 
@@ -213,3 +214,125 @@ def test_vite_fragment_uses_active_vite_bridge() -> None:
         assert '{"price":99}' in rendered
     finally:
         clear_vite_bridges()
+
+
+@pytest.mark.parametrize(
+    "bad_attr",
+    [
+        "",
+        "data x",
+        "a=b",
+        "a>b",
+        "a/b",
+        'a"b',
+        "a'b",
+        "1invalid",
+        "data-ok\n",
+    ],
+    ids=[
+        "empty",
+        "space",
+        "equals",
+        "gt",
+        "slash",
+        "double-quote",
+        "single-quote",
+        "leading-digit",
+        "trailing-newline",
+    ],
+)
+@pytest.mark.anyio
+async def test_fragment_engine_rejects_invalid_extra_attr_names(bad_attr: str) -> None:
+    """FragmentEngine rejects malformed HTML attribute names in extra_attrs for sync and async renders."""
+    engine = FragmentEngine()
+    with pytest.raises(ValueError, match="Invalid HTML attribute name"):
+        engine.render_fragment_sync("Widget", mode="island", include_css=False, extra_attrs={bad_attr: "1"})
+    with pytest.raises(ValueError, match="Invalid HTML attribute name"):
+        await engine.render_fragment("Widget", mode="island", include_css=False, extra_attrs={bad_attr: "1"})
+
+
+@pytest.mark.anyio
+async def test_fragment_engine_cancelled_half_open_probe_does_not_wedge_breaker() -> None:
+    """Cancelling an in-flight HALF_OPEN fragment SSR render releases the probe slot in both async and sync paths."""
+    now = [10.0]
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _CancellableFragmentSSR:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def render(self, page: dict[str, Any]) -> SSRResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("initial fragment failure")
+            if self.calls == 2:
+                probe_started.set()
+                await release_probe.wait()
+            return SSRResult(body=f"<article>ok:{page['component']}</article>")
+
+        def invalidate(self, paths: list[str] | None = None) -> None:
+            _ = paths
+
+        def stop(self) -> None:
+            return None
+
+        @classmethod
+        def from_config(cls, config: SSRConfig) -> _CancellableFragmentSSR:
+            _ = config
+            return cls()
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
+    def _can_execute(cb: SSRCircuitBreaker) -> bool:
+        return cb.can_execute
+
+    breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=5.0, clock=lambda: now[0])
+    engine = FragmentEngine(ssr_client=_CancellableFragmentSSR(), circuit_breaker=breaker, fallback_to_csr=True)
+
+    first = await engine.render_fragment("Widget", mode="static", include_css=False)
+    assert first == ""
+    assert _state(breaker) is CircuitState.OPEN
+
+    now[0] = 20.0
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    probe_task = asyncio.create_task(engine.render_fragment("Widget", mode="static", include_css=False))
+    await probe_started.wait()
+    probe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe_task
+
+    assert _state(breaker) is CircuitState.OPEN
+    assert breaker._half_open_probe_in_flight is False
+
+    now[0] = 30.0
+    assert _can_execute(breaker) is True
+    recovered = await engine.render_fragment("Widget", mode="static", include_css=False)
+    assert recovered == "<article>ok:Widget</article>"
+    assert _state(breaker) is CircuitState.CLOSED
+
+    class _BaseExcError(BaseException):
+        pass
+
+    class _BaseExcSyncFragmentSSR(_SyncStubSSR):
+        def render(self, page: dict[str, Any]) -> SSRResult:
+            _ = page
+            raise _BaseExcError("sync interrupted")
+
+    sync_breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=5.0, clock=lambda: now[0])
+    sync_breaker.record_failure()
+    now[0] = 40.0
+    assert _state(sync_breaker) is CircuitState.HALF_OPEN
+    sync_engine = FragmentEngine(
+        ssr_client=_BaseExcSyncFragmentSSR(),
+        circuit_breaker=sync_breaker,
+        fallback_to_csr=True,
+    )
+    with pytest.raises(_BaseExcError, match="sync interrupted"):
+        sync_engine.render_fragment_sync("Widget", mode="static", include_css=False)
+
+    assert _state(sync_breaker) is CircuitState.OPEN
+    assert sync_breaker._half_open_probe_in_flight is False
+    now[0] = 50.0
+    assert _can_execute(sync_breaker) is True

@@ -12,6 +12,7 @@ import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import Final
 
 import msgspec
 
@@ -23,6 +24,7 @@ __all__ = (
     "TSGO_CHECKSUMS",
     "TSGO_PLATFORMS",
     "TypecheckConfig",
+    "TypecheckError",
     "TypecheckResult",
     "resolve_tsconfig_path",
     "resolve_tsgo_binary",
@@ -53,16 +55,13 @@ TSGO_PLATFORMS: dict[tuple[str, str], str] = {
 }
 """Mapping from ``(sys.platform, normalized_machine)`` to ``tsgo`` platform artifact identifiers."""
 
-TSGO_CHECKSUMS: dict[str, dict[str, str]] = {
-    DEFAULT_TSGO_VERSION: {
-        "darwin-arm64": "9b1a2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef",
-        "darwin-x64": "8a091b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd",
-        "linux-x64": "79f80a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789ab",
-        "linux-arm64": "68e7f90a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789",
-        "win32-x64": "57d6e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef01234567",
-    },
-}
+TSGO_CHECKSUMS: Final[dict[str, dict[str, str]]] = {}
 """Pinned SHA-256 digests keyed by ``tsgo`` version and platform artifact identifier."""
+
+
+class TypecheckError(RuntimeError):
+    """Raised when managed ``tsgo`` resolution or verification fails."""
+
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -75,8 +74,8 @@ class TypecheckConfig(msgspec.Struct, frozen=True, gc=False):
     tsconfig: str | None = None
     """Optional path to ``tsconfig.json`` relative to the project root or absolute."""
 
-    tsgo_version: str = DEFAULT_TSGO_VERSION
-    """Pinned ``tsgo`` release version to resolve from cache or download."""
+    tsgo_version: str | None = None
+    """Optional pinned ``tsgo`` release version to resolve from cache or download."""
 
     tsgo_bin: str | None = None
     """Explicit path to a pre-installed ``tsgo`` binary, bypassing managed resolution."""
@@ -213,7 +212,8 @@ def resolve_tsgo_binary(
     Raises:
         FileNotFoundError: If an explicit ``tsgo_bin`` or ``VERTEBRA_TSGO_BIN`` path does not exist.
         RuntimeError: If offline mode is active and the binary is absent from cache.
-        ValueError: If no pinned SHA-256 digest exists or verification fails.
+        TypecheckError: If no verified SHA-256 checksum is pinned for ``(version, platform)``.
+        ValueError: If SHA-256 verification fails for the downloaded archive.
     """
     cfg = config if config is not None else TypecheckConfig()
     explicit = cfg.tsgo_bin or os.environ.get(TSGO_BIN_ENV)
@@ -241,10 +241,10 @@ def resolve_tsgo_binary(
     expected_sha = table.get(version, {}).get(platform_tag)
     if not expected_sha:
         msg = (
-            f"No pinned SHA-256 checksum for tsgo {version} on {platform_tag}. "
-            f"Pass --tsgo-bin or set {TSGO_BIN_ENV} to use a local tsgo binary."
+            f"No verified SHA-256 checksum is pinned for tsgo {version} on {platform_tag}. "
+            f"Pass --tsgo-bin, set {TSGO_BIN_ENV}, or configure a verified SHA-256 checksum."
         )
-        raise ValueError(msg)
+        raise TypecheckError(msg)
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     url = tsgo_download_url(version, platform_tag)
@@ -290,9 +290,7 @@ def run_typecheck(
     root = project_dir.resolve()
     cfg = config if config is not None else TypecheckConfig()
     build_cfg = BuildConfig.load(root)
-    effective_version = cfg.tsgo_version
-    if config is None and build_cfg.js.tsgo_version:
-        effective_version = build_cfg.js.tsgo_version
+    effective_version = cfg.tsgo_version or build_cfg.js.tsgo_version or DEFAULT_TSGO_VERSION
     effective_cfg = msgspec.structs.replace(cfg, tsgo_version=effective_version)
 
     tsconfig_path = resolve_tsconfig_path(root, effective_cfg.tsconfig)

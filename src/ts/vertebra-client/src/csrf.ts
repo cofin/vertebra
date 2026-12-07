@@ -239,7 +239,8 @@ export function isTrustedOrigin(
   return matchesTrustedOrigin(parsed.origin, trustedOrigins);
 }
 
-function isSafeMethod(method: string, safeMethods?: ReadonlySet<string> | readonly string[]): boolean {
+/** Return `true` when `method` is considered safe (case-insensitive) and does not require a CSRF header. */
+export function isSafeMethod(method: string, safeMethods?: ReadonlySet<string> | readonly string[]): boolean {
   const upper = method.toUpperCase();
   if (safeMethods === undefined) {
     return CSRF_SAFE_METHODS.has(upper);
@@ -304,6 +305,7 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
   }
 
   const { target, method } = resolveRequestTargetAndMethod(input, requestInit.method);
+  let injectedHeader = false;
   if (!isSafeMethod(method, safeMethods) && isTrustedOrigin(target, trustedOrigins)) {
     const headers = resolveInitialHeaders(input, requestInit.headers);
     if (!headers.has(headerName)) {
@@ -312,11 +314,12 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
       if (resolvedToken !== null && resolvedToken !== "") {
         headers.set(headerName, resolvedToken);
         requestInit.headers = headers;
+        injectedHeader = true;
       }
     }
   }
 
-  return init === undefined ? fetchImpl(input) : fetchImpl(input, requestInit);
+  return init === undefined && !injectedHeader ? fetchImpl(input) : fetchImpl(input, requestInit);
 }
 
 /**

@@ -181,5 +181,23 @@ describe("HTMX adapter", () => {
       }),
     );
     expect(customHeaders["X-Custom-CSRF"]).toBe("custom-tok");
+
+    const customSafeDoc = Object.assign(new EventTarget(), {
+      cookie: "vtb_csrf=htmx-csrf-token",
+    });
+    vi.stubGlobal("document", customSafeDoc);
+
+    initHtmx({
+      baseURL: "https://app.test",
+      csrf: { safeMethods: ["get", "post"] },
+    });
+
+    const skippedPostHeaders: Record<string, string> = {};
+    customSafeDoc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "post", path: "/users", headers: skippedPostHeaders },
+      }),
+    );
+    expect(skippedPostHeaders["x-csrf-token"]).toBeUndefined();
   });
 });

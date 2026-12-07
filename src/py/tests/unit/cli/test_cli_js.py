@@ -474,3 +474,108 @@ def test_js_exec_delegates_to_build_exec_argv(
     res = runner.invoke(cli, ["js", "exec", "vite", "--version"])
     assert res.exit_code == 0, res.output
     assert captured_argv == [["/usr/bin/deno", "run", "-A", "vite", "--version"]]
+
+
+def test_js_generate_types_emits_inertia_and_asyncapi_targets_end_to_end(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb js generate-types --target inertia --target asyncapi`` emits all Inertia and AsyncAPI artifacts."""
+    (tmp_path / "cli_inertia_asyncapi_app.py").write_text(
+        (
+            "import msgspec\n"
+            "from vertebra import Vertebra\n"
+            "from vertebra.framework._router import Route\n"
+            "from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef\n"
+            "from vertebra.framework.inertia import InertiaConfig, InertiaPlugin\n\n"
+            "class EventPayload(msgspec.Struct):\n"
+            "    topic: str\n\n"
+            "class PageData(msgspec.Struct):\n"
+            "    title: str\n\n"
+            "app = Vertebra(\n"
+            "    plugins=[\n"
+            '        InertiaPlugin(InertiaConfig(enabled=True, static_props={"brand": "Vertebra"})),\n'
+            "        AsyncAPIPlugin(\n"
+            '            AsyncAPIConfig(title="Realtime Feed", version="1.0.0"),\n'
+            '            servers={"prod": AsyncServerDef(host="rt.example.com", protocol="wss", pathname="/ws")},\n'
+            "        ),\n"
+            "    ]\n"
+            ")\n\n"
+            '@app.get("/dashboard", name="dashboard.index", opt={"component": "Dashboard/Index"})\n'
+            "def dashboard() -> PageData:\n"
+            '    return PageData(title="Overview")\n\n'
+            "async def feed_ws(data: EventPayload) -> EventPayload:\n"
+            "    return data\n\n"
+            'app.add_route(Route(method="WEBSOCKET", path="/ws/feed", handler=feed_ws, name="feed_ws"))\n'
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        ('[project]\nname = "cli-inertia-asyncapi"\n\n[tool.vertebra]\napp = "cli_inertia_asyncapi_app:app"\n'),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    out_dir = tmp_path / "generated"
+    res = runner.invoke(
+        cli,
+        ["js", "generate-types", "--target", "inertia", "--target", "asyncapi", "--output", str(out_dir)],
+    )
+    assert res.exit_code == 0, res.output
+
+    for filename in ("inertia-pages.json", "page-props.ts", "inertia.d.ts", "asyncapi.json", "channels.ts"):
+        assert (out_dir / filename).is_file(), f"Missing generated artifact: {filename}"
+
+    assert "Dashboard/Index" in (out_dir / "inertia-pages.json").read_text(encoding="utf-8")
+    assert '"Dashboard/Index":' in (out_dir / "page-props.ts").read_text(encoding="utf-8")
+    assert 'declare module "@inertiajs/core"' in (out_dir / "inertia.d.ts").read_text(encoding="utf-8")
+    assert '"title": "Realtime Feed"' in (out_dir / "asyncapi.json").read_text(encoding="utf-8")
+    assert 'export const WS_SERVER_URL = "wss://rt.example.com/ws";' in (out_dir / "channels.ts").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_js_add_and_remove_handle_multiline_dependencies_arrays(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multiline TOML dependency arrays are stripped cleanly without leaving stray elements or brackets."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        (
+            '[project]\nname = "multiline-js"\n\n'
+            "[tool.vertebra.js]\n"
+            'tsconfig = "tsconfig.app.json"\n'
+            "dependencies = [\n"
+            '  "react@19",\n'
+            '  "pkg[bracket]@1.0",\n'
+            "]\n"
+            "dev-dependencies = [\n"
+            '  "vitest@3",\n'
+            "]\n"
+            'tsgo_version = "7.0.0"\n'
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    add_res = runner.invoke(cli, ["js", "add", "zod@3"])
+    assert add_res.exit_code == 0, add_res.output
+    parsed_after_add = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    js_after_add = parsed_after_add["tool"]["vertebra"]["js"]
+    assert js_after_add["dependencies"] == ["react@19", "pkg[bracket]@1.0", "zod@3"]
+    assert js_after_add["dev-dependencies"] == ["vitest@3"]
+    assert js_after_add["tsconfig"] == "tsconfig.app.json"
+    assert js_after_add["tsgo_version"] == "7.0.0"
+
+    remove_res = runner.invoke(cli, ["js", "remove", "react"])
+    assert remove_res.exit_code == 0, remove_res.output
+    parsed_after_remove = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    js_after_remove = parsed_after_remove["tool"]["vertebra"]["js"]
+    assert js_after_remove["dependencies"] == ["pkg[bracket]@1.0", "zod@3"]
+    assert js_after_remove["dev-dependencies"] == ["vitest@3"]
+    assert js_after_remove["tsconfig"] == "tsconfig.app.json"
+    assert js_after_remove["tsgo_version"] == "7.0.0"

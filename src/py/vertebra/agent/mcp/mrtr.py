@@ -402,9 +402,11 @@ class MRTRManager:
         storage_key = self._storage_key(identifier)
         if self._async_store is not None:
             saved = await self._async_store.issue(storage_key, record, self._ttl_seconds)
-        else:
-            assert self._sync_store is not None
+        elif self._sync_store is not None:
             saved = self._sync_store.save(storage_key, record, now)
+        else:
+            msg = "MRTRManager has neither an async nor sync continuation store configured"
+            raise RuntimeError(msg)
         if not saved:
             raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
         return self._format_issued(identifier, requested)
@@ -459,8 +461,7 @@ class MRTRManager:
                 or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
             ):
                 raise _invalid(invalid_state)
-        else:
-            assert self._sync_store is not None
+        elif self._sync_store is not None:
             record = self._sync_store.get(storage_key)
             if (
                 record is None
@@ -470,6 +471,9 @@ class MRTRManager:
                 raise _invalid(invalid_state)
             if not self._sync_store.take(storage_key, now):
                 raise _invalid(invalid_state)
+        else:
+            msg = "MRTRManager has neither an async nor sync continuation store configured"
+            raise RuntimeError(msg)
         return self._validate_record_responses(record, params, capabilities)
 
     def _prepare_issue(
@@ -516,7 +520,7 @@ class MRTRManager:
         if method not in _METHODS or not isinstance(token, str) or len(token) != 87 or not token.isascii():
             raise _invalid(invalid_state)
         identifier, separator, signature = token.partition(".")
-        if not separator or len(identifier) != 43 or not hmac.compare_digest(signature, self._signature(identifier)):
+        if not separator or len(identifier) != 43 or not _compare_hash_digest(signature, self._signature(identifier)):
             raise _invalid(invalid_state)
         return identifier
 
@@ -556,6 +560,11 @@ _CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 _CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
 _TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
+
+
+def _compare_hash_digest(actual: str, expected: str) -> bool:
+    """Compare two text digests in constant time over their UTF-8 byte encodings."""
+    return hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _is_sync_continuation_store(store: Any) -> TypeGuard[MCPContinuationStore]:

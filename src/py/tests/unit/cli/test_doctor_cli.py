@@ -120,3 +120,41 @@ def test_doctor_manifest_protected_metadata_ssr_and_codegen_checks(
 
     clean = runner.invoke(cli, ["doctor", "--project-dir", str(tmp_path)])
     assert clean.exit_code == 0, clean.output
+
+
+def test_doctor_out_of_tree_tauri_public_dir_reports_diagnostic_without_crashing(
+    runner: CliRunner,
+    tmp_path: Path,
+) -> None:
+    """Verify an out-of-tree [tool.vertebra.tauri].public_dir reports a warning instead of raising ValueError."""
+    outside_public = tmp_path / "outside-public"
+    outside_public.mkdir()
+    (outside_public / ".litestar.json").write_text("{}", encoding="utf-8")
+
+    project_dir = tmp_path / "app"
+    project_dir.mkdir()
+    tauri_dir = project_dir / "src-tauri"
+    tauri_dir.mkdir()
+    (tauri_dir / "tauri.conf.json").write_text(
+        encode_json({"build": {"frontendDist": "../native-dist", "devUrl": "http://127.0.0.1:5173"}}),
+        encoding="utf-8",
+    )
+    (project_dir / "pyproject.toml").write_text(
+        (
+            '[project]\nname = "out-of-tree-tauri"\n\n'
+            "[tool.vertebra.tauri]\n"
+            'frontend_dist = "native-dist"\n'
+            'public_dir = "../outside-public"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    res = runner.invoke(cli, ["doctor", "--project-dir", str(project_dir), "--json"])
+    assert res.exit_code == 1
+    payload = decode_json(res.output.encode("utf-8"))
+    assert any(
+        item["check"] == "protected_metadata_exposure"
+        and item["severity"] == "warning"
+        and "outside the project root" in item["message"]
+        for item in payload["issues"]
+    )

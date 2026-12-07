@@ -71,7 +71,7 @@ app = Vertebra(
 )
 ```
 
-A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant. When caller identity does not supply a tenant, `A2AConfig.tenant_header` (default `"X-A2A-Tenant"`) resolves tenant isolation from the incoming request header, and `A2AConfig.agent_card_route_opt` attaches custom route metadata (such as auth policy opts) to the published Agent Card route. Inspect cards or dispatch test turns from the CLI:
+A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant. `A2AConfig.tenant_header` (default `"X-A2A-Tenant"`) applies as a fallback when neither the URL path `{tenant}` nor the request payload specifies `tenant`, and `A2AConfig.agent_card_route_opt` attaches custom route metadata (such as auth policy opts) to the published Agent Card route. Inspect cards or dispatch test turns from the CLI:
 
 ```bash
 vtb ai a2a card --app app:app --json

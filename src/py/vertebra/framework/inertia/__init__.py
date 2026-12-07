@@ -26,6 +26,7 @@ from vertebra.framework.inertia._redirects import (
     InertiaExternalRedirect,
     InertiaRedirect,
     InertiaRedirectMiddleware,
+    _get_header,
 )
 from vertebra.framework.inertia._state import (
     MAX_SESSION_FLASH_MESSAGES,
@@ -958,33 +959,38 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
 
         ssr_result: SSRResult | None = None
         if self._config.ssr_enabled and self._ssr is not None:
-            breaker = self._circuit_breaker
-            fallback = self._fallback_to_csr
-            if breaker is not None and not breaker.allow_request():
-                if fallback:
-                    logger.warning("SSR circuit breaker is open, falling back to CSR")
-                else:
-                    raise CircuitBreakerOpenError("SSR circuit breaker is open")
+            render_fn = self._ssr.render
+            if inspect.iscoroutinefunction(render_fn):
+                logger.warning("AsyncSSRClient passed to synchronous process(); falling back to CSR")
             else:
-                try:
-                    render_fn = self._ssr.render
-                    if inspect.iscoroutinefunction(render_fn):
-                        logger.warning("AsyncSSRClient passed to synchronous process(); falling back to CSR")
-                        ssr_result = None
+                breaker = self._circuit_breaker
+                fallback = self._fallback_to_csr
+                if breaker is not None and not breaker.allow_request():
+                    if fallback:
+                        logger.warning("SSR circuit breaker is open, falling back to CSR")
                     else:
+                        raise CircuitBreakerOpenError("SSR circuit breaker is open")
+                else:
+                    recorded = False
+                    try:
                         res = render_fn(page)
                         if isinstance(res, SSRResult):
                             ssr_result = res
                         if breaker is not None:
                             breaker.record_success()
-                except Exception:
-                    if breaker is not None:
-                        breaker.record_failure()
-                    if fallback:
-                        logger.warning("SSR render failed, falling back to CSR", exc_info=True)
-                        ssr_result = None
-                    else:
-                        raise
+                            recorded = True
+                    except Exception:
+                        if breaker is not None:
+                            breaker.record_failure()
+                            recorded = True
+                        if fallback:
+                            logger.warning("SSR render failed, falling back to CSR", exc_info=True)
+                            ssr_result = None
+                        else:
+                            raise
+                    finally:
+                        if breaker is not None and not recorded:
+                            breaker.record_failure()
 
         return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
@@ -1026,6 +1032,7 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
                 else:
                     raise CircuitBreakerOpenError("SSR circuit breaker is open")
             else:
+                recorded = False
                 try:
                     render_fn = self._ssr.render
                     if inspect.iscoroutinefunction(render_fn):
@@ -1038,14 +1045,19 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
                             ssr_result = res
                     if breaker is not None:
                         breaker.record_success()
+                        recorded = True
                 except Exception:
                     if breaker is not None:
                         breaker.record_failure()
+                        recorded = True
                     if fallback:
                         logger.warning("SSR render failed, falling back to CSR", exc_info=True)
                         ssr_result = None
                     else:
                         raise
+                finally:
+                    if breaker is not None and not recorded:
+                        breaker.record_failure()
 
         return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
@@ -1058,26 +1070,6 @@ _SPECIAL_PROP_TYPES: tuple[type[Any], ...] = (
     ScrollProp,
     OptionalProp,
 )
-
-
-def _get_header(request: Any, name: str) -> str | None:
-    """Lookup an HTTP request header case-insensitively."""
-    headers = getattr(request, "headers", None)
-    if headers is None:
-        return None
-    if hasattr(headers, "get"):
-        val = headers.get(name)
-        if val is not None:
-            return str(val)
-        lower_name = name.lower()
-        val = headers.get(lower_name)
-        if val is not None:
-            return str(val)
-        if hasattr(headers, "items"):
-            for key, item_val in headers.items():
-                if str(key).lower() == lower_name:
-                    return str(item_val)
-    return None
 
 
 def _build_request_url(request: Any) -> str:

@@ -11,7 +11,7 @@ import sys
 from collections.abc import Awaitable, Mapping
 from pathlib import Path
 from typing import Any, TextIO
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 from uuid import uuid4
 
 import anyio
@@ -1060,6 +1060,22 @@ async def _send_local_a2a_message(service: A2AService, message: Message, tenant:
     return await service.send_message(message, tenant=tenant)
 
 
+def _redact_url(raw: str) -> str:
+    """Strip userinfo, query string, and fragment from *raw* before embedding in error messages."""
+    parts = urlsplit(raw)
+    if not parts.scheme and not parts.netloc:
+        return parts.path
+    hostname = parts.hostname or ""
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{hostname}:{port}" if port is not None else hostname
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
 async def _http_json_request(
     method: str,
     url: str,
@@ -1083,7 +1099,7 @@ async def _http_json_request(
     finally:
         client.close()
     if not isinstance(decoded, dict):
-        msg = f"Expected JSON object response from {url}"
+        msg = f"Expected JSON object response from {_redact_url(url)}"
         raise ValueError(msg)
     return decoded
 
@@ -1104,7 +1120,7 @@ def _fetch_remote_json(
     try:
         return anyio.run(_run)
     except (HttpClientError, ValueError, msgspec.DecodeError, OSError) as exc:
-        msg = f"A2A HTTP request failed ({url}): {exc}"
+        msg = f"A2A HTTP request failed ({_redact_url(url)}): {exc}"
         raise click.ClickException(msg) from exc
 
 

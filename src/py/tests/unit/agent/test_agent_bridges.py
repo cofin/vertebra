@@ -596,3 +596,87 @@ async def test_discover_mcp_tools_paginates_client_and_connects_by_url(
         for created in created_clients:
             await created.aclose()
         await server_core.aclose()
+
+
+@pytest.mark.anyio
+async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_closes_owned_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """discover_mcp_tools terminates on oscillating cursors, enforces page cap, and exposes cleanup for URL clients."""
+
+    class _OscillatingCursorClient:
+        def __init__(self) -> None:
+            self.seen_cursors: list[str | None] = []
+            self.closed = False
+
+        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+            self.seen_cursors.append(cursor)
+            if cursor is None:
+                return {"tools": [{"name": "t0", "description": "Zero"}], "nextCursor": "a"}
+            if cursor == "a":
+                return {"tools": [{"name": "t1", "description": "One"}], "nextCursor": "b"}
+            return {"tools": [{"name": "t2", "description": "Two"}], "nextCursor": "a"}
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    oscillating = _OscillatingCursorClient()
+    discovered = await discover_mcp_tools(cast("MCPStreamableHttpClient", oscillating))
+    assert [t.name for t in discovered] == ["t0", "t1", "t2"]
+    assert oscillating.seen_cursors == [None, "a", "b"]
+    await discovered.aclose()
+    assert oscillating.closed is False
+
+    class _RunawayCursorClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+            _ = cursor
+            self.calls += 1
+            return {
+                "tools": [{"name": f"t_{self.calls}", "description": "Paged"}],
+                "nextCursor": f"cursor-{self.calls}",
+            }
+
+    monkeypatch.setattr(bridges_mcp_mod, "_MAX_DISCOVERY_PAGES", 3)
+    runaway = _RunawayCursorClient()
+    capped = await discover_mcp_tools(cast("MCPStreamableHttpClient", runaway))
+    assert runaway.calls == 3
+    assert [t.name for t in capped] == ["t_1", "t_2", "t_3"]
+
+    created: list[Any] = []
+
+    class _OwnedFakeClient:
+        def __init__(
+            self,
+            base_url: str,
+            *,
+            bearer_token: str | None = None,
+            timeout_s: float = 30.0,
+        ) -> None:
+            _ = base_url, bearer_token, timeout_s
+            self.closed_count = 0
+            created.append(self)
+
+        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+            _ = cursor
+            if len(created) == 1:
+                return {"tools": [{"name": "owned_tool", "description": "Owned"}]}
+            return {"tools": []}
+
+        async def aclose(self) -> None:
+            self.closed_count += 1
+
+    monkeypatch.setattr(bridges_mcp_mod, "MCPStreamableHttpClient", _OwnedFakeClient)
+
+    async with await discover_mcp_tools("https://mcp.example.test/mcp") as owned_tools:
+        assert [t.name for t in owned_tools] == ["owned_tool"]
+        assert created[0].closed_count == 0
+    assert created[0].closed_count == 1
+    await owned_tools.aclose()
+    assert created[0].closed_count == 1
+
+    empty_tools = await discover_mcp_tools("https://mcp.example.test/mcp")
+    assert empty_tools == []
+    assert created[1].closed_count == 1

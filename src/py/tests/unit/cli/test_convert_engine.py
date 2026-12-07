@@ -146,11 +146,11 @@ def test_provide_rewrites_and_never_emits_lowercase_provide() -> None:
 
     assert result.changed is True
     assert "from vertebra import Provider" in converted
-    assert "'a': Provider(get_db, scope=\"request\")" in converted
+    assert "'a': Provider(get_db, scope=\"handler\")" in converted
     assert "'b': Provider(get_db, scope=\"request\")" in converted
     assert "'c': Provider(get_db, scope=\"handler\")" in converted
     assert "'d': Provider(get_db, scope=\"handler\", sync_to_thread=True)" in converted
-    assert "'e': Provider(get_db, scope=\"request\", sync_to_thread=False)" in converted
+    assert "'e': Provider(get_db, scope=\"handler\", sync_to_thread=False)" in converted
     assert "'f': Provider(get_db, use_cache=DYNAMIC_CACHE)" in converted
     assert "provide(" not in converted
 

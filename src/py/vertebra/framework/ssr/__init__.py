@@ -7,6 +7,7 @@ Node/Bun sidecar subprocess fallbacks.
 from __future__ import annotations
 
 import contextlib
+import html
 import inspect
 import logging
 import os
@@ -165,6 +166,7 @@ class SyncSSRClient(Protocol):
             mode=config.mode,
             entry=config.entry or config.bundle_path,
             pool_size=config.pool_size,
+            timeout_ms=config.timeout_ms,
             sidecar_port=config.sidecar_port,
         )
 
@@ -183,6 +185,7 @@ class AsyncSSRClient(Protocol):
             mode=config.mode,
             entry=config.entry or config.bundle_path,
             pool_size=config.pool_size,
+            timeout_ms=config.timeout_ms,
             sidecar_port=config.sidecar_port,
             sidecar_command=config.sidecar_command,
             timeout=config.timeout,
@@ -391,6 +394,7 @@ class SSRPlugin(InitPlugin):
                     mode=self._config.mode,
                     entry=entry,
                     pool_size=self._config.pool_size,
+                    timeout_ms=self._config.timeout_ms,
                     sidecar_port=self._config.sidecar_port,
                     sidecar_command=self._config.sidecar_command,
                     timeout=self._config.timeout,
@@ -464,6 +468,7 @@ def create_sync_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
 ) -> SyncSSRClient | None:
     """Create the appropriate synchronous SSR client based on mode."""
@@ -472,7 +477,7 @@ def create_sync_ssr_client(
 
     if mode == "native":
         try:
-            return SyncEmbeddedSSRClient(entry, pool_size)
+            return SyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
             logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
             return SyncSidecarSSRClient(entry, sidecar_port)
@@ -488,6 +493,7 @@ def create_async_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
     sidecar_command: Sequence[str] = (),
     timeout: float = 2.0,
@@ -503,7 +509,7 @@ def create_async_ssr_client(
 
     if mode == "native":
         try:
-            return AsyncEmbeddedSSRClient(entry, pool_size)
+            return AsyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
             logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
             return AsyncSidecarSSRClient(entry, sidecar_port)
@@ -519,6 +525,7 @@ def create_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
     sidecar_command: Sequence[str] = (),
     timeout: float = 2.0,
@@ -530,6 +537,7 @@ def create_ssr_client(
             mode=mode,
             entry=entry,
             pool_size=pool_size,
+            timeout_ms=timeout_ms,
             sidecar_port=sidecar_port,
             sidecar_command=sidecar_command,
             timeout=timeout,
@@ -538,6 +546,7 @@ def create_ssr_client(
         mode=mode,
         entry=entry,
         pool_size=pool_size,
+        timeout_ms=timeout_ms,
         sidecar_port=sidecar_port,
     )
 
@@ -555,15 +564,14 @@ def render_page_shell(
     head_items = list(result.head) if result else []
     if asset_tags is not None:
         head_items.extend(asset_tags.tags)
+    nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
     if static_props is not None:
-        nonce_attr = f' nonce="{csp_nonce}"' if csp_nonce else ""
         escaped_static = escape_html_json(encode_json(static_props))
         head_items.append(
             f'<script id="vertebra-static-props" type="application/json"{nonce_attr}>{escaped_static}</script>'
         )
     body_content = result.body or result.html if result else ""
     page_json = escape_html_json(encode_json(page))
-    nonce_attr = f' nonce="{csp_nonce}"' if csp_nonce else ""
     app_div = (
         f'<div id="app">\n{body_content}\n'
         f'<script data-page="app" type="application/json"{nonce_attr}>\n{page_json}\n</script>\n</div>'
@@ -574,44 +582,44 @@ def render_page_shell(
         or "@inertia" in root_template
         or "<body" in root_template.lower()
     ):
-        html = root_template
+        rendered_html = root_template
         head_str = "\n".join(head_items)
         head_tokens = ("<!--ssr-head-->", "<!--inertia-head-->", "@inertiaHead")
-        has_head_marker = any(token in html for token in head_tokens)
+        has_head_marker = any(token in rendered_html for token in head_tokens)
         for token in head_tokens:
-            html = html.replace(token, head_str)
-        if not has_head_marker and head_str and "</head>" in html.lower():
-            html = re.sub(
+            rendered_html = rendered_html.replace(token, head_str)
+        if not has_head_marker and head_str and "</head>" in rendered_html.lower():
+            rendered_html = re.sub(
                 r"</head>",
                 lambda match: f"{head_str}\n{match.group(0)}",
-                html,
+                rendered_html,
                 count=1,
                 flags=re.IGNORECASE,
             )
-        has_inertia_marker = "<!--inertia-->" in html or "@inertia" in html
+        has_inertia_marker = "<!--inertia-->" in rendered_html or "@inertia" in rendered_html
         if has_inertia_marker:
-            if "<!--ssr-body-->" in html:
-                html = html.replace("<!--ssr-body-->", body_content)
+            if "<!--ssr-body-->" in rendered_html:
+                rendered_html = rendered_html.replace("<!--ssr-body-->", body_content)
             replaced = False
             for token in ("<!--inertia-->", "@inertia"):
-                if token in html:
-                    html = html.replace(token, "" if replaced else app_div, 1)
+                if token in rendered_html:
+                    rendered_html = rendered_html.replace(token, "" if replaced else app_div, 1)
                     replaced = True
-            return html
-        if "<!--ssr-body-->" in html:
-            return html.replace("<!--ssr-body-->", app_div)
-        if "</body>" in html.lower():
+            return rendered_html
+        if "<!--ssr-body-->" in rendered_html:
+            return rendered_html.replace("<!--ssr-body-->", app_div)
+        if "</body>" in rendered_html.lower():
             return re.sub(
                 r"</body>",
                 lambda match: f"{app_div}\n{match.group(0)}",
-                html,
+                rendered_html,
                 count=1,
                 flags=re.IGNORECASE,
             )
         return re.sub(
             r"<body[^>]*>",
             lambda match: f"{match.group(0)}\n{app_div}",
-            html,
+            rendered_html,
             count=1,
             flags=re.IGNORECASE,
         )

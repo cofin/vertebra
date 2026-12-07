@@ -465,6 +465,36 @@ def _get_deps_list(js_section: dict[str, Any], *, dev: bool) -> list[str]:
     return list(raw)
 
 
+def _bracket_depth_delta(text: str) -> int:
+    """Return the net change in ``[`` / ``]`` nesting outside TOML quoted strings and comments."""
+    delta = 0
+    in_double = False
+    in_single = False
+    escaped = False
+    for ch in text:
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        elif ch == "#":
+            break
+        elif ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "[":
+            delta += 1
+        elif ch == "]":
+            delta -= 1
+    return delta
+
+
 def _write_pyproject_js(
     project_dir: Path,
     js_data: dict[str, Any],
@@ -481,16 +511,25 @@ def _write_pyproject_js(
     preserved_extra: list[str] = []
     if content:
         in_js_section = False
+        skip_bracket_depth = 0
         for line in content.splitlines():
             stripped = line.strip()
             if stripped == header:
                 in_js_section = True
+                skip_bracket_depth = 0
+                continue
+            if in_js_section and skip_bracket_depth > 0:
+                skip_bracket_depth = max(0, skip_bracket_depth + _bracket_depth_delta(line))
                 continue
             if in_js_section and stripped.startswith("["):
                 in_js_section = False
             if in_js_section:
                 key_name = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
-                if stripped and key_name not in {"dependencies", "dev-dependencies", "dev_dependencies"}:
+                if key_name in {"dependencies", "dev-dependencies", "dev_dependencies"}:
+                    rhs = stripped.split("=", 1)[1]
+                    skip_bracket_depth = max(0, _bracket_depth_delta(rhs))
+                    continue
+                if stripped:
                     preserved_extra.append(line)
                 continue
             lines.append(line)

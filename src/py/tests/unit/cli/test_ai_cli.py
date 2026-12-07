@@ -8,6 +8,8 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import anyio
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -20,6 +22,9 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cli import cli
 from vertebra.cli.ai import (
     ModelBundleManifest,
+    _fetch_remote_json,
+    _http_json_request,
+    _redact_url,
     a2a,
     ai,
     extract_mcp_headers_from_jsonrpc,
@@ -29,6 +34,7 @@ from vertebra.cli.ai import (
     run_mcp_stdio_bridge,
 )
 from vertebra.framework._app import Vertebra
+from vertebra.utils.http_client import HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -529,3 +535,58 @@ def test_vtb_ai_mcp_list_skills_awaits_async_litestar_mcp_catalog(
     assert res.exit_code == 0, res.output
     skills = decode_json(res.output.encode("utf-8"))
     assert skills == [{"name": "async-ops", "description": "Async skill guide", "files": ["SKILL.md"]}]
+
+
+def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _http_json_request and _fetch_remote_json strip credentials and query params from error URLs."""
+    sensitive_url = "https://user:secret@host.test/a2a?token=xyz#frag"
+    assert _redact_url(sensitive_url) == "https://host.test/a2a"
+
+    class NonObjectHttpResponse:
+        content = b"[]"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class NonObjectClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            self.follow_redirects = follow_redirects
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> NonObjectHttpResponse:
+            return NonObjectHttpResponse()
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", NonObjectClient)
+
+    async def _call_http() -> dict[str, Any]:
+        return await _http_json_request("POST", sensitive_url, headers={})
+
+    with pytest.raises(ValueError) as val_exc:
+        anyio.run(_call_http)
+    val_msg = str(val_exc.value)
+    assert "https://host.test/a2a" in val_msg
+    assert "secret" not in val_msg
+    assert "token=xyz" not in val_msg
+
+    class FailingClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            self.follow_redirects = follow_redirects
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise HttpClientError("connection refused")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", FailingClient)
+
+    with pytest.raises(click.ClickException) as click_exc:
+        _fetch_remote_json("POST", sensitive_url, headers={})
+    click_msg = str(click_exc.value)
+    assert "https://host.test/a2a" in click_msg
+    assert "secret" not in click_msg
+    assert "token=xyz" not in click_msg

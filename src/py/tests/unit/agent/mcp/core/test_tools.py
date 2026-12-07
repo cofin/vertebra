@@ -32,7 +32,7 @@ from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
     JSONRPCException,
 )
-from vertebra.agent.core.schema import Tool, tool
+from vertebra.agent.core.schema import SchemaBuilder, Tool, tool
 from vertebra.agent.mcp import (
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
@@ -1271,3 +1271,116 @@ async def test_imperative_confirm_tool_call_with_async_mrtr_store_and_task_promo
     await task_core.aclose()
     await core.aclose()
     await cache.aclose()
+
+
+@pytest.mark.anyio
+async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolved() -> None:
+    """Closure-local and function-local TypeDependency annotations are stripped from inputSchema and resolved via DI."""
+
+    def make_closure_tool() -> tuple[type[Any], Any]:
+        class ClosureSvc:
+            def __init__(self, prefix: str) -> None:
+                self.prefix = prefix
+
+            def format(self, text: str) -> str:
+                return f"{self.prefix}:{text}"
+
+        def closure_tool(text: "str", svc: "TypeDependency[ClosureSvc]") -> "str":
+            assert isinstance(svc, ClosureSvc)
+            return svc.format(text)
+
+        return ClosureSvc, closure_tool
+
+    closure_svc_cls, closure_fn = make_closure_tool()
+
+    class LocalSvc:
+        def __init__(self, suffix: str) -> None:
+            self.suffix = suffix
+
+        def tag(self, text: str) -> str:
+            return f"{text}:{self.suffix}"
+
+    @mcp_tool(name="local_svc_tool")
+    def local_svc_tool(text: "str", svc: "TypeDependency[LocalSvc]") -> "str":
+        return svc.tag(text)
+
+    class _CallableHelper:
+        def __call__(self, value: int) -> int:
+            return value + 1
+
+    assert SchemaBuilder.resolve_callable_hints(_CallableHelper()) == {"value": int, "return": int}
+
+    registry = DIRegistry(
+        {
+            closure_svc_cls: Provider(lambda: closure_svc_cls("closure"), key=closure_svc_cls, scope="app"),
+            LocalSvc: Provider(lambda: LocalSvc("local"), key=LocalSvc, scope="app"),
+        }
+    )
+
+    core = MCPCore()
+    core.bind_di(registry)
+    core.registry.register_tool(Tool(closure_fn, name="closure_svc_tool"))
+    core.registry.register_tool(local_svc_tool)
+
+    try:
+        listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+        by_name = {entry["name"]: entry for entry in listed}
+        assert list(by_name["closure_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
+        assert list(by_name["local_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
+
+        closure_res = await _rpc_payload(
+            core,
+            "tools/call",
+            {"name": "closure_svc_tool", "arguments": {"text": "alpha"}},
+        )
+        assert closure_res["result"]["content"][0]["text"] == "closure:alpha"
+
+        local_res = await _rpc_payload(
+            core,
+            "tools/call",
+            {"name": "local_svc_tool", "arguments": {"text": "beta"}},
+        )
+        assert local_res["result"]["content"][0]["text"] == "beta:local"
+    finally:
+        await core.aclose()
+
+
+def test_freeze_request_meta_handles_tuples_sets_dags_and_rejects_cycles() -> None:
+    """freeze_request_meta deeply freezes tuples and sets, allows shared DAG nodes, and rejects cyclic graphs."""
+    shared = {"flag": [1, 2]}
+    payload: dict[str, Any] = {
+        "tuple_nested": ({"k": [3, 4]}, [{"m": 5}]),
+        "tags": {"alpha", "beta"},
+        "first": shared,
+        "second": shared,
+    }
+    frozen = freeze_request_meta(payload)
+    assert isinstance(frozen, FrozenDict)
+    assert isinstance(frozen["tuple_nested"], tuple)
+    assert isinstance(frozen["tuple_nested"][0], FrozenDict)
+    assert frozen["tuple_nested"][0]["k"] == (3, 4)
+    assert isinstance(frozen["tuple_nested"][1], tuple)
+    assert isinstance(frozen["tuple_nested"][1][0], FrozenDict)
+    assert frozen["tuple_nested"][1][0]["m"] == 5
+    assert isinstance(frozen["tags"], frozenset)
+    assert frozen["tags"] == frozenset({"alpha", "beta"})
+    assert frozen["first"] == FrozenDict({"flag": (1, 2)})
+    assert frozen["second"] == FrozenDict({"flag": (1, 2)})
+
+    with pytest.raises(TypeError):
+        frozen["tuple_nested"][0]["k"] = "mutated"
+
+    cyclic_dict: dict[str, Any] = {}
+    cyclic_dict["self"] = cyclic_dict
+    with pytest.raises(ValueError, match="Cyclic reference in request metadata"):
+        freeze_request_meta(cyclic_dict)
+
+    cyclic_list: list[Any] = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(ValueError, match="Cyclic reference in request metadata"):
+        freeze_request_meta({"items": cyclic_list})
+
+    holder: dict[str, Any] = {}
+    holder["loop"] = (holder,)
+    with pytest.raises(ValueError, match="Cyclic reference in request metadata"):
+        freeze_request_meta(holder)

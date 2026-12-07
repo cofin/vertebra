@@ -13,7 +13,7 @@ import logging
 import re
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import unquote
 
@@ -321,14 +321,36 @@ class SchemaBuilder:
         globalns.setdefault("Union", Union)
         globalns.setdefault("Any", Any)
         globalns.setdefault("msgspec", msgspec)
+        localns: dict[str, Any] = {}
+        with suppress(TypeError, ValueError):
+            localns.update(inspect.getclosurevars(target).nonlocals)
         try:
-            hints = dict(get_type_hints(target, globalns=globalns, include_extras=True))
+            hints = dict(get_type_hints(target, globalns=globalns, localns=localns, include_extras=True))
         except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-            hints = {}
-            raw_annotations = getattr(target, "__annotations__", None) or {}
-            for name, val in raw_annotations.items():
-                if not isinstance(val, str):
-                    hints[name] = val
+            caller_locals: dict[str, Any] = {}
+            frame = inspect.currentframe()
+            try:
+                caller = frame.f_back if frame is not None else None
+                depth = 0
+                frames: list[Any] = []
+                while caller is not None and depth < 12:
+                    if caller.f_code.co_filename != __file__:
+                        frames.append(caller)
+                    caller = caller.f_back
+                    depth += 1
+                for caller_frame in reversed(frames):
+                    caller_locals.update(caller_frame.f_locals)
+            finally:
+                del frame
+            merged_localns = {**caller_locals, **localns}
+            try:
+                hints = dict(get_type_hints(target, globalns=globalns, localns=merged_localns, include_extras=True))
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                hints = {}
+                raw_annotations = getattr(target, "__annotations__", None) or {}
+                for name, val in raw_annotations.items():
+                    if not isinstance(val, str):
+                        hints[name] = val
         sig = inspect.signature(fn)
         for param_name, param in sig.parameters.items():
             if param_name not in hints and param.annotation is not inspect.Parameter.empty:

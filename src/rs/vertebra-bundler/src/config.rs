@@ -30,6 +30,7 @@ pub(crate) fn validate_output_name(name: &str) -> std::result::Result<(), String
             "Bundle output_name '{name}' must not be an absolute path"
         ));
     }
+    let mut has_normal = false;
     for component in path.components() {
         match component {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -37,8 +38,16 @@ pub(crate) fn validate_output_name(name: &str) -> std::result::Result<(), String
                     "Bundle output_name '{name}' must not escape the output directory"
                 ));
             }
-            Component::CurDir | Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                has_normal = true;
+            }
         }
+    }
+    if !has_normal {
+        return Err(format!(
+            "Bundle output_name '{name}' must contain at least one filename segment"
+        ));
     }
     Ok(())
 }
@@ -342,8 +351,12 @@ mod tests {
         assert!(validate_entry_target("node").is_err());
 
         assert!(validate_output_name("sw.js").is_ok());
+        assert!(validate_output_name("./sw.js").is_ok());
         assert!(validate_output_name("workers/sw.js").is_ok());
         assert!(validate_output_name("").is_err());
+        assert!(validate_output_name(".").is_err());
+        assert!(validate_output_name("./").is_err());
+        assert!(validate_output_name("./.").is_err());
         assert!(validate_output_name("../sw.js").is_err());
         assert!(validate_output_name("a/../sw.js").is_err());
         assert!(validate_output_name("/abs/sw.js").is_err());

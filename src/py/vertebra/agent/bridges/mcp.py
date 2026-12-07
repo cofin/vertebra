@@ -1,8 +1,8 @@
 """Expose agents and local or remote A2A/MCP capabilities as callable MCP servers and tools."""
 
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, Literal, Self, cast
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import Any, Final, Literal, Self, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -33,12 +33,15 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
+    "DiscoveredMCPTools",
     "MCPToolBridge",
     "a2a_card_to_mcp_tools",
     "agent_to_mcp",
     "discover_mcp_tools",
     "mcp_to_tools",
 ]
+
+_MAX_DISCOVERY_PAGES: Final = 1000
 
 type _Dialect = Literal["1.0", "0.3"]
 type _Transport = Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
@@ -224,14 +227,40 @@ def mcp_to_tools(
     return projected
 
 
+class DiscoveredMCPTools(list[Tool]):
+    """List of discovered remote MCP tools with explicit cleanup for URL-created clients."""
+
+    def __init__(self, tools: Iterable[Tool] = (), *, client: MCPStreamableHttpClient | None = None) -> None:
+        super().__init__(tools)
+        self._owned_client = client
+
+    async def aclose(self) -> None:
+        """Close the client created by ``discover_mcp_tools`` when initialized from a URL string."""
+        owned, self._owned_client = self._owned_client, None
+        if owned is not None:
+            await owned.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+
 async def discover_mcp_tools(
     client_or_url: MCPStreamableHttpClient | str,
     *,
     include_app_only: bool = False,
     bearer_token: str | None = None,
     timeout_s: float = 30.0,
-) -> list[Tool]:
-    """Discover remote MCP tools via ``tools/list`` and return callable ``Tool`` wrappers."""
+) -> DiscoveredMCPTools:
+    """Discover remote MCP tools via ``tools/list`` and return callable ``Tool`` wrappers.
+
+    Prefer passing a caller-owned ``MCPStreamableHttpClient`` (for example via
+    ``async with MCPStreamableHttpClient(...) as client:``) so transport lifetime stays explicit.
+    When ``client_or_url`` is a URL string, the returned ``DiscoveredMCPTools`` list owns the
+    created client; call ``await tools.aclose()`` or use it as an async context manager when done.
+    """
     owned = isinstance(client_or_url, str)
     client = (
         MCPStreamableHttpClient(client_or_url, bearer_token=bearer_token, timeout_s=timeout_s)
@@ -242,18 +271,25 @@ async def discover_mcp_tools(
         result = await client.list_tools()
         discovered: list[Any] = list(result.get("tools", ()))
         cursor = result.get("nextCursor")
-        while isinstance(cursor, str) and cursor:
+        seen_cursors: set[str] = set()
+        pages = 1
+        while isinstance(cursor, str) and cursor and pages < _MAX_DISCOVERY_PAGES:
+            if cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            pages += 1
             page = await client.list_tools(cursor=cursor)
             discovered.extend(page.get("tools", ()))
-            next_cursor = page.get("nextCursor")
-            if next_cursor == cursor:
-                break
-            cursor = next_cursor
+            cursor = page.get("nextCursor")
+        projected = mcp_to_tools(client, tools=discovered, include_app_only=include_app_only)
+        if owned and not projected:
+            await client.aclose()
+            return DiscoveredMCPTools()
     except BaseException:
         if owned:
             await client.aclose()
         raise
-    return mcp_to_tools(client, tools=discovered, include_app_only=include_app_only)
+    return DiscoveredMCPTools(projected, client=client if owned else None)
 
 
 type _SendSkill = Callable[[Message, AgentContext | None], Awaitable[dict[str, Any]]]

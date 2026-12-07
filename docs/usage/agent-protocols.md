@@ -75,9 +75,10 @@ app = Vertebra(
 
 ### Dependency injection, metadata & annotations
 
-`@mcp_tool` handlers resolve Vertebra DI parameters (`NamedDependency`,
-`TypeDependency`, and `State`) from the active request context and exclude them
-from the published JSON Schema—including when promoted to background tasks.
+`@mcp_tool` handlers resolve `AgentContext`, `DIRegistry`/`DIContext`, and
+`Dependency`-marked app providers (`NamedDependency` and `TypeDependency`, not
+implicit `State`) from the active request context and exclude them from the
+published JSON Schema—including when promoted to background tasks.
 Read deeply frozen caller `params._meta` through `AgentContext.current().meta`.
 Tool descriptions automatically trim `Args:`/`Returns:`/`Raises:` blocks with
 `strip_docstring_sections`, and route-backed tools infer `ToolAnnotations`
@@ -100,7 +101,11 @@ async def get_invoice(
     repo: NamedDependency[dict[str, str]],
 ) -> dict[str, object]:
     ctx = AgentContext.current()
-    trace = ctx.meta.get("trace_id") if ctx is not None else None
+    trace = (
+        ctx.meta.get("trace_id")
+        if ctx is not None and ctx.meta is not None
+        else None
+    )
     return {"id": invoice_id, "source": repo["name"], "trace": trace}
 ```
 

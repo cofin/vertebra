@@ -82,6 +82,7 @@ class StdioIPCTransport:
         "_cwd",
         "_default_timeout",
         "_env",
+        "_max_line_bytes",
         "_max_restarts",
         "_next_id",
         "_pending",
@@ -104,6 +105,7 @@ class StdioIPCTransport:
         default_timeout: float = 5.0,
         max_restarts: int = 3,
         stderr_buffer_size: int = 100,
+        max_line_bytes: int = 16 * 1024 * 1024,
     ) -> None:
         """Initialize the NDJSON stdio transport for ``command``."""
         if not command:
@@ -112,11 +114,15 @@ class StdioIPCTransport:
         if max_restarts < 0:
             msg = f"StdioIPCTransport.max_restarts must be >= 0, got {max_restarts}"
             raise ValueError(msg)
+        if max_line_bytes < 1024:
+            msg = f"StdioIPCTransport.max_line_bytes must be >= 1024, got {max_line_bytes}"
+            raise ValueError(msg)
         self._command: tuple[str, ...] = tuple(command)
         self._cwd: str | None = str(cwd) if cwd is not None else None
         self._env: dict[str, str] | None = dict(env) if env is not None else None
         self._default_timeout: float = float(default_timeout)
         self._max_restarts: int = max_restarts
+        self._max_line_bytes: int = max_line_bytes
         self._stderr_lines: deque[str] = deque(maxlen=max(1, stderr_buffer_size))
         self._process: asyncio.subprocess.Process | None = None
         self._stdout_task: asyncio.Task[None] | None = None
@@ -132,7 +138,7 @@ class StdioIPCTransport:
     @property
     def is_running(self) -> bool:
         """Return True when the worker subprocess is alive and not closed."""
-        return not self._closed and self._process is not None and self._process.returncode is None
+        return not self._closed and self._is_process_healthy()
 
     @property
     def restart_count(self) -> int:
@@ -151,8 +157,10 @@ class StdioIPCTransport:
             if self._closed:
                 msg = "StdioIPCTransport has been closed"
                 raise IPCError(msg)
-            if self._process is not None and self._process.returncode is None:
+            if self._is_process_healthy():
                 return
+            await self._terminate_process_if_alive(self._process)
+            await self._cancel_reader_tasks()
             await self._spawn_locked()
             self._started = True
 
@@ -181,32 +189,32 @@ class StdioIPCTransport:
         frame_bytes = encode_json_bytes(frame_dict) + b"\n"
         effective_timeout = self._default_timeout if timeout is None else float(timeout)
 
-        write_lock = self._get_write_lock()
-        async with write_lock:
-            if process.stdin.is_closing():
-                self._pending.pop(req_id, None)
-                raise IPCWorkerCrashError(
-                    "SSR stdio worker stdin is closed",
-                    returncode=process.returncode,
-                    stderr_tail=tuple(self._stderr_lines),
-                )
-            try:
-                process.stdin.write(frame_bytes)
-                await process.stdin.drain()
-            except OSError as exc:
-                self._pending.pop(req_id, None)
-                raise IPCWorkerCrashError(
-                    f"Failed writing to SSR stdio worker: {exc}",
-                    returncode=process.returncode,
-                    stderr_tail=tuple(self._stderr_lines),
-                ) from exc
-
         try:
-            return await asyncio.wait_for(future, timeout=effective_timeout)
-        except TimeoutError as exc:
+            write_lock = self._get_write_lock()
+            async with write_lock:
+                if process.stdin.is_closing():
+                    raise IPCWorkerCrashError(
+                        "SSR stdio worker stdin is closed",
+                        returncode=process.returncode,
+                        stderr_tail=tuple(self._stderr_lines),
+                    )
+                try:
+                    process.stdin.write(frame_bytes)
+                    await process.stdin.drain()
+                except OSError as exc:
+                    raise IPCWorkerCrashError(
+                        f"Failed writing to SSR stdio worker: {exc}",
+                        returncode=process.returncode,
+                        stderr_tail=tuple(self._stderr_lines),
+                    ) from exc
+
+            try:
+                return await asyncio.wait_for(future, timeout=effective_timeout)
+            except TimeoutError as exc:
+                msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
+                raise IPCTimeoutError(msg) from exc
+        finally:
             self._pending.pop(req_id, None)
-            msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
-            raise IPCTimeoutError(msg) from exc
 
     async def close(self) -> None:
         """Terminate the worker subprocess, cancel background drain tasks, and fail pending requests."""
@@ -218,7 +226,7 @@ class StdioIPCTransport:
 
         if process is not None:
             if process.stdin is not None and not process.stdin.is_closing():
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
                     process.stdin.close()
             if process.returncode is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
@@ -228,7 +236,7 @@ class StdioIPCTransport:
                 except TimeoutError:
                     with contextlib.suppress(ProcessLookupError, OSError):
                         process.kill()
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
                         await process.wait()
 
         await self._cancel_reader_tasks()
@@ -252,15 +260,39 @@ class StdioIPCTransport:
             self._write_lock = asyncio.Lock()
         return self._write_lock
 
+    def _is_process_healthy(self) -> bool:
+        return (
+            self._process is not None
+            and self._process.returncode is None
+            and self._stdout_task is not None
+            and not self._stdout_task.done()
+        )
+
+    async def _terminate_process_if_alive(self, process: asyncio.subprocess.Process | None) -> None:
+        if process is None or process.returncode is not None:
+            return
+        if process.stdin is not None and not process.stdin.is_closing():
+            with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
+                process.stdin.close()
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
+                await process.wait()
+
     async def _ensure_running(self) -> None:
-        if self._process is not None and self._process.returncode is None:
+        if self._is_process_healthy():
             return
         lock = self._get_start_lock()
         async with lock:
             if self._closed:
                 msg = "StdioIPCTransport has been closed"
                 raise IPCError(msg)
-            if self._process is not None and self._process.returncode is None:
+            if self._is_process_healthy():
                 return
             if self._started:
                 if self._restart_count >= self._max_restarts:
@@ -275,6 +307,7 @@ class StdioIPCTransport:
                     self._restart_count,
                     self._max_restarts,
                 )
+            await self._terminate_process_if_alive(self._process)
             await self._cancel_reader_tasks()
             await self._spawn_locked()
             self._started = True
@@ -288,6 +321,7 @@ class StdioIPCTransport:
             stderr=asyncio.subprocess.PIPE,
             cwd=self._cwd,
             env=merged_env,
+            limit=self._max_line_bytes,
         )
         self._process = process
         self._stdout_task = asyncio.create_task(self._read_stdout_loop(process))
@@ -332,8 +366,13 @@ class StdioIPCTransport:
             logger.warning("SSR stdio stdout reader failed: %s", exc)
         finally:
             if not self._closed:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(process.wait(), timeout=0.2)
+                if process.returncode is None:
+                    with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
+                        await asyncio.wait_for(process.wait(), timeout=0.2)
+                if process.returncode is None:
+                    await self._terminate_process_if_alive(process)
+                if self._process is process:
+                    self._process = None
                 self._fail_all_pending(
                     IPCWorkerCrashError(
                         "SSR stdio worker terminated unexpectedly (EOF on stdout)",
@@ -366,7 +405,7 @@ class StdioIPCTransport:
             if not task.done():
                 task.cancel()
         for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
                 await task
 
     def _fail_all_pending(self, exc: Exception) -> None:
