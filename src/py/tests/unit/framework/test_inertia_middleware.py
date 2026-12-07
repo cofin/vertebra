@@ -1182,6 +1182,11 @@ async def test_inertia_async_middleware_consults_ssr_circuit_breaker_and_fallbac
         def stop(self) -> None:
             return None
 
+        @staticmethod
+        def from_config(config: SSRConfig) -> AsyncSSRClient | None:
+            _ = config
+            return None
+
     client = _AsyncFailingSSR()
     breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=60.0)
     fallback_mw = AsyncInertiaMiddleware(

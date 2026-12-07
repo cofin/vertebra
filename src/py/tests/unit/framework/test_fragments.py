@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -10,7 +10,7 @@ import pytest
 from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
 from vertebra.framework.fragments import ComponentResponse, FragmentEngine, vite_fragment
-from vertebra.framework.ssr import CircuitBreakerOpenError, SSRCircuitBreaker, SSRResult
+from vertebra.framework.ssr import CircuitBreakerOpenError, SSRCircuitBreaker, SSRConfig, SSRResult
 from vertebra.framework.vite import ViteBridge, ViteConfig, clear_vite_bridges, register_vite_bridge
 from vertebra.testing import TestClient
 
@@ -39,6 +39,11 @@ class _SyncStubSSR:
     def stop(self) -> None:
         return None
 
+    @classmethod
+    def from_config(cls, config: SSRConfig) -> _SyncStubSSR:
+        _ = config
+        return cls()
+
 
 class _AsyncStubSSR:
     def __init__(self, *, fail: bool = False) -> None:
@@ -56,6 +61,11 @@ class _AsyncStubSSR:
 
     def stop(self) -> None:
         return None
+
+    @classmethod
+    def from_config(cls, config: SSRConfig) -> _AsyncStubSSR:
+        _ = config
+        return cls()
 
 
 def _cyclic_manifest() -> AssetManifest:
@@ -137,7 +147,7 @@ def test_fragment_engine_render_sync_static_and_island_with_xss_escaping_and_str
     assert '<script type="application/json" data-island-props nonce="abc123">' in island_html
 
     with pytest.raises(ValueError, match="Unsupported fragment mode"):
-        engine.render_fragment_sync("src/Card.tsx", mode="invalid")
+        engine.render_fragment_sync("src/Card.tsx", mode=cast("Any", "invalid"))
 
 
 @pytest.mark.anyio

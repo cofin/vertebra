@@ -252,20 +252,27 @@ async def test_ssr_plugin_stops_only_the_client_it_built(
 def test_ssr_circuit_breaker_state_transitions_and_context_managers() -> None:
     """SSRCircuitBreaker transitions CLOSED -> OPEN -> HALF_OPEN -> CLOSED/OPEN using a monotonic clock."""
     now = [100.0]
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
+    def _can_execute(cb: SSRCircuitBreaker) -> bool:
+        return cb.can_execute
+
     breaker = SSRCircuitBreaker(failure_threshold=2, reset_timeout=10.0, clock=lambda: now[0])
 
-    assert breaker.state is CircuitState.CLOSED
-    assert breaker.can_execute is True
+    assert _state(breaker) is CircuitState.CLOSED
+    assert _can_execute(breaker) is True
 
     with pytest.raises(RuntimeError, match="boom-1"), breaker:
         raise RuntimeError("boom-1")
-    assert breaker.state is CircuitState.CLOSED
+    assert _state(breaker) is CircuitState.CLOSED
     assert breaker.failure_count == 1
 
     with pytest.raises(RuntimeError, match="boom-2"), breaker:
         raise RuntimeError("boom-2")
-    assert breaker.state is CircuitState.OPEN
-    assert breaker.can_execute is False
+    assert _state(breaker) is CircuitState.OPEN
+    assert _can_execute(breaker) is False
 
     with pytest.raises(CircuitBreakerOpenError) as exc_info, breaker:
         pass
@@ -273,18 +280,18 @@ def test_ssr_circuit_breaker_state_transitions_and_context_managers() -> None:
     assert exc_info.value.retry_after > 0.0
 
     now[0] = 110.0
-    assert breaker.state is CircuitState.HALF_OPEN
-    assert breaker.can_execute is True
+    assert _state(breaker) is CircuitState.HALF_OPEN
+    assert _can_execute(breaker) is True
     assert breaker.allow_request() is True
     assert breaker.allow_request() is False
 
     breaker.record_failure()
-    assert breaker.state is CircuitState.OPEN
+    assert _state(breaker) is CircuitState.OPEN
 
     now[0] = 125.0
     assert breaker.allow_request() is True
     breaker.record_success()
-    assert breaker.state is CircuitState.CLOSED
+    assert _state(breaker) is CircuitState.CLOSED
     assert breaker.failure_count == 0
 
     with pytest.raises(ValueError, match="failure_threshold"):
@@ -296,15 +303,19 @@ def test_ssr_circuit_breaker_state_transitions_and_context_managers() -> None:
 @pytest.mark.anyio
 async def test_ssr_circuit_breaker_async_context_manager() -> None:
     """SSRCircuitBreaker async context manager records successes, trips on failures, and blocks when open."""
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
     breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=30.0)
     async with breaker:
         pass
-    assert breaker.state is CircuitState.CLOSED
+    assert _state(breaker) is CircuitState.CLOSED
 
     with pytest.raises(RuntimeError, match="async-fail"):
         async with breaker:
             raise RuntimeError("async-fail")
-    assert breaker.state is CircuitState.OPEN
+    assert _state(breaker) is CircuitState.OPEN
 
     with pytest.raises(CircuitBreakerOpenError):
         async with breaker:
@@ -314,9 +325,13 @@ async def test_ssr_circuit_breaker_async_context_manager() -> None:
 def test_ssr_circuit_breaker_concurrent_half_open_probe_allows_exactly_one_thread() -> None:
     """Under concurrent barrier contention after cooldown, exactly one thread wins the HALF_OPEN probe."""
     now = [10.0]
+
+    def _state(cb: SSRCircuitBreaker) -> CircuitState:
+        return cb.state
+
     breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=5.0, clock=lambda: now[0])
     breaker.record_failure()
-    assert breaker.state is CircuitState.OPEN
+    assert _state(breaker) is CircuitState.OPEN
 
     now[0] = 15.0
     thread_count = 8
@@ -334,9 +349,9 @@ def test_ssr_circuit_breaker_concurrent_half_open_probe_allows_exactly_one_threa
         thread.join()
 
     assert sum(results) == 1
-    assert breaker.state is CircuitState.HALF_OPEN
+    assert _state(breaker) is CircuitState.HALF_OPEN
     breaker.record_success()
-    assert breaker.state is CircuitState.CLOSED
+    assert _state(breaker) is CircuitState.CLOSED
 
 
 @pytest.mark.anyio

@@ -206,14 +206,14 @@ def test_vite_dev_server_stderr_ring_buffer_and_stdin_eof_shutdown(
 
     monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_marker)
 
+    def _running(proc: DevServerProcess) -> bool:
+        return proc.is_running
+
     dev_server = DevServerProcess(tmp_path, 5173)
     dev_server.start()
-    try:
-        assert dev_server.is_running is True
-    finally:
-        dev_server.stop()
-
-    assert dev_server.is_running is False
+    assert _running(dev_server) is True
+    dev_server.stop()
+    assert _running(dev_server) is False
     assert eof_marker.is_file()
     assert eof_marker.read_text(encoding="utf-8") == "eof"
     assert len(dev_server.stderr_lines) == 100

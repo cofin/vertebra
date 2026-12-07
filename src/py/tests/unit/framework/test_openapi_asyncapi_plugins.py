@@ -366,7 +366,7 @@ def test_asyncapi_plugin_discovers_realtime_routes_and_ignores_http_routes(
 
     assert expected_channel in doc["channels"]
     assert doc["channels"][expected_channel]["address"] == path
-    expected_binding = {"http": {}} if expected_protocol == "sse" else {"ws": {}}
+    expected_binding: dict[str, dict[str, Any]] = {"http": {}} if expected_protocol == "sse" else {"ws": {}}
     assert doc["channels"][expected_channel]["bindings"] == expected_binding
     assert doc["channels"][expected_channel]["description"] == "Realtime stream endpoint."
     if expected_protocol == "sse":

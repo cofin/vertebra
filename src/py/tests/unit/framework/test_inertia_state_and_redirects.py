@@ -386,7 +386,7 @@ def test_live_sessionless_cookie_prg_roundtrip_sets_consumes_and_clears_cookie()
         assert page["flash"] == {"warning": ["Widget deleted"]}
         assert page["props"]["deleted_id"] == 7
         assert page["props"]["errors"] == {"widget": "already archived"}
-        set_cookies = first_get.headers.get_all("set-cookie")
+        set_cookies = [v for k, v in first_get.raw_headers if k.lower() == "set-cookie"]
         assert any("vtb_prg=" in header and "Max-Age=0" in header for header in set_cookies)
 
         second_get = client.get("/widgets", headers={"X-Inertia": "true", "X-Inertia-Version": "v2"})
