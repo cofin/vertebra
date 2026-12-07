@@ -10,7 +10,7 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOpts, Value};
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString};
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::lease_guard::LeaseGuard;
@@ -131,35 +131,6 @@ impl DecodedResultSet {
             list.append(dict)?;
         }
         Ok(list.into_any().unbind())
-    }
-
-    pub fn into_execute_with_description_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let rows_py = self.rows_to_py_dicts(py)?;
-        let desc_list = PyList::empty(py);
-        for (name, code) in &self.columns {
-            let tup = PyTuple::new(
-                py,
-                [
-                    PyString::new(py, name).into_any(),
-                    (*code as u32).into_pyobject(py)?.into_any(),
-                ],
-            )?;
-            desc_list.append(tup)?;
-        }
-        let last_id_py = match self.last_insert_id {
-            Some(id) if id > 0 => id.into_pyobject(py)?.into_any().unbind(),
-            _ => py.None(),
-        };
-        let out = PyTuple::new(
-            py,
-            [
-                rows_py.into_bound(py),
-                desc_list.into_any(),
-                self.affected_rows.into_pyobject(py)?.into_any(),
-                last_id_py.into_bound(py),
-            ],
-        )?;
-        Ok(out.into_any().unbind())
     }
 }
 
@@ -377,10 +348,6 @@ fn decode_mysql_row_with_meta(
         )?);
     }
     Ok(cells)
-}
-
-pub fn decode_mysql_value(val: Value, col_type: u8) -> Result<DecodedCell, MySQLError> {
-    decode_mysql_value_with_meta(val, col_type, 0, 63)
 }
 
 fn decode_mysql_value_with_meta(

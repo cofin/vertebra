@@ -511,12 +511,6 @@ impl NativeOracleConfig {
             ecid: raw.ecid,
         })
     }
-
-    /// Return `connect_timeout` in floating-point seconds.
-    #[must_use]
-    pub fn connect_timeout_secs(&self) -> f64 {
-        self.connect_timeout.as_secs_f64()
-    }
 }
 
 impl fmt::Debug for NativeOracleConfig {

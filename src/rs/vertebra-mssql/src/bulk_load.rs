@@ -27,7 +27,6 @@ use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::arrow_shm::read_shm_arrow_frame_with;
 
 use crate::errors::MssqlError;
-use crate::params::MssqlParam;
 
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 
@@ -499,112 +498,6 @@ pub fn record_batch_to_token_rows(
         rows.push(reader.build_row(row_idx)?);
     }
     Ok(rows)
-}
-
-/// Convert an Arrow [`RecordBatch`] into parameter rows (`Vec<Vec<MssqlParam>>`) and column names.
-pub fn record_batch_to_param_rows(
-    batch: &RecordBatch,
-) -> Result<(Vec<String>, Vec<Vec<MssqlParam>>), MssqlError> {
-    let schema = batch.schema();
-    let col_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-    let num_rows = batch.num_rows();
-    let num_cols = batch.num_columns();
-    let mut rows: Vec<Vec<MssqlParam>> = (0..num_rows)
-        .map(|_| Vec::with_capacity(num_cols))
-        .collect();
-
-    for col_idx in 0..num_cols {
-        let col = batch.column(col_idx);
-        for (row_idx, row_out) in rows.iter_mut().enumerate() {
-            row_out.push(arrow_cell_to_param(col.as_ref(), row_idx)?);
-        }
-    }
-    Ok((col_names, rows))
-}
-
-fn arrow_cell_to_param(col: &dyn Array, row_idx: usize) -> Result<MssqlParam, MssqlError> {
-    if col.is_null(row_idx) {
-        return Ok(MssqlParam::null());
-    }
-    match col.data_type() {
-        DataType::Boolean => Ok(MssqlParam::Bool(col.as_boolean().value(row_idx))),
-        DataType::UInt8 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<UInt8Type>().value(row_idx),
-        ))),
-        DataType::Int8 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<Int8Type>().value(row_idx),
-        ))),
-        DataType::Int16 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<Int16Type>().value(row_idx),
-        ))),
-        DataType::UInt16 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<UInt16Type>().value(row_idx),
-        ))),
-        DataType::Int32 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<Int32Type>().value(row_idx),
-        ))),
-        DataType::UInt32 => Ok(MssqlParam::I64(i64::from(
-            col.as_primitive::<UInt32Type>().value(row_idx),
-        ))),
-        DataType::Int64 => Ok(MssqlParam::I64(
-            col.as_primitive::<Int64Type>().value(row_idx),
-        )),
-        DataType::UInt64 => {
-            let v = col.as_primitive::<UInt64Type>().value(row_idx);
-            let signed = i64::try_from(v).map_err(|_| {
-                MssqlError::data(format!("UInt64 value {v} overflows SQL Server BIGINT"))
-            })?;
-            Ok(MssqlParam::I64(signed))
-        }
-        DataType::Float32 => Ok(MssqlParam::F64(f64::from(
-            col.as_primitive::<Float32Type>().value(row_idx),
-        ))),
-        DataType::Float64 => Ok(MssqlParam::F64(
-            col.as_primitive::<Float64Type>().value(row_idx),
-        )),
-        DataType::Utf8 => Ok(MssqlParam::String(
-            col.as_string::<i32>().value(row_idx).to_string(),
-        )),
-        DataType::LargeUtf8 => Ok(MssqlParam::String(
-            col.as_string::<i64>().value(row_idx).to_string(),
-        )),
-        DataType::Binary => Ok(MssqlParam::Bytes(
-            col.as_binary::<i32>().value(row_idx).to_vec(),
-        )),
-        DataType::LargeBinary => Ok(MssqlParam::Bytes(
-            col.as_binary::<i64>().value(row_idx).to_vec(),
-        )),
-        DataType::Date32 => {
-            let days = col.as_primitive::<Date32Type>().value(row_idx);
-            let d = NaiveDate::from_num_days_from_ce_opt(days + UNIX_EPOCH_CE_DAYS)
-                .ok_or_else(|| MssqlError::data("Date32 out of range"))?;
-            Ok(MssqlParam::Date(d))
-        }
-        DataType::Timestamp(unit, _) => {
-            let micros = match unit {
-                TimeUnit::Second => {
-                    col.as_primitive::<TimestampSecondType>().value(row_idx) * 1_000_000
-                }
-                TimeUnit::Millisecond => {
-                    col.as_primitive::<TimestampMillisecondType>()
-                        .value(row_idx)
-                        * 1_000
-                }
-                TimeUnit::Microsecond => col
-                    .as_primitive::<TimestampMicrosecondType>()
-                    .value(row_idx),
-                TimeUnit::Nanosecond => {
-                    col.as_primitive::<TimestampNanosecondType>().value(row_idx) / 1_000
-                }
-            };
-            let dt = DateTime::from_timestamp_micros(micros)
-                .ok_or_else(|| MssqlError::data("Timestamp out of range"))?;
-            Ok(MssqlParam::DateTime(dt.naive_utc()))
-        }
-        other => Err(MssqlError::data(format!(
-            "unsupported Arrow column data type for MSSQL bulk load: {other:?}"
-        ))),
-    }
 }
 
 #[cfg(test)]

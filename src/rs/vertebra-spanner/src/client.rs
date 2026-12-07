@@ -109,16 +109,6 @@ impl SpannerClientConfig {
         }
     }
 
-    /// Format a canonical database resource URI from `(project_id, instance_id, database_id)`.
-    pub fn format_database_uri(project_id: &str, instance_id: &str, database_id: &str) -> String {
-        format!(
-            "projects/{}/instances/{}/databases/{}",
-            project_id.trim(),
-            instance_id.trim(),
-            database_id.trim()
-        )
-    }
-
     /// Effective gRPC endpoint URL.
     pub fn effective_endpoint(&self) -> String {
         let trimmed = self.endpoint.trim().trim_end_matches('/');

@@ -12,7 +12,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use tiberius::ColumnType;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
+use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{MssqlCellValue, MssqlColumnMeta, MssqlQueryResult, format_numeric};
@@ -294,19 +294,6 @@ pub fn query_result_to_shm_arrow_batches(
         out.push((norm_name, byte_len, chunk.len(), region));
     }
     Ok(out)
-}
-
-/// Open an incremental [`ShmArrowStreamWriter`] backed by a fresh `/vtb-ms-*` segment.
-pub fn open_mssql_shm_stream_writer(
-    schema_ipc_frame: &[u8],
-) -> Result<ShmArrowStreamWriter, MssqlError> {
-    let shm_name = next_mssql_shm_name();
-    ShmArrowStreamWriter::create(
-        &shm_name,
-        DEFAULT_MSSQL_ARROW_SHM_CAPACITY,
-        schema_ipc_frame,
-    )
-    .map_err(MssqlError::data)
 }
 
 #[cfg(test)]

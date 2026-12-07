@@ -2534,11 +2534,6 @@ impl OracleWorkerHandle {
         res
     }
 
-    /// Roll back any uncommitted transaction state within `timeout`, or close the worker if it times out.
-    pub fn rollback_with_timeout(&self, timeout: Duration) -> Result<(), OracleError> {
-        self.dispatch_channel_with_timeout(WorkerCommand::Rollback, timeout)
-    }
-
     /// Roll back uncommitted or potentially open transaction state within `timeout`, skipping the
     /// server round trip when the session is provably clean.
     pub fn reset_with_timeout(&self, timeout: Duration) -> Result<(), OracleError> {
