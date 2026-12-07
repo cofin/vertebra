@@ -516,7 +516,7 @@ def test_empty_body_uses_static_default_or_none() -> None:
     """Verify empty native request bodies resolve to static defaults or None for optional annotations."""
     default_item = ItemPayload(name="default", quantity=0)
     default_decl = extract_param_declaration("payload", JSONBody[ItemPayload], has_default=True, default=default_item)
-    optional_decl = extract_param_declaration("payload", JSONBody[ItemPayload | None])
+    optional_decl = extract_param_declaration("payload", cast("Any", JSONBody)[ItemPayload | None])
     assert default_decl is not None
     assert optional_decl is not None
 
@@ -553,7 +553,7 @@ def test_skip_validation_all_locations_and_missing_resolution() -> None:
     """Verify SkipValidation works across path, query, multi-header, and cookie without a validation struct."""
     decls = [
         extract_param_declaration("item_id", SkipValidation[FromPath[int]], path_param_names={"item_id"}),
-        extract_param_declaration("q", SkipValidation[FromQuery[str | None]]),
+        extract_param_declaration("q", cast("Any", SkipValidation)[cast("Any", FromQuery)[str | None]]),
         extract_param_declaration("x_a", SkipValidation[FromHeader[str]]),
         extract_param_declaration("x_b", SkipValidation[FromHeader[str]], has_default=True, default="fallback"),
         extract_param_declaration("sid", SkipValidation[FromCookie[str]]),
@@ -585,7 +585,7 @@ def test_sequence_query_mixed_with_scalar_query_extracts_last_scalar_value() -> 
     decls = [
         extract_param_declaration("ids", FromQuery[list[int]]),
         extract_param_declaration("mode", FromQuery[str]),
-        extract_param_declaration("raw_tag", SkipValidation[FromQuery[str | None]]),
+        extract_param_declaration("raw_tag", cast("Any", SkipValidation)[cast("Any", FromQuery)[str | None]]),
     ]
     resolved = [decl for decl in decls if decl is not None]
     compiled = compile_request_params(resolved)

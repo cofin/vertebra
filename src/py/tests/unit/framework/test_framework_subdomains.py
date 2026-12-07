@@ -1854,7 +1854,7 @@ class _RecordingDriver:
 async def test_stores_plugin_injected_store_writes_through_driver_and_closes_once_on_shutdown() -> None:
     """The DI-resolved store writes to its driver, and application shutdown closes that driver once."""
     driver = _RecordingDriver()
-    mem_store = MemoryStore(driver=driver, key_prefix="t")
+    mem_store = MemoryStore(driver=cast("Any", driver), key_prefix="t")
     app = Vertebra(plugins=[StoresPlugin({"cache": mem_store})])
     assert app.dependency_context is not None
     solve = app.dependency_context.solve_sync
@@ -1874,7 +1874,7 @@ async def test_stores_plugin_injected_store_writes_through_driver_and_closes_onc
 @pytest.mark.parametrize("storage_first", [True, False], ids=["storage-then-stores", "stores-then-storage"])
 def test_storage_and_stores_plugins_keep_separate_keys_for_one_alias(storage_first: bool) -> None:
     """An object store and a key-value store sharing the alias `cache` resolve under different names."""
-    mem_store = MemoryStore(driver=_RecordingDriver())
+    mem_store = MemoryStore(driver=cast("Any", _RecordingDriver()))
     storage_plugin = StoragePlugin({"default": MemoryConfig(), "cache": MemoryConfig()})
     stores_plugin = StoresPlugin({"cache": mem_store})
     plugins = [storage_plugin, stores_plugin] if storage_first else [stores_plugin, storage_plugin]

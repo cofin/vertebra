@@ -151,7 +151,9 @@ def test_app_bound_decorators_merge_exception_handlers(method_name: str) -> None
 
     assert bound_route.exception_handlers[404] is h_app
     assert bound_route.exception_handlers[ValueError] is h_route_val
-    assert app._route_layers[_make_handler_id(method_name.upper(), "/y")].exception_handlers == {ValueError: h_route_val}
+    assert app._route_layers[_make_handler_id(method_name.upper(), "/y")].exception_handlers == {
+        ValueError: h_route_val
+    }
 
 
 def test_router_register_all_target_types_propagate_exception_handlers() -> None:
