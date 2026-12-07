@@ -1,0 +1,843 @@
+"""Unit tests for account lifecycle flows, purpose tokens, local password auth, RFC 6238 TOTP MFA, and API keys."""
+
+from __future__ import annotations
+
+import base64
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from vertebra._vertebra import Request
+from vertebra.framework._config import AppConfig
+from vertebra.framework.auth.accounts import (
+    InvalidInvitation,
+    LifecycleAccepted,
+    LifecycleRejected,
+    MemoryAccountStore,
+    NotificationCommand,
+    PasswordChangeOutcome,
+    PasswordChangeService,
+    PasswordChangeStatus,
+    PasswordPolicy,
+    PasswordPolicyDecision,
+    PasswordPolicyViolation,
+    PasswordReauthenticationProof,
+    PasswordResetOutcome,
+    PasswordResetStatus,
+    PurposeTokenCodec,
+    RecoveryTokenService,
+    RegistrationMode,
+    RegistrationService,
+    RevokeLoginMethodStatus,
+    TokenPurpose,
+    VerificationOutcome,
+    VerificationStatus,
+    VerificationTokenService,
+)
+from vertebra.framework.auth.api_keys import (
+    APIKeyCodec,
+    APIKeyConfig,
+    APIKeyService,
+    BufferedAPIKeyUsage,
+    MemoryAPIKeyStore,
+    create_api_key_mechanism,
+)
+from vertebra.framework.auth.local import (
+    Argon2PasswordHasher,
+    LocalAccessToken,
+    LocalAccessTokenIssuer,
+    LocalAuthConfig,
+    LocalAuthPlugin,
+    LocalAuthService,
+    LocalBearerIdentityResolver,
+    PasswordHasher,
+    ScryptPasswordHasher,
+)
+from vertebra.framework.auth.mfa import (
+    MemoryMFALoginChallengeStore,
+    MemoryMFAStore,
+    MFALoginService,
+    MFARequired,
+    MFAService,
+    RecoveryCodePepper,
+    TOTPMethod,
+    TOTPPolicy,
+    TOTPProvisioningGrant,
+    generate_totp_secret,
+    provisioning_uri,
+    totp_code,
+)
+from vertebra.framework.email.base import EmailConfig, EmailService
+from vertebra.framework.security._crypto import AESGCMSecretProtector, KeyRing, SecretProtectorKey
+from vertebra.framework.security._policy import (
+    Authenticated,
+    InvalidCredentials,
+    VerificationUnavailable,
+)
+from vertebra.framework.security._principal import (
+    AssuranceTrait,
+    AuthenticationEvidence,
+    CredentialRestrictions,
+    NoCredentials,
+    Principal,
+)
+from vertebra.framework.security.events import MemorySecurityEventSink
+from vertebra.framework.security.operations import (
+    LOGIN,
+    MFA_TOTP_REMOVE,
+    FixedWindowOperationRateLimiter,
+    OperationRateLimitGuard,
+    RateLimited,
+    RateLimitPolicy,
+)
+from vertebra.framework.security.revocation import (
+    MemoryAccessTokenRevocationStore,
+    RevocationUnavailable,
+)
+from vertebra.typing import MissingDependencyError
+
+_PEPPER = b"0123456789abcdef0123456789abcdef"
+_ALT_PEPPER = b"fedcba9876543210fedcba9876543210"
+_BASE_TIME = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+
+class _MutableClock:
+    def __init__(self, current: datetime = _BASE_TIME) -> None:
+        self.current = current
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, delta: timedelta) -> datetime:
+        self.current = self.current + delta
+        return self.current
+
+
+class _RecordingUsageSink:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.records: list[tuple[str, datetime]] = []
+        self.fail = fail
+
+    async def record(self, *, key_id: str, used_at: datetime) -> None:
+        if self.fail:
+            raise RuntimeError("sink down")
+        self.records.append((key_id, used_at))
+
+
+class _FailingRevocationStore:
+    def __init__(self, *, mode: str = "raise") -> None:
+        self._mode = mode
+
+    async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | RevocationUnavailable:
+        _ = (jti, subject)
+        if self._mode == "raise":
+            raise RuntimeError("redis unreachable")
+        return RevocationUnavailable(retry_after=15)
+
+
+class _FailingAPIKeyStore(MemoryAPIKeyStore):
+    async def get(self, key_id: str) -> Any:
+        _ = key_id
+        raise RuntimeError("database offline")
+
+
+def _fast_scrypt(*, n: int = 1024, r: int = 8, p: int = 1) -> ScryptPasswordHasher:
+    return ScryptPasswordHasher(n=n, r=r, p=p)
+
+
+def _req(headers: dict[str, str] | None = None) -> Request:
+    pairs = list(headers.items()) if headers else None
+    return Request.from_parts("GET", "/protected", headers=pairs)
+
+
+@pytest.mark.anyio
+async def test_purpose_token_codec_and_notification_email_bridge() -> None:
+    """Verify PurposeTokenCodec digest binding, cross-purpose rejection, and EmailService bridge."""
+    codec = PurposeTokenCodec(_PEPPER)
+    delivery = codec.issue(
+        TokenPurpose.VERIFICATION,
+        now=_BASE_TIME,
+        lifetime=timedelta(hours=1),
+        template="local.verify",
+        destination="alice@example.com",
+        return_url="https://app.example.com/verify",
+    )
+
+    assert delivery.issue.token_id.startswith("verification_")
+    assert len(delivery.issue.digest) == 32
+    assert delivery.notification.token not in repr(delivery.notification)
+    assert "<redacted>" in repr(delivery.issue)
+
+    valid_proof = codec.proof(delivery.notification.token, expected_purpose=TokenPurpose.VERIFICATION)
+    assert valid_proof is not None
+    assert valid_proof.token_id == delivery.issue.token_id
+    assert valid_proof.digest == delivery.issue.digest
+
+    assert codec.proof(delivery.notification.token, expected_purpose=TokenPurpose.RECOVERY) is None
+    assert codec.proof("not-a-valid-token", expected_purpose=TokenPurpose.VERIFICATION) is None
+    assert codec.proof(12345, expected_purpose=TokenPurpose.VERIFICATION) is None
+
+    email_msg = delivery.notification.to_email_message()
+    email_service = EmailService(EmailConfig(backend="memory", default_from="auth@example.com"))
+    receipt = await email_service.send_with_receipt(email_msg)
+    assert receipt.provider == "memory"
+    assert len(email_service.outbox) == 1
+    sent = email_service.outbox[0]
+    assert sent.to == ("alice@example.com",)
+    assert sent.from_email == "auth@example.com"
+    assert sent.subject == "Verify your account"
+    assert delivery.notification.token in sent.text_body
+    assert "https://app.example.com/verify?token=" in sent.text_body
+    assert sent.tags["template"] == "local.verify"
+
+
+@pytest.mark.anyio
+async def test_registration_modes_and_enumeration_resistance() -> None:
+    """Verify OPEN, INVITATION_ONLY, and CLOSED registration flows plus duplicate enumeration resistance."""
+    clock = _MutableClock()
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt()
+    codec = PurposeTokenCodec(_PEPPER)
+    events = MemorySecurityEventSink()
+    notifications: list[NotificationCommand] = []
+
+    async def on_notification(cmd: NotificationCommand) -> None:
+        notifications.append(cmd)
+
+    open_service = RegistrationService(
+        store,
+        hasher,
+        codec,
+        mode=RegistrationMode.OPEN,
+        events=events,
+        on_notification=on_notification,
+        clock=clock,
+    )
+
+    weak = await open_service.register("alice@example.com", "short")
+    assert isinstance(weak, PasswordPolicyDecision)
+    assert PasswordPolicyViolation.TOO_SHORT in weak.violations
+
+    first = await open_service.register("Alice@Example.com", "correct-horse-battery-staple", display_name="Alice")
+    assert isinstance(first, LifecycleAccepted)
+    assert len(notifications) == 1
+    assert notifications[0].template == "local.verify"
+
+    duplicate = await open_service.register("alice@example.com", "another-strong-password-123")
+    assert isinstance(duplicate, LifecycleAccepted)
+    assert duplicate.detail == first.detail
+    assert len(notifications) == 1
+
+    invite_service = RegistrationService(
+        store,
+        hasher,
+        codec,
+        mode=RegistrationMode.INVITATION_ONLY,
+        events=events,
+        clock=clock,
+    )
+    missing_invite = await invite_service.register("bob@example.com", "correct-horse-battery-staple")
+    assert isinstance(missing_invite, InvalidInvitation)
+
+    wrong_purpose_delivery = codec.issue(
+        TokenPurpose.RECOVERY,
+        now=clock(),
+        lifetime=timedelta(hours=1),
+        template="local.recovery",
+        destination="bob@example.com",
+    )
+    wrong_purpose = await invite_service.register(
+        "bob@example.com",
+        "correct-horse-battery-staple",
+        invitation_token=wrong_purpose_delivery.notification.token,
+    )
+    assert isinstance(wrong_purpose, InvalidInvitation)
+
+    invite_delivery = codec.issue(
+        TokenPurpose.INVITATION,
+        now=clock(),
+        lifetime=timedelta(hours=1),
+        template="local.invitation",
+        destination="bob@example.com",
+    )
+    store.add_invitation(invite_delivery.issue)
+    invited = await invite_service.register(
+        "bob@example.com",
+        "correct-horse-battery-staple",
+        invitation_token=invite_delivery.notification.token,
+    )
+    assert isinstance(invited, LifecycleAccepted)
+    replayed_invite = await invite_service.register(
+        "carol@example.com",
+        "correct-horse-battery-staple",
+        invitation_token=invite_delivery.notification.token,
+    )
+    assert isinstance(replayed_invite, InvalidInvitation)
+
+    closed_service = RegistrationService(
+        store,
+        hasher,
+        codec,
+        mode=RegistrationMode.CLOSED,
+        events=events,
+        clock=clock,
+    )
+    closed_outcome = await closed_service.register("dave@example.com", "correct-horse-battery-staple")
+    assert isinstance(closed_outcome, LifecycleRejected)
+    assert any(ev.outcome == "closed" for ev in events.events)
+
+
+@pytest.mark.anyio
+async def test_verification_recovery_and_password_change_lifecycle() -> None:
+    """Verify verification confirm/resend, recovery epoch bump + session callback, and password change."""
+    clock = _MutableClock()
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt()
+    codec = PurposeTokenCodec(_PEPPER)
+    events = MemorySecurityEventSink()
+    revoked_sessions: list[tuple[str, int]] = []
+
+    async def on_sessions_revoked(account_id: str, new_epoch: int) -> None:
+        revoked_sessions.append((account_id, new_epoch))
+
+    reg = RegistrationService(store, hasher, codec, mode=RegistrationMode.OPEN, events=events, clock=clock)
+    assert isinstance(await reg.register("alice@example.com", "initial-strong-password"), LifecycleAccepted)
+    account = await store.find_for_login("alice@example.com")
+    assert account is not None
+    assert account.verified is False
+    assert account.security_epoch == 0
+
+    verify_svc = VerificationTokenService(store, store, codec, events=events, clock=clock)
+    assert isinstance(await verify_svc.resend("unknown@example.com"), LifecycleAccepted)
+    initial_outbox = store.outbox
+    assert len(initial_outbox) == 1
+
+    assert isinstance(await verify_svc.resend("alice@example.com"), LifecycleAccepted)
+    resent_outbox = store.outbox
+    assert len(resent_outbox) == 2
+    verify_token = resent_outbox[-1].token
+
+    confirmed = await verify_svc.confirm(verify_token)
+    assert isinstance(confirmed, VerificationOutcome)
+    assert confirmed.status is VerificationStatus.CONSUMED
+    assert confirmed.account_id == account.account_id
+    reused = await verify_svc.confirm(verify_token)
+    assert isinstance(reused, VerificationOutcome)
+    assert reused.status is VerificationStatus.USED
+    updated = await store.get_by_id(account.account_id)
+    assert updated is not None and updated.verified is True
+
+    recovery_svc = RecoveryTokenService(
+        store,
+        store,
+        hasher,
+        codec,
+        events=events,
+        on_sessions_revoked=on_sessions_revoked,
+        clock=clock,
+    )
+    assert isinstance(await recovery_svc.request_recovery("nobody@example.com"), LifecycleAccepted)
+    outbox_before = len(store.outbox)
+    assert isinstance(await recovery_svc.request_recovery("alice@example.com"), LifecycleAccepted)
+    recovery_outbox = store.outbox
+    assert len(recovery_outbox) == outbox_before + 1
+    recovery_token = recovery_outbox[-1].token
+
+    reset = await recovery_svc.reset_password(recovery_token, "brand-new-strong-password")
+    assert isinstance(reset, PasswordResetOutcome)
+    assert reset.status is PasswordResetStatus.RESET
+    assert reset.security_epoch == 1
+    assert revoked_sessions == [(account.account_id, 1)]
+    replayed_reset = await recovery_svc.reset_password(recovery_token, "third-strong-password-here")
+    assert isinstance(replayed_reset, PasswordResetOutcome)
+    assert replayed_reset.status is PasswordResetStatus.USED
+
+    pw_change_svc = PasswordChangeService(
+        store,
+        hasher,
+        events=events,
+        on_sessions_revoked=on_sessions_revoked,
+        clock=clock,
+    )
+    stale_proof = PasswordReauthenticationProof(
+        account_id=account.account_id,
+        security_epoch=1,
+        authenticated_at=clock() - timedelta(minutes=4),
+        expires_at=clock() - timedelta(seconds=1),
+    )
+    assert isinstance(
+        await pw_change_svc.change(account.account_id, "fourth-strong-password-here", proof=stale_proof),
+        InvalidCredentials,
+    )
+
+    fresh_proof = PasswordReauthenticationProof(
+        account_id=account.account_id,
+        security_epoch=1,
+        authenticated_at=clock(),
+        expires_at=clock() + timedelta(minutes=5),
+    )
+    changed = await pw_change_svc.change(
+        account.account_id,
+        "fourth-strong-password-here",
+        proof=fresh_proof,
+        normalized_identifier="alice@example.com",
+    )
+    assert isinstance(changed, PasswordChangeOutcome)
+    assert changed.status is PasswordChangeStatus.CHANGED
+    assert changed.security_epoch == 2
+    assert revoked_sessions[-1] == (account.account_id, 2)
+
+
+@pytest.mark.anyio
+async def test_password_policy_scrypt_hasher_and_argon2_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PasswordPolicy checks, Scrypt dummy-hash & upgrade rehash, and Argon2 MissingDependencyError."""
+    compromised_set = {"correct-horse-battery-staple"}
+    policy = PasswordPolicy(compromised=lambda candidate: candidate in compromised_set)
+    assert PasswordPolicyViolation.TOO_SHORT in policy.check("tiny").violations
+    assert PasswordPolicyViolation.TOO_LONG in policy.check("a" * 129).violations
+    assert PasswordPolicyViolation.TOO_MANY_BYTES in policy.check("é" * 600).violations
+    assert (
+        PasswordPolicyViolation.MATCHES_IDENTIFIER
+        in policy.check("Alice@Example.com", normalized_identifier="alice@example.com").violations
+    )
+    assert PasswordPolicyViolation.COMPROMISED in policy.check("correct-horse-battery-staple").violations
+    assert policy.check("unique-long-passphrase-2026").accepted
+
+    low_cost = _fast_scrypt(n=1024, r=8, p=1)
+    encoded = await low_cost.ahash("unique-long-passphrase-2026")
+    assert encoded.startswith("$scrypt$n=1024,r=8,p=1$")
+    ok = await low_cost.averify("unique-long-passphrase-2026", encoded)
+    assert ok.verified is True
+    assert ok.replacement_hash is None
+    bad = await low_cost.averify("wrong-password-attempt", encoded)
+    assert bad.verified is False
+
+    derive_calls: list[int] = []
+    original_derive = ScryptPasswordHasher._derive
+
+    def spy_derive(password_bytes: bytes, *, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+        derive_calls.append(n)
+        return original_derive(password_bytes, salt=salt, n=n, r=r, p=p, dklen=dklen)
+
+    monkeypatch.setattr(ScryptPasswordHasher, "_derive", staticmethod(spy_derive))
+    missing_res = low_cost.verify("any-password-here", None)
+    malformed_res = low_cost.verify("any-password-here", "$not-scrypt$bad")
+    assert missing_res.verified is False
+    assert malformed_res.verified is False
+    assert derive_calls == [1024, 1024]
+    monkeypatch.undo()
+
+    upgraded = _fast_scrypt(n=2048, r=8, p=1)
+    upgraded_res = await upgraded.averify("unique-long-passphrase-2026", encoded)
+    assert upgraded_res.verified is True
+    assert upgraded_res.replacement_hash is not None
+    assert upgraded_res.replacement_hash.startswith("$scrypt$n=2048,r=8,p=1$")
+    assert "<redacted>" in repr(upgraded_res)
+
+    def missing_argon2(path: str) -> Any:
+        raise ModuleNotFoundError(f"No module named {path!r}")
+
+    monkeypatch.setattr("vertebra.framework.auth.local.import_string", missing_argon2)
+    with pytest.raises(MissingDependencyError) as exc_info:
+        Argon2PasswordHasher()
+    assert exc_info.value.package == "argon2"
+    assert exc_info.value.install_package == "argon2-cffi"
+
+
+@pytest.mark.anyio
+async def test_local_access_token_issuer_bearer_resolver_and_local_auth_service() -> None:
+    """Verify HS256 token issuance, key rotation, epoch/revocation fail-closed checks, login, logout, and plugin DI."""
+    clock = _MutableClock()
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt(n=1024)
+    account = store.add_account(
+        identifier="alice@example.com",
+        password_hash=hasher.hash("strong-password-1234"),
+        display_name="Alice",
+        verified=True,
+        security_epoch=0,
+    )
+
+    ring_v1 = KeyRing(_PEPPER)
+    issuer_v1 = LocalAccessTokenIssuer(ring_v1, issuer="https://auth.example.com", audience="api", clock=clock)
+    revocation_store = MemoryAccessTokenRevocationStore(clock=clock)
+
+    evidence = AuthenticationEvidence(
+        mechanism="mfa_login",
+        slot="mfa",
+        authenticated_at=clock(),
+        methods=frozenset({"pwd", "totp"}),
+        traits=frozenset({AssuranceTrait.USER_VERIFIED}),
+        amr=("pwd", "otp"),
+    )
+    issued = await issuer_v1.issue(account, scopes=frozenset({"read", "write"}), evidence=evidence)
+    assert isinstance(issued, LocalAccessToken)
+    assert issued.token_type == "Bearer"
+    assert "<redacted>" in repr(issued)
+
+    ring_v2 = KeyRing(_ALT_PEPPER, fallback_keys=(_PEPPER,))
+    issuer_v2 = LocalAccessTokenIssuer(ring_v2, issuer="https://auth.example.com", audience="api", clock=clock)
+    resolver = LocalBearerIdentityResolver(
+        issuer_v2,
+        store,
+        epoch_store=store,
+        revocation_store=revocation_store,
+        clock=clock,
+    )
+
+    resolved = await resolver.resolve(issued.access_token)
+    assert isinstance(resolved, Authenticated)
+    assert resolved.principal.subject == account.account_id
+    assert resolved.principal.scopes == frozenset({"read", "write"})
+    assert resolved.evidence is not None
+    assert resolved.evidence.amr == ("pwd", "otp")
+    assert AssuranceTrait.USER_VERIFIED in resolved.evidence.traits
+
+    await revocation_store.revoke(issued.jti, subject=account.account_id, expires_at=issued.expires_at)
+    assert isinstance(await resolver.resolve(issued.access_token), InvalidCredentials)
+
+    fresh_token = await issuer_v2.issue(account, evidence=evidence)
+    assert isinstance(fresh_token, LocalAccessToken)
+    assert isinstance(await resolver.resolve(fresh_token.access_token), Authenticated)
+
+    await store.bump_epoch(account.account_id)
+    assert isinstance(await resolver.resolve(fresh_token.access_token), InvalidCredentials)
+
+    reissued = await issuer_v2.issue(
+        (await store.get_by_id(account.account_id)) or account,
+        evidence=evidence,
+    )
+    assert isinstance(reissued, LocalAccessToken)
+
+    outage_raise_resolver = LocalBearerIdentityResolver(
+        issuer_v2,
+        store,
+        epoch_store=store,
+        revocation_store=_FailingRevocationStore(mode="raise"),
+        clock=clock,
+    )
+    assert isinstance(await outage_raise_resolver.resolve(reissued.access_token), VerificationUnavailable)
+
+    outage_sentinel_resolver = LocalBearerIdentityResolver(
+        issuer_v2,
+        store,
+        epoch_store=store,
+        revocation_store=_FailingRevocationStore(mode="sentinel"),
+        clock=clock,
+    )
+    sentinel_res = await outage_sentinel_resolver.resolve(reissued.access_token)
+    assert isinstance(sentinel_res, VerificationUnavailable)
+    assert sentinel_res.retry_after == 15
+
+    limiter = FixedWindowOperationRateLimiter(
+        policies={LOGIN: RateLimitPolicy(limit=2, window=timedelta(minutes=5))},
+        clock=clock,
+    )
+    rate_guard = OperationRateLimitGuard(limiter, pepper=_PEPPER, clock=clock)
+    logout_calls: list[tuple[str, str | None]] = []
+
+    async def on_logout(account_id: str, session_id: str | None) -> None:
+        logout_calls.append((account_id, session_id))
+
+    upgraded_hasher = _fast_scrypt(n=2048)
+    auth_service = LocalAuthService(
+        LocalAuthConfig(issuer="https://auth.example.com", audience="api"),
+        accounts=store,
+        credentials=store,
+        hasher=upgraded_hasher,
+        token_issuer=issuer_v2,
+        revocation_store=revocation_store,
+        rate_limits=rate_guard,
+        on_logout_session=on_logout,
+        clock=clock,
+    )
+
+    unknown = await auth_service.login("ghost@example.com", "strong-password-1234", client_key="198.51.100.1")
+    assert isinstance(unknown, InvalidCredentials)
+
+    login_token = await auth_service.login("alice@example.com", "strong-password-1234", client_key="198.51.100.1")
+    assert isinstance(login_token, LocalAccessToken)
+    state_after_login = await store.get_password_state(account.account_id)
+    assert state_after_login is not None
+    assert state_after_login.password_hash.startswith("$scrypt$n=2048,r=8,p=1$")
+
+    rate_limited = await auth_service.login("alice@example.com", "strong-password-1234", client_key="198.51.100.1")
+    assert isinstance(rate_limited, RateLimited)
+
+    await auth_service.logout(
+        account_id=account.account_id,
+        access_token_jti=login_token.jti,
+        access_token_expires_at=login_token.expires_at,
+        session_id="sess-1",
+    )
+    assert logout_calls == [(account.account_id, "sess-1")]
+    assert isinstance(await resolver.resolve(login_token.access_token), InvalidCredentials)
+
+    plugin = LocalAuthPlugin(auth_service)
+    app_config = AppConfig()
+    plugin.on_app_init(app_config)
+    assert app_config.state["local_auth"] is auth_service
+    assert LocalAuthService in app_config.dependencies
+    assert PasswordHasher in app_config.dependencies
+    assert LocalAuthConfig in app_config.dependencies
+
+
+def test_rfc6238_totp_test_vectors_and_provisioning_uri() -> None:
+    """Verify pure-stdlib RFC 6238 TOTP against official Appendix B SHA1/SHA256/SHA512 test vectors."""
+    sha1_secret = b"12345678901234567890"
+    sha256_secret = b"12345678901234567890123456789012"
+    sha512_secret = b"1234567890123456789012345678901234567890123456789012345678901234"
+
+    assert totp_code(sha1_secret, for_time=59, period=30, digits=8, algorithm="sha1") == "94287082"
+    assert totp_code(sha256_secret, for_time=59, period=30, digits=8, algorithm="sha256") == "46119246"
+    assert totp_code(sha512_secret, for_time=59, period=30, digits=8, algorithm="sha512") == "90693936"
+
+    assert totp_code(sha1_secret, for_time=1111111109, period=30, digits=8, algorithm="sha1") == "07081804"
+    assert totp_code(sha256_secret, for_time=1111111109, period=30, digits=8, algorithm="sha256") == "68084774"
+    assert totp_code(sha512_secret, for_time=1111111109, period=30, digits=8, algorithm="sha512") == "25091201"
+
+    assert totp_code(sha1_secret, for_time=1234567890, period=30, digits=8, algorithm="sha1") == "89005924"
+    assert totp_code(sha256_secret, for_time=1234567890, period=30, digits=8, algorithm="sha256") == "91819424"
+    assert totp_code(sha512_secret, for_time=1234567890, period=30, digits=8, algorithm="sha512") == "93441116"
+
+    b32_secret = base64.b32encode(sha1_secret).decode("ascii").rstrip("=")
+    assert totp_code(b32_secret, for_time=59, period=30, digits=8, algorithm="sha1") == "94287082"
+
+    generated = generate_totp_secret()
+    uri = provisioning_uri(generated, account_name="alice@example.com", issuer="Vertebra")
+    assert uri.startswith("otpauth://totp/Vertebra:alice%40example.com?")
+    query = parse_qs(urlsplit(uri).query)
+    assert query["secret"] == [generated]
+    assert query["issuer"] == ["Vertebra"]
+    assert query["digits"] == ["6"]
+    assert query["period"] == ["30"]
+
+
+@pytest.mark.anyio
+async def test_mfa_service_replay_protection_recovery_codes_and_mfa_login_flow() -> None:
+    """Verify TOTP enroll/confirm/verify replay rejection, recovery code single-use & replace, and 2-step MFA login."""
+    clock = _MutableClock()
+    mfa_store = MemoryMFAStore()
+    account_store = MemoryAccountStore()
+    protector = AESGCMSecretProtector(SecretProtectorKey(key_version="k1", key=_PEPPER))
+    events = MemorySecurityEventSink()
+    recovery_pepper = RecoveryCodePepper(key_version="v1", key=_ALT_PEPPER)
+
+    mfa_service = MFAService(
+        mfa_store,
+        protector,
+        policy=TOTPPolicy(issuer="Vertebra", digits=6, period=30, algorithm="sha1", skew_steps=1),
+        recovery_peppers=(recovery_pepper,),
+        recovery_code_count=4,
+        login_methods=account_store,
+        events=events,
+        clock=clock,
+    )
+
+    account = account_store.add_account(
+        identifier="alice@example.com",
+        password_hash=_fast_scrypt().hash("strong-password-1234"),
+        verified=True,
+    )
+
+    grant = await mfa_service.enroll_totp(account.account_id, account_name="alice@example.com")
+    assert isinstance(grant, TOTPProvisioningGrant)
+    assert grant.provisioning_uri not in repr(grant)
+    secret = parse_qs(urlsplit(grant.provisioning_uri).query)["secret"][0]
+
+    assert isinstance(
+        await mfa_service.confirm_totp_enrollment(account.account_id, grant.enrollment_id, "000000"),
+        InvalidCredentials,
+    )
+    enroll_code = totp_code(secret, for_time=clock())
+    method = await mfa_service.confirm_totp_enrollment(account.account_id, grant.enrollment_id, enroll_code)
+    assert isinstance(method, TOTPMethod)
+
+    replay_same_step = await mfa_service.verify_totp(account.account_id, enroll_code, method_id=method.method_id)
+    assert isinstance(replay_same_step, InvalidCredentials)
+
+    clock.advance(timedelta(seconds=30))
+    next_code = totp_code(secret, for_time=clock())
+    verified = await mfa_service.verify_totp(account.account_id, next_code, method_id=method.method_id)
+    assert isinstance(verified, AuthenticationEvidence)
+    assert AssuranceTrait.USER_VERIFIED in verified.traits
+    assert isinstance(
+        await mfa_service.verify_totp(account.account_id, next_code, method_id=method.method_id),
+        InvalidCredentials,
+    )
+    assert isinstance(
+        await mfa_service.verify_totp(account.account_id, enroll_code, method_id=method.method_id),
+        InvalidCredentials,
+    )
+
+    recovery_grant = await mfa_service.generate_recovery_codes(account.account_id)
+    assert not isinstance(recovery_grant, VerificationUnavailable)
+    assert len(recovery_grant.codes) == 4
+    assert recovery_grant.codes[0] not in repr(recovery_grant)
+
+    first_code = recovery_grant.codes[0]
+    consumed = await mfa_service.consume_recovery_code(account.account_id, first_code)
+    assert isinstance(consumed, AuthenticationEvidence)
+    assert isinstance(await mfa_service.consume_recovery_code(account.account_id, first_code), InvalidCredentials)
+
+    replaced = await mfa_service.replace_recovery_codes(account.account_id)
+    assert not isinstance(replaced, VerificationUnavailable)
+    assert isinstance(
+        await mfa_service.consume_recovery_code(account.account_id, recovery_grant.codes[1]),
+        InvalidCredentials,
+    )
+
+    challenge_store = MemoryMFALoginChallengeStore()
+    mfa_login = MFALoginService(challenge_store, mfa_service, pepper=_PEPPER, events=events, clock=clock)
+
+    mfa_required = await mfa_login.create_challenge(account, client_key="198.51.100.10")
+    assert isinstance(mfa_required, MFARequired)
+    assert mfa_required.challenge not in repr(mfa_required)
+    assert method.method_id in mfa_required.totp_method_ids
+
+    clock.advance(timedelta(seconds=30))
+    login_totp = totp_code(secret, for_time=clock())
+    login_evidence = await mfa_login.complete_challenge(
+        mfa_required.challenge,
+        account_id=account.account_id,
+        security_epoch=account.security_epoch,
+        method="totp",
+        code=login_totp,
+        client_key="198.51.100.10",
+    )
+    assert isinstance(login_evidence, AuthenticationEvidence)
+    assert AssuranceTrait.USER_VERIFIED in login_evidence.traits
+    assert login_evidence.amr == ("pwd", "otp")
+
+    assert isinstance(
+        await mfa_login.complete_challenge(
+            mfa_required.challenge,
+            account_id=account.account_id,
+            security_epoch=account.security_epoch,
+            method="totp",
+            code=login_totp,
+            client_key="198.51.100.10",
+        ),
+        InvalidCredentials,
+    )
+
+    mfa_required_recovery = await mfa_login.create_challenge(account, client_key="198.51.100.10")
+    assert isinstance(mfa_required_recovery, MFARequired)
+    recovery_evidence = await mfa_login.complete_challenge(
+        mfa_required_recovery.challenge,
+        account_id=account.account_id,
+        security_epoch=account.security_epoch,
+        method="recovery-code",
+        code=replaced.codes[0],
+        client_key="198.51.100.10",
+    )
+    assert isinstance(recovery_evidence, AuthenticationEvidence)
+    assert AssuranceTrait.USER_VERIFIED in recovery_evidence.traits
+    assert recovery_evidence.amr == ("pwd", "otp")
+
+    removed = await mfa_service.remove_totp_method(account.account_id, method.method_id, require_remaining=True)
+    assert not isinstance(removed, VerificationUnavailable)
+    assert removed.status is RevokeLoginMethodStatus.REVOKED
+    assert any(ev.operation == MFA_TOTP_REMOVE for ev in events.events)
+
+
+@pytest.mark.anyio
+async def test_api_key_lifecycle_usage_buffer_and_authentication_mechanism() -> None:
+    """Verify APIKeyService issue/verify/rotate-with-overlap/revoke, BufferedAPIKeyUsage, and mechanism."""
+    clock = _MutableClock()
+    store = MemoryAPIKeyStore()
+    usage_sink = _RecordingUsageSink()
+    events = MemorySecurityEventSink()
+
+    codec = APIKeyCodec(_PEPPER, prefix="vtb")
+    restrictions = CredentialRestrictions(scopes=frozenset({"orders:read"}))
+    config = APIKeyConfig(
+        store=store,
+        pepper=_PEPPER,
+        prefix="vtb",
+        header_name="X-API-Key",
+        accept_authorization_bearer=True,
+        usage_sink=usage_sink,
+        usage_write_interval=timedelta(minutes=5),
+        usage_buffer_capacity=2,
+    )
+    service = APIKeyService(config, clock=clock, events=events)
+
+    issued = await service.issue(
+        subject_id="svc-billing",
+        restrictions=restrictions,
+        expires_at=clock() + timedelta(hours=1),
+    )
+    assert issued.value.startswith(f"vtb_{issued.key_id}_")
+    assert len(issued.key_id) == 16
+    assert len(issued.value.removeprefix(f"vtb_{issued.key_id}_")) == 43
+    assert issued.value not in repr(issued)
+    assert issued.value not in str(issued)
+    assert codec.proof(issued.value) is not None
+
+    verified = await service.verify(issued.value)
+    assert isinstance(verified, tuple)
+    claims, record = verified
+    assert claims.subject_id == "svc-billing"
+    assert claims.restrictions == restrictions
+    assert record.key_id == issued.key_id
+
+    assert await service.flush_usage() == 1
+    assert usage_sink.records == [(issued.key_id, _BASE_TIME)]
+
+    clock.advance(timedelta(minutes=1))
+    assert isinstance(await service.verify(issued.value), tuple)
+    assert await service.flush_usage() == 0
+    clock.advance(timedelta(minutes=5))
+    assert isinstance(await service.verify(issued.value), tuple)
+    assert await service.flush_usage() == 1
+    assert len(usage_sink.records) == 2
+
+    rotated = await service.rotate(
+        current_key_id=issued.key_id,
+        subject_id="svc-billing",
+        restrictions=restrictions,
+        expires_at=clock() + timedelta(hours=2),
+        overlap=timedelta(minutes=10),
+    )
+    assert rotated.key_id != issued.key_id
+    assert isinstance(await service.verify(issued.value), tuple)
+    assert isinstance(await service.verify(rotated.value), tuple)
+
+    clock.advance(timedelta(minutes=11))
+    assert isinstance(await service.verify(issued.value), InvalidCredentials)
+    assert isinstance(await service.verify(rotated.value), tuple)
+
+    mechanism = create_api_key_mechanism(service)
+    assert mechanism.header_credential is True
+    assert mechanism.session_capable is False
+    assert mechanism.security_scheme == {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+    assert mechanism.security_scheme_in == "header"
+
+    assert isinstance(await mechanism.authenticate(_req()), NoCredentials)
+    assert isinstance(await mechanism.authenticate(_req({"X-API-Key": "vtb_invalid"})), InvalidCredentials)
+
+    auth_header_res = await mechanism.authenticate(_req({"X-API-Key": rotated.value}))
+    assert isinstance(auth_header_res, Authenticated)
+    assert isinstance(auth_header_res.principal, Principal)
+    assert auth_header_res.principal.subject == "svc-billing"
+    assert auth_header_res.restrictions == (restrictions,)
+
+    auth_bearer_res = await mechanism.authenticate(_req({"Authorization": f"Bearer {rotated.value}"}))
+    assert isinstance(auth_bearer_res, Authenticated)
+    assert auth_bearer_res.principal.subject == "svc-billing"
+
+    await service.revoke(rotated.key_id)
+    assert isinstance(await mechanism.authenticate(_req({"X-API-Key": rotated.value})), InvalidCredentials)
+
+    failing_usage = BufferedAPIKeyUsage(_RecordingUsageSink(fail=True), interval=timedelta(minutes=1), capacity=1)
+    failing_usage.observe("k1", clock())
+    failing_usage.observe("k2", clock())
+    assert failing_usage.pending_count == 1
+    assert await failing_usage.flush(force=True) == 0
+
+    failing_service = APIKeyService(APIKeyConfig(store=_FailingAPIKeyStore(), pepper=_PEPPER), clock=clock)
+    failing_mech = create_api_key_mechanism(failing_service)
+    assert isinstance(await failing_mech.authenticate(_req({"X-API-Key": rotated.value})), VerificationUnavailable)
