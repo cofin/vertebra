@@ -1,6 +1,6 @@
-"""Import-boundary, engine-purity, and repository source-scanner tests for `vertebra.db`.
+"""Import-boundary, engine-purity, and architecture gate tests for `vertebra.db`.
 
-Section 1 contains kept import-boundary and permanent architecture gates:
+Covers:
 - capability export lazy-root and upward-import boundary gate
 - `vertebra.db` AST upward-import boundary gate
 - generic `vertebra.db` engine-purity gate and negative/positive verifier cases
@@ -10,10 +10,6 @@ Section 1 contains kept import-boundary and permanent architecture gates:
 - Cargo manifest wheel-isolation gate (`vertebra-py` and `vertebra-db`)
 - Oracle Rust crate zero-`dbapi` reference gate
 - DuckDB adapter module zero-`to_thread` and zero-legacy-import gate
-
-Section 2 contains PA-26 candidate style and tombstone scanners:
-- `test_zero_type_ignore_override_annotations_in_db_drivers`
-- `test_vertebra_drivers_directory_removed`
 """
 
 from __future__ import annotations
@@ -494,20 +490,3 @@ def test_duckdb_adapter_modules_have_no_thread_offload_or_legacy_imports(
     assert "sqlite3" not in imported_from
     assert "duckdb" not in imported_from
     assert "to_thread" not in attr_calls
-
-
-def test_zero_type_ignore_override_annotations_in_db_drivers() -> None:
-    """PA-26 style scanner: verify zero `# type: ignore[override]` annotations remain in vertebra/db/driver and adapters."""
-    repo_root = Path(__file__).resolve().parents[5]
-    db_root = repo_root / "src/py/vertebra/db"
-    forbidden = f"{chr(35)} type: ignore[override]"
-    targets = [*sorted((db_root / "driver").glob("*.py")), *sorted((db_root / "adapters").glob("*/driver.py"))]
-    assert targets
-    offenders = [str(path.relative_to(repo_root)) for path in targets if forbidden in path.read_text(encoding="utf-8")]
-    assert offenders == []
-
-
-def test_vertebra_drivers_directory_removed() -> None:
-    """PA-26 tombstone scanner: verify empty legacy src/py/vertebra/drivers directory has been deleted."""
-    drivers_dir = Path(__file__).resolve().parents[3] / "vertebra" / "drivers"
-    assert not drivers_dir.exists()
