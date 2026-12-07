@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 import msgspec
 
+from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.server._asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
 
 __all__ = (
@@ -67,6 +68,8 @@ class AsgiWebSocketTarget(msgspec.Struct, frozen=True):
     app: Any
     root_path: str = ""
     lifespan_state: Mapping[str, Any] | None = None
+    ws_security_config: WebSocketSecurityConfig | None = None
+    ws_route_name: str | None = None
 
 
 class AsgiWebSocketRequest(msgspec.Struct, frozen=True):
@@ -100,6 +103,8 @@ class AsgiWebSocketRegistry:
         "_submit_rejection",
         "_submit_stream",
         "_tasks",
+        "_ws_route_name",
+        "_ws_security_config",
     )
 
     def __init__(
@@ -111,6 +116,8 @@ class AsgiWebSocketRegistry:
         submit_rejection: SubmitRejectionFn,
         submit_stream: SubmitStreamFn,
         max_message_bytes: int = _MAX_PENDING_CLIENT_BYTES,
+        ws_security_config: WebSocketSecurityConfig | None = None,
+        ws_route_name: str | None = None,
     ) -> None:
         """Initialize the registry with ASGI targets and transport response callbacks."""
         self._root_target = root_target
@@ -125,6 +132,8 @@ class AsgiWebSocketRegistry:
         self._submit_rejection = submit_rejection
         self._submit_stream = submit_stream
         self._max_message_bytes = max_message_bytes
+        self._ws_security_config = ws_security_config
+        self._ws_route_name = ws_route_name
         self._sessions: dict[int, _ActiveSession] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -195,8 +204,32 @@ class AsgiWebSocketRegistry:
             self._submit_rejection(req.request_id, 404, [], b"Not Found")
             return
         target, decoded_path, scoped_raw_path, root_path = resolved
+        security_config = (
+            target.ws_security_config if target.ws_security_config is not None else self._ws_security_config
+        )
+        authorization = None
+        if security_config is not None:
+            route_name = target.ws_route_name or self._ws_route_name or decoded_path
+            handshake = await extract_websocket_handshake(
+                req.headers,
+                req.raw_query,
+                security_config,
+                route_name=route_name,
+            )
+            if not handshake.authorized:
+                close_code = (
+                    handshake.close_code
+                    if handshake.close_code is not None
+                    else security_config.close_codes.unauthenticated
+                )
+                self._emit_security_close(req.request_id, close_code, handshake.reason or "")
+                return
+            authorization = handshake.authorization
         http_version = "2" if req.http_version.startswith("2") else "1.1"
         subprotocols = _extract_subprotocols(req.headers)
+        state = dict(target.lifespan_state) if target.lifespan_state else {}
+        if authorization is not None:
+            state["websocket_authorization"] = authorization
         scope: dict[str, Any] = {
             "type": "websocket",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -210,7 +243,7 @@ class AsgiWebSocketRegistry:
             "client": req.client if req.client is not None else ("127.0.0.1", 0),
             "server": (server_host, server_port),
             "subprotocols": subprotocols,
-            "state": dict(target.lifespan_state) if target.lifespan_state else {},
+            "state": state,
             "extensions": {"websocket.http.response": {}},
         }
         loop = asyncio.get_running_loop()
@@ -353,6 +386,26 @@ class AsgiWebSocketRegistry:
             if not sent_final:
                 with suppress(ConnectionResetError, RuntimeError):
                     self._submit_stream(session.open_request_id, 0, FLAG_FINAL, None, b"")
+
+    def _emit_security_close(self, request_id: int, code: int, reason: str) -> None:
+        """Close a rejected WebSocket handshake stream immediately with the configured close code."""
+        reason_bytes = reason.encode("utf-8")[:123]
+        record = _OUT_CLOSE_HEADER_STRUCT.pack(OUT_CLOSE, code, len(reason_bytes)) + reason_bytes
+        with suppress(ConnectionResetError):
+            self._submit_stream(
+                request_id,
+                101,
+                FLAG_HEADERS_SENT | FLAG_STREAMING,
+                [],
+                b"",
+            )
+            self._submit_stream(
+                request_id,
+                0,
+                FLAG_STREAMING | FLAG_FINAL,
+                None,
+                record,
+            )
 
     def _emit_data_chunks(self, open_request_id: int, kind: int, data: bytes) -> bool:
         """Encode and submit one outbound text or binary WebSocket message in bounded chunks."""

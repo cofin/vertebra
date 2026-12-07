@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import math
 import re
@@ -21,6 +22,12 @@ from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
 from vertebra.framework.live import LiveStateRoom, StateOpcode
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
+from vertebra.framework.security.websocket import (
+    WebSocketCloseCodes,
+    WebSocketConnectTokenUnavailableError,
+    WebSocketSecurityConfig,
+    validate_websocket_origin,
+)
 from vertebra.server._channels import pubsub_publish
 from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
@@ -51,6 +58,7 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     browser_origins: tuple[str, ...] = ()
     dev_origins: tuple[str, ...] = ()
+    allowed_native_origins: tuple[str, ...] = ()
     tauri: bool = False
     tauri_http: bool = False
     tauri_https: bool = False
@@ -58,11 +66,13 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allow_credentials: bool = False
 
     def __post_init__(self) -> None:
-        """Validate explicitly configured browser and loopback development origins."""
+        """Validate explicitly configured browser, loopback development, and custom-scheme native origins."""
         for origin in self.browser_origins:
             self._validate_web_origin(origin, allow_loopback=False)
         for origin in self.dev_origins:
             self._validate_web_origin(origin, allow_loopback=True)
+        for origin in self.allowed_native_origins:
+            validate_websocket_origin(origin, native=True)
         if len(set(self.origins)) != len(self.origins):
             raise ValueError("WebView origins must be unique")
 
@@ -75,7 +85,12 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             (self.tauri_https, "https://tauri.localhost"),
             (self.capacitor, "capacitor://localhost"),
         )
-        return (*self.browser_origins, *self.dev_origins, *(origin for enabled, origin in selected if enabled))
+        return (
+            *self.browser_origins,
+            *self.dev_origins,
+            *(origin for enabled, origin in selected if enabled),
+            *self.allowed_native_origins,
+        )
 
     def cors(
         self,
@@ -112,10 +127,11 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class RealtimeSession(msgspec.Struct, frozen=True, gc=False):
-    """A verified principal and the absolute expiry of their session."""
+    """A verified principal, the absolute expiry of their session, and an optional security epoch."""
 
     principal: Principal
     expires_at: float
+    security_epoch: int | None = None
 
     def __repr__(self) -> str:
         """Omit credentials and identity data from diagnostics."""
@@ -214,6 +230,9 @@ class LiveStateTicketMount:
         clock: Callable[[], float] = time.time,
         store: RealtimeTicketStore | None = None,
         max_pending: int = 4096,
+        current_security_epoch: _SecurityEpochLookup | None = None,
+        close_codes: WebSocketCloseCodes | None = None,
+        ws_security_config: WebSocketSecurityConfig | None = None,
     ) -> None:
         """Configure verified credential and room policies and an optional room publication stream.
 
@@ -231,6 +250,9 @@ class LiveStateTicketMount:
             clock: Unix time source.
             store: Ticket grants for the ASGI WebSocket path; defaults to a worker-local store.
             max_pending: Bound on outstanding tickets in the default store and the ingress store.
+            current_security_epoch: Optional hook returning the authoritative security epoch for a subject.
+            close_codes: Optional WebSocket close code policy for auth/authz/unavailable disconnects.
+            ws_security_config: Optional WebSocketSecurityConfig supplying epoch lookup and close codes.
 
         Raises:
             ValueError: When a policy value is out of range.
@@ -264,6 +286,16 @@ class LiveStateTicketMount:
         self._recheck_seconds = recheck_seconds
         self._allow_insecure_loopback = allow_insecure_loopback
         self._clock = clock
+        self._current_security_epoch: _SecurityEpochLookup | None = (
+            current_security_epoch
+            if current_security_epoch is not None
+            else (ws_security_config.current_security_epoch if ws_security_config is not None else None)
+        )
+        self._close_codes: WebSocketCloseCodes | None = (
+            close_codes
+            if close_codes is not None
+            else (ws_security_config.close_codes if ws_security_config is not None else None)
+        )
 
     async def __call__(self, scope: _Message, receive: _Receive, send: _Send) -> None:
         """Serve ASGI lifespan, ticket POST/preflight, and pre-upgrade WebSocket authorization."""
@@ -359,6 +391,9 @@ class LiveStateTicketMount:
             )
         if realtime_session is None or not _active(realtime_session, self._clock()):
             return 401
+        epoch_status = await self._check_security_epoch(realtime_session)
+        if epoch_status is not None:
+            return epoch_status
         context = SecurityContext(principal=realtime_session.principal, client_ip=client_ip, headers=upgrade.fields)
         room = await self._authorized_room(context, topic)
         if room is None or not _active(realtime_session, self._clock()):
@@ -386,10 +421,12 @@ class LiveStateTicketMount:
         return direct, publications
 
     async def recheck_socket(self, socket: RoomSocket) -> bool:
-        """Return whether the session is active and the resolver still grants a room with the same channel."""
-        return _active(socket.session, self._clock()) and _same_room(
-            socket.room, await self._authorized_room(socket.context, socket.topic)
-        )
+        """Return whether the session is active, matches epoch, and still grants a room with the same channel."""
+        if not _active(socket.session, self._clock()):
+            return False
+        if await self._check_security_epoch(socket.session) is not None:
+            return False
+        return _same_room(socket.room, await self._authorized_room(socket.context, socket.topic))
 
     def room_topic(self, socket: RoomSocket) -> str:
         """Return the private ingress pub/sub topic of the socket's room.
@@ -506,7 +543,7 @@ class LiveStateTicketMount:
             or not self._secure(scope)
             or (origin is not None and origin not in self._origins)
         ):
-            await _deny(scope, send, 403)
+            await _deny(scope, send, 403, close_codes=self._close_codes)
             return
         offered = scope.get("subprotocols", ())
         tickets = [item.removeprefix(_TICKET_PREFIX) for item in offered if item.startswith(_TICKET_PREFIX)]
@@ -514,7 +551,7 @@ class LiveStateTicketMount:
         session = None
         if tickets:
             if origin is None or protocol is None or len(tickets) != 1 or not _TICKET.fullmatch(tickets[0]):
-                await _deny(scope, send, 403)
+                await _deny(scope, send, 403, close_codes=self._close_codes)
                 return
             grant = await self._store.consume(
                 _digest(tickets[0]), audience=self._audience, mount=root, origin=origin, topic=topic, now=self._clock()
@@ -527,24 +564,33 @@ class LiveStateTicketMount:
                 _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
             )
         if session is None or not _active(session, self._clock()):
-            await _deny(scope, send, 401)
+            await _deny(scope, send, 401, close_codes=self._close_codes)
+            return
+        epoch_status = await self._check_security_epoch(session)
+        if epoch_status is not None:
+            await _deny(scope, send, epoch_status, close_codes=self._close_codes)
             return
         context = _context(session, upgrade.fields, scope)
         room = await self._authorized_room(context, topic)
         if room is None or not _active(session, self._clock()):
-            await _deny(scope, send, 403)
+            await _deny(scope, send, 403, close_codes=self._close_codes)
             return
         await send({"type": "websocket.accept", "subprotocol": protocol})
-        revoked = False
+        revoked_status: int | None = None
         with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
             async with anyio.create_task_group() as tasks:
 
                 async def watch_authority() -> None:
-                    nonlocal revoked
+                    nonlocal revoked_status
                     while True:
                         await anyio.sleep(self._recheck_seconds)
+                        recheck_epoch = await self._check_security_epoch(session)
+                        if recheck_epoch is not None:
+                            revoked_status = recheck_epoch
+                            tasks.cancel_scope.cancel()
+                            return
                         if not _same_room(room, await self._authorized_room(context, topic)):
-                            revoked = True
+                            revoked_status = 403
                             tasks.cancel_scope.cancel()
                             return
 
@@ -555,8 +601,10 @@ class LiveStateTicketMount:
                     await self._handle_frames(room, receive, send)
                 finally:
                     tasks.cancel_scope.cancel()
-        if revoked or validity.cancelled_caught:
-            await send({"type": "websocket.close", "code": 1008})
+        if revoked_status is not None:
+            await send({"type": "websocket.close", "code": _status_to_close_code(revoked_status, self._close_codes)})
+        elif validity.cancelled_caught:
+            await send({"type": "websocket.close", "code": _status_to_close_code(401, self._close_codes)})
 
     async def _handle_frames(self, room: LiveStateRoom, receive: _Receive, send: _Send) -> None:
         while True:
@@ -580,6 +628,17 @@ class LiveStateTicketMount:
         if self._subscribe is not None:
             async for payload in self._subscribe(room):
                 await send({"type": "websocket.send", "bytes": payload})
+
+    async def _check_security_epoch(self, session: RealtimeSession) -> int | None:
+        if self._current_security_epoch is None or session.security_epoch is None:
+            return None
+        try:
+            current_epoch = await _resolve_security_epoch(self._current_security_epoch, session.principal.subject)
+        except WebSocketConnectTokenUnavailableError:
+            return 503
+        if current_epoch is None or current_epoch != session.security_epoch:
+            return 401
+        return None
 
     async def _authorized_room(self, context: SecurityContext, topic: str) -> LiveStateRoom | None:
         try:
@@ -668,6 +727,7 @@ type _Receive = Callable[[], Awaitable[_Message]]
 type _Send = Callable[[_Message], Awaitable[None]]
 type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
 type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
+type _SecurityEpochLookup = Callable[[str], Awaitable[int | None] | int | None]
 
 
 class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_fields=True):
@@ -797,11 +857,45 @@ async def _response(send: _Send, status: int, headers: list[tuple[str, str]], bo
     await send({"type": "http.response.body", "body": body})
 
 
-async def _deny(scope: _Message, send: _Send, status: int) -> None:
+async def _resolve_security_epoch(lookup: _SecurityEpochLookup, subject: str) -> int | None:
+    try:
+        result = lookup(subject)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:
+        msg = "LiveState security epoch lookup failed"
+        raise WebSocketConnectTokenUnavailableError(msg) from exc
+    if result is None:
+        return None
+    if result.__class__ is not int or result < 0:
+        msg = "LiveState security epoch lookup returned invalid value"
+        raise WebSocketConnectTokenUnavailableError(msg)
+    return result
+
+
+def _status_to_close_code(status: int, close_codes: WebSocketCloseCodes | None) -> int:
+    if close_codes is None:
+        return 1008
+    if status == 401:
+        return close_codes.unauthenticated
+    if status == 403:
+        return close_codes.unauthorized
+    if status == 503:
+        return close_codes.verification_unavailable
+    return 1008
+
+
+async def _deny(
+    scope: _Message,
+    send: _Send,
+    status: int,
+    *,
+    close_codes: WebSocketCloseCodes | None = None,
+) -> None:
     if "websocket.http.response" in scope.get("extensions", {}):
         await send(
             {"type": "websocket.http.response.start", "status": status, "headers": [(b"cache-control", b"no-store")]}
         )
         await send({"type": "websocket.http.response.body", "body": b""})
     else:
-        await send({"type": "websocket.close", "code": 1008})
+        await send({"type": "websocket.close", "code": _status_to_close_code(status, close_codes)})
