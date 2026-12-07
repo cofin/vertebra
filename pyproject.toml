@@ -331,7 +331,7 @@ docstring-code-line-length = 60
 exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "TID251", "D418"]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251", "D418", "S307"]
 ignore = ["E501"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
@@ -344,7 +344,8 @@ ignore = ["E501"]
 "src/py/vertebra/utils/module_loader.py" = ["TID251"]
 "src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
-"src/py/tests/**" = ["TID251"]
+"src/py/vertebra/framework/di/_core.py" = ["S307"]
+"src/py/tests/**" = ["TID251", "S307"]
 "tools/**" = ["TID251"]
 
 [tool.ruff.lint.isort]

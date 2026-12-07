@@ -10,7 +10,6 @@ Section 1 holds permanent import-boundary gates that no lint rule replaces:
 Section 2 holds source scanners scheduled for chapter-12 lint replacement:
 - function-scoped imports across scanned subtrees (``PLC0415``)
 - function-scoped imports in Litestar queues ``config.py`` (``PLC0415``)
-- ``eval`` calls in ``vertebra.agent.core.schema`` (``S307``)
 """
 
 from __future__ import annotations
@@ -132,18 +131,6 @@ def test_queues_config_has_no_function_scoped_imports() -> None:
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     nested_imports.append(ast.dump(child))
     assert nested_imports == []
-
-
-def test_agent_schema_module_has_no_eval_calls() -> None:
-    """Verify src/py/vertebra/agent/core/schema.py contains zero eval() calls."""
-    schema_path = _REPO_ROOT / "src/py/vertebra/agent/core/schema.py"
-    source_tree = ast.parse(schema_path.read_text(encoding="utf-8"), filename=str(schema_path))
-    eval_calls = [
-        node
-        for node in ast.walk(source_tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "eval"
-    ]
-    assert eval_calls == []
 
 
 def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
