@@ -47,6 +47,19 @@ OK := $(shell printf "$(GREEN)✓$(NC)")
 WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
+EXTENSIONS := bundler storage mysql bigquery mssql spanner duckdb oracle postgres sqlite redis valkey
+STUBTEST_MODULES := vertebra._vertebra $(addprefix vertebra._,$(EXTENSIONS))
+WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
+DEV_EXT_FLAGS_mysql := --features test-server
+PY_LINT_PATHS := src/py/vertebra src/py/tests tools docs/examples
+PY_TYPE_PATHS := src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/docs tools/benchmarks docs/examples
+NAME ?= pre-cleanup
+BASELINE ?= pre-cleanup
+
+define _NL
+
+
+endef
 
 .PHONY: help
 help:                                               ## Display this help text for Makefile
@@ -129,7 +142,7 @@ upgrade: setup-env                                  ## Upgrade all dependencies 
 	@echo "${INFO} Upgrading TS dependencies (bun)..."
 	@(cd src/ts/vertebra-client && bun update)
 	@echo "${INFO} Upgrading CI hooks (pre-commit)..."
-	@uv run pre-commit autoupdate
+	@uv run --no-sync pre-commit autoupdate
 	@echo "${OK} All dependencies upgraded"
 
 
@@ -156,27 +169,16 @@ ts-test:                                            ## Run TS unit tests
 .PHONY: ts-lint
 ts-lint:                                            ## Lint TS package with auto-fixes
 	@echo "${INFO} Linting TS package (Biome)..."
-	@cd src/ts/vertebra-client && bunx biome check --write --unsafe .
+	@cd src/ts/vertebra-client && bun run lint:fix
 	@echo "${OK} TS lint complete"
 
 .PHONY: dev
 dev:                                                ## Install native extensions in debug mode for development
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@rm -f "$(CARGO_TARGET_DIR)/release/vertebra-server"
-	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$$(realpath "$(PYO3_PYTHON)")",) cargo build --workspace --exclude vertebra-py --exclude vertebra-bundler --exclude vertebra-storage --exclude vertebra-mysql --exclude vertebra-bigquery --exclude vertebra-mssql --exclude vertebra-spanner --exclude vertebra-duckdb --exclude vertebra-oracle --exclude vertebra-postgres --exclude vertebra-sqlite --exclude vertebra-redis --exclude vertebra-valkey)
-	@uv run maturin develop --uv
-	@uv run maturin develop --uv -m src/rs/vertebra-bundler/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-storage/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-mysql/Cargo.toml --features test-server
-	@uv run maturin develop --uv -m src/rs/vertebra-bigquery/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-mssql/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-spanner/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-duckdb/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-oracle/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-postgres/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-sqlite/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-redis/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-valkey/Cargo.toml
+	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$$(realpath "$(PYO3_PYTHON)")",) cargo build --workspace $(WORKSPACE_EXCLUDES))
+	@uv run --no-sync maturin develop --uv
+	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(ext)/Cargo.toml$(if $(DEV_EXT_FLAGS_$(ext)), $(DEV_EXT_FLAGS_$(ext)))$(_NL))
 
 # =============================================================================
 # Build
@@ -184,20 +186,9 @@ dev:                                                ## Install native extensions
 .PHONY: build
 build: ts-build                                     ## Build optimized release binaries + native extension + TS client
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$(PYO3_PYTHON)",) cargo build --workspace --exclude vertebra-py --exclude vertebra-bundler --exclude vertebra-storage --exclude vertebra-mysql --exclude vertebra-bigquery --exclude vertebra-mssql --exclude vertebra-spanner --exclude vertebra-duckdb --exclude vertebra-oracle --exclude vertebra-postgres --exclude vertebra-sqlite --exclude vertebra-redis --exclude vertebra-valkey --release --features vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3)
-	@uv run maturin develop --uv -r
-	@uv run maturin develop --uv -r -m src/rs/vertebra-bundler/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-storage/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-mysql/Cargo.toml --features test-server
-	@uv run maturin develop --uv -r -m src/rs/vertebra-bigquery/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-mssql/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-spanner/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-duckdb/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-oracle/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-postgres/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-sqlite/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-redis/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-valkey/Cargo.toml
+	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$(PYO3_PYTHON)",) cargo build --workspace $(WORKSPACE_EXCLUDES) --release --features vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3)
+	@uv run --no-sync maturin develop --uv -r
+	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -r -m src/rs/vertebra-$(ext)/Cargo.toml$(_NL))
 	@uv build
 	@echo "${OK} Build complete"
 
@@ -205,9 +196,9 @@ build: ts-build                                     ## Build optimized release b
 build-pgo: ts-build                                 ## Build PGO-optimized release server and PyO3 extensions (two-phase or PROFDATA=<path>)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@if [ -n "$${PROFDATA:-}" ]; then \
-		uv run python -m tools.pgo.rust_pgo --profdata "$$PROFDATA" --use-existing; \
+		uv run --no-sync python -m tools.pgo.rust_pgo --profdata "$$PROFDATA" --use-existing; \
 	else \
-		uv run python -m tools.pgo.rust_pgo; \
+		uv run --no-sync python -m tools.pgo.rust_pgo; \
 	fi
 	@echo "${OK} PGO build complete"
 
@@ -240,30 +231,30 @@ rs-test:                                            ## Run Rust tests (all featu
 	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 	echo "${OK} Rust tests passed"
 
+.PHONY: _dev-and-stubtest
+_dev-and-stubtest: dev
+	@$(MAKE) stubtest
+
 .PHONY: py-test
-py-test: dev                                        ## Run Python tests
-	@uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
+py-test: _dev-and-stubtest                          ## Run Python tests
 	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -v
 	@echo "${OK} Python tests passed"
 
 .PHONY: stubtest
 stubtest:                                           ## Check native extension .pyi stubs against already-built extensions
-	@uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in ("vertebra._vertebra", "vertebra._bundler", "vertebra._storage", "vertebra._mysql", "vertebra._bigquery", "vertebra._mssql", "vertebra._spanner", "vertebra._duckdb", "vertebra._oracle", "vertebra._postgres", "vertebra._sqlite", "vertebra._redis", "vertebra._valkey") if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None'
-	@uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
+	@uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None' $(STUBTEST_MODULES)
+	@uv run --no-sync python -m mypy.stubtest $(STUBTEST_MODULES)
 
 .PHONY: dev-ext
 dev-ext:                                            ## Build one native extension in debug mode (EXT=<bundler|storage|mysql|...>)
 ifeq ($(strip $(EXT)),)
-	@echo "EXT is required: core, bundler, storage, mysql, bigquery, mssql, spanner, duckdb, oracle, postgres, sqlite, redis, valkey" >&2; exit 2
+	@echo "EXT is required: core $(EXTENSIONS)" >&2; exit 2
 else ifeq ($(strip $(EXT)),core)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv
-else ifeq ($(strip $(EXT)),mysql)
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-mysql/Cargo.toml --features test-server
 else
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(strip $(EXT))/Cargo.toml
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(strip $(EXT))/Cargo.toml$(if $(DEV_EXT_FLAGS_$(strip $(EXT))), $(DEV_EXT_FLAGS_$(strip $(EXT))))
 endif
 
 .PHONY: db-conformance
@@ -282,7 +273,7 @@ endif
 sqlite-test:                                        ## Run vertebra-sqlite Rust + Python unit and conformance tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-sqlite --locked)
-	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._sqlite
+	@uv run --no-sync python -m mypy.stubtest vertebra._sqlite
 	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k sqlite -v
 	@echo "${OK} SQLite tests passed"
 
@@ -290,32 +281,32 @@ sqlite-test:                                        ## Run vertebra-sqlite Rust 
 duckdb-test:                                        ## Run vertebra-duckdb Rust + Python unit and conformance tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-duckdb --locked)
-	@uv run python -m mypy.stubtest vertebra._duckdb
-	@uv run pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
+	@uv run --no-sync python -m mypy.stubtest vertebra._duckdb
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
 	@echo "${OK} DuckDB tests passed"
 
 .PHONY: mysql-test
 mysql-test:                                         ## Run MySQL Rust crate tests, stubtest, and Python MySQL test suites
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server)
-	@uv run python -m mypy.stubtest vertebra._mysql
-	@uv run pytest src/py/tests/unit/db/adapters/mysql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
+	@uv run --no-sync python -m mypy.stubtest vertebra._mysql
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mysql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
 	@echo "${OK} MySQL tests passed"
 
 .PHONY: mssql-test
 mssql-test:                                         ## Run Rust and Python SQL Server (vertebra-mssql) tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-mssql --locked)
-	@uv run python -m mypy.stubtest vertebra._mssql
-	@uv run pytest src/py/tests/unit/db/adapters/mssql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
+	@uv run --no-sync python -m mypy.stubtest vertebra._mssql
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mssql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
 	@echo "${OK} MSSQL tests passed"
 
 .PHONY: oracle-test
 oracle-test:                                        ## Run Oracle Rust unit tests, stubtest, and Python unit tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-oracle --locked
-	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._oracle
-	@PYTHONPATH="src/py:." uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle src/py/tests/integration/db/test_oracle_native.py -v
+	@uv run --no-sync python -m mypy.stubtest vertebra._oracle
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle src/py/tests/integration/db/test_oracle_native.py -v
 	@echo "${OK} Oracle tests passed"
 
 .PHONY: postgres-test
@@ -328,16 +319,16 @@ postgres-test:                                      ## Run vertebra-postgres Rus
 .PHONY: redis-test
 redis-test:                                         ## Run vertebra-redis Rust unit tests, stubtest, and Python tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-redis --locked
-	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._redis
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-redis --locked
+	@uv run --no-sync python -m mypy.stubtest vertebra._redis
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
 	@echo "${OK} Redis tests passed"
 
 .PHONY: valkey-test
 valkey-test:                                         ## Run vertebra-valkey Rust unit tests, stubtest, and Python tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-valkey --locked
-	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._valkey
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-valkey --locked
+	@uv run --no-sync python -m mypy.stubtest vertebra._valkey
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
 	@echo "${OK} Valkey tests passed"
 
@@ -352,7 +343,7 @@ core-wheel-check:                                   ## Build relocatable vertebr
 	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-core-smoke-venv/bin/vtb --wheel-dir /tmp/vtb-core-wheel --workdir /tmp/vtb-core-smoke-app
 	@echo "${OK} Core wheel and vtb run smoke verified"
 
-WHEEL_PACKAGES := storage bigquery spanner bundler oracle postgres sqlite duckdb mysql mssql redis valkey
+WHEEL_PACKAGES := $(EXTENSIONS)
 
 .PHONY: $(addsuffix -wheel-check,$(WHEEL_PACKAGES))
 $(addsuffix -wheel-check,$(WHEEL_PACKAGES)): %-wheel-check: ## Build and verify one companion wheel (PKG-wheel-check)
@@ -367,48 +358,49 @@ test: rs-test py-test ts-test                       ## Run all tests (Rust, Pyth
 .PHONY: coverage
 coverage:                                           ## Run tests with coverage report
 	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests --cov --quiet
-	@uv run --no-sync coverage xml -i >/dev/null 2>&1
-	@uv run --no-sync coverage html -i >/dev/null 2>&1
+	@uv run --no-sync coverage xml -i
+	@uv run --no-sync coverage html -i
 	@echo "${OK} Coverage report: htmlcov/index.html"
 
 
 # =============================================================================
 # Lint & Format
 # =============================================================================
-.PHONY: lint
-lint: ts-lint                                       ## Format and lint everything with auto-fixes (Python, Rust, TS)
+.PHONY: _lint-fix
+_lint-fix: ts-lint
 	@echo "${INFO} Type-checking TS package (tsc)..."
-	@(cd src/ts/vertebra-client && bunx tsc --noEmit)
+	@(cd src/ts/vertebra-client && bun run typecheck)
 	@echo "${INFO} Linting and fixing Python (Ruff)..."
-	@uv run --no-sync ruff check --fix --unsafe-fixes src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync ruff format src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
+	@uv run --no-sync ruff check --fix --unsafe-fixes $(PY_LINT_PATHS)
+	@uv run --no-sync ruff format $(PY_LINT_PATHS)
 	@echo "${INFO} Linting and fixing Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all)
 	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 	@echo "${INFO} Running type checks (Mypy & Pyright)..."
-	@uv run --no-sync mypy src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
+	@uv run --no-sync mypy $(PY_TYPE_PATHS)
 	@uv run --no-sync pyright src/py/vertebra
 	@echo "${INFO} Checking optional extras parity and package metadata..."
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
+
+.PHONY: lint
+lint: _lint-fix                                     ## Format and lint everything with auto-fixes (Python, Rust, TS)
 	@echo "${INFO} Checking native extension stubs (stubtest)..."
-	@uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in ("vertebra._vertebra", "vertebra._bundler", "vertebra._storage", "vertebra._mysql", "vertebra._bigquery", "vertebra._mssql", "vertebra._spanner", "vertebra._duckdb", "vertebra._oracle", "vertebra._postgres", "vertebra._sqlite", "vertebra._redis", "vertebra._valkey") if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None'
-	@uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
+	@$(MAKE) stubtest
 	@echo "${OK} Lint complete"
 
 .PHONY: lint-ts
 lint-ts:                                            ## Check TypeScript formatting, lint, and types (Biome & tsc)
 	@echo "${INFO} Checking TS package (Biome & tsc)..."
-	@(cd src/ts/vertebra-client && bunx biome check .)
-	@(cd src/ts/vertebra-client && bunx tsc --noEmit)
+	@(cd src/ts/vertebra-client && bun run lint && bun run typecheck)
 
 .PHONY: lint-py
 lint-py:                                            ## Check Python lint, format, types, extras, and package metadata without mutating files
 	@echo "${INFO} Checking Python (Ruff, Mypy, Pyright, extras & metadata)..."
-	@uv run --no-sync ruff check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync ruff format --check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync mypy src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
+	@uv run --no-sync ruff check $(PY_LINT_PATHS)
+	@uv run --no-sync ruff format --check $(PY_LINT_PATHS)
+	@uv run --no-sync mypy $(PY_TYPE_PATHS)
 	@uv run --no-sync pyright src/py/vertebra
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
@@ -421,23 +413,7 @@ lint-rs:                                            ## Check Rust formatting and
 	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 
 .PHONY: lint-all
-lint-all:                                           ## Check formatting, linting, and types without mutating files (CI)
-	@echo "${INFO} Checking TS package (Biome & tsc)..."
-	@(cd src/ts/vertebra-client && bunx biome check .)
-	@(cd src/ts/vertebra-client && bunx tsc --noEmit)
-	@echo "${INFO} Checking Python (Ruff, Mypy, Pyright, extras & metadata)..."
-	@uv run --no-sync ruff check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync ruff format --check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync mypy src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
-	@uv run --no-sync pyright src/py/vertebra
-	@uv run --no-sync python tools/scripts/check_extras.py
-	@uv run --no-sync python tools/scripts/check_package_metadata.py
-	@uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in ("vertebra._vertebra", "vertebra._bundler", "vertebra._storage", "vertebra._mysql", "vertebra._bigquery", "vertebra._mssql", "vertebra._spanner", "vertebra._duckdb", "vertebra._oracle", "vertebra._postgres", "vertebra._sqlite", "vertebra._redis", "vertebra._valkey") if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None'
-	@uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
-	@echo "${INFO} Checking Rust (Fmt & Clippy)..."
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo fmt --all -- --check)
-	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
+lint-all: lint-ts lint-py stubtest lint-rs          ## Check formatting, linting, and types without mutating files (CI)
 	@echo "${OK} All lint checks passed"
 
 .PHONY: review-check
@@ -615,35 +591,33 @@ bench-ft:                                           ## Benchmark with free-threa
 		--manifest-path src/rs/Cargo.toml \
 		--release --target-dir src/rs/target-ft 2>&1 | tail -3; \
 	echo "${INFO} Running free-threaded benchmarks ($$FT_PY)..."; \
-	FT_PYTHON="$$FT_PY" uv run --group bench python -m tools.benchmarks run -t freethreaded -s $${SCENARIOS:-multiworker} $${BENCH_ARGS:-}
+	FT_PYTHON="$$FT_PY" uv run --no-sync --group bench python -m tools.benchmarks run -t freethreaded -s $${SCENARIOS:-multiworker} $${BENCH_ARGS:-}
 	@echo "${OK} Free-threaded benchmarks complete"
 
 .PHONY: bench-report
 bench-report:                                       ## Show latest benchmark report
-	@uv run --group bench python -m tools.benchmarks report
+	@uv run --no-sync --group bench python -m tools.benchmarks report
 
 .PHONY: bench-diff
 bench-diff:                                         ## Compare latest benchmark run vs previous
-	@uv run --group bench python -m tools.benchmarks compare
+	@uv run --no-sync --group bench python -m tools.benchmarks compare
 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput && cargo bench -p vertebra-http --bench sse_hub
+	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput && cargo bench -p vertebra-http --bench sse_hub && cargo bench -p vertebra-postgres --bench postgres_native --locked
 
 .PHONY: bench-micro
 bench-micro:                                        ## Run Python micro-benchmarks
-	@uv run --group bench python -m tools.benchmarks.micro
+	@uv run --no-sync --group bench python -m tools.benchmarks.micro
 
 .PHONY: bench-baseline
-bench-baseline:                                     ## Record benchmark baseline (NAME=pre-refactor by default)
-	@$(MAKE) rs-bench
-	@$(MAKE) bench-micro
-	@uv run --group bench python -m tools.benchmarks.baseline record --name $${NAME:-pre-refactor}
+bench-baseline: rs-bench                            ## Record benchmark baseline (NAME=pre-cleanup by default)
+	@uv run --no-sync --group bench python -m tools.benchmarks.baseline record --name "$(NAME)"
 
 .PHONY: bench-check
-bench-check:                                        ## Compare current benchmarks against baseline (BASELINE=pre-refactor)
-	@uv run --group bench python -m tools.benchmarks.baseline check --baseline $${BASELINE:-pre-refactor}
+bench-check: rs-bench                               ## Compare current benchmarks against baseline (BASELINE=pre-cleanup)
+	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)"
 
 .PHONY: postgres-bench
 postgres-bench:                                     ## Run comparative PostgreSQL benchmarks and Criterion benches
@@ -655,9 +629,6 @@ postgres-bench:                                     ## Run comparative PostgreSQ
 postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode and comparator suite passes offline
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync ruff check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
-	@uv run --no-sync ruff format --check tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py src/py/tests/unit/tools/test_postgres_benchmarks.py src/py/tests/integration/db/test_postgres_benchmarks.py
-	@uv run --no-sync mypy tools/benchmarks/postgres.py tools/scripts/_wheel_verify.py
 	@uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q
 	@echo "${OK} PostgreSQL benchmark checks passed"
 
