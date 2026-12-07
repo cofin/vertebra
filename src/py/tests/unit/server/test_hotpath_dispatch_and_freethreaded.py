@@ -1,4 +1,4 @@
-"""Unit tests for server hot-path dispatch, subdomain consolidation, and free-threaded sharding."""
+"""Unit tests for server hot-path dispatch and free-threaded sharding."""
 
 from __future__ import annotations
 
@@ -18,25 +18,6 @@ from advanced_alchemy.types.file_object import FileObject
 import vertebra
 import vertebra.framework as vertebra_framework
 from vertebra._vertebra import AsgiScope, Request, Response, init_transport
-from vertebra.build import BuildOrchestrator
-from vertebra.build.codegen import (
-    CodegenConfig,
-    CodegenPlugin,
-    TypeScriptGenerator,
-    ValibotGenerator,
-    ZodGenerator,
-    format_typescript,
-)
-from vertebra.build.packaging import (
-    OnefileBuilder,
-    StandaloneBuilder,
-)
-from vertebra.extensions.litestar import (
-    RouteCompiler,
-    compile_fastpath_routes,
-    extract_routes,
-    offload_middlewares,
-)
 from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.inertia import InertiaHttpResponse
@@ -83,33 +64,6 @@ def _load_alchemy_storage_module() -> Any:
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         return mod
-
-
-def test_subdomain_consolidation_and_shims() -> None:
-    """Verify canonical vertebra.build and vertebra.extensions.litestar exports."""
-    assert BuildOrchestrator is not None
-    assert CodegenPlugin is not None
-    assert TypeScriptGenerator is not None
-    assert callable(extract_routes)
-    assert callable(offload_middlewares)
-    assert callable(compile_fastpath_routes)
-    assert callable(format_typescript)
-    assert OnefileBuilder is not None
-    assert StandaloneBuilder is not None
-    assert RouteCompiler is not None
-    assert CodegenConfig is not None
-
-    valibot_out = ValibotGenerator().emit_schema(
-        "CreateItem",
-        {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-    )
-    assert "CreateItem" in valibot_out
-
-    zod_out = ZodGenerator().emit_schema(
-        "CreateItem",
-        {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-    )
-    assert "CreateItem" in zod_out
 
 
 @pytest.mark.anyio

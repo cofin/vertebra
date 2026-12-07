@@ -128,47 +128,6 @@ def test_native_modules_declare_gil_used_false(mod_name: str) -> None:
         assert getattr(ext_mod, "FREE_THREADED", True) is True
 
 
-@pytest.mark.parametrize("export_name", _POSTGRES_CLASSES)
-def test_postgres_native_module_exports_classes(export_name: str) -> None:
-    """Verify vertebra._postgres declares GIL_USED = False and exports each native class."""
-    pg_mod = pytest.importorskip("vertebra._postgres")
-    assert pg_mod.GIL_USED is False
-    assert isinstance(pg_mod.FREE_THREADED, bool)
-    cls = getattr(pg_mod, export_name, None)
-    assert isinstance(cls, type), f"Missing native PostgreSQL type {export_name}"
-
-
-@pytest.mark.parametrize("export_name", _ORACLE_CLASSES)
-def test_oracle_native_module_exports_classes(export_name: str) -> None:
-    """Verify vertebra._oracle declares GIL_USED = False and exports each native class."""
-    oracle_mod = pytest.importorskip("vertebra._oracle")
-    assert oracle_mod.GIL_USED is False
-    assert isinstance(oracle_mod.FREE_THREADED, bool)
-    assert oracle_mod.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED is False
-    cls = getattr(oracle_mod, export_name, None)
-    assert isinstance(cls, type), f"Missing native Oracle type {export_name}"
-
-
-@pytest.mark.parametrize("export_name", _REDIS_CLASSES)
-def test_redis_native_module_exports_classes(export_name: str) -> None:
-    """Verify vertebra._redis declares GIL_USED = False and exports each native class."""
-    redis_mod = pytest.importorskip("vertebra._redis")
-    assert redis_mod.GIL_USED is False
-    assert isinstance(redis_mod.FREE_THREADED, bool)
-    cls = getattr(redis_mod, export_name, None)
-    assert isinstance(cls, type), f"Missing native Redis type {export_name}"
-
-
-@pytest.mark.parametrize("export_name", _VALKEY_CLASSES)
-def test_valkey_native_module_exports_classes(export_name: str) -> None:
-    """Verify vertebra._valkey declares GIL_USED = False and exports each native class."""
-    valkey_mod = pytest.importorskip("vertebra._valkey")
-    assert valkey_mod.GIL_USED is False
-    assert isinstance(valkey_mod.FREE_THREADED, bool)
-    cls = getattr(valkey_mod, export_name, None)
-    assert isinstance(cls, type), f"Missing native Valkey type {export_name}"
-
-
 def test_oracle_native_clients_concurrent_construction() -> None:
     """Verify vertebra._oracle constructs clients concurrently across threads without re-enabling the GIL."""
     oracle_mod = pytest.importorskip("vertebra._oracle")

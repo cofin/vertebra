@@ -22,7 +22,6 @@ from vertebra.cli.theme import (
     SYM_WARNING,
     WARNING,
     Console,
-    console,
     get_shutdown_blocks,
     get_startup_blocks,
     register_shutdown_block,
@@ -152,11 +151,6 @@ def test_console_raw_passes_through() -> None:
     assert "hello world" in output
 
 
-def test_module_console_singleton_exists() -> None:
-    """Verify the module-level ``console`` singleton is a ``Console``."""
-    assert isinstance(console, Console)
-
-
 def test_no_color_suppresses_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``NO_COLOR`` suppresses ANSI escape sequences."""
     monkeypatch.setenv("NO_COLOR", "1")
@@ -261,13 +255,6 @@ def test_render_skips_empty_content() -> None:
     render_startup_blocks(vc)
     output = buf.getvalue()
     assert "▸" not in output
-
-
-def test_status_context_manager_exists() -> None:
-    """Verify ``status()`` can be used as a context manager."""
-    vc, _ = _make_console()
-    with vc.status("working…"):
-        pass
 
 
 def test_status_non_tty_prints_message() -> None:

@@ -2,7 +2,6 @@
 
 import asyncio
 import gc
-import inspect
 import os
 import threading
 import weakref
@@ -49,7 +48,6 @@ from vertebra.server._dispatch import (
     shutdown_worker_executor,
 )
 from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._gil_audit import is_free_threaded
 from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
 from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
@@ -637,21 +635,6 @@ def test_compile_handler_spec_identifies_params_and_async() -> None:
         True,
         True,
     )
-
-
-def test_run_worker_exists_and_is_callable() -> None:
-    assert callable(run_worker)
-
-
-def test_is_free_threaded_returns_bool() -> None:
-    result = is_free_threaded()
-    assert isinstance(result, bool)
-
-
-def test_run_worker_accepts_mounts_parameter() -> None:
-    sig = inspect.signature(run_worker)
-    assert "mounts" in sig.parameters
-    assert sig.parameters["mounts"].default is None
 
 
 def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:

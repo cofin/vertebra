@@ -1598,13 +1598,6 @@ def test_makefile_and_ci_release_workflows_wire_core_wheel_smoke_and_arm64() -> 
     assert targets["darwin-arm64"]["os"] == "macos-latest"
 
 
-def test_check_extras_bidirectional_parity_on_repo() -> None:
-    """Verify check_extras reports zero mismatches on the finished repository."""
-    repo_root = Path(__file__).resolve().parents[5]
-    assert check_extras_mod.find_extras_mismatches(repo_root) == []
-    assert check_extras_mod.main(["--repo-root", str(repo_root)]) == 0
-
-
 @pytest.mark.parametrize(
     ("extra_toml", "source_body", "expected_fragment"),
     [

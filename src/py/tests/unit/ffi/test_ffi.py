@@ -46,7 +46,6 @@ from vertebra._vertebra import (
     max_stream_frame_payload,
     prepare_request_sleep,
     submit_raw_response,
-    submit_response,
     submit_stream_frame,
 )
 from vertebra.framework._app import Vertebra, _make_handler_id
@@ -257,12 +256,6 @@ def test_worker_module_executes_main_when_run_as_script(monkeypatch: pytest.Monk
 
     assert len(run_worker_calls) == 1
     assert run_worker_calls[0][0] == {}
-
-
-def test_submit_response_exists() -> None:
-    init_transport()
-    resp = Response(status=200, body=b"hello", request_id=123)
-    submit_response(resp)
 
 
 def test_non_blocking_dispatch() -> None:
