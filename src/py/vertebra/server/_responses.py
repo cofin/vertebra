@@ -162,7 +162,6 @@ def _run_before_send_sync(response: Any, request: Request | _AsyncErrorStub, ctx
     try:
         return apply_before_send_sync(response, request, ctx.before_send)
     except Exception as exc:
-        log.debug("before_send sync hook raised exception", exc_info=True)
         return handle_exception_sync(
             exc,
             request,
@@ -181,7 +180,6 @@ async def _run_before_send_async(
     try:
         return await apply_before_send_async(response, request, ctx.before_send)
     except Exception as exc:
-        log.debug("before_send async hook raised exception", exc_info=True)
         return await handle_exception_async(
             exc,
             request,
@@ -251,7 +249,6 @@ async def _guard_native_coro(
     try:
         return await coro
     except Exception as exc:
-        log.debug("Native-batch handler coroutine raised exception", exc_info=True)
         return await handle_exception_async(exc, stub, ctx)
 
 
@@ -455,7 +452,6 @@ async def _await_async_item(
         if ctx.before_send:
             _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
     except Exception as exc:
-        log.debug("Async handler raised exception", exc_info=True)
         active_submit(await handle_exception_async(exc, err_target, ctx, coerce_response=_coerce_response))
 
 
