@@ -35,6 +35,7 @@ from vertebra.build.codegen import (
     procedure,
 )
 from vertebra.build.codegen._ir import ObjectType, PrimitiveType
+from vertebra.build.codegen._metadata import RouteCollector
 
 
 class CreateOrderInput(msgspec.Struct, gc=False):
@@ -394,3 +395,39 @@ def test_codegen_plugin_on_app_init_host_framework_compatibility(state_kind: str
 
     assert returned is host_app_config
     assert host_app_config.state["codegen"] is plugin.config
+
+
+def test_route_collector_excludes_schema_hidden_routes_and_deduplicates_operation_ids() -> None:
+    """Verify RouteCollector honors opt['exclude_from_schema'], sanitizes dotted paths, and disambiguates collisions."""
+    app = Vertebra()
+
+    @app.get("/public")
+    def public_endpoint() -> str:
+        return "public"
+
+    @app.get("/internal", opt={"exclude_from_schema": True})
+    def internal_endpoint() -> str:
+        return "internal"
+
+    @app.get("/.well-known/mcp.json")
+    def well_known_mcp() -> dict[str, str]:
+        return {}
+
+    @app.get("/foo-bar")
+    def foo_dash() -> str:
+        return "dash"
+
+    @app.get("/foo_bar")
+    def foo_underscore() -> str:
+        return "underscore"
+
+    collected = RouteCollector().collect(app)
+    by_path = {route.path: route for route in collected}
+
+    assert "/internal" not in by_path
+    assert by_path["/public"].operation_id == "get.public"
+    assert by_path["/.well-known/mcp.json"].operation_id == "get.well_known.mcp_json"
+    assert by_path["/foo-bar"].operation_id == "get.foo_bar"
+    assert by_path["/foo_bar"].operation_id == "get.foo_bar_2"
+    operation_ids = [route.operation_id for route in collected]
+    assert len(operation_ids) == len(set(operation_ids))
