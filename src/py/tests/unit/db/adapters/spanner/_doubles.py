@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
+import os
 import re
 import sqlite3
 import threading
 import time as _time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+import pytest
 
 from vertebra._vertebra import InterfaceError, ProgrammingError
 from vertebra.db import NotSupportedError
@@ -23,6 +29,8 @@ __all__ = (
     "FakeSpannerClient",
     "FakeSyncReadWriteTransaction",
     "FakeSyncSpannerCursor",
+    "SpannerWireState",
+    "in_process_spanner_wire_server",
 )
 
 
@@ -1224,3 +1232,271 @@ class FakeAsyncSpannerClient:
     async def close(self) -> None:
         """Close the backing synchronous test double."""
         self._sync_client.close()
+
+
+class SpannerWireState:
+    """Shared state and RPC methods for the in-process `google.spanner.v1.Spanner` gRPC handler."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.sql_requests: list[Any] = []
+        self.batch_dml_requests: list[Any] = []
+        self.commit_requests: list[Any] = []
+        self.ddl_requests: list[list[str]] = []
+        self.rpc_count: int = 0
+        self.delay_event: threading.Event | None = None
+        self.entered_delay: threading.Event | None = None
+        self._session_name = "projects/p/instances/i/databases/d/sessions/mux-1"
+        self._grpc: Any = importlib.import_module("grpc")
+        self._spanner_pb: Any = importlib.import_module("google.cloud.spanner_v1.types")
+        self._empty_pb2: Any = importlib.import_module("google.protobuf.empty_pb2")
+        self._struct_pb2: Any = importlib.import_module("google.protobuf.struct_pb2")
+        self._timestamp_pb2: Any = importlib.import_module("google.protobuf.timestamp_pb2")
+        self._status_pb2: Any = importlib.import_module("google.rpc.status_pb2")
+
+    def _record_rpc(self) -> None:
+        with self.lock:
+            self.rpc_count += 1
+
+    def _create_session(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = (request_bytes, context)
+        self._record_rpc()
+        pb = self._spanner_pb
+        return bytes(pb.Session.serialize(pb.Session(name=self._session_name, multiplexed=True)))
+
+    def _batch_create_sessions(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = (request_bytes, context)
+        self._record_rpc()
+        pb = self._spanner_pb
+        resp = pb.BatchCreateSessionsResponse(session=[pb.Session(name=self._session_name, multiplexed=True)])
+        return bytes(pb.BatchCreateSessionsResponse.serialize(resp))
+
+    def _begin_transaction(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = (request_bytes, context)
+        self._record_rpc()
+        pb = self._spanner_pb
+        return bytes(pb.Transaction.serialize(pb.Transaction(id=b"tx-wire-1")))
+
+    def _commit(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = context
+        self._record_rpc()
+        pb = self._spanner_pb
+        req = pb.CommitRequest.deserialize(request_bytes)
+        with self.lock:
+            self.commit_requests.append(req)
+        resp = pb.CommitResponse(commit_timestamp=self._timestamp_pb2.Timestamp(seconds=1_700_000_000))
+        return bytes(pb.CommitResponse.serialize(resp))
+
+    def _rollback(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = (request_bytes, context)
+        self._record_rpc()
+        return bytes(self._empty_pb2.Empty().SerializeToString())
+
+    def _handle_sql_common(self, req: Any, context: Any) -> tuple[Any, list[Any], int | None]:
+        self._record_rpc()
+        pb = self._spanner_pb
+        with self.lock:
+            self.sql_requests.append(req)
+            delay_event = self.delay_event
+            entered_delay = self.entered_delay
+
+        if "SLOW_WAIT" in req.sql and delay_event is not None:
+            if entered_delay is not None:
+                entered_delay.set()
+            delay_event.wait(timeout=5.0)
+
+        upper = req.sql.upper()
+        if "DUPLICATE" in upper:
+            context.abort(self._grpc.StatusCode.ALREADY_EXISTS, "Duplicate key violation")
+
+        if "THEN RETURN" in upper:
+            meta = pb.ResultSetMetadata(
+                row_type=pb.StructType(
+                    fields=[
+                        pb.StructType.Field(
+                            name="id",
+                            type_=pb.Type(code=pb.TypeCode.INT64),
+                        )
+                    ]
+                )
+            )
+            return meta, [self._struct_pb2.Value(string_value="1")], 1
+
+        if upper.startswith(("UPDATE", "INSERT", "DELETE")):
+            return None, [], 2 if upper.startswith("UPDATE") else 1
+
+        if "MULTI_ROWS" in upper:
+            meta = pb.ResultSetMetadata(
+                row_type=pb.StructType(
+                    fields=[
+                        pb.StructType.Field(
+                            name="n",
+                            type_=pb.Type(code=pb.TypeCode.INT64),
+                        )
+                    ]
+                )
+            )
+            return meta, [self._struct_pb2.Value(string_value=str(i)) for i in (1, 2, 3, 4, 5)], None
+
+        if "EMPTY_ROWS" in upper:
+            meta = pb.ResultSetMetadata(
+                row_type=pb.StructType(
+                    fields=[
+                        pb.StructType.Field(
+                            name="a",
+                            type_=pb.Type(code=pb.TypeCode.INT64),
+                        )
+                    ]
+                )
+            )
+            return meta, [], None
+
+        a_val = "1"
+        if req.params and "a" in req.params:
+            a_val = str(req.params["a"])
+        meta = pb.ResultSetMetadata(
+            row_type=pb.StructType(
+                fields=[
+                    pb.StructType.Field(
+                        name="a",
+                        type_=pb.Type(code=pb.TypeCode.INT64),
+                    ),
+                    pb.StructType.Field(
+                        name="b",
+                        type_=pb.Type(code=pb.TypeCode.STRING),
+                    ),
+                ]
+            )
+        )
+        return (
+            meta,
+            [self._struct_pb2.Value(string_value=a_val), self._struct_pb2.Value(string_value="x")],
+            None,
+        )
+
+    def _execute_streaming_sql(self, request_bytes: bytes, context: Any) -> Any:
+        pb = self._spanner_pb
+        req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+        meta, values, row_count_exact = self._handle_sql_common(req, context)
+        stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+        chunk = pb.PartialResultSet(
+            metadata=meta,
+            stats=stats,
+        )
+        chunk._pb.values.extend(values)
+        yield bytes(pb.PartialResultSet.serialize(chunk))
+
+    def _execute_sql(self, request_bytes: bytes, context: Any) -> bytes:
+        pb = self._spanner_pb
+        req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+        meta, values, row_count_exact = self._handle_sql_common(req, context)
+        if meta is None:
+            meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-inline-1"))
+        else:
+            meta.transaction = pb.Transaction(id=b"tx-inline-1")
+        stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+        rs = pb.ResultSet(metadata=meta, stats=stats)
+        if values:
+            rs._pb.rows.add(values=values)
+        return bytes(pb.ResultSet.serialize(rs))
+
+    def _execute_batch_dml(self, request_bytes: bytes, context: Any) -> bytes:
+        _ = context
+        self._record_rpc()
+        pb = self._spanner_pb
+        req = pb.ExecuteBatchDmlRequest.deserialize(request_bytes)
+        with self.lock:
+            self.batch_dml_requests.append(req)
+        result_sets = [
+            pb.ResultSet(
+                metadata=pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-batch-1")),
+                stats=pb.ResultSetStats(row_count_exact=1),
+            )
+            for _ in req.statements
+        ]
+        resp = pb.ExecuteBatchDmlResponse(
+            result_sets=result_sets,
+            status=self._status_pb2.Status(code=0),
+        )
+        return bytes(pb.ExecuteBatchDmlResponse.serialize(resp))
+
+    def service(self, handler_call_details: Any) -> Any:
+        """Route Spanner v1 gRPC methods to the in-process handlers."""
+        method = handler_call_details.method
+        if method == "/google.spanner.v1.Spanner/CreateSession":
+            return self._grpc.unary_unary_rpc_method_handler(self._create_session)
+        if method == "/google.spanner.v1.Spanner/BatchCreateSessions":
+            return self._grpc.unary_unary_rpc_method_handler(self._batch_create_sessions)
+        if method == "/google.spanner.v1.Spanner/BeginTransaction":
+            return self._grpc.unary_unary_rpc_method_handler(self._begin_transaction)
+        if method == "/google.spanner.v1.Spanner/ExecuteStreamingSql":
+            return self._grpc.unary_stream_rpc_method_handler(self._execute_streaming_sql)
+        if method == "/google.spanner.v1.Spanner/ExecuteSql":
+            return self._grpc.unary_unary_rpc_method_handler(self._execute_sql)
+        if method == "/google.spanner.v1.Spanner/ExecuteBatchDml":
+            return self._grpc.unary_unary_rpc_method_handler(self._execute_batch_dml)
+        if method == "/google.spanner.v1.Spanner/Commit":
+            return self._grpc.unary_unary_rpc_method_handler(self._commit)
+        if method == "/google.spanner.v1.Spanner/Rollback":
+            return self._grpc.unary_unary_rpc_method_handler(self._rollback)
+        return None
+
+
+@contextlib.contextmanager
+def in_process_spanner_wire_server() -> Any:
+    """Start an in-process Spanner gRPC data server and REST admin DDL server."""
+    grpc_mod: Any = pytest.importorskip("grpc")
+    pytest.importorskip("google.cloud.spanner_v1.types")
+    rpc_handler = SpannerWireState()
+    grpc_server = grpc_mod.server(ThreadPoolExecutor(max_workers=4))
+    grpc_server.add_generic_rpc_handlers((rpc_handler,))
+    grpc_port = grpc_server.add_insecure_port("127.0.0.1:0")
+    grpc_server.start()
+
+    class _AdminHandler(BaseHTTPRequestHandler):
+        def do_PATCH(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            payload = decode_json(body)
+            statements = list(payload.get("statements", []))
+            with rpc_handler.lock:
+                rpc_handler.ddl_requests.append(statements)
+                rpc_handler.rpc_count += 1
+            response_bytes = encode_json({"name": "operations/op-ddl-1", "done": True, "response": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response_bytes)))
+            self.end_headers()
+            self.wfile.write(response_bytes)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    admin_server = ThreadingHTTPServer(("127.0.0.1", 0), _AdminHandler)
+    admin_port = admin_server.server_address[1]
+    admin_thread = threading.Thread(target=admin_server.serve_forever, daemon=True)
+    admin_thread.start()
+
+    prev_no_proxy = os.environ.get("NO_PROXY")
+    prev_no_proxy_lower = os.environ.get("no_proxy")
+    os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+    os.environ["no_proxy"] = "127.0.0.1,localhost"
+    try:
+        yield (
+            f"http://127.0.0.1:{grpc_port}",
+            f"http://127.0.0.1:{admin_port}",
+            rpc_handler,
+        )
+    finally:
+        if prev_no_proxy is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = prev_no_proxy
+        if prev_no_proxy_lower is None:
+            os.environ.pop("no_proxy", None)
+        else:
+            os.environ["no_proxy"] = prev_no_proxy_lower
+        grpc_server.stop(grace=0)
+        admin_server.shutdown()
+        admin_server.server_close()
+        admin_thread.join(timeout=2.0)

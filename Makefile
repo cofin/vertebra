@@ -283,7 +283,7 @@ sqlite-test:                                        ## Run vertebra-sqlite Rust 
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-sqlite --locked)
 	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._sqlite
-	@uv run --no-sync pytest src/py/tests/unit/db/test_sqlite_driver.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k sqlite -v
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k sqlite -v
 	@echo "${OK} SQLite tests passed"
 
 .PHONY: sqlite-wheel-check
@@ -298,7 +298,7 @@ duckdb-test:                                        ## Run vertebra-duckdb Rust 
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-duckdb --locked)
 	@uv run python -m mypy.stubtest vertebra._duckdb
-	@uv run pytest src/py/tests/unit/db/test_duckdb_driver.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
+	@uv run pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
 	@echo "${OK} DuckDB tests passed"
 
 .PHONY: duckdb-wheel-check
@@ -371,7 +371,7 @@ redis-test:                                         ## Run vertebra-redis Rust u
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-redis --locked
 	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._redis
-	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/test_redis_valkey_driver.py src/py/tests/unit/db/test_redis_valkey_resp3.py src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
+	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
 	@echo "${OK} Redis tests passed"
 
 .PHONY: redis-wheel-check
@@ -387,7 +387,7 @@ valkey-test:                                         ## Run vertebra-valkey Rust
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-valkey --locked
 	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._valkey
-	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/test_redis_valkey_driver.py src/py/tests/unit/db/test_redis_valkey_resp3.py src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
+	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
 	@echo "${OK} Valkey tests passed"
 
 .PHONY: valkey-wheel-check

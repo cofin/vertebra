@@ -171,7 +171,7 @@ sources:
     resource: src/py/tests/unit/framework/test_queue_backends_and_channels.py
     title: Queue backend configuration, stores, Lua promotion, and channel wiring tests
   - id: src-sqlite-returning-tests
-    resource: src/py/tests/unit/db/test_sqlite_driver.py
+    resource: src/py/tests/unit/db/adapters/sqlite/test_driver.py
     title: SQLite statement completion and transaction regressions
   - id: src-postgres-transaction-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_driver.py
@@ -308,7 +308,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-oracle-queue-tests]: `src/py/tests/unit/db/adapters/oracle/test_queue.py` — Oracle queue store, fencing, and extra-column unit tests.
 [^src-queue-worker-scheduler-tests]: `src/py/tests/unit/framework/test_queue_worker_and_scheduler.py` — Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests.
 [^src-queue-backends-channels-tests]: `src/py/tests/unit/framework/test_queue_backends_and_channels.py` — Queue backend configuration, stores, Lua promotion, and channel wiring tests.
-[^src-sqlite-returning-tests]: `src/py/tests/unit/db/test_sqlite_driver.py` — SQLite statement completion and transaction regressions.
+[^src-sqlite-returning-tests]: `src/py/tests/unit/db/adapters/sqlite/test_driver.py` — SQLite statement completion and transaction regressions.
 [^src-postgres-transaction-tests]: `src/py/tests/unit/db/adapters/postgres/test_driver.py` — PostgreSQL transaction and affected-count regressions.
 [^src-postgres-copy-tests]: `src/py/tests/unit/db/adapters/postgres/test_copy.py` — PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests.
 [^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
