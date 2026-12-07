@@ -5,26 +5,31 @@ from __future__ import annotations
 import hashlib
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
+from vertebra.agent.a2a.config import A2AConfig
+from vertebra.agent.a2a.models import AgentCard, AgentSkill, Artifact, Message, TaskStatus, TextPart
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cli import cli
 from vertebra.cli.ai import (
     ModelBundleManifest,
+    a2a,
     ai,
     extract_mcp_headers_from_jsonrpc,
     mcp,
     models,
+    resolve_app_a2a_service,
     run_mcp_stdio_bridge,
 )
 from vertebra.framework._app import Vertebra
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 @pytest.fixture
@@ -44,6 +49,7 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
     assert ai_help.exit_code == 0, ai_help.output
     assert "models" in ai_help.output
     assert "mcp" in ai_help.output
+    assert "a2a" in ai_help.output
 
 
 @pytest.mark.parametrize(
@@ -55,8 +61,19 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
         (["ai", "models", "--help"], "warm"),
         (["ai", "mcp", "--help"], "serve"),
         (["ai", "mcp", "--help"], "bridge"),
+        (["ai", "a2a", "--help"], "card"),
+        (["ai", "a2a", "--help"], "send"),
     ],
-    ids=["models-list", "models-pull", "models-stage", "models-warm", "mcp-serve", "mcp-bridge"],
+    ids=[
+        "models-list",
+        "models-pull",
+        "models-stage",
+        "models-warm",
+        "mcp-serve",
+        "mcp-bridge",
+        "a2a-card",
+        "a2a-send",
+    ],
 )
 def test_vtb_ai_subcommand_help_lists_expected_command(runner: CliRunner, args: list[str], subcmd: str) -> None:
     """Verify vtb ai models and vtb ai mcp --help outputs list each expected subcommand."""
@@ -310,3 +327,205 @@ def test_vtb_ai_mcp_serve_and_bridge_commands(
     res_serve = runner.invoke(cli, ["ai", "mcp", "serve", "--app", f"{serve_mod.__name__}:app"])
     assert res_serve.exit_code == 0, res_serve.output
     assert serve_called == [app_core]
+
+
+def test_vtb_ai_a2a_local_card_and_send(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai a2a card`` and ``vtb ai a2a send`` against a local A2AService app."""
+    assert ai.commands["a2a"] is a2a
+
+    async def echo_executor(
+        message: Message,
+        context_id: str | None,
+        task_id: str,
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        _ = (context_id, task_id)
+        incoming = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+        return (
+            TaskStatus(state="completed"),
+            (Artifact(artifact_id="art-1", parts=(TextPart(text=f"echo:{incoming}"),)),),
+        )
+
+    card = AgentCard(
+        name="Ops Agent",
+        description="Handles operations tasks",
+        version="1.2",
+        skills=(AgentSkill(id="status", name="Status Check", description="Checks service health"),),
+    )
+    service = A2AService(config=A2AConfig(agent_card=card, base_url="https://ops.example.com"), executor=echo_executor)
+    plugin = AgentPlugin(AgentPluginConfig(a2a=service.config))
+    plugin.a2a_service = service
+    app = Vertebra(plugins=[plugin])
+
+    assert resolve_app_a2a_service(app) is service
+    assert resolve_app_a2a_service(service) is service
+    assert resolve_app_a2a_service(SimpleNamespace(state={"a2a_service": service})) is service
+    assert resolve_app_a2a_service(None) is None
+
+    mod_name = "vertebra_test_ai_a2a_local_mod"
+    a2a_mod = ModuleType(mod_name)
+    a2a_mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, mod_name, a2a_mod)
+
+    card_res = runner.invoke(cli, ["ai", "a2a", "card", "--app", f"{mod_name}:app"])
+    assert card_res.exit_code == 0, card_res.output
+    assert "Ops Agent (v1.2)" in card_res.output
+    assert "status (Status Check)" in card_res.output
+
+    card_json = runner.invoke(cli, ["ai", "a2a", "card", "--app", f"{mod_name}:app", "--json"])
+    assert card_json.exit_code == 0, card_json.output
+    decoded_card = decode_json(card_json.output.encode("utf-8"))
+    assert decoded_card["name"] == "Ops Agent"
+    assert decoded_card["skills"][0]["id"] == "status"
+
+    send_res = runner.invoke(
+        cli,
+        ["ai", "a2a", "send", "ping", "--app", f"{mod_name}:app", "--context-id", "ctx-1", "--skill-id", "status"],
+    )
+    assert send_res.exit_code == 0, send_res.output
+    assert "completed" in send_res.output
+    assert "echo:ping" in send_res.output
+
+    send_json = runner.invoke(cli, ["ai", "a2a", "send", "ping", "--app", f"{mod_name}:app", "--json"])
+    assert send_json.exit_code == 0, send_json.output
+    decoded_task = decode_json(send_json.output.encode("utf-8"))
+    assert decoded_task["status"]["state"] == "completed"
+
+
+def test_vtb_ai_a2a_remote_card_and_send(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai a2a card --url`` and ``vtb ai a2a send --url`` build proper A2A 1.0 HTTP requests."""
+    requests_log: list[dict[str, Any]] = []
+
+    class FakeHttpResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.content = encode_json_bytes(payload)
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeAsyncHttpClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            self.follow_redirects = follow_redirects
+
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str] | None = None,
+            body: bytes | None = None,
+            timeout_s: float | None = None,
+        ) -> FakeHttpResponse:
+            requests_log.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers or {}),
+                    "body": decode_json(body) if body else None,
+                    "timeout_s": timeout_s,
+                }
+            )
+            if method == "GET":
+                return FakeHttpResponse({"name": "Remote Agent", "version": "2.0", "skills": []})
+            return FakeHttpResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "task": {
+                            "id": "task-99",
+                            "status": {"state": "TASK_STATE_COMPLETED"},
+                            "artifacts": [{"artifactId": "a1", "parts": [{"text": "remote-reply"}]}],
+                        }
+                    },
+                }
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("vertebra.cli.ai.AsyncHttpClient", FakeAsyncHttpClient)
+
+    card_res = runner.invoke(cli, ["ai", "a2a", "card", "--url", "https://agent.example.com"])
+    assert card_res.exit_code == 0, card_res.output
+    assert "Remote Agent (v2.0)" in card_res.output
+    assert requests_log[0]["url"] == "https://agent.example.com/.well-known/agent-card.json"
+
+    direct_res = runner.invoke(
+        cli,
+        ["ai", "a2a", "card", "--url", "https://agent.example.com/custom-card.json", "--json"],
+    )
+    assert direct_res.exit_code == 0, direct_res.output
+    assert requests_log[1]["url"] == "https://agent.example.com/custom-card.json"
+
+    send_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "a2a",
+            "send",
+            "deploy",
+            "--url",
+            "https://agent.example.com/a2a",
+            "--tenant",
+            "acme",
+            "--token",
+            "secret-tok",
+            "--context-id",
+            "ctx-7",
+            "--skill-id",
+            "ops",
+            "--timeout",
+            "15",
+        ],
+    )
+    assert send_res.exit_code == 0, send_res.output
+    assert "Task task-99: TASK_STATE_COMPLETED" in send_res.output
+    assert "remote-reply" in send_res.output
+    send_req = requests_log[2]
+    assert send_req["method"] == "POST"
+    assert send_req["url"] == "https://agent.example.com/a2a"
+    assert send_req["headers"]["A2A-Version"] == "1.0"
+    assert send_req["headers"]["X-A2A-Tenant"] == "acme"
+    assert send_req["headers"]["Authorization"] == "Bearer secret-tok"
+    assert send_req["body"]["method"] == "SendMessage"
+    assert send_req["body"]["params"]["tenant"] == "acme"
+    assert send_req["body"]["params"]["message"]["role"] == "ROLE_USER"
+    assert send_req["body"]["params"]["message"]["contextId"] == "ctx-7"
+    assert send_req["body"]["params"]["message"]["metadata"] == {"skill_id": "ops"}
+
+    conflict = runner.invoke(
+        cli,
+        ["ai", "a2a", "card", "--url", "https://agent.example.com", "--app", "pkg:app"],
+    )
+    assert conflict.exit_code != 0
+
+
+def test_vtb_ai_mcp_list_skills_awaits_async_litestar_mcp_catalog(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai mcp list-skills`` awaits async litestar-mcp 0.22.0 SkillCatalog.list_skills()."""
+
+    class AsyncSkillCatalog:
+        async def list_skills(self) -> list[Any]:
+            return [SimpleNamespace(name="async-ops", description="Async skill guide", files=("SKILL.md",))]
+
+    litestar_plugin = type("LitestarMCP", (), {"skill_catalog": AsyncSkillCatalog()})()
+    type(litestar_plugin).__module__ = "litestar_mcp.plugin"
+    fake_app = SimpleNamespace(state={"litestar_mcp_plugin": litestar_plugin}, plugins=(litestar_plugin,))
+
+    mod_name = "vertebra_test_litestar_async_skills_mod"
+    fake_mod = ModuleType(mod_name)
+    fake_mod.__dict__["app"] = fake_app
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    res = runner.invoke(cli, ["ai", "mcp", "list-skills", "--app", f"{mod_name}:app", "--json"])
+    assert res.exit_code == 0, res.output
+    skills = decode_json(res.output.encode("utf-8"))
+    assert skills == [{"name": "async-ops", "description": "Async skill guide", "files": ["SKILL.md"]}]

@@ -1,0 +1,375 @@
+"""Frontend and project configuration diagnostics for ``vtb doctor``."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Literal
+
+import click
+import msgspec
+from rich.table import Table
+
+from vertebra.build._config import BuildConfig
+from vertebra.build._executor import LOCKFILE_PRIORITY, PackageManager
+from vertebra.build.tauri import TauriConfig, resolve_tauri_target
+from vertebra.cli.errors import EXIT_USER_ERROR
+from vertebra.cli.theme import console
+from vertebra.utils.config_tools import read_pyproject_section
+from vertebra.utils.serializers import format_json
+
+__all__ = (
+    "DoctorIssue",
+    "DoctorReport",
+    "DoctorSeverity",
+    "FrontendDoctor",
+    "doctor",
+)
+
+type DoctorSeverity = Literal["error", "warning"]
+
+_MANAGER_BINARIES: dict[PackageManager, tuple[str, ...]] = {
+    "bun": ("bun", "bunx"),
+    "pnpm": ("pnpm",),
+    "yarn": ("yarn",),
+    "deno": ("deno",),
+    "npm": ("npm", "npx"),
+}
+_EXPECTED_MANIFEST_PATHS: tuple[tuple[str, ...], ...] = (
+    ("manifest.json",),
+    (".vite", "manifest.json"),
+    ("asset-manifest.json",),
+)
+_PROTECTED_METADATA_FILES: tuple[str, ...] = (".litestar.json", "tauri.conf.json")
+
+
+class DoctorIssue(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Single diagnostic issue discovered by ``FrontendDoctor``."""
+
+    check: str
+    """Identifier of the diagnostic check that emitted this issue."""
+    severity: DoctorSeverity
+    """Severity level of the finding (``"error"`` or ``"warning"``)."""
+    message: str
+    """Human-readable explanation of the configuration or environment issue."""
+    fix_hint: str
+    """Actionable remediation instruction for resolving the finding."""
+
+
+class DoctorReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Aggregate report emitted by ``FrontendDoctor``."""
+
+    project_dir: str
+    """Resolved project root directory inspected by the doctor."""
+    ok: bool
+    """Whether zero error-level issues were detected."""
+    error_count: int
+    """Total number of error-level issues."""
+    warning_count: int
+    """Total number of warning-level issues."""
+    issues: tuple[DoctorIssue, ...] = ()
+    """Ordered collection of diagnostic issues reported across all checks."""
+
+
+class FrontendDoctor:
+    """Runs static configuration and environment diagnostics for a Vertebra frontend project."""
+
+    def __init__(self, project_dir: Path | str) -> None:
+        """Initialize the doctor against *project_dir*."""
+        self.project_dir = Path(project_dir).resolve()
+
+    def run(self) -> DoctorReport:
+        """Execute all configured diagnostic checks and return a ``DoctorReport``."""
+        issues: list[DoctorIssue] = []
+        raw_section = read_pyproject_section(start_path=self.project_dir)
+
+        try:
+            build_config = BuildConfig.load(self.project_dir)
+        except ValueError as exc:
+            issues.append(
+                DoctorIssue(
+                    check="build_config",
+                    severity="error",
+                    message=f"Invalid [tool.vertebra] build configuration: {exc}",
+                    fix_hint="Fix the malformed [tool.vertebra] settings in pyproject.toml.",
+                )
+            )
+            build_config = BuildConfig()
+
+        tauri_config = self._check_tauri_target(build_config, issues)
+        self._check_lockfile_runtime_alignment(issues)
+        self._check_manifest_presence(build_config, issues)
+        self._check_protected_metadata_exposure(tauri_config, issues)
+        self._check_ssr_config(raw_section, issues)
+        self._check_codegen_output_freshness(build_config, issues)
+
+        error_count = sum(1 for item in issues if item.severity == "error")
+        warning_count = sum(1 for item in issues if item.severity == "warning")
+        return DoctorReport(
+            project_dir=str(self.project_dir),
+            ok=error_count == 0,
+            error_count=error_count,
+            warning_count=warning_count,
+            issues=tuple(issues),
+        )
+
+    def _check_tauri_target(
+        self,
+        build_config: BuildConfig,
+        issues: list[DoctorIssue],
+    ) -> TauriConfig | None:
+        """Validate Tauri configuration and ``tauri.conf.json`` when Tauri is present."""
+        default_conf = self.project_dir / "src-tauri" / "tauri.conf.json"
+        try:
+            loaded = TauriConfig.load(self.project_dir)
+        except ValueError as exc:
+            issues.append(
+                DoctorIssue(
+                    check="tauri_target",
+                    severity="error",
+                    message=str(exc),
+                    fix_hint="Fix [tool.vertebra.tauri] fields in pyproject.toml.",
+                )
+            )
+            return None
+
+        if loaded is None and not default_conf.exists():
+            return None
+
+        effective_cfg = loaded if loaded is not None else TauriConfig()
+        dev_port = build_config.dev_port if build_config.dev_port is not None else 5173
+        try:
+            resolve_tauri_target(
+                self.project_dir,
+                effective_cfg,
+                serve=True,
+                port=dev_port,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            issues.append(
+                DoctorIssue(
+                    check="tauri_target",
+                    severity="error",
+                    message=str(exc),
+                    fix_hint=(
+                        "Ensure src-tauri/tauri.conf.json defines a valid build.frontendDist "
+                        "matching [tool.vertebra.tauri].frontend_dist and a concrete build.devUrl."
+                    ),
+                )
+            )
+        return effective_cfg
+
+    def _check_lockfile_runtime_alignment(self, issues: list[DoctorIssue]) -> None:
+        """Detect conflicting JS lockfiles and verify the active lockfile runtime is installed."""
+        detected: list[tuple[str, PackageManager]] = [
+            (filename, manager) for filename, manager in LOCKFILE_PRIORITY if (self.project_dir / filename).is_file()
+        ]
+        if not detected:
+            return
+
+        if len(detected) > 1:
+            names = ", ".join(filename for filename, _ in detected)
+            issues.append(
+                DoctorIssue(
+                    check="lockfile_runtime_alignment",
+                    severity="warning",
+                    message=f"Multiple JavaScript lockfiles found: {names}.",
+                    fix_hint="Keep a single lockfile matching your intended package manager.",
+                )
+            )
+
+        primary_file, primary_manager = detected[0]
+        binaries = _MANAGER_BINARIES[primary_manager]
+        if not any(shutil.which(binary) for binary in binaries):
+            issues.append(
+                DoctorIssue(
+                    check="lockfile_runtime_alignment",
+                    severity="error",
+                    message=(
+                        f"Lockfile {primary_file!r} expects runtime {primary_manager!r}, which was not found on PATH."
+                    ),
+                    fix_hint=f"Install {primary_manager} or remove {primary_file} if unused.",
+                )
+            )
+
+    def _check_manifest_presence(
+        self,
+        build_config: BuildConfig,
+        issues: list[DoctorIssue],
+    ) -> None:
+        """Verify that an existing frontend build output directory contains a manifest file."""
+        out_dir = self.project_dir / build_config.outdir
+        if not out_dir.is_dir():
+            return
+
+        has_manifest = any((out_dir.joinpath(*parts)).is_file() for parts in _EXPECTED_MANIFEST_PATHS)
+        if not has_manifest:
+            issues.append(
+                DoctorIssue(
+                    check="manifest_presence",
+                    severity="warning",
+                    message=(
+                        f"Output directory {build_config.outdir!r} exists without a build manifest "
+                        "(expected manifest.json or .vite/manifest.json)."
+                    ),
+                    fix_hint="Run 'vtb js build' to generate production assets and a manifest.",
+                )
+            )
+
+    def _check_protected_metadata_exposure(
+        self,
+        tauri_config: TauriConfig | None,
+        issues: list[DoctorIssue],
+    ) -> None:
+        """Warn when internal metadata files appear inside static ``public/`` directories."""
+        candidate_dirs: list[Path] = [self.project_dir / "public"]
+        if tauri_config is not None and tauri_config.public_dir:
+            extra_public = (self.project_dir / tauri_config.public_dir).resolve()
+            if extra_public not in candidate_dirs:
+                candidate_dirs.append(extra_public)
+
+        seen: set[Path] = set()
+        for pub_dir in candidate_dirs:
+            if not pub_dir.is_dir():
+                continue
+            for protected_name in _PROTECTED_METADATA_FILES:
+                for match in sorted(pub_dir.rglob(protected_name)):
+                    if not match.is_file() or match in seen:
+                        continue
+                    seen.add(match)
+                    rel_path = match.relative_to(self.project_dir).as_posix()
+                    issues.append(
+                        DoctorIssue(
+                            check="protected_metadata_exposure",
+                            severity="warning",
+                            message=(
+                                f"Protected metadata file {rel_path!r} is inside a public directory "
+                                "and may be exposed over HTTP."
+                            ),
+                            fix_hint=f"Move {protected_name} outside public/ before deploying.",
+                        )
+                    )
+
+    def _check_ssr_config(
+        self,
+        raw_section: dict[str, object],
+        issues: list[DoctorIssue],
+    ) -> None:
+        """Check configured SSR bundle paths when SSR settings are declared in ``pyproject.toml``."""
+        bundle_value, ssr_enabled = _extract_ssr_bundle_setting(raw_section)
+        if bundle_value is not None:
+            bundle_path = Path(bundle_value)
+            if not bundle_path.is_absolute():
+                bundle_path = self.project_dir / bundle_path
+            if not bundle_path.is_file():
+                issues.append(
+                    DoctorIssue(
+                        check="ssr_config",
+                        severity="error",
+                        message=f"Configured SSR bundle path does not exist: {bundle_value!r}.",
+                        fix_hint="Build the SSR server bundle or update the SSR bundle path in pyproject.toml.",
+                    )
+                )
+        elif ssr_enabled:
+            issues.append(
+                DoctorIssue(
+                    check="ssr_config",
+                    severity="warning",
+                    message="SSR is enabled in pyproject.toml without a configured bundle path.",
+                    fix_hint="Set bundle_path under [tool.vertebra.ssr] to your compiled SSR entry bundle.",
+                )
+            )
+
+    def _check_codegen_output_freshness(
+        self,
+        build_config: BuildConfig,
+        issues: list[DoctorIssue],
+    ) -> None:
+        """Warn when codegen is enabled but its generated output directory is missing or empty."""
+        if not build_config.codegen:
+            return
+
+        codegen_dir = self.project_dir / build_config.codegen_output
+        if not codegen_dir.is_dir() or not any(codegen_dir.iterdir()):
+            issues.append(
+                DoctorIssue(
+                    check="codegen_output_freshness",
+                    severity="warning",
+                    message=(
+                        f"Codegen is enabled, but generated output directory {build_config.codegen_output!r} "
+                        "is missing or empty."
+                    ),
+                    fix_hint="Run 'vtb js generate-types' to emit generated TypeScript types and routes.",
+                )
+            )
+
+
+@click.command("doctor")
+@click.option(
+    "--project-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Project directory to inspect (defaults to the current working directory).",
+)
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    default=False,
+    help="Emit the diagnostic report as JSON.",
+)
+def doctor(project_dir: Path | None, json_output: bool) -> None:
+    """Run frontend, build, lockfile, Tauri, and SSR configuration diagnostics."""
+    target_dir = project_dir if project_dir is not None else Path.cwd()
+    report = FrontendDoctor(target_dir).run()
+
+    if json_output:
+        click.echo(format_json(report))
+    else:
+        _render_doctor_report(report)
+
+    if report.error_count > 0:
+        raise SystemExit(EXIT_USER_ERROR)
+
+
+def _extract_ssr_bundle_setting(raw_section: dict[str, object]) -> tuple[str | None, bool]:
+    """Extract an optional SSR bundle path and enabled flag from ``[tool.vertebra]``."""
+    for key in ("ssr_bundle", "ssr-bundle", "ssr_bundle_path", "ssr-bundle-path"):
+        value = raw_section.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip(), True
+
+    ssr_raw = raw_section.get("ssr")
+    if isinstance(ssr_raw, str) and ssr_raw.strip():
+        return ssr_raw.strip(), True
+    if isinstance(ssr_raw, bool):
+        return None, ssr_raw
+    if isinstance(ssr_raw, dict):
+        enabled = bool(ssr_raw.get("enabled", True))
+        for key in ("bundle_path", "bundle-path", "bundle", "entry"):
+            candidate = ssr_raw.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip(), enabled
+        return None, enabled
+    return None, False
+
+
+def _render_doctor_report(report: DoctorReport) -> None:
+    """Render a concise Rich report of ``FrontendDoctor`` findings."""
+    if not report.issues:
+        console.success(f"All checks passed for {report.project_dir}")
+        return
+
+    table = Table(title=f"Vertebra Doctor ({report.project_dir})", show_header=True)
+    table.add_column("Severity")
+    table.add_column("Check")
+    table.add_column("Message")
+    table.add_column("Fix Hint")
+    for issue in report.issues:
+        table.add_row(issue.severity, issue.check, issue.message, issue.fix_hint)
+    console.raw(table)
+
+    if report.error_count > 0:
+        console.error(f"Doctor found {report.error_count} error(s) and {report.warning_count} warning(s)")
+    else:
+        console.warning(f"Doctor passed with {report.warning_count} warning(s)")
