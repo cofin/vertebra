@@ -6,6 +6,8 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod pubsub;
+#[cfg(feature = "pyo3")]
+pub mod py_commands;
 pub mod sentinel;
 pub mod streams;
 pub mod tracking;
