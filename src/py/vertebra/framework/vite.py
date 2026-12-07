@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -21,6 +22,12 @@ from vertebra.build._assets import (
 from vertebra.build._import_map import load_client_subpaths
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.fragments import (
+    ComponentResponse,
+    FragmentEngine,
+    FragmentMode,
+    vite_fragment,
+)
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
@@ -28,7 +35,10 @@ if TYPE_CHECKING:
 __all__ = (
     "PROTECTED_METADATA_FILENAMES",
     "AssetManifest",
+    "ComponentResponse",
     "EarlyHintsSpec",
+    "FragmentEngine",
+    "FragmentMode",
     "ManifestEntry",
     "ResolvedAssetTags",
     "ViteBridge",
@@ -43,6 +53,7 @@ __all__ = (
     "is_protected_build_metadata_path",
     "register_vite_bridge",
     "vite_asset",
+    "vite_fragment",
     "vite_hmr_client",
 )
 
@@ -59,15 +70,16 @@ class ViteConfig(msgspec.Struct, frozen=True, gc=False):
 
 
 class ViteBridge:
-    """Resolve Vite manifest assets and HMR tags independently of the web framework."""
+    """Resolve Vite manifest assets, HMR tags, and component fragments independently of the web framework."""
 
-    __slots__ = ("_config", "_early_hints", "_manifest")
+    __slots__ = ("_config", "_early_hints", "_fragment_engine", "_manifest")
 
     def __init__(
         self,
         config: ViteConfig | None = None,
         *,
         manifest: AssetManifest | None = None,
+        fragment_engine: FragmentEngine | None = None,
     ) -> None:
         self._config = config or ViteConfig()
         self._manifest: AssetManifest | None
@@ -79,6 +91,7 @@ class ViteBridge:
         else:
             self._manifest = None
         self._early_hints = EarlyHintsSpec()
+        self._fragment_engine: FragmentEngine | None = fragment_engine
 
     @property
     def config(self) -> ViteConfig:
@@ -94,6 +107,18 @@ class ViteBridge:
     def early_hints(self) -> EarlyHintsSpec:
         """Most recently resolved ``EarlyHintsSpec`` for 103 Early Hints emission."""
         return self._early_hints
+
+    @property
+    def fragment_engine(self) -> FragmentEngine:
+        """Bound ``FragmentEngine``, lazily constructed from the active manifest and config when omitted."""
+        if self._fragment_engine is None:
+            self._fragment_engine = FragmentEngine(
+                manifest=self._manifest,
+                asset_url=self._config.asset_url,
+                dev_mode=self._config.dev_mode,
+                dev_server_url=self._config.dev_server_url,
+            )
+        return self._fragment_engine
 
     def hmr_client_tag(self, *, csp_nonce: str | None = None) -> str:
         """Return the ``@vite/client`` script tag in dev mode or empty string in production."""
@@ -143,9 +168,55 @@ class ViteBridge:
         src = html.escape(f"{prefix}/{clean}", quote=True)
         return f'<script type="module" src="{src}"{nonce_attr}></script>'
 
+    async def render_fragment(
+        self,
+        component: str,
+        props: Mapping[str, Any] | msgspec.Struct | None = None,
+        *,
+        mode: FragmentMode = "static",
+        include_css: bool = True,
+        csp_nonce: str | None = None,
+        element_id: str | None = None,
+        extra_attrs: Mapping[str, str] | None = None,
+    ) -> str:
+        """Render a component fragment asynchronously through this bridge's ``FragmentEngine``."""
+        nonce = csp_nonce if csp_nonce is not None else self._config.csp_nonce
+        return await self.fragment_engine.render_fragment(
+            component,
+            props,
+            mode=mode,
+            include_css=include_css,
+            csp_nonce=nonce,
+            element_id=element_id,
+            extra_attrs=extra_attrs,
+        )
+
+    def render_fragment_sync(
+        self,
+        component: str,
+        props: Mapping[str, Any] | msgspec.Struct | None = None,
+        *,
+        mode: FragmentMode = "static",
+        include_css: bool = True,
+        csp_nonce: str | None = None,
+        element_id: str | None = None,
+        extra_attrs: Mapping[str, str] | None = None,
+    ) -> str:
+        """Render a component fragment synchronously through this bridge's ``FragmentEngine``."""
+        nonce = csp_nonce if csp_nonce is not None else self._config.csp_nonce
+        return self.fragment_engine.render_fragment_sync(
+            component,
+            props,
+            mode=mode,
+            include_css=include_css,
+            csp_nonce=nonce,
+            element_id=element_id,
+            extra_attrs=extra_attrs,
+        )
+
 
 class VitePlugin(InitPlugin):
-    """Init plugin registering ViteBridge and ViteConfig in state, DI, and the active bridge table."""
+    """Init plugin registering ViteBridge, ViteConfig, and FragmentEngine in state, DI, and the active bridge table."""
 
     __slots__ = ("_bridge", "_dependency_key", "_name", "_state_key")
 
@@ -155,12 +226,18 @@ class VitePlugin(InitPlugin):
         *,
         bridge: ViteBridge | None = None,
         manifest: AssetManifest | None = None,
+        fragment_engine: FragmentEngine | None = None,
         name: str = "default",
         dependency_key: str | None = None,
         state_key: str | None = None,
     ) -> None:
         """Initialize the Vite plugin and construct or adopt a ViteBridge."""
-        self._bridge = bridge if bridge is not None else ViteBridge(config, manifest=manifest)
+        if bridge is not None:
+            self._bridge = bridge
+            if fragment_engine is not None and bridge._fragment_engine is None:
+                bridge._fragment_engine = fragment_engine
+        else:
+            self._bridge = ViteBridge(config, manifest=manifest, fragment_engine=fragment_engine)
         self._name = name
         self._dependency_key = dependency_key or ("vite" if name == "default" else f"{name}_vite")
         self._state_key = state_key or ("vite_bridge" if name == "default" else f"{name}_vite_bridge")
@@ -175,10 +252,17 @@ class VitePlugin(InitPlugin):
         """Active ``ViteConfig`` from the managed ``ViteBridge``."""
         return self._bridge.config
 
+    @property
+    def fragment_engine(self) -> FragmentEngine:
+        """Managed ``FragmentEngine`` associated with this plugin's ``ViteBridge``."""
+        return self._bridge.fragment_engine
+
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register the Vite bridge in the module registry, app state, and dependency injection."""
+        """Register the Vite bridge and fragment engine in the module registry, app state, and DI."""
         register_vite_bridge(self._bridge, self._name)
         app_config.state[self._state_key] = self._bridge
+        engine_state_key = "fragment_engine" if self._name == "default" else f"{self._name}_fragment_engine"
+        app_config.state[engine_state_key] = self._bridge.fragment_engine
         if self._name == "default":
             app_config.state["vite_config"] = self._bridge.config
             app_config.dependencies.setdefault(
@@ -188,6 +272,10 @@ class VitePlugin(InitPlugin):
             app_config.dependencies.setdefault(
                 ViteConfig,
                 Provider.value(self._bridge.config, key=ViteConfig, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                FragmentEngine,
+                Provider.value(self._bridge.fragment_engine, key=FragmentEngine, scope="app"),
             )
         app_config.dependencies.setdefault(
             self._dependency_key,

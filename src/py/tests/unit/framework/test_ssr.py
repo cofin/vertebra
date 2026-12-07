@@ -1,5 +1,8 @@
 """Tests for SSR execution backends."""
 
+import asyncio
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,9 +15,17 @@ from vertebra.framework import ssr as ssr_module
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.ssr import (
+    AsyncStdioSSRClient,
+    CircuitBreakerOpenError,
+    CircuitState,
+    IPCTimeoutError,
+    IPCWorkerCrashError,
+    SSRCircuitBreaker,
     SSRConfig,
     SSRPlugin,
+    SSRRenderTimeoutError,
     SSRResult,
+    StdioIPCTransport,
     SyncEmbeddedSSRClient,
     SyncSidecarSSRClient,
     SyncSSRClient,
@@ -236,3 +247,240 @@ async def test_ssr_plugin_stops_only_the_client_it_built(
     assert resolved.render({"component": "Landing"}).body == "<main>Landing</main>"
     await app.shutdown()
     assert client.stops == expected_stops
+
+
+def test_ssr_circuit_breaker_state_transitions_and_context_managers() -> None:
+    """SSRCircuitBreaker transitions CLOSED -> OPEN -> HALF_OPEN -> CLOSED/OPEN using a monotonic clock."""
+    now = [100.0]
+    breaker = SSRCircuitBreaker(failure_threshold=2, reset_timeout=10.0, clock=lambda: now[0])
+
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker.can_execute is True
+
+    with pytest.raises(RuntimeError, match="boom-1"), breaker:
+        raise RuntimeError("boom-1")
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker.failure_count == 1
+
+    with pytest.raises(RuntimeError, match="boom-2"), breaker:
+        raise RuntimeError("boom-2")
+    assert breaker.state is CircuitState.OPEN
+    assert breaker.can_execute is False
+
+    with pytest.raises(CircuitBreakerOpenError) as exc_info, breaker:
+        pass
+    assert exc_info.value.retry_after is not None
+    assert exc_info.value.retry_after > 0.0
+
+    now[0] = 110.0
+    assert breaker.state is CircuitState.HALF_OPEN
+    assert breaker.can_execute is True
+    assert breaker.allow_request() is True
+    assert breaker.allow_request() is False
+
+    breaker.record_failure()
+    assert breaker.state is CircuitState.OPEN
+
+    now[0] = 125.0
+    assert breaker.allow_request() is True
+    breaker.record_success()
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker.failure_count == 0
+
+    with pytest.raises(ValueError, match="failure_threshold"):
+        SSRCircuitBreaker(failure_threshold=0)
+    with pytest.raises(ValueError, match="reset_timeout"):
+        SSRCircuitBreaker(reset_timeout=-1.0)
+
+
+@pytest.mark.anyio
+async def test_ssr_circuit_breaker_async_context_manager() -> None:
+    """SSRCircuitBreaker async context manager records successes, trips on failures, and blocks when open."""
+    breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=30.0)
+    async with breaker:
+        pass
+    assert breaker.state is CircuitState.CLOSED
+
+    with pytest.raises(RuntimeError, match="async-fail"):
+        async with breaker:
+            raise RuntimeError("async-fail")
+    assert breaker.state is CircuitState.OPEN
+
+    with pytest.raises(CircuitBreakerOpenError):
+        async with breaker:
+            pass
+
+
+def test_ssr_circuit_breaker_concurrent_half_open_probe_allows_exactly_one_thread() -> None:
+    """Under concurrent barrier contention after cooldown, exactly one thread wins the HALF_OPEN probe."""
+    now = [10.0]
+    breaker = SSRCircuitBreaker(failure_threshold=1, reset_timeout=5.0, clock=lambda: now[0])
+    breaker.record_failure()
+    assert breaker.state is CircuitState.OPEN
+
+    now[0] = 15.0
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+    results: list[bool] = [False] * thread_count
+
+    def _worker(idx: int) -> None:
+        barrier.wait()
+        results[idx] = breaker.allow_request()
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(results) == 1
+    assert breaker.state is CircuitState.HALF_OPEN
+    breaker.record_success()
+    assert breaker.state is CircuitState.CLOSED
+
+
+@pytest.mark.anyio
+async def test_stdio_ipc_transport_correlation_stderr_ring_timeout_and_crash_restart(tmp_path: Path) -> None:
+    """StdioIPCTransport correlates NDJSON responses, drains stderr into a 100-line deque, and caps restarts."""
+    worker_script = tmp_path / "ndjson_worker.py"
+    worker_script.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    req_id = msg['id']",
+                "    mode = msg.get('mode', 'ok')",
+                "    if mode == 'stderr_burst':",
+                "        for i in range(130):",
+                "            sys.stderr.write(f'err-line-{i}\\n')",
+                "        sys.stderr.flush()",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'drained'}}) + '\\n')",
+                "        sys.stdout.flush()",
+                "    elif mode == 'slow':",
+                "        time.sleep(0.5)",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late'}}) + '\\n')",
+                "        sys.stdout.flush()",
+                "    elif mode == 'crash':",
+                "        sys.stderr.write('fatal-crash-marker\\n')",
+                "        sys.stderr.flush()",
+                "        sys.exit(2)",
+                "    else:",
+                "        page = msg.get('page', {})",
+                "        comp = page.get('component', 'Unknown')",
+                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'head': ['<title>Stdio</title>'], 'body': f'<h1>{comp}</h1>'}}) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    transport = StdioIPCTransport(
+        (sys.executable, str(worker_script)),
+        default_timeout=2.0,
+        max_restarts=1,
+    )
+    try:
+        res_a, res_b = await asyncio.gather(
+            transport.send_request({"page": {"component": "First"}}),
+            transport.send_request({"page": {"component": "Second"}}),
+        )
+        assert res_a["body"] == "<h1>First</h1>"
+        assert res_b["body"] == "<h1>Second</h1>"
+
+        drained = await transport.send_request({"mode": "stderr_burst"})
+        assert drained["body"] == "drained"
+        await asyncio.sleep(0.05)
+        tail = transport.stderr_tail
+        assert len(tail) == 100
+        assert tail[-1] == "err-line-129"
+        assert tail[0] == "err-line-30"
+
+        with pytest.raises(IPCTimeoutError):
+            await transport.send_request({"mode": "slow"}, timeout=0.05)
+
+        with pytest.raises(IPCWorkerCrashError) as crash_info:
+            await transport.send_request({"mode": "crash"})
+        assert crash_info.value.returncode == 2
+        assert "fatal-crash-marker" in crash_info.value.stderr_tail
+
+        recovered = await transport.send_request({"page": {"component": "Recovered"}})
+        assert recovered["body"] == "<h1>Recovered</h1>"
+        assert transport.restart_count == 1
+
+        with pytest.raises(IPCWorkerCrashError):
+            await transport.send_request({"mode": "crash"})
+
+        with pytest.raises(IPCWorkerCrashError, match="exceeded max restarts"):
+            await transport.send_request({"page": {"component": "Blocked"}})
+    finally:
+        await transport.close()
+
+
+@pytest.mark.anyio
+async def test_async_stdio_ssr_client_and_ssr_plugin_circuit_breaker_wiring(tmp_path: Path) -> None:
+    """AsyncStdioSSRClient renders over stdio IPC and SSRPlugin registers SSRCircuitBreaker in state and DI."""
+    worker_script = tmp_path / "stdio_ssr.py"
+    worker_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    comp = msg.get('page', {}).get('component', 'None')",
+                "    out = {'id': msg['id'], 'result': {'head': ['<meta name=\"ssr\">'], 'body': f'<div>{comp}</div>'}}",
+                "    sys.stdout.write(json.dumps(out) + '\\n')",
+                "    sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = SSRConfig(
+        mode="stdio",
+        sidecar_command=(sys.executable, str(worker_script)),
+        timeout=2.0,
+        circuit_breaker_enabled=True,
+        circuit_breaker_failure_threshold=4,
+        circuit_breaker_reset_timeout=15.0,
+    )
+    plugin = SSRPlugin(cfg, async_mode=True)
+    app = Vertebra(plugins=[plugin])
+
+    assert isinstance(plugin.client, AsyncStdioSSRClient)
+    assert isinstance(plugin.circuit_breaker, SSRCircuitBreaker)
+    assert app.state["ssr_circuit_breaker"] is plugin.circuit_breaker
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(SSRCircuitBreaker) is plugin.circuit_breaker
+    assert app.dependency_context.solve_sync("ssr_circuit_breaker") is plugin.circuit_breaker
+
+    rendered = await plugin.client.render({"component": "Dashboard"})
+    assert rendered.head == ['<meta name="ssr">']
+    assert rendered.body == "<div>Dashboard</div>"
+
+    await app.shutdown()
+    assert plugin.client.transport.is_running is False
+
+
+@pytest.mark.anyio
+async def test_async_stdio_ssr_client_maps_ipc_timeout_to_ssr_render_timeout() -> None:
+    """AsyncStdioSSRClient translates IPCTimeoutError into SSRRenderTimeoutError."""
+
+    class _TimeoutTransport:
+        @property
+        def is_running(self) -> bool:
+            return True
+
+        async def start(self) -> None:
+            return None
+
+        async def send_request(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+            _ = (payload, timeout)
+            raise IPCTimeoutError("timed out")
+
+        async def close(self) -> None:
+            return None
+
+    client = AsyncStdioSSRClient(transport=_TimeoutTransport(), timeout=0.1)
+    with pytest.raises(SSRRenderTimeoutError):
+        await client.render({"component": "SlowPage"})

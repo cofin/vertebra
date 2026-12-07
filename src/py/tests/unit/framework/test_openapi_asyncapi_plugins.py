@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 import msgspec
@@ -22,6 +23,8 @@ from vertebra.framework.asyncapi import (
     AsyncAPIPlugin,
     AsyncAPISpecBuilder,
     AsyncChannelDef,
+    AsyncOperationDef,
+    AsyncServerDef,
 )
 from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import NamedDependency, TypeDependency
@@ -363,8 +366,15 @@ def test_asyncapi_plugin_discovers_realtime_routes_and_ignores_http_routes(
 
     assert expected_channel in doc["channels"]
     assert doc["channels"][expected_channel]["address"] == path
-    assert doc["channels"][expected_channel]["bindings"]["protocol"] == expected_protocol
+    expected_binding = {"http": {}} if expected_protocol == "sse" else {"ws": {}}
+    assert doc["channels"][expected_channel]["bindings"] == expected_binding
     assert doc["channels"][expected_channel]["description"] == "Realtime stream endpoint."
+    if expected_protocol == "sse":
+        assert f"send_{expected_channel}" in doc["operations"]
+        assert f"receive_{expected_channel}" not in doc["operations"]
+    else:
+        assert f"send_{expected_channel}" in doc["operations"]
+        assert f"receive_{expected_channel}" in doc["operations"]
 
 
 def test_asyncapi_plugin_preserves_explicit_channel_and_imports_channel_bus() -> None:
@@ -400,9 +410,9 @@ def test_asyncapi_plugin_preserves_explicit_channel_and_imports_channel_bus() ->
     assert doc["channels"]["events"]["address"] == "/custom/events"
     assert doc["channels"]["events"]["description"] == "Explicitly configured events channel"
     assert doc["channels"]["metrics"]["address"] == "/channels/metrics"
-    assert doc["channels"]["metrics"]["bindings"]["protocol"] == "ws"
+    assert doc["channels"]["metrics"]["bindings"] == {"ws": {}}
     assert doc["channels"]["late-sse"]["address"] == "/late-sse"
-    assert doc["channels"]["late-sse"]["bindings"]["protocol"] == "sse"
+    assert doc["channels"]["late-sse"]["bindings"] == {"http": {}}
 
     explicit_bus_plugin = AsyncAPIPlugin(channel_bus=bus, channels={"events": explicit_events})
     direct_doc = explicit_bus_plugin.builder.build()
@@ -576,3 +586,116 @@ def test_openapi_filters_schema_hidden_routes_and_uses_route_name_as_operation_i
         assert paths["/public"]["get"]["operationId"] == "public.list"
         assert paths["/fallback"]["get"]["operationId"] == "fallback_handler"
         assert paths["/late-visible"]["get"]["operationId"] == "late.visible"
+
+
+class _ChatInbound(msgspec.Struct, frozen=True, gc=False):
+    text: str
+    sender: str
+
+
+class _ChatOutbound(msgspec.Struct, frozen=True, gc=False):
+    message_id: int
+    text: str
+
+
+def test_asyncapi_3_0_servers_operations_bindings_params_and_handler_schemas() -> None:
+    """AsyncAPISpecBuilder and AsyncAPIPlugin emit servers, operations, protocol bindings, params, and schemas."""
+    builder = AsyncAPISpecBuilder(AsyncAPIConfig(title="Chat Realtime", version="2.0.0"))
+    builder.add_server(
+        "production",
+        AsyncServerDef(
+            host="realtime.example.com:443",
+            protocol="wss",
+            pathname="/v2",
+            description="Production WebSocket gateway",
+            protocol_version="13",
+        ),
+    )
+    builder.add_channel(
+        "chat_room",
+        AsyncChannelDef(
+            address="/ws/rooms/{room_id:int}",
+            protocol="ws",
+            description="Room messaging channel",
+            receive_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+            send_schema={"type": "object", "properties": {"id": {"type": "integer"}}},
+        ),
+    )
+    builder.add_operation(
+        "publish_chat",
+        AsyncOperationDef(
+            action="send",
+            channel="chat_room",
+            summary="Broadcast room message",
+            messages=("send",),
+        ),
+    )
+    doc = builder.build()
+
+    assert doc["servers"]["production"] == {
+        "host": "realtime.example.com:443",
+        "protocol": "wss",
+        "pathname": "/v2",
+        "description": "Production WebSocket gateway",
+        "protocolVersion": "13",
+    }
+    room_ch = doc["channels"]["chat_room"]
+    assert room_ch["address"] == "/ws/rooms/{room_id}"
+    assert room_ch["bindings"] == {"ws": {}}
+    assert room_ch["parameters"]["room_id"]["schema"] == {"type": "integer"}
+    assert "receive" in room_ch["messages"]
+    assert "send" in room_ch["messages"]
+    assert doc["operations"]["publish_chat"] == {
+        "action": "send",
+        "channel": {"$ref": "#/channels/chat_room"},
+        "summary": "Broadcast room message",
+        "messages": [{"$ref": "#/channels/chat_room/messages/send"}],
+    }
+    assert "send_chat_room" not in doc["operations"]
+    assert doc["operations"]["receive_chat_room"] == {
+        "action": "receive",
+        "channel": {"$ref": "#/channels/chat_room"},
+        "messages": [{"$ref": "#/channels/chat_room/messages/receive"}],
+    }
+
+    plugin = AsyncAPIPlugin(
+        AsyncAPIConfig(title="Discovered Realtime"),
+        servers={"local": AsyncServerDef(host="127.0.0.1:8000", protocol="ws")},
+    )
+
+    def ws_room_handler(room_id: int, payload: _ChatInbound) -> _ChatOutbound:
+        """Bi-directional room socket."""
+        _ = room_id
+        return _ChatOutbound(message_id=1, text=payload.text)
+
+    async def sse_feed_handler(topic: str) -> AsyncIterator[_ChatOutbound]:
+        """Server-sent event stream for a topic."""
+        yield _ChatOutbound(message_id=1, text=topic)
+
+    app = Vertebra(
+        route_handlers=[
+            Route(method="WS", path="/ws/rooms/{room_id:int}", handler=ws_room_handler),
+            Route(method="GET", path="/sse/{topic}", handler=sse_feed_handler, tags=("sse",)),
+        ],
+        plugins=[plugin],
+    )
+    _ = app
+    plugin_doc = plugin.builder.build()
+
+    assert "local" in plugin_doc["servers"]
+    ws_ch = plugin_doc["channels"]["ws_rooms_room_id"]
+    assert ws_ch["address"] == "/ws/rooms/{room_id}"
+    assert ws_ch["bindings"] == {"ws": {}}
+    assert ws_ch["parameters"]["room_id"]["schema"] == {"type": "integer"}
+    assert "text" in ws_ch["messages"]["receive"]["payload"]["properties"]
+    assert "message_id" in ws_ch["messages"]["send"]["payload"]["properties"]
+    assert "receive_ws_rooms_room_id" in plugin_doc["operations"]
+    assert "send_ws_rooms_room_id" in plugin_doc["operations"]
+
+    sse_ch = plugin_doc["channels"]["sse_topic"]
+    assert sse_ch["address"] == "/sse/{topic}"
+    assert sse_ch["bindings"] == {"http": {}}
+    assert sse_ch["parameters"]["topic"]["schema"] == {"type": "string"}
+    assert "message_id" in sse_ch["messages"]["send"]["payload"]["properties"]
+    assert "send_sse_topic" in plugin_doc["operations"]
+    assert "receive_sse_topic" not in plugin_doc["operations"]

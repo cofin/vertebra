@@ -28,6 +28,8 @@ from vertebra.framework.queues import (
 )
 from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, SyncStorageRegistry
 from vertebra.framework.vite import (
+    ComponentResponse,
+    FragmentEngine,
     ViteBridge,
     ViteConfig,
     VitePlugin,
@@ -37,6 +39,7 @@ from vertebra.framework.vite import (
     get_vertebra_client_vite_aliases,
     register_vite_bridge,
     vite_asset,
+    vite_fragment,
     vite_hmr_client,
 )
 from vertebra.server.lanes import LaneConfig
@@ -331,5 +334,41 @@ def test_vite_plugin_registers_bridge_di_and_active_lookup(tmp_path: Path) -> No
         assert app.dependency_context.solve_sync(ViteConfig) is cfg
         assert app.dependency_context.solve_sync("vite") is plugin.bridge
         assert "src/main.ts" in vite_asset("src/main.ts")
+    finally:
+        clear_vite_bridges()
+
+
+def test_vite_plugin_wires_fragment_engine_and_reexports_vite_fragment() -> None:
+    """ViteBridge and VitePlugin expose FragmentEngine in state/DI and re-export vite_fragment."""
+    clear_vite_bridges()
+    try:
+        manifest = AssetManifest(
+            entries={
+                "src/Widget.tsx": ManifestEntry(
+                    file="assets/widget-12345678.js",
+                    is_entry=True,
+                    css=("assets/widget.css",),
+                )
+            }
+        )
+        custom_engine = FragmentEngine(manifest=manifest, asset_url="/cdn/")
+        plugin = VitePlugin(
+            ViteConfig(asset_url="/cdn/", dev_mode=False), manifest=manifest, fragment_engine=custom_engine
+        )
+        app = Vertebra(plugins=[plugin])
+
+        assert plugin.fragment_engine is custom_engine
+        assert plugin.bridge.fragment_engine is custom_engine
+        assert app.state["fragment_engine"] is custom_engine
+        assert app.dependency_context is not None
+        assert app.dependency_context.solve_sync(FragmentEngine) is custom_engine
+
+        fragment_html = vite_fragment("src/Widget.tsx", {"count": 5}, mode="island")
+        assert '<link rel="stylesheet" href="/cdn/assets/widget.css">' in fragment_html
+        assert '<vertebra-island data-component="src/Widget.tsx">' in fragment_html
+        assert '{"count":5}' in fragment_html
+
+        resp = ComponentResponse(html=fragment_html, component="src/Widget.tsx", mode="island")
+        assert resp.to_headers()["Content-Type"] == "text/html; charset=utf-8"
     finally:
         clear_vite_bridges()
