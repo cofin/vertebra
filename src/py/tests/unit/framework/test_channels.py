@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import pytest
 
@@ -33,9 +33,6 @@ from vertebra.utils.serializers import (
     decode_json,
     encode_json_bytes,
 )
-
-if TYPE_CHECKING:
-    pass
 
 
 def test_channel_bus_clean_break_imports() -> None:

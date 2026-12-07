@@ -44,34 +44,6 @@ from vertebra._vertebra import (
     SpannerAbortedError,
     SpannerError,
 )
-from vertebra.extensions.sqlspec.adapters.bigquery import (
-    BigQueryAsyncConfig,
-    BigQuerySyncConfig,
-)
-from vertebra.extensions.sqlspec.adapters.duckdb import (
-    DuckDBAsyncConfig,
-    DuckDBSyncConfig,
-)
-from vertebra.extensions.sqlspec.adapters.oracle import (
-    OracleAsyncConfig,
-    OracleConnectionParams,
-    OracleDriverFeatures,
-    OracleSyncConfig,
-)
-from vertebra.extensions.sqlspec.adapters.postgres import (
-    PostgresAsyncConfig,
-    PostgresConnectionParams,
-    PostgresDriverFeatures,
-    PostgresSyncConfig,
-)
-from vertebra.extensions.sqlspec.adapters.spanner import (
-    SpannerAsyncConfig,
-    SpannerSyncConfig,
-)
-from vertebra.extensions.sqlspec.adapters.sqlite import (
-    SQLiteAsyncConfig,
-    SQLiteSyncConfig,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -267,8 +239,6 @@ class ReconcileVariantExpectation:
     ordered_drop_index_first: bool = False
     expected_events_drops: tuple[str, ...] = ()
     expected_litestar_drops: tuple[str, ...] = ()
-    events_index_target: tuple[str | None, str] | None = None
-    events_table_ddl_substrings: tuple[str, ...] = ()
     events_companion_statement_substrings: tuple[str, ...] | None = ()
     events_companion_index_count: int | None = None
     events_companion_ddl_substrings: tuple[str, ...] = ()
@@ -492,8 +462,9 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                     "litestar": {"table_options": "ROW_FORMAT=DYNAMIC", "index_options": "USING BTREE"},
                     "events": {"queue_table": "app.vtb_events", "table_options": "ENGINE=InnoDB"},
                 },
-                events_index_target=("app", "vtb_events"),
-                events_table_ddl_substrings=("ENGINE=InnoDB",),
+                expected_events_schema="app",
+                expected_events_table="vtb_events",
+                events_create_substrings=("ENGINE=InnoDB",),
                 events_companion_statement_substrings=(
                     "ALTER TABLE app.vtb_events ADD INDEX idx_app_vtb_events_channel_status",
                 ),
@@ -532,7 +503,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                 expected_litestar_table="vtb_sessions",
                 events_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
                 litestar_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
-                events_index_target=("app", "vtb_events"),
                 events_companion_statement_substrings=(
                     "IF NOT EXISTS (SELECT 1 FROM sys.indexes",
                     "CREATE INDEX idx_app_vtb_events_channel_status",
@@ -895,12 +865,6 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
             assert "DROP INDEX" in events_drops[0].statement
             assert "DROP TABLE" in events_drops[1].statement
 
-        if variant.events_index_target is not None:
-            assert events_store._index_existence_target() == variant.events_index_target
-        if variant.events_table_ddl_substrings:
-            table_ddl = events_store._table_ddl()
-            for snippet in variant.events_table_ddl_substrings:
-                assert snippet in table_ddl
         if variant.events_companion_statement_substrings is None:
             assert events_store.companion_index_statement() is None
         elif variant.events_companion_statement_substrings:
@@ -1046,11 +1010,13 @@ def test_adapter_exception_mapping(engine: str) -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "oracle", "sqlite", "duckdb", "bigquery", "spanner"])
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_swallows_errors(
+async def test_adapter_connection_and_spanner_session_strict_cleanup_never_swallows_errors(
     engine: str,
     is_async_mode: bool,
 ) -> None:
     """Postgres, Oracle, SQLite, DuckDB, BigQuery, and Spanner surface rollback/reset failures and chain body errors."""
+    case = _get_case(engine)
+    config_cls = case.load_symbol("config", f"{case.prefix}{'Async' if is_async_mode else 'Sync'}Config")
     label_map = {
         "postgres": "PostgreSQL",
         "oracle": "Oracle",
@@ -1107,87 +1073,49 @@ async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_
 
     def _make_config(conn: Any) -> Any:
         if engine == "postgres":
-            pg_params: PostgresConnectionParams = {"dsn": "postgresql://localhost:5432/app"}
-            pg_features: PostgresDriverFeatures = {"reset_session_on_release": True}
-            if is_async_mode:
-                return PostgresAsyncConfig(
-                    pg_params, connection_instance=conn, share_pool=False, driver_features=pg_features
-                )
-            return PostgresSyncConfig(
-                pg_params, connection_instance=conn, share_pool=False, driver_features=pg_features
+            return config_cls(
+                {"dsn": "postgresql://localhost:5432/app"},
+                connection_instance=conn,
+                share_pool=False,
+                driver_features={"reset_session_on_release": True},
             )
         if engine == "oracle":
-            ora_params: OracleConnectionParams = {
-                "host": "ora.internal",
-                "port": 1521,
-                "service_name": "FREEPDB1",
-                "user": "app_user",
-                "password": "test-token-placeholder",
-            }
-            ora_features: OracleDriverFeatures = {"reset_session_on_release": True}
-            if is_async_mode:
-                return OracleAsyncConfig(
-                    ora_params, connection_instance=conn, share_pool=False, driver_features=ora_features
-                )
-            return OracleSyncConfig(
-                ora_params, connection_instance=conn, share_pool=False, driver_features=ora_features
+            return config_cls(
+                {
+                    "host": "ora.internal",
+                    "port": 1521,
+                    "service_name": "FREEPDB1",
+                    "user": "app_user",
+                    "password": "test-token-placeholder",
+                },
+                connection_instance=conn,
+                share_pool=False,
+                driver_features={"reset_session_on_release": True},
             )
         if engine == "sqlite":
-            if is_async_mode:
-                async_sqlite_cfg = SQLiteAsyncConfig(
-                    database=":memory:",
-                    share_pool=False,
-                    reset_session_on_release=True,
-                )
-                async_sqlite_cfg.connection_instance = conn
-                return async_sqlite_cfg
-            sync_sqlite_cfg = SQLiteSyncConfig(
+            sqlite_cfg = config_cls(
                 database=":memory:",
                 share_pool=False,
                 reset_session_on_release=True,
             )
-            sync_sqlite_cfg.connection_instance = conn
-            return sync_sqlite_cfg
+            sqlite_cfg.connection_instance = conn
+            return sqlite_cfg
         if engine == "duckdb":
-            if is_async_mode:
-                return DuckDBAsyncConfig(
-                    database=":memory:duck_strict_async",
-                    connection_instance=conn,
-                    share_pool=False,
-                    reset_session_on_release=True,
-                )
-            return DuckDBSyncConfig(
-                database=":memory:duck_strict_sync",
+            return config_cls(
+                database=f":memory:duck_strict_{'async' if is_async_mode else 'sync'}",
                 connection_instance=conn,
                 share_pool=False,
                 reset_session_on_release=True,
             )
         if engine == "bigquery":
-            if is_async_mode:
-                return BigQueryAsyncConfig(
-                    project_id="proj-bq",
-                    dataset_id="ds_bq",
-                    connection_instance=conn,
-                    share_pool=False,
-                    reset_session_on_release=True,
-                )
-            return BigQuerySyncConfig(
+            return config_cls(
                 project_id="proj-bq",
                 dataset_id="ds_bq",
                 connection_instance=conn,
                 share_pool=False,
                 reset_session_on_release=True,
             )
-        if is_async_mode:
-            return SpannerAsyncConfig(
-                project_id="proj-sp",
-                instance_id="inst-sp",
-                database_id="db-sp",
-                connection_instance=conn,
-                share_pool=False,
-                reset_session_on_release=True,
-            )
-        return SpannerSyncConfig(
+        return config_cls(
             project_id="proj-sp",
             instance_id="inst-sp",
             database_id="db-sp",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import pytest
 from sqlspec.driver import (
@@ -49,9 +49,6 @@ from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
-
-if TYPE_CHECKING:
-    pass
 
 
 class _SingleCallSyncCursor(RecordingSyncCursor):

@@ -23,6 +23,13 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
+from tests.unit.db.adapters.postgres._doubles.wire import (
+    auth_ok_and_ready,
+    error_response,
+    frame,
+    read_startup,
+    read_until_sync_or_query,
+)
 from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 from vertebra._vertebra import (
     DataError,
@@ -255,56 +262,6 @@ async def _async_mark(log: list[str], entry: str) -> None:
     log.append(entry)
 
 
-def _frame(tag: bytes, body: bytes) -> bytes:
-    """Encode a 5-byte PostgreSQL Protocol 3.0 wire frame."""
-    return tag + struct.pack("!i", len(body) + 4) + body
-
-
-def _auth_ok_and_ready() -> bytes:
-    """Build AuthenticationOk + baseline ParameterStatus + BackendKeyData + ReadyForQuery('I')."""
-    return b"".join(
-        (
-            _frame(b"R", struct.pack("!i", 0)),
-            _frame(b"S", b"application_name\x00vertebra\x00"),
-            _frame(b"S", b"client_encoding\x00UTF8\x00"),
-            _frame(b"S", b"DateStyle\x00ISO, MDY\x00"),
-            _frame(b"S", b"TimeZone\x00UTC\x00"),
-            _frame(b"K", struct.pack("!ii", 7100, 12345)),
-            _frame(b"Z", b"I"),
-        )
-    )
-
-
-def _error_frame(sqlstate: str, message: str) -> bytes:
-    """Build an ErrorResponse wire frame."""
-    body = b"SERROR\x00VERROR\x00C" + sqlstate.encode("ascii") + b"\x00M" + message.encode("utf-8") + b"\x00\x00"
-    return _frame(b"E", body)
-
-
-def _read_exact(conn: socket.socket, n: int) -> bytes:
-    """Read exactly n bytes from a socket."""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            raise EOFError("unexpected EOF")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _read_group(conn: socket.socket) -> list[tuple[bytes, bytes]]:
-    """Read frontend frames until Sync ('S'), Query ('Q'), or Terminate ('X')."""
-    out: list[tuple[bytes, bytes]] = []
-    while True:
-        hdr = _read_exact(conn, 5)
-        tag = hdr[:1]
-        (length,) = struct.unpack("!i", hdr[1:5])
-        body = _read_exact(conn, length - 4)
-        out.append((tag, body))
-        if tag in (b"S", b"Q", b"X"):
-            return out
-
-
 class _ScriptedPipelineServer:
     """Loopback wire server recording simple-query boundaries and single-Sync pipeline batches."""
 
@@ -328,13 +285,12 @@ class _ScriptedPipelineServer:
             conn, _ = self._sock.accept()
             with conn:
                 conn.settimeout(3.0)
-                (slen,) = struct.unpack("!i", _read_exact(conn, 4))
-                _read_exact(conn, slen - 4)
-                conn.sendall(_auth_ok_and_ready())
+                read_startup(conn)
+                conn.sendall(auth_ok_and_ready(application_name="vertebra", backend_key=(7100, 12345)))
                 tx = b"I"
                 while True:
                     try:
-                        grp = _read_group(conn)
+                        grp = read_until_sync_or_query(conn)
                     except (EOFError, OSError):
                         return
                     last_tag, last_body = grp[-1]
@@ -346,13 +302,13 @@ class _ScriptedPipelineServer:
                         up = sql.upper()
                         if up == "BEGIN":
                             tx = b"T"
-                            conn.sendall(_frame(b"C", b"BEGIN\x00") + _frame(b"Z", tx))
+                            conn.sendall(frame(b"C", b"BEGIN\x00") + frame(b"Z", tx))
                         elif up == "COMMIT":
                             tx = b"I"
-                            conn.sendall(_frame(b"C", b"COMMIT\x00") + _frame(b"Z", tx))
+                            conn.sendall(frame(b"C", b"COMMIT\x00") + frame(b"Z", tx))
                         elif up == "ROLLBACK":
                             tx = b"I"
-                            conn.sendall(_frame(b"C", b"ROLLBACK\x00") + _frame(b"Z", tx))
+                            conn.sendall(frame(b"C", b"ROLLBACK\x00") + frame(b"Z", tx))
                         continue
 
                     tags = [t for t, _ in grp]
@@ -363,26 +319,26 @@ class _ScriptedPipelineServer:
                         row = struct.pack("!hi", 1, len(val)) + val
                         resp = b"".join(
                             (
-                                _frame(b"1", b""),
-                                _frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 25)),
-                                _frame(b"n", b""),
-                                _frame(b"2", b""),
-                                _frame(b"n", b""),
-                                _frame(b"C", b"INSERT 0 1\x00"),
-                                _frame(b"1", b""),
-                                _frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 25)),
-                                _frame(b"n", b""),
-                                _frame(b"2", b""),
-                                _frame(b"n", b""),
-                                _frame(b"C", b"UPDATE 1\x00"),
-                                _frame(b"1", b""),
-                                _frame(b"t", struct.pack("!h", 0)),
-                                _frame(b"T", col),
-                                _frame(b"2", b""),
-                                _frame(b"T", col),
-                                _frame(b"D", row),
-                                _frame(b"C", b"SELECT 1\x00"),
-                                _frame(b"Z", tx),
+                                frame(b"1", b""),
+                                frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 25)),
+                                frame(b"n", b""),
+                                frame(b"2", b""),
+                                frame(b"n", b""),
+                                frame(b"C", b"INSERT 0 1\x00"),
+                                frame(b"1", b""),
+                                frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 25)),
+                                frame(b"n", b""),
+                                frame(b"2", b""),
+                                frame(b"n", b""),
+                                frame(b"C", b"UPDATE 1\x00"),
+                                frame(b"1", b""),
+                                frame(b"t", struct.pack("!h", 0)),
+                                frame(b"T", col),
+                                frame(b"2", b""),
+                                frame(b"T", col),
+                                frame(b"D", row),
+                                frame(b"C", b"SELECT 1\x00"),
+                                frame(b"Z", tx),
                             )
                         )
                         conn.sendall(resp)
@@ -390,19 +346,19 @@ class _ScriptedPipelineServer:
                         tx = b"E"
                         resp = b"".join(
                             (
-                                _frame(b"1", b""),
-                                _frame(b"t", struct.pack("!h", 0)),
-                                _frame(b"n", b""),
-                                _frame(b"2", b""),
-                                _frame(b"n", b""),
-                                _frame(b"C", b"INSERT 0 1\x00"),
-                                _frame(b"1", b""),
-                                _frame(b"t", struct.pack("!h", 0)),
-                                _frame(b"n", b""),
-                                _frame(b"2", b""),
-                                _frame(b"n", b""),
-                                _error_frame("23505", "duplicate key value violates unique constraint"),
-                                _frame(b"Z", tx),
+                                frame(b"1", b""),
+                                frame(b"t", struct.pack("!h", 0)),
+                                frame(b"n", b""),
+                                frame(b"2", b""),
+                                frame(b"n", b""),
+                                frame(b"C", b"INSERT 0 1\x00"),
+                                frame(b"1", b""),
+                                frame(b"t", struct.pack("!h", 0)),
+                                frame(b"n", b""),
+                                frame(b"2", b""),
+                                frame(b"n", b""),
+                                error_response("23505", "duplicate key value violates unique constraint"),
+                                frame(b"Z", tx),
                             )
                         )
                         conn.sendall(resp)

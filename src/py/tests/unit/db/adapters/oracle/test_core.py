@@ -5,8 +5,9 @@ from __future__ import annotations
 import datetime
 import uuid
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import msgspec
 import pytest
 
 import vertebra._oracle as _oracle
@@ -15,9 +16,10 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubAsyncOracleClient,
     _StubSyncOracleClient,
 )
-from vertebra._vertebra import VectorView
+from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
+    OracleEmbeddingPushdown,
     SyncOracleDriver,
 )
 from vertebra.db.adapters.oracle.config import (
@@ -27,16 +29,6 @@ from vertebra.db.adapters.oracle.config import (
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.driver import (
     DataError,
-)
-
-if TYPE_CHECKING:
-    pass
-
-import msgspec
-
-from vertebra._vertebra import VectorBatchView
-from vertebra.db.adapters.oracle import (
-    OracleEmbeddingPushdown,
 )
 
 

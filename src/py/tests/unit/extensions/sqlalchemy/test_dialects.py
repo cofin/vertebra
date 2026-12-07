@@ -9,7 +9,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -101,10 +101,6 @@ from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 _HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
 _HAS_SQLALCHEMY_GCP = (

@@ -5,7 +5,7 @@ from __future__ import annotations
 import array
 import importlib.util
 import warnings
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import pytest
 from advanced_alchemy.types import ORA_JSONB, JsonB
@@ -59,10 +59,6 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncPostgreSQLDialect,
     SyncMSSQLDialect,
 )
-
-if TYPE_CHECKING:
-    pass
-
 
 _HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
 _HAS_SQLALCHEMY_GCP = (

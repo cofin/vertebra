@@ -219,23 +219,21 @@ def test_alembic_operations_and_render_python_code() -> None:
     assert "op.drop_view('items_v')" in rendered
 
 
-def test_alembic_impl_dialect_resolution_by_name() -> None:
-    """Verify DefaultImpl.get_by_dialect resolves custom __dialect__ impls."""
-    if _HAS_DUCKDB_ENGINE:
-        assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
-    if _HAS_SQLALCHEMY_GCP:
-        assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
-        assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
-        assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl
+@pytest.mark.skipif(
+    not _HAS_DUCKDB_ENGINE,
+    reason="optional DuckDB SQLAlchemy dialect (duckdb_engine) is not installed",
+)
+def test_alembic_impl_dialect_resolution_duckdb() -> None:
+    """Verify DefaultImpl.get_by_dialect resolves the custom DuckDB Alembic impl."""
+    assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
 
 
 @pytest.mark.skipif(
-    not (_HAS_DUCKDB_ENGINE and _HAS_SQLALCHEMY_GCP),
-    reason="optional DuckDB/GCP SQLAlchemy dialects require Python < 3.14",
+    not _HAS_SQLALCHEMY_GCP,
+    reason="optional GCP SQLAlchemy dialects (sqlalchemy_bigquery, google.cloud.sqlalchemy_spanner) are not installed",
 )
-def test_sqlalchemy_dialects_alembic_bare_names() -> None:
-    """Alembic DefaultImpl resolves custom DuckDB, BigQuery, Spanner, and Spangres dialects."""
-    assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
+def test_alembic_impl_dialect_resolution_gcp() -> None:
+    """Verify DefaultImpl.get_by_dialect resolves custom BigQuery, Spanner, and Spangres Alembic impls."""
     assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
     assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
     assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl

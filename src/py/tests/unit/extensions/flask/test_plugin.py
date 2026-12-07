@@ -639,7 +639,7 @@ def test_flask_mcp_shares_wsgi_mcp_app_and_reuses_persistent_portal() -> None:
     assert observed_loops[0] == observed_loops[1]
 
 
-def test_flask_compiled_route_inherits_base_and_attaches_fastpath() -> None:
+def test_flask_compiled_route_attaches_fastpath() -> None:
     """VertebraPlugin attaches __vertebra_fastpath__."""
 
     class _Rule:

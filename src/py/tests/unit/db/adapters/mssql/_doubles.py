@@ -9,6 +9,11 @@ import threading
 import time
 from typing import Any
 
+__all__ = (
+    "_LoopbackTdsServer",
+    "_TdsWireBuilder",
+)
+
 
 class _TdsWireBuilder:
     """TDS 7.4 wire frame builder for deterministic loopback server responses."""
@@ -134,9 +139,7 @@ class _TdsWireBuilder:
             utf16 = label.encode("utf-16-le")
             row_tokens.append(0xD1)
             row_tokens.extend(struct.pack("<q", item_id))
-            row_tokens.append(fd_len := len(utf16) & 0xFF)
-            _ = fd_len
-            row_tokens[-1:] = struct.pack("<H", len(utf16))
+            row_tokens.extend(struct.pack("<H", len(utf16)))
             row_tokens.extend(utf16)
         tokens = (
             colmeta + bytes(row_tokens) + cls.doneinproc_token(0x0010, 0xC1, len(rows)) + cls.doneproc_token(0, 0, 0)
@@ -482,18 +485,6 @@ class _LoopbackTdsServer:
                     conn.sendall(_TdsWireBuilder.select_items_response([]))
                 elif "SELECT_ITEMS" in utf16_text:
                     conn.sendall(_TdsWireBuilder.select_items_response([(1, "alpha"), (2, "beta")]))
-                elif "INSERT BULK" in utf16_text:
-                    colmeta = (
-                        bytes([0x81])
-                        + struct.pack("<H", 2)
-                        + struct.pack("<IHB", 0, 0x08, 0x7F)
-                        + _TdsWireBuilder._utf16_b_varchar("id")
-                        + struct.pack("<IHBH", 0, 0x08, 0xE7, 256)
-                        + bytes([0x09, 0x04, 0xD0, 0x00, 0x34])
-                        + _TdsWireBuilder._utf16_b_varchar("label")
-                        + _TdsWireBuilder.done_token(0x0000, 0, 0)
-                    )
-                    conn.sendall(_TdsWireBuilder.build_packet(0x04, 0x01, colmeta))
                 elif "WAIT_FOR_CANCEL" in utf16_text:
                     deadline = time.monotonic() + 2.0
                     while time.monotonic() < deadline:

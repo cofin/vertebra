@@ -20,7 +20,7 @@ from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
-from tests.unit.db.adapters.mysql.conftest import (
+from tests.unit.db.adapters.mysql._doubles import (
     _extract_handshake_auth_data,
     _mysql_err_packet,
     _mysql_handshake_v10,

@@ -5,85 +5,123 @@ from __future__ import annotations
 import socket
 import struct
 import threading
-from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-def _frame(tag: bytes, body: bytes) -> bytes:
-    """Encode a 5-byte PostgreSQL wire frame."""
+__all__ = (
+    "CLIENT_FACTORIES",
+    "auth_ok_and_ready",
+    "data_row_text",
+    "error_response",
+    "extract_sql_from_frames",
+    "frame",
+    "make_async_client",
+    "make_sync_client",
+    "read_exact",
+    "read_startup",
+    "read_startup_map",
+    "read_until_sync_or_query",
+    "row_desc",
+    "run_loopback_pg",
+)
+
+
+def frame(tag: bytes, body: bytes) -> bytes:
+    """Encode a 5-byte PostgreSQL Protocol 3.0 wire frame."""
     return tag + struct.pack("!i", len(body) + 4) + body
 
 
-def _auth_ok_and_ready() -> bytes:
-    """Return AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery('I')."""
-    return b"".join(
-        (
-            _frame(b"R", struct.pack("!i", 0)),
-            _frame(b"S", b"client_encoding\x00UTF8\x00"),
-            _frame(b"S", b"DateStyle\x00ISO, MDY\x00"),
-            _frame(b"S", b"TimeZone\x00UTC\x00"),
-            _frame(b"K", struct.pack("!ii", 101, 202)),
-            _frame(b"Z", b"I"),
-        )
-    )
+def auth_ok_and_ready(
+    server_version: str | None = None,
+    *,
+    application_name: str | None = None,
+    backend_key: tuple[int, int] = (101, 202),
+) -> bytes:
+    """Build AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery('I') frames."""
+    parts = [frame(b"R", struct.pack("!i", 0))]
+    if application_name is not None:
+        parts.append(frame(b"S", b"application_name\x00" + application_name.encode("utf-8") + b"\x00"))
+    parts.append(frame(b"S", b"client_encoding\x00UTF8\x00"))
+    if server_version is not None:
+        parts.append(frame(b"S", b"server_version\x00" + server_version.encode("utf-8") + b"\x00"))
+    parts.append(frame(b"S", b"DateStyle\x00ISO, MDY\x00"))
+    parts.append(frame(b"S", b"TimeZone\x00UTC\x00"))
+    pid, secret = backend_key
+    parts.append(frame(b"K", struct.pack("!ii", pid, secret)))
+    parts.append(frame(b"Z", b"I"))
+    return b"".join(parts)
 
 
-def _row_desc(cols: tuple[tuple[str, int, int], ...]) -> bytes:
+def row_desc(cols: tuple[tuple[str, int, int], ...]) -> bytes:
     """Build a RowDescription ('T') frame."""
     parts = [struct.pack("!h", len(cols))]
     parts.extend(
         name.encode("utf-8") + b"\x00" + struct.pack("!ihihih", 0, 0, oid, 4, -1, fmt) for name, oid, fmt in cols
     )
-    return _frame(b"T", b"".join(parts))
+    return frame(b"T", b"".join(parts))
 
 
-def _data_row_text(cells: tuple[bytes | None, ...]) -> bytes:
+def data_row_text(cells: tuple[bytes | None, ...]) -> bytes:
     """Build a DataRow ('D') frame."""
     parts = [struct.pack("!h", len(cells))]
     parts.extend(struct.pack("!i", -1) if c is None else struct.pack("!i", len(c)) + c for c in cells)
-    return _frame(b"D", b"".join(parts))
+    return frame(b"D", b"".join(parts))
 
 
-def _read_exact(conn: socket.socket, n: int) -> bytes:
-    """Read exactly n bytes from a socket."""
+def read_exact(conn: socket.socket, count: int) -> bytes:
+    """Read exactly ``count`` bytes from a blocking socket."""
     buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
+    while len(buf) < count:
+        chunk = conn.recv(count - len(buf))
         if not chunk:
             raise EOFError("unexpected EOF")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def _read_startup(conn: socket.socket) -> None:
-    """Drain startup frame."""
-    raw_len = _read_exact(conn, 4)
+def read_startup(conn: socket.socket) -> None:
+    """Drain a PostgreSQL startup frame."""
+    raw_len = read_exact(conn, 4)
     (length,) = struct.unpack("!i", raw_len)
-    _read_exact(conn, length - 4)
+    read_exact(conn, length - 4)
 
 
-def _read_until_sync_or_query(conn: socket.socket) -> list[tuple[bytes, bytes]]:
-    """Read frontend frames until Sync ('S') or Query ('Q') or Terminate ('X')."""
+def read_startup_map(conn: socket.socket) -> dict[str, str]:
+    """Read a PostgreSQL Protocol 3.0 StartupMessage and return its key-value map."""
+    total_len = struct.unpack("!i", read_exact(conn, 4))[0]
+    body = read_exact(conn, total_len - 4)
+    proto = struct.unpack("!i", body[:4])[0]
+    assert proto == 196608
+    raw_items = body[4:].rstrip(b"\x00").split(b"\x00")
+    keys = [raw_items[idx].decode("utf-8") for idx in range(0, len(raw_items), 2)]
+    vals = [raw_items[idx + 1].decode("utf-8") for idx in range(0, len(raw_items), 2)]
+    return dict(zip(keys, vals, strict=True))
+
+
+def read_until_sync_or_query(conn: socket.socket) -> list[tuple[bytes, bytes]]:
+    """Read frontend frames until Sync ('S'), Query ('Q'), or Terminate ('X')."""
     frames: list[tuple[bytes, bytes]] = []
     while True:
-        hdr = _read_exact(conn, 5)
+        hdr = read_exact(conn, 5)
         tag = hdr[:1]
         (length,) = struct.unpack("!i", hdr[1:5])
-        body = _read_exact(conn, length - 4)
+        body = read_exact(conn, length - 4)
         frames.append((tag, body))
         if tag in (b"S", b"Q", b"X"):
             return frames
 
 
-def _error_response(sqlstate: str, message: str) -> bytes:
+def error_response(sqlstate: str, message: str) -> bytes:
     """Build a PostgreSQL ErrorResponse ('E') frame."""
-    body = b"SERROR\x00C" + sqlstate.encode("ascii") + b"\x00M" + message.encode("utf-8") + b"\x00\x00"
-    return _frame(b"E", body)
+    body = b"SERROR\x00VERROR\x00C" + sqlstate.encode("ascii") + b"\x00M" + message.encode("utf-8") + b"\x00\x00"
+    return frame(b"E", body)
 
 
-def _extract_sql_from_frames(
+def extract_sql_from_frames(
     frames: list[tuple[bytes, bytes]],
     prepared: dict[bytes, str] | None = None,
 ) -> str:
@@ -106,12 +144,12 @@ def _extract_sql_from_frames(
     return ""
 
 
-def _run_loopback_pg(
+def run_loopback_pg(
     handler: Callable[[socket.socket], None],
     *,
     backlog: int = 2,
 ) -> tuple[int, threading.Thread, list[BaseException], socket.socket]:
-    """Start a loopback TCP server running handler(conn) for each accepted client."""
+    """Start a loopback TCP server running handler(conn) for one accepted client."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -134,7 +172,7 @@ def _run_loopback_pg(
     return port, thread, errors, srv
 
 
-def _make_sync_client(port: int) -> SyncPostgresClient:
+def make_sync_client(port: int) -> SyncPostgresClient:
     """Create a loopback SyncPostgresClient for tests."""
     return SyncPostgresClient(
         user="postgres",
@@ -145,7 +183,7 @@ def _make_sync_client(port: int) -> SyncPostgresClient:
     )
 
 
-def _make_async_client(port: int) -> AsyncPostgresClient:
+def make_async_client(port: int) -> AsyncPostgresClient:
     """Create a loopback AsyncPostgresClient for tests."""
     return AsyncPostgresClient(
         user="postgres",
@@ -156,74 +194,7 @@ def _make_async_client(port: int) -> AsyncPostgresClient:
     )
 
 
-_CLIENT_FACTORIES: dict[Literal["sync", "async"], Callable[[int], Any]] = {
-    "sync": _make_sync_client,
-    "async": _make_async_client,
+CLIENT_FACTORIES: dict[Literal["sync", "async"], Callable[[int], Any]] = {
+    "sync": make_sync_client,
+    "async": make_async_client,
 }
-
-
-def _pg_frame(tag: bytes, payload: bytes) -> bytes:
-    """Build a length-prefixed PostgreSQL wire frame."""
-    return tag + struct.pack(">i", len(payload) + 4) + payload
-
-
-def _pg_trust_greeting_frames(server_version: str = "17.2") -> bytes:
-    """Build AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery(Idle) frames."""
-    auth_ok = _pg_frame(b"R", struct.pack(">i", 0))
-    ps_enc = _pg_frame(b"S", b"client_encoding\x00UTF8\x00")
-    ps_ver = _pg_frame(b"S", b"server_version\x00" + server_version.encode("utf-8") + b"\x00")
-    key_data = _pg_frame(b"K", struct.pack(">ii", 4242, 987654))
-    ready = _pg_frame(b"Z", b"I")
-    return auth_ok + ps_enc + ps_ver + key_data + ready
-
-
-def _pg_error_frame(sqlstate: str, message: str) -> bytes:
-    """Build a PostgreSQL ErrorResponse wire frame."""
-    body = b"SERROR\x00VERROR\x00C" + sqlstate.encode("ascii") + b"\x00M" + message.encode("utf-8") + b"\x00\x00"
-    return _pg_frame(b"E", body)
-
-
-def _recv_exact(conn: socket.socket, count: int) -> bytes:
-    """Read an exact byte count from a blocking socket."""
-    chunks = bytearray()
-    while len(chunks) < count:
-        part = conn.recv(count - len(chunks))
-        if not part:
-            msg = "unexpected EOF while reading startup packet"
-            raise EOFError(msg)
-        chunks.extend(part)
-    return bytes(chunks)
-
-
-def _read_startup_map(conn: socket.socket) -> dict[str, str]:
-    """Read a PostgreSQL Protocol 3.0 StartupMessage and return its key-value map."""
-    total_len = struct.unpack(">i", _recv_exact(conn, 4))[0]
-    body = _recv_exact(conn, total_len - 4)
-    proto = struct.unpack(">i", body[:4])[0]
-    assert proto == 196608
-    raw_items = body[4:].rstrip(b"\x00").split(b"\x00")
-    keys = [raw_items[idx].decode("utf-8") for idx in range(0, len(raw_items), 2)]
-    vals = [raw_items[idx + 1].decode("utf-8") for idx in range(0, len(raw_items), 2)]
-    return dict(zip(keys, vals, strict=True))
-
-
-__all__ = (
-    "_CLIENT_FACTORIES",
-    "_auth_ok_and_ready",
-    "_data_row_text",
-    "_error_response",
-    "_extract_sql_from_frames",
-    "_frame",
-    "_make_async_client",
-    "_make_sync_client",
-    "_pg_error_frame",
-    "_pg_frame",
-    "_pg_trust_greeting_frames",
-    "_read_exact",
-    "_read_startup",
-    "_read_startup_map",
-    "_read_until_sync_or_query",
-    "_recv_exact",
-    "_row_desc",
-    "_run_loopback_pg",
-)

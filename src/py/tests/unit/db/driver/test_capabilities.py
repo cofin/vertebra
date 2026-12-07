@@ -6,7 +6,7 @@ import gc
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
 import pytest
 
@@ -38,9 +38,6 @@ from vertebra.utils.serializers import (
     encode_json_bytes,
     encode_msgpack_bytes,
 )
-
-if TYPE_CHECKING:
-    pass
 
 
 class _ConformingSyncPipeline:

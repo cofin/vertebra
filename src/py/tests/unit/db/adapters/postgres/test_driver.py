@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
@@ -22,15 +22,14 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeSyncPostgresPool,
 )
 from tests.unit.db.adapters.postgres._doubles.wire import (
-    _auth_ok_and_ready,
-    _data_row_text,
-    _frame,
-    _pg_error_frame,
-    _pg_trust_greeting_frames,
-    _read_startup,
-    _read_startup_map,
-    _read_until_sync_or_query,
-    _row_desc,
+    auth_ok_and_ready,
+    data_row_text,
+    error_response,
+    frame,
+    read_startup,
+    read_startup_map,
+    read_until_sync_or_query,
+    row_desc,
 )
 from vertebra._postgres import (
     AsyncPostgresClient,
@@ -80,9 +79,6 @@ from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 @pytest.mark.anyio
@@ -385,8 +381,8 @@ def test_native_sync_lifecycle_and_parameter_copy_isolation() -> None:
             conn, _ = srv.accept()
             accept_count += 1
             with conn:
-                startup_seen = _read_startup_map(conn)
-                conn.sendall(_pg_trust_greeting_frames("17.2"))
+                startup_seen = read_startup_map(conn)
+                conn.sendall(auth_ok_and_ready("17.2"))
                 rest = conn.recv(16)
                 if rest == b"X\x00\x00\x00\x04":
                     terminate_count += 1
@@ -447,10 +443,10 @@ def test_native_sync_releases_gil() -> None:
         def _server() -> None:
             conn, _ = srv.accept()
             with conn:
-                _ = _read_startup_map(conn)
+                _ = read_startup_map(conn)
                 accepted.set()
                 gate.wait(timeout=5.0)
-                conn.sendall(_pg_trust_greeting_frames("16.4"))
+                conn.sendall(auth_ok_and_ready("16.4"))
                 _ = conn.recv(16)
 
         srv_thread = threading.Thread(target=_server, daemon=True)
@@ -519,9 +515,9 @@ def test_native_sync_core_exception_identity(
         def _server() -> None:
             conn, _ = srv.accept()
             with conn:
-                _ = _read_startup_map(conn)
+                _ = read_startup_map(conn)
                 if mode == "28P01":
-                    conn.sendall(_pg_error_frame("28P01", "invalid password"))
+                    conn.sendall(error_response("28P01", "invalid password"))
 
         worker = threading.Thread(target=_server, daemon=True)
         worker.start()
@@ -556,7 +552,7 @@ async def test_native_async_lifecycle_and_concurrent_progress() -> None:
         if accepted_count == 8:
             all_accepted.set()
         await gate.wait()
-        writer.write(_pg_trust_greeting_frames(f"17.{accepted_count}"))
+        writer.write(auth_ok_and_ready(f"17.{accepted_count}"))
         await writer.drain()
         _ = await reader.read(16)
         writer.close()
@@ -615,7 +611,7 @@ async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> No
         raw_len = await reader.readexactly(4)
         total_len = struct.unpack(">i", raw_len)[0]
         _ = await reader.readexactly(total_len - 4)
-        writer.write(_pg_trust_greeting_frames("17.2"))
+        writer.write(auth_ok_and_ready("17.2"))
         await writer.drain()
         data = await reader.read(16)
         if not data or data == b"X\x00\x00\x00\x04":
@@ -726,7 +722,7 @@ async def test_native_async_cancel_inflight_and_queued_completion_race() -> None
         raw_len = await reader.readexactly(4)
         total_len = struct.unpack(">i", raw_len)[0]
         _ = await reader.readexactly(total_len - 4)
-        writer.write(_pg_trust_greeting_frames("17.2"))
+        writer.write(auth_ok_and_ready("17.2"))
         await writer.drain()
         _ = await reader.read(16)
         eof_queued.set()
@@ -902,8 +898,8 @@ def test_native_constructor_zero_io_and_guc_snapshot_isolation(monkeypatch: pyte
             nonlocal startup_seen
             conn, _ = srv.accept()
             with conn:
-                startup_seen = _read_startup_map(conn)
-                conn.sendall(_pg_trust_greeting_frames("17.2"))
+                startup_seen = read_startup_map(conn)
+                conn.sendall(auth_ok_and_ready("17.2"))
                 _ = conn.recv(16)
 
         worker = threading.Thread(target=_server, daemon=True)
@@ -939,8 +935,8 @@ def test_native_constructor_unix_socket_reachability() -> None:
                 nonlocal startup_seen
                 conn, _ = srv.accept()
                 with conn:
-                    startup_seen = _read_startup_map(conn)
-                    conn.sendall(_pg_trust_greeting_frames("17.2"))
+                    startup_seen = read_startup_map(conn)
+                    conn.sendall(auth_ok_and_ready("17.2"))
                     _ = conn.recv(16)
 
             worker = threading.Thread(target=_server, daemon=True)
@@ -1071,60 +1067,60 @@ def test_sync_and_async_query_and_transaction_facades() -> None:
 
     def _serve_one(conn: socket.socket) -> None:
         with conn:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
+            read_startup(conn)
+            conn.sendall(auth_ok_and_ready())
 
-            f1 = _read_until_sync_or_query(conn)
+            f1 = read_until_sync_or_query(conn)
             assert [t for t, _ in f1] == [b"P", b"D", b"B", b"D", b"E", b"C", b"S"]
             conn.sendall(
                 b"".join(
                     (
-                        _frame(b"1", b""),
-                        _frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 23)),
-                        _row_desc((("val", 23, 0), ("val", 25, 0))),
-                        _frame(b"2", b""),
-                        _row_desc((("val", 23, 0), ("val", 25, 0))),
-                        _data_row_text((b"42", b"forty-two")),
-                        _frame(b"C", b"SELECT 1\x00"),
-                        _frame(b"3", b""),
-                        _frame(b"Z", b"I"),
+                        frame(b"1", b""),
+                        frame(b"t", struct.pack("!h", 1) + struct.pack("!I", 23)),
+                        row_desc((("val", 23, 0), ("val", 25, 0))),
+                        frame(b"2", b""),
+                        row_desc((("val", 23, 0), ("val", 25, 0))),
+                        data_row_text((b"42", b"forty-two")),
+                        frame(b"C", b"SELECT 1\x00"),
+                        frame(b"3", b""),
+                        frame(b"Z", b"I"),
                     )
                 )
             )
 
-            f2 = _read_until_sync_or_query(conn)
+            f2 = read_until_sync_or_query(conn)
             assert f2[0][0] == b"Q"
             conn.sendall(
                 b"".join(
                     (
-                        _row_desc((("a", 23, 0),)),
-                        _data_row_text((b"1",)),
-                        _frame(b"C", b"SELECT 1\x00"),
-                        _row_desc((("b", 23, 0),)),
-                        _data_row_text((b"2",)),
-                        _frame(b"C", b"SELECT 1\x00"),
-                        _frame(b"Z", b"I"),
+                        row_desc((("a", 23, 0),)),
+                        data_row_text((b"1",)),
+                        frame(b"C", b"SELECT 1\x00"),
+                        row_desc((("b", 23, 0),)),
+                        data_row_text((b"2",)),
+                        frame(b"C", b"SELECT 1\x00"),
+                        frame(b"Z", b"I"),
                     )
                 )
             )
 
-            f3 = _read_until_sync_or_query(conn)
+            f3 = read_until_sync_or_query(conn)
             assert f3[0] == (b"Q", b"BEGIN\x00")
-            conn.sendall(_frame(b"C", b"BEGIN\x00") + _frame(b"Z", b"T"))
+            conn.sendall(frame(b"C", b"BEGIN\x00") + frame(b"Z", b"T"))
 
-            f4 = _read_until_sync_or_query(conn)
+            f4 = read_until_sync_or_query(conn)
             assert f4[0] == (b"Q", b"SAVEPOINT vtb_sp_1\x00")
-            conn.sendall(_frame(b"C", b"SAVEPOINT\x00") + _frame(b"Z", b"T"))
+            conn.sendall(frame(b"C", b"SAVEPOINT\x00") + frame(b"Z", b"T"))
 
-            f5 = _read_until_sync_or_query(conn)
+            f5 = read_until_sync_or_query(conn)
             assert f5[0] == (b"Q", b"RELEASE SAVEPOINT vtb_sp_1\x00")
-            conn.sendall(_frame(b"C", b"RELEASE\x00") + _frame(b"Z", b"T"))
+            conn.sendall(frame(b"C", b"RELEASE\x00") + frame(b"Z", b"T"))
 
-            f6 = _read_until_sync_or_query(conn)
+            f6 = read_until_sync_or_query(conn)
             assert f6[0] == (b"Q", b"COMMIT\x00")
-            conn.sendall(_frame(b"C", b"COMMIT\x00") + _frame(b"Z", b"I"))
+            conn.sendall(frame(b"C", b"COMMIT\x00") + frame(b"Z", b"I"))
 
-            f7 = _read_until_sync_or_query(conn)
+            f7 = read_until_sync_or_query(conn)
             assert f7[0][0] == b"X"
 
     def _accept_two() -> None:
@@ -1215,33 +1211,33 @@ def test_jiff_session_timezone_fold_resolution_and_wire_text_rebind_refusal() ->
     def _serve() -> None:
         conn, _ = srv.accept()
         with conn:
-            _read_startup(conn)
+            read_startup(conn)
             conn.sendall(
                 b"".join(
                     (
-                        _frame(b"R", struct.pack("!i", 0)),
-                        _frame(b"S", b"client_encoding\x00UTF8\x00"),
-                        _frame(b"S", b"DateStyle\x00Postgres, MDY\x00"),
-                        _frame(b"S", b"TimeZone\x00America/New_York\x00"),
-                        _frame(b"S", b"timezone_abbreviations\x00India\x00"),
-                        _frame(b"K", struct.pack("!ii", 701, 702)),
-                        _frame(b"Z", b"I"),
+                        frame(b"R", struct.pack("!i", 0)),
+                        frame(b"S", b"client_encoding\x00UTF8\x00"),
+                        frame(b"S", b"DateStyle\x00Postgres, MDY\x00"),
+                        frame(b"S", b"TimeZone\x00America/New_York\x00"),
+                        frame(b"S", b"timezone_abbreviations\x00India\x00"),
+                        frame(b"K", struct.pack("!ii", 701, 702)),
+                        frame(b"Z", b"I"),
                     )
                 )
             )
 
-            g1 = _read_until_sync_or_query(conn)
+            g1 = read_until_sync_or_query(conn)
             query_frames_received.append(g1[0][0])
             cols = (("edt", 1184, 0), ("est", 1184, 0), ("amb", 1184, 0), ("far", 1184, 0))
             conn.sendall(
                 b"".join(
                     (
-                        _frame(b"1", b""),
-                        _frame(b"t", struct.pack("!h", 0)),
-                        _row_desc(cols),
-                        _frame(b"2", b""),
-                        _row_desc(cols),
-                        _data_row_text(
+                        frame(b"1", b""),
+                        frame(b"t", struct.pack("!h", 0)),
+                        row_desc(cols),
+                        frame(b"2", b""),
+                        row_desc(cols),
+                        data_row_text(
                             (
                                 b"Sun Nov 01 01:30:00 2026 EDT",
                                 b"Sun Nov 01 01:30:00 2026 EST",
@@ -1249,22 +1245,22 @@ def test_jiff_session_timezone_fold_resolution_and_wire_text_rebind_refusal() ->
                                 b"Wed Jul 09 07:30:00 12000 EDT",
                             )
                         ),
-                        _frame(b"C", b"SELECT 1\x00"),
-                        _frame(b"3", b""),
-                        _frame(b"Z", b"I"),
+                        frame(b"C", b"SELECT 1\x00"),
+                        frame(b"3", b""),
+                        frame(b"Z", b"I"),
                     )
                 )
             )
 
-            g_begin = _read_until_sync_or_query(conn)
+            g_begin = read_until_sync_or_query(conn)
             assert g_begin[0] == (b"Q", b"BEGIN\x00")
-            conn.sendall(_frame(b"C", b"BEGIN\x00") + _frame(b"Z", b"T"))
+            conn.sendall(frame(b"C", b"BEGIN\x00") + frame(b"Z", b"T"))
 
-            g_rb = _read_until_sync_or_query(conn)
+            g_rb = read_until_sync_or_query(conn)
             assert g_rb[0] == (b"Q", b"ROLLBACK\x00")
-            conn.sendall(_frame(b"C", b"ROLLBACK\x00") + _frame(b"Z", b"I"))
+            conn.sendall(frame(b"C", b"ROLLBACK\x00") + frame(b"Z", b"I"))
 
-            g_end = _read_until_sync_or_query(conn)
+            g_end = read_until_sync_or_query(conn)
             assert g_end[0][0] == b"X"
         srv.close()
 

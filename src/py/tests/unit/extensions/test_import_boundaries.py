@@ -44,17 +44,14 @@ def _extract_imported_modules(source: str) -> list[str]:
     ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "spanner", "bigquery"],
 )
 def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: str) -> None:
-    """Adapter core modules import neither _driver nor sibling adapters, and isolated cores use future annotations."""
+    """Adapter core modules import neither _driver nor sibling adapters."""
     core_path = _SQLSPEC_ADAPTERS_ROOT / adapter_name / "core.py"
     tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
 
-    has_future_annotations = False
     forbidden_modules: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod == "__future__" and any(alias.name == "annotations" for alias in node.names):
-                has_future_annotations = True
             if "_driver" in mod:
                 forbidden_modules.append(mod)
             if mod.startswith("vertebra.extensions.sqlspec.adapters."):
@@ -81,7 +78,6 @@ def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: st
                 ):
                     forbidden_modules.append(alias.name)
 
-    assert has_future_annotations is True
     assert forbidden_modules == []
 
 

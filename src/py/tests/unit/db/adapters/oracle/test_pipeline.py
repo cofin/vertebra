@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import pytest
 
@@ -35,9 +35,6 @@ from vertebra.db.driver.capabilities import (
     AsyncPipelineCapable,
     SyncPipelineCapable,
 )
-
-if TYPE_CHECKING:
-    pass
 
 
 @pytest.mark.anyio

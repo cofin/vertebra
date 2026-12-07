@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 from sqlspec.builder import QueryBuilder
@@ -67,9 +67,6 @@ from sqlspec.typing import StatementParameters
 from vertebra.typing import (
     ImproperConfigurationError,
 )
-
-if TYPE_CHECKING:
-    pass
 
 
 @pytest.mark.parametrize(

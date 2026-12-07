@@ -6,7 +6,7 @@ import collections
 import sys
 import time
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -37,9 +37,6 @@ from vertebra.typing import (
     reset_dependency_cache,
 )
 from vertebra.utils.serializers import decode_json, encode_json
-
-if TYPE_CHECKING:
-    pass
 
 
 class _ValkeyInMemoryRESPDriver:

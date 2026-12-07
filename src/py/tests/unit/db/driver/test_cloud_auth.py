@@ -12,7 +12,7 @@ from collections.abc import Generator
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 import anyio
@@ -36,9 +36,6 @@ from vertebra.db.driver import (
 from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
-
-if TYPE_CHECKING:
-    pass
 
 
 def _expected_sigv4_signature(

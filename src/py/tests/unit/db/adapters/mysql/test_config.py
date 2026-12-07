@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import msgspec
 import pytest
 
-from tests.unit.db.adapters.mysql.conftest import _MySQLTlsLoopbackServer
+from tests.unit.db.adapters.mysql._doubles import _MySQLTlsLoopbackServer
 from vertebra._mysql import (
     SyncMySQLClient,
 )

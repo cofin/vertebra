@@ -19,15 +19,15 @@ from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _reply_extended_query,
 )
 from tests.unit.db.adapters.postgres._doubles.wire import (
-    _CLIENT_FACTORIES,
-    _auth_ok_and_ready,
-    _error_response,
-    _extract_sql_from_frames,
-    _frame,
-    _make_async_client,
-    _read_startup,
-    _read_until_sync_or_query,
-    _run_loopback_pg,
+    CLIENT_FACTORIES,
+    auth_ok_and_ready,
+    error_response,
+    extract_sql_from_frames,
+    frame,
+    make_async_client,
+    read_startup,
+    read_until_sync_or_query,
+    run_loopback_pg,
 )
 from vertebra._vertebra import (
     IntegrityError,
@@ -57,28 +57,28 @@ def _reply_per_frame_extended(
             break
     if cols:
         return _reply_extended_query(frames, param_oids, cols, rows, command_tag, tx_status, result_fmts)
-    pdesc = _frame(
+    pdesc = frame(
         b"t",
         struct.pack("!h", len(param_oids)) + b"".join(struct.pack("!I", oid) for oid in param_oids),
     )
     parts: list[bytes] = []
     for tag, body in frames:
         if tag == b"P":
-            parts.append(_frame(b"1", b""))
+            parts.append(frame(b"1", b""))
         elif tag == b"D":
             if body[:1] == b"S":
                 parts.append(pdesc)
-                parts.append(_frame(b"n", b""))
+                parts.append(frame(b"n", b""))
             else:
-                parts.append(_frame(b"n", b""))
+                parts.append(frame(b"n", b""))
         elif tag == b"B":
-            parts.append(_frame(b"2", b""))
+            parts.append(frame(b"2", b""))
         elif tag == b"E":
-            parts.append(_frame(b"C", command_tag.encode("ascii") + b"\x00"))
+            parts.append(frame(b"C", command_tag.encode("ascii") + b"\x00"))
         elif tag == b"C":
-            parts.append(_frame(b"3", b""))
+            parts.append(frame(b"3", b""))
         elif tag == b"S":
-            parts.append(_frame(b"Z", tx_status))
+            parts.append(frame(b"Z", tx_status))
     return b"".join(parts)
 
 
@@ -104,11 +104,11 @@ async def test_single_call_select_equality_dicts_and_null(mode: Literal["sync", 
     """Verify fetch_rows matches cursor output on cold and cached runs, fetch_dicts builds dicts, and fetch_value returns NULL as None."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         prepared: dict[str, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             sql = _resolve_batch_sql(frames, prepared)
@@ -145,8 +145,8 @@ async def test_single_call_select_equality_dicts_and_null(mode: Literal["sync", 
             else:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         sql = "SELECT 1 AS a, 'x' AS b"
@@ -176,11 +176,11 @@ async def test_single_call_empty_result_no_result_set_dml_and_returning(mode: Li
     """Verify empty result sets, DDL without result set, DML counts, and INSERT RETURNING on sync and async clients."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         prepared: dict[str, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             sql = _resolve_batch_sql(frames, prepared)
@@ -195,8 +195,8 @@ async def test_single_call_empty_result_no_result_set_dml_and_returning(mode: Li
             else:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         assert await settle(mode, client.fetch_rows("SELECT 1 AS a WHERE false")) == ([], ("a",))
@@ -227,11 +227,11 @@ async def test_single_call_parameters_and_validation_errors(mode: Literal["sync"
     seen_sql: list[str] = []
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         prepared: dict[str, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             sql = _resolve_batch_sql(frames, prepared)
@@ -243,8 +243,8 @@ async def test_single_call_parameters_and_validation_errors(mode: Literal["sync"
             else:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         assert await settle(mode, client.fetch_value("SELECT %(n)s::int", {"n": 7})) == 7
@@ -269,14 +269,14 @@ async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async
     """Verify unique violation raises IntegrityError(23505) and timeout matches cursor exception class."""
 
     def _serve_unique(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        _read_until_sync_or_query(conn)
-        conn.sendall(_error_response("23505", "duplicate key value violates unique constraint") + _frame(b"Z", b"I"))
-        _read_until_sync_or_query(conn)
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        read_until_sync_or_query(conn)
+        conn.sendall(error_response("23505", "duplicate key value violates unique constraint") + frame(b"Z", b"I"))
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve_unique)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve_unique)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         with pytest.raises(IntegrityError) as exc_info:
@@ -291,13 +291,13 @@ async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async
         release = threading.Event()
 
         def _serve_delay(conn: socket.socket) -> None:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
-            _read_until_sync_or_query(conn)
+            read_startup(conn)
+            conn.sendall(auth_ok_and_ready())
+            read_until_sync_or_query(conn)
             release.wait(timeout=5.0)
 
-        t_port, t_thread, _t_errors, _ = _run_loopback_pg(_serve_delay)
-        t_client = _CLIENT_FACTORIES[mode](t_port)
+        t_port, t_thread, _t_errors, _ = run_loopback_pg(_serve_delay)
+        t_client = CLIENT_FACTORIES[mode](t_port)
         await settle(mode, t_client.connect())
         try:
             if use_single_call:
@@ -326,14 +326,14 @@ async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"
     seen_commands: list[str] = []
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         tx_status = b"I"
         staged: list[int] = []
         committed: list[int] = []
         prepared: dict[str, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             sql = _resolve_batch_sql(frames, prepared)
@@ -342,11 +342,11 @@ async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"
             if upper == "BEGIN":
                 tx_status = b"T"
                 staged = list(committed)
-                conn.sendall(_frame(b"C", b"BEGIN\x00") + _frame(b"Z", tx_status))
+                conn.sendall(frame(b"C", b"BEGIN\x00") + frame(b"Z", tx_status))
             elif upper == "ROLLBACK":
                 tx_status = b"I"
                 staged = list(committed)
-                conn.sendall(_frame(b"C", b"ROLLBACK\x00") + _frame(b"Z", tx_status))
+                conn.sendall(frame(b"C", b"ROLLBACK\x00") + frame(b"Z", tx_status))
             elif upper.startswith("INSERT"):
                 if tx_status == b"T":
                     staged.append(1)
@@ -362,8 +362,8 @@ async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"
             else:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         await settle(mode, client.begin())
@@ -385,11 +385,11 @@ async def test_async_single_call_cancellation() -> None:
     release_first = threading.Event()
 
     def _serve_queued(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         prepared: dict[str, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             sql = _resolve_batch_sql(frames, prepared)
@@ -402,8 +402,8 @@ async def test_async_single_call_cancellation() -> None:
             else:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
-    q_port, q_thread, q_errors, _ = _run_loopback_pg(_serve_queued)
-    q_client = _make_async_client(q_port)
+    q_port, q_thread, q_errors, _ = run_loopback_pg(_serve_queued)
+    q_client = make_async_client(q_port)
     await q_client.connect()
     try:
 
@@ -444,16 +444,16 @@ async def test_async_single_call_cancellation() -> None:
 
     def _serve_main(conn: socket.socket) -> None:
         with conn:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
+            read_startup(conn)
+            conn.sendall(auth_ok_and_ready())
 
-            f1 = _read_until_sync_or_query(conn)
-            assert "pg_sleep" in _extract_sql_from_frames(f1)
+            f1 = read_until_sync_or_query(conn)
+            assert "pg_sleep" in extract_sql_from_frames(f1)
             sleep_started.set()
             assert cancel_received.wait(timeout=5.0)
-            conn.sendall(_error_response("57014", "canceling statement due to user request") + _frame(b"Z", b"I"))
+            conn.sendall(error_response("57014", "canceling statement due to user request") + frame(b"Z", b"I"))
 
-            _read_until_sync_or_query(conn)
+            read_until_sync_or_query(conn)
 
     def _runner() -> None:
         try:
@@ -476,7 +476,7 @@ async def test_async_single_call_cancellation() -> None:
     thread = threading.Thread(target=_runner, daemon=True)
     thread.start()
 
-    client = _make_async_client(port)
+    client = make_async_client(port)
     await client.connect()
     try:
 

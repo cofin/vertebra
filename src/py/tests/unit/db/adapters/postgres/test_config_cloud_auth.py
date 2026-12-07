@@ -11,11 +11,11 @@ from typing import Any
 import pytest
 
 from tests.unit.db.adapters.postgres._doubles.wire import (
-    _pg_error_frame,
-    _pg_frame,
-    _pg_trust_greeting_frames,
-    _read_startup_map,
-    _recv_exact,
+    auth_ok_and_ready,
+    error_response,
+    frame,
+    read_exact,
+    read_startup_map,
 )
 from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 from vertebra.db.adapters.postgres import (
@@ -36,9 +36,9 @@ from vertebra.typing import ImproperConfigurationError
 
 def _read_pg_message(conn: socket.socket) -> tuple[bytes, bytes]:
     """Read one frontend PostgreSQL wire message `(tag, payload)`."""
-    tag = _recv_exact(conn, 1)
-    total_len = struct.unpack(">i", _recv_exact(conn, 4))[0]
-    payload = _recv_exact(conn, total_len - 4) if total_len > 4 else b""
+    tag = read_exact(conn, 1)
+    total_len = struct.unpack(">i", read_exact(conn, 4))[0]
+    payload = read_exact(conn, total_len - 4) if total_len > 4 else b""
     return tag, payload
 
 
@@ -130,16 +130,16 @@ async def test_postgres_drivers_token_provider_refresh_and_auth_retry(mode: str)
 
         def _handle_conn(conn: socket.socket, conn_idx: int) -> None:
             with conn:
-                _ = _read_startup_map(conn)
-                conn.sendall(_pg_frame(b"R", struct.pack(">i", 3)))
+                _ = read_startup_map(conn)
+                conn.sendall(frame(b"R", struct.pack(">i", 3)))
                 tag, payload = _read_pg_message(conn)
                 assert tag == b"p"
                 password = payload.rstrip(b"\x00").decode("utf-8")
                 seen_passwords.append(password)
                 if conn_idx == 2:
-                    conn.sendall(_pg_error_frame("28P01", "password authentication failed"))
+                    conn.sendall(error_response("28P01", "password authentication failed"))
                     return
-                conn.sendall(_pg_trust_greeting_frames("17.2"))
+                conn.sendall(auth_ok_and_ready("17.2"))
                 parse_pending = False
                 while True:
                     try:
@@ -151,15 +151,12 @@ async def test_postgres_drivers_token_provider_refresh_and_auth_retry(mode: str)
                     if msg_tag == b"P":
                         parse_pending = True
                     elif msg_tag == b"Q":
-                        conn.sendall(_pg_frame(b"C", b"SELECT 1\x00") + _pg_frame(b"Z", b"I"))
+                        conn.sendall(frame(b"C", b"SELECT 1\x00") + frame(b"Z", b"I"))
                     elif msg_tag == b"S":
-                        parse_complete = _pg_frame(b"1", b"") if parse_pending else b""
+                        parse_complete = frame(b"1", b"") if parse_pending else b""
                         parse_pending = False
                         conn.sendall(
-                            parse_complete
-                            + _pg_frame(b"2", b"")
-                            + _pg_frame(b"C", b"SELECT 1\x00")
-                            + _pg_frame(b"Z", b"I")
+                            parse_complete + frame(b"2", b"") + frame(b"C", b"SELECT 1\x00") + frame(b"Z", b"I")
                         )
 
         def _server() -> None:
@@ -483,8 +480,8 @@ def test_postgres_cockroach_cluster_wire_startup_forwarding() -> None:
             nonlocal startup_seen
             conn, _ = srv.accept()
             with conn:
-                startup_seen = _read_startup_map(conn)
-                conn.sendall(_pg_trust_greeting_frames("16.4"))
+                startup_seen = read_startup_map(conn)
+                conn.sendall(auth_ok_and_ready("16.4"))
                 _ = conn.recv(16)
 
         worker = threading.Thread(target=_server, daemon=True)

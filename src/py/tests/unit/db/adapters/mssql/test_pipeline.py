@@ -14,7 +14,7 @@ from tests.unit.db._pipeline_contract import (
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
 )
-from tests.unit.db.adapters.mssql.conftest import _LoopbackTdsServer
+from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (
     IntegrityError,
 )

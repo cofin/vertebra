@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -40,9 +40,6 @@ from vertebra.db.dialer.alloydb import AlloyDBAuthType, AlloyDBConfig, SyncAlloy
 from vertebra.db.dialer.cloudsql import CloudSQLConfig, EphemeralCertBundle, SyncCloudSQLDialer
 from vertebra.storage import GcpTokenSnapshot
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _await_tls_peer_close(tls_conn: ssl.SSLSocket) -> None:

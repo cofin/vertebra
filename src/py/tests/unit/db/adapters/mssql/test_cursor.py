@@ -11,7 +11,7 @@ import pytest
 
 import vertebra._mssql as mssql_native
 from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.mssql.conftest import _LoopbackTdsServer
+from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,

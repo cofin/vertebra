@@ -14,18 +14,18 @@ import pytest
 
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.postgres._doubles.wire import (
-    _CLIENT_FACTORIES,
-    _auth_ok_and_ready,
-    _data_row_text,
-    _error_response,
-    _extract_sql_from_frames,
-    _frame,
-    _make_async_client,
-    _make_sync_client,
-    _read_startup,
-    _read_until_sync_or_query,
-    _row_desc,
-    _run_loopback_pg,
+    CLIENT_FACTORIES,
+    auth_ok_and_ready,
+    data_row_text,
+    error_response,
+    extract_sql_from_frames,
+    frame,
+    make_async_client,
+    make_sync_client,
+    read_startup,
+    read_until_sync_or_query,
+    row_desc,
+    run_loopback_pg,
 )
 from vertebra._postgres import (
     AsyncPostgresCursor,
@@ -82,39 +82,39 @@ def _extended_ok(
     parts: list[bytes] = []
     if is_simple:
         if cols:
-            parts.append(_row_desc(cols))
+            parts.append(row_desc(cols))
             for row in rows:
-                parts.append(_data_row_text(row))
-        parts.append(_frame(b"C", command_tag + b"\x00"))
-        parts.append(_frame(b"Z", tx_status))
+                parts.append(data_row_text(row))
+        parts.append(frame(b"C", command_tag + b"\x00"))
+        parts.append(frame(b"Z", tx_status))
         return b"".join(parts)
 
     if has_parse:
-        parts.append(_frame(b"1", b""))
+        parts.append(frame(b"1", b""))
         oid_body = struct.pack("!h", len(param_oids)) + b"".join(struct.pack("!I", oid) for oid in param_oids)
-        parts.append(_frame(b"t", oid_body))
+        parts.append(frame(b"t", oid_body))
         if cols:
-            parts.append(_row_desc(cols))
+            parts.append(row_desc(cols))
         else:
-            parts.append(_frame(b"n", b""))
-        parts.append(_frame(b"2", b""))
+            parts.append(frame(b"n", b""))
+        parts.append(frame(b"2", b""))
         if cols:
-            parts.append(_row_desc(cols))
+            parts.append(row_desc(cols))
         else:
-            parts.append(_frame(b"n", b""))
+            parts.append(frame(b"n", b""))
     else:
-        parts.append(_frame(b"2", b""))
+        parts.append(frame(b"2", b""))
         if has_describe:
             if cols:
-                parts.append(_row_desc(cols))
+                parts.append(row_desc(cols))
             else:
-                parts.append(_frame(b"n", b""))
+                parts.append(frame(b"n", b""))
     for row in rows:
-        parts.append(_data_row_text(row))
-    parts.append(_frame(b"C", command_tag + b"\x00"))
+        parts.append(data_row_text(row))
+    parts.append(frame(b"C", command_tag + b"\x00"))
     if has_parse:
-        parts.append(_frame(b"3", b""))
-    parts.append(_frame(b"Z", tx_status))
+        parts.append(frame(b"3", b""))
+    parts.append(frame(b"Z", tx_status))
     return b"".join(parts)
 
 
@@ -132,7 +132,7 @@ async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "asy
     with pytest.raises(TypeError):
         cursor_cls()
 
-    client = _CLIENT_FACTORIES[mode](1)
+    client = CLIENT_FACTORIES[mode](1)
     cur = client.cursor()
     assert isinstance(cur, cursor_cls)
     assert cur.description is None
@@ -173,11 +173,11 @@ async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> 
     """Verify SELECT tuples, 7-item description, fetchone/fetchmany/fetchall, and row replacement."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
 
-        f1 = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(f1) == "SELECT 1 AS a, 'x' AS b"
+        f1 = read_until_sync_or_query(conn)
+        assert extract_sql_from_frames(f1) == "SELECT 1 AS a, 'x' AS b"
         conn.sendall(
             _extended_ok(
                 (),
@@ -187,8 +187,8 @@ async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> 
             )
         )
 
-        f2 = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(f2) == "SELECT n FROM seq"
+        f2 = read_until_sync_or_query(conn)
+        assert extract_sql_from_frames(f2) == "SELECT n FROM seq"
         conn.sendall(
             _extended_ok(
                 (),
@@ -198,14 +198,14 @@ async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> 
             )
         )
 
-        f3 = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(f3) == "SELECT 99 AS z"
+        f3 = read_until_sync_or_query(conn)
+        assert extract_sql_from_frames(f3) == "SELECT 99 AS z"
         conn.sendall(_extended_ok((), (("z", 23, 0),), [(b"99",)], b"SELECT 1"))
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         cur = client.cursor()
@@ -272,15 +272,15 @@ async def test_cursor_command_dml_returning_and_empty_set(
     """Verify DDL command, DML count, RETURNING, and empty SELECT contracts."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        frames = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(frames) == sql
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        frames = read_until_sync_or_query(conn)
+        assert extract_sql_from_frames(frames) == sql
         conn.sendall(_extended_ok((), cols, rows, tag))
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         cur = client.cursor()
@@ -305,28 +305,28 @@ def test_sync_cursor_named_format_and_normalized_parameters() -> None:
     seen_params: list[list[bytes | None]] = []
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
 
-        f1 = _read_until_sync_or_query(conn)
-        seen_sql.append(_extract_sql_from_frames(f1))
+        f1 = read_until_sync_or_query(conn)
+        seen_sql.append(extract_sql_from_frames(f1))
         seen_params.append(_extract_bind_params_from_frames(f1))
         conn.sendall(_extended_ok((23, 23), (("s", 23, 0),), [(b"5",)], b"SELECT 1"))
 
-        f2 = _read_until_sync_or_query(conn)
-        seen_sql.append(_extract_sql_from_frames(f2))
+        f2 = read_until_sync_or_query(conn)
+        seen_sql.append(extract_sql_from_frames(f2))
         seen_params.append(_extract_bind_params_from_frames(f2))
         conn.sendall(_extended_ok((23, 23), (("s", 23, 0),), [(b"10",)], b"SELECT 1"))
 
-        f3 = _read_until_sync_or_query(conn)
-        seen_sql.append(_extract_sql_from_frames(f3))
+        f3 = read_until_sync_or_query(conn)
+        seen_sql.append(extract_sql_from_frames(f3))
         seen_params.append(_extract_bind_params_from_frames(f3))
         conn.sendall(_extended_ok((17,), (("b", 25, 0),), [(b"ok",)], b"SELECT 1"))
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = make_sync_client(port)
     client.connect()
     try:
         cur = client.cursor()
@@ -367,17 +367,17 @@ async def test_cursor_executemany_counts_and_empty(mode: Literal["sync", "async"
 
     def _serve(conn: socket.socket) -> None:
         nonlocal exec_count
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         prepared: dict[bytes, str] = {}
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             has_parse = any(tag == b"P" for tag, _ in frames)
             has_describe = any(tag == b"D" for tag, _ in frames)
             exec_count += 1
-            assert _extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1)"
+            assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1)"
             conn.sendall(
                 _extended_ok(
                     (23,),
@@ -389,8 +389,8 @@ async def test_cursor_executemany_counts_and_empty(mode: Literal["sync", "async"
                 )
             )
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         cur = client.cursor()
@@ -423,25 +423,25 @@ async def test_cursor_server_errors_and_result_clearing(mode: Literal["sync", "a
     """Verify IntegrityError(23505) and ProgrammingError(42601) match dbapi classes and clear state."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
         conn.sendall(_extended_ok((), (("a", 23, 0),), [(b"1",)], b"SELECT 1"))
 
-        _read_until_sync_or_query(conn)
-        conn.sendall(_error_response("23505", "duplicate key value violates unique constraint") + _frame(b"Z", b"I"))
+        read_until_sync_or_query(conn)
+        conn.sendall(error_response("23505", "duplicate key value violates unique constraint") + frame(b"Z", b"I"))
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
         conn.sendall(_extended_ok((), (("a", 23, 0),), [(b"2",)], b"SELECT 1"))
 
-        _read_until_sync_or_query(conn)
-        conn.sendall(_error_response("42601", "syntax error at or near SELEC") + _frame(b"Z", b"I"))
+        read_until_sync_or_query(conn)
+        conn.sendall(error_response("42601", "syntax error at or near SELEC") + frame(b"Z", b"I"))
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         cur = client.cursor()
@@ -477,13 +477,13 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
         release = threading.Event()
 
         def _serve(conn: socket.socket) -> None:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
-            _read_until_sync_or_query(conn)
+            read_startup(conn)
+            conn.sendall(auth_ok_and_ready())
+            read_until_sync_or_query(conn)
             release.wait(timeout=5.0)
 
-        port, thread, _errors, _ = _run_loopback_pg(_serve)
-        client = _make_sync_client(port)
+        port, thread, _errors, _ = run_loopback_pg(_serve)
+        client = make_sync_client(port)
         client.connect()
         try:
             if use_cursor:
@@ -514,8 +514,8 @@ async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async
     seen_commands: list[str] = []
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
         tx_status = b"I"
         inserted_rows: list[int] = []
         committed_rows: list[int] = []
@@ -523,19 +523,19 @@ async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async
         prepared: dict[bytes, str] = {}
 
         while True:
-            frames = _read_until_sync_or_query(conn)
+            frames = read_until_sync_or_query(conn)
             if any(tag == b"X" for tag, _ in frames):
                 break
             is_simple = any(tag == b"Q" for tag, _ in frames)
             has_parse = any(tag == b"P" for tag, _ in frames)
             has_describe = any(tag == b"D" for tag, _ in frames)
-            sql = _extract_sql_from_frames(frames, prepared)
+            sql = extract_sql_from_frames(frames, prepared)
             seen_commands.append(sql)
 
             if sql.upper() == "BEGIN":
                 if fail_next_begin:
                     fail_next_begin = False
-                    conn.sendall(_error_response("40001", "begin failed") + _frame(b"Z", b"I"))
+                    conn.sendall(error_response("40001", "begin failed") + frame(b"Z", b"I"))
                 else:
                     tx_status = b"T"
                     conn.sendall(
@@ -631,8 +631,8 @@ async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async
                     )
                 )
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _CLIENT_FACTORIES[mode](port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = CLIENT_FACTORIES[mode](port)
     await settle(mode, client.connect())
     try:
         default_cur = client.cursor()
@@ -687,7 +687,7 @@ async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["
         nonlocal calls_a
         calls_a += 1
 
-    client1 = _CLIENT_FACTORIES[mode](1)
+    client1 = CLIENT_FACTORIES[mode](1)
     client1.attach_lease(_release_a)
     client1.release_lease()
     client1.release_lease()
@@ -699,7 +699,7 @@ async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["
         nonlocal calls_b
         calls_b += 1
 
-    client2 = _CLIENT_FACTORIES[mode](1)
+    client2 = CLIENT_FACTORIES[mode](1)
     client2.attach_lease(_release_b)
     del client2
     gc.collect()
@@ -716,7 +716,7 @@ async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["
         nonlocal calls_d
         calls_d += 1
 
-    client3 = _CLIENT_FACTORIES[mode](1)
+    client3 = CLIENT_FACTORIES[mode](1)
     client3.attach_lease(_release_c)
     client3.attach_lease(_release_d)
     assert calls_c == 1
@@ -733,18 +733,18 @@ async def test_async_cursor_concurrent_execute_raises_interface_error() -> None:
     release_response = threading.Event()
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
         query_received.set()
         assert release_response.wait(timeout=5.0)
         conn.sendall(_extended_ok((), (("v", 23, 0),), [(b"7",)], b"SELECT 1"))
 
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = make_async_client(port)
     await client.connect()
     try:
         cur = client.cursor()
@@ -784,20 +784,20 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
 
     def _serve_main(conn: socket.socket) -> None:
         with conn:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
+            read_startup(conn)
+            conn.sendall(auth_ok_and_ready())
 
-            f1 = _read_until_sync_or_query(conn)
-            assert _extract_sql_from_frames(f1) == "SELECT 10"
+            f1 = read_until_sync_or_query(conn)
+            assert extract_sql_from_frames(f1) == "SELECT 10"
             conn.sendall(_extended_ok((), (("v", 23, 0),), [(b"10",)], b"SELECT 1"))
 
-            f2 = _read_until_sync_or_query(conn)
-            assert "pg_sleep" in _extract_sql_from_frames(f2)
+            f2 = read_until_sync_or_query(conn)
+            assert "pg_sleep" in extract_sql_from_frames(f2)
             sleep_started.set()
             assert cancel_received.wait(timeout=5.0)
-            conn.sendall(_error_response("57014", "canceling statement due to user request") + _frame(b"Z", b"I"))
+            conn.sendall(error_response("57014", "canceling statement due to user request") + frame(b"Z", b"I"))
 
-            _read_until_sync_or_query(conn)
+            read_until_sync_or_query(conn)
 
     def _runner() -> None:
         try:
@@ -820,7 +820,7 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     thread = threading.Thread(target=_runner, daemon=True)
     thread.start()
 
-    client = _make_async_client(port)
+    client = make_async_client(port)
     await client.connect()
     try:
         cur = client.cursor()
@@ -855,9 +855,9 @@ async def test_async_cursor_fetch_ready_does_not_iterate_loop() -> None:
     """Verify fetchone, fetchmany, fetchall, and close return ReadyAwaitable and complete without a loop turn."""
 
     def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        _read_until_sync_or_query(conn)
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        read_until_sync_or_query(conn)
         conn.sendall(
             _extended_ok(
                 (),
@@ -866,10 +866,10 @@ async def test_async_cursor_fetch_ready_does_not_iterate_loop() -> None:
                 b"SELECT 4",
             )
         )
-        _read_until_sync_or_query(conn)
+        read_until_sync_or_query(conn)
 
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = make_async_client(port)
     await client.connect()
     try:
         cur = client.cursor()
@@ -921,7 +921,7 @@ async def test_async_cursor_fetch_ready_does_not_iterate_loop() -> None:
 @pytest.mark.parametrize("method_name", ["fetchone", "fetchmany", "fetchall"])
 async def test_async_cursor_fetch_ready_closed_error_on_await(method_name: str) -> None:
     """Verify fetch methods on a closed async cursor return ReadyAwaitable and raise InterfaceError on await."""
-    client = _make_async_client(1)
+    client = make_async_client(1)
     cur = client.cursor()
     await cur.close()
     aw = getattr(cur, method_name)()
@@ -933,7 +933,7 @@ async def test_async_cursor_fetch_ready_closed_error_on_await(method_name: str) 
 @pytest.mark.anyio
 async def test_async_cursor_fetch_ready_negative_size_error_on_await() -> None:
     """Verify fetchmany(-1) on an open async cursor returns ReadyAwaitable and raises ProgrammingError on await."""
-    client = _make_async_client(1)
+    client = make_async_client(1)
     cur = client.cursor()
     aw = cur.fetchmany(-1)
     assert type(aw).__name__ == "ReadyAwaitable"

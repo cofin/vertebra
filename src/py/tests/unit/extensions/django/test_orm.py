@@ -28,9 +28,6 @@ from vertebra.extensions.django.db.backends.spanner.base import (
     DatabaseWrapper as SpannerDatabaseWrapper,
 )
 from vertebra.extensions.django.db.backends.spanner.base import (
-    DatabaseWrapper as SpannerDjangoDatabaseWrapper,
-)
-from vertebra.extensions.django.db.backends.spanner.base import (
     SpannerCursorWrapper,
     _format_to_spanner,
 )
@@ -76,7 +73,7 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
     reset_dependency_cache("django_spanner.base")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
-            SpannerDjangoDatabaseWrapper(
+            SpannerDatabaseWrapper(
                 {
                     "PROJECT": "core-proj",
                     "INSTANCE": "prod-inst",
@@ -93,7 +90,7 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
         "vertebra.extensions.django.db.backends.spanner.base.ensure_module",
         lambda *args, **kwargs: None,
     )
-    spanner_wrapper = SpannerDjangoDatabaseWrapper(
+    spanner_wrapper = SpannerDatabaseWrapper(
         {
             "PROJECT": "core-proj",
             "INSTANCE": "prod-inst",
