@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
@@ -11,6 +11,7 @@ from sqlspec import StatementStack
 from sqlspec.core.parameters import ParameterStyle
 
 import vertebra._oracle as _oracle
+from tests.unit.db._doubles import settle
 from tests.unit.db.oracle_test_doubles import (
     _AsyncDriverDouble,
     _FakeAsyncOracleDriver,
@@ -577,14 +578,21 @@ def test_oracle_notify_config_validates_wait_timeout_seconds(
             OracleNotifyConfig(wait_timeout_seconds=wait_timeout_seconds)
 
 
-def test_sync_oracle_queue_store_lifecycle() -> None:
-    """Verify SyncOracleQueueStore protocol conformance, :param binds, claims, fencing, and DLQ."""
-    drv = _FakeSyncOracleDriver()
-    notify = _FakeSyncOracleNotifySource()
-    store = SyncOracleQueueStore(cast("Any", drv), notification_source=cast("Any", notify))
-    assert isinstance(store, SyncQueueStore)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async OracleQueueStore protocol conformance, :param binds, claims, fencing, and DLQ."""
+    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
+    notify_cls: Any = {"sync": _FakeSyncOracleNotifySource, "async": _FakeAsyncOracleNotifySource}[mode]
+    store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
+    protocol_cls: Any = {"sync": SyncQueueStore, "async": AsyncQueueStore}[mode]
 
-    store.ensure_schema()
+    drv = driver_cls()
+    notify = notify_cls()
+    store = store_cls(cast("Any", drv), notification_source=cast("Any", notify))
+    assert isinstance(store, protocol_cls)
+
+    await settle(mode, store.ensure_schema())
     assert any("CREATE TABLE vertebra_queue_jobs" in call[0] for call in drv.executed)
 
     entry = QueueEntry(
@@ -594,7 +602,7 @@ def test_sync_oracle_queue_store_lifecycle() -> None:
         payload=b'{"amount": 100}',
         headers={"x-correlation": "corr-1"},
     )
-    assigned = store.enqueue(entry)
+    assigned = await settle(mode, store.enqueue(entry))
     assert assigned == "ora-job-1"
     assert notify.published == [("critical", "wakeup:ora-job-1")]
 
@@ -612,14 +620,14 @@ def test_sync_oracle_queue_store_lifecycle() -> None:
             "HEADERS": '{"x-correlation": "corr-1"}',
         }
     ]
-    claimed = store.claim(["critical"], worker_id="ora-w1", lease_seconds=30.0)
+    claimed = await settle(mode, store.claim(["critical"], worker_id="ora-w1", lease_seconds=30.0))
     assert len(claimed) == 1
     assert claimed[0].job_id == "ora-job-1"
     assert claimed[0].headers == {"x-correlation": "corr-1"}
     assert any("FOR UPDATE SKIP LOCKED" in call[0] for call in drv.executed)
 
-    assert store.ack("ora-job-1", attempt=1) is True
-    assert store.heartbeat(["ora-job-1"], worker_id="ora-w1", lease_seconds=15.0) == 1
+    assert await settle(mode, store.ack("ora-job-1", attempt=1)) is True
+    assert await settle(mode, store.heartbeat(["ora-job-1"], worker_id="ora-w1", lease_seconds=15.0)) == 1
 
     drv.select_rows = [
         {
@@ -635,7 +643,7 @@ def test_sync_oracle_queue_store_lifecycle() -> None:
             "HEADERS": "{}",
         }
     ]
-    assert store.nack("ora-job-1", attempt=1, error="network failure", retry_delay_s=10.0) is True
+    assert await settle(mode, store.nack("ora-job-1", attempt=1, error="network failure", retry_delay_s=10.0)) is True
 
     drv.select_rows = [
         {
@@ -651,61 +659,12 @@ def test_sync_oracle_queue_store_lifecycle() -> None:
             "HEADERS": "{}",
         }
     ]
-    assert store.nack("ora-job-1", attempt=3, error="fatal error") is True
+    assert await settle(mode, store.nack("ora-job-1", attempt=3, error="fatal error")) is True
 
-    assert store.reserve_unique_key("ora-key-1", ttl_seconds=60.0) is True
-    store.release_unique_key("ora-key-1")
-    assert store.acquire_lease("ora-lease-1", owner_id="ora-w1", ttl_seconds=60.0) is True
-    store.release_lease("ora-lease-1", owner_id="ora-w1")
-
-
-@pytest.mark.anyio
-async def test_async_oracle_queue_store_lifecycle() -> None:
-    """Verify AsyncOracleQueueStore protocol conformance, :param binds, claims, fencing, and DLQ."""
-    drv = _FakeAsyncOracleDriver()
-    notify = _FakeAsyncOracleNotifySource()
-    store = AsyncOracleQueueStore(cast("Any", drv), notification_source=cast("Any", notify))
-    assert isinstance(store, AsyncQueueStore)
-
-    await store.ensure_schema()
-    assert any("CREATE TABLE vertebra_queue_jobs" in call[0] for call in drv.executed)
-
-    entry = QueueEntry(
-        job_id="ora-async-1",
-        queue="analytics",
-        task_name="tasks.aggregate",
-        payload=b'{"count": 50}',
-        headers={"tenant": "acme"},
-    )
-    assigned = await store.enqueue(entry)
-    assert assigned == "ora-async-1"
-    assert notify.published == [("analytics", "wakeup:ora-async-1")]
-
-    drv.select_rows = [
-        {
-            "JOB_ID": "ora-async-1",
-            "QUEUE": "analytics",
-            "TASK_NAME": "tasks.aggregate",
-            "PAYLOAD": b'{"count": 50}',
-            "ATTEMPT": 1,
-            "MAX_ATTEMPTS": 3,
-            "STATUS": "ready",
-            "LEASE_UNTIL_MS": 2000,
-            "SCHEDULED_AT_MS": None,
-            "HEADERS": '{"tenant": "acme"}',
-        }
-    ]
-    claimed = await store.claim(["analytics"], worker_id="async-w1", lease_seconds=20.0)
-    assert len(claimed) == 1
-    assert claimed[0].job_id == "ora-async-1"
-    assert any("FOR UPDATE SKIP LOCKED" in call[0] for call in drv.executed)
-
-    assert await store.ack("ora-async-1", attempt=1) is True
-    assert await store.heartbeat(["ora-async-1"], worker_id="async-w1", lease_seconds=20.0) == 1
-    assert await store.reserve_unique_key("ora-async-key", ttl_seconds=30.0) is True
-    await store.release_unique_key("ora-async-key")
-    assert await store.acquire_lease("ora-async-lease", owner_id="async-w1", ttl_seconds=30.0) is True
-    await store.release_lease("ora-async-lease", owner_id="async-w1")
+    assert await settle(mode, store.reserve_unique_key("ora-key-1", ttl_seconds=60.0)) is True
+    await settle(mode, store.release_unique_key("ora-key-1"))
+    assert await settle(mode, store.acquire_lease("ora-lease-1", owner_id="ora-w1", ttl_seconds=60.0)) is True
+    await settle(mode, store.release_lease("ora-lease-1", owner_id="ora-w1"))
 
 
 def test_sync_oracle_queue_store_extended_capabilities() -> None:

@@ -14,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
-from tests.unit.db._doubles import CountingClient
+from tests.unit.db._doubles import CountingClient, settle
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -41,102 +41,71 @@ from vertebra.db.adapters.sqlite._base import _SQLiteDriverBase
 from vertebra.db.arrow import ArrowCursor
 
 
-def test_execute_returning_commits_affected_rows(tmp_path: Path) -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: Path) -> None:
     """Complete RETURNING statements before committing and report their affected counts."""
-    config = SQLiteConfig(database=tmp_path / "returning.db")
-    driver = SyncSQLiteDriver(config)
-    observer = SyncSQLiteDriver(config)
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    config = SQLiteConfig(database=tmp_path / f"returning_{mode}.db")
+    driver = driver_cls(config)
+    observer = driver_cls(config)
     try:
-        driver.execute("CREATE TABLE items (value INTEGER)")
-        assert driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2)) == 2
-        assert observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(1,), (2,)]
-        assert driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,)) == 2
-        assert observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(11,), (12,)]
-        assert driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)) == 0
-        assert driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (-1,)) == 0
-        assert driver.execute("DELETE FROM items RETURNING value") == 2
-        assert observer.execute_tuples("SELECT value FROM items") == []
+        await settle(mode, driver.execute("CREATE TABLE items (value INTEGER)"))
+        assert await settle(mode, driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2))) == 2
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items ORDER BY value")) == [(1,), (2,)]
+        assert await settle(mode, driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,))) == 2
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items ORDER BY value")) == [(11,), (12,)]
+        assert (
+            await settle(mode, driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)))
+            == 0
+        )
+        assert await settle(mode, driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (-1,))) == 0
+        assert await settle(mode, driver.execute("DELETE FROM items RETURNING value")) == 2
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == []
     finally:
-        observer.close()
-        driver.close()
+        await settle(mode, observer.close())
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
-async def test_async_execute_returning_commits_affected_rows(tmp_path: Path) -> None:
-    """Async RETURNING calls finish their statements and persist the affected rows."""
-    config = SQLiteConfig(database=tmp_path / "returning.db")
-    driver = AsyncSQLiteDriver(config)
-    observer = AsyncSQLiteDriver(config)
-    try:
-        await driver.execute("CREATE TABLE items (value INTEGER)")
-        assert await driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2)) == 2
-        assert await observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(1,), (2,)]
-        assert await driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,)) == 2
-        assert await observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(11,), (12,)]
-        assert await driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)) == 0
-        assert await driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (-1,)) == 0
-        assert await driver.execute("DELETE FROM items RETURNING value") == 2
-        assert await observer.execute_tuples("SELECT value FROM items") == []
-    finally:
-        await observer.close()
-        await driver.close()
-
-
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
-def test_execute_returning_respects_transaction(tmp_path: Path, commit_transaction: bool) -> None:
+async def test_execute_returning_respects_transaction(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+    commit_transaction: bool,
+) -> None:
     """RETURNING reports counts while the transaction retains control of persistence."""
-    config = SQLiteConfig(database=tmp_path / "returning.db")
-    driver = SyncSQLiteDriver(config)
-    observer = SyncSQLiteDriver(config)
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    config = SQLiteConfig(database=tmp_path / f"returning_tx_{mode}.db")
+    driver = driver_cls(config)
+    observer = driver_cls(config)
     try:
-        driver.execute("CREATE TABLE items (value INTEGER)")
-        driver.begin()
-        assert driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2)) == 2
-        assert driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,)) == 2
-        assert driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (11,)) == 1
-        assert driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)) == 0
-        assert driver.execute_tuples("SELECT value FROM items") == [(12,)]
-        assert observer.execute_tuples("SELECT value FROM items") == []
+        await settle(mode, driver.execute("CREATE TABLE items (value INTEGER)"))
+        await settle(mode, driver.begin())
+        assert await settle(mode, driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2))) == 2
+        assert await settle(mode, driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,))) == 2
+        assert await settle(mode, driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (11,))) == 1
+        assert (
+            await settle(mode, driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)))
+            == 0
+        )
+        assert await settle(mode, driver.execute_tuples("SELECT value FROM items")) == [(12,)]
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == []
         if commit_transaction:
-            driver.commit()
+            await settle(mode, driver.commit())
         else:
-            driver.rollback()
+            await settle(mode, driver.rollback())
         expected = [(12,)] if commit_transaction else []
-        assert observer.execute_tuples("SELECT value FROM items") == expected
-        assert driver.execute("INSERT INTO items VALUES (?) RETURNING value", (20,)) == 1
-        assert observer.execute_tuples("SELECT value FROM items ORDER BY value") == [*expected, (20,)]
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == expected
+        assert await settle(mode, driver.execute("INSERT INTO items VALUES (?) RETURNING value", (20,))) == 1
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items ORDER BY value")) == [
+            *expected,
+            (20,),
+        ]
     finally:
-        observer.close()
-        driver.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
-async def test_async_execute_returning_respects_transaction(tmp_path: Path, commit_transaction: bool) -> None:
-    """Async RETURNING counts remain accurate through explicit commit and rollback."""
-    config = SQLiteConfig(database=tmp_path / "returning.db")
-    driver = AsyncSQLiteDriver(config)
-    observer = AsyncSQLiteDriver(config)
-    try:
-        await driver.execute("CREATE TABLE items (value INTEGER)")
-        await driver.begin()
-        assert await driver.execute("INSERT INTO items VALUES (?), (?) RETURNING value", (1, 2)) == 2
-        assert await driver.execute("UPDATE items SET value = value + ? RETURNING value", (10,)) == 2
-        assert await driver.execute("DELETE FROM items WHERE value = ? RETURNING value", (11,)) == 1
-        assert await driver.execute("UPDATE items SET value = ? WHERE value = ? RETURNING value", (0, -1)) == 0
-        assert await driver.execute_tuples("SELECT value FROM items") == [(12,)]
-        assert await observer.execute_tuples("SELECT value FROM items") == []
-        if commit_transaction:
-            await driver.commit()
-        else:
-            await driver.rollback()
-        expected = [(12,)] if commit_transaction else []
-        assert await observer.execute_tuples("SELECT value FROM items") == expected
-        assert await driver.execute("INSERT INTO items VALUES (?) RETURNING value", (20,)) == 1
-        assert await observer.execute_tuples("SELECT value FROM items ORDER BY value") == [*expected, (20,)]
-    finally:
-        await observer.close()
-        await driver.close()
+        await settle(mode, observer.close())
+        await settle(mode, driver.close())
 
 
 def test_sync_sqlite_driver_connect_reopens_closed_connection_and_reapplies_pragmas(tmp_path: Path) -> None:
@@ -183,22 +152,28 @@ def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_p
         driver.close()
 
 
-def test_sync_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(tmp_path: Path) -> None:
-    """SyncSQLiteDriver query methods leave the broker lease and statement-cache counters untouched."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """Sync and async SQLite driver query methods leave broker lease and statement-cache counters untouched."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
     broker = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
-    driver = SyncSQLiteDriver(SQLiteConfig(path=str(tmp_path / "broker_sync.db")), broker=broker)
+    driver = driver_cls(SQLiteConfig(path=str(tmp_path / f"broker_{mode}.db")), broker=broker)
     assert driver.broker is broker
     try:
-        driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
         insert_sql = "INSERT INTO items (id, label) VALUES (?, ?)"
-        assert driver.execute(insert_sql, (1, "first")) == 1
-        assert driver.execute(insert_sql, (2, "second")) == 1
-        assert driver.execute_tuples("SELECT id FROM items ORDER BY id") == [(1,), (2,)]
-        assert driver.execute_many(insert_sql, [(3, "third")]) == 1
-        assert driver.select_to_arrow("SELECT id FROM items").to_arrow_table().num_rows == 3
+        assert await settle(mode, driver.execute(insert_sql, (1, "first"))) == 1
+        assert await settle(mode, driver.execute(insert_sql, (2, "second"))) == 1
+        assert await settle(mode, driver.execute_tuples("SELECT id FROM items ORDER BY id")) == [(1,), (2,)]
+        assert await settle(mode, driver.execute_many(insert_sql, [(3, "third")])) == 1
+        assert (await settle(mode, driver.select_to_arrow("SELECT id FROM items"))).to_arrow_table().num_rows == 3
 
         with pytest.raises(DatabaseError):
-            driver.execute_tuples("SELECT * FROM nonexistent_sqlite_table")
+            await settle(mode, driver.execute_tuples("SELECT * FROM nonexistent_sqlite_table"))
 
         broker_stats = broker.stats()
         assert broker_stats.total_acquired == 0
@@ -209,306 +184,171 @@ def test_sync_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(tmp_p
         assert cache_stats.inserts == 0
         assert cache_stats.hits == 0
     finally:
-        driver.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
-async def test_async_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(tmp_path: Path) -> None:
-    """AsyncSQLiteDriver query methods leave the broker lease and statement-cache counters untouched."""
-    broker = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
-    driver = AsyncSQLiteDriver(SQLiteConfig(path=str(tmp_path / "broker_async.db")), broker=broker)
-    assert driver.broker is broker
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_cursor_backed_query_results(mode: Literal["sync", "async"]) -> None:
+    """Sync and async driver query methods report rows, columns, counts, and rowids from one native cursor call."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    driver = driver_cls()
     try:
-        await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        insert_sql = "INSERT INTO items (id, label) VALUES (?, ?)"
-        assert await driver.execute(insert_sql, (1, "first")) == 1
-        assert await driver.execute(insert_sql, (2, "second")) == 1
-        assert await driver.execute_tuples("SELECT id FROM items ORDER BY id") == [(1,), (2,)]
-        assert await driver.execute_many(insert_sql, [(3, "third")]) == 1
-        assert (await driver.select_to_arrow("SELECT id FROM items")).to_arrow_table().num_rows == 3
-
-        with pytest.raises(DatabaseError):
-            await driver.execute_tuples("SELECT * FROM nonexistent_sqlite_table")
-
-        broker_stats = broker.stats()
-        assert broker_stats.total_acquired == 0
-        assert broker_stats.active_leases == 0
-        sc = broker.statement_cache()
-        assert sc is not None
-        cache_stats = sc.stats()
-        assert cache_stats.inserts == 0
-        assert cache_stats.hits == 0
-    finally:
-        await driver.close()
-
-
-def test_sync_sqlite_driver_cursor_backed_query_results() -> None:
-    """Sync driver query methods report rows, columns, counts, and rowids from one native cursor call."""
-    driver = SyncSQLiteDriver()
-    try:
-        assert driver.execute_with_description("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)") == ([], ())
+        assert await settle(
+            mode,
+            driver.execute_with_description("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"),
+        ) == ([], ())
         assert driver.lastrowid is None
 
-        assert driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("a",)) == (1, 1)
+        assert await settle(mode, driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("a",))) == (1, 1)
         assert driver.lastrowid == 1
-        assert driver.execute_dml("UPDATE items SET label = ?", ("b",)) == (1, None)
+        assert await settle(mode, driver.execute_dml("UPDATE items SET label = ?", ("b",))) == (1, None)
         assert driver.lastrowid is None
 
-        assert driver.execute_tuples("INSERT INTO items (label) VALUES (?) RETURNING id", ("c",)) == [(2,)]
+        assert await settle(
+            mode, driver.execute_tuples("INSERT INTO items (label) VALUES (?) RETURNING id", ("c",))
+        ) == [(2,)]
         assert driver.lastrowid == 2
-        assert driver.execute_with_description("SELECT id, label FROM items ORDER BY id") == (
+        assert await settle(mode, driver.execute_with_description("SELECT id, label FROM items ORDER BY id")) == (
             [(1, "b"), (2, "c")],
             ("id", "label"),
         )
         assert driver.lastrowid is None
 
-        assert driver.execute("SELECT id FROM items") == 0
-        assert driver.execute_dml("UPDATE items SET label = 'z' WHERE id = 99") == (0, None)
-        assert driver.select("CREATE TABLE other (id INTEGER)") == []
-        assert driver.select_one("SELECT 1 AS a") == {"a": 1}
-        assert driver.select_value("SELECT count(*) FROM items") == 2
+        assert await settle(mode, driver.execute("SELECT id FROM items")) == 0
+        assert await settle(mode, driver.execute_dml("UPDATE items SET label = 'z' WHERE id = 99")) == (0, None)
+        assert await settle(mode, driver.select("CREATE TABLE other (id INTEGER)")) == []
+        assert await settle(mode, driver.select_one("SELECT 1 AS a")) == {"a": 1}
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM items")) == 2
 
         many_sql = "INSERT INTO items (label) VALUES (?)"
-        assert driver.execute_many(many_sql, [("d",), ("e",), ("f",)]) == 3
-        assert driver.execute_many(many_sql, []) == 0
-        assert driver.select_value("SELECT count(*) FROM items") == 5
+        assert await settle(mode, driver.execute_many(many_sql, [("d",), ("e",), ("f",)])) == 3
+        assert await settle(mode, driver.execute_many(many_sql, [])) == 0
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM items")) == 5
 
         with pytest.raises(IntegrityError):
-            driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "dup"))
+            await settle(mode, driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "dup")))
         with pytest.raises(ProgrammingError):
-            driver.execute_tuples("SELECT * FROM missing_items")
+            await settle(mode, driver.execute_tuples("SELECT * FROM missing_items"))
     finally:
-        driver.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
-async def test_async_sqlite_driver_cursor_backed_query_results() -> None:
-    """Async driver query methods report rows, columns, counts, and rowids from one native cursor call."""
-    driver = AsyncSQLiteDriver()
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_cursor_returns_new_native_cursor(mode: Literal["sync", "async"]) -> None:
+    """SQLite driver cursor() hands out a distinct native cursor per call and rejects a closed driver."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    expected_cursor_name = {"sync": "SyncSQLiteCursor", "async": "AsyncSQLiteCursor"}[mode]
+    driver = driver_cls()
     try:
-        created = await driver.execute_with_description("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        assert created == ([], ())
-        assert driver.lastrowid is None
+        first = driver.cursor()
+        second = driver.cursor()
+        assert first is not second
+        assert type(first).__name__ == expected_cursor_name
+        assert type(second).__name__ == expected_cursor_name
+        await settle(mode, first.execute("SELECT 1"))
+        assert await settle(mode, first.fetchall()) == [(1,)]
+    finally:
+        await settle(mode, driver.close())
+    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
+        driver.cursor()
+    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
+        await settle(mode, driver.execute_tuples("SELECT 1"))
 
-        assert await driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("a",)) == (1, 1)
-        assert driver.lastrowid == 1
-        assert await driver.execute_dml("UPDATE items SET label = ?", ("b",)) == (1, None)
-        assert driver.lastrowid is None
 
-        assert await driver.execute_tuples("INSERT INTO items (label) VALUES (?) RETURNING id", ("c",)) == [(2,)]
-        assert driver.lastrowid == 2
-        assert await driver.execute_with_description("SELECT id, label FROM items ORDER BY id") == (
-            [(1, "b"), (2, "c")],
-            ("id", "label"),
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["sync", "async"]) -> None:
+    """A lazy-begin cursor from sync or async SQLite drivers opens a transaction the driver can roll back."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    driver = driver_cls()
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
+        assert driver.in_transaction is False
+        await settle(mode, driver.cursor(lazy_begin=True).execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
+        assert driver.in_transaction is True
+        await settle(mode, driver.rollback())
+        assert driver.in_transaction is False
+        assert await settle(mode, driver.execute_tuples("SELECT count(*) FROM items")) == [(0,)]
+
+        await settle(mode, driver.execute("INSERT INTO items VALUES (?, ?)", (2, "b")))
+        assert driver.in_transaction is False
+        assert await settle(mode, driver.execute_tuples("SELECT id FROM items")) == [(2,)]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_execute_tuples_returning_autocommits_without_implicit_transaction(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """Sync and async execute_tuples with RETURNING run in autocommit outside an explicit transaction."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    config = SQLiteConfig(database=tmp_path / f"{mode}_tuples_autocommit.db")
+    driver = driver_cls(config)
+    observer = driver_cls(config)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (value INTEGER)"))
+        assert driver.in_transaction is False
+
+        inserted = await settle(mode, driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (1,)))
+        assert inserted == [(1,)]
+        assert driver.in_transaction is False
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items ORDER BY value")) == [(1,)]
+
+        updated = await settle(
+            mode,
+            driver.execute_tuples("UPDATE items SET value = value + ? RETURNING value", (10,)),
         )
-        assert driver.lastrowid is None
-
-        assert await driver.execute("SELECT id FROM items") == 0
-        assert await driver.execute_dml("UPDATE items SET label = 'z' WHERE id = 99") == (0, None)
-        assert await driver.select("CREATE TABLE other (id INTEGER)") == []
-        assert await driver.select_one("SELECT 1 AS a") == {"a": 1}
-        assert await driver.select_value("SELECT count(*) FROM items") == 2
-
-        many_sql = "INSERT INTO items (label) VALUES (?)"
-        assert await driver.execute_many(many_sql, [("d",), ("e",), ("f",)]) == 3
-        assert await driver.execute_many(many_sql, []) == 0
-        assert await driver.select_value("SELECT count(*) FROM items") == 5
-
-        with pytest.raises(IntegrityError):
-            await driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "dup"))
-        with pytest.raises(ProgrammingError):
-            await driver.execute_tuples("SELECT * FROM missing_items")
-    finally:
-        await driver.close()
-
-
-def test_sync_sqlite_driver_cursor_returns_new_native_cursor() -> None:
-    """SyncSQLiteDriver.cursor hands out a distinct native cursor per call and rejects a closed driver."""
-    driver = SyncSQLiteDriver()
-    try:
-        first = driver.cursor()
-        second = driver.cursor()
-        assert first is not second
-        assert type(first).__name__ == "SyncSQLiteCursor"
-        assert type(second).__name__ == "SyncSQLiteCursor"
-        first.execute("SELECT 1")
-        assert first.fetchall() == [(1,)]
-    finally:
-        driver.close()
-    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
-        driver.cursor()
-    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
-        driver.execute_tuples("SELECT 1")
-
-
-@pytest.mark.anyio
-async def test_async_sqlite_driver_cursor_returns_new_native_cursor() -> None:
-    """AsyncSQLiteDriver.cursor is a plain call that hands out a distinct native cursor each time."""
-    driver = AsyncSQLiteDriver()
-    try:
-        first = driver.cursor()
-        second = driver.cursor()
-        assert first is not second
-        assert type(first).__name__ == "AsyncSQLiteCursor"
-        assert type(second).__name__ == "AsyncSQLiteCursor"
-        await first.execute("SELECT 1")
-        assert await first.fetchall() == [(1,)]
-    finally:
-        await driver.close()
-    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
-        driver.cursor()
-    with pytest.raises(InterfaceError, match="SQLite driver is closed"):
-        await driver.execute_tuples("SELECT 1")
-
-
-def test_sync_sqlite_driver_cursor_lazy_begin_opens_transaction() -> None:
-    """A lazy-begin cursor from the sync driver opens a transaction the driver can roll back."""
-    driver = SyncSQLiteDriver()
-    try:
-        driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        assert driver.in_transaction is False
-        driver.cursor(lazy_begin=True).execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
-        assert driver.in_transaction is True
-        driver.rollback()
-        assert driver.in_transaction is False
-        assert driver.execute_tuples("SELECT count(*) FROM items") == [(0,)]
-
-        driver.execute("INSERT INTO items VALUES (?, ?)", (2, "b"))
-        assert driver.in_transaction is False
-        assert driver.execute_tuples("SELECT id FROM items") == [(2,)]
-    finally:
-        driver.close()
-
-
-@pytest.mark.anyio
-async def test_async_sqlite_driver_cursor_lazy_begin_opens_transaction() -> None:
-    """A lazy-begin cursor from the async driver opens a transaction the driver can roll back."""
-    driver = AsyncSQLiteDriver()
-    try:
-        await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        assert driver.in_transaction is False
-        await driver.cursor(lazy_begin=True).execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
-        assert driver.in_transaction is True
-        await driver.rollback()
-        assert driver.in_transaction is False
-        assert await driver.execute_tuples("SELECT count(*) FROM items") == [(0,)]
-
-        await driver.execute("INSERT INTO items VALUES (?, ?)", (2, "b"))
-        assert driver.in_transaction is False
-        assert await driver.execute_tuples("SELECT id FROM items") == [(2,)]
-    finally:
-        await driver.close()
-
-
-def test_execute_tuples_returning_autocommits_without_implicit_transaction(tmp_path: Path) -> None:
-    """Sync execute_tuples with RETURNING runs in autocommit outside an explicit transaction."""
-    config = SQLiteConfig(database=tmp_path / "tuples_autocommit.db")
-    driver = SyncSQLiteDriver(config)
-    observer = SyncSQLiteDriver(config)
-    try:
-        driver.execute("CREATE TABLE items (value INTEGER)")
-        assert driver.in_transaction is False
-
-        inserted = driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (1,))
-        assert inserted == [(1,)]
-        assert driver.in_transaction is False
-        assert observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(1,)]
-
-        updated = driver.execute_tuples("UPDATE items SET value = value + ? RETURNING value", (10,))
         assert updated == [(11,)]
         assert driver.in_transaction is False
-        assert observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(11,)]
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items ORDER BY value")) == [(11,)]
 
-        deleted = driver.execute_tuples("DELETE FROM items WHERE value = ? RETURNING value", (11,))
+        deleted = await settle(
+            mode,
+            driver.execute_tuples("DELETE FROM items WHERE value = ? RETURNING value", (11,)),
+        )
         assert deleted == [(11,)]
         assert driver.in_transaction is False
-        assert observer.execute_tuples("SELECT value FROM items") == []
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == []
     finally:
-        observer.close()
-        driver.close()
+        await settle(mode, observer.close())
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
-async def test_async_execute_tuples_returning_autocommits_without_implicit_transaction(tmp_path: Path) -> None:
-    """Async execute_tuples with RETURNING runs in autocommit outside an explicit transaction."""
-    config = SQLiteConfig(database=tmp_path / "async_tuples_autocommit.db")
-    driver = AsyncSQLiteDriver(config)
-    observer = AsyncSQLiteDriver(config)
-    try:
-        await driver.execute("CREATE TABLE items (value INTEGER)")
-        assert driver.in_transaction is False
-
-        inserted = await driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (1,))
-        assert inserted == [(1,)]
-        assert driver.in_transaction is False
-        assert await observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(1,)]
-
-        updated = await driver.execute_tuples("UPDATE items SET value = value + ? RETURNING value", (10,))
-        assert updated == [(11,)]
-        assert driver.in_transaction is False
-        assert await observer.execute_tuples("SELECT value FROM items ORDER BY value") == [(11,)]
-
-        deleted = await driver.execute_tuples("DELETE FROM items WHERE value = ? RETURNING value", (11,))
-        assert deleted == [(11,)]
-        assert driver.in_transaction is False
-        assert await observer.execute_tuples("SELECT value FROM items") == []
-    finally:
-        await observer.close()
-        await driver.close()
-
-
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
-def test_execute_tuples_returning_respects_explicit_transaction(tmp_path: Path, commit_transaction: bool) -> None:
-    """Sync execute_tuples preserves active caller transaction scope until commit or rollback."""
-    config = SQLiteConfig(database=tmp_path / "tuples_tx.db")
-    driver = SyncSQLiteDriver(config)
-    observer = SyncSQLiteDriver(config)
-    try:
-        driver.execute("CREATE TABLE items (value INTEGER)")
-        driver.begin()
-        assert driver.in_transaction is True
-        assert driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (7,)) == [(7,)]
-        assert driver.in_transaction is True
-        assert observer.execute_tuples("SELECT value FROM items") == []
-        if commit_transaction:
-            driver.commit()
-        else:
-            driver.rollback()
-        assert driver.in_transaction is False
-        expected = [(7,)] if commit_transaction else []
-        assert observer.execute_tuples("SELECT value FROM items") == expected
-    finally:
-        observer.close()
-        driver.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
-async def test_async_execute_tuples_returning_respects_explicit_transaction(
+async def test_execute_tuples_returning_respects_explicit_transaction(
+    mode: Literal["sync", "async"],
     tmp_path: Path,
     commit_transaction: bool,
 ) -> None:
-    """Async execute_tuples preserves active caller transaction scope until commit or rollback."""
-    config = SQLiteConfig(database=tmp_path / "async_tuples_tx.db")
-    driver = AsyncSQLiteDriver(config)
-    observer = AsyncSQLiteDriver(config)
+    """Sync and async execute_tuples preserve active caller transaction scope until commit or rollback."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    config = SQLiteConfig(database=tmp_path / f"{mode}_tuples_tx.db")
+    driver = driver_cls(config)
+    observer = driver_cls(config)
     try:
-        await driver.execute("CREATE TABLE items (value INTEGER)")
-        await driver.begin()
+        await settle(mode, driver.execute("CREATE TABLE items (value INTEGER)"))
+        await settle(mode, driver.begin())
         assert driver.in_transaction is True
-        assert await driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (7,)) == [(7,)]
+        assert await settle(mode, driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (7,))) == [(7,)]
         assert driver.in_transaction is True
-        assert await observer.execute_tuples("SELECT value FROM items") == []
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == []
         if commit_transaction:
-            await driver.commit()
+            await settle(mode, driver.commit())
         else:
-            await driver.rollback()
+            await settle(mode, driver.rollback())
         assert driver.in_transaction is False
         expected = [(7,)] if commit_transaction else []
-        assert await observer.execute_tuples("SELECT value FROM items") == expected
+        assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == expected
     finally:
-        await observer.close()
-        await driver.close()
+        await settle(mode, observer.close())
+        await settle(mode, driver.close())
 
 
 def test_sqlite_driver_module_split_import_parity() -> None:
@@ -649,32 +489,37 @@ def test_sync_cursor_fetch_walk_and_sizes() -> None:
         client.close()
 
 
-def test_sync_cursor_lazy_begin_opens_transactions() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_lazy_begin_opens_transactions(mode: Literal["sync", "async"]) -> None:
     """Open a transaction before each statement when none is active, and only when asked."""
-    client = _seeded_cursor_client()
+    client: Any = _seeded_cursor_client() if mode == "sync" else await _seeded_async_cursor_client()
     try:
         lazy = client.cursor(lazy_begin=True)
-        lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
+        await settle(mode, lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
         assert client.in_transaction is True
-        client.rollback()
-        assert client.cursor().execute("SELECT count(*) FROM items").fetchall() == [(0,)]
+        await settle(mode, client.rollback())
+        check = await settle(mode, client.cursor().execute("SELECT count(*) FROM items"))
+        assert await settle(mode, check.fetchall()) == [(0,)]
 
-        lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
-        client.commit()
-        lazy.executemany("INSERT INTO items VALUES (?, ?)", [(2, "b")])
+        await settle(mode, lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
+        await settle(mode, client.commit())
+        await settle(mode, lazy.executemany("INSERT INTO items VALUES (?, ?)", [(2, "b")]))
         assert client.in_transaction is True
-        client.rollback()
-        assert client.cursor().execute("SELECT id FROM items").fetchall() == [(1,)]
+        await settle(mode, client.rollback())
+        check_id = await settle(mode, client.cursor().execute("SELECT id FROM items"))
+        assert await settle(mode, check_id.fetchall()) == [(1,)]
 
-        lazy.executemany("INSERT INTO items VALUES (?, ?)", [])
+        await settle(mode, lazy.executemany("INSERT INTO items VALUES (?, ?)", []))
         assert client.in_transaction is False
 
         default = client.cursor()
-        default.execute("INSERT INTO items VALUES (?, ?)", (3, "c"))
+        await settle(mode, default.execute("INSERT INTO items VALUES (?, ?)", (3, "c")))
         assert client.in_transaction is False
-        assert default.execute("SELECT id FROM items ORDER BY id").fetchall() == [(1,), (3,)]
+        after_default = await settle(mode, default.execute("SELECT id FROM items ORDER BY id"))
+        assert await settle(mode, after_default.fetchall()) == [(1,), (3,)]
     finally:
-        client.close()
+        await settle(mode, client.close())
 
 
 def test_sync_cursor_serializes_two_threads() -> None:
@@ -945,34 +790,6 @@ async def test_async_cursor_failed_statement_clears_result(
         assert cursor.lastrowid is None
         assert await cursor.fetchall() == []
         assert await (await cursor.execute("SELECT 2 AS b")).fetchall() == [(2,)]
-    finally:
-        await client.close()
-
-
-@pytest.mark.anyio
-async def test_async_cursor_lazy_begin_opens_transactions() -> None:
-    """Open a transaction before each statement when none is active, and only when asked."""
-    client = await _seeded_async_cursor_client()
-    try:
-        lazy = client.cursor(lazy_begin=True)
-        await lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
-        assert client.in_transaction is True
-        await client.rollback()
-        assert await (await client.cursor().execute("SELECT count(*) FROM items")).fetchall() == [(0,)]
-
-        await lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
-        await client.commit()
-        await lazy.executemany("INSERT INTO items VALUES (?, ?)", [(2, "b")])
-        assert client.in_transaction is True
-        await client.rollback()
-        assert await (await client.cursor().execute("SELECT count(*) FROM items")).fetchall() == [(1,)]
-
-        await lazy.executemany("INSERT INTO items VALUES (?, ?)", [])
-        assert client.in_transaction is False
-
-        default = client.cursor()
-        await default.execute("INSERT INTO items VALUES (?, ?)", (3, "c"))
-        assert client.in_transaction is False
     finally:
         await client.close()
 
@@ -1583,233 +1400,136 @@ class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
     label: str
 
 
-def test_sync_sqlite_driver_single_call_dispatch_and_hydration() -> None:
-    """Each SyncSQLiteDriver query method dispatches through one bound native client call."""
-    counter = CountingClient(SyncSQLiteClient(":memory:"))
-    driver = SyncSQLiteDriver(_client=cast("SyncSQLiteClient", counter))
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["sync", "async"]) -> None:
+    """Each SQLite driver query method dispatches through one bound native client call."""
+    client_cls: Any = {"sync": SyncSQLiteClient, "async": AsyncSQLiteClient}[mode]
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    counter = CountingClient(client_cls(":memory:"))
+    driver = driver_cls(_client=counter)
     try:
         counter.calls.clear()
-        assert driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)") == 0
+        assert await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")) == 0
         assert counter.calls == ["execute_dml"]
 
         counter.calls.clear()
-        assert driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("alpha",)) == (1, 1)
+        assert await settle(mode, driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("alpha",))) == (1, 1)
         assert counter.calls == ["execute_dml"]
 
         counter.calls.clear()
-        assert driver.select("SELECT id, label FROM items ORDER BY id") == [{"id": 1, "label": "alpha"}]
+        assert await settle(mode, driver.select("SELECT id, label FROM items ORDER BY id")) == [
+            {"id": 1, "label": "alpha"}
+        ]
         assert counter.calls == ["fetch_dicts"]
 
         counter.calls.clear()
-        assert driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,)) == {"id": 1, "label": "alpha"}
-        assert counter.calls == ["fetch_dicts"]
-
-        counter.calls.clear()
-        assert driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,)) == {
+        assert await settle(mode, driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,))) == {
             "id": 1,
             "label": "alpha",
         }
         assert counter.calls == ["fetch_dicts"]
 
         counter.calls.clear()
-        assert driver.select_value("SELECT label FROM items WHERE id = ?", (1,)) == "alpha"
+        assert await settle(mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,))) == {
+            "id": 1,
+            "label": "alpha",
+        }
+        assert counter.calls == ["fetch_dicts"]
+
+        counter.calls.clear()
+        assert await settle(mode, driver.select_value("SELECT label FROM items WHERE id = ?", (1,))) == "alpha"
         assert counter.calls == ["fetch_value"]
 
         counter.calls.clear()
-        assert driver.execute_with_description("SELECT id, label FROM items ORDER BY id") == (
+        assert await settle(mode, driver.execute_with_description("SELECT id, label FROM items ORDER BY id")) == (
             [(1, "alpha")],
             ("id", "label"),
         )
         assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
-        assert driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "alpha")]
+        assert await settle(mode, driver.execute_tuples("SELECT id, label FROM items ORDER BY id")) == [(1, "alpha")]
         assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
-        assert driver.select("SELECT 1 AS a", schema_type=dict) == [{"a": 1}]
+        assert await settle(mode, driver.select("SELECT 1 AS a", schema_type=dict)) == [{"a": 1}]
         assert counter.calls == ["fetch_dicts"]
 
         counter.calls.clear()
-        assert driver.select("SELECT id, label FROM items ORDER BY id", schema_type=_ItemSchema) == [
-            _ItemSchema(id=1, label="alpha"),
-        ]
+        assert await settle(
+            mode,
+            driver.select("SELECT id, label FROM items ORDER BY id", schema_type=_ItemSchema),
+        ) == [_ItemSchema(id=1, label="alpha")]
         assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
-        assert driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,), schema_type=_ItemSchema) == (
-            _ItemSchema(id=1, label="alpha")
-        )
+        assert await settle(
+            mode,
+            driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,), schema_type=_ItemSchema),
+        ) == _ItemSchema(id=1, label="alpha")
         assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
-        assert driver.select_one_or_none(
-            "SELECT id, label FROM items WHERE id = ?",
-            (1,),
-            schema_type=_ItemSchema,
+        assert await settle(
+            mode,
+            driver.select_one_or_none(
+                "SELECT id, label FROM items WHERE id = ?",
+                (1,),
+                schema_type=_ItemSchema,
+            ),
         ) == _ItemSchema(id=1, label="alpha")
         assert counter.calls == ["fetch_rows"]
     finally:
-        driver.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
-async def test_async_sqlite_driver_single_call_dispatch_and_hydration() -> None:
-    """Each AsyncSQLiteDriver query method dispatches through one bound native client call."""
-    counter = CountingClient(AsyncSQLiteClient(":memory:"))
-    driver = AsyncSQLiteDriver(_client=cast("AsyncSQLiteClient", counter))
-    try:
-        counter.calls.clear()
-        assert await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)") == 0
-        assert counter.calls == ["execute_dml"]
-
-        counter.calls.clear()
-        assert await driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("alpha",)) == (1, 1)
-        assert counter.calls == ["execute_dml"]
-
-        counter.calls.clear()
-        assert await driver.select("SELECT id, label FROM items ORDER BY id") == [{"id": 1, "label": "alpha"}]
-        assert counter.calls == ["fetch_dicts"]
-
-        counter.calls.clear()
-        assert await driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,)) == {
-            "id": 1,
-            "label": "alpha",
-        }
-        assert counter.calls == ["fetch_dicts"]
-
-        counter.calls.clear()
-        assert await driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,)) == {
-            "id": 1,
-            "label": "alpha",
-        }
-        assert counter.calls == ["fetch_dicts"]
-
-        counter.calls.clear()
-        assert await driver.select_value("SELECT label FROM items WHERE id = ?", (1,)) == "alpha"
-        assert counter.calls == ["fetch_value"]
-
-        counter.calls.clear()
-        assert await driver.execute_with_description("SELECT id, label FROM items ORDER BY id") == (
-            [(1, "alpha")],
-            ("id", "label"),
-        )
-        assert counter.calls == ["fetch_rows"]
-
-        counter.calls.clear()
-        assert await driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "alpha")]
-        assert counter.calls == ["fetch_rows"]
-
-        counter.calls.clear()
-        assert await driver.select("SELECT 1 AS a", schema_type=dict) == [{"a": 1}]
-        assert counter.calls == ["fetch_dicts"]
-
-        counter.calls.clear()
-        assert await driver.select("SELECT id, label FROM items ORDER BY id", schema_type=_ItemSchema) == [
-            _ItemSchema(id=1, label="alpha"),
-        ]
-        assert counter.calls == ["fetch_rows"]
-
-        counter.calls.clear()
-        assert await driver.select_one("SELECT id, label FROM items WHERE id = ?", (1,), schema_type=_ItemSchema) == (
-            _ItemSchema(id=1, label="alpha")
-        )
-        assert counter.calls == ["fetch_rows"]
-
-        counter.calls.clear()
-        assert await driver.select_one_or_none(
-            "SELECT id, label FROM items WHERE id = ?",
-            (1,),
-            schema_type=_ItemSchema,
-        ) == _ItemSchema(id=1, label="alpha")
-        assert counter.calls == ["fetch_rows"]
-    finally:
-        await driver.close()
-
-
-def test_sync_sqlite_driver_value_type_not_found_and_lastrowid() -> None:
-    """Sync driver coerces select_value, raises NotFoundError on empty sets, and reads lastrowid from the client."""
-    driver = SyncSQLiteDriver()
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_value_type_not_found_and_lastrowid(mode: Literal["sync", "async"]) -> None:
+    """SQLite drivers coerce select_value, raise NotFoundError on empty sets, and read lastrowid from the client."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    driver = driver_cls()
     try:
         assert driver.lastrowid is None
-        assert driver.select("SELECT 1 AS a", schema_type=dict) == [{"a": 1}]
-        assert driver.select_value("SELECT 1", value_type=str) == "1"
+        assert await settle(mode, driver.select("SELECT 1 AS a", schema_type=dict)) == [{"a": 1}]
+        assert await settle(mode, driver.select_value("SELECT 1", value_type=str)) == "1"
 
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            driver.select_one("SELECT 1 WHERE 1 = 0")
+            await settle(mode, driver.select_one("SELECT 1 WHERE 1 = 0"))
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            driver.select_value("SELECT 1 WHERE 1 = 0")
-        assert driver.select_one_or_none("SELECT 1 WHERE 1 = 0") is None
+            await settle(mode, driver.select_value("SELECT 1 WHERE 1 = 0"))
+        assert await settle(mode, driver.select_one_or_none("SELECT 1 WHERE 1 = 0")) is None
 
-        assert driver.select("CREATE TABLE ddl_empty_a (id INTEGER)") == []
-        assert driver.execute_with_description("CREATE TABLE ddl_empty_b (id INTEGER)") == ([], ())
+        assert await settle(mode, driver.select("CREATE TABLE ddl_empty_a (id INTEGER)")) == []
+        assert await settle(mode, driver.execute_with_description("CREATE TABLE ddl_empty_b (id INTEGER)")) == ([], ())
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            driver.select_one("CREATE TABLE ddl_empty_c (id INTEGER)")
+            await settle(mode, driver.select_one("CREATE TABLE ddl_empty_c (id INTEGER)"))
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            driver.select_value("CREATE TABLE ddl_empty_d (id INTEGER)")
-        assert driver.select_one_or_none("CREATE TABLE ddl_empty_e (id INTEGER)") is None
+            await settle(mode, driver.select_value("CREATE TABLE ddl_empty_d (id INTEGER)"))
+        assert await settle(mode, driver.select_one_or_none("CREATE TABLE ddl_empty_e (id INTEGER)")) is None
 
-        driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        assert driver.execute("INSERT INTO items (label) VALUES (?)", ("first",)) == 1
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
+        assert await settle(mode, driver.execute("INSERT INTO items (label) VALUES (?)", ("first",))) == 1
         assert driver.lastrowid == 1
-        assert driver.execute_many("INSERT INTO items (label) VALUES (?)", [("second",), ("third",)]) == 2
+        assert (
+            await settle(mode, driver.execute_many("INSERT INTO items (label) VALUES (?)", [("second",), ("third",)]))
+            == 2
+        )
         assert driver.lastrowid == 1
-        driver.cursor().execute("INSERT INTO items (label) VALUES (?)", ("via_cursor",))
+        await settle(mode, driver.cursor().execute("INSERT INTO items (label) VALUES (?)", ("via_cursor",)))
         assert driver.lastrowid == 1
         with pytest.raises(ProgrammingError):
-            driver.execute("SELEC 1")
+            await settle(mode, driver.execute("SELEC 1"))
         assert driver.lastrowid == 1
 
-        driver.close()
+        await settle(mode, driver.close())
         assert driver.lastrowid is None
-        assert driver.connect() is driver
-        assert driver.select_value("SELECT 1") == 1
-        assert driver.lastrowid is None
-    finally:
-        driver.close()
-
-
-@pytest.mark.anyio
-async def test_async_sqlite_driver_value_type_not_found_and_lastrowid() -> None:
-    """Async driver coerces select_value, raises NotFoundError on empty sets, and reads lastrowid from the client."""
-    driver = AsyncSQLiteDriver()
-    try:
-        assert driver.lastrowid is None
-        assert await driver.select("SELECT 1 AS a", schema_type=dict) == [{"a": 1}]
-        assert await driver.select_value("SELECT 1", value_type=str) == "1"
-
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await driver.select_one("SELECT 1 WHERE 1 = 0")
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await driver.select_value("SELECT 1 WHERE 1 = 0")
-        assert await driver.select_one_or_none("SELECT 1 WHERE 1 = 0") is None
-
-        assert await driver.select("CREATE TABLE ddl_empty_a (id INTEGER)") == []
-        assert await driver.execute_with_description("CREATE TABLE ddl_empty_b (id INTEGER)") == ([], ())
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await driver.select_one("CREATE TABLE ddl_empty_c (id INTEGER)")
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await driver.select_value("CREATE TABLE ddl_empty_d (id INTEGER)")
-        assert await driver.select_one_or_none("CREATE TABLE ddl_empty_e (id INTEGER)") is None
-
-        await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        assert await driver.execute("INSERT INTO items (label) VALUES (?)", ("first",)) == 1
-        assert driver.lastrowid == 1
-        assert await driver.execute_many("INSERT INTO items (label) VALUES (?)", [("second",), ("third",)]) == 2
-        assert driver.lastrowid == 1
-        await driver.cursor().execute("INSERT INTO items (label) VALUES (?)", ("via_cursor",))
-        assert driver.lastrowid == 1
-        with pytest.raises(ProgrammingError):
-            await driver.execute("SELEC 1")
-        assert driver.lastrowid == 1
-
-        await driver.close()
-        assert driver.lastrowid is None
-        assert await driver.connect() is driver
-        assert await driver.select_value("SELECT 1") == 1
+        assert await settle(mode, driver.connect()) is driver
+        assert await settle(mode, driver.select_value("SELECT 1")) == 1
         assert driver.lastrowid is None
     finally:
-        await driver.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.parametrize(

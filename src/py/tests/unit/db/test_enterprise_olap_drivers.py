@@ -11,6 +11,7 @@ import os
 import struct
 import sys
 import zipfile
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -29,6 +30,7 @@ import vertebra.db.adapters.oracle as db_oracle_mod
 import vertebra.db.adapters.postgres as db_postgres_mod
 import vertebra.db.adapters.sqlite as db_sqlite_mod
 import vertebra.db.arrow as db_arrow_mod
+from tests.unit.db._doubles import settle
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -134,6 +136,7 @@ from vertebra.typing import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
 _HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
@@ -944,121 +947,113 @@ def test_arrow_cursor_decodes_ipc_stream_once(monkeypatch: pytest.MonkeyPatch) -
     assert len(opened) == 1
 
 
-def test_sync_tenant_predicate_raises_when_guc_set_fails() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_tenant_predicate_raises_when_guc_set_fails(mode: Literal["sync", "async"]) -> None:
     """A failing tenant GUC SET propagates instead of returning an unenforced predicate."""
-    config = SQLiteSyncConfig(path=":memory:")
+
+    @asynccontextmanager
+    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
+        with cm as value:
+            yield value
+
+    config_cls: Any = {"sync": SQLiteSyncConfig, "async": SQLiteAsyncConfig}[mode]
+    config = config_cls(path=":memory:")
     predicate = TenantPredicate(table_alias="t", tenant_value="acme")
     try:
-        with config.provide_session() as session, pytest.raises(NotSupportedError):
-            session.apply_tenant_predicate(predicate)
-    finally:
-        config.close()
-
-
-@pytest.mark.anyio
-async def test_async_tenant_predicate_raises_when_guc_set_fails() -> None:
-    """The async driver propagates a failing tenant GUC SET."""
-    config = SQLiteAsyncConfig(path=":memory:")
-    predicate = TenantPredicate(table_alias="t", tenant_value="acme")
-    try:
-        async with config.provide_session() as session:
+        session_cm = config.provide_session() if mode == "async" else _sync_cm(config.provide_session())
+        async with session_cm as session:
             with pytest.raises(NotSupportedError):
-                await session.apply_tenant_predicate(predicate)
+                await settle(mode, session.apply_tenant_predicate(predicate))
     finally:
-        await config.close()
-
-
-@pytest.mark.parametrize("engine", ["postgres", "oracle"])
-def test_sync_tenant_session_setting_preserves_failure_identity(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Supported adapter session-setting errors escape unchanged."""
-    native: Any = SyncPostgreSQLDriver() if engine == "postgres" else _OracleSessionPort()
-    failure = RuntimeError("session setting refused")
-
-    def fail(*args: object, **kwargs: object) -> int:
-        raise failure
-
-    monkeypatch.setattr(type(native), "execute", fail)
-    adapter = PostgresSyncDriver(native) if engine == "postgres" else OracleSyncDriver(native)
-    try:
-        with pytest.raises(RuntimeError) as raised:
-            adapter.apply_tenant_predicate(TenantPredicate(table_alias="t", tenant_value="acme"))
-        assert raised.value is failure
-    finally:
-        native.close()
+        await settle(mode, config.close())
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["postgres", "oracle"])
-async def test_async_tenant_session_setting_preserves_failure_identity(
-    engine: str, monkeypatch: pytest.MonkeyPatch
+async def test_tenant_session_setting_preserves_failure_identity(
+    mode: Literal["sync", "async"],
+    engine: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Async supported adapter session-setting errors escape unchanged."""
-    native: Any = AsyncPostgreSQLDriver() if engine == "postgres" else _AsyncOracleSessionPort()
+    """Supported adapter session-setting errors escape unchanged across sync and async drivers."""
+    native_cls: Any = {
+        ("sync", "postgres"): SyncPostgreSQLDriver,
+        ("async", "postgres"): AsyncPostgreSQLDriver,
+        ("sync", "oracle"): _OracleSessionPort,
+        ("async", "oracle"): _AsyncOracleSessionPort,
+    }[(mode, engine)]
+    adapter_cls: Any = {
+        ("sync", "postgres"): PostgresSyncDriver,
+        ("async", "postgres"): PostgresAsyncDriver,
+        ("sync", "oracle"): OracleSyncDriver,
+        ("async", "oracle"): OracleAsyncDriver,
+    }[(mode, engine)]
+    native = native_cls()
     failure = RuntimeError("session setting refused")
 
-    async def fail(*args: object, **kwargs: object) -> int:
+    def sync_fail(*args: object, **kwargs: object) -> int:
         raise failure
 
-    monkeypatch.setattr(type(native), "execute", fail)
-    adapter = PostgresAsyncDriver(native) if engine == "postgres" else OracleAsyncDriver(native)
+    async def async_fail(*args: object, **kwargs: object) -> int:
+        raise failure
+
+    monkeypatch.setattr(type(native), "execute", async_fail if mode == "async" else sync_fail)
+    adapter = adapter_cls(native)
     try:
         with pytest.raises(RuntimeError) as raised:
-            await adapter.apply_tenant_predicate(TenantPredicate(table_alias="t", tenant_value="acme"))
+            await settle(mode, adapter.apply_tenant_predicate(TenantPredicate(table_alias="t", tenant_value="acme")))
         assert raised.value is failure
     finally:
-        await native.close()
-
-
-@pytest.mark.parametrize("config_defaults", [False, True])
-def test_postgresql_tenant_session_prepares_numeric_binds(config_defaults: bool) -> None:
-    """The native sync port receives $N numeric binds and the exact session values."""
-    cluster = FakePostgresCluster()
-    native = SyncPostgreSQLDriver(
-        PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeSyncPostgresPool(cluster),
-    )
-    config = PostgresSyncConfig(native.config, broker=_MockBroker(), share_pool=False)
-    adapter = PostgresSyncDriver(native, statement_config=config.statement_config if config_defaults else None)
-    try:
-        result = adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
-        assert result == "o.tenant_id = $1"
-        assert len(cluster.recorded_queries) == 1
-        sql, params, _ = cluster.recorded_queries[0]
-        assert sql.casefold() == "select set_config($1, $2, $3)"
-        assert params == ("app.tenant_id", "acme", True)
-    finally:
-        native.close()
+        await settle(mode, native.close())
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_defaults", [False, True])
-async def test_postgresql_tenant_session_prepares_async_numeric_binds(config_defaults: bool) -> None:
-    """The async native port receives numeric binds and the exact session values."""
+async def test_postgresql_tenant_session_prepares_numeric_binds(
+    mode: Literal["sync", "async"],
+    config_defaults: bool,
+) -> None:
+    """The native PostgreSQL port receives $N numeric binds and the exact session values."""
+    native_cls: Any = {"sync": SyncPostgreSQLDriver, "async": AsyncPostgreSQLDriver}[mode]
+    pool_cls: Any = {"sync": FakeSyncPostgresPool, "async": FakeAsyncPostgresPool}[mode]
+    config_cls: Any = {"sync": PostgresSyncConfig, "async": PostgresAsyncConfig}[mode]
+    adapter_cls: Any = {"sync": PostgresSyncDriver, "async": PostgresAsyncDriver}[mode]
     cluster = FakePostgresCluster()
-    native = AsyncPostgreSQLDriver(
+    native = native_cls(
         PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeAsyncPostgresPool(cluster),
+        pool=pool_cls(cluster),
     )
-    config = PostgresAsyncConfig(native.config, broker=_MockBroker(), share_pool=False)
-    adapter = PostgresAsyncDriver(native, statement_config=config.statement_config if config_defaults else None)
+    config = config_cls(native.config, broker=_MockBroker(), share_pool=False)
+    adapter = adapter_cls(native, statement_config=config.statement_config if config_defaults else None)
     try:
-        result = await adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
+        result = await settle(
+            mode, adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
+        )
         assert result == "o.tenant_id = $1"
         assert len(cluster.recorded_queries) == 1
         sql, params, _ = cluster.recorded_queries[0]
         assert sql.casefold() == "select set_config($1, $2, $3)"
         assert params == ("app.tenant_id", "acme", True)
     finally:
-        await native.close()
+        await settle(mode, native.close())
 
 
-def test_oracle_tenant_predicate_sets_session_identifier_through_native_port() -> None:
-    """OracleSyncDriver executes DBMS_SESSION.SET_IDENTIFIER against its native port."""
-    port = _OracleSessionPort()
-    adapter = OracleSyncDriver(port)
-    assert adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme")) == (
-        "o.tenant_id = :tenant_id"
-    )
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_tenant_predicate_sets_session_identifier_through_native_port(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Oracle SQLSpec drivers execute DBMS_SESSION.SET_IDENTIFIER against their native ports."""
+    port_cls: Any = {"sync": _OracleSessionPort, "async": _AsyncOracleSessionPort}[mode]
+    adapter_cls: Any = {"sync": OracleSyncDriver, "async": OracleAsyncDriver}[mode]
+    port = port_cls()
+    adapter = adapter_cls(port)
+    assert await settle(
+        mode, adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
+    ) == ("o.tenant_id = :tenant_id")
     assert port.calls == [
         (
             "BEGIN DBMS_SESSION.SET_IDENTIFIER(:value); END;",
@@ -1068,25 +1063,14 @@ def test_oracle_tenant_predicate_sets_session_identifier_through_native_port() -
 
 
 @pytest.mark.anyio
-async def test_async_oracle_tenant_predicate_sets_session_identifier_through_native_port() -> None:
-    """OracleAsyncDriver executes DBMS_SESSION.SET_IDENTIFIER against its async native port."""
-    port = _AsyncOracleSessionPort()
-    adapter = OracleAsyncDriver(port)
-    assert await adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme")) == (
-        "o.tenant_id = :tenant_id"
-    )
-    assert port.calls == [
-        (
-            "BEGIN DBMS_SESSION.SET_IDENTIFIER(:value); END;",
-            {"value": "acme"},
-        )
-    ]
-
-
 @pytest.mark.parametrize(
-    "driver_cls",
-    [SyncMSSQLDriver, SyncDuckDBDriver],
-    ids=["mssql-sync", "duckdb-sync"],
+    ("mode", "driver_cls"),
+    [
+        pytest.param("sync", SyncMSSQLDriver, id="mssql-sync"),
+        pytest.param("sync", SyncDuckDBDriver, id="duckdb-sync"),
+        pytest.param("async", AsyncMSSQLDriver, id="mssql-async"),
+        pytest.param("async", AsyncDuckDBDriver, id="duckdb-async"),
+    ],
 )
 @pytest.mark.parametrize(
     ("table_name", "columns"),
@@ -1098,50 +1082,21 @@ async def test_async_oracle_tenant_predicate_sets_session_identifier_through_nat
     ],
     ids=["unsafe-table", "unsafe-column", "empty-dot-table", "dotted-column"],
 )
-def test_enterprise_and_olap_sync_load_from_arrow_rejects_unsafe_identifiers(
+async def test_enterprise_and_olap_load_from_arrow_rejects_unsafe_identifiers(
+    mode: Literal["sync", "async"],
     driver_cls: type[Any],
     table_name: str,
     columns: tuple[str, ...],
 ) -> None:
-    """SyncMSSQLDriver and SyncDuckDBDriver reject unsafe table and column identifiers."""
-    if driver_cls is SyncDuckDBDriver:
+    """Sync and async MSSQL and DuckDB drivers reject unsafe table and column identifiers."""
+    if driver_cls in {SyncDuckDBDriver, AsyncDuckDBDriver}:
         pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
     driver = driver_cls()
     try:
         with pytest.raises(ValueError, match="Invalid"):
-            driver.load_from_arrow(table_name, [{"id": 1, "label": "ok"}], columns=columns)
+            await settle(mode, driver.load_from_arrow(table_name, [{"id": 1, "label": "ok"}], columns=columns))
     finally:
-        driver.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "driver_cls",
-    [AsyncMSSQLDriver, AsyncDuckDBDriver],
-    ids=["mssql-async", "duckdb-async"],
-)
-@pytest.mark.parametrize(
-    ("table_name", "columns"),
-    [
-        ("items; DROP TABLE items--", ("id", "label")),
-        ("items", ("id", "label) VALUES (1, 'x');--")),
-    ],
-    ids=["unsafe-table", "unsafe-column"],
-)
-async def test_enterprise_and_olap_async_load_from_arrow_rejects_unsafe_identifiers(
-    driver_cls: type[Any],
-    table_name: str,
-    columns: tuple[str, ...],
-) -> None:
-    """AsyncMSSQLDriver and AsyncDuckDBDriver reject unsafe table and column identifiers."""
-    if driver_cls is AsyncDuckDBDriver:
-        pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
-    driver = driver_cls()
-    try:
-        with pytest.raises(ValueError, match="Invalid"):
-            await driver.load_from_arrow(table_name, [{"id": 1, "label": "ok"}], columns=columns)
-    finally:
-        await driver.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
@@ -1176,106 +1131,90 @@ async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None
     assert batch[2].to_list() == pytest.approx([8.0 / 17.0, 0.0, 15.0 / 17.0, 0.0])
 
 
-def test_oracle_drivers_raise_missing_dependency_when_native_module_absent(
+@pytest.mark.parametrize("engine", ["oracle", "mssql"])
+def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
+    engine: Literal["oracle", "mssql"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Oracle sync/async drivers, registry, SQLSpec sync session, and DB-API raise MissingDependencyError."""
-    monkeypatch.setitem(sys.modules, "vertebra._oracle", None)
-    reset_dependency_cache("vertebra._oracle")
+    """Oracle and MSSQL sync/async drivers, registry, SQLSpec sync session, and DB-API raise MissingDependencyError."""
+    spec: dict[str, Any] = {
+        "oracle": {
+            "module": "vertebra._oracle",
+            "extra": "oracle",
+            "sync_driver": SyncOracleDriver,
+            "async_driver": AsyncOracleDriver,
+            "config_cls": OracleConfig,
+            "driver_url": "oracle://u:p@db:1521/svc",
+            "registry_url": "oracle://scott:tiger@localhost:1521/FREEPDB1",
+            "sync_config_cls": OracleSyncConfig,
+            "dbapi_url": "oracle+vtb://localhost:1521/FREEPDB1",
+        },
+        "mssql": {
+            "module": "vertebra._mssql",
+            "extra": "mssql",
+            "sync_driver": SyncMSSQLDriver,
+            "async_driver": AsyncMSSQLDriver,
+            "config_cls": MSSQLConfig,
+            "driver_url": "mssql://sa:secret@localhost:1433/master",
+            "registry_url": "sqlserver://sa:secret@localhost:1433/master",
+            "sync_config_cls": MSSQLSyncConfig,
+            "dbapi_url": "mssql+vtb://localhost:1433/master",
+        },
+    }[engine]
+    module_name: str = spec["module"]
+    extra: str = spec["extra"]
+    pkg_pattern = rf"vertebra-core\[{extra}\]"
+    monkeypatch.setitem(sys.modules, module_name, None)
+    reset_dependency_cache(module_name)
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
-            SyncOracleDriver(OracleConfig.from_url("oracle://u:p@db:1521/svc"))
-        assert exc_info.value.package == "vertebra-core[oracle]"
-        assert exc_info.value.hint == "Install it with: uv add vertebra-core[oracle]"
+            spec["sync_driver"](spec["config_cls"].from_url(spec["driver_url"]))
+        assert exc_info.value.package == f"vertebra-core[{extra}]"
+        assert exc_info.value.hint == f"Install it with: uv add vertebra-core[{extra}]"
         assert isinstance(exc_info.value, ImportError)
 
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[oracle\]"):
-            AsyncOracleDriver()
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            spec["async_driver"]()
 
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[oracle\]"):
-            DatabaseRegistry().get_shared_driver(OracleConfig())
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            DatabaseRegistry().get_shared_driver(spec["config_cls"]())
 
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[oracle\]"):
-            DatabaseRegistry().get_shared_sync_driver("oracle://scott:tiger@localhost:1521/FREEPDB1")
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            DatabaseRegistry().get_shared_sync_driver(spec["registry_url"])
 
-        cfg = OracleSyncConfig()
+        cfg = spec["sync_config_cls"]()
         assert cfg.is_async is False
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[oracle\]"), cfg.provide_session():
+        with pytest.raises(MissingDependencyError, match=pkg_pattern), cfg.provide_session():
             pass
 
-        with pytest.raises(InterfaceError, match=r"vertebra-core\[oracle\]") as dbapi_exc:
-            SyncDBAPIConnection("oracle+vtb://localhost:1521/FREEPDB1", broker=_MockBroker())
+        with pytest.raises(InterfaceError, match=pkg_pattern) as dbapi_exc:
+            SyncDBAPIConnection(spec["dbapi_url"], broker=_MockBroker())
         assert isinstance(dbapi_exc.value.__cause__, MissingDependencyError)
     finally:
-        reset_dependency_cache("vertebra._oracle")
+        reset_dependency_cache(module_name)
 
 
 @pytest.mark.anyio
-async def test_oracle_async_sqlspec_session_raises_missing_dependency(
+@pytest.mark.parametrize("engine", ["oracle", "mssql"])
+async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
+    engine: Literal["oracle", "mssql"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OracleAsyncConfig.provide_session raises MissingDependencyError when vertebra._oracle is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._oracle", None)
-    reset_dependency_cache("vertebra._oracle")
+    """Oracle and MSSQL async SQLSpec configs raise MissingDependencyError when the native module is absent."""
+    module_name, extra, async_config_cls = {
+        "oracle": ("vertebra._oracle", "oracle", OracleAsyncConfig),
+        "mssql": ("vertebra._mssql", "mssql", MSSQLAsyncConfig),
+    }[engine]
+    monkeypatch.setitem(sys.modules, module_name, None)
+    reset_dependency_cache(module_name)
     try:
-        cfg = OracleAsyncConfig()
+        cfg: Any = async_config_cls()
         assert cfg.is_async is True
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[oracle\]"):
+        with pytest.raises(MissingDependencyError, match=rf"vertebra-core\[{extra}\]"):
             async with cfg.provide_session():
                 pass
     finally:
-        reset_dependency_cache("vertebra._oracle")
-
-
-def test_mssql_drivers_raise_missing_dependency_when_native_module_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MSSQL sync/async drivers, registry, SQLSpec sync session, and DB-API raise MissingDependencyError."""
-    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
-    reset_dependency_cache("vertebra._mssql")
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            SyncMSSQLDriver(MSSQLConfig.from_url("mssql://sa:secret@localhost:1433/master"))
-        assert exc_info.value.package == "vertebra-core[mssql]"
-        assert exc_info.value.hint == "Install it with: uv add vertebra-core[mssql]"
-        assert isinstance(exc_info.value, ImportError)
-
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            AsyncMSSQLDriver()
-
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            DatabaseRegistry().get_shared_driver(MSSQLConfig())
-
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            DatabaseRegistry().get_shared_sync_driver("sqlserver://sa:secret@localhost:1433/master")
-
-        cfg = MSSQLSyncConfig()
-        assert cfg.is_async is False
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"), cfg.provide_session():
-            pass
-
-        with pytest.raises(InterfaceError, match=r"vertebra-core\[mssql\]") as dbapi_exc:
-            SyncDBAPIConnection("mssql+vtb://localhost:1433/master", broker=_MockBroker())
-        assert isinstance(dbapi_exc.value.__cause__, MissingDependencyError)
-    finally:
-        reset_dependency_cache("vertebra._mssql")
-
-
-@pytest.mark.anyio
-async def test_mssql_async_sqlspec_session_raises_missing_dependency(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MSSQLAsyncConfig.provide_session raises MissingDependencyError when vertebra._mssql is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
-    reset_dependency_cache("vertebra._mssql")
-    try:
-        cfg = MSSQLAsyncConfig()
-        assert cfg.is_async is True
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            async with cfg.provide_session():
-                pass
-    finally:
-        reset_dependency_cache("vertebra._mssql")
+        reset_dependency_cache(module_name)
 
 
 def test_duckdb_drivers_raise_missing_dependency_when_duckdb_absent(

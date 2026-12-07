@@ -19,7 +19,7 @@ import pyarrow as pa
 import pytest
 
 import vertebra._mssql as mssql_native
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -1781,201 +1781,115 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
     asyncio.run(_run())
 
 
-def test_sync_mssql_driver_native_cursor_query_matrix() -> None:
-    """Verify `SyncMSSQLDriver` query methods, `cursor()`, `lazy_begin`, and closed checks run on the native cursor."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async MSSQL drivers route query methods, `cursor()`, `lazy_begin`, and closed checks natively."""
+    driver_cls: Any = {"sync": SyncMSSQLDriver, "async": AsyncMSSQLDriver}[mode]
+    cursor_cls: Any = {"sync": mssql_native.SyncMSSQLCursor, "async": mssql_native.AsyncMSSQLCursor}[mode]
     server = _LoopbackTdsServer()
-    driver = SyncMSSQLDriver(server.dsn)
+    driver = driver_cls(server.dsn)
     try:
-        driver.connect()
+        await settle(mode, driver.connect())
 
         cur = driver.cursor()
-        assert isinstance(cur, mssql_native.SyncMSSQLCursor)
-        cur.close()
+        assert isinstance(cur, cursor_cls)
+        await settle(mode, cur.close())
 
         lazy_cur = driver.cursor(lazy_begin=True)
-        lazy_cur.execute("INSERT INTO #lazy_t VALUES (1)")
+        await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (1)"))
         assert driver.in_transaction is True
-        driver.rollback()
+        await settle(mode, driver.rollback())
         assert driver.in_transaction is False
-        lazy_cur.close()
+        await settle(mode, lazy_cur.close())
 
-        assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-        assert driver.execute_with_description("SELECT 1 AS a, 2 AS b") == ([(1, 2)], ("a", "b"))
-        assert driver.execute_tuples("SELECT 1 AS a, 2 AS b") == [(1, 2)]
-        assert driver.execute("UPDATE two_rows SET v = 1") == 2
-        assert driver.select("SELECT ? AS a", (5,)) == [{"a": 5}]
-        assert driver.execute_many("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (3,)]) == 3
+        assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+        assert await settle(mode, driver.execute_with_description("SELECT 1 AS a, 2 AS b")) == ([(1, 2)], ("a", "b"))
+        assert await settle(mode, driver.execute_tuples("SELECT 1 AS a, 2 AS b")) == [(1, 2)]
+        assert await settle(mode, driver.execute("UPDATE two_rows SET v = 1")) == 2
+        assert await settle(mode, driver.select("SELECT ? AS a", (5,))) == [{"a": 5}]
+        assert await settle(mode, driver.execute_many("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (3,)])) == 3
 
-        assert driver.select_one("SELECT 1 AS a") == {"a": 1}
-        assert driver.select_one_or_none("SELECT_EMPTY") is None
-        assert driver.select_value("SELECT 1 AS a", value_type=int) == 1
-        assert driver.select_with_total("SELECT 1 AS a") == ([{"a": 1}], 1)
+        assert await settle(mode, driver.select_one("SELECT 1 AS a")) == {"a": 1}
+        assert await settle(mode, driver.select_one_or_none("SELECT_EMPTY")) is None
+        assert await settle(mode, driver.select_value("SELECT 1 AS a", value_type=int)) == 1
+        assert await settle(mode, driver.select_with_total("SELECT 1 AS a")) == ([{"a": 1}], 1)
 
         with pytest.raises(NotFoundError):
-            driver.select_value("SELECT_EMPTY")
+            await settle(mode, driver.select_value("SELECT_EMPTY"))
         with pytest.raises(IntegrityError):
-            driver.execute("RAISE_DUP")
+            await settle(mode, driver.execute("RAISE_DUP"))
 
-        driver.close()
+        await settle(mode, driver.close())
         with pytest.raises(OperationalError, match="closed"):
             driver.cursor()
         with pytest.raises(OperationalError, match="closed"):
-            driver.execute("SELECT 1")
+            await settle(mode, driver.execute("SELECT 1"))
     finally:
         if not driver.closed:
-            driver.close()
+            await settle(mode, driver.close())
         server.close()
 
 
 @pytest.mark.anyio
-async def test_async_mssql_driver_native_cursor_query_matrix() -> None:
-    """Verify `AsyncMSSQLDriver` query methods, `cursor()`, `lazy_begin`, and closed checks run on the native cursor."""
-    server = _LoopbackTdsServer()
-    driver = AsyncMSSQLDriver(server.dsn)
-    try:
-        await driver.connect()
-
-        cur = driver.cursor()
-        assert isinstance(cur, mssql_native.AsyncMSSQLCursor)
-        await cur.close()
-
-        lazy_cur = driver.cursor(lazy_begin=True)
-        await lazy_cur.execute("INSERT INTO #lazy_t VALUES (1)")
-        assert driver.in_transaction is True
-        await driver.rollback()
-        assert driver.in_transaction is False
-        await lazy_cur.close()
-
-        assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
-        assert await driver.execute_with_description("SELECT 1 AS a, 2 AS b") == ([(1, 2)], ("a", "b"))
-        assert await driver.execute_tuples("SELECT 1 AS a, 2 AS b") == [(1, 2)]
-        assert await driver.execute("UPDATE two_rows SET v = 1") == 2
-        assert await driver.select("SELECT ? AS a", (5,)) == [{"a": 5}]
-        assert await driver.execute_many("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (3,)]) == 3
-
-        assert await driver.select_one("SELECT 1 AS a") == {"a": 1}
-        assert await driver.select_one_or_none("SELECT_EMPTY") is None
-        assert await driver.select_value("SELECT 1 AS a", value_type=int) == 1
-        assert await driver.select_with_total("SELECT 1 AS a") == ([{"a": 1}], 1)
-
-        with pytest.raises(NotFoundError):
-            await driver.select_value("SELECT_EMPTY")
-        with pytest.raises(IntegrityError):
-            await driver.execute("RAISE_DUP")
-
-        await driver.close()
-        with pytest.raises(OperationalError, match="closed"):
-            driver.cursor()
-        with pytest.raises(OperationalError, match="closed"):
-            await driver.execute("SELECT 1")
-    finally:
-        if not driver.closed:
-            await driver.close()
-        server.close()
-
-
+@pytest.mark.parametrize(
+    ("mode", "broker_cls"),
+    [
+        pytest.param("sync", RecordingBroker, id="sync-sync_broker"),
+        pytest.param("async", RecordingBroker, id="async-sync_broker"),
+        pytest.param("async", AsyncRecordingBroker, id="async-async_broker"),
+    ],
+)
 @pytest.mark.parametrize("scenario", ["no_broker", "one_lease", "refused", "dropped"])
-def test_sync_mssql_driver_checkout_lease_lifecycle(scenario: str) -> None:
-    """Verify `SyncMSSQLDriver` acquires one broker lease at connect and releases at close or GC drop."""
-    server = _LoopbackTdsServer()
-    try:
-        if scenario == "no_broker":
-            unused_broker = RecordingBroker()
-            driver = SyncMSSQLDriver(server.dsn, broker=None)
-            driver.connect()
-            for _ in range(10):
-                assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-            driver.close()
-            assert len(unused_broker.acquire_calls) == 0
-            assert len(unused_broker.release_calls) == 0
-        elif scenario == "one_lease":
-            broker = RecordingBroker()
-            driver = SyncMSSQLDriver(server.dsn, broker=broker)
-            driver.connect()
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 0
-            for _ in range(10):
-                assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 0
-            driver.close()
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 1
-        elif scenario == "refused":
-            broker = RecordingBroker(refuse=True)
-            driver = SyncMSSQLDriver(server.dsn, broker=broker)
-            with pytest.raises(PoolExhaustedError):
-                driver.connect()
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 0
-            broker.refuse = False
-            driver.connect()
-            assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-            driver.close()
-            assert len(broker.release_calls) == 1
-        else:
-            broker = RecordingBroker()
-            dropped_driver: Any = SyncMSSQLDriver(server.dsn, broker=broker)
-            dropped_driver.connect()
-            assert len(broker.acquire_calls) == 1
-            assert dropped_driver.select("SELECT 1 AS a") == [{"a": 1}]
-            del dropped_driver
-            gc.collect()
-            assert len(broker.release_calls) == 1
-    finally:
-        server.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("scenario", ["no_broker", "one_lease", "refused", "dropped"])
-@pytest.mark.parametrize("broker_cls", [RecordingBroker, AsyncRecordingBroker])
-async def test_async_mssql_driver_checkout_lease_lifecycle(
-    scenario: str,
+async def test_mssql_driver_checkout_lease_lifecycle(
+    mode: Literal["sync", "async"],
     broker_cls: type[RecordingBroker] | type[AsyncRecordingBroker],
+    scenario: str,
 ) -> None:
-    """Verify `AsyncMSSQLDriver` acquires one broker lease at connect and releases at close or GC drop."""
+    """Verify sync and async MSSQL drivers acquire one broker lease at connect and release at close or GC drop."""
+    driver_cls: Any = {"sync": SyncMSSQLDriver, "async": AsyncMSSQLDriver}[mode]
     server = _LoopbackTdsServer()
     try:
         if scenario == "no_broker":
             unused_broker = broker_cls()
-            driver = AsyncMSSQLDriver(server.dsn, broker=None)
-            await driver.connect()
+            driver = driver_cls(server.dsn, broker=None)
+            await settle(mode, driver.connect())
             for _ in range(10):
-                assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
-            await driver.close()
+                assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+            await settle(mode, driver.close())
             assert len(unused_broker.acquire_calls) == 0
             assert len(unused_broker.release_calls) == 0
         elif scenario == "one_lease":
             broker = broker_cls()
-            driver = AsyncMSSQLDriver(server.dsn, broker=broker)
-            await driver.connect()
+            driver = driver_cls(server.dsn, broker=broker)
+            await settle(mode, driver.connect())
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
             for _ in range(10):
-                assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
+                assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
-            await driver.close()
+            await settle(mode, driver.close())
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 1
         elif scenario == "refused":
             broker = broker_cls(refuse=True)
-            driver = AsyncMSSQLDriver(server.dsn, broker=broker)
+            driver = driver_cls(server.dsn, broker=broker)
             with pytest.raises(PoolExhaustedError):
-                await driver.connect()
+                await settle(mode, driver.connect())
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
             broker.refuse = False
-            await driver.connect()
-            assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
-            await driver.close()
+            await settle(mode, driver.connect())
+            assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+            await settle(mode, driver.close())
             assert len(broker.release_calls) == 1
         else:
             broker = broker_cls()
-            dropped_driver: Any = AsyncMSSQLDriver(server.dsn, broker=broker)
-            await dropped_driver.connect()
+            dropped_driver: Any = driver_cls(server.dsn, broker=broker)
+            await settle(mode, dropped_driver.connect())
             assert len(broker.acquire_calls) == 1
-            assert await dropped_driver.select("SELECT 1 AS a") == [{"a": 1}]
+            assert await settle(mode, dropped_driver.select("SELECT 1 AS a")) == [{"a": 1}]
             del dropped_driver
             gc.collect()
             assert len(broker.release_calls) == 1

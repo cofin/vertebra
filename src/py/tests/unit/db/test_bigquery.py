@@ -9,11 +9,12 @@ import json
 import sys
 import threading
 import weakref
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 import pyarrow as pa
@@ -22,6 +23,7 @@ import pytest
 
 import vertebra.db.adapters.bigquery as bq_pkg
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
 from vertebra._bigquery import (
     AsyncBigQueryClient,
@@ -1088,6 +1090,15 @@ def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
     assert bq_pkg.ObjectRef is bq_object_tables_mod.ObjectRef
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "awaitable_close"),
+    [
+        pytest.param("sync", False, id="sync"),
+        pytest.param("async", False, id="async-sync_close"),
+        pytest.param("async", True, id="async-awaitable_close"),
+    ],
+)
 @pytest.mark.parametrize(
     ("with_tx", "fail_rollback", "fail_close"),
     [
@@ -1098,14 +1109,32 @@ def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
         (True, False, True),
     ],
 )
-def test_sync_bigquery_driver_close_invokes_client_close_and_clears_state(
+async def test_bigquery_driver_close_invokes_client_close_and_clears_state(
+    mode: Literal["sync", "async"],
+    awaitable_close: bool,
     with_tx: bool,
     fail_rollback: bool,
     fail_close: bool,
 ) -> None:
-    """Verify SyncBigQueryDriver.close rolls back before client.close and always clears client state."""
+    """Verify BigQueryDriver.close rolls back before client.close, handles sync/async close, and clears state."""
     events: list[tuple[str, bool]] = []
-    driver_ref: list[SyncBigQueryDriver] = []
+    driver_ref: list[Any] = []
+
+    def _run_query(sql: str) -> dict[str, Any]:
+        if sql == "BEGIN TRANSACTION":
+            return {"session_id": f"spy-session-{mode}", "columns": [], "rows": []}
+        if sql == "ROLLBACK TRANSACTION":
+            events.append(("rollback", driver_ref[0]._client is not None))
+            if fail_rollback:
+                msg = "rollback boom"
+                raise RuntimeError(msg)
+        return {"columns": [], "rows": []}
+
+    def _record_close() -> None:
+        events.append(("close", driver_ref[0]._client is not None))
+        if fail_close:
+            msg = "close boom"
+            raise RuntimeError(msg)
 
     class _SpySyncBigQueryClient:
         def query(
@@ -1132,41 +1161,18 @@ def test_sync_bigquery_driver_close_invokes_client_close_and_clears_state(
                 priority,
                 labels,
             )
-            if sql == "BEGIN TRANSACTION":
-                return {"session_id": "spy-session-1", "columns": [], "rows": []}
-            if sql == "ROLLBACK TRANSACTION":
-                events.append(("rollback", driver_ref[0]._client is not None))
-                if fail_rollback:
-                    msg = "rollback boom"
-                    raise RuntimeError(msg)
-            return {"columns": [], "rows": []}
+            return _run_query(sql)
 
         def dry_run(self, sql: str, params_json: str | None = None) -> dict[str, Any]:
             _ = (sql, params_json)
             return {}
 
-        def read_table_arrow(
-            self,
-            project_id: str,
-            dataset_id: str,
-            table_id: str,
-            selected_fields: Sequence[str] | None = None,
-            row_restriction: str | None = None,
-            max_streams: int = 4,
-            compression: str = "LZ4_FRAME",
-        ) -> Any:
-            _ = (project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression)
+        def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
             raise NotImplementedError
 
-        def append_arrow(
-            self,
-            parent_table: str,
-            arrow_ipc_bytes: Any,
-            mode: str = "_default",
-            *,
-            columns: Sequence[str] | None = None,
-        ) -> dict[str, Any]:
-            _ = (parent_table, arrow_ipc_bytes, mode, columns)
+        def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
         def cursor(self, **kwargs: Any) -> Any:
@@ -1182,8 +1188,7 @@ def test_sync_bigquery_driver_close_invokes_client_close_and_clears_state(
 
                 def execute(self, sql: str, params: Any = ()) -> Any:
                     _ = params
-                    res = client.query(sql)
-                    self.query_metadata = res
+                    self.query_metadata = client.query(sql)
                     return self
 
                 def fetchall(self) -> list[tuple[Any, ...]]:
@@ -1195,58 +1200,7 @@ def test_sync_bigquery_driver_close_invokes_client_close_and_clears_state(
             return _SpyCursor()
 
         def close(self) -> None:
-            events.append(("close", driver_ref[0]._client is not None))
-            if fail_close:
-                msg = "close boom"
-                raise RuntimeError(msg)
-
-    spy: Any = _SpySyncBigQueryClient()
-    driver = SyncBigQueryDriver(BigQueryConfig(project_id="test-proj"), client=spy)
-    driver_ref.append(driver)
-    if with_tx:
-        driver.begin()
-
-    if fail_close:
-        with pytest.raises(RuntimeError, match="close boom"):
-            driver.close()
-    else:
-        driver.close()
-
-    expected: list[tuple[str, bool]] = []
-    if with_tx:
-        expected.append(("rollback", True))
-    expected.append(("close", True))
-    assert events == expected
-    assert driver._client is None
-    assert driver._closed is True
-    assert driver._in_transaction is False
-    assert driver.session_id is None
-
-    driver.close()
-    assert events == expected
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("awaitable_close", [False, True])
-@pytest.mark.parametrize(
-    ("with_tx", "fail_rollback", "fail_close"),
-    [
-        (False, False, False),
-        (True, False, False),
-        (True, True, False),
-        (False, False, True),
-        (True, False, True),
-    ],
-)
-async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
-    awaitable_close: bool,
-    with_tx: bool,
-    fail_rollback: bool,
-    fail_close: bool,
-) -> None:
-    """Verify AsyncBigQueryDriver.close handles sync and async client.close and clears state in finally."""
-    events: list[tuple[str, bool]] = []
-    driver_ref: list[AsyncBigQueryDriver] = []
+            _record_close()
 
     class _SpyAsyncBigQueryClient:
         async def query(
@@ -1273,41 +1227,18 @@ async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
                 priority,
                 labels,
             )
-            if sql == "BEGIN TRANSACTION":
-                return {"session_id": "spy-session-async", "columns": [], "rows": []}
-            if sql == "ROLLBACK TRANSACTION":
-                events.append(("rollback", driver_ref[0]._client is not None))
-                if fail_rollback:
-                    msg = "rollback boom"
-                    raise RuntimeError(msg)
-            return {"columns": [], "rows": []}
+            return _run_query(sql)
 
         async def dry_run(self, sql: str, params_json: str | None = None) -> dict[str, Any]:
             _ = (sql, params_json)
             return {}
 
-        async def read_table_arrow(
-            self,
-            project_id: str,
-            dataset_id: str,
-            table_id: str,
-            selected_fields: Sequence[str] | None = None,
-            row_restriction: str | None = None,
-            max_streams: int = 4,
-            compression: str = "LZ4_FRAME",
-        ) -> Any:
-            _ = (project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression)
+        async def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
             raise NotImplementedError
 
-        async def append_arrow(
-            self,
-            parent_table: str,
-            arrow_ipc_bytes: Any,
-            mode: str = "_default",
-            *,
-            columns: Sequence[str] | None = None,
-        ) -> dict[str, Any]:
-            _ = (parent_table, arrow_ipc_bytes, mode, columns)
+        async def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
         def cursor(self, **kwargs: Any) -> Any:
@@ -1323,8 +1254,7 @@ async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
 
                 async def execute(self, sql: str, params: Any = ()) -> Any:
                     _ = params
-                    res = await client.query(sql)
-                    self.query_metadata = res
+                    self.query_metadata = await client.query(sql)
                     return self
 
                 async def fetchall(self) -> list[tuple[Any, ...]]:
@@ -1339,29 +1269,25 @@ async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
             if awaitable_close:
 
                 async def _finish() -> None:
-                    events.append(("close", driver_ref[0]._client is not None))
-                    if fail_close:
-                        msg = "close boom"
-                        raise RuntimeError(msg)
+                    _record_close()
 
                 return _finish()
-            events.append(("close", driver_ref[0]._client is not None))
-            if fail_close:
-                msg = "close boom"
-                raise RuntimeError(msg)
+            _record_close()
             return None
 
-    spy: Any = _SpyAsyncBigQueryClient()
-    driver = AsyncBigQueryDriver(BigQueryConfig(project_id="test-proj"), client=spy)
+    spy_cls: Any = {"sync": _SpySyncBigQueryClient, "async": _SpyAsyncBigQueryClient}[mode]
+    driver_cls: Any = {"sync": SyncBigQueryDriver, "async": AsyncBigQueryDriver}[mode]
+    spy: Any = spy_cls()
+    driver = driver_cls(BigQueryConfig(project_id="test-proj"), client=spy)
     driver_ref.append(driver)
     if with_tx:
-        await driver.begin()
+        await settle(mode, driver.begin())
 
     if fail_close:
         with pytest.raises(RuntimeError, match="close boom"):
-            await driver.close()
+            await settle(mode, driver.close())
     else:
-        await driver.close()
+        await settle(mode, driver.close())
 
     expected: list[tuple[str, bool]] = []
     if with_tx:
@@ -1373,51 +1299,32 @@ async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
     assert driver._in_transaction is False
     assert driver.session_id is None
 
-    await driver.close()
+    await settle(mode, driver.close())
     assert events == expected
 
 
-@pytest.mark.parametrize("method_name", ["query", "dry_run", "read_table_arrow", "append_arrow"])
-def test_sync_bigquery_native_client_close_is_idempotent_and_rejects_operations(method_name: str) -> None:
-    """Verify SyncBigQueryClient.close is idempotent and subsequent operations raise BigQueryError."""
-    client = SyncBigQueryClient(
-        project_id="p1", rest_endpoint="http://127.0.0.1:9", storage_endpoint="http://127.0.0.1:9"
-    )
-    client.close()
-    client.close()
-
-    with pytest.raises(BigQueryError) as excinfo:
-        if method_name == "query":
-            client.query("SELECT 1")
-        elif method_name == "dry_run":
-            client.dry_run("SELECT 1")
-        elif method_name == "read_table_arrow":
-            client.read_table_arrow("p1", "ds", "tbl")
-        else:
-            client.append_arrow("projects/p1/datasets/ds/tables/tbl", b"")
-    assert excinfo.value.code == 3
-    assert "BigQuery client is closed" in str(excinfo.value)
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("method_name", ["query", "dry_run", "read_table_arrow", "append_arrow"])
-async def test_async_bigquery_native_client_close_is_idempotent_and_rejects_operations(method_name: str) -> None:
-    """Verify AsyncBigQueryClient.close is idempotent and subsequent operations raise BigQueryError."""
-    client = AsyncBigQueryClient(
-        project_id="p1", rest_endpoint="http://127.0.0.1:9", storage_endpoint="http://127.0.0.1:9"
-    )
+async def test_bigquery_native_client_close_is_idempotent_and_rejects_operations(
+    mode: Literal["sync", "async"],
+    method_name: str,
+) -> None:
+    """Verify native BigQuery client close is idempotent and subsequent operations raise BigQueryError."""
+    client_cls: Any = {"sync": SyncBigQueryClient, "async": AsyncBigQueryClient}[mode]
+    client = client_cls(project_id="p1", rest_endpoint="http://127.0.0.1:9", storage_endpoint="http://127.0.0.1:9")
     client.close()
     client.close()
 
     with pytest.raises(BigQueryError) as excinfo:
         if method_name == "query":
-            await client.query("SELECT 1")
+            await settle(mode, client.query("SELECT 1"))
         elif method_name == "dry_run":
-            await client.dry_run("SELECT 1")
+            await settle(mode, client.dry_run("SELECT 1"))
         elif method_name == "read_table_arrow":
-            await client.read_table_arrow("p1", "ds", "tbl")
+            await settle(mode, client.read_table_arrow("p1", "ds", "tbl"))
         else:
-            await client.append_arrow("projects/p1/datasets/ds/tables/tbl", b"")
+            await settle(mode, client.append_arrow("projects/p1/datasets/ds/tables/tbl", b""))
     assert excinfo.value.code == 3
     assert "BigQuery client is closed" in str(excinfo.value)
 
@@ -2127,87 +2034,27 @@ class _DriverCursorMockServer:
         self._server.server_close()
 
 
-def test_sync_bigquery_driver_native_cursor_matrix() -> None:
-    """Verify SyncBigQueryDriver native cursor query, DML, metadata, session, options, and error matrix."""
-    server = _DriverCursorMockServer()
-    try:
-        cfg = BigQueryConfig(project_id="test-proj", rest_endpoint=server.rest_endpoint)
-        with SyncBigQueryDriver(cfg) as driver:
-            with pytest.raises(NotSupportedError):
-                driver.cursor(lazy_begin=True)
-
-            assert driver.select("SELECT 1 AS a") == [{"a": 1}]
-            meta = driver.last_query_metadata
-            assert meta["job_id"] == "bq-drv-job-1"
-            assert set(meta.keys()) == {
-                "job_id",
-                "session_id",
-                "total_rows",
-                "total_bytes_processed",
-                "total_bytes_billed",
-                "slot_ms",
-                "cache_hit",
-                "num_dml_affected_rows",
-            }
-
-            rows, names = driver.execute_with_description("SELECT 1 AS a, 2 AS b")
-            assert rows == [(1, 2)]
-            assert isinstance(rows[0], tuple)
-            assert names == ("a", "b")
-
-            assert driver.execute("UPDATE t SET a = 1") == 2
-            assert driver.execute("CREATE TABLE t (a INT64)") == 0
-            assert driver.execute("SELECT 1 UNION ALL SELECT 2") == 2
-            assert driver.select("SELECT @a AS a", {"a": 5}) == [{"a": 5}]
-            assert driver.select_one("SELECT 1 AS a") == {"a": 1}
-            assert driver.select_one_or_none("SELECT 1 AS a") == {"a": 1}
-            assert driver.query("SELECT 1 AS a") == [{"a": 1}]
-            assert driver.query_one("SELECT 1 AS a") == {"a": 1}
-            assert driver.select_value("SELECT 1 AS a") == 1
-            assert driver.execute_script("SELECT 1 AS a") == [{"a": 1}]
-
-            driver.execute("SELECT 1 AS a", job_labels={"team": "x"}, maximum_bytes_billed=10)
-            opt_body = server.requests[-1]["body"]
-            assert opt_body.get("labels") == {"team": "x"}
-            assert str(opt_body.get("maximumBytesBilled")) == "10"
-
-            assert driver.in_transaction is False
-            driver.begin()
-            assert driver.in_transaction is True
-            session_id = driver.session_id
-            assert session_id == "bq-drv-session-1"
-            req_start = len(server.requests)
-            driver.execute("UPDATE t SET a = 2")
-            driver.commit()
-            assert driver.in_transaction is False
-            assert _extract_request_session_id(server.requests[req_start]) == session_id
-            assert _extract_request_session_id(server.requests[req_start + 1]) == session_id
-
-            driver.begin()
-            assert driver.in_transaction is True
-            driver.rollback()
-            assert driver.in_transaction is False
-            assert _extract_request_session_id(server.requests[-2]) == session_id
-            assert _extract_request_session_id(server.requests[-1]) == session_id
-
-            with pytest.raises(BigQueryError) as excinfo:
-                driver.execute("SELEC 1")
-            assert excinfo.value.code == 3
-    finally:
-        server.close()
-
-
 @pytest.mark.anyio
-async def test_async_bigquery_driver_native_cursor_matrix() -> None:
-    """Verify AsyncBigQueryDriver native cursor query, DML, metadata, session, options, and error matrix."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_driver_native_cursor_matrix(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async BigQuery drivers native cursor query, DML, metadata, session, options, and error matrix."""
+
+    @asynccontextmanager
+    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
+        with cm as value:
+            yield value
+
+    driver_cls: Any = {"sync": SyncBigQueryDriver, "async": AsyncBigQueryDriver}[mode]
     server = _DriverCursorMockServer()
     try:
         cfg = BigQueryConfig(project_id="test-proj", rest_endpoint=server.rest_endpoint)
-        async with AsyncBigQueryDriver(cfg) as driver:
+        raw_driver = driver_cls(cfg)
+        driver_cm = raw_driver if mode == "async" else _sync_cm(raw_driver)
+        async with driver_cm as driver:
             with pytest.raises(NotSupportedError):
                 driver.cursor(lazy_begin=True)
 
-            assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
+            assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
             meta = driver.last_query_metadata
             assert meta["job_id"] == "bq-drv-job-1"
             assert set(meta.keys()) == {
@@ -2221,48 +2068,48 @@ async def test_async_bigquery_driver_native_cursor_matrix() -> None:
                 "num_dml_affected_rows",
             }
 
-            rows, names = await driver.execute_with_description("SELECT 1 AS a, 2 AS b")
+            rows, names = await settle(mode, driver.execute_with_description("SELECT 1 AS a, 2 AS b"))
             assert rows == [(1, 2)]
             assert isinstance(rows[0], tuple)
             assert names == ("a", "b")
 
-            assert await driver.execute("UPDATE t SET a = 1") == 2
-            assert await driver.execute("CREATE TABLE t (a INT64)") == 0
-            assert await driver.execute("SELECT 1 UNION ALL SELECT 2") == 2
-            assert await driver.select("SELECT @a AS a", {"a": 5}) == [{"a": 5}]
-            assert await driver.select_one("SELECT 1 AS a") == {"a": 1}
-            assert await driver.select_one_or_none("SELECT 1 AS a") == {"a": 1}
-            assert await driver.query("SELECT 1 AS a") == [{"a": 1}]
-            assert await driver.query_one("SELECT 1 AS a") == {"a": 1}
-            assert await driver.select_value("SELECT 1 AS a") == 1
-            assert await driver.execute_script("SELECT 1 AS a") == [{"a": 1}]
+            assert await settle(mode, driver.execute("UPDATE t SET a = 1")) == 2
+            assert await settle(mode, driver.execute("CREATE TABLE t (a INT64)")) == 0
+            assert await settle(mode, driver.execute("SELECT 1 UNION ALL SELECT 2")) == 2
+            assert await settle(mode, driver.select("SELECT @a AS a", {"a": 5})) == [{"a": 5}]
+            assert await settle(mode, driver.select_one("SELECT 1 AS a")) == {"a": 1}
+            assert await settle(mode, driver.select_one_or_none("SELECT 1 AS a")) == {"a": 1}
+            assert await settle(mode, driver.query("SELECT 1 AS a")) == [{"a": 1}]
+            assert await settle(mode, driver.query_one("SELECT 1 AS a")) == {"a": 1}
+            assert await settle(mode, driver.select_value("SELECT 1 AS a")) == 1
+            assert await settle(mode, driver.execute_script("SELECT 1 AS a")) == [{"a": 1}]
 
-            await driver.execute("SELECT 1 AS a", job_labels={"team": "x"}, maximum_bytes_billed=10)
+            await settle(mode, driver.execute("SELECT 1 AS a", job_labels={"team": "x"}, maximum_bytes_billed=10))
             opt_body = server.requests[-1]["body"]
             assert opt_body.get("labels") == {"team": "x"}
             assert str(opt_body.get("maximumBytesBilled")) == "10"
 
             assert driver.in_transaction is False
-            await driver.begin()
+            await settle(mode, driver.begin())
             assert driver.in_transaction is True
             session_id = driver.session_id
             assert session_id == "bq-drv-session-1"
             req_start = len(server.requests)
-            await driver.execute("UPDATE t SET a = 2")
-            await driver.commit()
+            await settle(mode, driver.execute("UPDATE t SET a = 2"))
+            await settle(mode, driver.commit())
             assert driver.in_transaction is False
             assert _extract_request_session_id(server.requests[req_start]) == session_id
             assert _extract_request_session_id(server.requests[req_start + 1]) == session_id
 
-            await driver.begin()
+            await settle(mode, driver.begin())
             assert driver.in_transaction is True
-            await driver.rollback()
+            await settle(mode, driver.rollback())
             assert driver.in_transaction is False
             assert _extract_request_session_id(server.requests[-2]) == session_id
             assert _extract_request_session_id(server.requests[-1]) == session_id
 
             with pytest.raises(BigQueryError) as excinfo:
-                await driver.execute("SELEC 1")
+                await settle(mode, driver.execute("SELEC 1"))
             assert excinfo.value.code == 3
     finally:
         server.close()

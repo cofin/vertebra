@@ -12,15 +12,17 @@ import sys
 import threading
 import time as _time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 import pytest
 
 import vertebra.db.adapters.spanner as sp_pkg
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.spanner._doubles import FakeAsyncSpannerClient, FakeSpannerClient
 from vertebra._spanner import (
     AsyncSpannerClient,
@@ -946,26 +948,38 @@ def test_spanner_mutation_gc_collects_cyclic_payloads() -> None:
     assert ref() is None
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("retry_delay_ms", "expected_min_s", "expected_max_s"),
     [(25, 0.025, 0.025), (None, 0.01, 0.015)],
 )
-def test_sync_spanner_run_in_transaction_abort_backoff_and_previous_tx_id(
+async def test_spanner_run_in_transaction_abort_backoff_and_previous_tx_id(
+    mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
     retry_delay_ms: int | None,
     expected_min_s: float,
     expected_max_s: float,
 ) -> None:
-    """Verify SyncSpannerDriver honors server retry_delay_ms, bounded jittered fallback, and previous_transaction_id."""
+    """Verify sync and async Spanner drivers honor server retry_delay_ms, bounded jittered fallback, and previous_transaction_id."""
     sleep_delays: list[float] = []
-    monkeypatch.setattr(_time, "sleep", sleep_delays.append)
+    if mode == "sync":
+        monkeypatch.setattr(_time, "sleep", sleep_delays.append)
+    else:
 
-    fake_client = FakeSpannerClient()
-    fake_client.update_ddl(["CREATE TABLE items (id INT64 NOT NULL) PRIMARY KEY (id)"])
-    driver = SyncSpannerDriver(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=fake_client)
+        async def _fake_sleep(delay: float) -> None:
+            sleep_delays.append(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    fake_backing = FakeSpannerClient()
+    fake_backing.update_ddl(["CREATE TABLE items (id INT64 NOT NULL) PRIMARY KEY (id)"])
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    client: Any = fake_backing if mode == "sync" else FakeAsyncSpannerClient(fake_backing)
+    driver = driver_cls(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=client)
     seen_tx_ids: list[bytes] = []
 
-    def _op(tx: SyncSpannerTransaction) -> str:
+    def _sync_op(tx: SyncSpannerTransaction) -> str:
         seen_tx_ids.append(tx.transaction_id)
         if len(seen_tx_ids) == 1:
             tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 1})
@@ -975,55 +989,18 @@ def test_sync_spanner_run_in_transaction_abort_backoff_and_previous_tx_id(
         tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 2})
         return "committed"
 
-    result = driver.run_in_transaction(_op, max_attempts=3, transaction_tag="retry-sync")
-    assert result == "committed"
-    assert len(seen_tx_ids) == 2
-    assert len(sleep_delays) == 1
-    assert expected_min_s <= sleep_delays[0] <= expected_max_s
-    assert fake_client.begin_tx_calls[0]["previous_transaction_id"] is None
-    assert fake_client.begin_tx_calls[1]["previous_transaction_id"] == seen_tx_ids[0]
-    assert fake_client.tx_rollbacks == [seen_tx_ids[0]]
-    assert driver.select("SELECT id FROM items ORDER BY id") == [{"id": 2}]
-    driver.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("retry_delay_ms", "expected_min_s", "expected_max_s"),
-    [(35, 0.035, 0.035), (None, 0.01, 0.015)],
-)
-async def test_async_spanner_run_in_transaction_sleeps_on_abort(
-    monkeypatch: pytest.MonkeyPatch,
-    retry_delay_ms: int | None,
-    expected_min_s: float,
-    expected_max_s: float,
-) -> None:
-    """Verify AsyncSpannerDriver honors server retry_delay_ms, bounded jittered fallback, and previous_transaction_id."""
-    sleep_delays: list[float] = []
-
-    async def _fake_sleep(delay: float) -> None:
-        sleep_delays.append(delay)
-
-    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
-    fake_backing = FakeSpannerClient()
-    fake_backing.update_ddl(["CREATE TABLE items (id INT64 NOT NULL) PRIMARY KEY (id)"])
-    driver = AsyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="inst", database_id="db"),
-        client=FakeAsyncSpannerClient(fake_backing),
-    )
-    seen_tx_ids: list[bytes] = []
-
-    async def _op(tx: Any) -> str:
+    async def _async_op(tx: Any) -> str:
         seen_tx_ids.append(tx.transaction_id)
         if len(seen_tx_ids) == 1:
-            await tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 11})
+            await tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 1})
             exc = SpannerAbortedError("aborted")
             exc.retry_delay_ms = retry_delay_ms
             raise exc
-        await tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 22})
+        await tx.execute("INSERT INTO items (id) VALUES (@id)", {"id": 2})
         return "committed"
 
-    result = await driver.run_in_transaction(_op, max_attempts=3, transaction_tag="retry-async")
+    op: Any = _sync_op if mode == "sync" else _async_op
+    result = await settle(mode, driver.run_in_transaction(op, max_attempts=3, transaction_tag=f"retry-{mode}"))
     assert result == "committed"
     assert len(seen_tx_ids) == 2
     assert len(sleep_delays) == 1
@@ -1031,8 +1008,8 @@ async def test_async_spanner_run_in_transaction_sleeps_on_abort(
     assert fake_backing.begin_tx_calls[0]["previous_transaction_id"] is None
     assert fake_backing.begin_tx_calls[1]["previous_transaction_id"] == seen_tx_ids[0]
     assert fake_backing.tx_rollbacks == [seen_tx_ids[0]]
-    assert await driver.select("SELECT id FROM items ORDER BY id") == [{"id": 22}]
-    await driver.close()
+    assert await settle(mode, driver.select("SELECT id FROM items ORDER BY id")) == [{"id": 2}]
+    await settle(mode, driver.close())
 
 
 def test_spanner_encode_batch_dml_json() -> None:
@@ -1050,6 +1027,15 @@ def test_spanner_encode_batch_dml_json() -> None:
     ]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "awaitable_close"),
+    [
+        pytest.param("sync", False, id="sync"),
+        pytest.param("async", False, id="async-sync_close"),
+        pytest.param("async", True, id="async-awaitable_close"),
+    ],
+)
 @pytest.mark.parametrize(
     ("with_tx", "fail_rollback", "fail_close"),
     [
@@ -1060,367 +1046,188 @@ def test_spanner_encode_batch_dml_json() -> None:
         (True, False, True),
     ],
 )
-def test_sync_spanner_driver_close_invokes_client_close_and_clears_state(
+async def test_spanner_driver_close_invokes_client_close_and_clears_state(
+    mode: Literal["sync", "async"],
+    awaitable_close: bool,
     with_tx: bool,
     fail_rollback: bool,
     fail_close: bool,
 ) -> None:
-    """Verify SyncSpannerDriver.close rolls back active tx before client.close and clears client state."""
+    """Verify SpannerDriver.close rolls back active tx before client.close, handles sync/async close, and clears state."""
     events: list[tuple[str, bool]] = []
-    driver_ref: list[SyncSpannerDriver] = []
+    driver_ref: list[Any] = []
+
+    def _record_rollback() -> None:
+        events.append(("rollback", driver_ref[0]._client is not None))
+        if fail_rollback:
+            msg = "rollback boom"
+            raise RuntimeError(msg)
+
+    def _record_close() -> None:
+        events.append(("close", driver_ref[0]._client is not None))
+        if fail_close:
+            msg = "close boom"
+            raise RuntimeError(msg)
 
     class _SpySyncTx:
         @property
         def transaction_id(self) -> bytes:
             return b"spy-tx"
 
-        def query(self, sql: str, params_json: str | None = None, request_tag: str | None = None) -> dict[str, Any]:
-            _ = (sql, params_json, request_tag)
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
-        def execute_dml(self, sql: str, params_json: str | None = None, request_tag: str | None = None) -> int:
-            _ = (sql, params_json, request_tag)
+        def execute_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
             return 0
 
-        def execute_batch_dml(self, statements_json: str, request_tag: str | None = None) -> list[int]:
-            _ = (statements_json, request_tag)
+        def execute_batch_dml(self, *args: Any, **kwargs: Any) -> list[int]:
+            _ = (args, kwargs)
             return []
 
-        def commit(self, mutations_json: str | None = None) -> dict[str, Any]:
-            _ = mutations_json
+        def commit(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
         def rollback(self) -> None:
-            events.append(("rollback", driver_ref[0]._client is not None))
-            if fail_rollback:
-                msg = "rollback boom"
-                raise RuntimeError(msg)
-
-    class _SpySyncSpannerClient:
-        def query(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            staleness_mode: str = "strong",
-            staleness_ms: int = 0,
-        ) -> dict[str, Any]:
-            _ = (sql, params_json, staleness_mode, staleness_ms)
-            return {}
-
-        def execute_dml(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            request_tag: str | None = None,
-            transaction_tag: str | None = None,
-        ) -> int:
-            _ = (sql, params_json, request_tag, transaction_tag)
-            return 0
-
-        def execute_batch_dml(
-            self,
-            statements_json: str,
-            request_tag: str | None = None,
-            transaction_tag: str | None = None,
-        ) -> list[int]:
-            _ = (statements_json, request_tag, transaction_tag)
-            return []
-
-        def execute_partitioned_dml(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-        ) -> int:
-            _ = (sql, params_json, exclude_txn_from_change_streams)
-            return 0
-
-        def apply_mutations(
-            self,
-            mutations_json: str,
-            transaction_tag: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> dict[str, Any]:
-            _ = (mutations_json, transaction_tag, exclude_txn_from_change_streams, max_commit_delay_ms)
-            return {}
-
-        def load_from_arrow(
-            self,
-            table: str,
-            source: Any,
-            *,
-            columns: Sequence[str] | None = None,
-            mutation_mode: str = "insert_or_update",
-            transaction_tag: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> int:
-            _ = (
-                table,
-                source,
-                columns,
-                mutation_mode,
-                transaction_tag,
-                exclude_txn_from_change_streams,
-                max_commit_delay_ms,
-            )
-            return 0
-
-        def batch_write(
-            self,
-            mutation_groups_json: str,
-            exclude_txn_from_change_streams: bool = False,
-        ) -> list[dict[str, Any]]:
-            _ = (mutation_groups_json, exclude_txn_from_change_streams)
-            return []
-
-        def update_ddl(self, statements: Sequence[str]) -> str:
-            _ = statements
-            return ""
-
-        def partitioned_query(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            max_partitions: int = 4,
-            data_boost_enabled: bool = False,
-            staleness_mode: str = "strong",
-            staleness_ms: int = 0,
-        ) -> dict[str, Any]:
-            _ = (sql, params_json, max_partitions, data_boost_enabled, staleness_mode, staleness_ms)
-            return {}
-
-        def begin_read_write_transaction(
-            self,
-            transaction_tag: str | None = None,
-            previous_transaction_id: bytes | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> _SpySyncTx:
-            _ = (transaction_tag, previous_transaction_id, exclude_txn_from_change_streams, max_commit_delay_ms)
-            return _SpySyncTx()
-
-        def close(self) -> None:
-            events.append(("close", driver_ref[0]._client is not None))
-            if fail_close:
-                msg = "close boom"
-                raise RuntimeError(msg)
-
-    spy: Any = _SpySyncSpannerClient()
-    driver = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="test-db"),
-        client=spy,
-    )
-    driver_ref.append(driver)
-    if with_tx:
-        driver.begin()
-
-    if fail_close:
-        with pytest.raises(RuntimeError, match="close boom"):
-            driver.close()
-    else:
-        driver.close()
-
-    expected: list[tuple[str, bool]] = []
-    if with_tx:
-        expected.append(("rollback", True))
-    expected.append(("close", True))
-    assert events == expected
-    assert driver._client is None
-    assert driver._active_transaction is None
-    assert driver._closed is True
-
-    driver.close()
-    assert events == expected
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("awaitable_close", [False, True])
-@pytest.mark.parametrize(
-    ("with_tx", "fail_rollback", "fail_close"),
-    [
-        (False, False, False),
-        (True, False, False),
-        (True, True, False),
-        (False, False, True),
-        (True, False, True),
-    ],
-)
-async def test_async_spanner_driver_close_invokes_and_awaits_client_close(
-    awaitable_close: bool,
-    with_tx: bool,
-    fail_rollback: bool,
-    fail_close: bool,
-) -> None:
-    """Verify AsyncSpannerDriver.close handles sync and async client.close and clears state in finally."""
-    events: list[tuple[str, bool]] = []
-    driver_ref: list[AsyncSpannerDriver] = []
+            _record_rollback()
 
     class _SpyAsyncTx:
         @property
         def transaction_id(self) -> bytes:
             return b"spy-async-tx"
 
-        async def query(
-            self, sql: str, params_json: str | None = None, request_tag: str | None = None
-        ) -> dict[str, Any]:
-            _ = (sql, params_json, request_tag)
+        async def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
-        async def execute_dml(self, sql: str, params_json: str | None = None, request_tag: str | None = None) -> int:
-            _ = (sql, params_json, request_tag)
+        async def execute_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
             return 0
 
-        async def execute_batch_dml(self, statements_json: str, request_tag: str | None = None) -> list[int]:
-            _ = (statements_json, request_tag)
+        async def execute_batch_dml(self, *args: Any, **kwargs: Any) -> list[int]:
+            _ = (args, kwargs)
             return []
 
-        async def commit(self, mutations_json: str | None = None) -> dict[str, Any]:
-            _ = mutations_json
+        async def commit(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
         async def rollback(self) -> None:
-            events.append(("rollback", driver_ref[0]._client is not None))
-            if fail_rollback:
-                msg = "rollback boom"
-                raise RuntimeError(msg)
+            _record_rollback()
 
-    class _SpyAsyncSpannerClient:
-        async def query(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            staleness_mode: str = "strong",
-            staleness_ms: int = 0,
-        ) -> dict[str, Any]:
-            _ = (sql, params_json, staleness_mode, staleness_ms)
+    class _SpySyncSpannerClient:
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
-        async def execute_dml(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            request_tag: str | None = None,
-            transaction_tag: str | None = None,
-        ) -> int:
-            _ = (sql, params_json, request_tag, transaction_tag)
+        def execute_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
             return 0
 
-        async def execute_batch_dml(
-            self,
-            statements_json: str,
-            request_tag: str | None = None,
-            transaction_tag: str | None = None,
-        ) -> list[int]:
-            _ = (statements_json, request_tag, transaction_tag)
+        def execute_batch_dml(self, *args: Any, **kwargs: Any) -> list[int]:
+            _ = (args, kwargs)
             return []
 
-        async def execute_partitioned_dml(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-        ) -> int:
-            _ = (sql, params_json, exclude_txn_from_change_streams)
+        def execute_partitioned_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
             return 0
 
-        async def apply_mutations(
-            self,
-            mutations_json: str,
-            transaction_tag: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> dict[str, Any]:
-            _ = (mutations_json, transaction_tag, exclude_txn_from_change_streams, max_commit_delay_ms)
+        def apply_mutations(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
-        async def load_from_arrow(
-            self,
-            table: str,
-            source: Any,
-            *,
-            columns: Sequence[str] | None = None,
-            mutation_mode: str = "insert_or_update",
-            transaction_tag: str | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> int:
-            _ = (
-                table,
-                source,
-                columns,
-                mutation_mode,
-                transaction_tag,
-                exclude_txn_from_change_streams,
-                max_commit_delay_ms,
-            )
+        def load_from_arrow(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
             return 0
 
-        async def batch_write(
-            self,
-            mutation_groups_json: str,
-            exclude_txn_from_change_streams: bool = False,
-        ) -> list[dict[str, Any]]:
-            _ = (mutation_groups_json, exclude_txn_from_change_streams)
+        def batch_write(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            _ = (args, kwargs)
             return []
 
-        async def update_ddl(self, statements: Sequence[str]) -> str:
-            _ = statements
+        def update_ddl(self, *args: Any, **kwargs: Any) -> str:
+            _ = (args, kwargs)
             return ""
 
-        async def partitioned_query(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            max_partitions: int = 4,
-            data_boost_enabled: bool = False,
-            staleness_mode: str = "strong",
-            staleness_ms: int = 0,
-        ) -> dict[str, Any]:
-            _ = (sql, params_json, max_partitions, data_boost_enabled, staleness_mode, staleness_ms)
+        def partitioned_query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
             return {}
 
-        async def begin_read_write_transaction(
-            self,
-            transaction_tag: str | None = None,
-            previous_transaction_id: bytes | None = None,
-            exclude_txn_from_change_streams: bool = False,
-            max_commit_delay_ms: int | None = None,
-        ) -> _SpyAsyncTx:
-            _ = (transaction_tag, previous_transaction_id, exclude_txn_from_change_streams, max_commit_delay_ms)
+        def begin_read_write_transaction(self, *args: Any, **kwargs: Any) -> _SpySyncTx:
+            _ = (args, kwargs)
+            return _SpySyncTx()
+
+        def close(self) -> None:
+            _record_close()
+
+    class _SpyAsyncSpannerClient:
+        async def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def execute_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
+            return 0
+
+        async def execute_batch_dml(self, *args: Any, **kwargs: Any) -> list[int]:
+            _ = (args, kwargs)
+            return []
+
+        async def execute_partitioned_dml(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
+            return 0
+
+        async def apply_mutations(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def load_from_arrow(self, *args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs)
+            return 0
+
+        async def batch_write(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            _ = (args, kwargs)
+            return []
+
+        async def update_ddl(self, *args: Any, **kwargs: Any) -> str:
+            _ = (args, kwargs)
+            return ""
+
+        async def partitioned_query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def begin_read_write_transaction(self, *args: Any, **kwargs: Any) -> _SpyAsyncTx:
+            _ = (args, kwargs)
             return _SpyAsyncTx()
 
         def close(self) -> Any:
             if awaitable_close:
 
                 async def _finish() -> None:
-                    events.append(("close", driver_ref[0]._client is not None))
-                    if fail_close:
-                        msg = "close boom"
-                        raise RuntimeError(msg)
+                    _record_close()
 
                 return _finish()
-            events.append(("close", driver_ref[0]._client is not None))
-            if fail_close:
-                msg = "close boom"
-                raise RuntimeError(msg)
+            _record_close()
             return None
 
-    spy: Any = _SpyAsyncSpannerClient()
-    driver = AsyncSpannerDriver(
+    spy_cls: Any = {"sync": _SpySyncSpannerClient, "async": _SpyAsyncSpannerClient}[mode]
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    spy: Any = spy_cls()
+    driver = driver_cls(
         SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="test-db"),
         client=spy,
     )
     driver_ref.append(driver)
     if with_tx:
-        await driver.begin()
+        await settle(mode, driver.begin())
 
     if fail_close:
         with pytest.raises(RuntimeError, match="close boom"):
-            await driver.close()
+            await settle(mode, driver.close())
     else:
-        await driver.close()
+        await settle(mode, driver.close())
 
     expected: list[tuple[str, bool]] = []
     if with_tx:
@@ -1431,54 +1238,12 @@ async def test_async_spanner_driver_close_invokes_and_awaits_client_close(
     assert driver._active_transaction is None
     assert driver._closed is True
 
-    await driver.close()
+    await settle(mode, driver.close())
     assert events == expected
 
 
-@pytest.mark.parametrize(
-    "method_name",
-    [
-        "query",
-        "execute_dml",
-        "execute_batch_dml",
-        "execute_partitioned_dml",
-        "apply_mutations",
-        "batch_write",
-        "update_ddl",
-        "partitioned_query",
-        "begin_read_write_transaction",
-    ],
-)
-def test_sync_spanner_native_client_close_is_idempotent_and_rejects_operations(method_name: str) -> None:
-    """Verify SyncSpannerClient.close is idempotent and subsequent operations raise SpannerError."""
-    client = SyncSpannerClient(database="projects/p/instances/i/databases/d", endpoint="http://127.0.0.1:9")
-    client.close()
-    client.close()
-
-    with pytest.raises(SpannerError) as excinfo:
-        if method_name == "query":
-            client.query("SELECT 1")
-        elif method_name == "execute_dml":
-            client.execute_dml("DELETE FROM t WHERE true")
-        elif method_name == "execute_batch_dml":
-            client.execute_batch_dml("[]")
-        elif method_name == "execute_partitioned_dml":
-            client.execute_partitioned_dml("DELETE FROM t WHERE true")
-        elif method_name == "apply_mutations":
-            client.apply_mutations("[]")
-        elif method_name == "batch_write":
-            client.batch_write("[]")
-        elif method_name == "update_ddl":
-            client.update_ddl([])
-        elif method_name == "partitioned_query":
-            client.partitioned_query("SELECT 1")
-        else:
-            client.begin_read_write_transaction()
-    assert excinfo.value.code == 9
-    assert "Spanner client is closed" in str(excinfo.value)
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
     [
@@ -1493,31 +1258,35 @@ def test_sync_spanner_native_client_close_is_idempotent_and_rejects_operations(m
         "begin_read_write_transaction",
     ],
 )
-async def test_async_spanner_native_client_close_is_idempotent_and_rejects_operations(method_name: str) -> None:
-    """Verify AsyncSpannerClient.close is idempotent and subsequent operations raise SpannerError."""
-    client = AsyncSpannerClient(database="projects/p/instances/i/databases/d", endpoint="http://127.0.0.1:9")
+async def test_spanner_native_client_close_is_idempotent_and_rejects_operations(
+    mode: Literal["sync", "async"],
+    method_name: str,
+) -> None:
+    """Verify native Spanner client close is idempotent and subsequent operations raise SpannerError."""
+    client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
+    client = client_cls(database="projects/p/instances/i/databases/d", endpoint="http://127.0.0.1:9")
     client.close()
     client.close()
 
     with pytest.raises(SpannerError) as excinfo:
         if method_name == "query":
-            await client.query("SELECT 1")
+            await settle(mode, client.query("SELECT 1"))
         elif method_name == "execute_dml":
-            await client.execute_dml("DELETE FROM t WHERE true")
+            await settle(mode, client.execute_dml("DELETE FROM t WHERE true"))
         elif method_name == "execute_batch_dml":
-            await client.execute_batch_dml("[]")
+            await settle(mode, client.execute_batch_dml("[]"))
         elif method_name == "execute_partitioned_dml":
-            await client.execute_partitioned_dml("DELETE FROM t WHERE true")
+            await settle(mode, client.execute_partitioned_dml("DELETE FROM t WHERE true"))
         elif method_name == "apply_mutations":
-            await client.apply_mutations("[]")
+            await settle(mode, client.apply_mutations("[]"))
         elif method_name == "batch_write":
-            await client.batch_write("[]")
+            await settle(mode, client.batch_write("[]"))
         elif method_name == "update_ddl":
-            await client.update_ddl([])
+            await settle(mode, client.update_ddl([]))
         elif method_name == "partitioned_query":
-            await client.partitioned_query("SELECT 1")
+            await settle(mode, client.partitioned_query("SELECT 1"))
         else:
-            await client.begin_read_write_transaction()
+            await settle(mode, client.begin_read_write_transaction())
     assert excinfo.value.code == 9
     assert "Spanner client is closed" in str(excinfo.value)
 
@@ -2229,8 +1998,17 @@ class _RecordingStatementCache:
         return None
 
 
-def test_sync_spanner_driver_on_native_cursor_matrix() -> None:
-    """Verify SyncSpannerDriver query, DML, DDL, tx, staleness, params, error class, and zero SHM cache access."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async Spanner drivers query, DML, DDL, tx, staleness, params, error class, and zero SHM cache access."""
+
+    @asynccontextmanager
+    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
+        with cm as value:
+            yield value
+
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
         broker = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
         recording_cache = _RecordingStatementCache()
@@ -2241,130 +2019,68 @@ def test_sync_spanner_driver_on_native_cursor_matrix() -> None:
             endpoint=endpoint,
             admin_endpoint=admin_endpoint,
         )
-        driver = SyncSpannerDriver(cfg, broker=broker, statement_cache=recording_cache)
+        driver = driver_cls(cfg, broker=broker, statement_cache=recording_cache)
         try:
-            assert driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
-            rows, cols = driver.execute_with_description("SELECT 1 AS a, 'x' AS b")
+            assert await settle(mode, driver.select("SELECT 1 AS a, 'x' AS b")) == [{"a": 1, "b": "x"}]
+            rows, cols = await settle(mode, driver.execute_with_description("SELECT 1 AS a, 'x' AS b"))
             assert rows == [(1, "x")]
             assert cols == ("a", "b")
-            assert driver.select_one("SELECT 1 AS a, 'x' AS b") == {"a": 1, "b": "x"}
-            assert driver.select_one_or_none("SELECT 1 AS a, 'x' AS b") == {"a": 1, "b": "x"}
-            assert driver.select_value("SELECT 1 AS a, 'x' AS b") == 1
+            assert await settle(mode, driver.select_one("SELECT 1 AS a, 'x' AS b")) == {"a": 1, "b": "x"}
+            assert await settle(mode, driver.select_one_or_none("SELECT 1 AS a, 'x' AS b")) == {"a": 1, "b": "x"}
+            assert await settle(mode, driver.select_value("SELECT 1 AS a, 'x' AS b")) == 1
 
-            assert driver.execute("UPDATE t SET v = 1 WHERE true") == 2
-            assert driver.execute("CREATE TABLE t (id INT64) PRIMARY KEY (id)") == 0
+            assert await settle(mode, driver.execute("UPDATE t SET v = 1 WHERE true")) == 2
+            assert await settle(mode, driver.execute("CREATE TABLE t (id INT64) PRIMARY KEY (id)")) == 0
             assert handler.ddl_requests == [["CREATE TABLE t (id INT64) PRIMARY KEY (id)"]]
 
             with pytest.raises(NotSupportedError):
                 driver.cursor(lazy_begin=True)
 
-            with driver.transaction():
-                assert driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
+            tx_cm = driver.transaction() if mode == "async" else _sync_cm(driver.transaction())
+            async with tx_cm:
+                assert await settle(mode, driver.select("SELECT 1 AS a, 'x' AS b")) == [{"a": 1, "b": "x"}]
                 assert handler.sql_requests[-1].transaction.id == b"tx-wire-1"
                 with pytest.raises(NotSupportedError):
-                    driver.execute("CREATE TABLE t2 (id INT64) PRIMARY KEY (id)")
+                    await settle(mode, driver.execute("CREATE TABLE t2 (id INT64) PRIMARY KEY (id)"))
                 with pytest.raises(NotSupportedError):
                     driver.cursor(lazy_begin=True)
 
-            def _tx_body(tx: SyncSpannerTransaction) -> tuple[int, list[Any], Any, Any]:
+            def _sync_tx_body(tx: SyncSpannerTransaction) -> tuple[int, list[Any], Any, Any]:
                 dml_count = tx.execute("UPDATE t SET v = 1 WHERE true")
                 queried = tx.query("SELECT @a AS a, 'x' AS b", {"a": 9})
                 one = tx.query_one("SELECT @a AS a, 'x' AS b", {"a": 11})
                 scalar = tx.select_value("SELECT @a AS a, 'x' AS b", {"a": 13})
                 return dml_count, queried, one, scalar
 
-            tx_res = driver.run_in_transaction(_tx_body)
-            assert tx_res == (2, [{"a": 9, "b": "x"}], {"a": 11, "b": "x"}, 13)
-
-            assert driver.select(
-                "SELECT 1 AS a, 'x' AS b",
-                staleness=StalenessBound.max_staleness(5000),
-            ) == [{"a": 1, "b": "x"}]
-            assert handler.sql_requests[-1].transaction.single_use.read_only.max_staleness.seconds == 5
-
-            assert driver.select("SELECT @a AS a, 'x' AS b", {"a": 5}) == [{"a": 5, "b": "x"}]
-
-            for idx in range(10):
-                assert driver.select("SELECT @a AS a, 'x' AS b", {"a": idx}) == [{"a": idx, "b": "x"}]
-
-            with pytest.raises(SpannerError) as dup_exc:
-                driver.execute("INSERT INTO t (id) VALUES (1) -- DUPLICATE")
-            assert dup_exc.value.code == 6
-
-            assert recording_cache.calls == []
-            broker_stats = broker.stats()
-            assert broker_stats.total_acquired == 0
-            assert broker_stats.active_leases == 0
-            sc = broker.statement_cache()
-            assert sc is not None
-            cache_stats = sc.stats()
-            assert cache_stats.inserts == 0
-            assert cache_stats.hits == 0
-        finally:
-            driver.close()
-
-
-@pytest.mark.anyio
-async def test_async_spanner_driver_on_native_cursor_matrix() -> None:
-    """Verify AsyncSpannerDriver query, DML, DDL, tx, staleness, params, error class, and zero SHM cache access."""
-    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
-        broker = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
-        recording_cache = _RecordingStatementCache()
-        cfg = SpannerConfig(
-            project_id="p",
-            instance_id="i",
-            database_id="d",
-            endpoint=endpoint,
-            admin_endpoint=admin_endpoint,
-        )
-        driver = AsyncSpannerDriver(cfg, broker=broker, statement_cache=recording_cache)
-        try:
-            assert await driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
-            rows, cols = await driver.execute_with_description("SELECT 1 AS a, 'x' AS b")
-            assert rows == [(1, "x")]
-            assert cols == ("a", "b")
-            assert await driver.select_one("SELECT 1 AS a, 'x' AS b") == {"a": 1, "b": "x"}
-            assert await driver.select_one_or_none("SELECT 1 AS a, 'x' AS b") == {"a": 1, "b": "x"}
-            assert await driver.select_value("SELECT 1 AS a, 'x' AS b") == 1
-
-            assert await driver.execute("UPDATE t SET v = 1 WHERE true") == 2
-            assert await driver.execute("CREATE TABLE t (id INT64) PRIMARY KEY (id)") == 0
-            assert handler.ddl_requests == [["CREATE TABLE t (id INT64) PRIMARY KEY (id)"]]
-
-            with pytest.raises(NotSupportedError):
-                driver.cursor(lazy_begin=True)
-
-            async with driver.transaction():
-                assert await driver.select("SELECT 1 AS a, 'x' AS b") == [{"a": 1, "b": "x"}]
-                assert handler.sql_requests[-1].transaction.id == b"tx-wire-1"
-                with pytest.raises(NotSupportedError):
-                    await driver.execute("CREATE TABLE t2 (id INT64) PRIMARY KEY (id)")
-                with pytest.raises(NotSupportedError):
-                    driver.cursor(lazy_begin=True)
-
-            async def _tx_body(tx: Any) -> tuple[int, list[Any], Any, Any]:
+            async def _async_tx_body(tx: Any) -> tuple[int, list[Any], Any, Any]:
                 dml_count = await tx.execute("UPDATE t SET v = 1 WHERE true")
                 queried = await tx.query("SELECT @a AS a, 'x' AS b", {"a": 9})
                 one = await tx.query_one("SELECT @a AS a, 'x' AS b", {"a": 11})
                 scalar = await tx.select_value("SELECT @a AS a, 'x' AS b", {"a": 13})
                 return dml_count, queried, one, scalar
 
-            tx_res = await driver.run_in_transaction(_tx_body)
+            tx_body: Any = _sync_tx_body if mode == "sync" else _async_tx_body
+            tx_res = await settle(mode, driver.run_in_transaction(tx_body))
             assert tx_res == (2, [{"a": 9, "b": "x"}], {"a": 11, "b": "x"}, 13)
 
-            assert await driver.select(
-                "SELECT 1 AS a, 'x' AS b",
-                staleness=StalenessBound.max_staleness(5000),
+            assert await settle(
+                mode,
+                driver.select(
+                    "SELECT 1 AS a, 'x' AS b",
+                    staleness=StalenessBound.max_staleness(5000),
+                ),
             ) == [{"a": 1, "b": "x"}]
             assert handler.sql_requests[-1].transaction.single_use.read_only.max_staleness.seconds == 5
 
-            assert await driver.select("SELECT @a AS a, 'x' AS b", {"a": 5}) == [{"a": 5, "b": "x"}]
+            assert await settle(mode, driver.select("SELECT @a AS a, 'x' AS b", {"a": 5})) == [{"a": 5, "b": "x"}]
 
             for idx in range(10):
-                assert await driver.select("SELECT @a AS a, 'x' AS b", {"a": idx}) == [{"a": idx, "b": "x"}]
+                assert await settle(mode, driver.select("SELECT @a AS a, 'x' AS b", {"a": idx})) == [
+                    {"a": idx, "b": "x"}
+                ]
 
             with pytest.raises(SpannerError) as dup_exc:
-                await driver.execute("INSERT INTO t (id) VALUES (1) -- DUPLICATE")
+                await settle(mode, driver.execute("INSERT INTO t (id) VALUES (1) -- DUPLICATE"))
             assert dup_exc.value.code == 6
 
             assert recording_cache.calls == []
@@ -2377,7 +2093,7 @@ async def test_async_spanner_driver_on_native_cursor_matrix() -> None:
             assert cache_stats.inserts == 0
             assert cache_stats.hits == 0
         finally:
-            await driver.close()
+            await settle(mode, driver.close())
 
 
 @pytest.mark.anyio

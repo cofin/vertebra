@@ -339,52 +339,33 @@ class _AsyncPartitionSpannerDriver:
         return self.recording.select(sql, parameters)
 
 
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-def test_sync_spanner_change_source_stream_uses_constructor_defaults(dialect: Literal["googlesql", "spangres"]) -> None:
-    """A zero-argument capability stream polls the configured root and promotes children."""
-    driver = _PartitionSpannerDriver(dialect)
-    source: SyncChangeSource = SyncSpannerChangeStreamSource(
-        driver,
-        "orders_stream",
-        start_timestamp=_START,
-        end_timestamp=_END,
-        partition_token="root",
-        heartbeat_milliseconds=2500,
-    )
-    assert isinstance(source, SyncChangeSource)
-    events = list(source.stream())
-    assert [event.payload["partition_token"] for event in events] == ["root", "child"]
-    params = [call[1] for call in driver.calls]
-    if dialect == "spangres":
-        assert params == [[_START, _END, "root", 2500], [_END, _END, "child", 2500]]
-    else:
-        assert params == [
-            {"start_ts": _START, "end_ts": _END, "token": "root", "heartbeat_ms": 2500},
-            {"start_ts": _END, "end_ts": _END, "token": "child", "heartbeat_ms": 2500},
-        ]
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-async def test_async_spanner_change_source_stream_uses_constructor_defaults(
+async def test_spanner_change_source_stream_uses_constructor_defaults(
+    mode: Literal["sync", "async"],
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
-    """An async capability stream awaits configured root and promoted child reads."""
-    driver = _AsyncPartitionSpannerDriver(dialect)
-    reader = AsyncSpannerChangeStreamSource(
+    """A zero-argument capability stream polls the configured root and promotes children."""
+    driver_cls: Any = {"sync": _PartitionSpannerDriver, "async": _AsyncPartitionSpannerDriver}[mode]
+    source_cls: Any = {"sync": SyncSpannerChangeStreamSource, "async": AsyncSpannerChangeStreamSource}[mode]
+    protocol_cls: Any = {"sync": SyncChangeSource, "async": AsyncChangeSource}[mode]
+    extra_kwargs: dict[str, Any] = {"poll_interval_seconds": 0} if mode == "async" else {}
+    driver = driver_cls(dialect)
+    reader = source_cls(
         driver,
         "orders_stream",
         start_timestamp=_START,
         end_timestamp=_END,
         partition_token="root",
         heartbeat_milliseconds=2500,
-        poll_interval_seconds=0,
+        **extra_kwargs,
     )
-    source: AsyncChangeSource = reader
-    assert isinstance(source, AsyncChangeSource)
-    events = [event async for event in source.stream()]
+    assert isinstance(reader, protocol_cls)
+    events = list(reader.stream()) if mode == "sync" else [event async for event in reader.stream()]
     assert [event.payload["partition_token"] for event in events] == ["root", "child"]
-    params = [call[1] for call in driver.recording.calls]
+    recorded_calls = driver.calls if mode == "sync" else driver.recording.calls
+    params = [call[1] for call in recorded_calls]
     if dialect == "spangres":
         assert params == [[_START, _END, "root", 2500], [_END, _END, "child", 2500]]
     else:
@@ -392,7 +373,8 @@ async def test_async_spanner_change_source_stream_uses_constructor_defaults(
             {"start_ts": _START, "end_ts": _END, "token": "root", "heartbeat_ms": 2500},
             {"start_ts": _END, "end_ts": _END, "token": "child", "heartbeat_ms": 2500},
         ]
-    assert reader.completed_partitions == frozenset({"root", "child"})
+    if mode == "async":
+        assert reader.completed_partitions == frozenset({"root", "child"})
 
 
 @pytest.mark.anyio

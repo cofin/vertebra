@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -18,6 +18,7 @@ import vertebra._vertebra as native_module
 import vertebra.db.dbapi as dbapi_pkg
 import vertebra.db.dbapi._sync as dbapi_sync
 import vertebra.db.driver._common as driver_common
+from tests.unit.db._doubles import settle
 from vertebra._duckdb import AsyncDuckDBCursor, SyncDuckDBCursor
 from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
@@ -104,26 +105,8 @@ def test_dbapi_source_has_no_forbidden_imports(filename: str) -> None:
             assert not mod.startswith("vertebra.db.adapters")
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "bigquery://my-project/my_dataset",
-        "spanner://my-project/my-instance/my-db",
-        "spangres://my-project/my-instance/my-db",
-    ],
-)
-def test_sync_dbapi_rejects_autocommit_false_for_autocommit_only_backends(url: str) -> None:
-    """Verify SyncDBAPIConnection defaults autocommit=True and rejects autocommit=False on cloud backends."""
-    conn = SyncDBAPIConnection(url, share_pool=False)
-    try:
-        assert conn.autocommit is True
-        with pytest.raises(NotSupportedError):
-            conn.autocommit = False
-    finally:
-        conn.close()
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "url",
     [
@@ -132,15 +115,19 @@ def test_sync_dbapi_rejects_autocommit_false_for_autocommit_only_backends(url: s
         "spangres://my-project/my-instance/my-db",
     ],
 )
-async def test_async_dbapi_rejects_autocommit_false_for_autocommit_only_backends(url: str) -> None:
-    """Verify AsyncDBAPIConnection defaults autocommit=True and rejects autocommit=False on cloud backends."""
-    conn = AsyncDBAPIConnection(url, share_pool=False)
+async def test_dbapi_rejects_autocommit_false_for_autocommit_only_backends(
+    mode: Literal["sync", "async"],
+    url: str,
+) -> None:
+    """Verify sync and async DB-API connections default autocommit=True and reject autocommit=False on cloud backends."""
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    conn = conn_cls(url, share_pool=False)
     try:
         assert conn.autocommit is True
         with pytest.raises(NotSupportedError):
             conn.autocommit = False
     finally:
-        await conn.close()
+        await settle(mode, conn.close())
 
 
 def test_dbapi_module_connect_and_invalid_url_errors() -> None:
@@ -855,22 +842,28 @@ def test_sync_dbapi_native_cursor_autocommit_persists_without_commit(tmp_path: P
         conn.close()
 
 
-def test_sync_dbapi_native_cursor_dml_rowcount_lastrowid_and_description() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_native_cursor_dml_rowcount_lastrowid_and_description(mode: Literal["sync", "async"]) -> None:
     """Verify native SQLite cursor sets description, rowcount, and lastrowid for DML and RETURNING."""
-    conn = connect("sqlite+vtb:///:memory:", share_pool=False)
+    conn: Any = (
+        connect("sqlite+vtb:///:memory:", share_pool=False)
+        if mode == "sync"
+        else AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    )
     try:
         cur = conn.cursor()
-        cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
-        cur.execute("INSERT INTO items (name) VALUES (?)", ("first",))
+        await settle(mode, cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)"))
+        await settle(mode, cur.execute("INSERT INTO items (name) VALUES (?)", ("first",)))
         assert cur.description is None
         assert cur.rowcount == 1
         assert cur.lastrowid == 1
 
-        cur.execute("INSERT INTO items (name) VALUES (?) RETURNING id", ("second",))
+        await settle(mode, cur.execute("INSERT INTO items (name) VALUES (?) RETURNING id", ("second",)))
         assert cur.description is not None
-        assert cur.fetchall() == [(2,)]
+        assert await settle(mode, cur.fetchall()) == [(2,)]
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 @pytest.mark.parametrize(
@@ -925,17 +918,26 @@ def test_sync_dbapi_native_cursor_raises_dbapi_exception_classes() -> None:
         conn.close()
 
 
-def test_sync_dbapi_native_engine_rejects_driver_without_cursor() -> None:
-    """Verify SyncDBAPIConnection raises InterfaceError when a native-cursor engine driver lacks cursor()."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_dbapi_native_engine_rejects_driver_without_cursor(mode: Literal["sync", "async"]) -> None:
+    """Verify DB-API connections raise InterfaceError when a native-cursor engine driver lacks cursor()."""
 
-    class _NoCursorDriver:
+    class _NoCursorSyncDriver:
         url = "sqlite://"
 
         def close(self) -> None:
             return None
 
+    class _NoCursorAsyncDriver:
+        url = "sqlite://"
+
+        async def close(self) -> None:
+            return None
+
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    driver_cls: Any = {"sync": _NoCursorSyncDriver, "async": _NoCursorAsyncDriver}[mode]
     with pytest.raises(InterfaceError, match="cursor"):
-        SyncDBAPIConnection(driver=_NoCursorDriver(), share_pool=False)
+        conn_cls(driver=driver_cls(), share_pool=False)
 
 
 @pytest.mark.anyio
@@ -1001,25 +1003,6 @@ async def test_async_dbapi_native_cursor_explicit_begin_rollback_and_commit(url:
 
 
 @pytest.mark.anyio
-async def test_async_dbapi_native_cursor_dml_rowcount_lastrowid_and_description() -> None:
-    """Verify native async SQLite cursor sets description, rowcount, and lastrowid for DML and RETURNING."""
-    conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
-    try:
-        cur = conn.cursor()
-        await cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
-        await cur.execute("INSERT INTO items (name) VALUES (?)", ("first",))
-        assert cur.description is None
-        assert cur.rowcount == 1
-        assert cur.lastrowid == 1
-
-        await cur.execute("INSERT INTO items (name) VALUES (?) RETURNING id", ("second",))
-        assert cur.description is not None
-        assert await cur.fetchall() == [(2,)]
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "url",
     ["sqlite+vtb_async:///:memory:", "duckdb+vtb_async:///:memory:"],
@@ -1071,19 +1054,6 @@ async def test_async_dbapi_native_cursor_raises_dbapi_exception_classes() -> Non
         assert type(exc_info.value) is native_module.IntegrityError
     finally:
         await conn.close()
-
-
-def test_async_dbapi_native_engine_rejects_driver_without_cursor() -> None:
-    """Verify AsyncDBAPIConnection raises InterfaceError when a native-cursor engine driver lacks cursor()."""
-
-    class _NoCursorAsyncDriver:
-        url = "sqlite://"
-
-        async def close(self) -> None:
-            return None
-
-    with pytest.raises(InterfaceError, match="cursor"):
-        AsyncDBAPIConnection(driver=_NoCursorAsyncDriver(), share_pool=False)
 
 
 @pytest.mark.parametrize(
@@ -1212,11 +1182,16 @@ class _RecordingPostgresSyncDriver:
         return None
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("autocommit", [False, True], ids=["autocommit_off", "autocommit_on"])
-def test_sync_dbapi_cursor_callable_follows_autocommit(autocommit: bool) -> None:
-    """Verify SyncDBAPIConnection.cursor binds partial(lazy_begin=True) or raw driver.cursor per autocommit."""
-    driver = SyncSQLiteDriver()
-    conn = SyncDBAPIConnection(driver=driver, share_pool=False, autocommit=autocommit)
+async def test_dbapi_cursor_callable_follows_autocommit(mode: Literal["sync", "async"], autocommit: bool) -> None:
+    """Verify DB-API connection cursor binds partial(lazy_begin=True) or raw driver.cursor per autocommit."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    cursor_cls: Any = {"sync": SyncSQLiteCursor, "async": AsyncSQLiteCursor}[mode]
+    driver = driver_cls()
+    conn = conn_cls(driver=driver, share_pool=False, autocommit=autocommit)
     try:
         assert cast("Any", conn.driver) is driver
         if not autocommit:
@@ -1228,17 +1203,21 @@ def test_sync_dbapi_cursor_callable_follows_autocommit(autocommit: bool) -> None
 
         cur = conn.cursor()
         try:
-            assert isinstance(cur, SyncSQLiteCursor)
+            assert isinstance(cur, cursor_cls)
         finally:
-            cur.close()
+            await settle(mode, cur.close())
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
-def test_sync_dbapi_cursor_callable_rebuilt_on_autocommit_change() -> None:
-    """Verify toggling autocommit rebuilds the SyncDBAPIConnection.cursor callable."""
-    driver = SyncSQLiteDriver()
-    conn = SyncDBAPIConnection(driver=driver, share_pool=False, autocommit=False)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_cursor_callable_rebuilt_on_autocommit_change(mode: Literal["sync", "async"]) -> None:
+    """Verify toggling autocommit rebuilds the DB-API connection cursor callable."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    driver = driver_cls()
+    conn = conn_cls(driver=driver, share_pool=False, autocommit=False)
     try:
         assert cast("Any", conn.driver) is driver
         first_callable = conn.cursor
@@ -1256,15 +1235,17 @@ def test_sync_dbapi_cursor_callable_rebuilt_on_autocommit_change() -> None:
         assert rebuilt_callable.func == driver.cursor
         assert rebuilt_callable.keywords == {"lazy_begin": True}
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect_name", ["oracle", "mysql", "mssql", "sqlite", "duckdb"])
-def test_sync_dbapi_cursor_lazy_begin_by_engine(dialect_name: str) -> None:
+async def test_dbapi_cursor_lazy_begin_by_engine(mode: Literal["sync", "async"], dialect_name: str) -> None:
     """Verify non-PostgreSQL engines bind lazy_begin=True via partial when autocommit is off."""
     recorded_flags: list[bool] = []
 
-    class _EngineRecordingDriver:
+    class _EngineRecordingBase:
         dialect = dialect_name
         in_transaction = False
 
@@ -1272,17 +1253,24 @@ def test_sync_dbapi_cursor_lazy_begin_by_engine(dialect_name: str) -> None:
             recorded_flags.append(lazy_begin)
             return {"lazy_begin": lazy_begin}
 
+    class _EngineRecordingSyncDriver(_EngineRecordingBase):
         def close(self) -> None:
             return None
 
-    conn = SyncDBAPIConnection(driver=_EngineRecordingDriver(), share_pool=False)
+    class _EngineRecordingAsyncDriver(_EngineRecordingBase):
+        async def close(self) -> None:
+            return None
+
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    driver_cls: Any = {"sync": _EngineRecordingSyncDriver, "async": _EngineRecordingAsyncDriver}[mode]
+    conn = conn_cls(driver=driver_cls(), share_pool=False)
     try:
         assert isinstance(conn.cursor, functools.partial)
         result = conn.cursor()
         assert result == {"lazy_begin": True}
         assert recorded_flags == [True]
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 @pytest.mark.parametrize(
@@ -1364,21 +1352,30 @@ def test_sync_dbapi_postgres_cursor_fails_loud_without_begin_method() -> None:
         conn.close()
 
 
-def test_sync_dbapi_postgres_autocommit_binds_driver_cursor() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_postgres_autocommit_binds_driver_cursor(mode: Literal["sync", "async"]) -> None:
     """Verify PostgreSQL with autocommit enabled binds driver.cursor directly and passes lazy_begin=False."""
-    driver = _RecordingPostgresSyncDriver(pinned=False)
-    conn = SyncDBAPIConnection(driver=driver, share_pool=False, autocommit=True)
+    driver_cls: Any = {"sync": _RecordingPostgresSyncDriver, "async": _RecordingPostgresAsyncDriver}[mode]
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    driver = driver_cls(pinned=False)
+    conn = conn_cls(driver=driver, share_pool=False, autocommit=True)
     try:
         assert conn.cursor == driver.cursor
         conn.cursor()
         assert driver.recorded_flags == [False]
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
-def test_sync_dbapi_cursor_runs_no_dbapi_module_frame() -> None:
-    """Verify conn.cursor() on SQLite executes no Python frame from vertebra/db/dbapi/_sync.py."""
-    conn = SyncDBAPIConnection(driver=SyncSQLiteDriver(), share_pool=False)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_cursor_runs_no_dbapi_module_frame(mode: Literal["sync", "async"]) -> None:
+    """Verify conn.cursor() on SQLite executes no Python frame from dbapi/_sync.py or dbapi/_async.py."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    cursor_cls: Any = {"sync": SyncSQLiteCursor, "async": AsyncSQLiteCursor}[mode]
+    conn = conn_cls(driver=driver_cls(), share_pool=False)
     collected_files: list[str] = []
 
     def _profiler(frame: Any, event: str, arg: Any) -> None:
@@ -1393,18 +1390,24 @@ def test_sync_dbapi_cursor_runs_no_dbapi_module_frame() -> None:
         finally:
             sys.setprofile(None)
         try:
-            assert isinstance(cur, SyncSQLiteCursor)
+            assert isinstance(cur, cursor_cls)
         finally:
-            cur.close()
-        assert not any(Path(name).as_posix().endswith("db/dbapi/_sync.py") for name in collected_files)
+            await settle(mode, cur.close())
+        assert not any(
+            Path(name).as_posix().endswith(("db/dbapi/_async.py", "db/dbapi/_sync.py")) for name in collected_files
+        )
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
-def test_sync_dbapi_cursor_after_close_raises_interface_error() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_cursor_after_close_raises_interface_error(mode: Literal["sync", "async"]) -> None:
     """Verify cursor() raises InterfaceError after close(), even if autocommit is subsequently modified."""
-    conn = SyncDBAPIConnection(driver=SyncSQLiteDriver(), share_pool=False)
-    conn.close()
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    conn = conn_cls(driver=driver_cls(), share_pool=False)
+    await settle(mode, conn.close())
     with pytest.raises(InterfaceError, match="Cannot operate on a closed connection."):
         conn.cursor()
     conn.autocommit = True
@@ -1412,27 +1415,31 @@ def test_sync_dbapi_cursor_after_close_raises_interface_error() -> None:
         conn.cursor()
 
 
-def test_sync_dbapi_lazy_begin_still_opens_transaction(tmp_path: Path) -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_lazy_begin_still_opens_transaction(mode: Literal["sync", "async"], tmp_path: Path) -> None:
     """Verify a bound partial lazy_begin cursor still opens a transaction undone by rollback()."""
-    db_file = tmp_path / "lazy_begin_sync.sqlite3"
-    conn = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}", share_pool=False, autocommit=False)
+    db_file = tmp_path / f"lazy_begin_{mode}.sqlite3"
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    scheme = {"sync": "sqlite+vtb", "async": "sqlite+vtb_async"}[mode]
+    conn = conn_cls(f"{scheme}:///{db_file}", share_pool=False, autocommit=False)
     try:
         setup_cur = conn.cursor()
-        setup_cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        setup_cur.close()
-        conn.commit()
+        await settle(mode, setup_cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
+        await settle(mode, setup_cur.close())
+        await settle(mode, conn.commit())
 
         write_cur = conn.cursor()
-        write_cur.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "rolled_back"))
-        write_cur.close()
-        conn.rollback()
+        await settle(mode, write_cur.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "rolled_back")))
+        await settle(mode, write_cur.close())
+        await settle(mode, conn.rollback())
 
         verify_cur = conn.cursor()
-        verify_cur.execute("SELECT COUNT(*) FROM items")
-        assert verify_cur.fetchall() == [(0,)]
-        verify_cur.close()
+        await settle(mode, verify_cur.execute("SELECT COUNT(*) FROM items"))
+        assert await settle(mode, verify_cur.fetchall()) == [(0,)]
+        await settle(mode, verify_cur.close())
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 class _RecordingPostgresAsyncDriver:
@@ -1453,82 +1460,6 @@ class _RecordingPostgresAsyncDriver:
 
     async def close(self) -> None:
         return None
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("autocommit", [False, True], ids=["autocommit_off", "autocommit_on"])
-async def test_async_dbapi_cursor_callable_follows_autocommit(autocommit: bool) -> None:
-    """Verify AsyncDBAPIConnection.cursor binds partial(lazy_begin=True) or raw driver.cursor per autocommit."""
-    driver = AsyncSQLiteDriver()
-    conn = AsyncDBAPIConnection(driver=driver, share_pool=False, autocommit=autocommit)
-    try:
-        assert cast("Any", conn.driver) is driver
-        if not autocommit:
-            assert isinstance(conn.cursor, functools.partial)
-            assert conn.cursor.func == driver.cursor
-            assert conn.cursor.keywords == {"lazy_begin": True}
-        else:
-            assert conn.cursor == driver.cursor
-
-        cur = conn.cursor()
-        try:
-            assert isinstance(cur, AsyncSQLiteCursor)
-        finally:
-            await cur.close()
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_dbapi_cursor_callable_rebuilt_on_autocommit_change() -> None:
-    """Verify toggling autocommit rebuilds the AsyncDBAPIConnection.cursor callable."""
-    driver = AsyncSQLiteDriver()
-    conn = AsyncDBAPIConnection(driver=driver, share_pool=False, autocommit=False)
-    try:
-        assert cast("Any", conn.driver) is driver
-        first_callable = conn.cursor
-        assert isinstance(first_callable, functools.partial)
-        assert first_callable.func == driver.cursor
-        assert first_callable.keywords == {"lazy_begin": True}
-
-        conn.autocommit = True
-        assert conn.cursor == driver.cursor
-
-        conn.autocommit = False
-        rebuilt_callable = conn.cursor
-        assert isinstance(rebuilt_callable, functools.partial)
-        assert rebuilt_callable is not first_callable
-        assert rebuilt_callable.func == driver.cursor
-        assert rebuilt_callable.keywords == {"lazy_begin": True}
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("dialect_name", ["oracle", "mysql", "mssql", "sqlite", "duckdb"])
-async def test_async_dbapi_cursor_lazy_begin_by_engine(dialect_name: str) -> None:
-    """Verify non-PostgreSQL async engines bind lazy_begin=True via partial when autocommit is off."""
-    recorded_flags: list[bool] = []
-
-    class _EngineRecordingAsyncDriver:
-        dialect = dialect_name
-        in_transaction = False
-
-        def cursor(self, *, lazy_begin: bool = False) -> dict[str, bool]:
-            recorded_flags.append(lazy_begin)
-            return {"lazy_begin": lazy_begin}
-
-        async def close(self) -> None:
-            return None
-
-    conn = AsyncDBAPIConnection(driver=_EngineRecordingAsyncDriver(), share_pool=False)
-    try:
-        assert isinstance(conn.cursor, functools.partial)
-        result = conn.cursor()
-        assert result == {"lazy_begin": True}
-        assert recorded_flags == [True]
-    finally:
-        await conn.close()
 
 
 @pytest.mark.anyio
@@ -1567,83 +1498,6 @@ async def test_async_dbapi_postgres_cursor_follows_pinning_changes() -> None:
         driver.pinned = False
         with pytest.raises(InterfaceError, match="lazy_begin requires a pinned session"):
             conn.cursor()
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_dbapi_postgres_autocommit_binds_driver_cursor() -> None:
-    """Verify async PostgreSQL with autocommit enabled binds driver.cursor directly and passes lazy_begin=False."""
-    driver = _RecordingPostgresAsyncDriver(pinned=False)
-    conn = AsyncDBAPIConnection(driver=driver, share_pool=False, autocommit=True)
-    try:
-        assert conn.cursor == driver.cursor
-        conn.cursor()
-        assert driver.recorded_flags == [False]
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_dbapi_cursor_runs_no_dbapi_module_frame() -> None:
-    """Verify async conn.cursor() on SQLite executes no Python frame from dbapi/_async.py or dbapi/_sync.py."""
-    conn = AsyncDBAPIConnection(driver=AsyncSQLiteDriver(), share_pool=False)
-    collected_files: list[str] = []
-
-    def _profiler(frame: Any, event: str, arg: Any) -> None:
-        _ = arg
-        if event == "call":
-            collected_files.append(frame.f_code.co_filename)
-
-    try:
-        sys.setprofile(_profiler)
-        try:
-            cur = conn.cursor()
-        finally:
-            sys.setprofile(None)
-        try:
-            assert isinstance(cur, AsyncSQLiteCursor)
-        finally:
-            await cur.close()
-        assert not any(
-            Path(name).as_posix().endswith(("db/dbapi/_async.py", "db/dbapi/_sync.py")) for name in collected_files
-        )
-    finally:
-        await conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_dbapi_cursor_after_close_raises_interface_error() -> None:
-    """Verify async cursor() raises InterfaceError after close(), even if autocommit is subsequently modified."""
-    conn = AsyncDBAPIConnection(driver=AsyncSQLiteDriver(), share_pool=False)
-    await conn.close()
-    with pytest.raises(InterfaceError, match="Cannot operate on a closed connection."):
-        conn.cursor()
-    conn.autocommit = True
-    with pytest.raises(InterfaceError, match="Cannot operate on a closed connection."):
-        conn.cursor()
-
-
-@pytest.mark.anyio
-async def test_async_dbapi_lazy_begin_still_opens_transaction(tmp_path: Path) -> None:
-    """Verify a bound partial lazy_begin async cursor still opens a transaction undone by rollback()."""
-    db_file = tmp_path / "lazy_begin_async.sqlite3"
-    conn = AsyncDBAPIConnection(f"sqlite+vtb_async:///{db_file}", share_pool=False, autocommit=False)
-    try:
-        setup_cur = conn.cursor()
-        await setup_cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        await setup_cur.close()
-        await conn.commit()
-
-        write_cur = conn.cursor()
-        await write_cur.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "rolled_back"))
-        await write_cur.close()
-        await conn.rollback()
-
-        verify_cur = conn.cursor()
-        await verify_cur.execute("SELECT COUNT(*) FROM items")
-        assert await verify_cur.fetchall() == [(0,)]
-        await verify_cur.close()
     finally:
         await conn.close()
 

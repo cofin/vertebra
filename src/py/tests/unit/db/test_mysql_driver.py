@@ -27,7 +27,7 @@ import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -2364,41 +2364,50 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
         client.close()
 
 
-def test_sync_cursor_lazy_begin_and_lease_lifecycle(mysql_server: MySQLWireTestServer) -> None:
-    """Verify SyncMySQLClient lazy_begin cursor transactions and lease attachment/release."""
-    client = SyncMySQLClient(mysql_server.dsn)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_lazy_begin_and_lease_lifecycle(
+    mode: Literal["sync", "async"],
+    mysql_server: MySQLWireTestServer,
+) -> None:
+    """Verify sync and async MySQL client lazy_begin cursor transactions and lease attachment/release."""
+    client_cls: Any = {"sync": SyncMySQLClient, "async": AsyncMySQLClient}[mode]
+    table_name = "lb_t" if mode == "sync" else "alb_t"
+    client = client_cls(mysql_server.dsn)
     try:
         default_cur = client.cursor()
-        default_cur.execute("CREATE TEMPORARY TABLE lb_t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        await settle(
+            mode, default_cur.execute(f"CREATE TEMPORARY TABLE {table_name} (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        )
         assert client.in_transaction is False
-        default_cur.execute("INSERT INTO lb_t (v) VALUES (?)", (1,))
+        await settle(mode, default_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (1,)))
         assert client.in_transaction is False
-        default_cur.close()
+        await settle(mode, default_cur.close())
 
         tx_cur = client.cursor(lazy_begin=True)
-        tx_cur.execute("INSERT INTO lb_t (v) VALUES (?)", (2,))
+        await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (2,)))
         assert client.in_transaction is True
-        client.rollback()
+        await settle(mode, client.rollback())
         assert client.in_transaction is False
 
         check_cur = client.cursor()
-        check_cur.execute("SELECT v FROM lb_t ORDER BY id")
-        assert check_cur.fetchall() == [(1,)]
-        check_cur.close()
+        await settle(mode, check_cur.execute(f"SELECT v FROM {table_name} ORDER BY id"))
+        assert await settle(mode, check_cur.fetchall()) == [(1,)]
+        await settle(mode, check_cur.close())
 
-        tx_cur.execute("INSERT INTO lb_t (v) VALUES (?)", (3,))
+        await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (3,)))
         assert client.in_transaction is True
-        client.commit()
+        await settle(mode, client.commit())
         assert client.in_transaction is False
 
-        tx_cur.execute("INSERT INTO lb_t (v) VALUES (?)", (4,))
+        await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (4,)))
         assert client.in_transaction is True
-        client.commit()
+        await settle(mode, client.commit())
         assert client.in_transaction is False
 
-        tx_cur.execute("SELECT v FROM lb_t ORDER BY id")
-        assert tx_cur.fetchall() == [(1,), (3,), (4,)]
-        client.rollback()
+        await settle(mode, tx_cur.execute(f"SELECT v FROM {table_name} ORDER BY id"))
+        assert await settle(mode, tx_cur.fetchall()) == [(1,), (3,), (4,)]
+        await settle(mode, client.rollback())
 
         calls: list[str] = []
         client.attach_lease(lambda: calls.append("first"))
@@ -2410,19 +2419,19 @@ def test_sync_cursor_lazy_begin_and_lease_lifecycle(mysql_server: MySQLWireTestS
         client.attach_lease(lambda: calls.append("third"))
         assert calls == ["first", "second"]
 
-        client.close()
+        await settle(mode, client.close())
         assert calls == ["first", "second", "third"]
 
         with pytest.raises(ConnectionFailure):
-            tx_cur.execute("SELECT 1")
+            await settle(mode, tx_cur.execute("SELECT 1"))
         assert tx_cur.description is None
         assert tx_cur.rowcount == -1
         assert tx_cur.lastrowid is None
     finally:
-        client.close()
+        await settle(mode, client.close())
 
     drop_calls: list[int] = []
-    ephemeral = SyncMySQLClient(mysql_server.dsn)
+    ephemeral = client_cls(mysql_server.dsn)
     ephemeral.attach_lease(lambda: drop_calls.append(1))
     del ephemeral
     gc.collect()
@@ -2620,72 +2629,6 @@ async def test_async_cursor_empty_container_matches_no_parameters(
         assert await cur.fetchall() == [(1,)]
     finally:
         await client.close()
-
-
-@pytest.mark.anyio
-async def test_async_cursor_lazy_begin_and_lease_lifecycle(mysql_server: MySQLWireTestServer) -> None:
-    """Verify AsyncMySQLClient lazy_begin cursor transactions and lease attachment/release."""
-    client = AsyncMySQLClient(mysql_server.dsn)
-    try:
-        default_cur = client.cursor()
-        await default_cur.execute("CREATE TEMPORARY TABLE alb_t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
-        assert client.in_transaction is False
-        await default_cur.execute("INSERT INTO alb_t (v) VALUES (?)", (1,))
-        assert client.in_transaction is False
-        await default_cur.close()
-
-        tx_cur = client.cursor(lazy_begin=True)
-        await tx_cur.execute("INSERT INTO alb_t (v) VALUES (?)", (2,))
-        assert client.in_transaction is True
-        await client.rollback()
-        assert client.in_transaction is False
-
-        check_cur = client.cursor()
-        await check_cur.execute("SELECT v FROM alb_t ORDER BY id")
-        assert await check_cur.fetchall() == [(1,)]
-        await check_cur.close()
-
-        await tx_cur.execute("INSERT INTO alb_t (v) VALUES (?)", (3,))
-        assert client.in_transaction is True
-        await client.commit()
-        assert client.in_transaction is False
-
-        await tx_cur.execute("INSERT INTO alb_t (v) VALUES (?)", (4,))
-        assert client.in_transaction is True
-        await client.commit()
-        assert client.in_transaction is False
-
-        await tx_cur.execute("SELECT v FROM alb_t ORDER BY id")
-        assert await tx_cur.fetchall() == [(1,), (3,), (4,)]
-        await client.rollback()
-
-        calls: list[str] = []
-        client.attach_lease(lambda: calls.append("first"))
-        client.release_lease()
-        client.release_lease()
-        assert calls == ["first"]
-
-        client.attach_lease(lambda: calls.append("second"))
-        client.attach_lease(lambda: calls.append("third"))
-        assert calls == ["first", "second"]
-
-        await client.close()
-        assert calls == ["first", "second", "third"]
-
-        with pytest.raises(ConnectionFailure):
-            await tx_cur.execute("SELECT 1")
-        assert tx_cur.description is None
-        assert tx_cur.rowcount == -1
-        assert tx_cur.lastrowid is None
-    finally:
-        await client.close()
-
-    drop_calls: list[int] = []
-    ephemeral = AsyncMySQLClient(mysql_server.dsn)
-    ephemeral.attach_lease(lambda: drop_calls.append(1))
-    del ephemeral
-    gc.collect()
-    assert drop_calls == [1]
 
 
 class _MySQLSchemaRow(msgspec.Struct, frozen=True):
