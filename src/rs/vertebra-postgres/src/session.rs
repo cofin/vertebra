@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -2871,6 +2871,22 @@ pub(crate) struct SessionShared {
     pub(crate) inflight_done_notify: Arc<tokio::sync::Notify>,
 }
 
+impl SessionShared {
+    fn lock_inner(&self) -> MutexGuard<'_, SessionInner> {
+        self.inner.lock().expect("SessionHandle lock poisoned")
+    }
+
+    fn inner_mut(&mut self) -> &mut SessionInner {
+        self.inner.get_mut().expect("SessionHandle lock poisoned")
+    }
+
+    fn lock_cancel_dial_hook(&self) -> MutexGuard<'_, Option<CancelDialHook>> {
+        self.cancel_dial_hook
+            .lock()
+            .expect("cancel_dial_hook poisoned")
+    }
+}
+
 impl Drop for SessionShared {
     fn drop(&mut self) {
         let inner = match self.inner.get_mut() {
@@ -2996,12 +3012,7 @@ impl Drop for SessionOperationGuard<'_> {
             backing.mark_closed();
         }
         let close_now = {
-            let mut guard = self
-                .handle
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.handle.lock_inner();
             guard.active_op = None;
             guard.closing_inflight = false;
             let close_requested = guard.close_after_inflight && !guard.portal_cleanup_inflight;
@@ -3047,14 +3058,7 @@ impl Drop for SessionOperationGuard<'_> {
             } else {
                 vertebra_db::py_async::db_runtime_handle().spawn(task);
             }
-        } else if !self
-            .handle
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned")
-            .portal_cleanup_inflight
-        {
+        } else if !self.handle.lock_inner().portal_cleanup_inflight {
             self.handle.shared.inflight_done_notify.notify_waiters();
         }
     }
@@ -3091,12 +3095,7 @@ impl CopySessionLease {
     }
 
     pub(crate) fn begin_drop_cleanup(&self) {
-        let mut guard = self
-            .session
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.session.lock_inner();
         guard.copy_cleanup_inflight = true;
     }
 
@@ -3109,12 +3108,7 @@ impl CopySessionLease {
         }
         let sole_owner = Arc::strong_count(&self.session) == 1;
         let (close_backing, drop_direct) = {
-            let mut guard = self
-                .session
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.session.lock_inner();
             let op_state = guard.active_op.take();
             let op_retire = op_state
                 .as_ref()
@@ -3163,12 +3157,7 @@ impl CopySessionLease {
         let timeout = self.session.shared.config.connect_timeout;
         if let Some(b) = close_backing {
             let _ = tokio::time::timeout(timeout, b.close()).await;
-            let mut guard = self
-                .session
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.session.lock_inner();
             guard.closing_inflight = false;
         }
         self.session.shared.inflight_done_notify.notify_waiters();
@@ -3183,12 +3172,7 @@ impl CopySessionLease {
         let _ = tokio::time::timeout(timeout, backing.retire_physical_socket()).await;
         let sole_owner = Arc::strong_count(&self.session) == 1;
         let (close_backing, drop_direct) = {
-            let mut guard = self
-                .session
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.session.lock_inner();
             guard.active_op = None;
             guard.active_copy = false;
             guard.copy_cleanup_inflight = false;
@@ -3224,12 +3208,7 @@ impl CopySessionLease {
         drop(drop_direct);
         if let Some(b) = close_backing {
             let _ = tokio::time::timeout(timeout, b.close()).await;
-            let mut guard = self
-                .session
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.session.lock_inner();
             guard.closing_inflight = false;
         }
         self.session.shared.inflight_done_notify.notify_waiters();
@@ -3383,6 +3362,10 @@ pub enum ClientBeginConnect {
 }
 
 impl SessionHandle {
+    fn lock_inner(&self) -> MutexGuard<'_, SessionInner> {
+        self.shared.lock_inner()
+    }
+
     /// Validate `raw` options without performing any network, DNS, or filesystem I/O.
     pub fn new(raw: RawPostgresOptions) -> Result<Self, PostgresError> {
         let config = PostgresConfig::validate(raw)?;
@@ -3465,11 +3448,7 @@ impl SessionHandle {
 
     /// Install an optional pre-dial barrier/hook invoked before opening any fresh `CancelRequest` socket on this session.
     pub fn set_cancel_dial_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        let mut guard = self
-            .shared
-            .cancel_dial_hook
-            .lock()
-            .expect("cancel_dial_hook poisoned");
+        let mut guard = self.shared.lock_cancel_dial_hook();
         *guard = hook;
     }
 
@@ -3480,11 +3459,7 @@ impl SessionHandle {
 
     /// Return `true` when this session has claimed a `CancelRequest` and is scheduled to retire its physical socket.
     pub fn will_retire(&self) -> bool {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         guard.retire_pending
     }
 
@@ -3507,11 +3482,7 @@ impl SessionHandle {
 
     /// Reserve a monotonic [`OperationGeneration`] before scheduling or running a session operation.
     pub fn reserve_operation_generation(&self) -> OperationGeneration {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         guard.next_op_generation = guard.next_op_generation.saturating_add(1);
         let id = guard.next_op_generation;
         guard.prune_generation_sets();
@@ -3520,11 +3491,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn unreserve_operation_generation(&self, op_gen: OperationGeneration) {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         guard.reserved_generations.remove(&op_gen.0);
         guard.pre_cancelled_generations.remove(&op_gen.0);
     }
@@ -3533,13 +3500,9 @@ impl SessionHandle {
         shared: &Arc<SessionShared>,
         fenced_generation: Option<OperationGeneration>,
     ) -> self::cancel::SessionCancelClaim {
-        let hook = shared
-            .cancel_dial_hook
-            .lock()
-            .expect("cancel_dial_hook poisoned")
-            .clone();
+        let hook = shared.lock_cancel_dial_hook().clone();
         let (key_opt, notify) = {
-            let mut guard = shared.inner.lock().expect("SessionHandle lock poisoned");
+            let mut guard = shared.lock_inner();
             if let Some(target) = fenced_generation {
                 if guard.reserved_generations.remove(&target.0) {
                     guard.pre_cancelled_generations.insert(target.0);
@@ -3586,12 +3549,8 @@ impl SessionHandle {
         op_gen: OperationGeneration,
         wire_started: bool,
     ) -> self::cancel::SessionCancelClaim {
-        let hook = shared
-            .cancel_dial_hook
-            .lock()
-            .expect("cancel_dial_hook poisoned")
-            .clone();
-        let mut guard = shared.inner.lock().expect("SessionHandle lock poisoned");
+        let hook = shared.lock_cancel_dial_hook().clone();
+        let mut guard = shared.lock_inner();
         let Some(ref mut active) = guard.active_op else {
             return self::cancel::SessionCancelClaim::IdleNoOp;
         };
@@ -3616,11 +3575,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn did_op_claim_cancel(&self, op_gen: OperationGeneration) -> bool {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         guard
             .active_op
             .as_ref()
@@ -3637,11 +3592,7 @@ impl SessionHandle {
         self: &Arc<Self>,
         op_gen: OperationGeneration,
     ) -> Option<CopyTaskCleanupGuard> {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         let matches_active_copy = guard.active_copy
             && guard
                 .active_op
@@ -3697,11 +3648,7 @@ impl SessionHandle {
         let (last_done, close_backing) = self.take_close_backing_on_last_copy_cleanup();
         if let Some(b) = close_backing {
             let _ = tokio::time::timeout(self.shared.config.connect_timeout, b.close()).await;
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             guard.closing_inflight = false;
         }
         if last_done {
@@ -3740,11 +3687,7 @@ impl SessionHandle {
             }
             let wait_fut = {
                 let notify_arc = Arc::clone(&self.shared.inflight_done_notify);
-                let guard = self
-                    .shared
-                    .inner
-                    .lock()
-                    .expect("SessionHandle lock poisoned");
+                let guard = self.lock_inner();
                 if !guard.portal_cleanup_inflight
                     && !guard.has_copy_cleanup()
                     && !guard.closing_inflight
@@ -3783,11 +3726,7 @@ impl SessionHandle {
             }
             let next_step = {
                 let notify_arc = Arc::clone(&self.shared.inflight_done_notify);
-                let mut guard = self
-                    .shared
-                    .inner
-                    .lock()
-                    .expect("SessionHandle lock poisoned");
+                let mut guard = self.lock_inner();
                 let still_busy = guard.portal_cleanup_inflight
                     || guard.has_copy_cleanup()
                     || guard.closing_inflight
@@ -3835,11 +3774,7 @@ impl SessionHandle {
                         tokio::time::timeout(self.shared.config.connect_timeout, backing.close())
                             .await;
                     {
-                        let mut guard = self
-                            .shared
-                            .inner
-                            .lock()
-                            .expect("SessionHandle lock poisoned");
+                        let mut guard = self.lock_inner();
                         guard.closing_inflight = false;
                     }
                     self.shared.inflight_done_notify.notify_waiters();
@@ -3853,11 +3788,7 @@ impl SessionHandle {
     /// Synchronously validate that ordinary operation reservation can proceed without an active
     /// portal or pipeline scope (used to reject invalid arguments before starting reservation state).
     pub fn ensure_ordinary_reservable(&self) -> Result<(), PostgresError> {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         if guard.active_portal.is_some() && !guard.portal_cleanup_inflight {
             return Err(PostgresError::Interface(
                 "cannot execute operation while a Portal is active on this session".to_string(),
@@ -3898,11 +3829,7 @@ impl SessionHandle {
 
     /// Return `true` only when an authenticated [`PostgresConnection`] has been published.
     pub fn is_ready(&self) -> bool {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         matches!(
             guard.state,
             SessionState::Ready(ref b) if !b.is_closed()
@@ -3916,11 +3843,7 @@ impl SessionHandle {
 
     /// Return `true` when the session is in the terminal or post-failure `Closed` state.
     pub fn is_closed(&self) -> bool {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         match &guard.state {
             SessionState::Closed { .. } => true,
             SessionState::Ready(b) => b.is_closed(),
@@ -3931,11 +3854,7 @@ impl SessionHandle {
 
     /// Return the current or most recent connection generation (`0` before the first connect attempt).
     pub fn generation(&self) -> u64 {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         match &guard.state {
             SessionState::Disconnected => guard.next_generation,
             SessionState::Connecting { generation }
@@ -3947,11 +3866,7 @@ impl SessionHandle {
 
     /// Return the most recently synchronized [`TransactionStatus`].
     pub fn transaction_status(&self) -> TransactionStatus {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         match &guard.state {
             SessionState::Ready(conn) => conn.transaction_status(),
             _ => guard.last_transaction_status,
@@ -3960,11 +3875,7 @@ impl SessionHandle {
 
     /// Return a cloned snapshot of retained `ParameterStatus` entries.
     pub fn parameters(&self) -> BTreeMap<String, String> {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         match &guard.state {
             SessionState::Ready(conn) => conn.parameters.clone(),
             _ => guard.parameters.clone(),
@@ -3973,11 +3884,7 @@ impl SessionHandle {
 
     /// Return `true` when the active session advertised CockroachDB `crdb_version` in `ParameterStatus`.
     pub fn is_cockroachdb(&self) -> bool {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         if guard.state.is_cockroachdb() {
             return true;
         }
@@ -3990,7 +3897,7 @@ impl SessionHandle {
     /// Mutably borrow the established [`PostgresConnection`] if `Ready` and uniquely owned.
     pub fn connection_mut(&mut self) -> Option<&mut PostgresConnection> {
         let shared = Arc::get_mut(&mut self.shared)?;
-        let inner = shared.inner.get_mut().expect("SessionHandle lock poisoned");
+        let inner = shared.inner_mut();
         if inner.active_pipeline.is_some() || inner.active_portal.is_some() || inner.active_copy {
             return None;
         }
@@ -4003,11 +3910,7 @@ impl SessionHandle {
     /// Begin a new connection attempt, returning a drop-safe [`ConnectAttempt`].
     pub fn begin_connect(&mut self) -> Result<ConnectAttempt<'_>, PostgresError> {
         let generation = {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             if matches!(
                 guard.state,
                 SessionState::Ready(_)
@@ -4062,11 +3965,7 @@ impl SessionHandle {
 
     /// Reserve a startup transition (`Disconnected -> Connecting`) on an `Arc<SessionHandle>`, return `AlreadyReady` if `Ready`, or reject `Connecting`/`Closed`.
     pub fn begin_client_connect(self: &Arc<Self>) -> Result<ClientBeginConnect, PostgresError> {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         match guard.state {
             SessionState::Disconnected => {
                 guard.next_generation = guard.next_generation.saturating_add(1);
@@ -4096,11 +3995,7 @@ impl SessionHandle {
 
     pub(crate) fn begin_close_action(&self) -> Result<CloseAction, PostgresError> {
         let notify_arc = Arc::clone(&self.shared.inflight_done_notify);
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if guard.portal_cleanup_inflight || guard.has_copy_cleanup() || guard.closing_inflight {
             guard.close_after_inflight = true;
             let notified = notify_arc.notified_owned();
@@ -4181,11 +4076,7 @@ impl SessionHandle {
 
     /// Synchronously transition to `Closed` and extract any live [`SessionBacking`] for shutdown or pool return.
     pub fn begin_close(&self) -> Result<Option<SessionBacking>, PostgresError> {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if guard.active_portal.is_some() {
             return Err(PostgresError::Interface(
                 "cannot close session while a Portal is active".to_string(),
@@ -4283,11 +4174,7 @@ impl SessionHandle {
     {
         self.wait_portal_drop_cleanup_if_needed().await;
         let (backing, mut meta, cancel_notify) = {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             guard.reserved_generations.remove(&op_gen.0);
             if guard.pre_cancelled_generations.remove(&op_gen.0) {
                 return Err(PostgresError::Interface(
@@ -4497,11 +4384,7 @@ impl SessionHandle {
         }
 
         let (retire_socket_now, close_after_first) = {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             let op_state = guard.active_op.take();
             let op_cancel_claimed = op_state.as_ref().is_some_and(|op| op.cancel_claimed);
             let op_retire = op_state.as_ref().is_some_and(|op| op.retire_on_finish);
@@ -4619,11 +4502,7 @@ impl SessionHandle {
         }
 
         let close_lease_now = close_after_first || {
-            let guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let guard = self.lock_inner();
             guard.close_after_inflight
         };
 
@@ -4633,11 +4512,7 @@ impl SessionHandle {
         }
 
         let late_close_backing = {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             guard.closing_inflight = false;
             let final_close = guard.close_after_inflight || remaining_backing.is_none();
             guard.close_after_inflight = false;
@@ -4705,11 +4580,7 @@ impl SessionHandle {
         owner: Option<TransactionOwner>,
     ) -> Result<SessionOperationGuard<'_>, PostgresError> {
         self.wait_portal_drop_cleanup_if_needed().await;
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if guard.active_portal.is_some() {
             return Err(PostgresError::Interface(
                 "cannot execute operation while a Portal is active on this session".to_string(),
@@ -4795,11 +4666,7 @@ impl SessionHandle {
         had_caller_ambient_tx: bool,
     ) -> Result<(SessionOperationGuard<'_>, Arc<tokio::sync::Notify>), PostgresError> {
         let _access = SessionAccess::Portal;
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if let Some(op_gen) = fenced_op_gen {
             guard.reserved_generations.remove(&op_gen.0);
             if guard.pre_cancelled_generations.remove(&op_gen.0) {
@@ -4881,11 +4748,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn begin_portal_drop_cleanup(&self, portal_name: &str, owner: TransactionOwner) {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if matches!(
             &guard.active_portal,
             Some((active_owner, active_name)) if *active_owner == owner && active_name == portal_name
@@ -4900,11 +4763,7 @@ impl SessionHandle {
         owner: TransactionOwner,
     ) {
         let close_backing = {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             if let SessionState::Ready(ref mut backing) = guard.state {
                 backing.unregister_portal_name(portal_name);
                 guard.last_transaction_status = backing.transaction_status();
@@ -4954,11 +4813,7 @@ impl SessionHandle {
         };
         if let Some(b) = close_backing {
             let _ = tokio::time::timeout(self.shared.config.connect_timeout, b.close()).await;
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = self.lock_inner();
             guard.closing_inflight = false;
         }
         self.shared.inflight_done_notify.notify_waiters();
@@ -4966,11 +4821,7 @@ impl SessionHandle {
 
     /// Unpin an active [`Portal`] when it completes or closes.
     pub(crate) fn unpin_portal(&self, portal_name: &str, owner: TransactionOwner) {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if let SessionState::Ready(ref mut backing) = guard.state {
             backing.unregister_portal_name(portal_name);
             guard.last_transaction_status = backing.transaction_status();
@@ -5765,11 +5616,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn ensure_not_in_pipeline_for_copy(&self) -> Result<(), PostgresError> {
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let guard = self.lock_inner();
         if guard.active_pipeline.is_some() {
             return Err(PostgresError::UnsupportedFeature(
                 "COPY is not supported while a PostgreSQL pipeline scope is active".to_string(),
@@ -5784,11 +5631,7 @@ impl SessionHandle {
         owner: Option<TransactionOwner>,
     ) -> Result<CopySessionLease, PostgresError> {
         self.wait_portal_drop_cleanup_if_needed().await;
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         guard.reserved_generations.remove(&op_gen.0);
         if guard.pre_cancelled_generations.remove(&op_gen.0) {
             return Err(PostgresError::Interface(
@@ -5877,11 +5720,7 @@ impl SessionHandle {
     }
 
     fn rollback_connecting(&self, generation: u64) {
-        let mut guard = self
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = self.lock_inner();
         if matches!(
             guard.state,
             SessionState::Connecting { generation: g } if g == generation
@@ -6086,7 +5925,7 @@ impl<'a> PendingSession<'a> {
         let handle = self.handle.take().expect("PendingSession armed");
         let shared = Arc::get_mut(&mut handle.shared)
             .expect("SessionHandle::connect requires unique ownership before commit");
-        let inner = shared.inner.get_mut().expect("SessionHandle lock poisoned");
+        let inner = shared.inner_mut();
         inner.parameters = conn.parameters.clone();
         inner.last_transaction_status = conn.transaction_status();
         inner.retire_pending = false;
@@ -6103,11 +5942,7 @@ impl<'a> PendingSession<'a> {
 impl Drop for PendingSession<'_> {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            let mut guard = handle
-                .shared
-                .inner
-                .lock()
-                .expect("SessionHandle lock poisoned");
+            let mut guard = handle.lock_inner();
             guard.state = SessionState::Closed {
                 generation: self.generation,
             };
@@ -6531,11 +6366,7 @@ impl ClientPendingSession {
     pub fn commit(mut self) -> Result<(), PostgresError> {
         let session = self.session.take().expect("ClientPendingSession armed");
         let conn = self.conn.take().expect("ClientPendingSession connection");
-        let mut guard = session
-            .shared
-            .inner
-            .lock()
-            .expect("SessionHandle lock poisoned");
+        let mut guard = session.lock_inner();
         match guard.state {
             SessionState::Connecting { generation } if generation == self.generation => {
                 guard.parameters = conn.parameters.clone();

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -205,6 +205,10 @@ impl std::fmt::Debug for PostgresPool {
 }
 
 impl PostgresPool {
+    fn lock_inner(&self) -> MutexGuard<'_, PoolInner> {
+        self.inner.lock().expect("PostgresPool lock poisoned")
+    }
+
     /// Validate configuration and construct a [`PostgresPool`] with zero network or credential I/O.
     pub fn new(
         config: PostgresConfig,
@@ -269,13 +273,13 @@ impl PostgresPool {
 
     /// Return a snapshot of current [`PoolStats`].
     pub fn stats(&self) -> PoolStats {
-        let guard = self.inner.lock().expect("PostgresPool lock poisoned");
+        let guard = self.lock_inner();
         guard.stats()
     }
 
     /// Return `true` if the pool has been closed or is draining.
     pub fn is_closed(&self) -> bool {
-        let guard = self.inner.lock().expect("PostgresPool lock poisoned");
+        let guard = self.lock_inner();
         guard.closed
     }
 
@@ -310,7 +314,7 @@ impl PostgresPool {
         let mut expired_to_close: Vec<IdleEntry> = Vec::new();
         let mut acquired_idle: Option<IdleEntry> = None;
         {
-            let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+            let mut guard = self.lock_inner();
             if guard.closed {
                 return Err(PostgresError::Interface(
                     "cannot acquire connection from a closed PostgresPool".to_string(),
@@ -418,7 +422,7 @@ impl PostgresPool {
         let mut handles = Vec::new();
         loop {
             let gen_opt = {
-                let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = self.lock_inner();
                 if guard.closed
                     || guard.active_slots() >= self.options.min_size
                     || guard.active_slots() >= self.options.max_size
@@ -450,7 +454,7 @@ impl PostgresPool {
                     let now = Instant::now();
                     let mut to_close: Option<PostgresConnection> = None;
                     {
-                        let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+                        let mut guard = pool.lock_inner();
                         slot_guard.disarm();
                         guard.connecting = guard.connecting.saturating_sub(1);
                         if guard.closed || guard.retire_all_borrowed {
@@ -492,7 +496,7 @@ impl PostgresPool {
             if first_attempt {
                 first_attempt = false;
                 {
-                    let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                    let mut guard = self.lock_inner();
                     if guard.closed {
                         return Err(PostgresError::Interface(
                             "cannot acquire connection from a closed PostgresPool".to_string(),
@@ -546,7 +550,7 @@ impl PostgresPool {
             notified.as_mut().enable();
 
             {
-                let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = self.lock_inner();
                 if guard.closed {
                     return Err(PostgresError::Interface(
                         "cannot acquire connection from a closed PostgresPool".to_string(),
@@ -631,7 +635,7 @@ impl PostgresPool {
                         let created_at = Instant::now();
                         let mut closed_while_dialing = false;
                         {
-                            let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                            let mut guard = self.lock_inner();
                             slot_guard.disarm();
                             guard.connecting = guard.connecting.saturating_sub(1);
                             if guard.closed {
@@ -691,7 +695,7 @@ impl PostgresPool {
     pub async fn close(&self, deadline: Duration) -> Result<(), PostgresError> {
         let close_deadline = Instant::now() + deadline;
         let drained_idle: Vec<IdleEntry> = {
-            let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+            let mut guard = self.lock_inner();
             guard.closed = true;
             let count = guard.idle.len() as u64;
             guard.retired += count;
@@ -714,7 +718,7 @@ impl PostgresPool {
             notified.as_mut().enable();
 
             let extra_idle: Vec<IdleEntry> = {
-                let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = self.lock_inner();
                 let count = guard.idle.len() as u64;
                 guard.retired += count;
                 let extra: Vec<IdleEntry> = guard.idle.drain(..).collect();
@@ -742,7 +746,7 @@ impl PostgresPool {
                     .await
                     .is_err()
             {
-                let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = self.lock_inner();
                 if guard.connecting == 0 && guard.borrowed == 0 && guard.resetting == 0 {
                     return Ok(());
                 }
@@ -767,7 +771,7 @@ impl PostgresPool {
             .max_lifetime
             .is_some_and(|max_lt| Instant::now().duration_since(created_at) >= max_lt);
         let pool_closing = {
-            let guard = self.inner.lock().expect("PostgresPool lock poisoned");
+            let guard = self.lock_inner();
             guard.closed || guard.retire_all_borrowed
         };
 
@@ -790,7 +794,7 @@ impl PostgresPool {
             Ok(Ok(())) if !conn.is_closed() && check_connection_idle_alive(&mut conn) => {
                 let mut to_close: Option<PostgresConnection> = None;
                 {
-                    let mut guard = self.inner.lock().expect("PostgresPool lock poisoned");
+                    let mut guard = self.lock_inner();
                     reset_guard.disarm();
                     guard.resetting = guard.resetting.saturating_sub(1);
                     if guard.closed || guard.retire_all_borrowed {
@@ -853,7 +857,7 @@ impl Drop for ConnectingSlotGuard {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
             {
-                let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = pool.lock_inner();
                 guard.connecting = guard.connecting.saturating_sub(1);
             }
             pool.slot_notify.notify_one();
@@ -880,7 +884,7 @@ impl Drop for ResettingSlotGuard {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
             {
-                let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+                let mut guard = pool.lock_inner();
                 guard.resetting = guard.resetting.saturating_sub(1);
                 guard.retired += 1;
             }
@@ -945,7 +949,7 @@ impl PooledConnection {
         let created_at = self.created_at;
         let retire = self.retire;
         {
-            let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+            let mut guard = pool.lock_inner();
             guard.borrowed = guard.borrowed.saturating_sub(1);
             guard.resetting += 1;
         }
@@ -969,7 +973,7 @@ impl PooledConnection {
             .is_some_and(|max_lt| now.duration_since(created_at) >= max_lt);
         let mut to_close: Option<(PostgresConnection, Option<Box<dyn LoopReaderSlot>>)> = None;
         {
-            let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+            let mut guard = pool.lock_inner();
             guard.borrowed = guard.borrowed.saturating_sub(1);
             if guard.closed || guard.retire_all_borrowed || lifetime_expired || self.retire {
                 guard.retired += 1;
@@ -1032,7 +1036,7 @@ impl Drop for PooledConnection {
         let created_at = self.created_at;
         let retire = self.retire;
         {
-            let mut guard = pool.inner.lock().expect("PostgresPool lock poisoned");
+            let mut guard = pool.lock_inner();
             guard.borrowed = guard.borrowed.saturating_sub(1);
             guard.resetting += 1;
         }
