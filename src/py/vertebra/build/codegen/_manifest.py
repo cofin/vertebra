@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
 from vertebra.build.codegen._metadata import RouteMetadata
 from vertebra.utils.serializers import format_json
 
@@ -18,8 +19,9 @@ class ManifestGenerator:
         """Render the route manifest as formatted JSON."""
         route_entries: dict[str, dict[str, Any]] = {}
         ws_entries: dict[str, dict[str, Any]] = {}
+        used_safe_ids: set[str] = set()
         for route in sorted(routes, key=lambda r: r.operation_id):
-            safe_id = route.operation_id.replace(".", "_")
+            safe_id = allocate_safe_ts_identifier(route.operation_id, used_safe_ids)
             entry: dict[str, Any] = {
                 "handlerName": route.handler_name,
                 "method": route.method,

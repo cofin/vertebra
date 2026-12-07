@@ -1,5 +1,6 @@
 """Shared SchemaEmitter base class for schema and client generators."""
 
+import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 __all__ = (
     "SchemaEmitter",
     "_BaseValidatorEmitter",
+    "allocate_safe_ts_identifier",
+    "sanitize_ts_identifier",
 )
 
 
@@ -107,6 +110,34 @@ class SchemaEmitter:
         return ordered
 
 
+def sanitize_ts_identifier(raw: str) -> str:
+    """Normalize an arbitrary route name or segment into a valid, non-keyword TypeScript identifier."""
+    cleaned = _TS_NON_IDENT_RE.sub("_", raw)
+    if not raw.startswith("_"):
+        cleaned = cleaned.lstrip("_")
+    if not raw.endswith("_"):
+        cleaned = cleaned.rstrip("_")
+    if not cleaned or cleaned.strip("_") == "":
+        return "_route"
+    if cleaned[0].isdigit():
+        cleaned = f"_{cleaned}"
+    if cleaned in _TS_RESERVED_KEYWORDS:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def allocate_safe_ts_identifier(raw: str, used: set[str]) -> str:
+    """Return a collision-free valid TypeScript identifier derived from ``raw`` and record it in ``used``."""
+    base = sanitize_ts_identifier(raw)
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
 class _BaseValidatorEmitter(SchemaEmitter):
     """Shared TypeScript schema validator generator base used by Zod and Valibot emitters."""
 
@@ -137,8 +168,9 @@ class _BaseValidatorEmitter(SchemaEmitter):
             lines.append(self._emit_type_alias(name))
             lines.append("")
 
+        used_safe_ids: set[str] = set()
         for route, resolutions in resolved_routes:
-            safe_id = route.operation_id.replace(".", "_")
+            safe_id = allocate_safe_ts_identifier(route.operation_id, used_safe_ids)
             fields: list[str] = []
             for res in resolutions:
                 expr = self._node_to_expr(res.base_type, res.constraints)
@@ -257,3 +289,69 @@ class _BaseValidatorEmitter(SchemaEmitter):
 
     def _apply_constraints(self, base: str, constraints: Sequence[tuple[str, object]]) -> str:
         raise NotImplementedError
+
+
+_TS_NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
+_TS_RESERVED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "any",
+        "as",
+        "async",
+        "await",
+        "bigint",
+        "boolean",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "implements",
+        "import",
+        "in",
+        "instanceof",
+        "interface",
+        "intrinsic",
+        "let",
+        "never",
+        "new",
+        "null",
+        "number",
+        "object",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "static",
+        "string",
+        "super",
+        "switch",
+        "symbol",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "undefined",
+        "unknown",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+    }
+)

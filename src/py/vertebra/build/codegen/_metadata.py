@@ -16,6 +16,7 @@ from vertebra._vertebra import Request
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import TypeNode, UnknownType
 from vertebra.framework._app import State, Vertebra
+from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route
 from vertebra.framework.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.security import Principal, SecurityContext
@@ -100,6 +101,8 @@ class RouteMetadata(msgspec.Struct, frozen=True, gc=False):
     channel_key: str | None = None
     receive_schema: TypeNode | None = None
     send_schema: TypeNode | None = None
+    include_in_schema: bool = True
+    explicit_name: bool = False
 
 
 class RouteCollector:
@@ -124,43 +127,66 @@ class RouteCollector:
                 collected = self._collect_flask(app, allocator)
             else:
                 collected = []
-        return _deduplicate_collected(collected)
+        return self._deduplicate_collected(collected)
+
+    @staticmethod
+    def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
+        """Collapse trailing-slash duplicates, reject explicit name collisions, and ensure unique operation IDs."""
+        return _deduplicate_collected(routes)
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
-        selected_routes: list[Route] = []
+        selected_routes: list[tuple[Route, bool, str | None]] = []
         seen_paths: dict[tuple[str, str], int] = {}
         for route in app.routes:
-            if route.opt.get("exclude_from_schema"):
+            is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
+            opt_name = _extract_opt_route_name(route.opt)
+            if is_schema_hidden and not opt_name:
                 continue
             key = (route.method.upper(), _normalize_route_path(route.path))
             existing_idx = seen_paths.get(key)
             if existing_idx is None:
                 seen_paths[key] = len(selected_routes)
-                selected_routes.append(route)
-            elif _is_trailing_slash_path(selected_routes[existing_idx].path) and not _is_trailing_slash_path(
+                selected_routes.append((route, not is_schema_hidden, opt_name))
+            elif _is_trailing_slash_path(selected_routes[existing_idx][0].path) and not _is_trailing_slash_path(
                 route.path
             ):
-                selected_routes[existing_idx] = route
+                selected_routes[existing_idx] = (route, not is_schema_hidden, opt_name)
         collected: list[RouteMetadata] = [
             self._from_route(
                 route,
                 di_registry=app.dependency_registry,
                 di_plugins=app.plugins.di,
                 allocator=allocator,
+                include_in_schema=include_in_schema,
+                opt_name=opt_name,
             )
-            for route in selected_routes
+            for route, include_in_schema, opt_name in selected_routes
         ]
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
             opt = getattr(ws_route, "opt", None)
-            if isinstance(opt, dict) and opt.get("exclude_from_schema"):
+            ws_include = getattr(ws_route, "include_in_schema", True)
+            is_schema_hidden = (not ws_include) or (isinstance(opt, dict) and bool(opt.get("exclude_from_schema")))
+            opt_name = _extract_opt_route_name(opt)
+            if is_schema_hidden and not opt_name:
                 continue
             handler = getattr(ws_route, "handler", ws_route)
             handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
             if handler_name in _INTERNAL_WS_HANDLER_NAMES:
                 continue
             path = getattr(ws_route, "path", "/ws")
-            collected.append(self._from_websocket_handler(path, handler, allocator=allocator))
+            ws_name = getattr(ws_route, "name", None)
+            preferred_name = opt_name if is_schema_hidden else (opt_name or ws_name)
+            collected.append(
+                self._from_websocket_handler(
+                    path,
+                    handler,
+                    allocator=allocator,
+                    preferred_name=preferred_name,
+                    include_in_schema=not is_schema_hidden,
+                    explicit_name=bool(preferred_name),
+                )
+            )
         return collected
 
     def _collect_litestar(self, app: Any, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
@@ -256,12 +282,24 @@ class RouteCollector:
         di_registry: DIRegistry | None = None,
         di_plugins: Sequence[Any] = (),
         allocator: ChannelKeyAllocator | None = None,
+        include_in_schema: bool | None = None,
+        opt_name: str | None = None,
     ) -> RouteMetadata:
+        resolved_opt_name = opt_name if opt_name is not None else _extract_opt_route_name(route.opt)
+        is_schema_hidden = (
+            (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
+            if include_in_schema is None
+            else not include_in_schema
+        )
         if route.method.upper() in ("WS", "WEBSOCKET"):
+            preferred_name = resolved_opt_name if is_schema_hidden else (resolved_opt_name or route.name)
             return self._from_websocket_handler(
                 route.path,
                 route.handler,
                 allocator=allocator or ChannelKeyAllocator(),
+                preferred_name=preferred_name,
+                include_in_schema=not is_schema_hidden,
+                explicit_name=bool(preferred_name),
             )
         handler = route.handler
         params, return_type = self._extractor.extract(handler)
@@ -280,8 +318,11 @@ class RouteCollector:
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "handler"))
         source_file = self._safe_source_file(handler)
 
+        explicit_id = resolved_opt_name if is_schema_hidden else (resolved_opt_name or route.name)
+        operation_id = explicit_id or self._operation_id(route.method, route.path)
+
         return RouteMetadata(
-            operation_id=self._operation_id(route.method, route.path),
+            operation_id=operation_id,
             handler_fn=handler,
             source_file=source_file,
             params=filtered_params,
@@ -290,6 +331,8 @@ class RouteCollector:
             method=route.method,
             handler_name=handler_name,
             protocol="http",
+            include_in_schema=not is_schema_hidden,
+            explicit_name=bool(explicit_id),
         )
 
     def _from_generic_http_handler(self, method: str, path: str, handler: Any) -> RouteMetadata:
@@ -316,6 +359,8 @@ class RouteCollector:
         *,
         allocator: ChannelKeyAllocator,
         preferred_name: str | None = None,
+        include_in_schema: bool = True,
+        explicit_name: bool = False,
     ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
         excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
@@ -329,8 +374,9 @@ class RouteCollector:
         send_schema: TypeNode | None = None if isinstance(return_type, UnknownType) else return_type
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
         channel_key = allocator.allocate(path, preferred_name=preferred_name)
+        operation_id = preferred_name if (explicit_name and preferred_name) else self._operation_id("ws", path)
         return RouteMetadata(
-            operation_id=self._operation_id("ws", path),
+            operation_id=operation_id,
             handler_fn=handler,
             source_file=self._safe_source_file(handler),
             params=filtered_params,
@@ -342,6 +388,8 @@ class RouteCollector:
             channel_key=channel_key,
             receive_schema=receive_schema,
             send_schema=send_schema,
+            include_in_schema=include_in_schema,
+            explicit_name=explicit_name,
         )
 
     @staticmethod
@@ -381,6 +429,16 @@ class RouteCollector:
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 
+def _extract_opt_route_name(opt: Any) -> str | None:
+    """Return a non-blank explicit route name from ``opt['vertebra_route']``, or None."""
+    if not isinstance(opt, dict):
+        return None
+    raw = opt.get("vertebra_route")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return None
+
+
 def _normalize_route_path(path: str) -> str:
     """Strip trailing slashes from non-root route paths."""
     return path.rstrip("/") or "/"
@@ -414,7 +472,7 @@ def _sanitize_identifier_segment(segment: str) -> str:
 
 
 def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
-    """Drop trailing-slash duplicate routes (preferring canonical paths) and ensure unique operation IDs."""
+    """Drop trailing-slash duplicates, reject explicit name collisions, and ensure unique operation IDs."""
     deduped: list[RouteMetadata] = []
     index_by_route: dict[tuple[str, str, str], int] = {}
     for route in routes:
@@ -426,9 +484,24 @@ def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
         elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
             deduped[existing_idx] = route
 
-    result: list[RouteMetadata] = []
-    used_ids: set[str] = set()
+    explicit_routes: dict[str, RouteMetadata] = {}
     for route in deduped:
+        if route.explicit_name:
+            existing = explicit_routes.get(route.operation_id)
+            if existing is not None:
+                msg = (
+                    f"Duplicate explicit route name {route.operation_id!r} "
+                    f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
+                )
+                raise RouteNameCollisionError(msg)
+            explicit_routes[route.operation_id] = route
+
+    result: list[RouteMetadata] = []
+    used_ids: set[str] = set(explicit_routes)
+    for route in deduped:
+        if route.explicit_name:
+            result.append(route)
+            continue
         candidate = route.operation_id
         if candidate in used_ids:
             suffix = 2

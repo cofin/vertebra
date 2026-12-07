@@ -36,6 +36,7 @@ from vertebra.build.codegen import (
 )
 from vertebra.build.codegen._ir import ObjectType, PrimitiveType
 from vertebra.build.codegen._metadata import RouteCollector
+from vertebra.framework._exceptions import RouteNameCollisionError
 
 
 class CreateOrderInput(msgspec.Struct, gc=False):
@@ -431,3 +432,67 @@ def test_route_collector_excludes_schema_hidden_routes_and_deduplicates_operatio
     assert by_path["/foo_bar"].operation_id == "get.foo_bar_2"
     operation_ids = [route.operation_id for route in collected]
     assert len(operation_ids) == len(set(operation_ids))
+
+
+def test_openapi_excludes_schema_hidden_opt_in_and_websocket_routes() -> None:
+    """OpenAPIGenerator skips routes with include_in_schema=False or protocol='websocket' while keeping visible routes."""
+    app = Vertebra()
+
+    @app.get("/orders/{order_id:int}", name="orders.get")
+    def get_order(order_id: int) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku="sku-1", quantity=1)
+
+    @app.post("/internal/reindex", include_in_schema=False, opt={"vertebra_route": "internal:reindex"})
+    def internal_reindex(payload: CreateOrderInput) -> OrderRecord:
+        return OrderRecord(order_id="0", sku=payload.sku, quantity=payload.quantity)
+
+    @app.get("/totally-hidden", include_in_schema=False)
+    def totally_hidden() -> str:
+        return "hidden"
+
+    routes = RouteCollector().collect(app)
+    op_ids = {r.operation_id for r in routes}
+    assert op_ids == {"orders.get", "internal:reindex"}
+
+    doc = OpenAPIGenerator().generate(routes)
+    assert "/orders/{order_id}" in doc["paths"]
+    assert "/internal/reindex" not in doc["paths"]
+    assert "/totally-hidden" not in doc["paths"]
+    assert "CreateOrderInput" not in doc["components"]["schemas"]
+    assert "OrderRecord" in doc["components"]["schemas"]
+
+
+def test_route_collector_deduplicate_rejects_explicit_name_collision() -> None:
+    """RouteCollector._deduplicate_collected rejects distinct routes with identical explicit names."""
+
+    def handler_a() -> str:
+        return "a"
+
+    def handler_b() -> str:
+        return "b"
+
+    first = RouteMetadata(
+        operation_id="custom:route",
+        handler_fn=handler_a,
+        source_file=Path("a.py"),
+        params={},
+        return_type=PrimitiveType("string"),
+        path="/a",
+        method="GET",
+        handler_name="handler_a",
+        explicit_name=True,
+    )
+    second = RouteMetadata(
+        operation_id="custom:route",
+        handler_fn=handler_b,
+        source_file=Path("b.py"),
+        params={},
+        return_type=PrimitiveType("string"),
+        path="/b",
+        method="GET",
+        handler_name="handler_b",
+        explicit_name=True,
+    )
+
+    with pytest.raises(RouteNameCollisionError, match="custom:route"):
+        RouteCollector._deduplicate_collected([first, second])

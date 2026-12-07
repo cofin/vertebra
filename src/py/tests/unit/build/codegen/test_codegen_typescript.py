@@ -2,6 +2,8 @@
 
 import asyncio
 import re
+import shutil
+import subprocess
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,7 @@ from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework._app import Vertebra
+from vertebra.framework._exceptions import RouteNameCollisionError
 from vertebra.framework._router import Route
 from vertebra.framework.procedures import ProcedureRouter
 from vertebra.utils.serializers import decode_grpc_frame, decode_json, encode_grpc_frame_into
@@ -427,8 +430,390 @@ def test_typescript_generator_deduplicates_duplicate_websocket_channel_keys() ->
     assert '"ws_rooms": { receive: string; send: string };' in payloads_match.group(1)
 
     routes_ts = render_routes_ts([ws_slash, ws_canonical])
-    assert routes_ts.count('"ws_rooms":') == 1
-    assert '"ws_rooms": { method: "WS", path: "/ws/rooms/{room_id}" }' in routes_ts
+    ws_obj_match = re.search(r"export const websocketRoutes = \{(.*?)\} as const;", routes_ts, flags=re.DOTALL)
+    assert ws_obj_match is not None
+    assert ws_obj_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { method: "WS", path: "/ws/rooms/{room_id}" }' in ws_obj_match.group(1)
+    ws_params_match = re.search(r"export interface WebSocketRouteParams \{(.*?)\n\}", routes_ts, flags=re.DOTALL)
+    assert ws_params_match is not None
+    assert ws_params_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { readonly room_id: string };' in ws_params_match.group(1)
+
+
+def test_named_routes_typed_params_and_hidden_opt_in_filtering() -> None:
+    """Route.name and opt['vertebra_route'] emit exact routes.ts keys, typed RouteParams, and OpenAPI filtering."""
+    app = Vertebra()
+
+    @app.get("/health", name="health.check")
+    def health() -> str:
+        return "ok"
+
+    @app.get("/users/{id:int}", name="users.detail")
+    def get_user(id: int) -> User:
+        return User(id=id, name="Ada")
+
+    @app.get("/metrics/{count:i64}/{offset:u64}/{ratio:float}/{score:f64}", name="metrics.sample")
+    def sample_metrics(count: int, offset: int, ratio: float, score: float) -> str:
+        return f"{count}:{offset}:{ratio}:{score}"
+
+    @app.get("/flags/{enabled:bool}", name="flags.read")
+    def read_flag(enabled: bool) -> bool:
+        return enabled
+
+    @app.get("/items/{slug}/{uid:uuid}/{filepath:path}", name="items.file")
+    def read_item_file(slug: str, uid: str, filepath: str) -> str:
+        return f"{slug}/{uid}/{filepath}"
+
+    @app.get("/hidden-only", include_in_schema=False)
+    def hidden_only() -> str:
+        return "secret"
+
+    @app.get("/hidden-blank-opt", include_in_schema=False, opt={"vertebra_route": "   "})
+    def hidden_blank_opt() -> str:
+        return "blank"
+
+    @app.post("/internal/hook", include_in_schema=False, opt={"vertebra_route": "internal_hook"})
+    def internal_hook() -> str:
+        return "hook"
+
+    @app.get("/excluded/opt-in", opt={"exclude_from_schema": True, "vertebra_route": "excluded_opt_in"})
+    def excluded_opt_in() -> str:
+        return "opt-in"
+
+    routes = RouteCollector().collect(app)
+    by_op = {r.operation_id: r for r in routes}
+
+    assert "health.check" in by_op
+    assert "users.detail" in by_op
+    assert "internal_hook" in by_op
+    assert by_op["internal_hook"].include_in_schema is False
+    assert "excluded_opt_in" in by_op
+    assert by_op["excluded_opt_in"].include_in_schema is False
+    assert all(r.path not in {"/hidden-only", "/hidden-blank-opt"} for r in routes)
+
+    routes_ts = render_routes_ts(routes)
+    assert '"health.check": Record<string, never>;' in routes_ts
+    assert '"users.detail": { readonly id: number };' in routes_ts
+    assert (
+        '"metrics.sample": { readonly count: number; readonly offset: number; readonly ratio: number; readonly score: number };'
+        in routes_ts
+    )
+    assert '"flags.read": { readonly enabled: boolean };' in routes_ts
+    assert '"items.file": { readonly slug: string; readonly uid: string; readonly filepath: string };' in routes_ts
+    assert '"internal_hook": { method: "POST", path: "/internal/hook" }' in routes_ts
+    assert '"excluded_opt_in": { method: "GET", path: "/excluded/opt-in" }' in routes_ts
+    assert "/hidden-only" not in routes_ts
+    assert "/hidden-blank-opt" not in routes_ts
+
+    openapi_doc = OpenAPIGenerator().generate(routes)
+    assert "/health" in openapi_doc["paths"]
+    assert "/users/{id}" in openapi_doc["paths"]
+    assert "/hidden-only" not in openapi_doc["paths"]
+    assert "/hidden-blank-opt" not in openapi_doc["paths"]
+    assert "/internal/hook" not in openapi_doc["paths"]
+    assert "/excluded/opt-in" not in openapi_doc["paths"]
+
+
+def test_non_identifier_explicit_route_names_emit_valid_artifacts() -> None:
+    """Non-identifier explicit names remain exact in routes.ts/manifest.json and sanitize in types/validators."""
+    app = Vertebra()
+
+    @app.get("/users/{id:int}", name="users:detail")
+    def user_detail(id: int) -> User:
+        return User(id=id, name="Ada")
+
+    @app.get("/admin", opt={"vertebra_route": "admin/panel"})
+    def admin_panel() -> str:
+        return "panel"
+
+    @app.delete("/items/{id:int}", name="delete")
+    def delete_item(id: int) -> bool:
+        return id > 0
+
+    @app.get("/v1/users", opt={"vertebra_route": "users-detail"})
+    def v1_users() -> list[str]:
+        return []
+
+    routes = RouteCollector().collect(app)
+
+    routes_ts = render_routes_ts(routes)
+    entries = dict(_extract_routes_object_entries(routes_ts))
+    assert entries["users:detail"] == "/users/{id:int}"
+    assert entries["admin/panel"] == "/admin"
+    assert entries["delete"] == "/items/{id:int}"
+    assert entries["users-detail"] == "/v1/users"
+
+    manifest = decode_json(ManifestGenerator().generate(routes))
+    assert set(manifest["routes"]) == {"users:detail", "admin/panel", "delete", "users-detail"}
+    assert manifest["routes"]["admin/panel"]["paramsSchema"] == "admin_panelParams"
+    assert manifest["routes"]["delete"]["paramsSchema"] == "_deleteParams"
+    assert manifest["routes"]["users:detail"]["paramsSchema"] == "users_detail_2Params"
+    assert manifest["routes"]["users-detail"]["paramsSchema"] == "users_detailParams"
+
+    types_dts = TypeScriptGenerator().generate(routes)
+    assert "export type users_detail =" in types_dts
+    assert "export type users_detail_2 =" in types_dts
+    assert "export type admin_panel =" in types_dts
+    assert "export type _delete =" in types_dts
+    assert "export type delete =" not in types_dts
+    assert "export type users:detail" not in types_dts
+    assert "export type admin/panel" not in types_dts
+    _assert_no_duplicate_namespace_types(types_dts)
+
+    zod_out = ZodGenerator().generate(routes)
+    assert "export const users_detailParams =" in zod_out
+    assert "export const users_detail_2Params =" in zod_out
+    assert "export const admin_panelParams =" in zod_out
+    assert "export const _deleteParams =" in zod_out
+
+    valibot_out = ValibotGenerator().generate(routes)
+    assert "export const users_detailParams =" in valibot_out
+    assert "export const users_detail_2Params =" in valibot_out
+    assert "export const admin_panelParams =" in valibot_out
+    assert "export const _deleteParams =" in valibot_out
+
+
+def test_explicit_route_name_collision_raises_before_codegen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Colliding explicit opt['vertebra_route'] or name values raise RouteNameCollisionError before writing files."""
+    app = Vertebra()
+
+    @app.get("/first", opt={"vertebra_route": "dup"})
+    def first() -> str:
+        return "first"
+
+    @app.get("/second", opt={"vertebra_route": "dup"})
+    def second() -> str:
+        return "second"
+
+    with pytest.raises(RouteNameCollisionError, match="dup"):
+        RouteCollector().collect(app)
+
+    mixed_app = Vertebra()
+
+    @mixed_app.get("/named", name="shared_key")
+    def named_handler() -> str:
+        return "named"
+
+    @mixed_app.get("/hidden", include_in_schema=False, opt={"vertebra_route": "shared_key"})
+    def hidden_handler() -> str:
+        return "hidden"
+
+    with pytest.raises(RouteNameCollisionError, match="shared_key"):
+        RouteCollector().collect(mixed_app)
+
+    app_module = tmp_path / "colliding_routes_app.py"
+    app_module.write_text(
+        textwrap.dedent(
+            """
+            from vertebra.framework._app import Vertebra
+
+            app = Vertebra()
+
+            @app.get("/a", opt={"vertebra_route": "dup_artifact"})
+            def handler_a() -> str:
+                return "a"
+
+            @app.get("/b", opt={"vertebra_route": "dup_artifact"})
+            def handler_b() -> str:
+                return "b"
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    out_dir = tmp_path / "generated"
+    orch = BuildOrchestrator(
+        tmp_path,
+        config=BuildConfig(app="colliding_routes_app:app", codegen=True, codegen_output="generated"),
+    )
+    with pytest.raises(RouteNameCollisionError, match="dup_artifact"):
+        orch.codegen_only()
+    assert not (out_dir / "routes.ts").exists()
+    assert not (out_dir / "types.d.ts").exists()
+
+
+def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path) -> None:
+    """Generated populated and empty routes.ts pass strict tsc checks and runtime path-safety tests."""
+    repo_root = Path(__file__).resolve().parents[6]
+    tsc_bin = repo_root / "src" / "ts" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
+    if not tsc_bin.exists():
+        pytest.skip("TypeScript compiler binary not installed in src/ts/vertebra-client/node_modules/.bin/tsc")
+
+    app = Vertebra()
+
+    @app.get("/health", name="health")
+    def health() -> str:
+        return "ok"
+
+    @app.get("/users/{id:int}", name="users:detail")
+    def get_user(id: int) -> User:
+        return User(id=id, name="Ada")
+
+    @app.get("/flags/{enabled:bool}", name="flags.check")
+    def check_flag(enabled: bool) -> bool:
+        return enabled
+
+    @app.get("/files/{filepath:path}", name="files.read")
+    def read_file(filepath: str) -> str:
+        return filepath
+
+    @app.get("/assets/{*asset_path}", name="assets.serve")
+    def serve_asset(asset_path: str) -> str:
+        return asset_path
+
+    @app.delete("/items/{id:int}", name="delete")
+    def delete_item(id: int) -> bool:
+        return id > 0
+
+    @app.post("/internal/sync", include_in_schema=False, opt={"vertebra_route": "internal/sync"})
+    def internal_sync() -> str:
+        return "synced"
+
+    async def chat_room(room_id: str, data: CreateUserInput) -> User:
+        return User(id=1, name=f"{room_id}:{data.name}")
+
+    async def events_stream() -> str:
+        return "ok"
+
+    app.add_route(Route(method="WEBSOCKET", path="/ws/rooms/{room_id:str}", handler=chat_room, name="ws:chat"))
+    app.add_route(Route(method="WEBSOCKET", path="/ws/events", handler=events_stream, name="ws:events"))
+
+    routes = RouteCollector().collect(app)
+    populated_ts = render_routes_ts(routes)
+    empty_ts = render_routes_ts([])
+    types_dts = TypeScriptGenerator().generate(routes)
+
+    populated_file = tmp_path / "routes.ts"
+    empty_file = tmp_path / "routes_empty.ts"
+    types_file = tmp_path / "types.d.ts"
+    consumer_file = tmp_path / "consumer.ts"
+
+    populated_file.write_text(populated_ts, encoding="utf-8")
+    empty_file.write_text(empty_ts, encoding="utf-8")
+    types_file.write_text(types_dts, encoding="utf-8")
+    consumer_file.write_text(
+        textwrap.dedent(
+            """
+            import { createRoutes, route, wsUrl } from "./routes.ts";
+
+            const a: string = route("health");
+            const b: string = route("health", undefined, { query: { verbose: true, skip: null } });
+            const c: string = route("users:detail", { id: 42 });
+            const d: string = route("flags.check", { enabled: true }, { baseUrl: "https://api.example.com" });
+            const e: string = route("files.read", { filepath: "docs/guide.md" });
+            const f: string = route("assets.serve", { asset_path: "img/logo.svg" });
+            const g: string = route("delete", { id: 9 });
+            const h: string = route("internal/sync");
+            const w1: string = wsUrl("ws:chat", { room_id: "lobby" });
+            const w2: string = wsUrl("ws:events");
+            const client = createRoutes({ baseUrl: "https://api.example.com/" });
+            const c1: string = client.route("users:detail", { id: 7 });
+            const c2: string = client.wsUrl("ws:chat", { room_id: "general" });
+
+            // @ts-expect-error missing required parameter
+            route("users:detail");
+            // @ts-expect-error wrong parameter type
+            route("users:detail", { id: "not-a-number" });
+            // @ts-expect-error unknown route name
+            route("does.not.exist");
+
+            void [a, b, c, d, e, f, g, h, w1, w2, c1, c2];
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    strict_flags = [
+        "--noEmit",
+        "--strict",
+        "--noUncheckedIndexedAccess",
+        "--noUnusedLocals",
+        "--noUnusedParameters",
+        "--noImplicitReturns",
+        "--allowImportingTsExtensions",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+    ]
+    for target_file in (populated_file, empty_file, types_file, consumer_file):
+        proc = subprocess.run(
+            [str(tsc_bin), *strict_flags, str(target_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"tsc failed for {target_file.name}:\n{proc.stdout}\n{proc.stderr}"
+
+    bun_bin = shutil.which("bun")
+    if bun_bin is not None:
+        runtime_check = tmp_path / "runtime_check.ts"
+        runtime_check.write_text(
+            textwrap.dedent(
+                """
+                import { createRoutes, route, wsUrl } from "./routes.ts";
+
+                function assertEqual(actual: string, expected: string): void {
+                  if (actual !== expected) {
+                    throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+                  }
+                }
+
+                function assertThrows(fn: () => unknown, pattern: RegExp): void {
+                  let threw = false;
+                  try {
+                    fn();
+                  } catch (err) {
+                    threw = true;
+                    const message = err instanceof Error ? err.message : String(err);
+                    if (!pattern.test(message)) {
+                      throw new Error(`Expected error matching ${pattern}, got ${message}`);
+                    }
+                  }
+                  if (!threw) {
+                    throw new Error(`Expected function to throw matching ${pattern}`);
+                  }
+                }
+
+                assertEqual(route("health"), "/health");
+                assertEqual(
+                  route("health", undefined, { query: { a: "1", b: 2, c: true, d: null, e: undefined } }),
+                  "/health?a=1&b=2&c=true",
+                );
+                assertEqual(route("users:detail", { id: 42 }), "/users/42");
+                assertEqual(route("flags.check", { enabled: false }), "/flags/false");
+                assertEqual(route("files.read", { filepath: "docs/my file.md" }), "/files/docs/my%20file.md");
+                assertEqual(route("assets.serve", { asset_path: "img/2026/hero image.png" }), "/assets/img/2026/hero%20image.png");
+                assertEqual(wsUrl("ws:chat", { room_id: "room 1" }, { baseUrl: "https://example.com/" }), "wss://example.com/ws/rooms/room%201");
+                assertEqual(wsUrl("ws:events", undefined, { baseUrl: "http://localhost:8000" }), "ws://localhost:8000/ws/events");
+
+                const api = createRoutes({ baseUrl: "https://api.example.com/" });
+                assertEqual(api.route("users:detail", { id: 7 }), "https://api.example.com/users/7");
+                assertEqual(
+                  api.route("users:detail", { id: 7 }, { baseUrl: "https://override.example.com" }),
+                  "https://override.example.com/users/7",
+                );
+                assertEqual(api.wsUrl("ws:chat", { room_id: "lobby" }), "wss://api.example.com/ws/rooms/lobby");
+
+                assertThrows(() => route("files.read", { filepath: "docs/../secret" }), /traversal/i);
+                assertThrows(() => route("files.read", { filepath: "docs/%2e%2e/secret" }), /traversal/i);
+                assertThrows(() => route("files.read", { filepath: "docs/%2E/secret" }), /traversal/i);
+                assertThrows(() => wsUrl("ws:chat", { room_id: ".." }), /Invalid path parameter/i);
+                assertThrows(() => wsUrl("ws:chat", { room_id: "%2e%2e" }), /Invalid path parameter/i);
+                assertThrows(() => wsUrl("ws:chat", { room_id: "." }), /Invalid path parameter/i);
+                assertThrows(() => (route as (n: string, p?: Record<string, string>) => string)("users:detail", {}), /Missing required path parameter/i);
+                """
+            ),
+            encoding="utf-8",
+        )
+        bun_proc = subprocess.run(
+            [bun_bin, "run", str(runtime_check)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bun_proc.returncode == 0, f"bun runtime check failed:\n{bun_proc.stdout}\n{bun_proc.stderr}"
 
 
 def _extract_routes_object_entries(routes_ts: str) -> list[tuple[str, str]]:

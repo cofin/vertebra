@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
-from vertebra.build.codegen._emitter import SchemaEmitter
+from vertebra.build.codegen._emitter import SchemaEmitter, sanitize_ts_identifier
 from vertebra.build.codegen._ir import AnnotatedType, NamedTypeRef, ObjectType, TypeNode, UnknownType
 from vertebra.build.codegen._metadata import RouteMetadata, _is_trailing_slash_path
 from vertebra.utils.serializers import encode_json
@@ -65,9 +66,10 @@ class TypeScriptGenerator(SchemaEmitter):
     def _render_namespace(self, routes: list[RouteMetadata], blocks: list[str]) -> None:
         root = _NamespaceNode()
         for route in routes:
-            parts = [part for part in route.operation_id.split(".") if part]
-            if not parts:
+            raw_parts = [part for part in route.operation_id.split(".") if part]
+            if not raw_parts:
                 continue
+            parts = [sanitize_ts_identifier(part) for part in raw_parts]
             cursor = root
             for part in parts[:-1]:
                 child = cursor.children.get(part)
@@ -75,10 +77,18 @@ class TypeScriptGenerator(SchemaEmitter):
                     child = _NamespaceNode()
                     cursor.children[part] = child
                 cursor = child
-            leaf = parts[-1]
-            existing = cursor.routes.get(leaf)
-            if existing is None or (_is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path)):
-                cursor.routes[leaf] = route
+            base_leaf = parts[-1]
+            existing = cursor.routes.get(base_leaf)
+            if existing is None:
+                cursor.routes[base_leaf] = route
+            elif existing.operation_id == route.operation_id:
+                if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+                    cursor.routes[base_leaf] = route
+            else:
+                suffix = 2
+                while f"{base_leaf}_{suffix}" in cursor.routes:
+                    suffix += 1
+                cursor.routes[f"{base_leaf}_{suffix}"] = route
 
         self._render_namespace_block(root, blocks, indent="  ")
 
@@ -156,74 +166,48 @@ def format_typescript(output: str) -> str:
 
 
 def render_routes_ts(routes: Sequence[RouteMetadata]) -> str:
-    """Render typed TypeScript HTTP and WebSocket route registries and wsUrl helper."""
-    unique_routes = _deduplicate_by_operation_id(routes)
-    lines = [
-        "// Auto-generated route tree",
-        "export const routes = {",
-    ]
-    for route in sorted(unique_routes, key=lambda r: r.operation_id):
-        escaped_op = encode_json(route.operation_id)
-        lines.append(f"  {escaped_op}: {{ method: {encode_json(route.method)}, path: {encode_json(route.path)} }},")
-    lines.append("} as const;")
-
+    """Render self-contained typed TypeScript route registries, route(), wsUrl(), and createRoutes() helpers."""
+    unique_routes = sorted(_deduplicate_by_operation_id(routes), key=lambda r: r.operation_id)
     ws_routes = sorted(_deduplicate_websocket_routes(unique_routes), key=lambda r: r.channel_key or r.operation_id)
+
+    lines: list[str] = ["// Auto-generated route tree"]
+    if unique_routes:
+        lines.append("export const routes = {")
+        for route in unique_routes:
+            escaped_op = encode_json(route.operation_id)
+            lines.append(f"  {escaped_op}: {{ method: {encode_json(route.method)}, path: {encode_json(route.path)} }},")
+        lines.append("} as const;")
+    else:
+        lines.append("export const routes = {} as const;")
+
+    lines.extend(["", "export type RouteName = keyof typeof routes;", ""])
+
+    if unique_routes:
+        lines.append("export interface RouteParams {")
+        for route in unique_routes:
+            escaped_op = encode_json(route.operation_id)
+            lines.append(f"  {escaped_op}: {_render_route_params_type(route.path)};")
+        lines.append("}")
+    else:
+        lines.append("export interface RouteParams {}")
+
+    lines.extend(_ROUTES_RUNTIME_PREAMBLE)
+
     if ws_routes:
-        lines.extend(
-            [
-                "",
-                "export const websocketRoutes = {",
-            ]
-        )
+        lines.extend(["", "export const websocketRoutes = {"])
         for route in ws_routes:
             key = encode_json(route.channel_key or route.operation_id)
             lines.append(f'  {key}: {{ method: "WS", path: {encode_json(route.path)} }},')
-        lines.extend(
-            [
-                "} as const;",
-                "",
-                "export type WebSocketRouteName = keyof typeof websocketRoutes;",
-                "",
-                "export function wsUrl<K extends WebSocketRouteName>(",
-                "  name: K,",
-                "  params?: Record<string, string | number | boolean>,",
-                "  options?: { baseUrl?: string; query?: Record<string, string | number | boolean | null | undefined> },",
-                "): string {",
-                "  const entry = websocketRoutes[name];",
-                "  if (!entry) {",
-                "    throw new Error(`Unknown WebSocket route: ${name}`);",
-                "  }",
-                "  let path: string = entry.path;",
-                "  if (params) {",
-                "    for (const [k, v] of Object.entries(params)) {",
-                "      const encoded = encodeURIComponent(String(v));",
-                "      path = path",
-                '        .replace(new RegExp(`\\\\{${k}(?::[^}]+)?\\\\}`, "g"), encoded)',
-                '        .replace(new RegExp(`:${k}(?=/|$)`, "g"), encoded);',
-                "    }",
-                "  }",
-                '  if (!path.startsWith("/")) {',
-                "    path = `/${path}`;",
-                "  }",
-                "  const rawBase =",
-                '    options?.baseUrl ?? (typeof window !== "undefined" && window.location ? window.location.origin : "ws://localhost");',
-                "  const wsBase = rawBase",
-                '    .replace(/^http:/i, "ws:")',
-                '    .replace(/^https:/i, "wss:")',
-                '    .replace(/\\/+$/, "");',
-                "  const url = `${wsBase}${path}`;",
-                "  if (!options?.query) {",
-                "    return url;",
-                "  }",
-                "  const pairs: string[] = [];",
-                "  for (const [k, v] of Object.entries(options.query)) {",
-                "    if (v === undefined || v === null) continue;",
-                "    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
-                "  }",
-                '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
-                "}",
-            ]
-        )
+        lines.extend(["} as const;", "", "export type WebSocketRouteName = keyof typeof websocketRoutes;", ""])
+        lines.append("export interface WebSocketRouteParams {")
+        for route in ws_routes:
+            key = encode_json(route.channel_key or route.operation_id)
+            lines.append(f"  {key}: {_render_route_params_type(route.path)};")
+        lines.append("}")
+        lines.extend(_WS_RUNTIME_HELPERS)
+        lines.extend(_CREATE_ROUTES_WITH_WS)
+    else:
+        lines.extend(_CREATE_ROUTES_HTTP_ONLY)
 
     lines.append("")
     return "\n".join(lines)
@@ -237,6 +221,271 @@ class _NamespaceNode:
     def __init__(self) -> None:
         self.routes: dict[str, RouteMetadata] = {}
         self.children: dict[str, _NamespaceNode] = {}
+
+
+_PATH_PARAM_RE = re.compile(
+    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
+)
+_NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"int", "i64", "u64", "float", "f64", "number"})
+_BOOLEAN_PARAM_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
+
+_ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
+    "",
+    "export interface RouteOptions {",
+    "  readonly baseUrl?: string;",
+    "  readonly query?: Readonly<Record<string, string | number | boolean | null | undefined>>;",
+    "}",
+    "",
+    "type RouteArgs<K extends RouteName> = [RouteParams[K][keyof RouteParams[K]]] extends [never]",
+    "  ? [params?: RouteParams[K], options?: RouteOptions]",
+    "  : [params: RouteParams[K], options?: RouteOptions];",
+    "",
+    "const PARAM_PATTERN =",
+    r"  /\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>|:([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g;",
+    "",
+    "function decodeSegmentSafely(value: string): string {",
+    "  try {",
+    "    return decodeURIComponent(value);",
+    "  } catch {",
+    "    return value;",
+    "  }",
+    "}",
+    "",
+    "function interpolatePath(",
+    "  template: string,",
+    "  params?: Readonly<Record<string, string | number | boolean>>,",
+    "): string {",
+    "  return template.replace(",
+    "    PARAM_PATTERN,",
+    "    (",
+    "      match: string,",
+    "      star: string | undefined,",
+    "      curlyName: string | undefined,",
+    "      curlyType: string | undefined,",
+    "      angleType: string | undefined,",
+    "      angleName: string | undefined,",
+    "      colonName: string | undefined,",
+    "      offset: number,",
+    "      full: string,",
+    "    ): string => {",
+    '      if (colonName && offset > 0 && full[offset - 1] !== "/") {',
+    "        return match;",
+    "      }",
+    '      const paramName = curlyName ?? angleName ?? colonName ?? "";',
+    "      const rawValue = params?.[paramName];",
+    "      if (rawValue === undefined || rawValue === null) {",
+    '        throw new Error(`Missing required path parameter "${paramName}" for route "${template}"`);',
+    "      }",
+    "      const raw = String(rawValue);",
+    '      const isCatchAll = star === "*" || curlyType === "path" || angleType === "path:";',
+    "      if (isCatchAll) {",
+    "        const segments: string[] = [];",
+    '        for (const segment of raw.split("/")) {',
+    "          if (segment.length === 0) {",
+    "            continue;",
+    "          }",
+    "          const decoded = decodeSegmentSafely(segment);",
+    "          if (",
+    '            segment === "." ||',
+    '            segment === ".." ||',
+    '            decoded === "." ||',
+    '            decoded === ".." ||',
+    '            decoded.includes("/")',
+    "          ) {",
+    '            throw new Error(`Invalid path parameter "${paramName}": path traversal is not allowed`);',
+    "          }",
+    "          segments.push(encodeURIComponent(segment));",
+    "        }",
+    "        if (segments.length === 0) {",
+    '          throw new Error(`Invalid path parameter "${paramName}": value must not be empty`);',
+    "        }",
+    '        return segments.join("/");',
+    "      }",
+    "      const decoded = decodeSegmentSafely(raw);",
+    "      if (",
+    "        raw.length === 0 ||",
+    '        raw === "." ||',
+    '        raw === ".." ||',
+    '        decoded === "." ||',
+    '        decoded === ".." ||',
+    '        raw.includes("/") ||',
+    '        decoded.includes("/")',
+    "      ) {",
+    '        throw new Error(`Invalid path parameter "${paramName}": "${raw}"`);',
+    "      }",
+    "      return encodeURIComponent(raw);",
+    "    },",
+    "  );",
+    "}",
+    "",
+    "function appendQuery(",
+    "  url: string,",
+    "  query?: Readonly<Record<string, string | number | boolean | null | undefined>>,",
+    "): string {",
+    "  if (!query) {",
+    "    return url;",
+    "  }",
+    "  const pairs: string[] = [];",
+    "  for (const [k, v] of Object.entries(query)) {",
+    "    if (v === undefined || v === null) continue;",
+    "    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
+    "  }",
+    '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
+    "}",
+    "",
+    "function resolveRoute(",
+    "  name: string,",
+    "  params?: Readonly<Record<string, string | number | boolean>>,",
+    "  options?: RouteOptions,",
+    "): string {",
+    "  const entry = (routes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[name];",
+    "  if (!entry) {",
+    "    throw new Error(`Unknown route: ${name}`);",
+    "  }",
+    "  let path = interpolatePath(entry.path, params);",
+    '  if (!path.startsWith("/")) {',
+    "    path = `/${path}`;",
+    "  }",
+    r'  const base = options?.baseUrl ? options.baseUrl.replace(/\/+$/, "") : "";',
+    "  return appendQuery(`${base}${path}`, options?.query);",
+    "}",
+    "",
+    "export function route<K extends RouteName>(name: K, ...args: RouteArgs<K>): string {",
+    "  const [params, options] = args;",
+    "  return resolveRoute(name, params as Readonly<Record<string, string | number | boolean>> | undefined, options);",
+    "}",
+)
+
+_WS_RUNTIME_HELPERS: tuple[str, ...] = (
+    "",
+    "type WebSocketRouteArgs<K extends WebSocketRouteName> = [",
+    "  WebSocketRouteParams[K][keyof WebSocketRouteParams[K]],",
+    "] extends [never]",
+    "  ? [params?: WebSocketRouteParams[K], options?: RouteOptions]",
+    "  : [params: WebSocketRouteParams[K], options?: RouteOptions];",
+    "",
+    "function resolveWsUrl(",
+    "  name: string,",
+    "  params?: Readonly<Record<string, string | number | boolean>>,",
+    "  options?: RouteOptions,",
+    "): string {",
+    "  const entry = (websocketRoutes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[",
+    "    name",
+    "  ];",
+    "  if (!entry) {",
+    "    throw new Error(`Unknown WebSocket route: ${name}`);",
+    "  }",
+    "  let path = interpolatePath(entry.path, params);",
+    '  if (!path.startsWith("/")) {',
+    "    path = `/${path}`;",
+    "  }",
+    "  const globalLocation = (globalThis as { readonly location?: { readonly origin?: string } }).location;",
+    '  const rawBase = options?.baseUrl ?? (globalLocation?.origin || "ws://localhost");',
+    "  const wsBase = rawBase",
+    '    .replace(/^http:/i, "ws:")',
+    '    .replace(/^https:/i, "wss:")',
+    r'    .replace(/\/+$/, "");',
+    "  return appendQuery(`${wsBase}${path}`, options?.query);",
+    "}",
+    "",
+    "export function wsUrl<K extends WebSocketRouteName>(",
+    "  name: K,",
+    "  ...args: WebSocketRouteArgs<K>",
+    "): string {",
+    "  const [params, options] = args;",
+    "  return resolveWsUrl(name, params as Readonly<Record<string, string | number | boolean>> | undefined, options);",
+    "}",
+)
+
+_CREATE_ROUTES_HTTP_ONLY: tuple[str, ...] = (
+    "",
+    "export function createRoutes(options?: { readonly baseUrl?: string }) {",
+    "  const defaultBaseUrl = options?.baseUrl;",
+    "  return {",
+    "    routes,",
+    "    route<K extends RouteName>(name: K, ...args: RouteArgs<K>): string {",
+    "      const [params, callOptions] = args;",
+    "      const mergedOptions: RouteOptions | undefined =",
+    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
+    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
+    "          : callOptions;",
+    "      return resolveRoute(",
+    "        name,",
+    "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
+    "        mergedOptions,",
+    "      );",
+    "    },",
+    "  } as const;",
+    "}",
+)
+
+_CREATE_ROUTES_WITH_WS: tuple[str, ...] = (
+    "",
+    "export function createRoutes(options?: { readonly baseUrl?: string }) {",
+    "  const defaultBaseUrl = options?.baseUrl;",
+    "  return {",
+    "    routes,",
+    "    route<K extends RouteName>(name: K, ...args: RouteArgs<K>): string {",
+    "      const [params, callOptions] = args;",
+    "      const mergedOptions: RouteOptions | undefined =",
+    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
+    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
+    "          : callOptions;",
+    "      return resolveRoute(",
+    "        name,",
+    "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
+    "        mergedOptions,",
+    "      );",
+    "    },",
+    "    websocketRoutes,",
+    "    wsUrl<K extends WebSocketRouteName>(name: K, ...args: WebSocketRouteArgs<K>): string {",
+    "      const [params, callOptions] = args;",
+    "      const mergedOptions: RouteOptions | undefined =",
+    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
+    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
+    "          : callOptions;",
+    "      return resolveWsUrl(",
+    "        name,",
+    "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
+    "        mergedOptions,",
+    "      );",
+    "    },",
+    "  } as const;",
+    "}",
+)
+
+
+def _extract_route_path_params(path: str) -> list[tuple[str, str]]:
+    """Extract ordered unique ``(param_name, ts_type)`` pairs from a URL path template."""
+    params: dict[str, str] = {}
+    for match in _PATH_PARAM_RE.finditer(path):
+        curly_name = match.group(2)
+        if curly_name:
+            raw_type = (match.group(3) or "str").lower()
+            name = curly_name
+        else:
+            raw_angle_type = match.group(4) or "str:"
+            raw_type = raw_angle_type.rstrip(":").lower()
+            name = match.group(5)
+        if raw_type in _NUMERIC_PARAM_TYPES:
+            ts_type = "number"
+        elif raw_type in _BOOLEAN_PARAM_TYPES:
+            ts_type = "boolean"
+        else:
+            ts_type = "string"
+        params.setdefault(name, ts_type)
+    return list(params.items())
+
+
+def _render_route_params_type(path: str) -> str:
+    """Render the TypeScript parameter object type for ``path`` (or ``Record<string, never>``)."""
+    params = _extract_route_path_params(path)
+    if not params:
+        return "Record<string, never>"
+    fields = "; ".join(
+        f"readonly {name if name.isidentifier() else encode_json(name)}: {ts_type}" for name, ts_type in params
+    )
+    return f"{{ {fields} }}"
 
 
 def _deduplicate_by_operation_id(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]:
