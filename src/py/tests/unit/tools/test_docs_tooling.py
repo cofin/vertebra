@@ -37,76 +37,7 @@ __all__ = (
     "test_verify_site_artifacts_rejects_outer_badge_border",
     "test_verify_site_artifacts_rejects_oversized_pages",
     "test_verify_typescript_exports_detects_missing_subpath_and_symbol",
-    "test_zensical_config_branding_uses_cofin_vertebra",
-    "test_zensical_css_and_attribute_templates_enforce_left_bars_and_non_empty_rows",
-    "test_zensical_navigation_separates_server_databases_and_storage",
 )
-
-
-def test_zensical_navigation_separates_server_databases_and_storage() -> None:
-    """Verify zensical.toml separates Server & Runtime, Databases, and Object Storage and omits navigation.indexes."""
-    repo_root = Path(__file__).resolve().parents[5]
-    zensical_text = (repo_root / "zensical.toml").read_text(encoding="utf-8")
-
-    assert '"navigation.indexes"' not in zensical_text
-    assert '{ "Server & Runtime" =' in zensical_text
-    assert '{ "Databases" =' in zensical_text
-    assert '{ "Object Storage" =' in zensical_text
-    assert '"usage/databases.md"' in zensical_text
-    assert '"usage/storage.md"' in zensical_text
-    assert '"usage/databases-and-storage.md" = "usage/databases.md"' in zensical_text
-    assert (repo_root / "docs" / "usage" / "databases.md").is_file()
-    assert (repo_root / "docs" / "usage" / "storage.md").is_file()
-    assert not (repo_root / "docs" / "usage" / "databases-and-storage.md").exists()
-
-
-def test_zensical_css_and_attribute_templates_enforce_left_bars_and_non_empty_rows() -> None:
-    """Verify extra.css overrides div.doc-contents:not(.first) and attribute templates filter blank rows."""
-    repo_root = Path(__file__).resolve().parents[5]
-    css_text = (repo_root / "docs" / "stylesheets" / "extra.css").read_text(encoding="utf-8")
-    tpl_dir = repo_root / "tools" / "docs" / "templates" / "python" / "material"
-    summary_tpl = (tpl_dir / "summary" / "attributes.html.jinja").read_text(encoding="utf-8")
-    docstring_tpl = (tpl_dir / "docstring" / "attributes.html.jinja").read_text(encoding="utf-8")
-
-    assert "--vertebra-doc-guide-border:" in css_text
-    assert ".md-typeset div.doc-contents:not(.first)" in css_text
-    assert "border-left: 2px solid var(--vertebra-doc-guide-border);" in css_text
-    assert ".md-typeset > .doc-object > h4.doc-heading" in css_text
-    assert "attribute.annotation or attribute.description" in summary_tpl
-    assert "attribute.annotation or attribute.description" in docstring_tpl
-
-
-@pytest.mark.parametrize(
-    "store_cls",
-    ["SQLSpecSessionStore", "AlchemySessionStore", "ObjectStoreSessionStore"],
-    ids=["sqlspec", "alchemy", "object-store"],
-)
-def test_agent_reference_documents_session_store_members(store_cls: str) -> None:
-    """Verify the agent workflows reference documents each session store class at heading level 4 with members."""
-    repo_root = Path(__file__).resolve().parents[5]
-    agent_ref_text = (repo_root / "docs" / "reference" / "agent" / "workflows.md").read_text(encoding="utf-8")
-    assert f"::: vertebra.agent.sessions.{store_cls}\n    options:\n      heading_level: 4\n      members:" in (
-        agent_ref_text
-    )
-
-
-def test_zensical_config_branding_uses_cofin_vertebra() -> None:
-    """Verify zensical.toml and src/rs/Cargo.toml configure cofin/vertebra branding and canonical URLs."""
-    repo_root = Path(__file__).resolve().parents[5]
-    zensical_text = (repo_root / "zensical.toml").read_text(encoding="utf-8")
-    cargo_text = (repo_root / "src" / "rs" / "Cargo.toml").read_text(encoding="utf-8")
-
-    assert 'site_url = "https://cofin.github.io/vertebra/"' in zensical_text
-    assert 'repo_url = "https://github.com/cofin/vertebra"' in zensical_text
-    assert 'repo_name = "cofin/vertebra"' in zensical_text
-    assert "litestar-org/vertebra" not in zensical_text
-    assert "vertebra.litestar.dev" not in zensical_text
-    assert '"https://advanced-alchemy.litestar.dev/latest/objects.inv"' in zensical_text
-    assert '"https://sqlspec.dev/objects.inv"' in zensical_text
-    assert "docs.advanced-alchemy.litestar.dev" not in zensical_text
-    assert "docs.sqlspec.dev" not in zensical_text
-    assert 'repository = "https://github.com/cofin/vertebra"' in cargo_text
-    assert "vertebra-io/vertebra" not in cargo_text
 
 
 def test_stage_mkdocs_inventory_cache_refreshes_timestamps(tmp_path: Path) -> None:

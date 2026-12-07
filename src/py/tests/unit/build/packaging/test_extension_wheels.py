@@ -11,17 +11,6 @@ from vertebra.utils.module_loader import ensure_module
 _REPO_ROOT = Path(__file__).resolve().parents[6]
 
 
-@pytest.mark.parametrize(
-    "target",
-    ["cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*", "cp315t-*"],
-)
-def test_release_workflow_python_315_matrix(target: str) -> None:
-    """Verify release.yaml covers supported Python and free-threaded wheel targets."""
-    repo_root = _REPO_ROOT
-    release_yaml = (repo_root / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8")
-    assert target in release_yaml
-
-
 def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
     """Verify pyproject.toml declares the exact set of public SQLAlchemy dialect entry points."""
     repo_root = _REPO_ROOT

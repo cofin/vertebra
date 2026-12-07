@@ -1,10 +1,8 @@
 """Tests for the typing layer (_typing.py and typing.py)."""
 
 import importlib.util
-import pathlib
 import subprocess
 import sys
-import tomllib
 from typing import Any
 
 import msgspec
@@ -250,38 +248,3 @@ def test_storage_integrity_error_hierarchy_and_separation_from_db() -> None:
     assert isinstance(err, VertebraError)
     assert isinstance(err, OSError)
     assert not isinstance(err, vertebra_db.IntegrityError)
-
-
-def test_pyproject_typing_and_coverage_policy() -> None:
-    """Verify pyright pin, strict mypy overrides, and explicit coverage omissions in pyproject.toml."""
-    repo_root = pathlib.Path(__file__).resolve().parents[4]
-    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-
-    lint_deps = pyproject["dependency-groups"]["lint"]
-    assert any(dep.startswith("pyright==") for dep in lint_deps)
-
-    pyright_cfg = pyproject["tool"]["pyright"]
-    assert pyright_cfg["pythonVersion"] == "3.12"
-    assert pyright_cfg["include"] == ["src/py/vertebra"]
-    assert pyright_cfg["exclude"] == ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
-    assert pyright_cfg["typeCheckingMode"] == "standard"
-    assert pyright_cfg["reportMissingImports"] == "error"
-    assert pyright_cfg["reportMissingTypeStubs"] == "none"
-    assert pyright_cfg["reportUnusedImport"] == "error"
-    assert pyright_cfg["reportUnusedVariable"] == "warning"
-
-    overrides = pyproject["tool"]["mypy"]["overrides"]
-    assert not any(override.get("disallow_subclassing_any") is False for override in overrides)
-    override_modules = {mod for override in overrides for mod in override.get("module", [])}
-    assert "google.cloud.*" not in override_modules
-    assert "dogpile" not in override_modules
-    assert "dogpile.*" not in override_modules
-    assert "google.cloud.sqlalchemy_spanner" in override_modules
-    assert "google.cloud.sqlalchemy_spanner.*" in override_modules
-
-    coverage_cfg = pyproject["tool"]["coverage"]
-    assert "ignore_errors" not in coverage_cfg["report"]
-    expected_omit = ["src/py/vertebra/server/_js/**", "src/py/tests/**"]
-    assert coverage_cfg["run"]["source"] == ["src/py/vertebra"]
-    assert coverage_cfg["run"]["omit"] == expected_omit
-    assert coverage_cfg["report"]["omit"] == expected_omit

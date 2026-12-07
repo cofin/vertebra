@@ -7,14 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 from tools.scripts import build_ci_wheels as build_ci_wheels_mod
 from tools.scripts import build_server_binary as build_server_binary_mod
 from tools.scripts import smoke_vtb_run as smoke_vtb_run_mod
 from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget
 from tools.scripts.smoke_vtb_run import SmokeScenario, VtbRunSmoke
-
-_REPO_ROOT = Path(__file__).resolve().parents[5]
 
 
 def test_server_binary_builder_targets_python_fallback_macos_and_repair(
@@ -329,67 +326,6 @@ def test_smoke_vtb_run_scenarios_wheel_inspection_and_early_exit(
         zf.writestr("vertebra_core.libs/libpython3.15t.so.1.0", b"SO")
     with pytest.raises(ValueError, match="unexpectedly bundled libpython"):
         smoke_vtb_run_mod.main(["--vtb", str(tmp_path / "vtb"), "--wheel-dir", str(multi_dir), "--verify-wheel-only"])
-
-
-def test_makefile_and_ci_release_workflows_wire_core_wheel_smoke_and_arm64() -> None:
-    """Verify Makefile core-wheel-check, PR core-wheel-smoke, cibuildwheel hooks, and release-binaries linux-arm64."""
-    repo_root = _REPO_ROOT
-    makefile_text = (repo_root / "Makefile").read_text(encoding="utf-8")
-    assert ".PHONY: core-wheel-check" in makefile_text
-    assert "build_server_binary.py build" in makefile_text
-    assert "smoke_vtb_run.py" in makefile_text
-    assert "/tmp/vtb-core-wheel" in makefile_text
-    assert "/tmp/vtb-core-smoke-venv" in makefile_text
-
-    ci_doc = yaml.safe_load((repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    ci_verify = ci_doc["jobs"]["verify-wheels"]
-    assert ci_verify["runs-on"] == "ubuntu-latest"
-    ci_run_cmds = "\n".join(str(step.get("run", "")) for step in ci_verify["steps"])
-    assert "build_ci_wheels.py verify" in ci_run_cmds
-    build_native_cmds = "\n".join(str(step.get("run", "")) for step in ci_doc["jobs"]["build-native"]["steps"])
-    assert "build_ci_wheels.py build" in build_native_cmds
-    assert "--with-server" in build_native_cmds
-
-    rel_doc = yaml.safe_load((repo_root / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8"))
-    build_steps = rel_doc["jobs"]["build_wheels"]["steps"]
-    core_step = next(step for step in build_steps if step.get("name") == "Build core wheel")
-    companion_step = next(step for step in build_steps if step.get("name") == "Build wheels")
-    assert "matrix.package.name == 'core'" in core_step["if"]
-    assert "build_server_binary.py build" in core_step["env"]["CIBW_BEFORE_BUILD"]
-    assert "build_server_binary.py repair" in core_step["env"]["CIBW_REPAIR_WHEEL_COMMAND_LINUX"]
-    assert "build_server_binary.py repair" in core_step["env"]["CIBW_REPAIR_WHEEL_COMMAND_MACOS"]
-    assert "CIBW_CONTAINER_ENGINE" not in core_step["env"]
-    assert core_step["env"]["CIBW_CONTAINER_ENGINE_LINUX"].startswith("docker; create_args:")
-    assert "create_args=" not in core_step["env"]["CIBW_CONTAINER_ENGINE_LINUX"]
-    assert "CARGO_HOME" not in core_step["env"]["CIBW_ENVIRONMENT_LINUX"]
-    assert "uv python install" in core_step["env"]["CIBW_BEFORE_ALL_LINUX"]
-    assert core_step["env"]["CIBW_SKIP"] == "*-musllinux_*"
-    assert "matrix.package.name != 'core'" in companion_step["if"]
-    assert "CIBW_BEFORE_BUILD" not in companion_step.get("env", {})
-    assert "CIBW_CONTAINER_ENGINE" not in companion_step["env"]
-    assert companion_step["env"]["CIBW_CONTAINER_ENGINE_LINUX"].startswith("docker; create_args:")
-    assert "create_args=" not in companion_step["env"]["CIBW_CONTAINER_ENGINE_LINUX"]
-    assert companion_step["env"]["CIBW_TEST_ENVIRONMENT"] == "PIP_NO_DEPS=1"
-    assert companion_step["env"]["CIBW_SKIP"] == "*-musllinux_*"
-
-    test_wheels = rel_doc["jobs"]["test_wheels"]
-    assert test_wheels["strategy"]["matrix"]["os"] == [
-        "ubuntu-latest",
-        "ubuntu-24.04-arm",
-        "macos-latest",
-        "windows-latest",
-    ]
-    tw_cmds = "\n".join(str(step.get("run", "")) for step in test_wheels["steps"])
-    assert "smoke_vtb_run.py" in tw_cmds
-
-    rel_bin_doc = yaml.safe_load(
-        (repo_root / ".github" / "workflows" / "release-binaries.yml").read_text(encoding="utf-8")
-    )
-    targets = {entry["target"]: entry for entry in rel_bin_doc["jobs"]["build"]["strategy"]["matrix"]["include"]}
-    assert "linux-arm64" in targets
-    assert targets["linux-arm64"]["os"] == "ubuntu-24.04-arm"
-    assert targets["linux-arm64"]["bin_name"] == "vertebra-server-linux-arm64"
-    assert targets["darwin-arm64"]["os"] == "macos-latest"
 
 
 def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> None:

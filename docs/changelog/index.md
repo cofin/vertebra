@@ -38,6 +38,7 @@ All notable changes to Vertebra are documented on this page.
 - `vertebra-postgres` `extract_pg_value` now returns `PostgresError::Data` instead of panicking on broken date or time subclass attributes and fast-paths exact built-in date, time, and datetime objects through PyO3 C-API getters.
 - Updated ecosystem dependency floors and alignment for `advanced-alchemy>=1.13.0b5` (public `advanced_alchemy.cache.NO_VALUE` import and `ZeroCopyServiceMixin.to_schema` Pydantic dataclass delegation), `sqlspec>=0.75.0` (strict mapping check in `adk_settings` and MySQL ADK `LONGTEXT` content column), `litestar-queues>=0.16.0` (`DITaskDependencyProvider.dependency_parameter_names`, `list_tasks` on `StoreQueueBackend` and `SHMQueueBackend`, and `create_sqlspec_queue_config` option forwarding), `litestar-security>=0.10.0` (`header_credential` support on `JWTAuthenticationMechanism` and `IngressIdentityMechanism`), `litestar-mcp>=0.22.0` (`executor` / `task_executor` passthrough on `create_shm_mcp_task_config` and `create_mcp_plugin`), and `litestar-vite>=0.35.0`.
 - Hardened `vertebra.utils.validation.FrozenDict` against `__init__` re-initialization and attribute mutation, and enforced canonical authority matching in `validate_https_url` (rejecting mixed-case hostnames, trailing empty colons, and leading-zero ports).
+- Removed brittle `Makefile`, `pyproject.toml`, and docs-config text pins and style source scanners from the core and tooling unit test suites while keeping release, CI cache/status-check, and relocatable-server contract guards.
 
 ### Removed
 

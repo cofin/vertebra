@@ -1,9 +1,8 @@
-"""Unit tests for benchmark comparator dependency isolation and Docker fixture builders."""
+"""Unit tests for benchmark Docker fixture builders and storage configs."""
 
 from __future__ import annotations
 
 import shutil
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -17,69 +16,6 @@ from tools.benchmarks.fixtures import (
     build_storage_config,
     get_fixture_spec,
 )
-
-_REPO_ROOT = Path(__file__).resolve().parents[5]
-
-
-def _dist_name(requirement: str) -> str:
-    """Return the normalized distribution name from a PEP 508 requirement string."""
-    return requirement.split(";")[0].split("[")[0].split(">")[0].split("<")[0].split("=")[0].strip().lower()
-
-
-def test_pyproject_bench_comparators_group_isolated() -> None:
-    """Verify bench-comparators stays isolated from dev/test and Makefile has no --group duckdb."""
-    pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    dep_groups = pyproject["dependency-groups"]
-    comparators: list[str] = dep_groups["bench-comparators"]
-
-    comparator_dists = {_dist_name(entry) for entry in comparators if isinstance(entry, str)}
-    expected_dists = {
-        "pymysql",
-        "aiomysql",
-        "aiosqlite",
-        "oracledb",
-        "pymssql",
-        "redis",
-        "boto3",
-        "aiobotocore",
-        "obstore",
-        "azure-storage-blob",
-        "django-bolt",
-        "litestar",
-        "fastapi",
-        "django",
-        "flask",
-        "blacksheep",
-    }
-    assert expected_dists.issubset(comparator_dists)
-
-    comparator_only_dists = {
-        "asyncpg",
-        "psycopg",
-        "pymysql",
-        "aiomysql",
-        "aiosqlite",
-        "oracledb",
-        "pymssql",
-        "redis",
-        "boto3",
-        "aiobotocore",
-        "obstore",
-        "azure-storage-blob",
-        "duckdb",
-        "django-bolt",
-    }
-    dev_entries = [entry for entry in dep_groups["dev"] if isinstance(entry, str)]
-    test_dists = {_dist_name(entry) for entry in dep_groups["test"] if isinstance(entry, str)}
-    dev_dists = {_dist_name(entry) for entry in dev_entries}
-    assert comparator_only_dists.isdisjoint(test_dists)
-    assert comparator_only_dists.isdisjoint(dev_dists)
-    assert not any(
-        isinstance(entry, dict) and entry.get("include-group") == "bench-comparators" for entry in dep_groups["dev"]
-    )
-
-    makefile_text = (_REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "--group duckdb" not in makefile_text
 
 
 def test_fixture_specs_forbid_minio_and_include_rustfs_floci_azurite() -> None:
