@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Agent and Embeddings"
 description: "Remove over-checking, duplicated idioms, dead paths, and layout debt from src/py/vertebra/agent and src/py/vertebra/embeddings, and split the oversize MCP, A2A, runtime, and SSE modules."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -14,12 +14,12 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 2
+state_revision: 3
 current_task: null
-last_verified_checkpoint: f112e766
-last_reviewed_commit: null
+last_verified_checkpoint: 06358977
+last_reviewed_commit: 06358977
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T00:25:00Z"
+updated_at: "2026-12-07T00:42:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:10:00Z" }
 verified: []
 tags:
@@ -276,12 +276,12 @@ Batches that include `t04` or `t16` also run `make bench-micro` before and after
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Status / State:** `stable` / `in_progress` (`planning_status: complete`, `plan_revision: 2`).
+- **Status / State:** `stable` / `completed` (`planning_status: complete`, `plan_revision: 2`).
 - **Depends On:** none.
 - **Completed Tasks:** 21 of 23; 0 pending, 0 blocked, 2 deferred (`t09`, `t22`).
-- **Current Task:** none (ready for dual review before chapter completion).
-- **Last Verified Checkpoint:** `f112e766` (Ruff, Mypy, Pyright, `review_setup validate`, `1,996 passed, 13 skipped`, and `baseline check --baseline pre-cleanup` PASSED).
-- **Last Reviewed Commit:** none.
+- **Current Task:** none.
+- **Last Verified Checkpoint:** `06358977` (Ruff, Mypy, Pyright, `review_setup validate`, `1,759 passed, 13 skipped`, and `baseline check --baseline pre-cleanup` PASSED).
+- **Last Reviewed Commit:** `06358977` (`code-reviewer` PASS 0 findings; `quality-reviewer` `Q-01`–`Q-04` remediated and verified).
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification contract, and Owner Approval Register.
 [^scout-agent]: `.agents/bundles/specs/release-debt-cleanup/research/scout-agent.md` — Scout audit: Agent and Embeddings.
