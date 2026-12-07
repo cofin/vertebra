@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from typing import Annotated, Any
@@ -40,6 +41,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
+from vertebra.framework.di._registry import coerce_dependencies
 from vertebra.framework.params import FromQuery, SkipValidation
 from vertebra.framework.params._markers import _SkipValidation
 from vertebra.framework.procedures import Procedure, ProcedureRouter
@@ -428,18 +430,92 @@ def test_provider_generator_return_unwrapping(
         {"fn": _unannotated_fn, "kind": "type"},
         {"fn": _any_return_fn, "kind": "type"},
         {"fn": _none_return_fn, "kind": "type"},
+        {"fn": lambda: 1, "kind": "type"},
         {"fn": None},
         {"fn": _sync_service_fn, "is_seed": True},
         {"fn": _sync_service_fn, "key": "db", "kind": "type"},
         {"fn": _sync_service_fn, "key": SampleService, "kind": "named"},
         {"fn": _sync_service_fn, "scope": ""},
-        {"fn": lambda: 1},
+        {"fn": lambda: 1, "key": ""},
     ],
 )
 def test_provider_validation_errors(kwargs: dict[str, Any]) -> None:
     """Invalid Provider configurations raise DIRegistrationError at construction time."""
     with pytest.raises(DIRegistrationError):
         Provider(**kwargs)
+
+
+def test_anonymous_provider_defers_key_binding_and_rejects_unkeyed_registration() -> None:
+    """Anonymous callables construct with deferred empty key, reject unkeyed registration, and bind in mappings."""
+
+    class StoreFactory:
+        """Callable object without ``__name__`` producing per-call values."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self) -> dict[str, int]:
+            self.calls += 1
+            return {"call": self.calls}
+
+    factory = StoreFactory()
+    lambda_provider = Provider(fn=lambda: 1)
+    named_lambda = Provider(lambda: 2, kind="named", scope="app")
+    decorated_lambda = provide(scope="app")(lambda: 3)
+    callable_obj_provider = Provider(factory, scope="request")
+    partial_lambda = Provider(functools.partial(lambda x: x + 1, 4), scope="app")
+
+    for anon_provider in (
+        lambda_provider,
+        named_lambda,
+        decorated_lambda,
+        callable_obj_provider,
+        partial_lambda,
+    ):
+        assert anon_provider.resolved_key == ""
+        assert anon_provider.resolved_kind is ProviderKind.NAMED
+
+    assert lambda_provider() == 1
+    assert partial_lambda() == 5
+
+    reg = DIRegistry()
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(lambda_provider)
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(lambda_provider, scope="app")
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(lambda: 1)
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register_callable(lambda: 1)
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        coerce_dependencies([lambda_provider])
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        coerce_dependencies([callable_obj_provider])
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        coerce_dependencies([partial_lambda])
+
+    store = {"env": "test"}
+    bound = DIRegistry(
+        {
+            "store": Provider(lambda: store, scope="app"),
+            "factory": callable_obj_provider,
+            "decorated": decorated_lambda,
+            "partial": partial_lambda,
+        }
+    ).freeze()
+    assert bound.providers["store"].resolved_key == "store"
+    assert bound.providers["store"].resolved_kind is ProviderKind.NAMED
+    assert bound.providers["store"].scope == "app"
+    assert bound.providers["factory"].resolved_key == "factory"
+    assert bound.providers["factory"].scope == "request"
+    assert bound.providers["decorated"].resolved_key == "decorated"
+    assert bound.providers["partial"].resolved_key == "partial"
+
+    with DIContext(bound, "app") as app_ctx, DIContext(bound, "request", parent=app_ctx) as req_ctx:
+        assert req_ctx.solve_sync("store") is store
+        assert req_ctx.solve_sync("factory") == {"call": 1}
+        assert req_ctx.solve_sync("decorated") == 3
+        assert req_ctx.solve_sync("partial") == 5
 
 
 @pytest.mark.parametrize(

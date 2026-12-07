@@ -26,11 +26,13 @@ from vertebra.framework._router import (
 from vertebra.framework.di import (
     Dependency,
     DIContext,
+    DIRegistrationError,
     DIRegistry,
     DIScopeError,
     MissingProviderError,
     NamedDependency,
     Provider,
+    ProviderKind,
     TypeDependency,
     inspect_callable_bindings,
     provide,
@@ -708,5 +710,100 @@ def test_procedure_router_decodes_json_and_grpc_request_bodies() -> None:
             headers=[("content-type", "application/grpc+json")],
         )
         assert await router.call("echo_item", request=grpc_req) == CreateItemOutput(summary="nut:9")
+
+    asyncio.run(_run())
+
+
+def test_router_controller_route_and_procedures_bind_mapping_keyed_anonymous_providers() -> None:
+    """Router, Controller, @get, and ProcedureRouter bind mapping-keyed anonymous Providers and reject unkeyed sequences."""
+
+    class StoreFactory:
+        """Callable object without ``__name__`` producing tagged string labels."""
+
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+            self.count = 0
+
+        def __call__(self) -> str:
+            self.count += 1
+            return f"{self.prefix}-{self.count}"
+
+    router_store = {"layer": "router"}
+    ctrl_store = {"layer": "controller"}
+    route_store = {"layer": "route"}
+    factory = StoreFactory("req")
+    factory_provider = Provider(factory, scope="request")
+    assert factory_provider.resolved_key == ""
+
+    class StoreController(Controller):
+        path = "/stores"
+        dependencies = {
+            "store": Provider(lambda: ctrl_store, scope="request"),
+            "decorated": provide(scope="app")(lambda: "ctrl-dec"),
+        }
+
+        @get("/from-controller")
+        def from_controller(self, store: NamedDependency[dict[str, str]]) -> dict[str, str]:
+            return store
+
+        @get(
+            "/from-route",
+            dependencies={
+                "store": Provider(lambda: route_store, scope="handler"),
+                Repo: Provider(lambda: Repo("typed-route"), scope="request"),
+            },
+        )
+        def from_route(self, store: NamedDependency[dict[str, str]], repo: TypeDependency[Repo]) -> str:
+            return f"{store['layer']}:{repo.label}"
+
+    router = Router(
+        "/api",
+        dependencies={
+            "store": Provider(lambda: router_store, scope="request"),
+            "factory": factory_provider,
+        },
+        route_handlers=[StoreController],
+    )
+    assert router.dependencies["store"].resolved_key == "store"
+    assert router.dependencies["store"].resolved_kind is ProviderKind.NAMED
+    assert router.dependencies["store"].scope == "request"
+    assert router.dependencies["factory"].resolved_key == "factory"
+    assert router.dependencies["factory"].scope == "request"
+
+    routes_by_path = {entry.path: entry for entry in router.routes}
+    ctrl_route = routes_by_path["/api/stores/from-controller"]
+    assert ctrl_route.dependencies["store"].resolved_key == "store"
+    assert ctrl_route.dependencies["store"].scope == "request"
+    assert ctrl_route.dependencies["store"]() is ctrl_store
+    assert ctrl_route.dependencies["decorated"].resolved_key == "decorated"
+    assert ctrl_route.dependencies["decorated"].scope == "app"
+    assert ctrl_route.dependencies["factory"].resolved_key == "factory"
+
+    override_route = routes_by_path["/api/stores/from-route"]
+    assert override_route.dependencies["store"].resolved_key == "store"
+    assert override_route.dependencies["store"].scope == "handler"
+    assert override_route.dependencies["store"]() is route_store
+    assert override_route.dependencies[Repo].resolved_key is Repo
+    assert override_route.dependencies[Repo].resolved_kind is ProviderKind.TYPE
+    assert override_route.dependencies[Repo].scope == "request"
+
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        Router("/bad", dependencies=[Provider(lambda: router_store, scope="request")])
+
+    proc_router = ProcedureRouter(
+        dependencies={
+            "store": Provider(lambda: router_store, scope="app"),
+            "factory": factory_provider,
+        }
+    )
+
+    @proc_router.query()
+    async def read_store(store: NamedDependency[dict[str, str]], factory: NamedDependency[str]) -> str:
+        return f"{store['layer']}:{factory}"
+
+    async def _run() -> None:
+        assert await proc_router.call("read_store") == "router:req-1"
+        assert await proc_router.call("read_store") == "router:req-2"
+        await proc_router.aclose()
 
     asyncio.run(_run())

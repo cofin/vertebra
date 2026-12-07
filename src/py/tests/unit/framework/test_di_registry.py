@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import AsyncGenerator, Generator
 from typing import Annotated, Any
@@ -20,6 +21,7 @@ from vertebra.framework.di._core import (
     MissingProviderError,
     NamedDependency,
     Provider,
+    ProviderKind,
     ScopeMismatchError,
     TypeDependency,
     provide,
@@ -689,3 +691,68 @@ def test_di_plugin_integration_and_merge_deduplication() -> None:
 
     direct_bindings = child.resolve_callable_bindings(StructConfig)
     assert [binding.name for binding in direct_bindings] == ["repo", "tenant"]
+
+
+def test_mapping_and_keyed_registration_bind_anonymous_providers() -> None:
+    """Mapping and keyed registration bind deferred anonymous Providers while unkeyed paths reject them."""
+
+    class CallableFactory:
+        """Callable object without ``__name__`` for deferred-key provider tests."""
+
+        def __call__(self) -> str:
+            return "from-callable-object"
+
+    store = {"k": "v"}
+    repo = SampleRepo()
+    callable_obj = CallableFactory()
+
+    reg = DIRegistry(
+        {
+            "store": Provider(lambda: store, scope="app"),
+            "callable_obj": Provider(callable_obj, scope="request"),
+            "partial_val": Provider(functools.partial(lambda x: x * 2, 21), scope="app"),
+            "decorated": provide(scope="app")(lambda: "dec"),
+            SampleRepo: Provider(lambda: repo, scope="app"),
+        }
+    )
+    assert reg.providers["store"].resolved_key == "store"
+    assert reg.providers["store"].resolved_kind is ProviderKind.NAMED
+    assert reg.providers["store"].scope == "app"
+    assert reg.providers["callable_obj"].resolved_key == "callable_obj"
+    assert reg.providers["callable_obj"].resolved_kind is ProviderKind.NAMED
+    assert reg.providers["callable_obj"].scope == "request"
+    assert reg.providers["partial_val"].resolved_key == "partial_val"
+    assert reg.providers["partial_val"].resolved_kind is ProviderKind.NAMED
+    assert reg.providers["decorated"].resolved_key == "decorated"
+    assert reg.providers["decorated"].resolved_kind is ProviderKind.NAMED
+    assert reg.providers[SampleRepo].resolved_key is SampleRepo
+    assert reg.providers[SampleRepo].resolved_kind is ProviderKind.TYPE
+    assert reg.providers[SampleRepo].scope == "app"
+
+    registered_named = reg.register("explicit", Provider(lambda: store, scope="app"))
+    assert registered_named.resolved_key == "explicit"
+    assert registered_named.resolved_kind is ProviderKind.NAMED
+    assert registered_named.scope == "app"
+
+    registered_rescoped = reg.register("rescoped", Provider(lambda: store, scope="handler"), scope="request")
+    assert registered_rescoped.resolved_key == "rescoped"
+    assert registered_rescoped.scope == "request"
+
+    registered_callable = reg.register_callable(lambda: store, key="via_callable", scope="app")
+    assert registered_callable.resolved_key == "via_callable"
+    assert registered_callable.scope == "app"
+
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        coerce_dependencies([Provider(lambda: 1)])
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(Provider(lambda: 1))
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(Provider(callable_obj, scope="request"))
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register(lambda: 1)
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        reg.register_callable(lambda: 1)
+
+    reg.freeze()
+    assert reg.get_plan("store").provider.scope == "app"
+    assert reg.get_plan(SampleRepo).provider.resolved_kind is ProviderKind.TYPE
