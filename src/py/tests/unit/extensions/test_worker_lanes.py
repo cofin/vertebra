@@ -92,11 +92,18 @@ async def test_multi_lane_worker_runner_isolates_lane_concurrency() -> None:
     active_by_lane: dict[str, int] = {"default": 0, "etl": 0}
     peak_by_lane: dict[str, int] = {"default": 0, "etl": 0}
     completed: list[str] = []
+    default_full = asyncio.Event()
+    etl_entered = asyncio.Event()
+    release_jobs = asyncio.Event()
 
     async def make_job(lane_name: str, job_id: str) -> None:
         active_by_lane[lane_name] += 1
         peak_by_lane[lane_name] = max(peak_by_lane[lane_name], active_by_lane[lane_name])
-        await asyncio.sleep(0.01)
+        if lane_name == "default" and active_by_lane["default"] == 3:
+            default_full.set()
+        if lane_name == "etl":
+            etl_entered.set()
+        await release_jobs.wait()
         active_by_lane[lane_name] -= 1
         completed.append(f"{lane_name}:{job_id}")
 
@@ -107,11 +114,15 @@ async def test_multi_lane_worker_runner_isolates_lane_concurrency() -> None:
         runner.submit("default", lambda: make_job("default", "d2")),
         runner.submit("default", lambda: make_job("default", "d3")),
     ]
+    await asyncio.wait_for(asyncio.gather(default_full.wait(), etl_entered.wait()), timeout=2.0)
+    assert active_by_lane["etl"] == 1
+    assert active_by_lane["default"] == 3
+    release_jobs.set()
     await asyncio.gather(*tasks)
     await runner.stop()
 
     assert peak_by_lane["etl"] == 1
-    assert peak_by_lane["default"] <= 3
+    assert peak_by_lane["default"] == 3
     assert len(completed) == 5
 
 

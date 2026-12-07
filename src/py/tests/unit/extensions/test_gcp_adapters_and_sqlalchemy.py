@@ -29,6 +29,7 @@ import vertebra._bigquery as bigquery_native
 import vertebra._spanner as spanner_native
 import vertebra.agent as vertebra_agent
 from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request, SyncGcpTokenCache
 from vertebra.agent.confirmation import ConfirmationGate
@@ -181,7 +182,7 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
     assert (b"content-type", ARROW_STREAM_MEDIA_TYPE) in headers
     assert body == ipc_payload
 
-    rust_cursor = RustArrowCursor.write_ipc_to_shm("/vtb-test-fastpath", ipc_payload, 2)
+    rust_cursor = RustArrowCursor.write_ipc_to_shm(unique_shm_name("fastpath"), ipc_payload, 2)
     rust_serialized = serialize_fastpath_special_result(rust_cursor)
     assert rust_serialized is not None
     assert rust_serialized[2] == ipc_payload

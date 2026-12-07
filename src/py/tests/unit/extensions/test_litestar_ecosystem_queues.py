@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncGenerator, Generator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -491,12 +491,20 @@ async def test_shm_queue_backend_wait_for_wakeups_timeout() -> None:
 async def test_shm_queue_backend_wait_for_wakeups_notification() -> None:
     """Verify wait_for_wakeups returns True when notified."""
     backend = SHMQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=1.0)
+    waiting = asyncio.Event()
 
-    async def notify_later() -> None:
-        await asyncio.sleep(0.005)
+    class _TrackedEvent(asyncio.Event):
+        async def wait(self) -> Literal[True]:
+            waiting.set()
+            return await super().wait()
+
+    backend._notification_event = _TrackedEvent()
+
+    async def notify_after_wait() -> None:
+        await asyncio.wait_for(waiting.wait(), timeout=2.0)
         backend._notification_event.set()
 
-    task = asyncio.create_task(notify_later())
+    task = asyncio.create_task(notify_after_wait())
     result = await backend.wait_for_wakeups(timeout=0.5)
     await task
     assert result is True

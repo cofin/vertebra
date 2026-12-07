@@ -568,6 +568,35 @@ async def test_async_broker_c128_contention_bypasses_sync_pool(
     assert transport.metrics().total_released == 128
 
 
+async def _wait_until_waiters_queued(
+    transport: AsyncSHMBrokerTransport,
+    expected: int,
+    *,
+    partition: int | None = None,
+    timeout: float = 2.0,
+) -> None:
+    """Yield until at least expected broker waiters are queued on the active loop."""
+    loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout
+    while True:
+        with transport._waiter_lock:
+            loop_queues = transport._waiter_queues.get(loop)
+            queue = loop_queues.get(partition) if loop_queues is not None else None
+            ready = (
+                queue is not None
+                and len(queue.waiters) >= expected
+                and (queue.watcher_task is not None or not queue.watcher_active)
+            )
+            actual = len(queue.waiters) if queue is not None else 0
+        if ready:
+            await asyncio.sleep(0)
+            return
+        if time.monotonic() >= deadline:
+            msg = f"timed out waiting for {expected} broker waiters (observed {actual})"
+            raise TimeoutError(msg)
+        await asyncio.sleep(0)
+
+
 @pytest.mark.anyio
 async def test_async_broker_leader_cancel_promotes_follower() -> None:
     """Verify cancelling the oldest waiter still wakes remaining followers on remote/native release."""
@@ -575,7 +604,7 @@ async def test_async_broker_leader_cancel_promotes_follower() -> None:
     held = await transport.acquire(worker_id=1)
 
     first_waiter = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 1)
 
     completed: list[int] = []
 
@@ -587,7 +616,7 @@ async def test_async_broker_leader_cancel_promotes_follower() -> None:
             assert transport._native.release(lease.slot_index, lease.generation) is True
 
     followers = [asyncio.create_task(_follower(idx)) for idx in range(10)]
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 11)
 
     first_waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -609,7 +638,7 @@ async def test_async_broker_multi_slot_remote_release_wakes_all_waiters() -> Non
     w1 = asyncio.create_task(transport.acquire(worker_id=11, timeout_ms=2000))
     w2 = asyncio.create_task(transport.acquire(worker_id=12, timeout_ms=2000))
     w3 = asyncio.create_task(transport.acquire(worker_id=13, timeout_ms=2000))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 3)
 
     assert transport._native.release(held[0].slot_index, held[0].generation) is True
     assert transport._native.release(held[1].slot_index, held[1].generation) is True
@@ -643,9 +672,9 @@ async def test_async_broker_sustained_local_contention_fifo_no_starvation() -> N
             assert await transport.release(lease.lease_id) is True
 
     oldest = asyncio.create_task(_named_waiter("oldest"))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 1)
     followers = [asyncio.create_task(_named_waiter(f"follower-{idx}")) for idx in range(16)]
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 17)
 
     assert await transport.release(held.lease_id) is True
     await asyncio.wait_for(asyncio.gather(oldest, *followers), timeout=2.0)
@@ -661,7 +690,7 @@ async def test_async_broker_cross_thread_release_sync_wakes_other_loop() -> None
     held = await transport.acquire(worker_id=1)
 
     waiter = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 1)
     assert not waiter.done()
 
     started = time.monotonic()
@@ -710,7 +739,7 @@ async def test_async_broker_release_sync_wakes_local_waiter() -> None:
 
     waiter_one = asyncio.create_task(transport.acquire(worker_id=2, timeout_ms=2000))
     waiter_two = asyncio.create_task(transport.acquire(worker_id=3, timeout_ms=2000))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 2)
 
     started = time.monotonic()
     held.release_sync()
@@ -742,7 +771,7 @@ async def test_async_broker_cross_process_wake_via_named_shm() -> None:
         proc.start()
         assert ready_event.wait(timeout=10.0)
         waiter = asyncio.create_task(transport.acquire(worker_id=os.getpid(), timeout_ms=3000))
-        await asyncio.sleep(0.01)
+        await _wait_until_waiters_queued(transport, 1)
         assert not waiter.done()
 
         started = time.monotonic()
@@ -771,7 +800,7 @@ async def test_async_broker_multi_partition_waiters_no_starvation() -> None:
 
     lease_a = await transport.acquire(worker_id=1, bind_key="pool-a", partition=part_a)
     waiter_b = asyncio.create_task(transport.acquire(worker_id=2, bind_key="pool-b", partition=part_b, timeout_ms=2000))
-    await asyncio.sleep(0.01)
+    await _wait_until_waiters_queued(transport, 1, partition=part_b)
     assert not waiter_b.done()
 
     assert await transport.release(lease_a.lease_id) is True
@@ -819,14 +848,14 @@ async def test_async_broker_cross_thread_release_no_stale_local_wake_debt() -> N
 
     w1 = asyncio.create_task(transport.acquire(worker_id=11, timeout_ms=2000))
     w2 = asyncio.create_task(transport.acquire(worker_id=12, timeout_ms=2000))
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 2)
 
     assert transport._native.release(held1.slot_index, held1.generation) is True
     l1 = await asyncio.wait_for(w1, timeout=1.0)
     assert not w2.done()
 
     transport._on_slot_freed(None)
-    await asyncio.sleep(0.005)
+    await _wait_until_waiters_queued(transport, 1)
     assert not w2.done()
 
     loop = asyncio.get_running_loop()

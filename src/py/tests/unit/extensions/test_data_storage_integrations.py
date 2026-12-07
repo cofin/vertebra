@@ -437,9 +437,7 @@ async def test_sqlspec_arrow_outer_stream_closes_native_source(
         try:
             if cancel_pending:
                 task = asyncio.create_task(anext(stream))
-                async with asyncio.timeout(5):
-                    while not server.entered.is_set():
-                        await asyncio.sleep(0.001)
+                assert await asyncio.to_thread(server.entered.wait, 5.0)
                 assert not task.done()
                 task.cancel()
                 with pytest.raises(CancelledError):
