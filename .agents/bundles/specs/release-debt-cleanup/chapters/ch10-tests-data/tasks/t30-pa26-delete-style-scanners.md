@@ -34,10 +34,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: 7115d99d
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "PA-26 style and tombstone source scanners removed + CHANGELOG entry; 213 passed; pre-move baseline 9187 locked"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: 7115d99d
 sources:
   - id: root-spec

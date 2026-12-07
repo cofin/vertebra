@@ -50,10 +50,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: c9a2ea9f
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "DB wall-clock ordering waits replaced with event synchronization; 515 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: c9a2ea9f
 sources:
   - id: root-spec

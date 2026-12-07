@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Database and Extension Tests"
 description: "Delete tombstone, structure-pin, and private-detail tests, parametrize twins, share doubles, and move src/py/tests/unit/{db,extensions}/ into a layout that mirrors the source packages."
 status: stable
-state: active
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -19,10 +19,10 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
 current_task: ch10-tests-data:t50
-last_verified_checkpoint: 4e0a8876
-last_reviewed_commit: null
+last_verified_checkpoint: bc69d87d
+last_reviewed_commit: bc69d87d
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
@@ -266,7 +266,7 @@ Each task adds its own targeted `pytest ... -q --tb=short -n auto` command. The 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 30 tasks are complete (`0` pending, `0` blocked, `0` deferred) and verified at `4e0a8876` (`9,187` collected tests preserved across all move batches: `9,148` under `db/` + `extensions/` and `39` in the four relocated files; Fast Chapter Gate, strict `mypy` across 180 files, and `review_setup validate` green). Awaiting dual independent review (`code-reviewer` + `quality-reviewer`) before closeout.
+Chapter completed and reviewed at `bc69d87d` (`30` completed, `0` pending, `0` blocked, `0` deferred). All tombstones, structure pins, private executor/lease pins, wall-clock ordering waits, and PA-26 style scanners are removed; sync/async twins are parametrized through `settle`; shared doubles and pipeline exit contracts live in `_doubles.py` and `_pipeline_contract.py`; `db/` and `extensions/` tests mirror the source packages with `__init__.py` in every directory (`9,187` collected tests preserved across all move batches: `9,148` under `db/` + `extensions/` and `39` in the four relocated files); and all `code-reviewer` and `quality-reviewer` findings (`Q-01`–`Q-07`, `REV-01`–`REV-06`) are remediated with Fast Chapter Gate, strict `mypy` (`177` files), and `review_setup validate` green.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R1-R9 and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-db-extensions.md` — Scout audit of database and extension tests.

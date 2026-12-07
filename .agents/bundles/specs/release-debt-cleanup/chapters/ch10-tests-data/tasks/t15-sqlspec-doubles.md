@@ -51,10 +51,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: f2164e4a
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "Shared extensions/sqlspec/_doubles.py extracted; 1498 passed; 0 test-to-test imports"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: f2164e4a
 sources:
   - id: root-spec

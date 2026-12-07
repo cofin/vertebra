@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch10-tests-data
-current_task: "ch10-tests-data:t01"
+current_chapter: ch11-tests-core
+current_task: "ch11-tests-core:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 4
-last_verified_checkpoint: 663f8de1
-last_reviewed_chapter: ch09-rust-drivers
-last_reviewed_commit: 663f8de1
+state_revision: 5
+last_verified_checkpoint: bc69d87d
+last_reviewed_chapter: ch10-tests-data
+last_reviewed_commit: bc69d87d
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -336,7 +336,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [x] [06358977] ch07-agent — Agent and Embeddings ([chapters/ch07-agent/spec.md](chapters/ch07-agent/spec.md))
 - [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
 - [x] [663f8de1] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))
-- [ ] ch10-tests-data — Database and Extension Tests ([chapters/ch10-tests-data/spec.md](chapters/ch10-tests-data/spec.md))
+- [x] [bc69d87d] ch10-tests-data — Database and Extension Tests ([chapters/ch10-tests-data/spec.md](chapters/ch10-tests-data/spec.md))
 - [ ] ch11-tests-core — Core, Agent, and Integration Tests ([chapters/ch11-tests-core/spec.md](chapters/ch11-tests-core/spec.md))
 - [ ] ch12-tooling-enforcement — TypeScript Client, Tools, and Lint Enforcement ([chapters/ch12-tooling-enforcement/spec.md](chapters/ch12-tooling-enforcement/spec.md))
 

@@ -53,10 +53,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: 755b1b61
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "SQLSpec and extension twins parametrized (-651 lines); 1366 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: 755b1b61
 sources:
   - id: root-spec

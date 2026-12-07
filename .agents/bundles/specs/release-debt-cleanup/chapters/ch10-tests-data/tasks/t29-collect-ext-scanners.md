@@ -59,10 +59,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: 62d428c0
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "Extension source scanners collected into extensions/test_import_boundaries.py; 1434 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: 62d428c0
 sources:
   - id: root-spec

@@ -59,10 +59,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T06:55:00Z"
 last_verified_commit: ce5c66ff
-last_reviewed_commit: null
+last_reviewed_commit: bc69d87d
 verification_evidence: "DB source scanners collected into db/test_import_boundaries.py; 49 + 216 + 3425 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T06:55:00Z"
+updated_at: "2026-12-07T07:17:00Z"
 commit: ce5c66ff
 sources:
   - id: root-spec
