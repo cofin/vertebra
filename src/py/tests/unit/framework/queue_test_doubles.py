@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import msgspec
 
-import vertebra.db.driver._resp_queue as resp_queue_mod
+import vertebra.db.driver._resp_queue_scripts as resp_queue_mod
 from vertebra.db.driver import (
     AsyncNotificationSource,
     AsyncQueueStore,

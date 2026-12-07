@@ -1719,7 +1719,7 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
     if mode == "sync":
         driver = SyncSQLiteDriver()
         conn = SyncDBAPIConnection(driver=driver, share_pool=False)
-        assert conn.driver is driver
+        assert conn.driver is cast("Any", driver)
         assert driver.closed is False
         conn.close()
         assert conn.closed is True
@@ -1728,7 +1728,7 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
 
     async_driver = AsyncSQLiteDriver()
     async_conn = AsyncDBAPIConnection(driver=async_driver, share_pool=False)
-    assert async_conn.driver is async_driver
+    assert async_conn.driver is cast("Any", async_driver)
     assert async_driver.closed is False
     await async_conn.close()
     assert async_conn.closed is True
